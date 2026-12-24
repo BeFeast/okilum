@@ -19,7 +19,27 @@ pub struct Phase {
     pub warm: bool,
     pub network_waiting: bool,
     pub phase: String,
+    /// The whole error chain behind a failed `phase`, shown on hover.
+    pub details: Option<String>,
     pub replaced_root: bool,
+}
+
+impl Phase {
+    /// The visible line, cut at the header's width.
+    pub fn line(&self) -> &str {
+        if self.network_waiting && self.active {
+            "Vault location is not responding — showing last loaded content"
+        } else {
+            &self.phase
+        }
+    }
+
+    pub fn tooltip(&self) -> &str {
+        match &self.details {
+            Some(details) if !self.active => details,
+            _ => self.line(),
+        }
+    }
 }
 
 pub struct LoadingStatus {
@@ -193,14 +213,10 @@ pub fn render_loading_status(
             )
         })
         .child({
-            // Error chains can be long; keep Retry and the header
-            // controls reachable and show the full text on hover.
+            // The line is cut at the header's width; keep Retry and the
+            // header controls reachable and show the full text on hover.
             let failed = !load.active && !load.phase.contains("cancelled");
-            let phase = if load.network_waiting && load.active {
-                "Vault location is not responding — showing last loaded content".to_string()
-            } else {
-                load.phase.clone()
-            };
+            let tooltip = SharedString::from(load.tooltip().to_owned());
             div()
                 .id("reader-loading-phase")
                 .debug_selector(|| "reader-loading-phase".into())
@@ -209,9 +225,9 @@ pub fn render_loading_status(
                 .whitespace_nowrap()
                 .text_ellipsis()
                 .text_color(if failed { danger } else { muted })
-                .child(phase.clone())
+                .child(load.line().to_owned())
                 .tooltip(move |window, cx| {
-                    gpui_component::tooltip::Tooltip::new(phase.clone()).build(window, cx)
+                    gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
                 })
         })
         .when(load.active && !load.warm, |view| {

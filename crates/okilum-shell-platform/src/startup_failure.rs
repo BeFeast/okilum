@@ -1,6 +1,7 @@
 //! What the user sees when Okilum cannot write its own files (#4232): one
 //! notice in an app that opened, or a window with the reason when a safety
 //! check (the instance lock, Sprint isolation) refused the start.
+use crate::reader_owned_windows;
 use gpui::*;
 use gpui_component::{
     button::Button, notification::Notification, v_flex, ActiveTheme as _, Root, Theme, TitleBar,
@@ -13,12 +14,22 @@ use okilum_shell_kit::{
 use std::time::Duration;
 
 /// Show each outage of Okilum's own storage once, in the front window, whenever
-/// it begins. It stays until the user closes it. Nothing is polled before that.
+/// it begins. It stays until the user closes it: if its window closes first, it
+/// moves to the main window (#4244). Nothing is polled before that.
 pub fn install_unsaved_notice(cx: &mut App) {
     let (send, failed) = async_channel::bounded(1);
     storage_failure::listen(move |reason| {
         let _ = send.try_send(reason);
     });
+    cx.on_window_closed(|cx, id| {
+        let open = cx.try_global::<Open>().filter(|open| open.window == id);
+        if let Some(reason) = open.map(|open| open.reason) {
+            if !storage_failure::tell_again(reason, !cx.windows().is_empty()) {
+                cx.remove_global::<Open>();
+            }
+        }
+    })
+    .detach();
     cx.spawn(async move |cx| {
         while let Ok(reason) = failed.recv().await {
             // The endpoint and markers fail before any window exists.
@@ -35,12 +46,27 @@ pub fn install_unsaved_notice(cx: &mut App) {
 /// A repeated notice replaces the one still open instead of stacking.
 struct Unsaved;
 
+/// Where the notice is, until the user closes it.
+struct Open {
+    reason: Reason,
+    window: WindowId,
+    /// The window itself, or the one a tool such as Settings belongs to.
+    main: AnyWindowHandle,
+}
+impl Global for Open {}
+
 fn show_unsaved_notice(reason: Reason, cx: &mut App) -> bool {
-    let windows = cx.active_window().into_iter().chain(cx.windows());
+    let all = cx.windows();
+    let open = cx.try_global::<Open>().and_then(|open| {
+        let at = |id| all.iter().copied().find(|w| w.window_id() == id);
+        at(open.window).or_else(|| at(open.main.window_id()))
+    });
+    let windows = open.into_iter().chain(cx.active_window()).chain(all);
     let Some(window) = windows.into_iter().find_map(|w| w.downcast::<Root>()) else {
         return false;
     };
-    window
+    let main = reader_owned_windows::owner(window.into(), cx);
+    let shown = window
         .update(cx, |_, window, cx| {
             // The root is on loan here, and the toast is pushed into it.
             window.defer(cx, move |window, cx| {
@@ -49,11 +75,24 @@ fn show_unsaved_notice(reason: Reason, cx: &mut App) -> bool {
                     .message(reason.message())
                     .placement(Anchor::BottomRight)
                     .py_2()
-                    .autohide(false);
+                    .autohide(false)
+                    .on_close(|_, cx| {
+                        if cx.has_global::<Open>() {
+                            cx.remove_global::<Open>();
+                        }
+                    });
                 window.push_notification(notice, cx);
             });
         })
-        .is_ok()
+        .is_ok();
+    if shown {
+        cx.set_global(Open {
+            reason,
+            window: window.window_id(),
+            main,
+        });
+    }
+    shown
 }
 
 fn refusal(error: &anyhow::Error) -> &'static str {
@@ -323,6 +362,101 @@ mod tests {
             assert_eq!(shown(cx), 1, "the later outage is shown");
         }
         disk.free();
+    }
+
+    /// #4244: the notice belongs to the outage, not to the window it opened in.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn the_notice_outlives_settings_and_stays_dismissed_for_its_outage(cx: &mut TestAppContext) {
+        // The outage is process-wide state.
+        if !crate::full_disk::in_child(
+            "startup_failure::tests::the_notice_outlives_settings_and_stays_dismissed_for_its_outage",
+        ) {
+            return;
+        }
+        fn open(cx: &mut TestAppContext) -> WindowHandle<Root> {
+            let window = cx.add_window(|window, cx| {
+                let view = cx.new(|_| Refused {
+                    message: "",
+                    details: String::new(),
+                });
+                Root::new(view, window, cx)
+            });
+            window
+                .update(cx, |_, window, _| window.activate_window())
+                .unwrap();
+            cx.run_until_parked();
+            window
+        }
+        fn settings(main: WindowHandle<Root>, cx: &mut TestAppContext) -> WindowHandle<Root> {
+            let tool = open(cx);
+            let close = std::rc::Rc::new(|window: &mut Window, _: &mut App| window.remove_window());
+            cx.update(|cx| {
+                reader_owned_windows::register(Some(main.into()), tool.into(), close, cx)
+            });
+            tool
+        }
+        fn close(window: WindowHandle<Root>, cx: &mut TestAppContext) {
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+        }
+        fn shown(windows: &[WindowHandle<Root>], cx: &mut TestAppContext) -> Vec<usize> {
+            for _ in 0..20 {
+                cx.run_until_parked();
+                cx.executor().advance_clock(Duration::from_millis(100));
+            }
+            cx.run_until_parked();
+            windows
+                .iter()
+                .map(|window| {
+                    window
+                        .update(cx, |_, window, cx| window.notifications(cx).len())
+                        .unwrap()
+                })
+                .collect()
+        }
+        let refused = || {
+            let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+            assert!(storage_failure::report("settings", &full.into()));
+        };
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            install_unsaved_notice(cx);
+        });
+        let main = open(cx);
+        let other = open(cx);
+        let tool = settings(main, cx);
+        refused();
+        assert_eq!(shown(&[main, other, tool], cx), [0, 0, 1], "in front");
+
+        close(tool, cx);
+        assert_eq!(
+            shown(&[main, other], cx),
+            [1, 0],
+            "moved to its main window"
+        );
+        refused();
+        assert_eq!(shown(&[main, other], cx), [1, 0], "once");
+
+        // Dismissed: neither a failure nor a closing window brings it back.
+        main.update(cx, |_, window, cx| crate::reader_toast::dismiss(window, cx))
+            .unwrap();
+        assert_eq!(shown(&[main, other], cx), [0, 0]);
+        let tool = settings(main, cx);
+        refused();
+        assert_eq!(shown(&[main, other, tool], cx), [0, 0, 0]);
+        close(tool, cx);
+        assert_eq!(shown(&[main, other], cx), [0, 0], "the same outage");
+
+        // A new outage is news, but one that ended does not follow its window.
+        storage_failure::saved("settings");
+        let tool = settings(main, cx);
+        refused();
+        assert_eq!(shown(&[main, other, tool], cx), [0, 0, 1], "a new outage");
+        storage_failure::saved("settings");
+        close(tool, cx);
+        assert_eq!(shown(&[main, other], cx), [0, 0], "the outage is over");
     }
 
     #[test]

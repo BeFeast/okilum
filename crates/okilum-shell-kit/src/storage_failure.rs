@@ -94,6 +94,14 @@ impl Notices {
         self.told || !self.refused.is_empty()
     }
 
+    fn tell_again(&mut self, reason: Reason, now: bool) -> bool {
+        self.told &= now;
+        if let Some(listener) = self.listener.as_ref().filter(|_| self.told) {
+            listener(reason);
+        }
+        self.told
+    }
+
     fn listen(&mut self, listener: Listener) {
         if let Some(reason) = self.early.take() {
             listener(reason);
@@ -142,6 +150,13 @@ pub fn report_once(error: &anyhow::Error) -> bool {
 /// `writer` saved its file: if it had failed, a later failure is news again.
 pub fn saved(writer: &'static str) {
     notices().saved(writer);
+}
+
+/// The window with the notice closed before the user dismissed it. Unless the
+/// outage is over, tell it again: at once, or without another window to show
+/// it (`now` is false) at the next refused write. Returns whether it was told.
+pub fn tell_again(reason: Reason, now: bool) -> bool {
+    notices().tell_again(reason, now)
 }
 
 /// Call `listener` for each outage, at once if one has already begun.
@@ -244,6 +259,17 @@ mod tests {
         notices.saved("ui");
         notices.fail(Some("history"), Reason::Refused);
         assert_eq!(*told.lock().unwrap(), [Reason::Full, Reason::Refused]);
+        // The window with the notice closed: at once, or at the next failure.
+        notices.tell_again(Reason::Refused, true);
+        assert_eq!(told.lock().unwrap().len(), 3);
+        notices.tell_again(Reason::Refused, false);
+        assert_eq!(told.lock().unwrap().len(), 3);
+        notices.fail(Some("history"), Reason::Refused);
+        assert_eq!(told.lock().unwrap().len(), 4);
+        // Over: a closing window brings nothing back.
+        notices.saved("history");
+        notices.tell_again(Reason::Refused, true);
+        assert_eq!(told.lock().unwrap().len(), 4);
         // Recovered before anything could be shown: nothing left to say.
         let mut early = Notices::new();
         early.fail(None, Reason::Full);

@@ -6,10 +6,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(super) use reader_cache::validate_external_cache;
 
 const MAX_MEMORY_SEARCH_BYTES: usize = 128 * 1024 * 1024;
+const LOCATION_UNAVAILABLE: &str = "Vault location is unavailable — showing last loaded content";
 
 /// How long a history write waits out another window's write before the
 /// failure is shown (#1325); writes take milliseconds.
 const HISTORY_LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+use okilum_shell_kit::load_failure::{Action, Cause, LoadFailure};
 use okilum_shell_text::reader_loading_ui as loading_ui;
 
 /// Fixture entry points of `tests/reader.rs` (`reader_loading`) (epic #3241).
@@ -61,6 +63,14 @@ pub(crate) struct Loading {
     /// The bound vault folder of a failed preparation was replaced (#2589).
     /// Only an explicit Retry re-attaches a folder re-created at that path.
     pub replaced_root: Option<PathBuf>,
+    /// The error behind `phase`, for as long as `phase` shows its summary.
+    pub failure: Option<LoadFailure>,
+}
+impl Loading {
+    fn fail(&mut self, failure: LoadFailure) {
+        self.phase = failure.summary.clone();
+        self.failure = Some(failure);
+    }
 }
 impl Drop for Loading {
     fn drop(&mut self) {
@@ -154,7 +164,23 @@ pub enum Event {
         /// Evaluated off the UI thread so ambiguous root EACCES checks never block GPUI.
         root_unavailable: bool,
     },
-    Failed(String, Option<PathBuf>),
+    Failed(LoadFailure, Option<PathBuf>),
+}
+
+/// `root` is the vault folder, once the preparation has resolved it.
+fn failed(opts: &Opts, root: Option<&Path>, error: &anyhow::Error) -> Event {
+    let requested = opts.open_path.as_deref();
+    let lone_file = opts.vault.is_none()
+        && requested.is_some_and(|path| !path.is_dir() && path.extension().is_some());
+    let action = if opts.single_file || (root.is_none() && lone_file) {
+        Action::OpenFile(requested)
+    } else {
+        Action::PrepareVault(root.or(opts.vault.as_deref()).or(requested))
+    };
+    Event::Failed(
+        LoadFailure::new(action, error),
+        okilum_write_authority::replaced_root(error),
+    )
 }
 
 #[cfg(all(feature = "reader-test-support", not(test)))]
@@ -3110,6 +3136,7 @@ impl Reader {
             network_poll_unavailable: false,
             progress_revision: 0,
             replaced_root: None,
+            failure: None,
         });
         self.watch_network_progress(cx);
         if self.loading.as_ref().unwrap().warm {
@@ -3150,6 +3177,7 @@ impl Reader {
         cx.background_executor()
             .spawn(async move {
                 let mut opts = opts;
+                let mut prepared_root = None;
                 opts.publication_vault = publication_vault;
                 let result = async {
                     #[cfg(any(test, feature = "reader-test-support"))]
@@ -3178,7 +3206,13 @@ impl Reader {
                                 }),
                             )?;
                         }
-                        let mut first = prepare_first_with_ui_notes(&opts, &cancel, &ui_notes, &saved_navigation)?;
+                        let mut first = prepare_first_with_ui_notes(&opts, &cancel, &ui_notes, &saved_navigation)
+                            .inspect_err(|error| if cancel.check().is_ok() {
+                                let requested = opts.vault.as_deref().or(opts.open_path.as_deref());
+                                super::reader_diagnostics::record_failure(
+                                    requested.unwrap_or(Path::new("")), opts.session_directory.as_deref(), error,
+                                );
+                            })?;
                         if let Event::First { document, intent, .. } = &first {
                             opts.note = document.as_ref().map(|(path, _)| path.clone())
                                 .filter(|path| !path.is_empty()).or_else(|| intent.note.clone());
@@ -3216,6 +3250,7 @@ impl Reader {
                         }
                         (root, previous)
                     };
+                    prepared_root = Some(root.clone());
                     cancel.check()?;
                     if prepare_preferences {
                         // First usable publication never waits for preference I/O.
@@ -3327,10 +3362,7 @@ impl Reader {
                 .await;
                 if let Err(error) = result {
                     if cancel.check().is_ok() {
-                        let _ = send.send_blocking(Event::Failed(
-                            okilum_core::vault::display_error(&format!("{error:#}")),
-                            okilum_write_authority::replaced_root(&error),
-                        ));
+                        let _ = send.send_blocking(failed(&opts, prepared_root.as_deref(), &error));
                     }
                 }
             })
@@ -3610,8 +3642,7 @@ impl Reader {
                     let load = self.loading.as_mut().unwrap();
                     load.active = false;
                     load.network_waiting = true;
-                    load.phase =
-                        "Vault location is unavailable — showing last loaded content".into();
+                    load.phase = LOCATION_UNAVAILABLE.into();
                     self.finish_shared_refresh_error();
                     cx.notify();
                     return;
@@ -3727,18 +3758,22 @@ impl Reader {
                     trace.event("vault_ready", serde_json::json!({ "notes": self.vault.notes.len(), "unreadable": self.vault.unreadable.len(), "cloud_pending": self.vault.cloud_placeholders.len() }));
                 }
             }
-            Event::Failed(error, replaced_root) => {
+            Event::Failed(mut failure, replaced_root) => {
                 self.loading.as_mut().unwrap().active = false;
                 let load = self.loading.as_mut().unwrap();
                 load.replaced_root = replaced_root;
-                load.phase = if load.replaced_root.is_some() {
-                    "Vault folder changed. Re-attach it to continue.".into()
+                if load.replaced_root.is_some() {
+                    failure.summary = "Vault folder changed. Re-attach it to continue.".into();
                 } else if load.network {
                     load.network_waiting = true;
-                    "Cannot refresh vault — showing last loaded content".into()
-                } else {
-                    error
-                };
+                    let shown = match failure.cause {
+                        Some(Cause::Missing | Cause::NetworkAway) => Some(LOCATION_UNAVAILABLE),
+                        None => Some("Cannot refresh vault — showing last loaded content"),
+                        Some(Cause::DiskFull | Cause::ReadOnly | Cause::NoPermission) => None,
+                    };
+                    failure.summary = shown.map_or(failure.summary, Into::into);
+                }
+                load.fail(failure);
                 load.opts.cache_lease = None;
                 self.finish_shared_refresh_error();
             }
@@ -3757,7 +3792,14 @@ impl Reader {
             let generation = load.generation;
             let rebind = cx.background_executor().spawn(async move {
                 let result = okilum_write_authority::Authority::rebind_replaced_root(&root);
-                (root, result.map(drop))
+                let result = result.map(drop).map_err(|error| {
+                    let error = error.context(format!(
+                        "Re-attach vault {}",
+                        okilum_core::vault::display_path(&root)
+                    ));
+                    LoadFailure::new(Action::ReattachVault(&root), &error)
+                });
+                (root, result)
             });
             cx.spawn_in(window, async move |this, cx| {
                 let (root, result) = rebind.await;
@@ -3772,12 +3814,9 @@ impl Reader {
                     }
                     match result {
                         Ok(()) => this.retry_loading(window, cx),
-                        Err(error) => {
+                        Err(failure) => {
                             let load = this.loading.as_mut().unwrap();
-                            load.phase = okilum_core::vault::display_error(&format!(
-                                "Re-attach vault {}: {error:#}",
-                                okilum_core::vault::display_path(&root)
-                            ));
+                            load.fail(failure);
                             // The refusal names what to finish; the user may re-attach again.
                             load.replaced_root = Some(root);
                             cx.notify();
@@ -3816,6 +3855,30 @@ impl Reader {
             );
         }
         cx.notify();
+    }
+
+    fn loading_phase(&self) -> Option<loading_ui::Phase> {
+        self.loading
+            .as_ref()
+            .filter(|load| {
+                if load.active {
+                    load.show_progress || load.network_waiting
+                } else {
+                    load.phase != "Ready"
+                }
+            })
+            .map(|load| loading_ui::Phase {
+                active: load.active,
+                warm: load.warm,
+                network_waiting: load.network_waiting,
+                phase: load.phase.clone(),
+                details: load
+                    .failure
+                    .as_ref()
+                    .filter(|failure| failure.summary == load.phase)
+                    .map(|failure| failure.details.clone()),
+                replaced_root: load.replaced_root.is_some(),
+            })
     }
 
     pub(crate) fn render_loading(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3863,23 +3926,6 @@ impl Reader {
                         .iter()
                         .any(|warning| warning.operation.starts_with("watch vault"))
             });
-        let phase = self
-            .loading
-            .as_ref()
-            .filter(|load| {
-                if load.active {
-                    load.show_progress || load.network_waiting
-                } else {
-                    load.phase != "Ready"
-                }
-            })
-            .map(|load| loading_ui::Phase {
-                active: load.active,
-                warm: load.warm,
-                network_waiting: load.network_waiting,
-                phase: load.phase.clone(),
-                replaced_root: load.replaced_root.is_some(),
-            });
         let cloud_pending = reader_diagnostics::cloud_status(self.vault.cloud_placeholders.len())
             .map(|status| {
                 loading_ui::cloud_pending_row(
@@ -3907,7 +3953,7 @@ impl Reader {
                 network_waiting,
                 network_poll_unavailable,
                 rescan,
-                phase,
+                phase: self.loading_phase(),
                 on_show_unreadable: Rc::new(cx.listener(|this, _, window, cx| {
                     this.show_unreadable_items(window, cx);
                 })),

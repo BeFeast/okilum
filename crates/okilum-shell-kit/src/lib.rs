@@ -105,6 +105,8 @@ pub mod settings_row;
 pub mod settings_search;
 pub mod spellcheck_service;
 pub mod spelling_settings;
+// #4244: why a vault or file did not load, cause first.
+pub mod load_failure;
 // #4232: one notice for every state file a full or read-only disk refuses.
 pub mod storage_failure;
 pub mod theme_picker_card;

@@ -453,6 +453,11 @@ macro_rules! reader_fields {
         pub fn loading_opt(&self) -> Option<LoadingRef<'_>> {
             self.0.loading.as_ref().map(LoadingRef)
         }
+        /// The status line and its tooltip, as rendered.
+        pub fn loading_line(&self) -> Option<(String, String)> {
+            let phase = self.0.loading_phase()?;
+            Some((phase.line().to_owned(), phase.tooltip().to_owned()))
+        }
         pub fn document_ready(&self) -> bool {
             self.0.document_ready()
         }
