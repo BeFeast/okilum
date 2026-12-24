@@ -14,7 +14,7 @@ const CHECKPOINT: &str = "OKILUM_TEST_CHECKPOINT";
 const WRITERS: [&str; 5] = ["mv", "rm", "sync", "mktemp", "mkdir"];
 
 /// `OKILUM_TEST_CHECKPOINT` is `crash:<step>` or `fail:<step>`.
-pub(super) fn checkpoint(step: &str) -> std::io::Result<()> {
+pub(crate) fn checkpoint(step: &str) -> std::io::Result<()> {
     let fault = std::env::var(CHECKPOINT).unwrap_or_default();
     let Some((kind, _)) = fault.split_once(':').filter(|(_, at)| *at == step) else {
         return Ok(());
@@ -1787,6 +1787,40 @@ fn only_the_hand_over_status_skips_the_relaunch() {
     assert!(notice.is_err(), "{notice:?}");
 }
 
+/// From here on this process creates no file, as with no free inode or an
+/// exhausted quota; it still renames and opens existing ones. A size limit does
+/// not show that: empty files are still created.
+fn refuse_new_files() -> std::io::Result<()> {
+    let op = |code: u32, jt, jf, k: u32| libc::sock_filter {
+        code: code as u16,
+        jt,
+        jf,
+        k,
+    };
+    let filter = [
+        // seccomp_data: the system call, then the low half of its third argument.
+        op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
+        op(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 0, 3, libc::SYS_openat as u32),
+        op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 32),
+        op(libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K, 0, 1, libc::O_CREAT as u32),
+        op(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_ERRNO | libc::ENOSPC as u32),
+        op(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_ALLOW),
+    ];
+    let program = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_ptr().cast_mut(),
+    };
+    let installed = unsafe {
+        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1u64, 0u64, 0u64, 0u64) == 0
+            && libc::prctl(
+                libc::PR_SET_SECCOMP,
+                u64::from(libc::SECCOMP_MODE_FILTER),
+                &raw const program,
+            ) == 0
+    };
+    installed.then_some(()).ok_or_else(std::io::Error::last_os_error)
+}
+
 const CONFIRMING: &str = "OKILUM_TEST_CONFIRMING";
 
 /// The receipt cannot be written at first (#4253). The new build stays open, the
@@ -1796,16 +1830,29 @@ fn a_receipt_that_cannot_be_written_at_first_does_not_undo_the_update() {
     const NAME: &str =
         "recovery::rollback_tests::a_receipt_that_cannot_be_written_at_first_does_not_undo_the_update";
     if let Some(delayed) = std::env::var_os(CONFIRMING).map(PathBuf::from) {
-        let confirmed = crate::confirm_startup("124", &"a".repeat(40), |_| {
-            // An empty file needs no space.
-            File::create(delayed).unwrap();
+        let stage = PathBuf::from(std::env::var_os("OKILUM_APPIMAGE_UPDATE_RECEIPT").unwrap());
+        if std::env::var_os("OKILUM_TEST_NO_NEW_FILES").is_some() {
+            refuse_new_files().unwrap();
+            let refused = File::create(stage.join("control")).unwrap_err();
+            assert_eq!(refused.raw_os_error(), Some(libc::ENOSPC));
+        }
+        let confirmed = crate::confirm_startup("124", &"a".repeat(40), |error| {
+            // An empty file needs no space, but it needs an inode.
+            File::create(delayed).unwrap_or_else(|_| panic!("not at once: {error:#}"));
+            // The folder sync fails once; the receipt is there already.
+            if std::env::var_os(CHECKPOINT).is_some() {
+                assert!(stage.join("started").is_file());
+                std::env::remove_var(CHECKPOINT);
+            }
         });
         assert!(confirmed.unwrap());
         return;
     }
     // With the download's signature in the stage, as `Staged::prepare` leaves
-    // it, the disk may stay full. Without it the write is repeated.
-    each(&[true, false], |&signature| {
+    // it, the disk may stay full, even without a free inode. Without it the
+    // write is repeated, and so is a failed sync of the folder.
+    each(&["signature", "no inode", "no signature", "sync"], |&case| {
+        let signature = case != "no signature";
         let install = Install::new(RECORDED);
         let stage = install.swapped(OLD);
         if signature {
@@ -1839,11 +1886,16 @@ fn a_receipt_that_cannot_be_written_at_first_does_not_undo_the_update() {
             .env(CONFIRMING, &delayed)
             .env("APPIMAGE", &install.image)
             .env("OKILUM_APPIMAGE_UPDATE_RECEIPT", &stage);
+        match case {
+            "no inode" => command.env("OKILUM_TEST_NO_NEW_FILES", "1"),
+            "sync" => command.env(CHECKPOINT, "fail:receipt-sync"),
+            _ => &mut command,
+        };
         let mut app = retry_text_busy(|| command.spawn()).unwrap();
         let wait = |what: &str, done: &mut dyn FnMut() -> bool| {
             let deadline = Instant::now() + Duration::from_secs(20);
             while !done() {
-                assert!(Instant::now() < deadline, "{what}, signature {signature}");
+                assert!(Instant::now() < deadline, "{what}, {case}");
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
@@ -1853,8 +1905,12 @@ fn a_receipt_that_cannot_be_written_at_first_does_not_undo_the_update() {
             assert_eq!(limit(None, app.id() as i32), 0);
         }
         wait("no receipt", &mut || app.try_wait().unwrap().is_some());
-        assert!(app.wait().unwrap().success(), "signature {signature}");
-        assert_eq!(delayed.exists(), !signature);
+        assert!(app.wait().unwrap().success(), "{case}");
+        assert_eq!(
+            delayed.exists(),
+            ["no signature", "sync"].contains(&case),
+            "{case}"
+        );
         assert!(stage.join("started").is_file());
         install.assert_starts(NEW, &NONE, "after the late receipt");
         assert!(!install.state().exists());
