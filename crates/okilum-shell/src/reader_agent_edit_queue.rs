@@ -9,9 +9,8 @@ use gpui_component::{
 };
 use okilum_core::agent_edit_queue::{
     self, apply_mock_batch, load_mock_response, locate_quote_range, mock_response_path,
-    write_batch_outbox, QueueAddError,
+    QueueAddError,
 };
-use okilum_core::agent_source::bytes_revision;
 use okilum_core::agent_write::AgentWriteStore;
 
 gpui::actions!(
@@ -131,10 +130,11 @@ impl Reader {
             return;
         }
         if let Some((range, quote, instruction)) = self.verify_demo_queue_next() {
+            let path = self.selected_file().to_owned();
             match self
                 .pane
                 .agent_edit_queue
-                .push_anchor(range, quote, instruction)
+                .push_anchor(&path, range, quote, instruction)
             {
                 Ok(_) => {
                     self.pane.agent_edit_queue_open = true;
@@ -220,10 +220,11 @@ impl Reader {
             return;
         };
         let quote = self.agent_queue_prompt.pending_quote.clone();
+        let path = self.selected_file().to_owned();
         match self
             .pane
             .agent_edit_queue
-            .push_anchor(range, quote, instruction)
+            .push_anchor(&path, range, quote, instruction)
         {
             Ok(_) => {
                 self.pane.agent_edit_queue_open = true;
@@ -270,7 +271,7 @@ impl Reader {
     }
 
     pub(super) fn send_agent_edit_batch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pane.agent_edit_queue.items.is_empty() {
+        if self.pane.agent_edit_queue.items.is_empty() || self.pane.agent_edit_queue.sending {
             return;
         }
         let path = self.selected_file().to_owned();
@@ -296,13 +297,18 @@ impl Reader {
             reader_toast::error("Save the note before sending the agent batch", window, cx);
             return;
         }
-        let disk = store
+        let queue = &self.pane.agent_edit_queue;
+        let packet = match store
             .read_exact_bytes_optional(&path)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let revision = bytes_revision(&disk);
-        let packet = self.pane.agent_edit_queue.build_batch(&path, &revision);
+            .map_err(|err| err.message)
+            .and_then(|disk| queue.checked_batch(&path, disk.as_deref()))
+        {
+            Ok(packet) => packet,
+            Err(err) => {
+                reader_toast::error(format!("Agent batch was not sent: {err}"), window, cx);
+                return;
+            }
+        };
 
         let mock = std::env::var_os("OKILUM_AGENT_EDIT_QUEUE_MOCK").is_some();
 
@@ -325,15 +331,33 @@ impl Reader {
             return;
         }
 
-        if let Some(state_dir) = state_dir {
-            if let Err(err) = write_batch_outbox(&state_dir, &packet) {
-                reader_toast::error(format!("Could not queue batch: {err}"), window, cx);
-                return;
-            }
-        }
-        self.pane.agent_edit_queue.clear();
-        self.pane.agent_edit_queue_open = false;
-        reader_toast::transient("Agent edit batch sent to T3", window, cx);
+        let pane = self.pane.id();
+        self.pane.agent_edit_queue.sending = true;
+        let vault = self.vault_root.clone();
+        let sent =
+            okilum_shell_project::reader_agent_batch::send(vault, state_dir, packet.clone(), cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = sent.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Some(surface) = this.surface_mut(pane) {
+                    surface.agent_edit_queue.sending = false;
+                    if result.is_ok() {
+                        surface.agent_edit_queue.delivered(&packet);
+                        surface.agent_edit_queue_open &= !surface.agent_edit_queue.items.is_empty();
+                    }
+                }
+                match result {
+                    Ok(_) => {
+                        reader_toast::transient("Agent batch sent to a T3 session", window, cx)
+                    }
+                    Err(err) => {
+                        reader_toast::error(format!("Agent batch was not sent: {err}"), window, cx)
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -439,6 +463,7 @@ impl Reader {
                                         .small()
                                         .outline()
                                         .label("Send batch")
+                                        .disabled(self.pane.agent_edit_queue.sending)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.send_agent_edit_batch(window, cx);
                                         })),
