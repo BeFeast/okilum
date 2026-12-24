@@ -1,6 +1,6 @@
 # #4260: a press on Quick Open's footer stays with the panel. In Live Preview it
-# moved the caret of the note beneath, and Ctrl+click opened the link there. The
-# link paragraph fills the whole area under the panel, so both presses land on it.
+# moved the caret of the note beneath. The paragraph fills the whole area under
+# the panel. Links and task checkboxes: panel_click_tests.rs.
 appearance: light
 # A single click needs a pointer that outlives the press.
 rig:
@@ -10,9 +10,7 @@ preferences:
 note: |-
   Harbor log
 
-  [lantern cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water](Other.md)
-generate:
-  - {path: Other.md, kind: markdown, bytes: 200, first_line: Meadow river crossing, last_line: Meadow end}
+  lantern cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water
 region: [285, 48, 1081, 720]
 ready_text: Harbor log
 steps:
@@ -33,10 +31,6 @@ steps:
     wait: 0.7
     # The pointer now covers the pressed word.
     text: Quick open
-  - id: ctrl-press-on-footer
-    click_word: {word: Close, hold: ctrl}
-    wait: 0.7
-    text: Quick open
   - id: close-panel
     keys: [Escape]
     wait: 0.7
@@ -46,7 +40,7 @@ steps:
   - id: type-at-the-caret
     type: 'Quartz '
     text: Quartz Harbor log
-  # Control: without the panel the pixel pressed last moves the caret,
+  # Control: without the panel the pressed pixel moves the caret,
   # so the next word does not follow the first one.
   - id: same-pixel-without-the-panel
     click_at_pointer: true
@@ -54,8 +48,3 @@ steps:
   - id: type-at-the-pressed-place
     type: 'Zebra'
     text: [Quartz Harbor log, Zebra]
-  # Control: the paragraph under the panel is a link that Ctrl+click opens.
-  - id: ctrl-click-the-link
-    click_word: {word: lantern, hold: ctrl}
-    wait: 1.5
-    text: Meadow river
