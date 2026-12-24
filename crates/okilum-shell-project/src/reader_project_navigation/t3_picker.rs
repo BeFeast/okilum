@@ -70,6 +70,8 @@ pub struct Directory {
     linked: BTreeMap<String, linked::Machine>,
     linked_discovery_error: Option<String>,
     linked_loading: bool,
+    /// Linked computers whose first read on this connection still runs.
+    linked_pending: BTreeSet<String>,
     shell_loaded: bool,
     /// `threads` holds a completed read, also while reconnecting (#4233).
     threads_read: bool,
@@ -156,6 +158,7 @@ impl Directory {
         self.linked.clear();
         self.linked_discovery_error = None;
         self.linked_loading = false;
+        self.linked_pending.clear();
         self.shell_loaded = false;
         self.folder_manager_entry = None;
         self.folder_manager_error = None;

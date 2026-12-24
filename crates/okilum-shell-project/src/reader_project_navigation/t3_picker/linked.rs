@@ -93,25 +93,37 @@ impl Directory {
         )
     }
 
-    /// The linked computers' part of [`Self::threads_complete`].
+    /// The linked computers' part of [`Self::threads_complete`]. Before their
+    /// worker starts, the state of the connection covers them.
     pub(super) fn linked_complete(&self) -> Option<bool> {
-        if self.linked_loading {
+        let loading = self.linked_loading
+            || !self.linked_pending.is_empty()
+            || self
+                .linked
+                .values()
+                .any(|machine| !machine.loading_projects.is_empty());
+        if loading && self.linked_worker.is_some() {
             return None;
         }
         Some(
-            self.linked
-                .values()
-                .all(|machine| machine.group.error.is_none()),
+            self.linked_discovery_error.is_none()
+                && self
+                    .linked
+                    .values()
+                    .all(|machine| machine.group.error.is_none()),
         )
     }
 
     /// [`Self::project_threads_complete`] for `entry` on a linked computer.
+    /// Its threads arrive apart from the primary T3's, so only a connection
+    /// that never reached the linked computers decides for them.
     pub(super) fn peer_threads_complete(&self, environment: &str, entry: &T3Entry) -> Option<bool> {
-        if !self.primary_threads_complete()? {
+        if self.linked_worker.is_none() && !self.primary_threads_complete()? {
             return Some(false);
         }
+        let pending = self.linked_worker.is_some() && self.linked_pending.contains(environment);
         match self.linked.get(environment) {
-            _ if self.linked_project_loading(entry) => None,
+            _ if pending || self.linked_project_loading(entry) => None,
             Some(machine) => Some(machine.group.error.is_none()),
             None if self.linked_loading => None,
             None => Some(false),
@@ -324,7 +336,12 @@ pub(super) fn start_linked_picker<H: Host>(
                                 directory.linked.retain(|id, _| {
                                     links.iter().any(|link| link.identity.environment_id == *id)
                                 });
-                                if had_error || count != directory.linked.len() {
+                                let waiting = directory.linked_pending.len();
+                                directory.expect_linked(&links);
+                                if had_error
+                                    || count != directory.linked.len()
+                                    || waiting != directory.linked_pending.len()
+                                {
                                     refresh_t3_picker(host, cx);
                                 }
                             })
@@ -401,6 +418,7 @@ impl Directory {
             // not a failure, so it adds no "Linked environments" error group.
             let changed = self.linked_discovery_error.take().is_some() || !self.linked.is_empty();
             self.linked.clear();
+            self.linked_pending.clear();
             return changed;
         }
         let error = failure_reason(error);
@@ -411,17 +429,41 @@ impl Directory {
             self.linked_discovery_error = Some(error);
             return true;
         }
-        let mut changed = false;
+        let mut changed = !std::mem::take(&mut self.linked_pending).is_empty();
         for machine in self.linked.values_mut() {
-            if machine.group.error.as_ref() != Some(&error) || !machine.snapshot.entries.is_empty()
-            {
-                machine.group.error = Some(error.clone());
-                machine.snapshot = Snapshot::default();
-                machine.loading_projects.clear();
-                changed = true;
-            }
+            changed |= machine.fail(&error);
         }
         changed
+    }
+
+    /// After a discovery: the computers in `links` that have not been read.
+    fn expect_linked(&mut self, links: &[LinkedEnvironment]) {
+        let known = |id: &String| self.linked.contains_key(id) && !self.linked_pending.contains(id);
+        self.linked_pending = links
+            .iter()
+            .map(|link| &link.identity.environment_id)
+            .filter(|id| !known(id))
+            .cloned()
+            .collect();
+    }
+}
+
+impl Machine {
+    /// Names the failure and keeps the rows known before it, like a failed
+    /// read of the primary T3. Whether anything changed.
+    fn fail(&mut self, error: &str) -> bool {
+        if self.group.error.as_deref() == Some(error) && self.loading_projects.is_empty() {
+            return false;
+        }
+        self.group.error = Some(error.to_owned());
+        self.loading_projects.clear();
+        for entry in &mut self.snapshot.entries {
+            entry.activity = catalog::Activity {
+                last_activity_at: entry.activity.last_activity_at,
+                ..Default::default()
+            };
+        }
+        true
     }
 }
 
@@ -475,27 +517,51 @@ async fn refresh_machine<H: Host>(
             .last_error
             .unwrap_or_else(|| "Machine unreachable".into())),
     };
-    let publish = |snapshot, loading_projects, error, cx: &mut gpui::AsyncApp| {
-        let machine = Machine {
-            group: LinkedGroup {
-                identity: identity.clone(),
-                error,
-            },
-            snapshot,
-            loading_projects,
-        };
+    let machine = |snapshot, loading_projects: BTreeSet<String>| Machine {
+        group: LinkedGroup {
+            identity: identity.clone(),
+            error: None,
+        },
+        snapshot,
+        loading_projects,
+    };
+    let publish = |machine: Machine, cx: &mut gpui::AsyncApp| {
         this.update(cx, |host, cx| {
             let directory = &mut host.navigation_mut().t3;
-            if directory.epoch == epoch && directory.linked.get(id) != Some(&machine) {
+            if directory.epoch != epoch {
+                return;
+            }
+            let read = machine.loading_projects.is_empty() && directory.linked_pending.remove(id);
+            let changed = directory.linked.get(id) != Some(&machine);
+            if changed {
                 directory.linked.insert(id.clone(), machine);
+            }
+            if read || changed {
                 refresh_t3_picker(host, cx);
             }
         })
     };
+    let fail = |error: String, cx: &mut gpui::AsyncApp| {
+        let _ = this.update(cx, |host, cx| {
+            let directory = &mut host.navigation_mut().t3;
+            if directory.epoch != epoch {
+                return;
+            }
+            let read = directory.linked_pending.remove(id);
+            let failed = directory
+                .linked
+                .entry(id.clone())
+                .or_insert_with(|| machine(Snapshot::default(), BTreeSet::new()))
+                .fail(&error);
+            if read || failed {
+                refresh_t3_picker(host, cx);
+            }
+        });
+    };
     let projects = match projects {
         Ok(projects) => projects,
         Err(error) => {
-            let _ = publish(Snapshot::default(), BTreeSet::new(), Some(error), &mut cx);
+            fail(error, &mut cx);
             return;
         }
     };
@@ -544,11 +610,11 @@ async fn refresh_machine<H: Host>(
     };
     if !loading_projects.is_empty() {
         let initial = snapshot(&catalog).await;
-        if publish(initial, loading_projects, None, &mut cx).is_err() {
+        if publish(machine(initial, loading_projects), &mut cx).is_err() {
             return;
         }
     }
-    let error = if catalog.projects.values().any(catalog::visible) {
+    if catalog.projects.values().any(catalog::visible) {
         let id = id.clone();
         let threads = executor
             .spawn(async move {
@@ -571,15 +637,15 @@ async fn refresh_machine<H: Host>(
                         })
                     })
                     .collect();
-                None
             }
-            Err(error) => Some(failure_reason(error)),
+            Err(error) => {
+                fail(failure_reason(error), &mut cx);
+                return;
+            }
         }
-    } else {
-        None
-    };
+    }
     let final_snapshot = snapshot(&catalog).await;
-    let _ = publish(final_snapshot, BTreeSet::new(), error, &mut cx);
+    let _ = publish(machine(final_snapshot, BTreeSet::new()), &mut cx);
 }
 
 #[cfg(test)]
