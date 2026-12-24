@@ -1406,7 +1406,10 @@ fn schedule(cx: &mut App) {
             match result {
                 Ok(true) => cx.update(|cx| mark_saved(generation, cx)),
                 Ok(false) => {}
-                Err(error) => diagnostic_error!("Cannot save UI state: {error:#}"),
+                Err(error) => {
+                    crate::storage_failure::report(&error);
+                    diagnostic_error!("Cannot save UI state: {error:#}");
+                }
             }
         }
     });
@@ -1460,6 +1463,7 @@ pub fn flush_async(cx: &mut App) -> Task<anyhow::Result<()>> {
                 Ok(())
             }
             Err(error) => {
+                crate::storage_failure::report(&error);
                 diagnostic_error!("Cannot flush UI state: {error:#}");
                 Err(error)
             }
@@ -1507,7 +1511,10 @@ pub fn flush(cx: &mut App) {
     if let Some(job) = job(cx).filter(|job| job.generation > 0) {
         match job.run_serialized(&writer, &written, true) {
             Ok(_) => mark_saved(job.generation, cx),
-            Err(error) => diagnostic_error!("Cannot flush UI state: {error:#}"),
+            Err(error) => {
+                crate::storage_failure::report(&error);
+                diagnostic_error!("Cannot flush UI state: {error:#}");
+            }
         }
     } else {
         drop(writer.lock());

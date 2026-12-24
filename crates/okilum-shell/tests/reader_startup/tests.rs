@@ -1075,3 +1075,81 @@ fn issue4148_note_opened_after_a_cold_dashboard_link_wins(cx: &mut TestAppContex
         assert!(!harness::dashboard_link_pending(cx));
     });
 }
+
+/// #4232: with no space for the state, the cache or the index, the last vault
+/// still opens on its note, and nothing saved earlier is lost.
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn issue4232_a_full_disk_still_opens_the_vault_and_keeps_saved_state(cx: &mut TestAppContext) {
+    use gpui_component::{Root, WindowExt as _};
+    use okilum_shell_platform::full_disk::{directory, in_child, snapshot, FullDisk};
+    if !in_child(
+        "reader_startup::tests::issue4232_a_full_disk_still_opens_the_vault_and_keeps_saved_state",
+    ) {
+        return;
+    }
+    let fixture = directory();
+    let state = fixture.path().join("state");
+    let root = fixture.path().join("vault");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    for note in ["first.md", "second.md"] {
+        std::fs::write(root.join(note), format!("# {note}\n")).unwrap();
+    }
+    std::fs::write(
+        state.join("open-windows.json"),
+        serde_json::to_vec(&serde_json::json!({"version": 1, "roots": [&root],
+            "notes": ["second.md"], "single_file": [false]}))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        state.join("reader-ui.json"),
+        serde_json::json!({ "version": 1, "toolbar_labels": true }).to_string(),
+    )
+    .unwrap();
+    ReadingHistory::record_usable_document(&state, &root, "first.md").unwrap();
+    let before = (snapshot(&state), snapshot(&root));
+
+    let disk = FullDisk::fill();
+    cx.update(|cx| {
+        harness::test_init(cx);
+        okilum_shell_platform::startup_failure::install_unsaved_notice(cx);
+        harness::install_open(cx);
+        harness::install_ui_state(&state, cx);
+        harness::install_open_windows(state.clone(), cx);
+        harness::launch_with_state(state.clone(), Some(fixture.path().join("cache")), cx);
+    });
+    let settle = |cx: &mut TestAppContext| {
+        for _ in 0..60 {
+            cx.run_until_parked();
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(100));
+        }
+    };
+    settle(cx);
+    cx.update(|cx| {
+        let readers = harness::reader_snapshots(cx);
+        assert_eq!(readers.len(), 1);
+        assert!(readers[0].document_ready, "the note is shown");
+        assert_eq!(readers[0].current_rel, "second.md");
+        assert_eq!(readers[0].link_notice, None, "no notice per file");
+        let window = cx.windows()[0].downcast::<Root>().unwrap();
+        let notices = window.update(cx, |_, window, cx| window.notifications(cx).len());
+        assert_eq!(notices.unwrap(), 1);
+    });
+    let after = (snapshot(&state), snapshot(&root));
+    assert_eq!(after, before, "saved state or notes changed");
+
+    disk.free();
+    cx.update(|cx| {
+        okilum_shell_kit::reader_ui_state::set_shortcut_toast(true, cx);
+        okilum_shell_kit::reader_ui_state::flush(cx);
+    });
+    settle(cx);
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(state.join("reader-ui.json")).unwrap()).unwrap();
+    assert_eq!(saved["toolbar_labels"], true);
+    assert_eq!(saved["shortcut_toast"], true);
+}

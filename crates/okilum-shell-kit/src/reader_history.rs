@@ -753,13 +753,28 @@ impl ReadingHistory {
             Err(error) if error.is::<InvalidHistory>() => {}
             Err(error) => return Err(error),
         }
-        let _lock = Self::lock(directory, std::iter::once(root))?;
+        // A disk that refuses the lock or the rename leaves the invalid file as
+        // it is; the vault still opens, without its last document (#4232).
+        let unsaved = |error: anyhow::Error| {
+            if crate::storage_failure::report(&error) {
+                diagnostic_error!("Invalid reading history stays in place: {error:#}");
+                return Ok((None, None));
+            }
+            Err(error)
+        };
+        let _lock = match Self::lock(directory, std::iter::once(root)) {
+            Ok(lock) => lock,
+            Err(error) => return unsaved(error),
+        };
         match Self::last_document(directory, root) {
             Ok(document) => Ok((document, None)),
             Err(error) if error.is::<InvalidHistory>() => {
                 let name = format!("update-session.invalid-{}.json", uuid::Uuid::new_v4());
-                fs::rename(directory.join(FILE), directory.join(&name))
-                    .context("Cannot set aside invalid reading history")?;
+                if let Err(error) = fs::rename(directory.join(FILE), directory.join(&name))
+                    .context("Cannot set aside invalid reading history")
+                {
+                    return unsaved(error);
+                }
                 // The rename has already preserved the file. A directory-sync
                 // failure must not turn successful recovery into a failed open.
                 #[cfg(unix)]

@@ -105,6 +105,17 @@ pub fn open_lock(directory: &Path) -> anyhow::Result<std::fs::File> {
     Ok(options.open(directory.join("reader-instance.lock"))?)
 }
 
+const ENDPOINT_RETRY: Duration = Duration::from_secs(2);
+
+/// Windows byte-range locks prohibit other processes from reading the locked
+/// file, so the endpoint is published separately, and atomically.
+fn publish_endpoint(directory: &Path, descriptor: &[u8]) -> anyhow::Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    file.write_all(descriptor)?;
+    file.persist(directory.join("reader-instance.json"))?;
+    Ok(())
+}
+
 pub fn connect_reserved(
     directory: PathBuf,
     intent: LaunchIntent,
@@ -137,13 +148,26 @@ pub fn connect_reserved(
                 pid: std::process::id(),
                 nonce: uuid::Uuid::new_v4().to_string(),
             };
-            // Windows byte-range locks prohibit other processes from reading
-            // the locked file. Publish the endpoint separately and atomically.
-            let mut descriptor = tempfile::NamedTempFile::new_in(&directory)?;
-            serde_json::to_writer(&mut descriptor, &endpoint)?;
-            descriptor.flush()?;
-            descriptor.persist(directory.join("reader-instance.json"))?;
+            let descriptor = serde_json::to_vec(&endpoint)?;
             let (send, receive) = async_channel::unbounded();
+            // The lock above is the instance check. The endpoint only lets a
+            // later launch hand over its request, so a disk that refuses it does
+            // not stop this one (#4232); it is published once writing works.
+            if let Err(error) = publish_endpoint(&directory, &descriptor) {
+                okilum_shell_kit::storage_failure::report(&error);
+                diagnostic_error!("Cannot publish the Reader endpoint: {error:#}");
+                let requests = send.clone();
+                std::thread::Builder::new()
+                    .name("reader-endpoint-retry".into())
+                    .spawn(move || {
+                        while !requests.is_closed() {
+                            std::thread::sleep(ENDPOINT_RETRY);
+                            if publish_endpoint(&directory, &descriptor).is_ok() {
+                                break;
+                            }
+                        }
+                    })?;
+            }
             std::thread::Builder::new()
                 .name("reader-open-intents".into())
                 .spawn(move || {

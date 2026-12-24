@@ -44,6 +44,9 @@ pub mod draft_shortcut_store;
 pub mod draft_shortcut_uninstall;
 // #3756: long-lived children start outside the Windows install folder.
 pub mod child_dir;
+// #4232: a kernel-enforced full disk for tests.
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod full_disk;
 // #3563: Linux cold-start GPU pipeline warm-up helper.
 #[cfg(target_os = "linux")]
 pub mod gpu_warmup;
@@ -93,6 +96,8 @@ pub mod running_clock;
 pub mod shortcut_toast;
 // #3563: startup work that waits for the first window or its first frame.
 pub mod startup_deferral;
+// #4232: the window for a start that is refused, and the unsaved-state notice.
+pub mod startup_failure;
 // `okilum t3-sign-in`: headless T3 MCP token renewal into the macOS keychain.
 pub mod t3_sign_in_cli;
 #[cfg(windows)]

@@ -353,10 +353,7 @@ impl State {
             next.all_files = previous.all_files;
             next.all_files_at = previous.all_files_at;
         }
-        std::fs::write(&temporary, serde_json::to_vec(&next)?)?;
-        std::fs::rename(&temporary, path).inspect_err(|_| {
-            let _ = std::fs::remove_file(&temporary);
-        })?;
+        crate::storage_failure::replace_file(&temporary, path, &serde_json::to_vec(&next)?)?;
         Ok(())
     }
 

@@ -39,8 +39,48 @@ impl Run {
     pub fn begin(directory: &Path) -> Result<Self> {
         let directory = directory.join("reader-runs");
         fs::create_dir_all(&directory)?;
+        let stale = Self::stale(&directory)?;
+        let marker = directory.join(format!("{}.active", uuid::Uuid::new_v4()));
+        #[cfg(unix)]
+        let lock = {
+            let pending = marker.with_extension("pending");
+            let lock = File::create_new(&pending)?;
+            (|| -> Result<()> {
+                rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
+                lock.sync_all()?;
+                fs::rename(&pending, &marker)?;
+                File::open(&directory)?.sync_all()?;
+                Ok(())
+            })()
+            .inspect_err(|_| {
+                // An unlocked marker left here would read as a crash.
+                let _ = fs::remove_file(&pending);
+                let _ = fs::remove_file(&marker);
+            })?;
+            lock
+        };
+        #[cfg(windows)]
+        let lock = {
+            // Creation and sharing exclusion happen in the same native open.
+            let lock = marker_options().create_new(true).open(&marker)?;
+            lock.sync_all()?;
+            lock
+        };
+        Ok(Self {
+            marker,
+            stale,
+            _lock: lock,
+        })
+    }
+
+    /// Markers of launches that ended without `clean`. Reads only.
+    fn stale(directory: &Path) -> Result<Vec<PathBuf>> {
         let mut stale = Vec::new();
-        for entry in fs::read_dir(&directory)? {
+        let entries = match fs::read_dir(directory) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(stale),
+            entries => entries?,
+        };
+        for entry in entries {
             let path = entry?.path();
             if path.extension().is_none_or(|ext| ext != "active") {
                 continue;
@@ -64,29 +104,7 @@ impl Run {
                 }
             }
         }
-        let marker = directory.join(format!("{}.active", uuid::Uuid::new_v4()));
-        #[cfg(unix)]
-        let lock = {
-            let pending = marker.with_extension("pending");
-            let lock = File::create_new(&pending)?;
-            rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
-            lock.sync_all()?;
-            fs::rename(pending, &marker)?;
-            File::open(&directory)?.sync_all()?;
-            lock
-        };
-        #[cfg(windows)]
-        let lock = {
-            // Creation and sharing exclusion happen in the same native open.
-            let lock = marker_options().create_new(true).open(&marker)?;
-            lock.sync_all()?;
-            lock
-        };
-        Ok(Self {
-            marker,
-            stale,
-            _lock: lock,
-        })
+        Ok(stale)
     }
 
     /// Test seam: the open marker that holds the launch lock.
@@ -144,11 +162,41 @@ impl Prepared {
                     runs.push(run);
                 }
                 Err(error) => {
-                    recovering = true;
+                    // A disk that refuses the new marker is no evidence of a
+                    // crash: safe startup would reset the layout and save that
+                    // once space is freed (#4232). Old markers still count.
+                    let unwritable = okilum_shell_kit::storage_failure::report(&error);
+                    recovering |= !unwritable
+                        || Run::stale(&directory.join("reader-runs"))
+                            .map_or(true, |stale| !stale.is_empty());
                     diagnostic_error!("Cannot record Reader launch: {error}");
                 }
             }
         }
         Self { runs, recovering }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn a_refused_marker_is_not_a_crash_but_older_evidence_is() {
+        let state = tempfile::tempdir().unwrap();
+        let runs = state.path().join("reader-runs");
+        fs::create_dir(&runs).unwrap();
+        let begin_refused = || {
+            fs::set_permissions(&runs, fs::Permissions::from_mode(0o555)).unwrap();
+            let prepared = Prepared::begin(state.path(), None);
+            fs::set_permissions(&runs, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(prepared.runs.is_empty(), "control: the marker is refused");
+            prepared.recovering
+        };
+        assert!(!begin_refused());
+        // Dropped without `clean`: the earlier launch crashed.
+        drop(Run::begin(state.path()).unwrap());
+        assert!(begin_refused());
     }
 }
