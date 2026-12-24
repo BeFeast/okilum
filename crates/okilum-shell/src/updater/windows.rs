@@ -160,7 +160,7 @@ fn restart_verified(cx: &mut gpui::App) {
                         "accepted",
                         "Velopack armed after editor protection and state persistence",
                     );
-                    okilum_shell_platform::reader_instance::quit_for_update(cx);
+                    cx.quit();
                 }
             }
             Ok(())

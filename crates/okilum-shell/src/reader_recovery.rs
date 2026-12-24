@@ -67,7 +67,7 @@ fn install_termination(cx: &mut App) {
             if requested.load(std::sync::atomic::Ordering::SeqCst) {
                 // Use the same native quit path as the application/OS menu. Its
                 // on_app_quit observers flush editors and window preferences.
-                cx.update(crate::reader_instance::quit);
+                cx.update(|cx| cx.quit());
                 break;
             }
         }

@@ -1162,27 +1162,25 @@ pub fn run() {
     }
 
     let instance_phase = diagnostics.phase("instance_connect");
-    let (instance_lock, instance_requests) =
-        if opts.brain_endpoint.is_none() && !opts.managed_workspace {
-            #[cfg(windows)]
-            let connection = reader_instance::connect_reserved(&opts, startup_reservation);
-            #[cfg(not(windows))]
-            let connection = reader_instance::connect(&opts);
-            match connection {
-                Ok(reader_instance::Instance::Forwarded) => return,
-                Ok(reader_instance::Instance::Primary(lock, requests)) => {
-                    let requests = (lock.admission(), requests);
-                    (Some(lock), Some(requests))
-                }
-                Err(error) => {
-                    diagnostic_error!("Cannot start Reader: {error:#}");
-                    okilum_shell_platform::startup_failure::show(&error);
-                    std::process::exit(1);
-                }
+    let (instance_lock, instance_requests) = if opts.brain_endpoint.is_none()
+        && !opts.managed_workspace
+    {
+        #[cfg(windows)]
+        let connection = reader_instance::connect_reserved(&opts, startup_reservation);
+        #[cfg(not(windows))]
+        let connection = reader_instance::connect(&opts);
+        match connection {
+            Ok(reader_instance::Instance::Forwarded) => return,
+            Ok(reader_instance::Instance::Primary(lock, requests)) => (Some(lock), Some(requests)),
+            Err(error) => {
+                diagnostic_error!("Cannot start Reader: {error:#}");
+                okilum_shell_platform::startup_failure::show(&error);
+                std::process::exit(1);
             }
-        } else {
-            (None, None)
-        };
+        }
+    } else {
+        (None, None)
+    };
     drop(instance_phase);
     let _instance_lock = instance_lock;
     // A helper process compiles GPUI's pipelines into Mesa's shader cache
@@ -1570,8 +1568,8 @@ pub fn run() {
         bind_keys(cx);
         reader_open::install(cx);
         reader_open::receive_events(open_rx, cx);
-        if let Some((admission, requests)) = instance_requests {
-            reader_instance::serve(admission, requests, cx, reader_instance::open);
+        if let Some(requests) = instance_requests {
+            reader_instance::receive(requests, cx);
         }
         #[cfg(all(unix, feature = "brain"))]
         {

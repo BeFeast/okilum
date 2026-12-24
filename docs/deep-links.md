@@ -131,28 +131,6 @@ rendered link is rewritten to the `v/` form.
   the `Request` gains `link: Option<String>`. The running instance resolves
   it, so a click with Okilum already running never starts a second app.
 
-### While Okilum quits (#4255)
-
-- The running instance answers "OK" only once its UI thread has taken the
-  request. A UI thread that is blocked by a save takes nothing, and after a quit
-  has begun every request is refused. While a quit can still be cancelled or
-  stopped by a failed save, a request is neither lost nor refused for good: its
-  sender asks again and the window that stays opens it.
-- The new process asks again every 50 ms and tries the instance lock each time,
-  for at most 30 s. Once the old process has gone it starts normally with its own
-  link. After 30 s it shows the start-refused window, which says that nothing was
-  opened. An ordinary start takes the lock at once and waits for nothing.
-- All tries of one launch carry the same `id`, so a retry after a lost answer
-  opens nothing twice.
-- During an update restart the waiting process must not own the lock: the new
-  version would hand over to it, and the AppImage helper would take that exit for
-  a failed update and restore the old version. The old version therefore writes
-  `reader-update-restart` to the state directory before it quits. A process that
-  waited then leaves its request in `reader-handover/` and ends; the version that
-  the helper starts opens it. Requests older than ten minutes are dropped.
-- A running version from before this change still answers "OK" while it quits, and
-  such a link is lost as before.
-
 ## Web form
 
 `https://okilum.app/open#<address>` (the same under `inbox.okilum.app`), e.g.

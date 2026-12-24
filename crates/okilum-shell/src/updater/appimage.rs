@@ -389,7 +389,7 @@ fn restart_verified(cx: &mut gpui::App) {
             "accepted",
             "AppImage armed after editor protection and state persistence",
         );
-        okilum_shell_platform::reader_instance::quit_for_update(cx);
+        cx.quit();
         Ok(())
     })();
     if let Err(error) = result {
