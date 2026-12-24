@@ -5,6 +5,7 @@
 //! the backing `EditorState` (`Rope` + `selected_range`) so file save, outline,
 //! find, spelling, recovery, and Edit↔Source mode switches stay exact.
 use crate::editor_ext::EditorSourceExt as _;
+use crate::line_hits::LineHits;
 use crate::projection::{
     line_hang, line_indent, line_scale, ActiveSource, BlockPressSlot, BlockRenderer, ConcealBias,
     MarkerClick, MarkerKind, ProjectedByte, ProjectionBlock, ProjectionDecorations,
@@ -1065,6 +1066,19 @@ fn prev_word_boundary(text: &str, offset: usize) -> usize {
     boundary
 }
 
+/// Whether the text of `chunks` holds a CRLF, also one split between chunks.
+/// Reads the note in place: Enter must not copy it (#3564).
+fn has_crlf<'a>(chunks: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut after_cr = false;
+    chunks.into_iter().any(|chunk| {
+        let split = after_cr && chunk.starts_with('\n');
+        if !chunk.is_empty() {
+            after_cr = chunk.ends_with('\r');
+        }
+        split || chunk.contains("\r\n")
+    })
+}
+
 fn clip_to_line(range: &Range<usize>, line_start: usize, line_end: usize) -> Option<Range<usize>> {
     let s = range.start.max(line_start);
     let e = range.end.min(line_end);
@@ -1209,6 +1223,34 @@ fn build_display_items(
             }
         }
 
+        // Each line looks only at the ranges that touch it (#3564).
+        let mut next_start = 0usize;
+        let line_starts: Vec<usize> = lines
+            .iter()
+            .map(|line| {
+                let start = next_start;
+                next_start += line.len() + 1;
+                start
+            })
+            .collect();
+        let projected = |ranges: &[Range<ProjectedByte>]| {
+            LineHits::new(&line_starts, ranges.iter().map(|r| r.start.0..r.end.0))
+        };
+        let style_hits = LineHits::new(
+            &line_starts,
+            styles.iter().map(|s| s.range.start.0..s.range.end.0),
+        );
+        let mark_hits = LineHits::new(&line_starts, formatting_marks.iter().map(|m| m.0.clone()));
+        let overlay_hits = LineHits::new(&line_starts, overlay_defs.iter().map(|o| o.0.clone()));
+        let spelling_hits = LineHits::new(&line_starts, projected_spelling.iter().cloned());
+        let decoration_hits = decorations.map(|deco| {
+            (
+                projected(&deco.tags),
+                projected(&deco.links),
+                projected(&deco.checked_tasks),
+            )
+        });
+
         let mut items = Vec::new();
         let mut line_start = 0usize;
         let mut block_idx = 0usize;
@@ -1301,7 +1343,7 @@ fn build_display_items(
                 let mut paragraph = Paragraph::default();
                 let mut markers = Vec::new();
                 let mut pos = 0usize;
-                for style in styles {
+                for style in style_hits.on(ix).map(|at| &styles[at]) {
                     let s_start = style.range.start.0.max(line_start);
                     let s_end = style.range.end.0.min(line_end);
                     if s_start >= s_end {
@@ -1360,7 +1402,7 @@ fn build_display_items(
                 }
 
                 // Apply FormattingMark colors after style colors so syntax marks win.
-                for (range, color) in &formatting_marks {
+                for (range, color) in mark_hits.on(ix).map(|at| &formatting_marks[at]) {
                     if let Some(rel) = clip_to_line(range, line_start, line_end) {
                         markers.push((rel, opaque_over(background_color, *color)));
                     }
@@ -1368,7 +1410,7 @@ fn build_display_items(
 
                 let mut line_overlays = Vec::new();
                 let mut has_quote = false;
-                for (range, src_range, kind) in &overlay_defs {
+                for (range, src_range, kind) in overlay_hits.on(ix).map(|at| &overlay_defs[at]) {
                     if let Some(rel) = clip_to_line(range, line_start, line_end) {
                         let is_quote = matches!(kind, MarkerKind::Quote { .. });
                         if is_quote {
@@ -1391,21 +1433,22 @@ fn build_display_items(
                 let mut tag_ranges = Vec::new();
                 let mut link_ranges = Vec::new();
                 let mut heading_rule = false;
-                if let Some(deco) = decorations {
-                    for r in &deco.tags {
+                if let (Some(deco), Some((tags, links, checked))) = (decorations, &decoration_hits)
+                {
+                    for r in tags.on(ix).map(|at| &deco.tags[at]) {
                         if let Some(rel) = clip_to_line(&(r.start.0..r.end.0), line_start, line_end)
                         {
                             tag_ranges.push(rel);
                         }
                     }
-                    for r in &deco.links {
+                    for r in links.on(ix).map(|at| &deco.links[at]) {
                         if let Some(rel) = clip_to_line(&(r.start.0..r.end.0), line_start, line_end)
                         {
                             link_ranges.push(rel);
                         }
                     }
                     if let Some(task_box) = deco.slots.task_box {
-                        for r in &deco.checked_tasks {
+                        for r in checked.on(ix).map(|at| &deco.checked_tasks[at]) {
                             if let Some(rel) =
                                 clip_to_line(&(r.start.0..r.end.0), line_start, line_end)
                             {
@@ -1418,7 +1461,7 @@ fn build_display_items(
                 }
 
                 let mut line_spelling = Vec::new();
-                for r in &projected_spelling {
+                for r in spelling_hits.on(ix).map(|at| &projected_spelling[at]) {
                     if let Some(rel) = clip_to_line(r, line_start, line_end) {
                         line_spelling.push(rel);
                     }
@@ -2867,8 +2910,8 @@ impl Render for LivePreviewHost {
             }))
             .on_action(cx.listener(|this, _: &Enter, window, cx| {
                 let sel = this.input.read(cx).selected_range();
-                let text = this.input.read(cx).value().to_string();
-                let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+                let crlf = has_crlf(this.input.read(cx).text().chunks());
+                let nl = if crlf { "\r\n" } else { "\n" };
                 this.apply_edit(sel, nl, false, window, cx);
             }))
             .on_action(
@@ -3014,3 +3057,7 @@ mod bold_gradient_tests {
         assert!(plain.is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "live_preview_host/display_item_tests.rs"]
+mod display_item_tests;
