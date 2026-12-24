@@ -89,7 +89,7 @@ impl Navigation {
         if let Some(wish) = self.wish(page, shown, cx) {
             return wish.place;
         }
-        let top = |text: &Entity<_>| text.read(cx).list_state().logical_scroll_top();
+        let top = |text: &Entity<TextViewState>| text.read(cx).list_state().logical_scroll_top();
         page.and_then(|page| page.place(top(&page.text)))
             .unwrap_or_else(|| top(note).into())
     }
