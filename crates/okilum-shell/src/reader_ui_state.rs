@@ -595,7 +595,7 @@ impl Reader {
             note: self.selected_file().to_owned(),
             history,
             history_index: self.pane.navigation.history_ix,
-            position: position.into(),
+            position: position,
             // An automatic Edit is the Settings default, not this session's
             // choice: relaunch applies the setting again, never as a choice
             // that would carry to text, data or code files (#2817).
