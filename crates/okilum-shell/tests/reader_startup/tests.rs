@@ -1081,11 +1081,31 @@ fn issue4148_note_opened_after_a_cold_dashboard_link_wins(cx: &mut TestAppContex
 #[cfg(target_os = "linux")]
 #[gpui::test]
 fn issue4232_a_full_disk_still_opens_the_vault_and_keeps_saved_state(cx: &mut TestAppContext) {
+    full_disk_start(
+        "reader_startup::tests::issue4232_a_full_disk_still_opens_the_vault_and_keeps_saved_state",
+        true,
+        cx,
+    );
+}
+
+/// A vault this account never opened has no local writer scope, and creating
+/// one needs space. That check is not skipped: the note is shown, and the
+/// status line says why the vault did not load, beside Retry.
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn issue4232_a_vault_without_a_writer_scope_says_why_it_did_not_load(cx: &mut TestAppContext) {
+    full_disk_start(
+        "reader_startup::tests::issue4232_a_vault_without_a_writer_scope_says_why_it_did_not_load",
+        false,
+        cx,
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn full_disk_start(test: &str, known_vault: bool, cx: &mut TestAppContext) {
     use gpui_component::{Root, WindowExt as _};
     use okilum_shell_platform::full_disk::{directory, in_child, snapshot, FullDisk};
-    if !in_child(
-        "reader_startup::tests::issue4232_a_full_disk_still_opens_the_vault_and_keeps_saved_state",
-    ) {
+    if !in_child(test) {
         return;
     }
     let fixture = directory();
@@ -1110,6 +1130,10 @@ fn issue4232_a_full_disk_still_opens_the_vault_and_keeps_saved_state(cx: &mut Te
     )
     .unwrap();
     ReadingHistory::record_usable_document(&state, &root, "first.md").unwrap();
+    if known_vault {
+        // Any earlier open of the vault registered its scope.
+        okilum_write_authority::Authority::for_root(&root).unwrap();
+    }
     let before = (snapshot(&state), snapshot(&root));
 
     let disk = FullDisk::fill();
@@ -1135,6 +1159,13 @@ fn issue4232_a_full_disk_still_opens_the_vault_and_keeps_saved_state(cx: &mut Te
         assert!(readers[0].document_ready, "the note is shown");
         assert_eq!(readers[0].current_rel, "second.md");
         assert_eq!(readers[0].link_notice, None, "no notice per file");
+        let phase = readers[0].load_phase.as_deref().expect("the load ended");
+        if known_vault {
+            assert_eq!(phase, "Ready");
+            assert!(readers[0].inventory_scanned, "the whole vault is listed");
+        } else {
+            assert!(phase.contains("local writer scope"), "{phase}");
+        }
         let window = cx.windows()[0].downcast::<Root>().unwrap();
         let notices = window.update(cx, |_, window, cx| window.notifications(cx).len());
         assert_eq!(notices.unwrap(), 1);
