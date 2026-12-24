@@ -54,7 +54,7 @@ pub fn read_active_build(image: &Path) -> Result<Option<u64>> {
         metadata.is_file()
             && metadata.nlink() == 1
             && metadata.uid() == unsafe { libc::geteuid() }
-            && metadata.mode() & 0o777 == 0o600,
+            && metadata.mode() & 0o7777 == 0o600,
         "Refusing unsafe unpacked active record: {}",
         path.display()
     );
@@ -809,15 +809,14 @@ finish_restore_sh() {
     # Two well-formed receipts can name different builds. Then only a record
     # bound to the restored file counts; without one the build is unknown, and
     # the AppImage itself starts. The Rust twin is `restored_build`.
-    unknown_build=
-    if receipts_disagree_sh "$1" &&
-        ! record_build_sh "$1/previous-build-record" "$(file_identity_sh "$target")"; then
-        clear_incoming_build_record_sh "$target"
-        bound_build_sh || unknown_build=1
-    else
+    if record_build_sh "$1/previous-build-record" "$(file_identity_sh "$target")"; then
         restore_previous_build_record_sh "$1" "$target" || :
+    else
+        clear_incoming_build_record_sh "$target"
     fi
-    if test -n "$unknown_build"; then
+    unknown_build=
+    if receipts_disagree_sh "$1" && ! bound_build_sh; then
+        unknown_build=1
         drop_active_sh || _fr_failed=1
     else
         restore_active_sh "$1" || _fr_failed=1
@@ -925,7 +924,7 @@ pub(crate) fn activate_from_stage(image: &Path, stage: &Path, build: u64) -> Res
 
 /// The build a stage installs.
 pub(crate) fn stage_build(stage: &Path) -> Option<u64> {
-    crate::recovery::receipt_build(stage, "expected-build")
+    crate::recovery::receipt_build(stage, "expected-build", false)
 }
 
 /// The build of `stage` has confirmed: select it. If that cannot be written,
@@ -988,7 +987,7 @@ pub(crate) fn record_previous_unpacked_build(stage: &Path, build: u64) -> Result
 }
 
 pub(crate) fn read_previous_unpacked_build(stage: &Path) -> Option<u64> {
-    crate::recovery::receipt_build(stage, STAGE_PREVIOUS_BUILD_FILE)
+    crate::recovery::receipt_build(stage, STAGE_PREVIOUS_BUILD_FILE, true)
 }
 
 fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {

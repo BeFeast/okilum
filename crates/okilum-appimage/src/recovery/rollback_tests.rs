@@ -428,7 +428,11 @@ impl Install {
             if child.try_wait().unwrap().is_some() {
                 return false;
             }
-            assert!(Instant::now() < deadline, "stuck: {}", self.trace());
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("stuck: {}", self.trace());
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -1086,6 +1090,54 @@ fn an_automatic_rollback_ignores_a_malformed_previous_build() {
     }
 }
 
+const BAD_IDENTITY: &str = "124 bad mtime nsec inode";
+
+/// A record whose identity is not made of numbers counts as absent as well, and
+/// it does not replace the record that the installation has.
+#[test]
+fn an_automatic_rollback_ignores_a_record_with_a_malformed_identity() {
+    for how in [How::Rust, How::Launcher] {
+        for recorded in [true, false] {
+            let context = format!("{how:?}, recorded {recorded}");
+            let install = Install::new(RECORDED);
+            let stage = install.swapped(OLD);
+            copy(&format!("tree-{NEW}/.okilum-tree"), &install.tree(NEW));
+            fs::write(stage.join("previous-build-record"), BAD_IDENTITY).unwrap();
+            if !recorded {
+                fs::remove_file(install.data(".appimage-build")).unwrap();
+            }
+            let ran = install.start(how, &[], &NONE).unwrap();
+            assert_eq!(ran, ["unpacked-123"], "{context}");
+            if recorded {
+                let committed = crate::installation::committed_build(&install.image);
+                assert_eq!(committed, Some(OLD), "{context}");
+            }
+            install.assert_starts(OLD, &NONE, &context);
+        }
+    }
+}
+
+/// Reading a FIFO would block the start for ever; [`Install::finish`] limits it.
+#[test]
+fn an_automatic_rollback_does_not_read_a_receipt_that_is_no_regular_file() {
+    let mut cases = Vec::new();
+    for how in [How::Rust, How::Launcher] {
+        for name in ["previous-build", "previous-build-record"] {
+            cases.push((how, name));
+        }
+    }
+    each(&cases, |&(how, name)| {
+        let install = Install::new(RECORDED);
+        let receipt = install.swapped(OLD).join(name);
+        fs::remove_file(&receipt).unwrap();
+        let made = Command::new("mkfifo").arg(&receipt).status().unwrap();
+        assert!(made.success());
+        let ran = install.start(how, &[], &NONE).unwrap();
+        assert_eq!(ran, ["unpacked-123"], "{how:?}, {name}");
+        install.assert_starts(OLD, &NONE, name);
+    });
+}
+
 /// Two well-formed receipts name different builds. The record counts if it is
 /// bound to the restored file; a record that the installation already has stays;
 /// without either no build is known and the AppImage itself starts.
@@ -1155,6 +1207,7 @@ fn a_manual_restore_ignores_the_same_receipts_in_shell_and_rust() {
         for case in [
             "malformed",
             "malformed record",
+            "malformed identity",
             "linked receipt",
             "readable receipt",
             "linked record",
@@ -1172,6 +1225,9 @@ fn a_manual_restore_ignores_the_same_receipts_in_shell_and_rust() {
                     let receipt = stage.join("previous-build");
                     fs::write(&receipt, "124").unwrap();
                     fs::set_permissions(&receipt, fs::Permissions::from_mode(0o644)).unwrap();
+                }
+                "malformed identity" => {
+                    fs::write(stage.join("previous-build-record"), BAD_IDENTITY).unwrap()
                 }
                 "linked receipt" => {
                     fs::write(&elsewhere, "124").unwrap();

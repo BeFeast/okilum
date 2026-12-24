@@ -172,7 +172,7 @@ is_build_sh() {
     is_uint "$1" && test "${#1}" -le 19
 }
 # Prints the build that receipt $2 of stage $1 names: one number, or in
-# previous-build-record a build and the four fields of a file identity.
+# previous-build-record a build and the four numbers of a file identity.
 # Anything else is malformed and counts as absent, and so does a file that is
 # not ours alone. The Rust twin is `receipt_build`.
 receipt_build_sh() (
@@ -181,12 +181,13 @@ receipt_build_sh() (
         expected-build) is_owned_regular_file "$1/$2" || exit 1 ;;
         *) is_owned_regular_0600 "$1/$2" || exit 1 ;;
     esac
-    _rb_fields=1
-    test "$2" != previous-build-record || _rb_fields=5
+    _rb_name=$2
     _rb_text=$(cat -- "$1/$2" 2>/dev/null) || exit 1
     set -f
     set -- $_rb_text
-    test "$#" -eq "$_rb_fields" && is_build_sh "$1" && test "$1" != 0 || exit 1
+    test "$_rb_name" = previous-build-record || set -- "$@" 0 0 0 0
+    test "$#" -eq 5 && is_build_sh "$1" && test "$1" != 0 &&
+        is_uint "$2" && is_uint "${3#-}" && is_uint "$4" && is_uint "$5" || exit 1
     printf '%s\n' "$1"
 )
 read_apply_state_sh() {
@@ -1452,40 +1453,43 @@ fn restored_build(target: &Path, stage: &Path) -> Option<u64> {
     if receipts_disagree(stage) {
         return crate::installation::bound_build(&stage.join("previous-build-record"), target);
     }
-    parse_receipt(stage, "previous-build").or_else(|| parse_receipt(stage, "previous-build-record"))
+    let [number, record] = previous_builds(stage, false);
+    number.or(record)
 }
 
 /// Both receipts of the previous build are well-formed and name different builds.
 pub(crate) fn receipts_disagree(stage: &Path) -> bool {
-    parse_receipt(stage, "previous-build")
-        .zip(parse_receipt(stage, "previous-build-record"))
-        .is_some_and(|(number, record)| number != record)
+    matches!(previous_builds(stage, false), [Some(number), Some(record)] if number != record)
+}
+
+fn previous_builds(stage: &Path, private: bool) -> [Option<u64>; 2] {
+    ["previous-build", "previous-build-record"].map(|name| receipt_build(stage, name, private))
 }
 
 /// The build that a receipt of `stage` names: one number, or in
-/// `previous-build-record` a build and the four fields of a file identity.
-/// Anything else is malformed and counts as absent.
-fn parse_receipt(stage: &Path, name: &str) -> Option<u64> {
-    let text = fs::read_to_string(stage.join(name)).ok()?;
-    let fields: Vec<&str> = text
-        .split([' ', '\t', '\n'])
-        .filter(|field| !field.is_empty())
-        .collect();
-    let record = name == "previous-build-record";
-    (fields.len() == if record { 5 } else { 1 }).then_some(())?;
-    crate::installation::parse_build(fields[0]).filter(|build| *build > 0)
-}
-
-/// [`parse_receipt`] of a file that is ours alone, under the conditions of its
-/// shell twin `receipt_build_sh`.
-pub(crate) fn receipt_build(stage: &Path, name: &str) -> Option<u64> {
-    let meta = fs::symlink_metadata(stage.join(name)).ok()?;
-    let own = meta.is_file()
-        && meta.nlink() == 1
-        && meta.uid() == unsafe { libc::geteuid() }
-        // okilum-beta-deliver writes this one without mode 0600.
-        && (name == "expected-build" || meta.mode() & 0o7777 == 0o600);
-    own.then(|| parse_receipt(stage, name))?
+/// `previous-build-record` a build and the four numbers of a file identity.
+/// Anything else is malformed and counts as absent, and so does a file that is
+/// not ours alone; `private` also asks for mode 0600. The shell twin is
+/// `receipt_build_sh`.
+pub(crate) fn receipt_build(stage: &Path, name: &str, private: bool) -> Option<u64> {
+    let path = stage.join(name);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    let own = meta.is_file() && meta.nlink() == 1 && meta.uid() == unsafe { libc::geteuid() };
+    (own && (!private || meta.mode() & 0o7777 == 0o600)).then_some(())?;
+    let text = fs::read_to_string(path).ok()?;
+    let mut fields: Vec<&str> = text.split([' ', '\t', '\n']).collect();
+    fields.retain(|field| !field.is_empty());
+    if name != "previous-build-record" {
+        fields.extend(["0"; 4]);
+    }
+    let [build, size, mtime, nsec, inode] = fields[..] else {
+        return None;
+    };
+    let mtime = mtime.strip_prefix('-').unwrap_or(mtime);
+    let numbers = [size, mtime, nsec, inode]
+        .iter()
+        .all(|field| !field.is_empty() && field.bytes().all(|b| b.is_ascii_digit()));
+    numbers.then(|| crate::installation::parse_build(build).filter(|build| *build > 0))?
 }
 
 fn read_sha256_file(path: &Path) -> Result<Option<String>> {
@@ -1616,10 +1620,9 @@ fn restore_completed_previous(target: &Path, wait_for_lock: Duration) -> Result<
         ]),
         "Build receipts of the installed AppImage disagree; nothing was changed"
     );
-    let previous_builds =
-        ["previous-build", "previous-build-record"].map(|name| receipt_build(&stage, name));
+    let [number, record] = previous_builds(&stage, true);
     ensure!(
-        _install_lock.is_none() || agree(&previous_builds),
+        _install_lock.is_none() || agree(&[number, record]),
         "Build receipts of the previous AppImage disagree; nothing was changed"
     );
     // The rename below is the whole restore. Before it both files get a bound
@@ -1629,8 +1632,8 @@ fn restore_completed_previous(target: &Path, wait_for_lock: Duration) -> Result<
     let bound = crate::installation::bind_installed(target, stage_build)
         .context("Could not record the installed build before restore")?;
     checkpoint("bound")?;
-    let old_build = previous_builds[0]
-        .or(previous_builds[1])
+    let old_build = number
+        .or(record)
         .or_else(|| crate::unpacked::read_previous_unpacked_build(&stage));
     if let Some(old_build) = old_build {
         crate::installation::note_incoming(target, &previous, old_build)?;
