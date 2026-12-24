@@ -12,8 +12,6 @@ use okilum_shell_kit::reader_open_windows::{keep_recorded_windows, write_modes};
 pub(crate) use okilum_shell_kit::reader_open_windows::{
     load_session_windows, read_recorded_windows, Unknown, Window,
 };
-#[cfg(all(feature = "reader-test-support", not(test)))]
-use std::path::Path;
 
 /// A window as it is saved, with its single-file mode.
 type Recorded = (Window, bool);
@@ -298,25 +296,5 @@ fn open_windows(cx: &App) -> Vec<(gpui::AnyWindowHandle, Recorded)> {
     roots
         .into_iter()
         .map(|(_, window, recorded)| (window, recorded))
-        .collect()
-}
-
-/// The vault roots to reopen, in order; empty when none were recorded or the
-/// file cannot be read, so startup falls back to the last vault.
-#[cfg(all(feature = "reader-test-support", not(test)))]
-pub(crate) fn load(directory: &Path) -> Vec<PathBuf> {
-    load_windows(directory)
-        .into_iter()
-        .map(|(root, _)| root)
-        .collect()
-}
-
-/// The windows to reopen, each with the note it showed. A note that is not
-/// a plain relative path is dropped, and the window opens as its vault would.
-#[cfg(all(feature = "reader-test-support", not(test)))]
-pub(crate) fn load_windows(directory: &Path) -> Vec<Window> {
-    load_session_windows(directory)
-        .into_iter()
-        .map(|(window, _)| window)
         .collect()
 }

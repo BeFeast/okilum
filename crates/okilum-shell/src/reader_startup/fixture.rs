@@ -51,6 +51,20 @@ pub fn cancel_loading(root: &Path, cx: &mut App) {
     reader.unwrap().update(cx, |r, cx| r.cancel_loading(cx));
 }
 
+/// Retry in the progress line of the window that failed to load `root`.
+pub fn retry_loading(root: &Path, cx: &mut App) {
+    let mut readers = reader_open::readers(cx).into_iter();
+    let reader = readers.find(|reader| reader.read(cx).vault_root == root);
+    let (reader, window) = reader
+        .map(|r| (r.clone(), r.read(cx).reader_window))
+        .unwrap();
+    window
+        .update(cx, |_, window, cx| {
+            reader.update(cx, |r, cx| r.retry_loading(window, cx))
+        })
+        .unwrap();
+}
+
 /// Any event that saves the open windows.
 pub fn record_open_windows(cx: &mut App) {
     crate::reader_open_windows::record_soon(cx);

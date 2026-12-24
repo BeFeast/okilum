@@ -806,19 +806,15 @@ pub mod reader_ui_state {
 
 pub mod reader_open_windows {
     use gpui::App;
-    pub use okilum_shell_kit::reader_open_windows::{load_session_windows, Window};
-    use std::path::{Path, PathBuf};
+    pub use okilum_shell_kit::reader_open_windows::{
+        load, load_session_windows, load_windows, Window,
+    };
+    use std::path::PathBuf;
     pub fn install(directory: PathBuf, cx: &mut App) {
         crate::reader_open_windows::install(directory, cx);
     }
     pub fn quit(cx: &mut App) {
         crate::reader_open_windows::quit(cx);
-    }
-    pub fn load(directory: &Path) -> Vec<PathBuf> {
-        crate::reader_open_windows::load(directory)
-    }
-    pub fn load_windows(directory: &Path) -> Vec<Window> {
-        crate::reader_open_windows::load_windows(directory)
     }
 }
 

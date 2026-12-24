@@ -44,6 +44,8 @@ pub(crate) struct Loading {
     #[cfg(any(target_os = "macos", test))]
     pub cloud_download: Option<reader_icloud::Batch>,
     pub generation: u64,
+    /// Retry repeats this load; it is not a new navigation (#4278).
+    pub retrying: bool,
     pub cancellation: Cancellation,
     pub phase: String,
     pub active: bool,
@@ -3064,8 +3066,11 @@ impl Reader {
         if let Some(load) = &self.loading {
             load.cancellation.cancel();
             // Failed, cancelled or superseded: a later load is not how the
-            // window opened. A published one has already been counted.
-            self.window_opened(None, cx);
+            // window opened, unless it is a Retry of the same one. A published
+            // one has already been counted.
+            if !load.retrying {
+                self.window_opened(None, cx);
+            }
         }
         self.pane.pending_open_document = None;
         let generation = self
@@ -3104,6 +3109,7 @@ impl Reader {
             #[cfg(any(target_os = "macos", test))]
             cloud_download,
             generation,
+            retrying: false,
             cancellation: cancel.clone(),
             phase: "Opening document".into(),
             active: true,
@@ -3801,7 +3807,10 @@ impl Reader {
         if load.published {
             self.refresh_inventory(okilum_core::Changes::default(), window, cx);
         } else {
+            load.retrying = true;
             self.start_loading(opts, window, cx);
+            // A refused start leaves the old load behind.
+            self.loading.as_mut().unwrap().retrying = false;
         }
     }
 
