@@ -819,18 +819,48 @@ impl Staged {
     /// replacing the file. No user command/path is interpolated into shell code.
     #[allow(clippy::zombie_processes)] // Helper deliberately outlives the quitting GUI.
     pub fn arm(self, args: &[std::ffi::OsString]) -> Result<PathBuf> {
+        let log = self.record_transaction()?;
+        let dir = self.directory.path();
+        let mut note = log.try_clone()?;
+        // Keep the flock across shutdown until the helper has finished.
+        use std::os::fd::AsRawFd;
+        let mut command = helper_command(apply_script());
+        command
+            .arg(std::process::id().to_string())
+            .arg(&self.target.path)
+            .arg(dir)
+            .arg(&self.release.sha256)
+            .arg(&self.target.hash)
+            .args(args)
+            .stdout(log.try_clone()?)
+            .stderr(log);
+        let (_helper, outcome) = start_helper(command, self._lock.as_raw_fd(), true)?;
+        if let Some(outcome) = outcome {
+            use std::io::Write;
+            let _ = writeln!(note, "{outcome}");
+            eprintln!("AppImage updater: {outcome}");
+        }
+        let path = self.directory.keep();
+        Ok(path)
+    }
+
+    /// Everything the helper, and any start after it, needs on disk before the
+    /// swap. An error leaves the installed file and its records as they are.
+    fn record_transaction(&self) -> Result<File> {
         self.target.unchanged()?;
         recovery::validate_apply_state_target(&self.target.path)?;
+        installation::require_current_launcher(&self.target.path)
+            .context("Could not refresh the Okilum launcher")?;
         let previous_build = installation::recorded_build_for(&self.target.path);
         // An older external launcher copy must not replace these bytes between
-        // apply and the new process's startup confirmation (#2455).
-        if let Err(error) = installation::note_incoming(
+        // apply and the new process's startup confirmation (#2455). Starts of
+        // the confirmed build rely on this record as well (#4238).
+        installation::note_incoming(
             &self.target.path,
             &self.directory.path().join("new.AppImage"),
             self.release.build,
-        ) {
-            eprintln!("AppImage installation record: {error:#}");
-        }
+        )
+        .context("AppImage installation record")?;
         let dir = self.directory.path();
         ensure!(
             sha(&dir.join("new.AppImage"))? == self.release.sha256,
@@ -856,8 +886,8 @@ impl Staged {
             &dir.join("expected-build"),
             self.release.build.to_string().as_bytes(),
         )?;
-        if let Ok(Some(active)) = unpacked::read_active_build(&self.target.path) {
-            unpacked::record_previous_unpacked_build(dir, active)?;
+        if let Some(build) = unpacked::runnable_build(&self.target.path) {
+            unpacked::record_previous_unpacked_build(dir, build)?;
         }
         File::open(dir)?.sync_all()?;
         File::open(self.target.path.parent().unwrap())?.sync_all()?;
@@ -866,27 +896,7 @@ impl Staged {
             .create_new(true)
             .mode(0o600)
             .open(dir.join("apply.log"))?;
-        let mut note = log.try_clone()?;
-        // Keep the flock across shutdown until the helper has finished.
-        use std::os::fd::AsRawFd;
-        let mut command = helper_command(apply_script());
-        command
-            .arg(std::process::id().to_string())
-            .arg(&self.target.path)
-            .arg(dir)
-            .arg(&self.release.sha256)
-            .arg(&self.target.hash)
-            .args(args)
-            .stdout(log.try_clone()?)
-            .stderr(log);
-        let (_helper, outcome) = start_helper(command, self._lock.as_raw_fd(), true)?;
-        if let Some(outcome) = outcome {
-            use std::io::Write;
-            let _ = writeln!(note, "{outcome}");
-            eprintln!("AppImage updater: {outcome}");
-        }
-        let path = self.directory.keep();
-        Ok(path)
+        Ok(log)
     }
 }
 
@@ -1292,11 +1302,9 @@ restore_verified_copy() {
     prev_actual=$(sha256sum < "$stage/previous.AppImage") || return 1; prev_actual=${prev_actual%% *}
     test "$prev_actual" = "$original" || return 1
     mv -f -- "$stage/previous.AppImage" "$target" || return 1
+    # That rename is the whole rollback (#4238).
     restored_stage=$stage
-    sync -- "$target" "$parent" || return 1
-    restore_previous_build_record_sh "$stage" "$target"
-    restore_previous_unpacked_active_sh "$stage"
-    remove_state
+    finish_restore_sh "$stage"
 }
 # The journal mirror's tee writes the log asynchronously; give it a second.
 apply_log_has() {
@@ -1359,17 +1367,23 @@ check_restart() {
     test "$rc" -eq 0 || restart_failed "$3 exited during restart (status $rc)."
 }
 relaunch_previous() {
+    # Chosen once, while this helper still holds the update lock. After a
+    # refusal only $target itself was checksummed: use an unpacked build only
+    # if the record bound to that file names it, otherwise the AppImage.
+    if test -n "$restored_stage"; then
+        select_build_sh
+    else
+        bound_build_sh || build=
+        require_ready_sh
+    fi
     exec 9>&-
     unset APPIMAGE APPDIR LD_LIBRARY_PATH APPIMAGE_EXTRACT_AND_RUN OKILUM_APPIMAGE_UPDATE_RECEIPT
     (
         trap - PIPE
         if test -n "$restored_stage"; then
             export OKILUM_APPIMAGE_ROLLED_BACK="$restored_stage"
-        else
-            # A refusal: start what was selected under the lock.
-            read_active_build_sh() { build=$verified_build; test -n "$build"; }
         fi
-        runtime_exec "$@"
+        exec_build_sh "$@"
     ) </dev/null 9>&- &
     restored=$!
     info=$(proc_stat_info "$restored") || info="gone 0"
@@ -1378,6 +1392,9 @@ relaunch_previous() {
     check_restart "$restored" "${info#* }" "$relaunched" "$restored_polls"
 }
 commit_transaction() {
+    # The new window is open. Only now is there time to sync the unpacked files.
+    seal_unpacked_build_sh "$stage" || echo 'Could not seal the unpacked build' >&2 || :
+    commit_active_sh "$stage"
     printf 'committed\n' > "$stage/completed.tmp"
     sync -- "$stage/completed.tmp"
     mv -- "$stage/completed.tmp" "$stage/completed"
@@ -1400,19 +1417,6 @@ cleanup_unapplied() {
         remove_state || :
     fi
 }
-# After a refusal only $target itself was checksummed. Use the active unpacked
-# build only if the build record bound to that file (size, mtime, inode) names
-# it, otherwise the AppImage. Reads once, under the update lock; changes nothing.
-select_verified_build() {
-    verified_build=
-    read_active_build_sh && is_owned_regular_0600 "$parent/.appimage-build" || return 0
-    identity=$(file_identity_sh "$target") || return 0
-    test "$(cat -- "$parent/.appimage-build")" = "$build $identity" || return 0
-    for dir in "$parent/unpacked/$build" "$parent/unpacked/$build/usr" "$parent/unpacked/$build/usr/bin"; do
-        test ! -L "$dir" || return 0
-    done
-    verified_build=$build
-}
 refuse_before_swap() {
     trap - EXIT
     # Why, as a launch_notice.rs code for the relaunched app, then for the log.
@@ -1424,7 +1428,6 @@ refuse_before_swap() {
     if test ! -L "$target" && test -f "$target" && test -x "$target" &&
         actual=$(sha256sum < "$target" 2>/dev/null) &&
         test "${actual%% *}" = "$original"; then
-        select_verified_build
         relaunch_previous "$@"
         exit 1
     fi
@@ -1518,6 +1521,7 @@ mv -f -- "$stage/new.AppImage" "$target" || refuse_failed_write 'Could not repla
 trap 'restart_failed "Okilum could not finish the update or restart."' EXIT
 trap 'exit 1' HUP INT TERM
 sync -- "$target" "$(dirname -- "$target")"
+new_build=
 if test "$target_name" = Okilum.AppImage && is_owned_regular_0600 "$stage/expected-build"; then
     if looks_like_type2_appimage_sh "$target"; then
         expected_build=$(cat -- "$stage/expected-build" | tr -d '[:space:]')
@@ -1531,13 +1535,14 @@ if test "$target_name" = Okilum.AppImage && is_owned_regular_0600 "$stage/expect
                 ;;
         esac
         if ! unpack_target_into_stage_sh "$stage" "$target" ||
-            ! activate_unpacked_build_sh "$expected_build" "$stage"; then
+            ! publish_unpacked_build_sh "$expected_build" "$stage"; then
             reason='Unpacked activation failed'
             printf '%s\n' "$reason; restoring previous AppImage" >&2 || :
             restore_previous_copy || exit 1
             relaunch_previous "$@"
             exit 0
         fi
+        new_build=$expected_build
     fi
 fi
 echo 'Applied; previous.AppImage is the manual rollback copy' || :
@@ -1555,7 +1560,9 @@ helper_start=${helper_info#* }
         sleep 0.02
     done
     trap - PIPE
-    OKILUM_APPIMAGE_UPDATE_RECEIPT="$stage" runtime_exec "$@"
+    # The unconfirmed build is started by number; no record selects it yet.
+    build=$new_build
+    OKILUM_APPIMAGE_UPDATE_RECEIPT="$stage" exec_build_sh "$@"
 ) 9>&- &
 child=$!
 child_info=$(proc_stat_info "$child")
@@ -1665,6 +1672,14 @@ pub fn confirm_startup(build: &str, source: &str) -> Result<bool> {
     installation::note_verified_running(&target.path, expected.build, target.dev, target.ino);
     atomic_receipt(&directory.join("started"), b"startup confirmed\n")?;
     if let Ok(install_lock) = installation::lock_install_if_managed(&target.path) {
+        // A receipt start skips enter_managed; refresh the launcher here or an
+        // older one stays (#3910 F5). The install lock is enough: the helper,
+        // which may still hold the update lock, never writes it (#4238).
+        if install_lock.is_some() {
+            if let Err(error) = installation::refresh_managed_launcher_locked(&target.path) {
+                eprintln!("AppImage launcher refresh: {error:#}");
+            }
+        }
         if let Ok(_lock) = update_lock(&target.path) {
             if target.unchanged().is_ok() {
                 let _ = installation::commit_build_for_identity(
@@ -1675,11 +1690,6 @@ pub fn confirm_startup(build: &str, source: &str) -> Result<bool> {
                 );
                 if let Some(parent) = target.path.parent() {
                     let _ = recovery::commit_and_clear_state(&directory, &target.path, parent);
-                }
-                // A receipt start skips enter_managed; refresh the launcher
-                // here or an older one keeps unsetting APPIMAGE (#3910 F5).
-                if install_lock.is_some() {
-                    let _ = installation::refresh_managed_launcher_locked(&target.path);
                 }
             }
         }
@@ -1916,7 +1926,15 @@ mod tests {
             "partial stage removed"
         );
         assert_eq!(fs::read(&original).unwrap(), b"original executable");
-        drop(update_lock(&original).expect("cancel releases the installation lock"));
+        // Another test's fork can hold the lock for a moment after its release.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while update_lock(&original).is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "cancel releases the installation lock"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         token.store(false, Ordering::Release);
         let mut output = Vec::new();
         copy_download(
@@ -2726,8 +2744,8 @@ trace_stage shell-start
                 "trace_stage post-rename-message\necho 'Applied;",
             ),
             (
-                "OKILUM_APPIMAGE_UPDATE_RECEIPT=\"$stage\" runtime_exec",
-                "trace_stage child-spawn\nOKILUM_APPIMAGE_UPDATE_RECEIPT=\"$stage\" runtime_exec",
+                "OKILUM_APPIMAGE_UPDATE_RECEIPT=\"$stage\" exec_build_sh",
+                "trace_stage child-spawn\nOKILUM_APPIMAGE_UPDATE_RECEIPT=\"$stage\" exec_build_sh",
             ),
             (
                 "if test -f \"$stage/started\"; then",

@@ -57,22 +57,35 @@ fn identity(metadata: &fs::Metadata) -> String {
     )
 }
 fn read_build_record(record_path: &Path, current_identity: &str) -> Option<u64> {
-    regular(record_path).ok()?;
+    // The identity binds it, so its owner is enough, as in `bound_build_sh`.
+    let record = fs::symlink_metadata(record_path).ok()?;
+    (record.is_file() && record.uid() == unsafe { libc::geteuid() }).then_some(())?;
     let text = fs::read_to_string(record_path).ok()?;
     let (build, recorded) = text.trim().split_once(' ')?;
     (recorded == current_identity).then_some(())?;
-    build.parse().ok()
+    parse_build(build)
 }
-fn committed_build(image: &Path) -> Option<u64> {
+/// A build number as every writer prints it. The shell twin is `is_build_sh`.
+pub(crate) fn parse_build(text: &str) -> Option<u64> {
+    let printed = text == "0" || !text.starts_with('0');
+    (printed && text.len() <= 19 && text.bytes().all(|b| b.is_ascii_digit())).then_some(())?;
+    text.parse().ok()
+}
+pub(crate) fn committed_build(image: &Path) -> Option<u64> {
+    bound_build(&build_record(image), image)
+}
+/// The build in `record` if it is bound to `image`.
+pub(crate) fn bound_build(record: &Path, image: &Path) -> Option<u64> {
     let current = fs::symlink_metadata(image).ok()?;
-    let current_identity = identity(&current);
-    read_build_record(&build_record(image), &current_identity)
+    read_build_record(record, &identity(&current))
 }
 fn recorded_build(image: &Path) -> Option<u64> {
     let current = fs::symlink_metadata(image).ok()?;
     let current_identity = identity(&current);
-    read_build_record(&build_record(image), &current_identity)
-        .or_else(|| read_build_record(&incoming_build_record(image), &current_identity))
+    // Incoming first: a commit writes the committed record before it clears the
+    // incoming one, so a reader without the lock finds one of them (#4238).
+    read_build_record(&incoming_build_record(image), &current_identity)
+        .or_else(|| read_build_record(&build_record(image), &current_identity))
 }
 fn clear_incoming_build(image: &Path) {
     let incoming = incoming_build_record(image);
@@ -112,6 +125,21 @@ pub(crate) fn restore_build_record(image: &Path, build: u64) -> Result<()> {
         write_build(image, build, image)?;
     }
     Ok(())
+}
+
+/// Give the installed file a committed record of its own before another file
+/// takes the incoming one (#4238). `build` is what a verified checksum says it
+/// is; without it only an existing record counts. `false`: no bound record.
+pub(crate) fn bind_installed(image: &Path, build: Option<u64>) -> Result<bool> {
+    if image.file_name() != Some(std::ffi::OsStr::new("Okilum.AppImage")) || owned(image).is_err() {
+        return Ok(false);
+    }
+    match build {
+        Some(build) if committed_build(image) == Some(build) => {}
+        Some(build) => write_build(image, build, image)?,
+        None => promote_incoming_build(image)?,
+    }
+    Ok(committed_build(image).is_some())
 }
 
 /// Commit `build` to `.appimage-build` only when `image` still resolves to the
@@ -568,13 +596,13 @@ pub(crate) fn install_with_desktop_changed(
         let _ = fs::remove_dir(legacy.parent().unwrap());
     }
     // The unpack itself runs after the first frame
-    // ([`publish_managed_unpacked`], #4018). Here only an active record that
-    // no longer matches the image is dropped, so neither `okilum-launch` nor
-    // the exec below starts a tree of another build in the meantime.
+    // ([`publish_managed_unpacked`], #4018). The bound build record already
+    // keeps a start from running another build's tree (#4238). An active
+    // record that disagrees with it is dropped for launchers of older builds.
     if image.file_name() == Some(std::ffi::OsStr::new("Okilum.AppImage")) && owned(&image).is_ok() {
         if let Ok(Some(active)) = crate::unpacked::read_active_build(&image) {
-            if replace || committed_build(&image).is_some_and(|committed| committed != active) {
-                crate::unpacked::remove_active(&image)?;
+            if committed_build(&image).is_some_and(|committed| committed != active) {
+                let _ = crate::unpacked::remove_active(&image);
                 let _ = fs::File::open(image.parent().unwrap()).and_then(|dir| dir.sync_all());
             }
         }
@@ -586,7 +614,8 @@ pub(crate) fn install_with_desktop_changed(
 /// (#3910), meant for a background thread after the first frame (#4018).
 ///
 /// The extract runs without locks at the lowest CPU/IO priority into a
-/// private staging directory. Publishing then takes the install and update
+/// private staging directory, whose files are then synced; nothing waits for
+/// that (#4238). Publishing then takes the install and update
 /// locks without waiting, re-checks that the image is the same inode with
 /// the same size and mtime as before the extract, and renames the staging
 /// tree into place before writing the active record. A busy lock or a
@@ -604,12 +633,16 @@ pub fn publish_managed_unpacked(home: &Path, source: &Path, build: u64) -> Resul
     let before = regular(&image)?;
     let publish_build = committed_build(&image).unwrap_or(build);
     let previous_active = crate::unpacked::read_active_build(&image).ok().flatten();
-    if previous_active == Some(publish_build)
-        && crate::unpacked::runtime_for_image(&image).is_ok_and(|runtime| runtime.is_some())
-    {
+    // After a restore the tree is there and at most the selection is missing.
+    let tree_ready = crate::unpacked::tree_ready(&image, publish_build);
+    if previous_active == Some(publish_build) && tree_ready {
         return Ok(None);
     }
-    let staging = crate::unpacked::extract_to_staging(&image)?;
+    let staging = if tree_ready {
+        None
+    } else {
+        Some(crate::unpacked::extract_to_staging(&image, publish_build)?)
+    };
     let install_lock = open_install_lock(&image)?;
     match install_lock.try_lock() {
         Ok(()) => {}
@@ -627,6 +660,10 @@ pub fn publish_managed_unpacked(home: &Path, source: &Path, build: u64) -> Resul
     {
         return Ok(None);
     }
+    let Some(staging) = staging else {
+        crate::unpacked::write_active_record(&image, publish_build)?;
+        return Ok(None);
+    };
     let tree = crate::unpacked::activate_staging(&image, staging, publish_build)?;
     let mut retain = vec![publish_build];
     if let Some(previous) = previous_active.filter(|active| *active != publish_build) {
@@ -733,6 +770,38 @@ pub fn refresh_managed_launcher(image: &Path) -> Result<bool> {
         Err(fs::TryLockError::Error(error)) => return Err(error.into()),
     }
     refresh_managed_launcher_locked(image)
+}
+
+/// Before an update is armed: `okilum-launch` must know how this build decides
+/// which build starts, or it could start a failed one after an interrupted
+/// rollback (#4238). The caller holds the update lock, so a busy install lock
+/// is waited for only briefly. A foreign launcher is not ours to change.
+pub(crate) fn require_current_launcher(image: &Path) -> Result<()> {
+    if image.file_name() != Some(std::ffi::OsStr::new("Okilum.AppImage")) || owned(image).is_err() {
+        return Ok(());
+    }
+    let launcher = crate::recovery::launcher_path(image);
+    if fs::read(&launcher).is_ok_and(|bytes| {
+        crate::recovery::launcher_script(image).is_ok_and(|script| script.as_bytes() == bytes)
+    }) {
+        return Ok(());
+    }
+    let install_lock = open_install_lock(image)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match install_lock.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) => {
+                ensure!(
+                    Instant::now() < deadline,
+                    "Another AppImage installation is active"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+    refresh_managed_launcher_locked(image).map(|_| ())
 }
 
 /// [`refresh_managed_launcher`] for a caller that holds the install lock.
@@ -1839,7 +1908,12 @@ if [ "${2-}" = "$UPDATE_TARGET" ]; then kill -KILL "$PPID"; fi
             "record_running must not promote metadata while update_lock is held"
         );
         drop(lock);
-        record_running(home.path(), &image, 7800).unwrap();
+        // Another test's fork can hold the lock for a moment after its release,
+        // and record_running skips a busy lock.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while committed_build(&image).is_none() && Instant::now() < deadline {
+            record_running(home.path(), &image, 7800).unwrap();
+        }
         assert_eq!(committed_build(&image), Some(7800));
 
         // commit_build_for_identity refuses to stamp an old build onto a replaced inode.

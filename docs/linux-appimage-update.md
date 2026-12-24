@@ -168,6 +168,97 @@ refused fail-closed, leaving both the installed AppImage and the backup untouche
 the installed file intact; a shutdown timeout refuses the replacement. Crash
 recovery does not silently install an unconfirmed/stale staged download.
 
+## Which build starts, and why a rollback needs no repair (#4238)
+
+A start decides from what is on disk and writes nothing for it:
+
+1. The build is the one named by the build record **bound to the installed
+   file** (size, mtime, inode): `.appimage-build-incoming` or `.appimage-build`.
+   `.unpacked-active` is not consulted, so a selection of another build is ignored.
+   A record is read whatever its mode and link count, if it is an own regular file:
+   size, mtime and inode already bind it to the installed file.
+2. Only when no record is bound (a home restored from a backup, an install
+   without records) does `.unpacked-active` decide, as it always did.
+3. That build runs from `unpacked/<build>` if the tree is **proven complete**;
+   otherwise the AppImage itself runs, and the background unpack after the first
+   frame replaces the tree.
+
+The proof is `.okilum-tree` inside the tree, written last, after the files are on
+disk: the build, then number and total size of the files, once for `usr/bin` and
+`usr/lib` and once for everything. An ordinary shell start compares only the file
+count and total size of those start-up folders, so it does not notice a file
+replaced by another of the same size; Rust also compares the whole tree. Trees of older builds have no such file; there the proof
+is a `.unpacked-active` that names the build, as it was for them, or, during a
+restore, the stage that recorded the build as usable.
+
+Syncing the files takes seconds (2.5 to 4.5 s for 333 MB on a virtual ext4 disk),
+so no start waits for it: the helper does it after the new window has confirmed,
+the background unpack on its own thread. If that is interrupted, the next start
+runs the AppImage and the tree is unpacked again.
+
+The launcher, the APPLY helper and Rust use this one rule (`select_build_sh`,
+`unpacked::selected_build`) without reading a payload file. An update does not
+touch `.appimage-build` or `.unpacked-active` before the new build confirms its
+start. The helper starts the new build by number. A rollback is therefore one
+rename: the moment `previous.AppImage` is back, its record is bound again, and
+everything after that is tidying up.
+
+| On disk | Written by, in this order |
+|---|---|
+| stage: `previous.AppImage` (hard link), checksums, `previous-build-record`, `previous-unpacked-build`, `expected-build` | app, when arming; before that it brings `okilum-launch` up to date |
+| `.appimage-build-incoming` (new build, new file) | app, when arming |
+| `.Okilum.AppImage.apply-state` | helper before the swap; updated for the probe |
+| `Okilum.AppImage` | helper (swap); helper, launcher or Rust (restore), always one rename |
+| `unpacked/<new>`, its proof still in the stage | helper after the swap |
+| stage `started` | new app |
+| `.okilum-tree` in `unpacked/<new>`, after a sync of its files | helper |
+| stage `completed` | whoever commits |
+| `.unpacked-active`, then `.appimage-build` | whoever commits, after `started` |
+
+| Interrupted | Next start sees | It does |
+|---|---|---|
+| before the swap | installed file and `previous.AppImage` are one file | drops the link, starts the previous build |
+| after the swap, before `started` | new file, valid backup | verifies both, renames the backup back, starts the previous build |
+| after the restoring rename, at any later step | previous file, no backup, apply state | starts the previous build; tidies up again |
+| after the apply state is gone | previous file and its record | ordinary start of the previous build |
+| after `started`, before `.okilum-tree` | new file, incoming record bound to it, unproven tree | starts the new AppImage; commits, unpacks again |
+| after `.okilum-tree`, during the commit | the same with a proven tree | starts the new build; commits again |
+| manual restore before its rename | new file, now with a committed record of its own | starts the new build |
+| manual restore after its rename | previous file, incoming record bound to it | starts the previous build |
+| background unpack | no tree, or an unproven one | starts the AppImage; unpacks again |
+
+Tidying up (sync, records, apply state) never prevents the start. The apply state
+goes last and only after a successful sync, so an unfinished clean-up is repeated.
+Without a bound record that clean-up matters, because a helper from before #4238 has
+already selected the failed build. The start then takes the previous build from the
+stage and never runs the replaced one. The clean-up puts `.unpacked-active` right:
+a selection that is already right is left alone, a failed write changes nothing, and
+without a usable previous build only a selection of the replaced build is removed.
+If the two receipts of the previous build name different builds, only a record bound
+to the restored file counts; without one no build is known and the AppImage runs.
+
+A manual restore is also one rename. Before it, both files get a bound build
+record: the installed one too, because a copy from a backup has lost its own, and
+its checksum has just been verified. If the receipts or a bound record name
+different builds, the restore is refused before anything changes. `.unpacked-active` changes only after the
+rename. If a file cannot get a record (an install without the owner marker, or no
+known build), the selection is removed first; the AppImage itself is then right on
+either side of the rename.
+
+A concurrent manual restore: the helper and the recovering launcher choose under
+the update lock and then start exactly that build, or the installed AppImage,
+which only a verified rename replaces. Proving the
+tree is part of the choice. An ordinary start takes no lock. It reads
+the incoming record first, and a commit writes in the opposite order, so it finds
+either the old or the new build, never a mix.
+
+An older launcher would not know the rule. Confirming a start therefore refreshes
+`okilum-launch` even while the old helper still holds the update lock, and arming
+an update refuses if the launcher cannot be refreshed. If an older launcher does
+start an unpacked build that is not the installed one, that build hands over to
+the build a start would choose. Both records have to agree on it, so two builds
+never hand over to each other.
+
 ## Hosted and native acceptance
 
 `cargo test -p okilum-appimage` exercises malformed descriptors, target links and
