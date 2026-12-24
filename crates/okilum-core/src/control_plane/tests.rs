@@ -736,3 +736,32 @@ fn problems4146_name_the_item_they_may_hide() {
     assert!(folder.affects(shared));
     assert!(!folder.affects(urgent));
 }
+
+/// #4233: an unreadable place where logs live is a failed read, not «no items».
+#[test]
+fn an_unreadable_vault_or_project_folder_is_reported() {
+    let root = tempfile::tempdir().unwrap();
+    let fold = load_fold(&root.path().join("unmounted"));
+    assert!(fold.read_failed(), "{fold:?}");
+    assert_eq!(fold.problems[0].path, ".");
+    // An empty vault is read, and has nothing.
+    let fold = load_fold(root.path());
+    assert!(!fold.has_unread_logs() && !fold.read_failed());
+
+    let vault = Path::new("/vault");
+    for (path, gone, expected) in [
+        ("/vault", true, true),
+        ("/vault/state", false, true),
+        ("/vault/state/dev/demo", false, true),
+        ("/vault/state/dev/demo/ops", false, true),
+        ("/vault/state/dev/demo", true, false),
+        ("/vault/state/dev/demo/assets", false, false),
+        ("/vault/private", false, false),
+    ] {
+        assert_eq!(
+            leads_to_logs(vault, Path::new(path), gone),
+            expected,
+            "{path}"
+        );
+    }
+}

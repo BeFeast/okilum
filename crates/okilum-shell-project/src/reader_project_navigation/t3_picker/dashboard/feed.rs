@@ -28,8 +28,11 @@ impl<O: Send + 'static> State<O> {
         if self.root.as_deref() == root && (root.is_none() || !changed) {
             return;
         }
+        // A re-read keeps the last content until the new one arrives (#4233).
+        if self.root.as_deref() != root {
+            self.outcome = None;
+        }
         self.root = root.map(Path::to_path_buf);
-        self.outcome = None;
         self.load = self.root.clone().map(|root| {
             cx.spawn(async move |this, cx| {
                 let source = root.clone();

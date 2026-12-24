@@ -268,6 +268,14 @@ okilum-cored control-plane --vault <vault> [--project <slug>] --format json
 
 The Пульт's vault worker loads the fold with the other dashboard blocks and
 reloads it when any `ops/items/` log changes.
+
+A card of the vault-root Пульт says that there is nothing only after its
+sources (item logs, T3 sessions, and Launch's queue for «В работе») were read
+without rows (#4233). Until then it shows «Загрузка…»; an unreadable source is
+named («Не удалось прочитать …»). A refresh or a T3 reconnect keeps the rows
+already read from the vault until the new read arrives, and a read that fails
+as a whole keeps them next to the error.
+
 Choices made here (the simplest that fits the PRD):
 
 - **Which projects a Пульт shows.** The folder's own name plus every

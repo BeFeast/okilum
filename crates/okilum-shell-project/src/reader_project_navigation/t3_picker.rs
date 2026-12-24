@@ -70,6 +70,10 @@ pub struct Directory {
     linked_discovery_error: Option<String>,
     linked_loading: bool,
     shell_loaded: bool,
+    /// `threads` holds a completed read, also while reconnecting (#4233).
+    threads_read: bool,
+    /// The last attempt to read the primary T3's projects or threads failed.
+    threads_failed: bool,
     linked_retry: Option<futures::channel::mpsc::Sender<()>>,
     linked_worker: Option<Task<()>>,
     pub loading: bool,
@@ -162,6 +166,14 @@ impl Directory {
         self.loading = false;
     }
 
+    /// Stops the T3 connection but keeps what the dashboard read from the
+    /// vault: a reconnect must not blank its cards (#4233).
+    fn stop_for_reconnect(&mut self) {
+        let vault = std::mem::take(&mut self.dashboard).vault_part();
+        self.stop();
+        self.dashboard = vault;
+    }
+
     fn clear_activity(&mut self) {
         for entry in &mut self.entries {
             entry.activity = Default::default();
@@ -185,13 +197,13 @@ pub fn resume_t3_picker_after_pairing<H: Host>(host: &mut H, cx: &mut Context<H>
 
 fn restart_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
     if host.navigation().t3.worker.is_some() {
-        host.navigation_mut().t3.stop();
+        host.navigation_mut().t3.stop_for_reconnect();
         ensure_t3_picker(host, cx);
     }
 }
 
 pub(super) fn retry_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
-    host.navigation_mut().t3.stop();
+    host.navigation_mut().t3.stop_for_reconnect();
     ensure_t3_picker(host, cx);
 }
 
@@ -251,6 +263,8 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                         directory.local_managers.clear();
                         directory.manager_bindings.clear();
                         directory.threads.clear();
+                        directory.threads_read = false;
+                        directory.threads_failed = false;
                         true
                     } else {
                         false
@@ -378,6 +392,10 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                 )
                 .await;
                 this.update(cx, |host, cx| {
+                    let directory = &mut host.navigation_mut().t3;
+                    if directory.epoch == epoch {
+                        directory.threads_read = true;
+                    }
                     publish_t3_picker(
                         host,
                         epoch,
@@ -467,6 +485,7 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                                     let directory = &mut host.navigation_mut().t3;
                                     if directory.epoch == epoch {
                                         directory.shell_loaded = true;
+                                        directory.threads_read = true;
                                     }
                                     publish_t3_picker(host, epoch, Some(rows), None, cx)
                                 })?;
@@ -797,6 +816,7 @@ fn publish_t3_picker<H: Host>(
             return;
         }
         directory.loading = false;
+        directory.threads_failed = snapshot.is_none() && error.is_some();
         if let Some(snapshot) = snapshot {
             directory.entries = snapshot.entries;
             directory.projects = snapshot.projects;

@@ -305,6 +305,17 @@ impl Fold {
             .filter(move |problem| problem.affects(item))
     }
 
+    /// A log file or folder could not be read, so missing rows prove nothing
+    /// (#4233). A single bad line does not count: its file was read.
+    pub fn has_unread_logs(&self) -> bool {
+        self.problems.iter().any(|problem| problem.line.is_none())
+    }
+
+    /// Nothing at all could be read.
+    pub fn read_failed(&self) -> bool {
+        self.files.is_empty() && self.has_unread_logs()
+    }
+
     /// Keeps only `project` (the goals.yaml key carried by each item).
     pub fn retain_project(&mut self, project: &str) {
         self.projects.retain(|fold| fold.project == project);
@@ -776,9 +787,15 @@ fn find_logs(vault_root: &Path, problems: &mut Vec<Problem>) -> Vec<std::path::P
             Err(error) => {
                 // Unreadable directories elsewhere in the vault are not ours to
                 // report unless they are where logs live.
-                if let Some(path) = error.path().filter(|path| in_items_dir(path, true)) {
+                let gone = error
+                    .io_error()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+                if let Some(path) = error.path().filter(|path| {
+                    in_items_dir(path, true) || leads_to_logs(vault_root, path, gone)
+                }) {
+                    let rel = relative(vault_root, path);
                     problems.push(Problem {
-                        path: relative(vault_root, path),
+                        path: if rel.is_empty() { ".".into() } else { rel },
                         line: None,
                         message: one_line(&error),
                         item_id: None,
@@ -821,6 +838,19 @@ fn find_logs(vault_root: &Path, problems: &mut Vec<Problem>) -> Vec<std::path::P
         found.push(path.to_path_buf());
     }
     found
+}
+
+/// Whether an unreadable directory hides item logs (#4233): the vault itself,
+/// `state/<area>/<project>` and its parents, or an `ops` folder. One that was
+/// deleted during the walk (`gone`) hides nothing, unless it is the vault.
+fn leads_to_logs(vault_root: &Path, path: &Path, gone: bool) -> bool {
+    let Ok(rel) = path.strip_prefix(vault_root) else {
+        return false;
+    };
+    rel.as_os_str().is_empty()
+        || (!gone
+            && (rel.ends_with("ops")
+                || (rel.starts_with("state") && rel.components().count() <= 3)))
 }
 
 /// Whether `path` sits directly in an `ops/items` directory (or is one).

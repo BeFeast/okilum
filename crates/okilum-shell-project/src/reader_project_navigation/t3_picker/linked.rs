@@ -102,6 +102,24 @@ impl Directory {
         self.linked.get(environment)?.group.error.as_deref()
     }
 
+    /// Whether the T3 sessions of every computer are in (#4233): `None` while
+    /// a first read runs, `Some(false)` when one failed. Without a chosen T3
+    /// connection there is nothing to read.
+    pub(super) fn threads_complete(&self) -> Option<bool> {
+        let primary_loading =
+            self.worker.is_some() && !self.finished && !self.threads_read && !self.threads_failed;
+        if primary_loading || self.linked_loading {
+            return None;
+        }
+        Some(
+            !(self.threads_failed && self.origin.is_some())
+                && self
+                    .linked
+                    .values()
+                    .all(|machine| machine.group.error.is_none()),
+        )
+    }
+
     pub(super) fn linked_project_loading(&self, entry: &T3Entry) -> bool {
         entry.peer.as_ref().is_some_and(|peer| {
             self.linked
