@@ -900,7 +900,9 @@ fn helper_command(script: &str) -> Command {
         .stdin(Stdio::null())
         .env_remove("APPIMAGE")
         .env_remove("APPDIR")
-        .env_remove("LD_LIBRARY_PATH");
+        .env_remove("LD_LIBRARY_PATH")
+        // An earlier rollback's notice must not follow this update (#4088).
+        .env_remove(recovery::ROLLED_BACK_ENV);
     // Synthetic probes exit immediately, including under a real user manager.
     // Only tests with a fake dialog provider should reach a desktop.
     #[cfg(test)]
@@ -1233,54 +1235,94 @@ lock="$parent/.$target_name.update-lock"
 );
 
 const APPLY_SUFFIX: &str = r#"
+# Shown by restart_failed: why the update stopped, and whether the installed
+# file is no longer the one this transaction verified.
+reason=
+target_changed=
+# Set once the previous image has really been put back: only then may the
+# relaunched app report a restored version.
+restored_stage=
+# Half-second polls watching a restarted build. The restored version can fail
+# several seconds in, for example on a full disk (#4088): watch it for 15 s.
+restored_polls=30
+updated_polls=4
 write_state() {
     (
         umask 077
         printf 'version=1\nstage=%s\nnew_sha256=%s\nold_sha256=%s\nphase=%s\nprobe_pid=%s\nprobe_start=%s\n' \
             "$stage_name" "$digest" "$original" "$1" "$2" "$3" > "$stage/apply-state.tmp"
-    )
-    sync -- "$stage/apply-state.tmp"
-    mv -f -- "$stage/apply-state.tmp" "$state"
-    sync -- "$parent"
+    ) || return 1
+    sync -- "$stage/apply-state.tmp" || return 1
+    mv -f -- "$stage/apply-state.tmp" "$state" || return 1
+    sync -- "$parent" || return 1
 }
 remove_state() {
     if test -e "$state" || test -L "$state"; then
         if is_owned_regular_0600 "$state"; then
             rm -f -- "$state"
-            sync -- "$parent"
+            sync -- "$parent" || :
         fi
     fi
 }
 restore_previous_copy() {
     if ! restore_verified_copy; then
-        echo 'Could not safely restore the previous AppImage' >&2
+        echo 'Could not safely restore the previous AppImage' >&2 || :
         return 1
     fi
 }
 restore_verified_copy() {
-    test ! -L "$target" && test -f "$target" || return 1
+    if test -L "$target" || test ! -f "$target" || ! actual=$(sha256sum < "$target"); then
+        reason='Installed AppImage is missing, linked or unreadable; leaving the backup in place'
+        target_changed=1
+        echo "$reason" || :
+        return 1
+    fi
+    actual=${actual%% *}
     test ! -L "$stage/previous.AppImage" && test -f "$stage/previous.AppImage" || return 1
-    actual=$(sha256sum < "$target") || return 1; actual=${actual%% *}
     if test "$actual" != "$digest"; then
-        echo 'Installed AppImage changed outside updater; leaving it and the backup in place'
+        reason='Installed AppImage changed outside updater; leaving it and the backup in place'
+        target_changed=1
+        echo "$reason" || :
         remove_state
         return 1
     fi
     prev_actual=$(sha256sum < "$stage/previous.AppImage") || return 1; prev_actual=${prev_actual%% *}
     test "$prev_actual" = "$original" || return 1
     mv -f -- "$stage/previous.AppImage" "$target" || return 1
+    restored_stage=$stage
     sync -- "$target" "$parent" || return 1
     restore_previous_build_record_sh "$stage" "$target"
     restore_previous_unpacked_active_sh "$stage"
     remove_state
 }
+# The journal mirror's tee writes the log asynchronously; give it a second.
+apply_log_has() {
+    _al_n=0
+    while test ! -L "$stage" && test ! -L "$stage/apply.log" && test -f "$stage/apply.log"; do
+        if grep -qF -- "$1" "$stage/apply.log" 2>/dev/null; then return 0; fi
+        _al_n=$((_al_n+1)); test "$_al_n" -le 10 || return 1
+        sleep 0.1
+    done
+    return 1
+}
 # Any unexpected set -e exit after the rename (including fsync or probe
 # setup) must be visible. Never retry an unverified target from this trap.
 restart_failed() {
     exec 9>&-
-    message="$1
-Open Okilum again to recover. Update log: $stage/apply.log"
-    printf '%s\n' "$message" >&2 || :
+    printf '%s\n' "$1" >&2 || :
+    advice='Open Okilum again to recover.'
+    test -z "$target_changed" || advice='Download Okilum again instead of opening that file.'
+    if apply_log_has "$1"; then
+        advice="$advice Update log: $stage/apply.log"
+    else
+        advice="$advice The update log is not available."
+    fi
+    printf '%s\n' "$advice" >&2 || :
+    # The log can be unwritable or pruned by the reopened app, so the dialog
+    # carries the reason itself.
+    message="$1${reason:+
+Update stopped: $reason}
+$advice"
     test -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" || return 0
     if command -v zenity >/dev/null 2>&1 &&
         zenity --warning --no-markup --title="Okilum update recovery" --text="$message"; then
@@ -1293,28 +1335,44 @@ Open Okilum again to recover. Update log: $stage/apply.log"
     notify-send -u critical "Okilum update recovery" "$message" ||
         xmessage -center "$message" || :
 }
-# A receipt is final. Observe only the immediate restart, without holding
-# the update lock or rolling back a confirmed build on a later session exit.
+# A receipt is final. Observe only the restart, for $4 polls, without holding
+# the update lock, signalling the application or rolling back a confirmed build
+# on a later session exit. Status 0 is the user quitting, not a failure.
 check_restart() {
     exec 9>&-
-    if child_alive "$1" "$2"; then sleep 2; fi
-    if ! child_alive "$1" "$2"; then
-        if test -n "${child_status:-}" && test "$1" = "$child"; then
-            rc=$child_status
-        else
-            wait "$1" && rc=0 || rc=$?
-        fi
-        restart_failed "$3 exited during restart (status $rc)."
-    fi
+    # From here a signal to this helper is not an update failure.
     trap - EXIT
+    polls=$4
+    while child_alive "$1" "$2"; do
+        test "$polls" -gt 0 || return 0
+        polls=$((polls-1))
+        sleep 0.5
+    done
+    if test -n "${child_status:-}" && test "$1" = "$child"; then
+        rc=$child_status
+    else
+        wait "$1" && rc=0 || rc=$?
+    fi
+    test "$rc" -eq 0 || restart_failed "$3 exited during restart (status $rc)."
 }
 relaunch_previous() {
     exec 9>&-
     unset APPIMAGE APPDIR LD_LIBRARY_PATH APPIMAGE_EXTRACT_AND_RUN OKILUM_APPIMAGE_UPDATE_RECEIPT
-    OKILUM_APPIMAGE_ROLLED_BACK="$stage" runtime_exec "$@" </dev/null 9>&- &
+    (
+        trap - PIPE
+        if test -n "$restored_stage"; then
+            export OKILUM_APPIMAGE_ROLLED_BACK="$restored_stage"
+        else
+            # A refusal: start what was selected under the lock.
+            read_active_build_sh() { build=$verified_build; test -n "$build"; }
+        fi
+        runtime_exec "$@"
+    ) </dev/null 9>&- &
     restored=$!
     info=$(proc_stat_info "$restored") || info="gone 0"
-    check_restart "$restored" "${info#* }" "The restored version of Okilum"
+    relaunched='The installed version of Okilum'
+    test -z "$restored_stage" || relaunched='The restored version of Okilum'
+    check_restart "$restored" "${info#* }" "$relaunched" "$restored_polls"
 }
 commit_transaction() {
     printf 'committed\n' > "$stage/completed.tmp"
@@ -1328,19 +1386,51 @@ commit_transaction() {
     fi
     prune_unpacked_builds_sh
     sync -- "$stage" "$parent"
-    echo 'Startup confirmed; transaction committed and update lock released'
-    check_restart "$child" "$child_start" "The updated version of Okilum"
+    echo 'Startup confirmed; transaction committed and update lock released' || :
+    check_restart "$child" "$child_start" "The updated version of Okilum" "$updated_polls"
 }
 cleanup_unapplied() {
-    if test -f "$stage/previous.AppImage" && test "$target" -ef "$stage/previous.AppImage"; then
+    if test ! -L "$stage/previous.AppImage" && test -f "$stage/previous.AppImage" && test "$target" -ef "$stage/previous.AppImage"; then
         rm -f -- "$stage/previous.AppImage"
-        sync -- "$stage"
+        sync -- "$stage" || :
         clear_incoming_build_record_sh "$target"
-        remove_state
+        remove_state || :
     fi
 }
+# After a refusal only $target itself was checksummed. Use the active unpacked
+# build only if the build record bound to that file (size, mtime, inode) names
+# it, otherwise the AppImage. Reads once, under the update lock; changes nothing.
+select_verified_build() {
+    verified_build=
+    read_active_build_sh && is_owned_regular_0600 "$parent/.appimage-build" || return 0
+    identity=$(file_identity_sh "$target") || return 0
+    test "$(cat -- "$parent/.appimage-build")" = "$build $identity" || return 0
+    for dir in "$parent/unpacked/$build" "$parent/unpacked/$build/usr" "$parent/unpacked/$build/usr/bin"; do
+        test ! -L "$dir" || return 0
+    done
+    verified_build=$build
+}
+refuse_before_swap() {
+    trap - EXIT
+    reason=$1
+    shift
+    printf '%s\n' "$reason" >&2 || :
+    cleanup_unapplied || :
+    if test ! -L "$target" && test -f "$target" && test -x "$target" &&
+        actual=$(sha256sum < "$target" 2>/dev/null) &&
+        test "${actual%% *}" = "$original"; then
+        select_verified_build
+        relaunch_previous "$@"
+        exit 1
+    fi
+    target_changed=1
+    restart_failed 'The installed Okilum file changed or could not be verified, so it was not started.'
+    exit 1
+}
 trap cleanup_unapplied EXIT
-trap 'exit 1' HUP INT TERM
+# Session end before the swap: the installed file is untouched, so tidy up and
+# stop. Neither relaunch nor warn while the user is logging out.
+trap 'trap - EXIT; cleanup_unapplied; exit 1' HUP INT TERM
 # Gate (#3077): the app first moves this helper out of its service unit and
 # then closes the write end. Builtins only until here: no child process.
 if test -e /dev/fd/8; then
@@ -1353,40 +1443,58 @@ while kill -0 "$pid" 2>/dev/null; do
     sleep 1
 done
 # Revalidate both the original inode and the staged bytes immediately before rename.
-test ! -L "$target" && test ! -L "$stage" && test ! -L "$stage/previous.AppImage" && test ! -L "$stage/new.AppImage" || { echo 'Unsafe link; refusing apply'; exit 1; }
-test "$target" -ef "$stage/previous.AppImage" || { echo 'Original changed; refusing apply'; exit 1; }
-# Only after the service gate. Keep the original log descriptor as tee's
-# stdout. GNU tee -p continues writing there if journald disconnects.
-if command -v systemd-cat >/dev/null 2>&1 && tee -p </dev/null >/dev/null 2>&1 &&
+# Only after the service gate and shutdown wait. Keep the original log
+# descriptor as tee's stdout. GNU tee -p continues writing there if journald
+# disconnects. Mirror stdout too so every refusal and status line reaches the journal.
+if test ! -L "$stage" && test -d "$stage" &&
+    command -v systemd-cat >/dev/null 2>&1 && tee -p </dev/null >/dev/null 2>&1 &&
     mkfifo -m 600 "$stage/stderr.pipe" "$stage/journal.pipe"; then
     (
         rm -f -- "$stage/stderr.pipe" "$stage/journal.pipe"
         exec systemd-cat -t okilum-appimage-update
     ) 9>&- <"$stage/journal.pipe" &
-    tee -p "$stage/journal.pipe" 9>&- <"$stage/stderr.pipe" >&2 &
+    # tee quits once the journal and the log are both lost. Keep reading until
+    # the last writer closes, so neither this helper nor the relaunched app is
+    # left with a dead stderr. The drain holds no lock, log or journal.
+    (
+        tee -p "$stage/journal.pipe" || :
+        exec cat >/dev/null 2>&1
+    ) 9>&- <"$stage/stderr.pipe" >&2 &
     exec 2>"$stage/stderr.pipe"
+    exec 1>&2
 fi
+# Even without that reader a lost output is an ordinary write error, not a
+# signal. Launched applications get the default disposition back.
+trap '' PIPE
+trap 'refuse_before_swap "Okilum could not apply the update before replacement." "$@"' EXIT
+test ! -L "$target" && test ! -L "$stage" && test ! -L "$stage/previous.AppImage" && test ! -L "$stage/new.AppImage" || refuse_before_swap 'Unsafe link; refusing apply' "$@"
+test "$target" -ef "$stage/previous.AppImage" || refuse_before_swap 'Original changed; refusing apply' "$@"
 if test -e "$state" || test -L "$state"; then
-    is_owned_regular_0600 "$state" || { echo 'Unsafe apply state; refusing apply'; exit 1; }
+    is_owned_regular_0600 "$state" || refuse_before_swap 'Unsafe apply state; refusing apply' "$@"
 fi
 # Hash stdin so checksum output never contains an escaped user pathname or a
 # newline-delimited checksum record built from one. Keep read/hash failures fatal.
-actual=$(sha256sum < "$stage/previous.AppImage"); actual=${actual%% *}
-test "$actual" = "$original" || exit 1
-actual=$(sha256sum < "$stage/new.AppImage"); actual=${actual%% *}
-test "$actual" = "$digest" || exit 1
-write_state applying 0 0
+actual=$(sha256sum < "$stage/previous.AppImage") || refuse_before_swap 'Could not verify original AppImage; refusing apply' "$@"
+actual=${actual%% *}
+test "$actual" = "$original" || refuse_before_swap 'Original AppImage checksum mismatch; refusing apply' "$@"
+test -f "$stage/new.AppImage" || refuse_before_swap 'Staged AppImage missing; refusing apply' "$@"
+actual=$(sha256sum < "$stage/new.AppImage") || refuse_before_swap 'Could not verify staged AppImage; refusing apply' "$@"
+actual=${actual%% *}
+test "$actual" = "$digest" || refuse_before_swap 'Staged AppImage checksum mismatch; refusing apply' "$@"
+write_state applying 0 0 || refuse_before_swap 'Could not write apply state; refusing apply' "$@"
 # With explicit operands and no -f, coreutils sync uses fsync per file,
 # never syncfs of the entire busy filesystem. Persist the rename directory too.
-mv -f -- "$stage/new.AppImage" "$target"
+mv -f -- "$stage/new.AppImage" "$target" || refuse_before_swap 'Could not replace AppImage; refusing apply' "$@"
 trap 'restart_failed "Okilum could not finish the update or restart."' EXIT
+trap 'exit 1' HUP INT TERM
 sync -- "$target" "$(dirname -- "$target")"
 if test "$target_name" = Okilum.AppImage && is_owned_regular_0600 "$stage/expected-build"; then
     if looks_like_type2_appimage_sh "$target"; then
         expected_build=$(cat -- "$stage/expected-build" | tr -d '[:space:]')
         case $expected_build in
             *[!0-9]*|'')
-                echo 'Invalid expected build for unpacked activation' >&2
+                reason='Invalid expected build for unpacked activation'
+                printf '%s\n' "$reason" >&2 || :
                 restore_previous_copy || exit 1
                 relaunch_previous "$@"
                 exit 0
@@ -1394,14 +1502,15 @@ if test "$target_name" = Okilum.AppImage && is_owned_regular_0600 "$stage/expect
         esac
         if ! unpack_target_into_stage_sh "$stage" "$target" ||
             ! activate_unpacked_build_sh "$expected_build" "$stage"; then
-            echo 'Unpacked activation failed; restoring previous AppImage' >&2
+            reason='Unpacked activation failed'
+            printf '%s\n' "$reason; restoring previous AppImage" >&2 || :
             restore_previous_copy || exit 1
             relaunch_previous "$@"
             exit 0
         fi
     fi
 fi
-echo 'Applied; previous.AppImage is the manual rollback copy'
+echo 'Applied; previous.AppImage is the manual rollback copy' || :
 unset APPIMAGE APPDIR LD_LIBRARY_PATH APPIMAGE_EXTRACT_AND_RUN
 # The application never inherits the transaction lock. A startup confirmation
 # commits this transaction; a later session exit must never trigger rollback.
@@ -1415,6 +1524,7 @@ helper_start=${helper_info#* }
         child_alive "$helper_pid" "$helper_start" || exit 1
         sleep 0.02
     done
+    trap - PIPE
     OKILUM_APPIMAGE_UPDATE_RECEIPT="$stage" runtime_exec "$@"
 ) 9>&- &
 child=$!
@@ -1426,7 +1536,7 @@ n=0
 while test ! -f "$stage/started" && child_alive "$child" "$child_start"; do
     n=$((n+1)); test "$n" -le 60 || {
         write_state timed_out "$child" "$child_start"
-        echo 'Startup confirmation timed out; application remains open, previous copy retained for manual recovery'
+        echo 'Startup confirmation timed out; application remains open, previous copy retained for manual recovery' || :
         exec 9>&-
         if offer_live_recovery_sh "$target" "$stage" "$child"; then
             if test ! -L "$lock" && test -f "$lock" && is_owned_regular_0600 "$lock"; then
@@ -1443,7 +1553,7 @@ while test ! -f "$stage/started" && child_alive "$child" "$child_start"; do
                         exit 0
                     fi
                     if ! child_alive "$child" "$child_start" && restore_previous_copy; then
-                        echo 'User chose rollback after timeout; previous AppImage restored and launched'
+                        echo 'User chose rollback after timeout; previous AppImage restored and launched' || :
                         relaunch_previous "$@"
                         exit 0
                     fi
@@ -1466,7 +1576,8 @@ if test -f "$stage/started"; then
     commit_transaction
     exit 0
 fi
-echo "Updated application exited before startup confirmation ($child_status); restoring previous AppImage" >&2
+reason="Updated application exited before startup confirmation ($child_status)"
+printf '%s\n' "$reason; restoring previous AppImage" >&2 || :
 # Do not clobber another install/update made while the child was starting.
 restore_previous_copy || exit 1
 relaunch_previous "$@"
@@ -1829,7 +1940,9 @@ mod tests {
     // A concurrent test can fork while fs::write still owns its writable fd.
     // CLOEXEC closes it on exec, but Linux can reject our probe before that.
     // Retry only kernel ETXTBSY; never hide permissions/noexec/fixture failures.
-    fn retry_text_busy<T>(operation: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    pub(super) fn retry_text_busy<T>(
+        operation: impl FnMut() -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
         let start = std::time::Instant::now();
         retry_text_busy_with(operation, || start.elapsed(), std::thread::sleep)
     }
@@ -2148,13 +2261,11 @@ mod tests {
             executable(&target, b"original");
             let stage = stage_directory(&target).unwrap();
             fs::hard_link(&target, stage.path().join("previous.AppImage")).unwrap();
-            let ready = "trap 'exit 1' HUP INT TERM\n";
+            let ready = "trap 'trap - EXIT; cleanup_unapplied; exit 1' HUP INT TERM\n";
             let script = apply_script();
             assert!(script.contains(ready));
-            let mut body = script.replace(
-                ready,
-                "trap 'exit 1' HUP INT TERM\nprintf ready > \"$stage/ready\"\n",
-            );
+            let mut body =
+                script.replace(ready, &format!("{ready}printf ready > \"$stage/ready\"\n"));
             if !signal {
                 assert!(body.contains("test \"$n\" -le 120"));
                 body = body
@@ -2763,7 +2874,16 @@ trace_stage shell-start
             .stderr(log);
         let (mut helper, _) = start_helper(command, lock.as_raw_fd(), false).unwrap();
         let status = helper.wait().unwrap();
-        let log = fs::read_to_string(&log_path).unwrap();
+        // The journal mirror's tee writes apply.log and may outlive the helper
+        // by a moment, so the last line can land after it exits.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let log = loop {
+            let log = fs::read_to_string(&log_path).unwrap();
+            if log.contains("transaction committed") || std::time::Instant::now() >= deadline {
+                break log;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         assert!(status.success(), "{status}: {log}");
         assert!(log.contains("transaction committed"), "{log}");
         let new_fds = fs::read_to_string(stage.join("new-fds")).unwrap();
