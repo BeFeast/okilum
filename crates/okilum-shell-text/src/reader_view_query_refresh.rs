@@ -4,7 +4,7 @@
 //! screen can be scrolled, searched and selected until [`show_next`] swaps the
 //! two in one step. Places move by the origin of each block, never by heading
 //! text.
-use crate::reader_view_query_eval::{Cache, Content, Evaluated, Next};
+use crate::reader_view_query_eval::{Cache, Content, Evaluated, Navigation, Next};
 use crate::reader_view_query_ui::{Blocks, Expansion};
 use gpui::{px, App, AppContext as _, Context, Entity, ListOffset, Window};
 use gpui_component::text::TextViewState;
@@ -29,6 +29,7 @@ fn new_content(cx: &mut App) -> Content {
         actions: Arc::new(Blocks::new()),
         tree_expansion: Expansion::default(),
         home_links: None,
+        indexed: false,
     }
 }
 
@@ -65,6 +66,7 @@ pub fn publish(
     content.headings = headings;
     content.heading_labels = labels;
     content.home_links = Some(links);
+    content.indexed = cache.request.as_ref().is_some_and(|made| made.indexed);
     content.map = evaluated.map.map(Arc::new);
     content.note = evaluated.note.map(Arc::new);
     content.markdown = home.markdown.as_str().into();
@@ -134,8 +136,12 @@ fn hits(text: &TextViewState, map: &PageMap, term: &str, sensitive: bool) -> Opt
 /// The swap, the first one too, waits while text is selected, and while a search
 /// is open whose current match is not at the top: a search always scrolls to its
 /// match.
+///
+/// A place in `navigation` that was asked for before the index was ready wins
+/// over the one on screen, as long as nobody scrolled.
 pub fn show_next(
     cache: &mut Cache,
+    navigation: &Navigation,
     note: &Entity<TextViewState>,
     find: Option<(String, bool)>,
     window: &mut Window,
@@ -178,13 +184,19 @@ pub fn show_next(
         current = carried.map_or(ordinal, |(_, number)| number);
     }
     let focused = shown.read(cx).focus_handle().is_focused(window);
-    let place = carry(old_map, new_map, place);
+    let wish = navigation.wished(cache.content.as_ref(), &shown, cx);
+    let place = wish
+        .and_then(|wish| content.landing(&[], wish).ok())
+        .unwrap_or_else(|| carry(old_map, new_map, place));
     content.text.update(cx, |state, cx| {
         state.scroll_to_prepared_position(place, cx);
         if current > 0 {
             state.step_search_match(current as isize, cx);
         }
     });
+    if let Some(wish) = wish {
+        navigation.landed(wish, &content.text, cx);
+    }
     if focused {
         let focus = content.text.read(cx).focus_handle().clone();
         window.focus(&focus, cx);

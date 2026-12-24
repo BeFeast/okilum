@@ -680,13 +680,10 @@ impl Reader {
         if !self.save_source(cx) {
             return;
         }
-        if let Some(position) = self
-            .pane
-            .navigation
-            .history_positions
-            .get_mut(self.pane.navigation.history_ix)
-        {
-            *position = self.pane.content.read(cx).list_state().logical_scroll_top();
+        let place = self.retained_document_position(cx);
+        let navigation = &mut self.pane.navigation;
+        if let Some(position) = navigation.history_positions.get_mut(navigation.history_ix) {
+            *position = place;
         }
         if let Some(index) = self.pane.navigation.history_nav {
             self.pane.navigation.history_ix = index;

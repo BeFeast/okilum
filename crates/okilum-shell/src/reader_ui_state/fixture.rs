@@ -50,11 +50,16 @@ impl ReaderView<'_> {
             .value()
             .to_string()
     }
+    /// The topic page on screen.
+    pub fn topic_page(&self) -> Option<gpui::Entity<gpui_component::text::TextViewState>> {
+        let page = self.reader.pane.query_navigation.active.borrow();
+        page.as_ref().map(|page| page.text.clone())
+    }
     pub fn history_index(&self) -> usize {
         self.reader.pane.navigation.history_ix
     }
     pub fn source_reader_position(&self) -> usize {
-        self.reader.ui_state.source_reader_position.unwrap().item_ix
+        self.reader.ui_state.source_reader_position.unwrap().item
     }
 }
 

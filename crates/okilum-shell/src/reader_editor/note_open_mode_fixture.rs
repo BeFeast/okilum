@@ -238,8 +238,8 @@ impl NoteOpenModeReader {
             r.pane
                 .navigation
                 .pending_landing
-                .unwrap_or_else(|| r.pane.content.read(cx).list_state().logical_scroll_top())
-                .item_ix
+                .unwrap_or_else(|| r.pane.place(cx))
+                .item
         })
     }
 }

@@ -1099,8 +1099,8 @@ impl Reader {
                     .pane
                     .navigation
                     .pending_landing
-                    .unwrap_or_else(|| self.pane.content.read(cx).list_state().logical_scroll_top())
-                    .item_ix;
+                    .unwrap_or_else(|| self.pane.place(cx))
+                    .item;
                 Some((
                     top,
                     self.pane.note_canonical_source.clone()?,

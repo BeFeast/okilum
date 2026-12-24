@@ -33,7 +33,7 @@ pub(crate) struct DocumentRequest {
     pub jump: Option<String>,
     pub heading: Option<String>,
     pub history_index: Option<usize>,
-    pub restore_position: Option<ListOffset>,
+    pub restore_position: Option<reader_ui_state::Position>,
 }
 
 enum LinkSource {
@@ -176,7 +176,7 @@ impl Reader {
                         return None;
                     }
                     if rel == self.pane.current_rel {
-                        return Some(self.pane.content.read(cx).list_state().logical_scroll_top());
+                        return Some(self.pane.place(cx));
                     }
                     self.pane
                         .navigation
@@ -347,9 +347,9 @@ impl Reader {
                             flash_block = Some(block);
                         }
                         task_text = text;
-                        request.restore_position = Some(ListOffset {
-                            item_ix: block,
-                            offset_in_item: px(0.),
+                        request.restore_position = Some(reader_ui_state::Position {
+                            item: block,
+                            ..Default::default()
                         });
                     }
                     Some(Err(line)) => unplaced_line = (!quiet).then_some(line),

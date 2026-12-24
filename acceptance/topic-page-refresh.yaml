@@ -1,0 +1,283 @@
+# State: a vault large enough to be indexed for seconds, with a short topic page
+# (exercise) and a long one (sleep). The page of a topic mixes its note with lists
+# made from the index. Actions: a cold start, a new note in the topic, Back and
+# Forward, and two relaunches. Visible: the page is there before its lists are, and
+# afterwards the same lines stay at the top of the window, whether they belong to
+# the note or to a generated list (#4192).
+vault: tests/fixtures/lifecycle-vault
+open: state/health/exercise/@index.md
+appearance: light
+preferences:
+  note_open_mode: read
+rig:
+  persistent_pointer: true
+region: [280, 90, 800, 650]
+ready_text: Original exercise notes
+generate:
+  - path: state/health/exercise/@index.md
+    kind: text
+    text: |
+      # Exercise routine
+
+      Original exercise notes.
+  - path: state/health/exercise/Route.md
+    kind: text
+    text: |
+      # Weekend route
+  - path: state/health/sleep/@index.md
+    kind: text
+    text: |
+      # Sleep routine
+
+      ## Cedar alpha
+
+      Cedar alpha first line of this section.
+      Cedar alpha second line keeps it tall.
+
+      ## Cedar bravo
+
+      Cedar bravo first line of this section.
+      Cedar bravo second line keeps it tall.
+
+      ## Cedar charlie
+
+      Cedar charlie first line of this section.
+      Cedar charlie second line keeps it tall.
+
+      ## Cedar delta
+
+      Cedar delta first line of this section.
+      Cedar delta second line keeps it tall.
+
+      ## Cedar echo
+
+      Cedar echo first line of this section.
+      Cedar echo second line keeps it tall.
+
+      ## Cedar foxtrot
+
+      Cedar foxtrot first line of this section.
+      Cedar foxtrot second line keeps it tall.
+
+      ## Cedar golf
+
+      Cedar golf first line of this section.
+      Cedar golf second line keeps it tall.
+
+      ## Cedar hotel
+
+      Cedar hotel first line of this section.
+      Cedar hotel second line keeps it tall.
+
+      ## Cedar india
+
+      Cedar india first line of this section.
+      Cedar india second line keeps it tall.
+
+      ## Cedar juliet
+
+      Cedar juliet first line of this section.
+      Cedar juliet second line keeps it tall.
+
+      ## Cedar kilo
+
+      Cedar kilo first line of this section.
+      Cedar kilo second line keeps it tall.
+
+      ## Cedar lima
+
+      Cedar lima first line of this section.
+      Cedar lima second line keeps it tall.
+
+      ## Cedar mike
+
+      Cedar mike first line of this section.
+      Cedar mike second line keeps it tall.
+
+      ## Cedar november
+
+      Cedar november first line of this section.
+      Cedar november second line keeps it tall.
+
+      ## Cedar oscar
+
+      Cedar oscar first line of this section.
+      Cedar oscar second line keeps it tall.
+
+      ## Cedar papa
+
+      Cedar papa first line of this section.
+      Cedar papa second line keeps it tall.
+
+      ## Cedar quebec
+
+      Cedar quebec first line of this section.
+      Cedar quebec second line keeps it tall.
+
+      ## Cedar romeo
+
+      Cedar romeo first line of this section.
+      Cedar romeo second line keeps it tall.
+
+      ## Cedar sierra
+
+      Cedar sierra first line of this section.
+      Cedar sierra second line keeps it tall.
+
+      ## Cedar tango
+
+      Cedar tango first line of this section.
+      Cedar tango second line keeps it tall.
+
+      ## Cedar uniform
+
+      Cedar uniform first line of this section.
+      Cedar uniform second line keeps it tall.
+
+      ## Cedar victor
+
+      Cedar victor first line of this section.
+      Cedar victor second line keeps it tall.
+
+      ## Cedar whiskey
+
+      Cedar whiskey first line of this section.
+      Cedar whiskey second line keeps it tall.
+
+      ## Cedar xray
+
+      Cedar xray first line of this section.
+      Cedar xray second line keeps it tall.
+
+      ## Cedar yankee
+
+      Cedar yankee first line of this section.
+      Cedar yankee second line keeps it tall.
+
+      ## Cedar zulu
+
+      Cedar zulu first line of this section.
+      Cedar zulu second line keeps it tall.
+generate_numbered:
+  - path: 'Archive/Entry-{i:04}.md'
+    count: 8192
+    text: |
+      # Archive entry {i}
+
+      [[missing-00]] [[missing-01]] [[missing-02]] [[missing-03]] [[missing-04]]
+      [[missing-05]] [[missing-06]] [[missing-07]] [[missing-08]] [[missing-09]]
+steps:
+  # Right after the first frames, while the vault is still being indexed.
+  - id: page-before-the-index
+    wait: 0
+    text_order: [Exercise routine, Original exercise notes, Preparing the list]
+    text_absent: Weekend route
+  - id: page-with-its-lists
+    wait_for_text: 90
+    text_order: [Exercise routine, Changed in 7 days, Weekend route, Original exercise notes, All notes]
+    text_absent: Preparing the list
+  - id: find-long-topic
+    keys: [k]
+    mods: [ctrl]
+  - id: type-long-topic
+    type: Sleep routine
+    type_delay_ms: 60
+    wait: 1
+  - id: open-long-topic
+    keys: [Return]
+    wait: 1
+    text_order: [Sleep routine, Changed in 7 days]
+  # A block of the note is being read. A list above it grows on a refresh.
+  - id: read-the-note
+    scroll: [680, 400, 1500]
+    wait: 2
+    text: Cedar
+    text_absent: [Sleep routine, Changed in 7 days]
+  - id: refresh-keeps-the-place
+    vault_create:
+      path: state/health/sleep/Harbor.md
+      source: |
+        # Harbor lantern
+    wait: 8
+    text: Cedar
+    changed_from: read-the-note
+    min_changed_pixels: 0
+    max_changed_pixels: 1600
+  # Control: the page was replaced, and the new note is above the place.
+  - id: refresh-happened
+    scroll: [680, 400, -20000]
+    wait_for_text: 30
+    text_order: [Sleep routine, Changed in 7 days, Harbor lantern]
+  - id: read-the-note-again
+    scroll: [680, 400, 1500]
+    wait: 2
+    text: Cedar
+    text_absent: [Sleep routine, Harbor lantern]
+  - id: find-short-topic
+    keys: [k]
+    mods: [ctrl]
+  - id: type-short-topic
+    type: Exercise routine
+    type_delay_ms: 60
+    wait: 1
+  - id: open-short-topic
+    keys: [Return]
+    wait: 1
+    text: Original exercise notes
+    text_absent: Cedar
+  - id: back-to-the-note
+    keys: [Left]
+    mods: [alt]
+    wait: 3
+    text: Cedar
+    changed_from: read-the-note-again
+    min_changed_pixels: 0
+    max_changed_pixels: 1600
+  - id: forward
+    keys: [Right]
+    mods: [alt]
+    wait: 1
+    text: Original exercise notes
+    text_absent: Cedar
+  - id: back-once-more
+    keys: [Left]
+    mods: [alt]
+    wait: 3
+    text: Cedar
+    changed_from: read-the-note-again
+    min_changed_pixels: 0
+    max_changed_pixels: 1600
+  - id: relaunch-in-the-note
+    restart: true
+    wait: 3
+    text: Cedar
+  # Late enough for the page that is made with the index.
+  - id: relaunched-in-the-note
+    wait: 20
+    text: Cedar
+    changed_from: read-the-note-again
+    min_changed_pixels: 0
+    max_changed_pixels: 1600
+  # Now a generated list is at the top: the title is gone, the list is not.
+  - id: back-at-the-top
+    scroll: [680, 400, -20000]
+    wait_for_text: 30
+    text_order: [Sleep routine, Changed in 7 days, Harbor lantern]
+  - id: read-the-list
+    scroll: [680, 400, 110]
+    wait: 2
+    text: Harbor lantern
+    text_absent: Sleep routine
+  # The first page after a relaunch does not have this list yet.
+  - id: relaunch-in-the-list
+    restart: true
+    wait: 3
+    wait_for_text: 60
+    text: Harbor lantern
+    text_absent: Sleep routine
+  - id: relaunched-in-the-list
+    wait: 2
+    text: Harbor lantern
+    changed_from: read-the-list
+    min_changed_pixels: 0
+    max_changed_pixels: 1600

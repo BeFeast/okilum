@@ -107,6 +107,7 @@ fn restored_document_state(cx: &mut TestAppContext, source: bool, live_preview: 
         position: Position {
             item: 14,
             offset: 0.,
+            generated: None,
         },
         history: vec![
             Visit {
@@ -118,6 +119,7 @@ fn restored_document_state(cx: &mut TestAppContext, source: bool, live_preview: 
                 position: Position {
                     item: 14,
                     offset: 0.,
+                    generated: None,
                 },
             },
         ],
