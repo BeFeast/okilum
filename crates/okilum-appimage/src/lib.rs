@@ -1290,9 +1290,10 @@ restore_verified_copy() {
     test "$prev_actual" = "$original" || return 1
     mv -f -- "$stage/previous.AppImage" "$target" || return 1
     restored_stage=$stage
-    sync -- "$target" "$parent" || return 1
+    # Clear the state last: until then every start repeats the rest.
     restore_previous_build_record_sh "$stage" "$target"
-    restore_previous_unpacked_active_sh "$stage"
+    restore_previous_unpacked_active_sh "$stage" || return 1
+    sync -- "$target" "$parent" || return 1
     remove_state
 }
 # The journal mirror's tee writes the log asynchronously; give it a second.
@@ -1356,6 +1357,7 @@ check_restart() {
     test "$rc" -eq 0 || restart_failed "$3 exited during restart (status $rc)."
 }
 relaunch_previous() {
+    select_runtime_sh verified
     exec 9>&-
     unset APPIMAGE APPDIR LD_LIBRARY_PATH APPIMAGE_EXTRACT_AND_RUN OKILUM_APPIMAGE_UPDATE_RECEIPT
     (
@@ -1363,7 +1365,7 @@ relaunch_previous() {
         if test -n "$restored_stage"; then
             export OKILUM_APPIMAGE_ROLLED_BACK="$restored_stage"
         fi
-        verified_exec "$@"
+        selected_exec "$@"
     ) </dev/null 9>&- &
     restored=$!
     info=$(proc_stat_info "$restored") || info="gone 0"
@@ -1409,7 +1411,9 @@ refuse_before_swap() {
     exit 1
 }
 trap cleanup_unapplied EXIT
-trap 'exit 1' HUP INT TERM
+# Session end before the swap: the installed file is untouched, so tidy up and
+# stop. Neither relaunch nor warn while the user is logging out.
+trap 'trap - EXIT; cleanup_unapplied; exit 1' HUP INT TERM
 # Gate (#3077): the app first moves this helper out of its service unit and
 # then closes the write end. Builtins only until here: no child process.
 if test -e /dev/fd/8; then
@@ -1465,6 +1469,7 @@ write_state applying 0 0 || refuse_before_swap 'Could not write apply state; ref
 # never syncfs of the entire busy filesystem. Persist the rename directory too.
 mv -f -- "$stage/new.AppImage" "$target" || refuse_before_swap 'Could not replace AppImage; refusing apply' "$@"
 trap 'restart_failed "Okilum could not finish the update or restart."' EXIT
+trap 'exit 1' HUP INT TERM
 sync -- "$target" "$(dirname -- "$target")"
 if test "$target_name" = Okilum.AppImage && is_owned_regular_0600 "$stage/expected-build"; then
     if looks_like_type2_appimage_sh "$target"; then
@@ -1497,13 +1502,14 @@ unset APPIMAGE APPDIR LD_LIBRARY_PATH APPIMAGE_EXTRACT_AND_RUN
 helper_pid=$$
 helper_info=$(proc_stat_info "$helper_pid")
 helper_start=${helper_info#* }
+select_runtime_sh
 (
     while test ! -f "$stage/probe-go"; do
         child_alive "$helper_pid" "$helper_start" || exit 1
         sleep 0.02
     done
     trap - PIPE
-    OKILUM_APPIMAGE_UPDATE_RECEIPT="$stage" runtime_exec "$@"
+    OKILUM_APPIMAGE_UPDATE_RECEIPT="$stage" selected_exec "$@"
 ) 9>&- &
 child=$!
 child_info=$(proc_stat_info "$child")
@@ -1918,7 +1924,9 @@ mod tests {
     // A concurrent test can fork while fs::write still owns its writable fd.
     // CLOEXEC closes it on exec, but Linux can reject our probe before that.
     // Retry only kernel ETXTBSY; never hide permissions/noexec/fixture failures.
-    fn retry_text_busy<T>(operation: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    pub(super) fn retry_text_busy<T>(
+        operation: impl FnMut() -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
         let start = std::time::Instant::now();
         retry_text_busy_with(operation, || start.elapsed(), std::thread::sleep)
     }
@@ -2237,13 +2245,11 @@ mod tests {
             executable(&target, b"original");
             let stage = stage_directory(&target).unwrap();
             fs::hard_link(&target, stage.path().join("previous.AppImage")).unwrap();
-            let ready = "trap 'exit 1' HUP INT TERM\n";
+            let ready = "trap 'trap - EXIT; cleanup_unapplied; exit 1' HUP INT TERM\n";
             let script = apply_script();
             assert!(script.contains(ready));
-            let mut body = script.replace(
-                ready,
-                "trap 'exit 1' HUP INT TERM\nprintf ready > \"$stage/ready\"\n",
-            );
+            let mut body =
+                script.replace(ready, &format!("{ready}printf ready > \"$stage/ready\"\n"));
             if !signal {
                 assert!(body.contains("test \"$n\" -le 120"));
                 body = body
@@ -2674,8 +2680,8 @@ trace_stage shell-start
                 "trace_stage post-rename-message\necho 'Applied;",
             ),
             (
-                "OKILUM_APPIMAGE_UPDATE_RECEIPT=\"$stage\" runtime_exec",
-                "trace_stage child-spawn\nOKILUM_APPIMAGE_UPDATE_RECEIPT=\"$stage\" runtime_exec",
+                "OKILUM_APPIMAGE_UPDATE_RECEIPT=\"$stage\" selected_exec",
+                "trace_stage child-spawn\nOKILUM_APPIMAGE_UPDATE_RECEIPT=\"$stage\" selected_exec",
             ),
             (
                 "if test -f \"$stage/started\"; then",
