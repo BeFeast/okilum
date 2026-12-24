@@ -110,12 +110,16 @@ fn carry(old: Option<&PageMap>, new: Option<&PageMap>, place: ListOffset) -> Lis
         })
 }
 
-/// The search matches in each block, if they add up to what the view found.
-fn hits(text: &TextViewState, map: &PageMap, term: &str, sensitive: bool) -> Option<Vec<usize>> {
-    let term = regex::RegexBuilder::new(&regex::escape(term))
+fn matcher(term: &str, sensitive: bool) -> Option<regex::Regex> {
+    regex::RegexBuilder::new(&regex::escape(term))
         .case_insensitive(!sensitive)
         .build()
-        .ok()?;
+        .ok()
+}
+
+/// The search matches in each block, if they add up to what the view found.
+fn hits(text: &TextViewState, map: &PageMap, term: &str, sensitive: bool) -> Option<Vec<usize>> {
+    let term = matcher(term, sensitive)?;
     let rendered = text.rendered_text();
     let hits: Vec<_> = map
         .block_ranges()
@@ -135,7 +139,8 @@ fn hits(text: &TextViewState, map: &PageMap, term: &str, sensitive: bool) -> Opt
 ///
 /// The swap, the first one too, waits while text is selected, and while a search
 /// is open whose current match is not at the top: a search always scrolls to its
-/// match.
+/// match. For the same reason it waits if only the next page has a match, unless
+/// the page is at its top.
 ///
 /// A place in `navigation` that was asked for before the index was ready wins
 /// over the one on screen, as long as nobody scrolled.
@@ -170,6 +175,16 @@ pub fn show_next(
         let block = shown.read(cx).search_match_block();
         if block.is_some_and(|block| block != place.item_ix) {
             return;
+        }
+        // Asked without starting a search there: that would ask for a frame,
+        // and each frame comes back here.
+        let at_top = place.item_ix == 0 && place.offset_in_item == px(0.);
+        if block.is_none() && !at_top {
+            let rendered = content.text.read(cx).rendered_text();
+            let new = matcher(term, *sensitive);
+            if new.is_some_and(|new| new.is_match(rendered.as_str())) {
+                return;
+            }
         }
         content.text.update(cx, |state, cx| {
             state.set_search_case_sensitive(*sensitive, cx);
