@@ -353,7 +353,8 @@ impl State {
             next.all_files = previous.all_files;
             next.all_files_at = previous.all_files_at;
         }
-        crate::storage_failure::replace_file(&temporary, path, &serde_json::to_vec(&next)?)?;
+        let bytes = serde_json::to_vec(&next)?;
+        crate::storage_failure::replace_file("sidebar", &temporary, path, &bytes)?;
         Ok(())
     }
 

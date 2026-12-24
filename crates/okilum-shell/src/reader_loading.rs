@@ -2739,8 +2739,11 @@ impl Reader {
                         }
                     })
                     .await;
+                if result.is_ok() {
+                    okilum_shell_kit::storage_failure::saved("history");
+                }
                 if let Err(error) = result {
-                    if okilum_shell_kit::storage_failure::report(&error) {
+                    if okilum_shell_kit::storage_failure::report("history", &error) {
                         diagnostic_error!("Reading history could not be saved: {error:#}");
                         continue;
                     }

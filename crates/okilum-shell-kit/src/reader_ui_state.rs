@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::reading_density::ReadingDensity;
 
+/// This writer's name in the shared unsaved-state notice.
+const UI_STATE: &str = "ui";
 const VERSION: u32 = 1;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -1407,7 +1409,7 @@ fn schedule(cx: &mut App) {
                 Ok(true) => cx.update(|cx| mark_saved(generation, cx)),
                 Ok(false) => {}
                 Err(error) => {
-                    crate::storage_failure::report(&error);
+                    crate::storage_failure::report(UI_STATE, &error);
                     diagnostic_error!("Cannot save UI state: {error:#}");
                 }
             }
@@ -1463,7 +1465,7 @@ pub fn flush_async(cx: &mut App) -> Task<anyhow::Result<()>> {
                 Ok(())
             }
             Err(error) => {
-                crate::storage_failure::report(&error);
+                crate::storage_failure::report(UI_STATE, &error);
                 diagnostic_error!("Cannot flush UI state: {error:#}");
                 Err(error)
             }
@@ -1512,7 +1514,7 @@ pub fn flush(cx: &mut App) {
         match job.run_serialized(&writer, &written, true) {
             Ok(_) => mark_saved(job.generation, cx),
             Err(error) => {
-                crate::storage_failure::report(&error);
+                crate::storage_failure::report(UI_STATE, &error);
                 diagnostic_error!("Cannot flush UI state: {error:#}");
             }
         }
@@ -2582,6 +2584,7 @@ pub fn set_reading(font: f32, width: f32, cx: &mut App) {
 }
 
 fn mark_saved(generation: u64, cx: &mut App) {
+    crate::storage_failure::saved(UI_STATE);
     if cx.try_global::<Store>().is_none() {
         return;
     }

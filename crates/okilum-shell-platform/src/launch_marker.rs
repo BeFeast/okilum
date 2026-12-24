@@ -21,6 +21,25 @@ fn marker_options() -> fs::OpenOptions {
     options
 }
 
+/// Create the marker under its final name. If it cannot be made durable it is
+/// removed again: left unlocked, it would read as a crash at the next launch.
+/// `sync` is a parameter so that this Windows path is tested everywhere.
+#[cfg(any(windows, test))]
+fn create_direct(
+    marker: &Path,
+    create: impl FnOnce() -> std::io::Result<File>,
+    sync: impl FnOnce(&File) -> std::io::Result<()>,
+) -> std::io::Result<File> {
+    let lock = create()?;
+    if let Err(error) = sync(&lock) {
+        // The handle shares deletion only; close it so removal is immediate.
+        drop(lock);
+        let _ = fs::remove_file(marker);
+        return Err(error);
+    }
+    Ok(lock)
+}
+
 pub struct Run {
     marker: PathBuf,
     pub stale: Vec<PathBuf>,
@@ -60,12 +79,12 @@ impl Run {
             lock
         };
         #[cfg(windows)]
-        let lock = {
-            // Creation and sharing exclusion happen in the same native open.
-            let lock = marker_options().create_new(true).open(&marker)?;
-            lock.sync_all()?;
-            lock
-        };
+        // Creation and sharing exclusion happen in the same native open.
+        let lock = create_direct(
+            &marker,
+            || marker_options().create_new(true).open(&marker),
+            File::sync_all,
+        )?;
         Ok(Self {
             marker,
             stale,
@@ -165,7 +184,7 @@ impl Prepared {
                     // A disk that refuses the new marker is no evidence of a
                     // crash: safe startup would reset the layout and save that
                     // once space is freed (#4232). Old markers still count.
-                    let unwritable = okilum_shell_kit::storage_failure::report(&error);
+                    let unwritable = okilum_shell_kit::storage_failure::report_once(&error);
                     recovering |= !unwritable
                         || Run::stale(&directory.join("reader-runs"))
                             .map_or(true, |stale| !stale.is_empty());
@@ -198,5 +217,24 @@ mod tests {
         // Dropped without `clean`: the earlier launch crashed.
         drop(Run::begin(state.path()).unwrap());
         assert!(begin_refused());
+    }
+
+    #[test]
+    fn a_marker_that_cannot_be_made_durable_is_removed() {
+        let state = tempfile::tempdir().unwrap();
+        let runs = state.path().join("reader-runs");
+        fs::create_dir(&runs).unwrap();
+        let marker = runs.join("injected.active");
+        let create = || File::create_new(&marker);
+        let full = |_: &File| Err(std::io::ErrorKind::StorageFull.into());
+        assert!(create_direct(&marker, create, full).is_err());
+        let next = Prepared::begin(state.path(), None);
+        assert!(!next.recovering, "a failed launch marker read as a crash");
+        // Control: a durable marker nobody cleaned is a crash.
+        drop(create_direct(&marker, create, File::sync_all).unwrap());
+        assert!(Prepared::begin(state.path(), None).recovering);
+        // An existing marker of another launch is never removed.
+        assert!(create_direct(&marker, create, File::sync_all).is_err());
+        assert!(marker.exists());
     }
 }

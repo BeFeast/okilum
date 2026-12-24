@@ -356,7 +356,7 @@ fn flush(cx: &mut App) {
         std::fs::create_dir_all(parent)?;
         let temp = parent.join(format!(".window-frames-{}.json", uuid::Uuid::new_v4()));
         let bytes = serde_json::to_vec(&state.saved)?;
-        crate::storage_failure::replace_file(&temp, &state.path, &bytes)?;
+        crate::storage_failure::replace_file("frames", &temp, &state.path, &bytes)?;
         state.dirty = false;
         Ok(())
     })();

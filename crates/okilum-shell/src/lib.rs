@@ -395,7 +395,12 @@ fn save_appearance(vault: Option<&Path>, cx: &App) {
             std::fs::create_dir_all(parent)?;
             let temporary = parent.join(format!(".appearance-{}.json", uuid::Uuid::new_v4()));
             let json = appearance_settings_json(value, brand::theme_id(cx)).to_string();
-            okilum_shell_kit::storage_failure::replace_file(&temporary, &path, json.as_bytes())
+            okilum_shell_kit::storage_failure::replace_file(
+                "appearance",
+                &temporary,
+                &path,
+                json.as_bytes(),
+            )
         })();
         if let Err(error) = saved {
             diagnostic_error!("Could not save appearance: {error}");

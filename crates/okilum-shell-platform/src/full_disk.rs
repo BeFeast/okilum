@@ -53,7 +53,7 @@ impl FullDisk {
         let limit = getrlimit(Resource::Fsize);
         let filler = std::env::var_os(VOLUME).map(|volume| {
             let path = PathBuf::from(volume).join("filler");
-            let mut file = std::fs::File::create(&path).unwrap();
+            let mut file = std::fs::File::create_new(&path).unwrap();
             let error = loop {
                 if let Err(error) = file.write_all(&[0; 4096]) {
                     break error;

@@ -1,13 +1,15 @@
 use okilum_shell::reader_instance_fixture::{connect, connect_reserved};
 use okilum_shell::reader_open_fixture::Opts;
-use okilum_shell_platform::reader_instance::{Endpoint, Instance, Request, StartupReservation};
+use okilum_shell_platform::reader_instance::{
+    Endpoint, Instance, Ownership, Request, StartupReservation,
+};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
 struct PrimaryFixture {
-    _lock: std::fs::File,
+    _lock: Ownership,
     requests: async_channel::Receiver<Request>,
     endpoint: Endpoint,
 }
@@ -29,7 +31,7 @@ impl PrimaryFixture {
     }
 
     fn wake_listener(&self) -> anyhow::Result<()> {
-        let address = (std::net::Ipv4Addr::LOCALHOST, self.endpoint.port).into();
+        let address = (std::net::Ipv4Addr::LOCALHOST, self.endpoint.greeting_port).into();
         let timeout = Duration::from_secs(2);
         let mut stream = TcpStream::connect_timeout(&address, timeout)?;
         stream.set_read_timeout(Some(timeout))?;
@@ -46,9 +48,12 @@ impl PrimaryFixture {
             }),
         )?;
         stream.write_all(b"\n")?;
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer)?;
+        // The owner's greeting, and no acknowledgement after it.
         anyhow::ensure!(
-            stream.read(&mut [0; 1])? == 0,
-            "closed fixture acknowledged a request"
+            answer.len() == 65 && !answer.contains("OK"),
+            "closed fixture acknowledged a request: {answer}"
         );
         Ok(())
     }

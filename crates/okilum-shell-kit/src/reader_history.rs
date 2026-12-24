@@ -756,7 +756,7 @@ impl ReadingHistory {
         // A disk that refuses the lock or the rename leaves the invalid file as
         // it is; the vault still opens, without its last document (#4232).
         let unsaved = |error: anyhow::Error| {
-            if crate::storage_failure::report(&error) {
+            if crate::storage_failure::report_once(&error) {
                 diagnostic_error!("Invalid reading history stays in place: {error:#}");
                 return Ok((None, None));
             }

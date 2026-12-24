@@ -1,10 +1,10 @@
 //! What the user sees when Okilum cannot write its own files (#4232): one
 //! notice in an app that opened, or a window with the reason when a safety
 //! check (the instance lock, Sprint isolation) refused the start.
-use crate::reader_toast;
 use gpui::*;
 use gpui_component::{
     button::Button, notification::Notification, v_flex, ActiveTheme as _, Root, Theme, TitleBar,
+    WindowExt as _,
 };
 use okilum_shell_kit::{
     brand,
@@ -12,26 +12,28 @@ use okilum_shell_kit::{
 };
 use std::time::Duration;
 
-/// Show the first failed save of this process in the front window, whenever it
-/// happens. It stays until the user closes it. Nothing is polled before that.
+/// Show each outage of Okilum's own storage once, in the front window, whenever
+/// it begins. It stays until the user closes it. Nothing is polled before that.
 pub fn install_unsaved_notice(cx: &mut App) {
     let (send, failed) = async_channel::bounded(1);
     storage_failure::listen(move |reason| {
         let _ = send.try_send(reason);
     });
     cx.spawn(async move |cx| {
-        let Ok(reason) = failed.recv().await else {
-            return;
-        };
-        // The endpoint and markers fail before any window exists.
-        while !cx.update(|cx| show_unsaved_notice(reason, cx)) {
-            cx.background_executor()
-                .timer(Duration::from_millis(100))
-                .await;
+        while let Ok(reason) = failed.recv().await {
+            // The endpoint and markers fail before any window exists.
+            while !cx.update(|cx| show_unsaved_notice(reason, cx)) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+            }
         }
     })
     .detach();
 }
+
+/// A repeated notice replaces the one still open instead of stacking.
+struct Unsaved;
 
 fn show_unsaved_notice(reason: Reason, cx: &mut App) -> bool {
     let windows = cx.active_window().into_iter().chain(cx.windows());
@@ -42,8 +44,13 @@ fn show_unsaved_notice(reason: Reason, cx: &mut App) -> bool {
         .update(cx, |_, window, cx| {
             // The root is on loan here, and the toast is pushed into it.
             window.defer(cx, move |window, cx| {
-                let notice = Notification::new().message(reason.message());
-                reader_toast::push(notice, None, window, cx);
+                let notice = Notification::new()
+                    .id::<Unsaved>()
+                    .message(reason.message())
+                    .placement(Anchor::BottomRight)
+                    .py_2()
+                    .autohide(false);
+                window.push_notification(notice, cx);
             });
         })
         .is_ok()
@@ -145,7 +152,6 @@ impl Render for Refused {
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
-    use gpui_component::WindowExt as _;
 
     #[gpui::test]
     fn a_refused_start_opens_a_window_with_the_reason(cx: &mut TestAppContext) {
@@ -221,8 +227,15 @@ mod tests {
         }
         // Lock files exist after any earlier session.
         drop(crate::reader_instance::open_lock(&state).unwrap());
-        let before = snapshot(fixture.path());
-        assert!(before.len() >= 6, "{:?}", before.keys());
+        // The endpoint of an earlier owner is no user state: it is withdrawn.
+        let endpoint = state.join("reader-instance.json");
+        let saved = || {
+            let mut files = snapshot(fixture.path());
+            files.remove(&endpoint);
+            files
+        };
+        let before = saved();
+        assert!(before.len() >= 5, "{:?}", before.keys());
 
         let disk = FullDisk::fill();
         let Ok(Instance::Primary(_lock, requests)) =
@@ -267,7 +280,7 @@ mod tests {
             .unwrap();
         assert_eq!(notices, 1, "one lasting notice for every refused file");
         assert_eq!(
-            snapshot(fixture.path()),
+            saved(),
             before,
             "saved files changed or partial files were left behind"
         );
@@ -276,14 +289,13 @@ mod tests {
         assert_eq!(save_everything(cx, &mut sidebar), [true; 3]);
         cx.update(|cx| assert!(ui::flush_is_current(cx)));
         assert!(load_recorded_windows(&state).is_empty());
-        let saved: serde_json::Value =
+        let ui: serde_json::Value =
             serde_json::from_slice(&std::fs::read(state.join("reader-ui.json")).unwrap()).unwrap();
-        assert_eq!(saved["toolbar_labels"], true, "earlier settings are kept");
-        assert_eq!(saved["shortcut_toast"], true, "new settings are saved");
+        assert_eq!(ui["toolbar_labels"], true, "earlier settings are kept");
+        assert_eq!(ui["shortcut_toast"], true, "new settings are saved");
         // The endpoint follows on its own, so later launches reach this one.
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        let earlier = &before[&state.join("reader-instance.json")];
-        while std::fs::read(state.join("reader-instance.json")).unwrap() == *earlier {
+        while !endpoint.exists() {
             assert!(std::time::Instant::now() < deadline, "endpoint not retried");
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -292,6 +304,25 @@ mod tests {
             Instance::Forwarded
         ));
         requests.try_recv().unwrap();
+
+        // Dismissed, recovered, and full once more: that is news again.
+        let shown = |cx: &mut TestAppContext| {
+            cx.executor().advance_clock(Duration::from_secs(10));
+            cx.run_until_parked();
+            window
+                .update(cx, |_, window, cx| window.notifications(cx).len())
+                .unwrap()
+        };
+        window
+            .update(cx, |_, window, cx| crate::reader_toast::dismiss(window, cx))
+            .unwrap();
+        assert_eq!(shown(cx), 0, "control: dismissed");
+        let disk = FullDisk::fill();
+        for _ in 0..2 {
+            assert!(sidebar.save(&sidebar_path).is_err());
+            assert_eq!(shown(cx), 1, "the later outage is shown");
+        }
+        disk.free();
     }
 
     #[test]

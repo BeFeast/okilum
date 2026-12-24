@@ -42,7 +42,7 @@ pub fn write_modes(directory: &Path, windows: &[Window], modes: &[bool]) -> anyh
     };
     let temporary = directory.join(format!("{FILE}.{}.tmp", uuid::Uuid::new_v4()));
     let bytes = serde_json::to_vec_pretty(&saved)?;
-    crate::storage_failure::replace_file(&temporary, &directory.join(FILE), &bytes)?;
+    crate::storage_failure::replace_file("windows", &temporary, &directory.join(FILE), &bytes)?;
     Ok(())
 }
 
