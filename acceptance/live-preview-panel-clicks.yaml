@@ -2,6 +2,9 @@
 # moved the caret of the note beneath, and Ctrl+click opened the link there. The
 # link paragraph fills the whole area under the panel, so both presses land on it.
 appearance: light
+# A single click needs a pointer that outlives the press.
+rig:
+  persistent_pointer: true
 preferences:
   note_open_mode: read
 note: |-
