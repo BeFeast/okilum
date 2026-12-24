@@ -3,13 +3,14 @@
 //! Reads pending proposals for the active note from `okilum_core::agent_write::AgentWriteStore`.
 //! - Accept checks the active editor/disk revision, saves through Okilum's safe atomic path
 //!   (`okilum-safe-write` + `okilum-write-authority`), reloads the note, and surfaces conflict UI
-//!   without overwriting when the note changed since the proposal was created.
+//!   without overwriting when the note changed since the proposal was created. It names the
+//!   version on screen: a proposal that moved meanwhile is shown again instead of written.
 //! - Reject marks the proposal rejected without touching the note.
 
 use super::*;
 use okilum_core::agent_write::{
     compute_line_diff, editor_buffer_matches_revision, AgentProposal, AgentWriteErrorCode,
-    AgentWriteStore, DiffLine,
+    AgentWriteStore, DiffLine, ShownProposal,
 };
 
 #[derive(Default)]
@@ -73,7 +74,7 @@ impl Reader {
 
     pub(super) fn accept_agent_proposal(
         &mut self,
-        proposal_id: String,
+        shown: ShownProposal,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -84,7 +85,7 @@ impl Reader {
             .agent_proposals
             .pending
             .iter()
-            .find(|p| p.proposal_id == proposal_id)
+            .find(|p| p.proposal_id == shown.proposal_id)
             .cloned()
         else {
             return;
@@ -104,7 +105,7 @@ impl Reader {
                 if !editor_buffer_matches_revision(
                     disk_bytes.as_deref(),
                     &live_text,
-                    proposal.expected_revision.as_deref(),
+                    shown.expected_revision.as_deref(),
                 ) {
                     self.agent_proposals.notice = Some(
                         "Conflict: the note has unsaved edits since this proposal was created. Your version was kept."
@@ -117,7 +118,7 @@ impl Reader {
             }
         }
 
-        match store.accept_proposal(&proposal_id) {
+        match store.accept_proposal(&shown) {
             Ok(_result) => {
                 self.agent_proposals.notice = None;
                 self.agent_proposals.fingerprint.clear();
@@ -131,6 +132,14 @@ impl Reader {
                         .into(),
                 );
                 self.link_notice = self.agent_proposals.notice.clone().map(Into::into);
+                self.agent_proposals.fingerprint.clear();
+                self.refresh_agent_proposals(cx);
+            }
+            Err(err) if err.code == AgentWriteErrorCode::ProposalChanged => {
+                self.agent_proposals.notice = Some(
+                    "The note changed, so this diff was updated. Check it, then accept again."
+                        .into(),
+                );
                 self.agent_proposals.fingerprint.clear();
                 self.refresh_agent_proposals(cx);
             }
@@ -202,7 +211,7 @@ impl Reader {
 
         let proposal = self.agent_proposals.pending.first()?;
         let total = self.agent_proposals.pending.len();
-        let proposal_id_accept = proposal.proposal_id.clone();
+        let shown = proposal.shown();
         let proposal_id_reject = proposal.proposal_id.clone();
         let proposed_text = proposal
             .proposed_text()
@@ -251,7 +260,7 @@ impl Reader {
                             .outline()
                             .label("Accept")
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.accept_agent_proposal(proposal_id_accept.clone(), window, cx);
+                                this.accept_agent_proposal(shown.clone(), window, cx);
                             })),
                     )
                     .child(
@@ -319,5 +328,96 @@ impl Reader {
                 })
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+    use okilum_core::agent_source::bytes_revision;
+    use okilum_core::agent_write::{ByteRangeEdit, ProposeEditRequest};
+
+    #[gpui::test]
+    fn the_next_diff_is_ready_after_an_accept_and_an_outdated_one_is_not_written(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(crate::test_init);
+        let temp = tempfile::tempdir().unwrap();
+        let (vault, state) = (temp.path().join("vault"), temp.path().join("state"));
+        std::fs::create_dir_all(&vault).unwrap();
+        let note = vault.join("n.md");
+        std::fs::write(&note, "one two three four\n").unwrap();
+        let store = AgentWriteStore::open(&vault, Some(&state)).unwrap();
+        for (start, end, text) in [(0, 3, "1"), (4, 7, "2"), (8, 13, "3"), (14, 18, "4")] {
+            let edit = ByteRangeEdit {
+                byte_range: [start, end],
+                replacement: Some(text.into()),
+                replacement_base64: None,
+            };
+            store
+                .propose_edit(ProposeEditRequest {
+                    path: "n.md".into(),
+                    expected_revision: Some(bytes_revision(b"one two three four\n")),
+                    content_base64: None,
+                    edits: Some(vec![edit]),
+                    rationale: String::new(),
+                    sources: vec![],
+                    operation_id: None,
+                })
+                .unwrap();
+        }
+        let mut reader = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                Reader::new(
+                    Opts {
+                        vault: Some(vault.clone()),
+                        open_path: Some(note.clone()),
+                        index_dir: Some(temp.path().join("index")),
+                        session_directory: Some(state.clone()),
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                )
+            });
+            reader = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let reader = reader.unwrap();
+        visual.run_until_parked();
+        let text = || std::fs::read_to_string(&note).unwrap();
+
+        // Two Accepts in a row, with no refresh asked for in between.
+        reader.update_in(visual, |r, window, cx| {
+            r.refresh_agent_proposals(cx);
+            assert_eq!(r.agent_proposals.pending.len(), 4);
+            for _ in 0..2 {
+                let shown = r.agent_proposals.pending[0].shown();
+                r.accept_agent_proposal(shown, window, cx);
+                assert_eq!(r.agent_proposals.notice, None);
+                assert_eq!(r.agent_proposals.current_text, text());
+            }
+        });
+        assert_eq!(text(), "1 2 three four\n");
+
+        // Another window accepts the last one while this diff is open.
+        reader.update_in(visual, |r, window, cx| {
+            let shown = r.agent_proposals.pending[0].shown();
+            let other = r.agent_proposals.pending[1].shown();
+            store.accept_proposal(&other).unwrap();
+            r.accept_agent_proposal(shown.clone(), window, cx);
+            assert_eq!(text(), "1 2 three 4\n");
+            let notice = r.agent_proposals.notice.clone().unwrap();
+            assert!(notice.contains("diff was updated"), "{notice}");
+            assert_eq!(r.agent_proposals.pending.len(), 1);
+            assert_eq!(r.agent_proposals.current_text, text());
+            let fresh = r.agent_proposals.pending[0].shown();
+            assert_ne!(fresh, shown);
+            r.accept_agent_proposal(fresh, window, cx);
+            assert_eq!(r.agent_proposals.notice, None);
+        });
+        assert_eq!(text(), "1 2 3 4\n");
     }
 }
