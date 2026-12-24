@@ -1,4 +1,4 @@
-"""Every test filter in the native Windows workflows selects a test that exists.
+"""Every test filter in the native Windows workflows and checks selects a test that exists.
 
 The companion of test_macos_test_filters.py (#4178). The two Forgejo native lanes are
 PowerShell and the shared macOS/Windows lanes are Bash, so the few constructs their
@@ -8,8 +8,14 @@ import importlib.util
 from pathlib import Path
 import re
 import shlex
+import subprocess
+import sys
+import tempfile
 import unittest
+from unittest import mock
 
+# Also importable as `python3 -m unittest scripts/ci/test_windows_test_filters.py`.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_macos_test_filters import ROOT, unmatched
 
 
@@ -17,6 +23,14 @@ WORKFLOWS = ROOT / '.github/workflows'
 POWERSHELL = ('forgejo-native-core.yml', 'forgejo-native-shell.yml')
 BASH = ('embeds-native.yml', 'manager-panels-native.yml', 'manifests-native.yml',
         'math-native.yml', 'rules-native.yml', 'updater-native.yml')
+
+
+def script(name):
+    spec = importlib.util.spec_from_file_location(
+        name.replace('-', '_'), Path(__file__).with_name(name + '.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def cargo_call(args):
@@ -204,13 +218,48 @@ class WindowsTestFilters(unittest.TestCase):
         self.check(BASH, bash_calls, 2)
 
     def test_recovery_controls_select_existing_tests(self):
-        spec = importlib.util.spec_from_file_location(
-            'recovery', Path(__file__).with_name('windows-main-recovery-check.py'))
-        recovery = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(recovery)
+        recovery = script('windows-main-recovery-check')
         calls = [cargo_call(['test', '-p', package, *target, test, '--', '--exact'])
                  for *_, cases in recovery.GROUPS for package, target, test in cases]
         self.assertEqual(len(calls), 3)
+        self.assertEqual(unmatched(ROOT, calls), [])
+
+    def test_manager_check_selects_existing_tests(self):
+        """Run the whole script against a fake Cargo and a copy of the source it edits."""
+        manager = script('windows-manager-check')
+        build = Path('crates/okilum-shell/build.rs')
+        calls = []
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / build).parent.mkdir(parents=True)
+            original = (ROOT / build).read_bytes()
+            (root / build).write_bytes(original)
+
+            def cargo(command, **_):
+                self.assertEqual(command[0], 'cargo')
+                calls.append(cargo_call(command[1:]))
+                if (root / build).read_bytes() == original:
+                    return subprocess.CompletedProcess(command, 0, 'listed: test\n', '')
+                return subprocess.CompletedProcess(
+                    command, 101, 'Windows must construct the shared native Manager\n'
+                    'test result: FAILED. 0 passed; 1 failed;', '')
+
+            with mock.patch.object(manager, 'ROOT', root), \
+                    mock.patch.object(manager.sys, 'platform', 'win32'), \
+                    mock.patch.object(manager.subprocess, 'run', cargo), \
+                    mock.patch('builtins.print'):
+                manager.main()
+            self.assertEqual((root / build).read_bytes(), original)
+        self.assertNotIn(None, calls)
+        # Eight selections and the restored regression, each listed and run, and the control.
+        self.assertEqual(len(calls), 19)
+        self.assertEqual(unmatched(ROOT, dict.fromkeys(calls)), [])
+
+    def test_tree_batch_check_selects_existing_tests(self):
+        batch = script('tree-batch-check')
+        calls = [cargo_call(['test', *target, 'issue2681_']) for target in batch.TARGETS.values()]
+        calls += [cargo_call(['test', *target, name, '--', '--exact']) for target, name in (
+            (batch.REGRESSION_TARGET, batch.REGRESSION), (batch.RETAINED_TARGET, batch.RETAINED))]
         self.assertEqual(unmatched(ROOT, calls), [])
 
     def test_powershell_loops_and_splats_are_expanded(self):
