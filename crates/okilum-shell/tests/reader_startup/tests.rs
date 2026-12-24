@@ -1199,7 +1199,7 @@ fn issue4240_a_failed_first_read_does_not_lose_the_saved_windows(cx: &mut TestAp
     }
 }
 
-/// Two saved windows of one folder, on A.md and B.md; the fallback opens A.md.
+/// Saved windows of one folder, and the one that the fallback opens.
 struct Issue4240 {
     _fixture: tempfile::TempDir,
     state: PathBuf,
@@ -1207,7 +1207,12 @@ struct Issue4240 {
 }
 
 impl Issue4240 {
+    /// Windows on A.md and B.md; the fallback opens A.md.
     fn new(single: bool) -> Self {
+        Self::with(single, "A.md", &["A.md", "B.md"])
+    }
+
+    fn with(single: bool, last: &str, notes: &[&str]) -> Self {
         let fixture = tempfile::tempdir().unwrap();
         let base = fixture.path().canonicalize().unwrap();
         let (state, root) = (base.join("state"), base.join("vault"));
@@ -1216,11 +1221,11 @@ impl Issue4240 {
         for note in ["A.md", "B.md", "C.md", "D.md"] {
             std::fs::write(root.join(note), format!("# {note}\n")).unwrap();
         }
-        ReadingHistory::record_document_mode(&state, &root, "A.md", single).unwrap();
+        ReadingHistory::record_document_mode(&state, &root, last, single).unwrap();
         std::fs::write(
             state.join("open-windows.json"),
-            serde_json::json!({"version": 1, "roots": [&root, &root],
-                "notes": ["A.md", "B.md"], "single_file": [single, single]})
+            serde_json::json!({"version": 1, "roots": vec![&root; notes.len()],
+                "notes": notes, "single_file": vec![single; notes.len()]})
             .to_string(),
         )
         .unwrap();
@@ -1331,6 +1336,145 @@ fn issue4240_failed_starts_in_a_row_do_not_multiply_windows(cx: &mut TestAppCont
             assert_eq!(session.saved(), ["B.md", note], "single-file: {single}");
             session.end(cx);
         }
+    }
+}
+
+/// A folder view opens without a note. The file it goes to later is not how it
+/// opened, so the window saved on that file stays.
+#[gpui::test]
+fn issue4240_a_folder_view_does_not_stand_for_a_file_it_goes_to(cx: &mut TestAppContext) {
+    let session = Issue4240::with(true, "", &["B.md"]);
+    session.failed_start(cx);
+    assert_eq!(session.shown(cx), [""], "control: a folder view");
+    session.focus(cx);
+    assert_eq!(session.saved(), ["", "B.md"], "the first save");
+    issue4240_folder_view_goes_on(&session, || {}, cx);
+}
+
+#[gpui::test]
+fn issue4240_a_folder_view_that_moved_before_the_recovery_stands_for_no_file(
+    cx: &mut TestAppContext,
+) {
+    let session = Issue4240::with(true, "", &["B.md"]);
+    let kept = session.state.join("kept.json");
+    std::fs::rename(session.list(), &kept).unwrap();
+    std::fs::create_dir(session.list()).unwrap();
+    issue4240_start(&session.state, cx);
+    assert_eq!(session.shown(cx), [""], "control: a folder view");
+    let recover = || {
+        std::fs::remove_dir(session.list()).unwrap();
+        std::fs::rename(&kept, session.list()).unwrap();
+    };
+    issue4240_folder_view_goes_on(&session, recover, cx);
+}
+
+fn issue4240_folder_view_goes_on(
+    session: &Issue4240,
+    recover: impl FnOnce(),
+    cx: &mut TestAppContext,
+) {
+    session.navigate("B.md", cx);
+    session.focus(cx);
+    session.navigate("C.md", cx);
+    recover();
+    cx.update(harness::quit_open_windows);
+    assert_eq!(session.saved(), ["B.md", "C.md"]);
+    session.end(cx);
+    issue4240_start(&session.state, cx);
+    assert_eq!(session.shown(cx), ["B.md", "C.md"], "the next start");
+}
+
+/// A second window of the open vault takes the entry it opens on, once.
+#[gpui::test]
+fn issue4240_a_second_window_takes_the_entry_it_opens_on(cx: &mut TestAppContext) {
+    use okilum_shell::reader_open_fixture as open;
+    let session = Issue4240::new(false);
+    session.failed_start(cx);
+    session.focus(cx);
+    cx.update(|cx| {
+        let source = open::reader_of(&session.root, cx).unwrap();
+        open::duplicate_window(source, Some("B.md".into()), cx).detach();
+    });
+    issue4240_settle(cx);
+    assert_eq!(
+        session.shown(cx),
+        ["A.md", "B.md"],
+        "control: both are open"
+    );
+    cx.update(harness::quit_open_windows);
+    assert_eq!(session.saved(), ["A.md", "B.md"], "no duplicate");
+}
+
+/// A window that is still loading when the list is recovered takes its entry
+/// once it has loaded, also when another note was chosen in the meantime.
+#[gpui::test]
+fn issue4240_a_loading_window_takes_its_entry_once_it_has_loaded(cx: &mut TestAppContext) {
+    use okilum_shell::reader_open_fixture as open;
+    for chosen in [None, Some("other.md")] {
+        let fixture = tempfile::tempdir().unwrap();
+        let (state, [one, two, _]) = issue4240_session(&fixture.path().canonicalize().unwrap());
+        std::fs::write(one.join("other.md"), "# Other\n").unwrap();
+        let (list, kept) = (state.join("open-windows.json"), state.join("kept.json"));
+        let saved = || {
+            let list: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+            let roots: Vec<PathBuf> = serde_json::from_value(list["roots"].clone()).unwrap();
+            let notes: Vec<String> = serde_json::from_value(list["notes"].clone()).unwrap();
+            let mut windows: Vec<_> = roots.into_iter().zip(notes).collect();
+            windows.sort();
+            windows
+        };
+        let window = |root: &PathBuf, note: &str| (root.clone(), note.to_owned());
+        std::fs::rename(&list, &kept).unwrap();
+        std::fs::create_dir(&list).unwrap();
+        issue4240_start(&state, cx);
+        let (release, hold) = async_channel::bounded(1);
+        cx.update(|cx| {
+            let opts = open::Opts {
+                vault: Some(one.clone()),
+                note: Some("note.md".into()),
+                session_directory: Some(state.clone()),
+                cache_base_override: Some(state.join("cache")),
+                validation_hold: Some(hold),
+                ..Default::default()
+            };
+            open::open_window(opts, cx).unwrap();
+        });
+        issue4240_settle(cx);
+        std::fs::remove_dir(&list).unwrap();
+        std::fs::rename(&kept, &list).unwrap();
+        cx.update(|cx| {
+            let loading = harness::reader_snapshots(cx);
+            assert!(
+                loading
+                    .iter()
+                    .any(|r| r.vault_root == one && !r.document_ready),
+                "control: still loading"
+            );
+            let window = cx.windows()[0];
+            window.update(cx, |_, window, _| window.activate_window())
+        })
+        .unwrap();
+        cx.update(harness::record_open_windows);
+        issue4240_settle(cx);
+        let both = [window(&one, "note.md"), window(&two, "note.md")];
+        assert_eq!(saved(), both, "while it loads");
+        if let Some(note) = chosen {
+            cx.update(|cx| {
+                open::open_vault_note_reusing_window(one.clone(), Some(note.into()), cx)
+            });
+        }
+        release.try_send(()).unwrap();
+        issue4240_settle(cx);
+        cx.update(harness::quit_open_windows);
+        let shown = window(&one, chosen.unwrap_or("note.md"));
+        assert_eq!(saved(), [shown, window(&two, "note.md")], "once loaded");
+        cx.update(|cx| {
+            for window in cx.windows() {
+                let _ = window.update(cx, |_, window, _| window.remove_window());
+            }
+        });
+        issue4240_settle(cx);
     }
 }
 

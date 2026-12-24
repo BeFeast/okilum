@@ -32,9 +32,9 @@ struct State {
     /// Saved windows that no window of this session stands for. They stay in
     /// every list it saves, unchanged.
     unrestored: Vec<Recorded>,
-    /// The open windows, each as it opened. A window takes its saved entry
-    /// once, by that; where it goes later says nothing about the others.
-    opened: Vec<(gpui::AnyWindowHandle, Recorded)>,
+    /// The windows that finished opening, each as it opened (see [`opened`]);
+    /// `None` when that stands for no saved window.
+    opened: Vec<(gpui::AnyWindowHandle, Option<Recorded>)>,
     quitting: bool,
     /// The vault window focused last; it stays the front one while another
     /// application has the focus (#1329).
@@ -46,23 +46,18 @@ impl Global for State {}
 impl State {
     /// Take the saved entry equal to `window`. Anything less certain keeps it:
     /// a window too many can be closed, a lost one is gone.
-    fn claim(&mut self, window: &Recorded) -> bool {
-        let same = self.unrestored.iter().position(|saved| saved == window);
-        same.map(|same| self.unrestored.remove(same)).is_some()
+    fn claim(&mut self, window: &Recorded) {
+        if let Some(same) = self.unrestored.iter().position(|saved| saved == window) {
+            self.unrestored.remove(same);
+        }
     }
 
-    fn follow(&mut self, open: &[(gpui::AnyWindowHandle, Recorded)]) {
-        self.opened
-            .retain(|(window, _)| open.iter().any(|(other, _)| other == window));
-        for (window, recorded) in open {
-            if self.opened.iter().any(|(other, _)| other == window) {
-                continue;
-            }
-            // Without a note it may still be loading, or it is a folder view.
-            if self.claim(recorded) || recorded.0 .1.is_some() {
-                self.opened.push((*window, recorded.clone()));
-            }
-        }
+    /// A window that is still opening shows no note yet. While a saved window
+    /// of its folder and mode is kept, that one stands for it.
+    fn still_saved(&self, window: gpui::AnyWindowHandle, ((root, note), mode): &Recorded) -> bool {
+        note.is_none()
+            && !self.opened.iter().any(|(other, _)| *other == window)
+            && (self.unrestored.iter()).any(|((saved, _), m)| saved == root && m == mode)
     }
 
     /// Decide once which saved windows this session has not restored.
@@ -71,7 +66,7 @@ impl State {
             Ok(saved) => {
                 self.unread = false;
                 self.unrestored = saved;
-                for (_, recorded) in self.opened.clone() {
+                for recorded in self.opened.clone().into_iter().filter_map(|(_, w)| w) {
                     self.claim(&recorded);
                 }
             }
@@ -93,7 +88,12 @@ pub(crate) fn install(directory: PathBuf, cx: &mut App) {
         front: None,
         pending: None,
     });
-    cx.on_window_closed(|cx, _| record(cx)).detach();
+    cx.on_window_closed(|cx, id| {
+        let opened = &mut cx.global_mut::<State>().opened;
+        opened.retain(|(window, _)| window.window_id() != id);
+        record(cx);
+    })
+    .detach();
     let mut saving = Some(okilum_shell_kit::quit_watchdog::saving());
     cx.on_app_quit(move |cx| {
         let _saving = saving.take();
@@ -111,6 +111,39 @@ pub(crate) fn hold(unknown: &Unknown, cx: &mut App) {
         let state = cx.global_mut::<State>();
         state.unread = state.written.is_none();
     }
+}
+
+impl super::Reader {
+    /// This window finished opening on `note`, empty for none: its one chance
+    /// to stand for a saved window. Later calls, after navigation, do nothing.
+    pub(crate) fn window_opened(&self, note: &str, cx: &mut App) {
+        // A window that joined a session opens its note afterwards. If that
+        // failed, the first note it does show is not how it opened.
+        let asked = (self.shared_session.is_some())
+            .then(|| self.loading.as_ref()?.opts.note.as_deref())
+            .flatten();
+        // Read-only windows are not in the list, so they replace nothing in it.
+        let claims = !self.read_only && asked.is_none_or(|asked| asked == note);
+        let note = Some(note.to_owned()).filter(|note| !note.is_empty());
+        let recorded = ((self.vault_root.clone(), note), self.single_file);
+        opened(self.reader_window, claims.then_some(recorded), cx);
+    }
+}
+
+fn opened(window: gpui::AnyWindowHandle, recorded: Option<Recorded>, cx: &mut App) {
+    if !cx.has_global::<State>() {
+        return;
+    }
+    let state = cx.global_mut::<State>();
+    if state.opened.iter().any(|(other, _)| *other == window) {
+        return;
+    }
+    // While the list is unread, `reread` does this for every such window.
+    if let Some(recorded) = recorded.as_ref().filter(|_| !state.unread) {
+        state.claim(recorded);
+    }
+    state.opened.push((window, recorded));
+    record_soon(cx);
 }
 
 /// The folders and notes of the saved windows that were not restored; `None`
@@ -143,11 +176,9 @@ pub(crate) fn quit(cx: &mut App) {
         .try_global::<State>()
         .is_some_and(|s| s.unread && !s.quitting)
     {
-        let open = open_windows(cx);
         let state = cx.global_mut::<State>();
         let read = read_recorded_windows(&state.directory);
         state.reread(read);
-        state.follow(&open);
     }
     record(cx);
     if cx.has_global::<State>() {
@@ -188,12 +219,13 @@ fn record(cx: &mut App) {
     }
     let open = open_windows(cx);
     let state = cx.global_mut::<State>();
-    state.follow(&open);
     if state.unread {
         reread(cx);
         return;
     }
-    let windows = open.into_iter().map(|(_, recorded)| recorded);
+    let windows = (open.into_iter())
+        .filter(|(window, recorded)| !state.still_saved(*window, recorded))
+        .map(|(_, recorded)| recorded);
     let list: Vec<_> = state.unrestored.iter().cloned().chain(windows).collect();
     if state.written.as_ref() == Some(&list) {
         return;

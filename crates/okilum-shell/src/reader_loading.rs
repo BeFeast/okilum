@@ -2170,6 +2170,10 @@ impl Reader {
             }
         }
         reader_open_windows::record_soon(cx);
+        // Before a note chosen while this one was loading replaces it.
+        let log = pending.log.as_ref().map(|log| log.rel.as_str());
+        let opened = log.or(plain_file.as_deref());
+        self.window_opened(opened.unwrap_or(self.selected_file()), cx);
         let first_link = self
             .loading
             .as_ref()

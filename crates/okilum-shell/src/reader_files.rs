@@ -697,6 +697,9 @@ impl Reader {
                 }
                 self.show_window_title(Some(self.selected_title()), window, cx);
                 self.record_usable_document(cx);
+                if self.shared_session.is_some() {
+                    self.window_opened(rel, cx);
+                }
                 reader_open_windows::record_soon(cx);
                 if let Some(focus) = audio_focus {
                     focus.focus(window, cx);

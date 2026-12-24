@@ -44,6 +44,11 @@ pub fn navigate(window: AnyWindowHandle, note: &str, cx: &mut App) {
         .unwrap();
 }
 
+/// Any event that saves the open windows.
+pub fn record_open_windows(cx: &mut App) {
+    crate::reader_open_windows::record_soon(cx);
+}
+
 pub fn quit_open_windows(cx: &mut App) {
     crate::reader_open_windows::quit(cx);
 }

@@ -460,6 +460,7 @@ impl Reader {
             self.land_position(position, staged, cx);
         }
         if self.shared_session.is_some() {
+            self.window_opened(self.selected_file(), cx);
             self.restore_ui_state(window, cx);
         }
         cx.notify();
