@@ -1159,6 +1159,8 @@ pub fn run() {
     if !linux_sprint::enabled() && opts.brain_endpoint.is_none() && !opts.managed_workspace {
         app_footprint::enter_managed_appimage();
     }
+    #[cfg(target_os = "linux")]
+    updater::appimage::take_launch_notice();
 
     let instance_phase = diagnostics.phase("instance_connect");
     let (instance_lock, instance_requests) = if opts.brain_endpoint.is_none()

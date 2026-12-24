@@ -22,10 +22,12 @@ pub mod channel;
 pub mod desktop;
 mod doh;
 pub mod installation;
+mod launch_notice;
 pub mod unpacked;
 #[macro_use]
 pub mod recovery;
 pub mod xdg;
+pub use launch_notice::{take_launch_notice, LaunchNotice, Refusal};
 pub use recovery::{
     cli_restore_previous_update, enter_managed, EnterManaged, RESTORE_FLAG, ROLLED_BACK_ENV,
 };
@@ -902,7 +904,8 @@ fn helper_command(script: &str) -> Command {
         .env_remove("APPDIR")
         .env_remove("LD_LIBRARY_PATH")
         // An earlier rollback's notice must not follow this update (#4088).
-        .env_remove(recovery::ROLLED_BACK_ENV);
+        .env_remove(recovery::ROLLED_BACK_ENV)
+        .env_remove(launch_notice::UPDATE_REFUSED_ENV);
     // Synthetic probes exit immediately, including under a real user manager.
     // Only tests with a fake dialog provider should reach a desktop.
     #[cfg(test)]
@@ -1412,8 +1415,10 @@ select_verified_build() {
 }
 refuse_before_swap() {
     trap - EXIT
-    reason=$1
-    shift
+    # Why, as a launch_notice.rs code for the relaunched app, then for the log.
+    export OKILUM_APPIMAGE_UPDATE_REFUSED="$1"
+    reason=$2
+    shift 2
     printf '%s\n' "$reason" >&2 || :
     cleanup_unapplied || :
     if test ! -L "$target" && test -f "$target" && test -x "$target" &&
@@ -1426,6 +1431,24 @@ refuse_before_swap() {
     target_changed=1
     restart_failed 'The installed Okilum file changed or could not be verified, so it was not started.'
     exit 1
+}
+# Asked only after a failed write. The shell reports just "I/O error"; dd names
+# a full disk or an exhausted quota (#4235).
+no_space_left() {
+    _ns_error=$(LC_ALL=C dd if=/dev/zero of="$stage/space-check" bs=4096 count=1 conv=fsync 2>&1) || :
+    rm -f -- "$stage/space-check"
+    case $_ns_error in
+        *'No space left on device'*|*'quota exceeded'*) return 0 ;;
+    esac
+    return 1
+}
+refuse_failed_write() {
+    write_error=$1
+    shift
+    if no_space_left; then
+        refuse_before_swap disk-full "No free disk space. $write_error" "$@"
+    fi
+    refuse_before_swap write-failed "$write_error" "$@"
 }
 trap cleanup_unapplied EXIT
 # Session end before the swap: the installed file is untouched, so tidy up and
@@ -1466,25 +1489,25 @@ fi
 # Even without that reader a lost output is an ordinary write error, not a
 # signal. Launched applications get the default disposition back.
 trap '' PIPE
-trap 'refuse_before_swap "Okilum could not apply the update before replacement." "$@"' EXIT
-test ! -L "$target" && test ! -L "$stage" && test ! -L "$stage/previous.AppImage" && test ! -L "$stage/new.AppImage" || refuse_before_swap 'Unsafe link; refusing apply' "$@"
-test "$target" -ef "$stage/previous.AppImage" || refuse_before_swap 'Original changed; refusing apply' "$@"
+trap 'refuse_before_swap unexpected "Okilum could not apply the update before replacement." "$@"' EXIT
+test ! -L "$target" && test ! -L "$stage" && test ! -L "$stage/previous.AppImage" && test ! -L "$stage/new.AppImage" || refuse_before_swap unsafe-files 'Unsafe link; refusing apply' "$@"
+test "$target" -ef "$stage/previous.AppImage" || refuse_before_swap installed-unverified 'Original changed; refusing apply' "$@"
 if test -e "$state" || test -L "$state"; then
-    is_owned_regular_0600 "$state" || refuse_before_swap 'Unsafe apply state; refusing apply' "$@"
+    is_owned_regular_0600 "$state" || refuse_before_swap unsafe-files 'Unsafe apply state; refusing apply' "$@"
 fi
 # Hash stdin so checksum output never contains an escaped user pathname or a
 # newline-delimited checksum record built from one. Keep read/hash failures fatal.
-actual=$(sha256sum < "$stage/previous.AppImage") || refuse_before_swap 'Could not verify original AppImage; refusing apply' "$@"
+actual=$(sha256sum < "$stage/previous.AppImage") || refuse_before_swap installed-unverified 'Could not verify original AppImage; refusing apply' "$@"
 actual=${actual%% *}
-test "$actual" = "$original" || refuse_before_swap 'Original AppImage checksum mismatch; refusing apply' "$@"
-test -f "$stage/new.AppImage" || refuse_before_swap 'Staged AppImage missing; refusing apply' "$@"
-actual=$(sha256sum < "$stage/new.AppImage") || refuse_before_swap 'Could not verify staged AppImage; refusing apply' "$@"
+test "$actual" = "$original" || refuse_before_swap installed-unverified 'Original AppImage checksum mismatch; refusing apply' "$@"
+test -f "$stage/new.AppImage" || refuse_before_swap download-damaged 'Staged AppImage missing; refusing apply' "$@"
+actual=$(sha256sum < "$stage/new.AppImage") || refuse_before_swap download-damaged 'Could not verify staged AppImage; refusing apply' "$@"
 actual=${actual%% *}
-test "$actual" = "$digest" || refuse_before_swap 'Staged AppImage checksum mismatch; refusing apply' "$@"
-write_state applying 0 0 || refuse_before_swap 'Could not write apply state; refusing apply' "$@"
+test "$actual" = "$digest" || refuse_before_swap download-damaged 'Staged AppImage checksum mismatch; refusing apply' "$@"
+write_state applying 0 0 || refuse_failed_write 'Could not write apply state; refusing apply' "$@"
 # With explicit operands and no -f, coreutils sync uses fsync per file,
 # never syncfs of the entire busy filesystem. Persist the rename directory too.
-mv -f -- "$stage/new.AppImage" "$target" || refuse_before_swap 'Could not replace AppImage; refusing apply' "$@"
+mv -f -- "$stage/new.AppImage" "$target" || refuse_failed_write 'Could not replace AppImage; refusing apply' "$@"
 trap 'restart_failed "Okilum could not finish the update or restart."' EXIT
 trap 'exit 1' HUP INT TERM
 sync -- "$target" "$(dirname -- "$target")"

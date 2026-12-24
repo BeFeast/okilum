@@ -1,6 +1,9 @@
 //! AppImage uses the same Settings/About and protected restart flow as Windows.
 use super::status::{self, CheckStatus};
-use okilum_appimage::channel::{self, Channel};
+use okilum_appimage::{
+    channel::{self, Channel},
+    LaunchNotice,
+};
 use std::{
     path::PathBuf,
     sync::{
@@ -16,6 +19,7 @@ const METADATA_TIMEOUT: Duration = Duration::from_secs(10);
 static BUSY: AtomicBool = AtomicBool::new(false);
 static STARTUP_CONFIRMED: AtomicBool = AtomicBool::new(false);
 static CHANNEL: Mutex<Option<Channel>> = Mutex::new(None);
+static LAUNCH_NOTICE: Mutex<Option<LaunchNotice>> = Mutex::new(None);
 static PENDING: Mutex<Option<okilum_appimage::Staged>> = Mutex::new(None);
 static RESTART: super::restart_intent::RestartIntent = super::restart_intent::RestartIntent::new();
 
@@ -86,14 +90,32 @@ fn start_rolled_back() {
     super::restart_feedback::offer(message);
 }
 
+/// The helper refused the update before the swap: the installed version simply
+/// started again (#4235). The hold keeps an automatic check from downloading
+/// the same update and replacing this notice with "Update ready".
+fn start_refused(refusal: okilum_appimage::Refusal) {
+    super::hold_automatic_checks();
+    super::restart_feedback::record("refused_before_swap", refusal.code());
+    status::set(CheckStatus::Note(refusal.message().into()));
+    super::restart_feedback::refused(refusal.message());
+}
+
+/// Take the helper's one-launch notice out of the environment, before anything
+/// that outlives startup can inherit it.
+pub(crate) fn take_launch_notice() {
+    *LAUNCH_NOTICE.lock().unwrap() = okilum_appimage::take_launch_notice();
+}
+
 pub(super) fn start() {
     #[cfg(feature = "appimage-acceptance-harness")]
     if crate::appimage_acceptance::active() {
         return;
     }
-    if std::env::var_os(okilum_appimage::ROLLED_BACK_ENV).is_some() {
-        start_rolled_back();
-        return;
+    let notice = LAUNCH_NOTICE.lock().unwrap().take();
+    match notice {
+        Some(LaunchNotice::RolledBack) => return start_rolled_back(),
+        Some(LaunchNotice::Refused(refusal)) => return start_refused(refusal),
+        None => {}
     }
     if packaged() && std::env::var_os("OKILUM_APPIMAGE_UPDATE_RECEIPT").is_none() {
         super::startup_check();
@@ -483,6 +505,42 @@ mod restart_tests {
         assert!(super::super::restart_feedback::pending_message()
             .is_some_and(|msg| msg.contains("restored")));
         super::super::restart_feedback::clear_pending();
+        status::set(CheckStatus::Idle);
+    }
+
+    #[test]
+    fn each_launch_notice_is_published_once_and_an_ordinary_start_has_none() {
+        use super::super::restart_feedback::{clear_pending, pending_message, TEST_LOCK};
+        let _guard = TEST_LOCK.lock().unwrap();
+        let publish = |notice| {
+            clear_pending();
+            status::set(CheckStatus::Idle);
+            *LAUNCH_NOTICE.lock().unwrap() = notice;
+            start();
+            pending_message()
+        };
+        assert_eq!(publish(None), None);
+        for refusal in okilum_appimage::Refusal::ALL {
+            let message = publish(Some(LaunchNotice::Refused(refusal)));
+            assert_eq!(message.as_deref(), Some(refusal.message()));
+            assert_eq!(
+                status::get(),
+                CheckStatus::Note(refusal.message().to_owned())
+            );
+            assert!(super::super::automatic_checks_held());
+            super::super::AUTO_CHECK_HOLD
+                .lock()
+                .unwrap()
+                .on_user_action();
+            // Taken: nothing is left for a second start in this process.
+            clear_pending();
+            start();
+            assert_eq!(pending_message(), None);
+        }
+        assert!(publish(Some(LaunchNotice::RolledBack))
+            .is_some_and(|message| message.contains("restored the previous version")));
+        assert!(!super::super::automatic_checks_held());
+        clear_pending();
         status::set(CheckStatus::Idle);
     }
 }

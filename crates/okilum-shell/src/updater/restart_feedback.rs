@@ -253,6 +253,10 @@ fn show_message(window: &mut gpui::Window, cx: &mut App, message: Message) {
 }
 
 pub(super) fn present(cx: &mut App) {
+    // A launch notice (#4235) can be posted before the first window exists.
+    if cfg!(target_os = "linux") && cx.windows().is_empty() {
+        return;
+    }
     let Some(message) = MESSAGE.lock().unwrap().take() else {
         return;
     };
@@ -350,6 +354,44 @@ mod tests {
             .unwrap()
             .contains("latest edits could not be protected"));
         *TRACE.lock().unwrap() = None;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn a_notice_posted_before_the_first_window_is_kept_and_shown_once(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = TEST_LOCK.lock().unwrap();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::test_init(cx);
+        });
+        refused("The update was not installed.");
+        cx.update(present);
+        let app = cx.clone();
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| NoticeHost);
+            Root::new(host, window, cx)
+        });
+        app.update(present);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(window.notifications(cx).len(), 1);
+            window.remove_notification::<UpdateNotice>(cx);
+        });
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        visual.run_until_parked();
+        app.update(present);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(
+                window.notifications(cx).len(),
+                0,
+                "dismissed for this start"
+            );
+        });
     }
 
     #[gpui::test]

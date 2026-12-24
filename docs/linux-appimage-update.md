@@ -141,6 +141,16 @@ and only removes its own transaction's leftovers; the relaunched app then starts
 normally, including its usual maintenance. Session end (TERM, HUP, INT) before the
 swap stops the helper without a relaunch. Only a rollback sets
 `OKILUM_APPIMAGE_ROLLED_BACK`; a refusal leaves the installed file in place.
+A refusal sets `OKILUM_APPIMAGE_UPDATE_REFUSED` to a stable reason code for that
+one launch (#4235), so the reason needs no file and survives a full disk and the
+removal of the update folder. `launch_notice.rs` maps the code to the text the app
+shows once: `disk-full`, `write-failed`, `download-damaged`, `installed-unverified`,
+`unsafe-files` or `unexpected` (also for an unknown code). The app removes both
+variables from its environment right after the managed-install handoff, and the
+helper is started without them. After a refusal, automatic update checks wait until
+the user checks for updates or starts Okilum again. When a write fails the helper
+tries one small write with `dd`, so the log says "No free disk space" for a full
+disk or an exhausted quota.
 A later session exit never rolls back a committed update. The recovery directory
 is printed in the diagnostic log; it contains `previous.AppImage` and `apply.log`.
 A successful replacement retains the previous file for explicit rollback: run

@@ -2312,6 +2312,8 @@ chmod +x usr/bin/okilum
         }
     }
 
+    mod refusal_tests;
+
     // Exercise pre-swap refusal paths (#4088) through the real APPLY script,
     // gate, lock, and journal mirror.
     fn apply_pre_swap_refusal(

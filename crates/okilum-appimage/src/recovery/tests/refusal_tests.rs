@@ -1,0 +1,205 @@
+//! The refusal code each pre-swap failure hands to the relaunched app (#4235).
+use super::*;
+use crate::launch_notice::{Refusal, UPDATE_REFUSED_ENV};
+
+/// Records the environment of its launch, then quits like a user would.
+const REPORTING_IMAGE: &[u8] = br#"#!/bin/sh
+printf '%s|%s\n' "${OKILUM_APPIMAGE_UPDATE_REFUSED-unset}" "${OKILUM_APPIMAGE_ROLLED_BACK-unset}" > "$OUT/launched"
+exit 0
+"#;
+
+/// The real error text of a full disk, from the real tool.
+const FULL_DISK_DD: &[u8] =
+    b"#!/bin/sh\nexec /usr/bin/dd if=/dev/zero of=/dev/full bs=4096 count=1\n";
+
+fn foreign_state(root: &Path, _stage: &Path) {
+    let state = apply_state_path(&root.join("Okilum.AppImage")).unwrap();
+    fs::write(&state, b"foreign").unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+fn missing_download(_root: &Path, stage: &Path) {
+    fs::remove_file(stage.join("new.AppImage")).unwrap();
+}
+
+/// The same bytes under a new inode: still safe to start again.
+fn same_file_replaced(root: &Path, _stage: &Path) {
+    let copy = root.join("copy");
+    executable(&copy, REPORTING_IMAGE);
+    fs::rename(copy, root.join("Okilum.AppImage")).unwrap();
+}
+
+fn full_disk(root: &Path, _stage: &Path) {
+    executable(&root.join("dd"), FULL_DISK_DD);
+}
+
+type Mutate = fn(&Path, &Path);
+
+fn check_every_reason(script: &str) {
+    let cases: [(&str, Mutate, Refusal, &str); 8] = [
+        (
+            "",
+            tamper_staged_image,
+            Refusal::DownloadDamaged,
+            "Staged AppImage checksum mismatch",
+        ),
+        (
+            "",
+            missing_download,
+            Refusal::DownloadDamaged,
+            "Staged AppImage missing",
+        ),
+        (
+            "",
+            foreign_state,
+            Refusal::UnsafeFiles,
+            "Unsafe apply state",
+        ),
+        (
+            "",
+            same_file_replaced,
+            Refusal::InstalledUnverified,
+            "Original changed",
+        ),
+        (
+            "state-sync",
+            |_, _| {},
+            Refusal::WriteFailed,
+            "Could not write apply state",
+        ),
+        (
+            "mv",
+            |_, _| {},
+            Refusal::WriteFailed,
+            "Could not replace AppImage",
+        ),
+        (
+            "state-sync",
+            full_disk,
+            Refusal::DiskFull,
+            "No free disk space. Could not write apply state",
+        ),
+        (
+            "mv",
+            full_disk,
+            Refusal::DiskFull,
+            "No free disk space. Could not replace AppImage",
+        ),
+    ];
+    for (fault, mutate, refusal, reason) in cases {
+        let (dir, stage) = apply_pre_swap_refusal_with(script, REPORTING_IMAGE, fault, mutate);
+        let launched = fs::read_to_string(dir.path().join("launched")).unwrap();
+        assert_eq!(launched, format!("{}|unset\n", refusal.code()), "{reason}");
+        assert!(!dir.path().join("dialog").exists(), "{reason}");
+        assert!(!stage.join("space-check").exists(), "{reason}");
+        for log in [stage.join("apply.log"), dir.path().join("journal")] {
+            let text = fs::read_to_string(&log).unwrap();
+            assert!(text.contains(reason), "{reason:?} missing: {text}");
+            assert_eq!(
+                text.contains("No free disk space"),
+                refusal == Refusal::DiskFull,
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_pre_swap_refusal_passes_its_code_to_the_relaunched_app() {
+    check_every_reason(crate::apply_script());
+}
+
+/// `/bin/sh` is bash on some build hosts and dash on Debian and Ubuntu.
+#[test]
+fn every_pre_swap_refusal_passes_its_code_under_dash() {
+    if !Path::new("/usr/bin/dash").exists() {
+        eprintln!("SKIPPED: no dash on this host");
+        return;
+    }
+    let script = shell_words::quote(crate::apply_script()).into_owned();
+    check_every_reason(&format!("exec /usr/bin/dash -c {script} \"$0\" \"$@\""));
+}
+
+/// An exit no refusal names still reaches the app, as an unexpected problem.
+#[test]
+fn an_unnamed_exit_before_the_swap_is_an_unexpected_refusal() {
+    let script = crate::apply_script().replace(
+        "write_state applying 0 0 ||",
+        "false\nwrite_state applying 0 0 ||",
+    );
+    assert_ne!(script, crate::apply_script());
+    let (dir, _stage) = apply_pre_swap_refusal_with(&script, REPORTING_IMAGE, "", |_, _| {});
+    assert_eq!(
+        fs::read_to_string(dir.path().join("launched")).unwrap(),
+        format!("{}|unset\n", Refusal::Unexpected.code())
+    );
+}
+
+/// Refused twice, then installed, then rolled back; armed by an app that still
+/// has an earlier refusal in its environment.
+#[test]
+fn a_refusal_is_reported_each_time_and_never_after_a_later_update() {
+    use std::os::fd::AsRawFd;
+    const TEST: &str = "recovery::tests::refusal_tests::a_refusal_is_reported_each_time_and_never_after_a_later_update";
+    const CASE: &str = "OKILUM_TEST_REFUSED_CASE";
+    if std::env::var_os(CASE).is_none() {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([TEST, "--exact", "--nocapture"])
+            .env(CASE, "1")
+            .env(UPDATE_REFUSED_ENV, "disk-full")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let target = root.join("Okilum.AppImage");
+    let image = |name: &str, after: &str| {
+        format!(
+            "#!/bin/sh\nprintf '{name}|%s|%s\\n' \"${{{UPDATE_REFUSED_ENV}-unset}}\" \"${{{ROLLED_BACK_ENV}-unset}}\" > \"$OUT/seen\"\n{after}\n"
+        )
+    };
+    let confirm = "touch \"$OKILUM_APPIMAGE_UPDATE_RECEIPT/started\"";
+    executable(&target, image("v1", "exit 0").as_bytes());
+    let apply = |payload: String, tamper: bool| {
+        let stage = crate::stage_directory(&target).unwrap().keep();
+        fs::hard_link(&target, stage.join("previous.AppImage")).unwrap();
+        let new = stage.join("new.AppImage");
+        executable(&new, payload.as_bytes());
+        let new_sha = crate::sha(&new).unwrap();
+        if tamper {
+            fs::write(&new, b"tampered").unwrap();
+        }
+        let lock = crate::update_lock(&target).unwrap();
+        let log = File::create(stage.join("apply.log")).unwrap();
+        let mut command = crate::helper_command(crate::apply_script());
+        command
+            .env("OUT", root)
+            .arg("2147483647")
+            .arg(&target)
+            .arg(&stage)
+            .arg(new_sha)
+            .arg(crate::sha(&target).unwrap())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log);
+        let (mut helper, _) = crate::start_helper(command, lock.as_raw_fd(), false).unwrap();
+        drop(lock);
+        helper.wait().unwrap();
+        (stage, fs::read_to_string(root.join("seen")).unwrap())
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            apply(image("v2", confirm), true).1,
+            "v1|download-damaged|unset\n"
+        );
+    }
+    assert_eq!(apply(image("v2", confirm), false).1, "v2|unset|unset\n");
+    let (stage, seen) = apply(image("v3", "exit 42"), false);
+    assert_eq!(seen, format!("v2|unset|{}\n", stage.display()));
+}
