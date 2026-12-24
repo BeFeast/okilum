@@ -89,7 +89,20 @@ CMYK cyan. Both engines render the CMYK JPEG as rgb(0, 174, 239) with
 ## Spike results (PDFium chromium/8125, pdfium-render 0.9.6)
 
 Each result is asserted by a test in `crates/okilum-pdf/src/spikes.rs`, so a
-PDFium bump that changes the behaviour fails there first.
+PDFium bump that changes the behaviour fails there first. The crate now pins
+pdfium-render 0.9.8 (#3381).
+
+### Opening documents (#3381)
+
+`Engine::load_document` is the only loader. It passes a zeroized, NUL-terminated
+password buffer to `FPDF_LoadMemDocument64` and hands the resulting handle to
+`Pdfium::load_pdf_from_handle()`. The high-level document then owns the handle
+and closes it on drop. `load_pdf_from_byte_vec` must not be given a password: it
+copies it into a `CString` that is not zeroized.
+
+pdfium-render 0.9.8 calls `FPDF_InitLibrary` in `Pdfium::new` only with its
+`thread_safe` feature. Okilum leaves that feature off, so the engine calls
+`FPDF_InitLibrary` itself.
 
 ### 1. Does PDFium page import keep AcroForm and outlines?
 
@@ -113,7 +126,7 @@ and `/NeedAppearances`). To keep outlines, it must rebuild `/Outlines` with
 destinations remapped to the new page objects, using lopdf. Until then, merge
 says what it drops. Test: `spike_page_import_drops_acroform_and_outlines_but_keeps_widgets`.
 
-Side finding: pdfium-render 0.9.6 `PdfPageLinks::get(i)` passes `i` as the
+Side finding: pdfium-render 0.9.8 `PdfPageLinks::get(i)` passes `i` as the
 `FPDFLink_Enumerate` annotation cursor, not as a link index. When a non-link
 annotation comes before a link, that link is returned twice. The structure
 fixture's page 1 (a widget, then two links) enumerates three links. Count link
