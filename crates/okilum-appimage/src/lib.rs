@@ -1370,7 +1370,9 @@ relaunch_previous() {
     ) </dev/null 9>&- &
     restored=$!
     info=$(proc_stat_info "$restored") || info="gone 0"
-    check_restart "$restored" "${info#* }" "The restored version of Okilum" "$restored_polls"
+    relaunched='The installed version of Okilum'
+    test -z "$restored_stage" || relaunched='The restored version of Okilum'
+    check_restart "$restored" "${info#* }" "$relaunched" "$restored_polls"
 }
 commit_transaction() {
     printf 'committed\n' > "$stage/completed.tmp"

@@ -2237,7 +2237,11 @@ esac
     fn apply_failure_unpack_relaunches_and_reports_failed_previous() {
         let dir = apply_failure(BROKEN_IMAGE, Some(b"42"), "");
         assert!(dir.path().join("launched").exists());
-        assert!(dir.path().join("dialog").exists());
+        let dialog = fs::read_to_string(dir.path().join("dialog")).unwrap();
+        assert!(
+            dialog.contains("The restored version of Okilum exited during restart (status 23)"),
+            "{dialog}"
+        );
     }
 
     #[test]
@@ -2594,7 +2598,7 @@ sleep 3
         assert!(started.elapsed() < Duration::from_secs(10));
         let dialog = fs::read_to_string(dir.path().join("dialog")).unwrap();
         for text in [
-            "exited during restart (status 23)",
+            "The installed version of Okilum exited during restart (status 23)",
             "Staged AppImage checksum mismatch",
             "Open Okilum again to recover",
             &format!("Update log: {}/apply.log", stage.display()),
