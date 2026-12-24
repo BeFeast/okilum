@@ -260,7 +260,14 @@ jobs:
             libfontconfig-dev libfreetype-dev libxcb1-dev libasound2-dev
       # Dependencies only, saved by pre-merge-cache.yml on main. vendor/ is part
       # of it: Cargo compares its file times with the compiled gpui crates.
-      # vendor-setup.sh still verifies every restored tree.
+      # vendor-setup.sh still verifies every restored tree. Exact key only: any
+      # other dependency set is a cold build, never a partly matching target.
+      - name: Identify the dependency set
+        if: matrix.part != 'checks'
+        id: key
+        run: |
+          digest=$(python3 scripts/ci/pre-merge-cache-key.py)
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
       - name: Restore compiled dependencies
         if: matrix.part != 'checks'
         uses: actions/cache/restore@v4
@@ -268,9 +275,7 @@ jobs:
           path: |
             target/
             vendor/
-          key: pre-merge-${{ matrix.part }}-v1-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'scripts/vendor-setup.sh', 'scripts/*-setup.py', 'scripts/patches/*.diff', 'scripts/comrak/**', 'scripts/velopack/**', 'scripts/gpui-0.3.0/**', 'scripts/ci/pool-pre-merge.sh', 'scripts/ci/shell-feature-combos.sh', 'scripts/ci/prune-workspace-artifacts.py') }}
-          restore-keys: |
-            pre-merge-${{ matrix.part }}-v1-${{ runner.os }}-
+          key: pre-merge-${{ matrix.part }}-v2-${{ runner.os }}-${{ steps.key.outputs.digest }}
       - name: Prepare isolated Python test dependencies
         if: matrix.part == 'checks'
         run: bash scripts/ci/setup-python-tests.sh

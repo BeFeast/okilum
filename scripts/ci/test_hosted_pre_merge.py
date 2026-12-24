@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -226,7 +227,11 @@ pool_phase() { printf '%s\\t%s\\n' "$1" "$(tr '\\n' ' ' <<<"${*:2}")"; }
         self.assertEqual(restore["with"]["key"], look["with"]["key"])
         for used in (look, save):
             self.assertEqual(restore["with"]["path"], used["with"]["path"])
-        self.assertTrue(restore["with"]["key"].startswith(restore["with"]["restore-keys"].strip()))
+        self.assertNotIn("restore-keys", {**restore["with"], **look["with"]}, "exact dependency set only")
+        self.assertIn("${{ steps.key.outputs.digest }}", restore["with"]["key"])
+        keys = [step(job, "Identify the dependency set") for job in (part, seed)]
+        self.assertEqual(keys[0]["run"], keys[1]["run"])
+        self.assertIn("pre-merge-cache-key.py", keys[0]["run"])
         self.assertEqual(part["runs-on"], seed["runs-on"])
         self.assertEqual({k: v for k, v in part["env"].items() if k != "PUBLICATION_BASELINE"}, seed["env"])
         packages = lambda job: step(job, "Install system libraries")["run"].replace("${{ matrix.packages }}", "").split()
@@ -257,6 +262,56 @@ class PruneWorkspaceArtifacts(unittest.TestCase):
             self.assertEqual([name for name in own if (root / name).exists()], [])
             self.assertEqual([name for name in kept if not (root / name).exists()], [])
             self.assertEqual(prune.prune(root, names), 0, "a second pass finds nothing")
+            metadata = {"packages": [{"name": "okilum-shell", "targets": [
+                {"name": "okilum", "kind": ["bin"]}, {"name": "text", "kind": ["test"]}]}]}
+            (root / f"debug/build/serde{h}/out").mkdir()
+            (root / f"debug/build/serde{h}/out/text.rs").write_text("")
+            self.assertEqual(prune.leftovers(root, metadata), [])
+            # A directory that prune() does not know, as after a Cargo layout change.
+            for name in (f"debug/new/deep/libokilum_shell{h}.rmeta", "debug/new/okilum-shell/0123/out"):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text("")
+                self.assertEqual(len(prune.leftovers(root, metadata)), 1, name)
+                shutil.rmtree(root / "debug/new")
+
+
+class CacheKey(unittest.TestCase):
+    def test_key_follows_dependencies_features_and_flags_only(self):
+        key_spec = importlib.util.spec_from_file_location("cache_key", HERE / "pre-merge-cache-key.py")
+        key = importlib.util.module_from_spec(key_spec)
+        key_spec.loader.exec_module(key)
+        manifest = "crates/a/Cargo.toml"
+        base = '[package]\nname = "a"\nversion = "1.0.0"\n[dependencies]\nx = "1"\n[features]\nf = []\n'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            files = {pattern.replace("*", "one"): "1" for pattern in key.INPUTS}
+            for name, text in {**files, manifest: base, "crates/a/src/lib.rs": "1"}.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text)
+            git = lambda *args: subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+            git("init", "-q")
+            git("-c", "core.excludesFile=/dev/null", "add", "-A")
+            first = key.digest(root)
+
+            def changed(name, text):
+                before = (root / name).read_text()
+                (root / name).write_text(text)
+                try:
+                    return key.digest(root) != first
+                finally:
+                    (root / name).write_text(before)
+
+            for name in files:
+                self.assertTrue(changed(name, "2"), name)
+            for text in (base.replace('x = "1"', 'x = "2"'), base.replace("f = []", 'f = ["x/std"]'),
+                         base + "[target.'cfg(unix)'.dev-dependencies]\ny = \"1\"\n"):
+                self.assertTrue(changed(manifest, text), text)
+            self.assertFalse(changed(manifest, base + '# note\n[[test]]\nname = "t"\n'))
+            self.assertFalse(changed("crates/a/src/lib.rs", "2"))
+            self.assertEqual(key.digest(root), first)
+            git("rm", "-q", "--cached", "Cargo.lock")
+            with self.assertRaises(SystemExit):
+                key.digest(root)
 
 
 class ReclaimHostedDisk(unittest.TestCase):
