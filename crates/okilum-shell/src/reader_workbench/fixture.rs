@@ -287,7 +287,7 @@ impl WorkbenchMut<'_, '_> {
         let (r, cx) = (&mut *self.reader, &mut *self.cx);
         match view {
             "tree" => r.set_left_mode(LeftMode::Tree, window, cx),
-            "areas" => r.sidebar.choose_all_files(false),
+            "all-areas" => r.sidebar.choose_all_files(false),
             "search" => r.open_quick_open(false, window, cx),
             _ => panic!("unknown view {view}"),
         }

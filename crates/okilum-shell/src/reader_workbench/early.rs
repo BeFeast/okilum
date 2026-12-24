@@ -78,7 +78,7 @@ impl Reader {
         window.on_next_frame(move |_, _| {
             trace.event(
                 "now_rows_drawn",
-                serde_json::json!({"current": current, "projects": projects}),
+                serde_json::json!({"current": current, "project_rows": projects}),
             );
         });
     }

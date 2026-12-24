@@ -296,8 +296,8 @@ fn missing_row(cx: &mut TestAppContext, view: Option<&str>) {
     visual.run_until_parked();
     let (after, notice) = reader.update(visual, |r| r.view());
     assert_eq!(after, before, "only the message is new");
-    let notice = notice.expect("a message");
-    assert!(notice.contains("couldn\u{2019}t be opened"), "{notice}");
+    let message = okilum_core::note_symlink::UNAVAILABLE;
+    assert_eq!(notice.as_deref(), Some(message), "as from any other list");
 }
 
 #[gpui::test]
@@ -312,7 +312,7 @@ fn a_missing_row_keeps_a_later_tree(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_missing_row_keeps_later_areas(cx: &mut TestAppContext) {
-    missing_row(cx, Some("areas"));
+    missing_row(cx, Some("all-areas"));
 }
 
 #[gpui::test]
