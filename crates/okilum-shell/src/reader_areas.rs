@@ -134,10 +134,7 @@ impl Reader {
                 }
                 return;
             }
-            Op::AllFiles => {
-                self.now_row_opening = None;
-                self.sidebar.choose_all_files(true)
-            }
+            Op::AllFiles => self.sidebar.choose_all_files(true),
             Op::Areas => self.sidebar.choose_all_files(false),
         }
         self.save_sidebar(cx);

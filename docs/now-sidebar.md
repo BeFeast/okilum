@@ -11,8 +11,8 @@ these rows first come from the source bank the last session saved; on a first
 start they come from the finished scan, before the search data. Until the vault
 is accepted the toolbar says `Updating…`, and Now never says that there is no
 activity. The accepted rows then replace them, and a scrolled project list keeps
-its place. Opening a row whose note was deleted meanwhile returns to Now with a
-short message. A refresh keeps the shown rows; if a read fails they stay, marked
+its place. Opening a row whose note was deleted meanwhile fails with the
+usual message, as from any other list. A refresh keeps the shown rows; if a read fails they stay, marked
 `Not updated`. The diagnostic event `now_rows_drawn` records the first frame
 with such rows (`current: false`) and the first with accepted ones
 (`current: true`) (#4107).

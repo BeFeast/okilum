@@ -175,7 +175,6 @@ impl Reader {
         if self.single_file || self.project_navigation.active.is_some() {
             return;
         }
-        self.now_row_opening = None;
         if mode == LeftMode::Now {
             self.set_now_enabled(true, window, cx);
         } else {
@@ -498,7 +497,7 @@ impl Reader {
                 on_open_project: std::rc::Rc::new(move |open, window, cx| {
                     let _ = open_reader.update(cx, |this, cx| {
                         if this.vault_root == open_root && this.watcher_generation == generation {
-                            this.open_now_row(&open, window, cx);
+                            this.open_note(&open, None, window, cx);
                         }
                     });
                 }),
@@ -508,7 +507,14 @@ impl Reader {
                         {
                             return;
                         }
-                        this.open_now_row(&path, window, cx);
+                        if this.vault.entries.iter().any(|entry| {
+                            entry.path == path
+                                && entry.kind == okilum_core::vault::EntryKind::Directory
+                        }) {
+                            this.reveal_in_tree(&path, window, cx);
+                        } else {
+                            this.open_note(&path, None, window, cx);
+                        }
                     });
                 }),
                 decorate: std::rc::Rc::new(move |row, path, title, is_folder| {

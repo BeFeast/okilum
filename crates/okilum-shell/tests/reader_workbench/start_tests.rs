@@ -125,11 +125,7 @@ fn a_restart_shows_saved_rows_first_and_corrects_them_after_the_refresh(cx: &mut
     let accepted = reader.update(visual, |r| r.accepted_workbench());
     assert_eq!(accepted.rows().count(), 0, "saved rows are only shown");
 
-    // The saved row of a deleted note does not leave Now for an error.
-    let stale = row(visual, "Gone").expect("not corrected yet");
-    visual.simulate_click(stale.center(), Modifiers::default());
-    visual.run_until_parked();
-    assert!(reader.showing_now_feed(visual));
+    assert!(row(visual, "Gone").is_some(), "not corrected yet");
 
     release.try_send(()).unwrap();
     visual.run_until_parked();
@@ -252,7 +248,7 @@ fn the_newest_of_two_rows_is_opened(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn an_older_missing_row_does_not_return_to_now(cx: &mut TestAppContext) {
+fn an_older_missing_row_does_not_replace_the_newest(cx: &mut TestAppContext) {
     let start = Start::new();
     let gone = start.note("Gone", 10);
     let kept = start.note("Kept", 20);
@@ -267,70 +263,61 @@ fn an_older_missing_row_does_not_return_to_now(cx: &mut TestAppContext) {
     visual.run_until_parked();
     first.try_send(()).unwrap();
     visual.run_until_parked();
+    let (_, notice) = reader.update(visual, |r| r.view());
+    assert_eq!(notice, None, "the dropped result says nothing");
     assert_eq!(reader.update(visual, |r| r.current_rel()), kept);
-    assert!(!reader.showing_now_feed(visual));
 }
 
-/// Opens a row whose note is gone, runs `views` before its result arrives, and
-/// says whether Now came back.
-fn returns_to_now(cx: &mut TestAppContext, before: &[&str], after: &[&str]) -> bool {
+/// Clicks a row whose note is gone, chooses `view` before the result arrives,
+/// and expects the message with nothing else changed.
+fn missing_row(cx: &mut TestAppContext, view: Option<&str>) {
     let start = Start::new();
     let gone = start.note("Gone", 10);
-    start.note("Kept", 20);
+    let kept = start.note("Kept", 20);
     start.previous_session();
     std::fs::remove_file(start.root.join(&gone)).unwrap();
     let (reader, visual, _load) = start.restart(cx);
-    for view in before {
-        reader.update_in(visual, |r, window| r.choose_view(view, window));
-        visual.run_until_parked();
-    }
+    // The note that was open before Now.
+    reader.update_in(visual, |r, window| r.open_row(&kept, None, window));
+    visual.run_until_parked();
     let (opening, hold) = async_channel::bounded(1);
     reader.update_in(visual, |r, window| {
+        r.set_now_page(true);
         r.open_row(&gone, Some(hold), window);
-        assert!(!r.now_page(), "the row is being opened");
     });
-    for view in after {
+    if let Some(view) = view {
         reader.update_in(visual, |r, window| r.choose_view(view, window));
-        visual.run_until_parked();
     }
+    visual.run_until_parked();
+    let (before, notice) = reader.update(visual, |r| r.view());
+    assert_eq!(notice, None);
+    assert!(before.contains("now=false") && before.contains(&kept));
     opening.try_send(()).unwrap();
     visual.run_until_parked();
-    if after.contains(&"pane") {
-        // The result waits for its own pane.
-        reader.update_in(visual, |r, window| r.choose_view("pane", window));
-        visual.run_until_parked();
-    }
-    reader.update(visual, |r| r.now_page())
+    let (after, notice) = reader.update(visual, |r| r.view());
+    assert_eq!(after, before, "only the message is new");
+    let notice = notice.expect("a message");
+    assert!(notice.contains("couldn\u{2019}t be opened"), "{notice}");
 }
 
 #[gpui::test]
-fn a_missing_row_returns_to_now(cx: &mut TestAppContext) {
-    assert!(returns_to_now(cx, &[], &[]));
+fn a_missing_row_says_so_and_changes_nothing_else(cx: &mut TestAppContext) {
+    missing_row(cx, None);
 }
 
 #[gpui::test]
 fn a_missing_row_keeps_a_later_tree(cx: &mut TestAppContext) {
-    assert!(!returns_to_now(cx, &[], &["tree"]));
+    missing_row(cx, Some("tree"));
 }
 
 #[gpui::test]
-fn a_missing_row_keeps_later_files(cx: &mut TestAppContext) {
-    assert!(!returns_to_now(cx, &[], &["files"]));
+fn a_missing_row_keeps_later_areas(cx: &mut TestAppContext) {
+    missing_row(cx, Some("areas"));
 }
 
 #[gpui::test]
-fn a_missing_row_keeps_later_projects(cx: &mut TestAppContext) {
-    assert!(!returns_to_now(cx, &[], &["projects"]));
-}
-
-#[gpui::test]
-fn a_missing_row_keeps_later_settings(cx: &mut TestAppContext) {
-    assert!(!returns_to_now(cx, &[], &["settings"]));
-}
-
-#[gpui::test]
-fn a_missing_row_keeps_a_later_pane(cx: &mut TestAppContext) {
-    assert!(!returns_to_now(cx, &["split"], &["pane"]));
+fn a_missing_row_keeps_a_later_search(cx: &mut TestAppContext) {
+    missing_row(cx, Some("search"));
 }
 
 /// Retry starts another load; an opening from before it is not taken over.

@@ -193,9 +193,6 @@ fn show_section_from(
                 .ok()?;
             Some(reader.downgrade())
         });
-        if let Some(reader) = reader.as_ref().and_then(|reader| reader.upgrade()) {
-            reader.update(cx, |reader, _| reader.now_row_opening = None);
-        }
         let owner_id = owner.map(|owner| owner.window_id());
         let alive: std::collections::HashSet<_> = cx
             .windows()

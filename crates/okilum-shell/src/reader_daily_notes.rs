@@ -570,7 +570,6 @@ impl Reader {
     /// Bring the Reader to the note: from Inbox, Projects or Logs, and over
     /// Quick Look, as `open_note` does.
     fn prepare_daily_show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.now_row_opening = None;
         if self.project_navigation.active.is_none() {
             self.close_project(window, cx);
         }

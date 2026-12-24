@@ -279,7 +279,7 @@ impl WorkbenchMut<'_, '_> {
         window: &mut Window,
     ) {
         self.reader.pane.preparation_hold = hold;
-        self.reader.open_now_row(path, window, self.cx);
+        self.reader.open_note(path, None, window, self.cx);
     }
 
     /// Chooses another view, as its control does.
@@ -287,19 +287,22 @@ impl WorkbenchMut<'_, '_> {
         let (r, cx) = (&mut *self.reader, &mut *self.cx);
         match view {
             "tree" => r.set_left_mode(LeftMode::Tree, window, cx),
-            "files" => r.show_vault_files(window, cx),
-            "projects" => {
-                r.show_app_section(reader_project_navigation::Section::Projects, window, cx)
-            }
-            "settings" => reader_settings::show_vault(Some(cx.weak_entity()), cx),
-            "pane" => r.focus_other_pane(window, cx),
-            "split" => r.toggle_split(window, cx),
+            "areas" => r.sidebar.choose_all_files(false),
+            "search" => r.open_quick_open(false, window, cx),
             _ => panic!("unknown view {view}"),
         }
+        cx.notify();
     }
 
-    pub fn now_page(&self) -> bool {
-        self.reader.ui_state.now_page
+    /// What is on screen, and the last notice.
+    pub fn view(&self) -> (String, Option<String>) {
+        let r = &self.reader;
+        let (left, areas) = (r.sidebar.left_mode, !r.sidebar.all_files());
+        let (now, search, note) = (r.ui_state.now_page, r.quick_open.open, &r.pane.current_rel);
+        (
+            format!("now={now} search={search} left={left:?} areas={areas} note={note:?}"),
+            r.link_notice.as_deref().map(str::to_owned),
+        )
     }
 
     pub fn retry(&mut self, window: &mut Window) {

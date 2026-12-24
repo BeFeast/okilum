@@ -58,44 +58,6 @@ impl Reader {
         self.workbench_scroll.set_offset(offset);
     }
 
-    /// Open a row at once, as every other list does: the newest choice wins.
-    pub(super) fn open_now_row(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let folder = self.vault.entries.iter().any(|entry| {
-            entry.path == path && entry.kind == okilum_core::vault::EntryKind::Directory
-        });
-        if folder {
-            self.reveal_in_tree(path, window, cx);
-        } else {
-            self.open_note(path, None, window, cx);
-            self.now_row_opening = Some(self.pane.preparation_ticket());
-        }
-    }
-
-    /// A row of Now may name a note deleted since. If its opening is still the
-    /// newest one and no other view was chosen after it (`now_row_opening`), go
-    /// back to Now with a short message instead of an error.
-    pub(crate) fn return_to_now(
-        &mut self,
-        rel: &str,
-        error: &anyhow::Error,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        // A nested error may be about another file.
-        let missing = error
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-        let ticket = Some(self.pane.preparation_ticket());
-        if !missing || self.now_row_opening.take() != ticket {
-            return false;
-        }
-        self.ui_state.now_page = true;
-        let message = format!("«{}» is no longer in the vault", self.vault.note_title(rel));
-        reader_toast::transient(message, window, cx);
-        cx.notify();
-        true
-    }
-
     /// Record the first frame with early rows and the first with current ones.
     pub(super) fn trace_now_rows(&mut self, index: &Index, window: &Window, cx: &Context<Self>) {
         let refresh = self.now_refresh();

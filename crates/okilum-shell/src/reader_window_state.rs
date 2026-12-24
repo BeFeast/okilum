@@ -303,7 +303,6 @@ impl Reader {
             workbench_ready: None,
             workbench_current: false,
             now_rows_traced: None,
-            now_row_opening: None,
             workbench_pending: 0,
             workbench_clock_minute: 0,
             workbench_times: Default::default(),

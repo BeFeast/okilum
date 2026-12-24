@@ -327,7 +327,6 @@ impl Reader {
     /// Cancel before dispatching a newer user intent, not after its async I/O.
     /// Advancing the project generation makes the old validation callback inert.
     pub(crate) fn cancel_workspace_restore(&mut self) {
-        self.now_row_opening = None;
         let dashboard = self.ui_state.dashboard_restore_pending.take().is_some();
         let saved = self.ui_state.workspace.take().is_some();
         if dashboard || saved || self.ui_state.restoring_workspace {
