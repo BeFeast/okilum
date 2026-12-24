@@ -668,6 +668,18 @@ impl ReaderMut<'_, '_> {
             .open_note_at(rel, None, heading, window, self.cx);
     }
 
+    /// A click on the «On this page» row of `heading`.
+    pub fn open_outline_heading(&mut self, heading: &str, window: &mut Window) {
+        let entry = self
+            .reader
+            .visible_outline()
+            .iter()
+            .find(|entry| entry.text == heading)
+            .unwrap()
+            .clone();
+        self.reader.open_outline_heading(entry, window, self.cx);
+    }
+
     pub fn open_note(&mut self, rel: &str, window: &mut Window) {
         self.reader.open_note(rel, None, window, self.cx);
     }
