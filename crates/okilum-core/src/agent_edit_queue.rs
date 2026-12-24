@@ -11,9 +11,13 @@ use crate::agent_source::bytes_revision;
 use crate::agent_write::{
     AgentWriteStore, ByteRangeEdit, ProposalStatus, ProposeEditRequest, ProposeEditResult,
 };
+use crate::render::without_frontmatter;
 
 pub const BATCH_SCHEMA: &str = "okilum-agent-edit-batch/v1";
 pub const MAX_ITEMS: usize = 10;
+pub const NO_SELECTION: &str = "Select text to queue an agent edit";
+pub const UNPLACED_SELECTION: &str =
+    "This selection has no exact place in the note source. Select it in Edit mode";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentEditAnchor {
@@ -325,6 +329,9 @@ pub fn remap_byte_range(range: Range<usize>, replace: TextReplace) -> RemapOutco
     RemapOutcome::TargetDeleted
 }
 
+/// The one span that turns `old` into `new`, on whole characters of both: an
+/// edit inside a character (é to ê) replaces that character. `None` only when
+/// the texts are equal.
 pub fn single_replace_span(old: &str, new: &str) -> Option<TextReplace> {
     if old == new {
         return None;
@@ -338,28 +345,23 @@ pub fn single_replace_span(old: &str, new: &str) -> Option<TextReplace> {
     {
         prefix += 1;
     }
-    if !old.is_char_boundary(prefix) || !new.is_char_boundary(prefix) {
-        return None;
+    while !old.is_char_boundary(prefix) || !new.is_char_boundary(prefix) {
+        prefix -= 1;
     }
-    let mut old_suffix = 0usize;
-    let mut new_suffix = 0usize;
-    while old_suffix < old_bytes.len() - prefix
-        && new_suffix < new_bytes.len() - prefix
-        && old_bytes[old_bytes.len() - 1 - old_suffix]
-            == new_bytes[new_bytes.len() - 1 - new_suffix]
+    let mut suffix = 0usize;
+    while suffix < old_bytes.len() - prefix
+        && suffix < new_bytes.len() - prefix
+        && old_bytes[old_bytes.len() - 1 - suffix] == new_bytes[new_bytes.len() - 1 - suffix]
     {
-        old_suffix += 1;
-        new_suffix += 1;
+        suffix += 1;
     }
-    let old_end = old_bytes.len() - old_suffix;
-    let new_end = new_bytes.len() - new_suffix;
-    if !old.is_char_boundary(old_end) || !new.is_char_boundary(new_end) {
-        return None;
+    while !old.is_char_boundary(old.len() - suffix) || !new.is_char_boundary(new.len() - suffix) {
+        suffix -= 1;
     }
     Some(TextReplace {
         start: prefix,
-        old_end,
-        new_end,
+        old_end: old.len() - suffix,
+        new_end: new.len() - suffix,
     })
 }
 
@@ -371,15 +373,106 @@ pub fn locate_quote_range(text: &str, quote: &str) -> Option<Range<usize>> {
     Some(start..start + quote.len())
 }
 
-/// The range of `quote` when `text` has it exactly once. Occurrences that
-/// overlap count too: `aaa` is in `aaaa` twice, so it has no single place.
+/// Every range of `quote` in `text`. Occurrences that overlap count too:
+/// `aaa` is in `aaaa` twice.
+fn occurrences<'a>(text: &'a str, quote: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let found = locate_quote_range(&text[from..], quote)?;
+        let start = from + found.start;
+        from = start + text[start..].chars().next()?.len_utf8();
+        Some(start..start + quote.len())
+    })
+}
+
+fn only<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
+    items.next().filter(|_| items.next().is_none())
+}
+
+/// The range of `quote` when `text` has it exactly once.
 fn only_occurrence(text: &str, quote: &str) -> Option<Range<usize>> {
-    let first = locate_quote_range(text, quote)?;
-    let next = first.start + text[first.start..].chars().next()?.len_utf8();
-    match text[next..].contains(quote) {
-        true => None,
-        false => Some(first),
+    only(occurrences(text, quote))
+}
+
+/// The bytes of the note `source` selected in Read mode as `quote`, or `None`
+/// when they cannot be told from a repeat; the first match is never assumed.
+///
+/// `shown` is the Markdown that Read mode renders: `source` without its
+/// properties and with links, highlights and embeds rewritten. `selected` is
+/// the selection's range in `shown`. It covers the rendered text, so markup
+/// around a whole selected run is in `quote` but not in the range.
+pub fn locate_read_selection(
+    shown: &str,
+    source: &str,
+    selected: Option<Range<usize>>,
+    quote: &str,
+) -> Option<Range<usize>> {
+    let at = match &selected {
+        Some(selected) => only(
+            occurrences(shown, quote)
+                .filter(|at| at.start <= selected.start && selected.end <= at.end),
+        )
+        .or_else(|| {
+            only_occurrence(shown, quote)
+                .filter(|at| at.start < selected.end && selected.start < at.end)
+        }),
+        None => only_occurrence(shown, quote),
+    };
+    match at {
+        Some(at) => shown_range_in_source(shown, source, at),
+        // Select all copies the authored text, which `shown` need not contain.
+        None if selected == Some(0..shown.len()) => only_occurrence(source, quote),
+        None => None,
     }
+}
+
+/// Where the text at `at` in the rendered `shown` is in `source`.
+fn shown_range_in_source(shown: &str, source: &str, at: Range<usize>) -> Option<Range<usize>> {
+    let quote = &shown[at.clone()];
+    let body = without_frontmatter(source);
+    let body_offset = source.len() - body.len();
+    // Text before the first rewrite, or after the last one, keeps its distance
+    // from that end of the note.
+    let same = |(a, b): &(u8, u8)| a == b;
+    let prefix = shown.bytes().zip(body.bytes()).take_while(same).count();
+    let suffix = shown
+        .bytes()
+        .rev()
+        .zip(body.bytes().rev())
+        .take_while(same)
+        .count();
+    let from_start = (at.end <= prefix).then_some(at.start);
+    let from_end = (shown.len() - at.start <= suffix).then(|| at.start + body.len() - shown.len());
+    let start = match (from_start, from_end) {
+        (Some(a), Some(b)) if a != b => return None,
+        (Some(start), _) | (_, Some(start)) => start,
+        // Between rewrites: the same occurrence by number, if a rewrite added
+        // or removed none and the text beside it on the line agrees.
+        (None, None) => {
+            let in_body: Vec<_> = occurrences(body, quote).collect();
+            let index = occurrences(shown, quote).position(|other| other == at)?;
+            if in_body.len() != occurrences(shown, quote).count() {
+                return None;
+            }
+            let found = in_body[index].clone();
+            if in_body.len() > 1 && !same_line_context(shown, &at, body, &found) {
+                return None;
+            }
+            found.start
+        }
+    };
+    Some(body_offset + start..body_offset + start + quote.len())
+}
+
+fn same_line_context(a: &str, at_a: &Range<usize>, b: &str, at_b: &Range<usize>) -> bool {
+    fn beside<'a>(text: &'a str, at: &Range<usize>) -> (&'a str, &'a str) {
+        (
+            text[..at.start].rsplit('\n').next().unwrap_or_default(),
+            text[at.end..].split('\n').next().unwrap_or_default(),
+        )
+    }
+    let (a, b) = (beside(a, at_a), beside(b, at_b));
+    a == b || (a.0 == b.0 && !a.0.is_empty()) || (a.1 == b.1 && !a.1.is_empty())
 }
 
 pub fn apply_mock_batch(
@@ -672,8 +765,9 @@ mod tests {
     fn an_edit_inside_a_unicode_character_still_moves_the_baseline() {
         let source = "red é tail";
         let mut pending = DocumentQueue::pending("a.md", source, 0..3, "red".into()).unwrap();
-        // é and ê share their first byte, so there is no single replace span.
-        assert_eq!(single_replace_span(source, "red ê tail"), None);
+        // é and ê share their first byte; the span covers the whole character.
+        let span = single_replace_span(source, "red ê tail").unwrap();
+        assert_eq!((span.start, span.old_end, span.new_end), (4, 6, 6));
         assert!(pending.note_text_changed("a.md", "red ê tail"));
         assert!(pending.note_text_changed("a.md", "X red ê tail"));
 
@@ -686,6 +780,105 @@ mod tests {
             .unwrap();
         assert_eq!(packet.items[0].byte_range, [2, 5]);
         assert!(!packet.items[0].target_deleted);
+    }
+
+    #[test]
+    fn an_edit_inside_a_unicode_character_shifts_the_text_after_it() {
+        // é/ê share their first byte, é/© their last, 😀/😁 their first three.
+        for (old, new) in [
+            ("é red", "êx red"),
+            ("é red", "x© red"),
+            ("😀 red é", "😁😁 red é"),
+            ("é red", "e red"),
+        ] {
+            let mut queue = DocumentQueue::default();
+            let start = old.find("red").unwrap();
+            let pending =
+                DocumentQueue::pending("a.md", old, start..start + 3, "red".into()).unwrap();
+            queue.adopt(&pending, "recolour").unwrap();
+            assert!(queue.note_text_changed("a.md", new));
+            let start = new.find("red").unwrap();
+            assert!(!queue.items[0].target_deleted, "{old} -> {new}");
+            assert_eq!(queue.items[0].byte_range, [start, start + 3]);
+        }
+    }
+
+    /// Selects occurrence `index` of `word` in `shown`.
+    fn read(shown: &str, source: &str, word: &str, index: usize, quote: &str) -> Option<usize> {
+        let selected = occurrences(shown, word).nth(index).unwrap();
+        let range = locate_read_selection(shown, source, Some(selected), quote)?;
+        assert_eq!(&source[range.clone()], quote);
+        Some(range.start)
+    }
+
+    #[test]
+    fn a_later_repeat_selected_in_read_mode_is_the_one_queued() {
+        let shown = "red é red\n\nred";
+        for (index, start) in [0, 7, 12].into_iter().enumerate() {
+            assert_eq!(read(shown, shown, "red", index, "red"), Some(start));
+        }
+        // Properties are not rendered; the anchor names the saved bytes, and
+        // Send accepts them although the quote repeats.
+        let source = format!("---\ntag: red\n---\n{shown}");
+        let start = read(shown, &source, "red", 1, "red").unwrap();
+        assert_eq!(start, source.len() - shown.len() + 7);
+        let queue = queued("n.md", &[(start, "red")]);
+        let packet = queue
+            .checked_batch("n.md", Some(source.as_bytes()))
+            .unwrap();
+        assert_eq!(packet.items[0].byte_range, [start, start + 3]);
+        // The selected range has no markup of its own, the quote does.
+        let bold = "**red** and **red**";
+        assert_eq!(read(bold, bold, "red", 1, "**red**"), Some(12));
+    }
+
+    #[test]
+    fn repeats_around_rewritten_markdown_keep_their_place() {
+        let source = "red [[A]] red [[B]] red";
+        let shown = "red [A](okilum://A) red [B](okilum://B) red";
+        assert_eq!(read(shown, source, "red", 0, "red"), Some(0));
+        assert_eq!(read(shown, source, "red", 2, "red"), Some(20));
+        // Both sides of the line are rewritten: nothing confirms the place.
+        assert_eq!(read(shown, source, "red", 1, "red"), None);
+        let source = "[[A]]\n\n- red one\n- red two\n\n[[B]]";
+        let shown = "[A](okilum://A)\n\n- red one\n- red two\n\n[B](okilum://B)";
+        assert_eq!(
+            read(shown, source, "red", 1, "red"),
+            source.rfind("red"),
+            "a repeat between two rewrites"
+        );
+    }
+
+    #[test]
+    fn a_read_selection_that_could_be_another_repeat_is_refused() {
+        // The view gives no range: only a unique quote has a place.
+        assert_eq!(
+            locate_read_selection("red red", "red red", None, "red"),
+            None
+        );
+        assert_eq!(
+            locate_read_selection("a red", "a red", None, "red"),
+            Some(2..5)
+        );
+        // The quote is somewhere else than the selection.
+        assert_eq!(read("`a b` `a`", "`a b` `a`", "a", 0, "`a`"), None);
+        // The selected text comes from an embed, not from this note.
+        let shown = "red\n\nred\n\nred";
+        let source = "red\n\n![[E]]\n\nred";
+        assert_eq!(read(shown, source, "red", 0, "red"), Some(0));
+        assert_eq!(read(shown, source, "red", 1, "red"), None);
+        assert_eq!(read(shown, source, "red", 2, "red"), source.rfind("red"));
+        // An embed that looks like its neighbours fits two places.
+        assert_eq!(read("red\nred\nred", "red\nred", "red", 1, "red"), None);
+        assert_eq!(locate_read_selection("red", "red", Some(0..3), ""), None);
+    }
+
+    #[test]
+    fn select_all_in_read_mode_names_the_authored_text() {
+        let (shown, body) = ("[A](okilum://A) red", "[[A]] red");
+        let source = format!("---\na: 1\n---\n{body}");
+        let range = locate_read_selection(shown, &source, Some(0..shown.len()), body).unwrap();
+        assert_eq!(&source[range], body);
     }
 
     #[test]
