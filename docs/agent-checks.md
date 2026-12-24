@@ -20,19 +20,24 @@ The phases run as three parallel `pre-merge-part` jobs (`OKILUM_PRE_MERGE_PART`)
 
 Each part verifies its own toolchain, vendor tree and locked dependencies. The
 job `pre-merge` stays the only required result: it starts even when a part
-failed, collects the three receipts from the job outputs, and runs the same
+failed or the run was cancelled, collects the three receipts from the job outputs,
+passes only when the parts' job result is also `success`, and runs the same
 named reporters and `Verify every pre-merge phase passed` as before.
 `hosted-pre-merge.py` lists the phases each part must record; a missing part,
 phase or a receipt of another commit gives no verdict.
 
 `pre-merge-cache.yml` runs on every push to `main` and saves one dependency
-cache for `lint` and one for `release` when the lock, manifests, vendor inputs or
-phase scripts changed; otherwise it exits after a lookup. The entry holds
+cache for `lint` and one for `release` when the toolchain, lock, dependency or
+feature tables, vendor inputs or phase scripts changed (`pre-merge-cache-key.py`);
+otherwise it exits after a lookup. The entry holds
 compiled registry and vendored crates and `vendor/` itself (Cargo compares its
 file times), never a workspace crate (`prune-workspace-artifacts.py`), so a PR
-always compiles all of Okilum's own code. Without an exact entry a part restores
-the newest one and Cargo rebuilds what changed; without any it builds cold.
-Branch runs save none.
+always compiles all of Okilum's own code. Only an exact key is restored; any
+other dependency set builds cold. Over the 100 merges before 24.12 that key would
+have hit for 85 PR heads. Branch runs save none. Remaining trust: an entry is not
+signed, so a part trusts whatever a workflow run on `main` or on the same
+`agent-checks-fast/**` ref saved under that key, and only our own sessions can
+push to those refs.
 
 The full verdict stays on the hosted Ubuntu `linux` job (`ubuntu-24.04`, the
 job as it was before #3186) until a pool run is green in ≤ 20 minutes
