@@ -445,10 +445,20 @@ pub(super) fn confirm_startup() {
         return;
     }
     std::thread::spawn(|| {
-        if let Err(error) = okilum_appimage::confirm_startup(
+        let mut delayed = false;
+        let confirmed = okilum_appimage::confirm_startup(
             env!("OKILUM_BUILD_VERSION"),
             env!("OKILUM_SOURCE_COMMIT"),
-        ) {
+            |error| {
+                delayed = true;
+                let message = format!(
+                    "Okilum could not record that this update works: {error:#}. It keeps trying. If you quit before that, the previous version may come back."
+                );
+                status::set(CheckStatus::Failed(message.clone()));
+                super::restart_feedback::refused(message);
+            },
+        );
+        if let Err(error) = confirmed {
             let message = format!(
                 "Update startup confirmation failed: {error}. Run with {} or restore previous.AppImage beside this file.",
                 okilum_appimage::RESTORE_FLAG
@@ -456,6 +466,10 @@ pub(super) fn confirm_startup() {
             status::set(CheckStatus::Failed(message.clone()));
             super::restart_feedback::refused(message);
             return;
+        }
+        if delayed {
+            super::restart_feedback::clear_pending();
+            status::set(CheckStatus::Idle);
         }
         // The managed install now holds this build: an older launcher copy
         // must not replace it on the next ordinary launch (#2455).

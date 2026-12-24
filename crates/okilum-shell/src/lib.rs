@@ -1173,7 +1173,13 @@ pub fn run() {
         #[cfg(not(windows))]
         let connection = reader_instance::connect(&opts);
         match connection {
-            Ok(reader_instance::Instance::Forwarded) => return,
+            Ok(reader_instance::Instance::Forwarded) => {
+                #[cfg(target_os = "linux")]
+                if okilum_appimage::is_update_start() {
+                    std::process::exit(okilum_appimage::HANDED_OVER_EXIT);
+                }
+                return;
+            }
             Ok(reader_instance::Instance::Primary(lock, requests)) => (Some(lock), Some(requests)),
             Err(error) => {
                 diagnostic_error!("Cannot start Reader: {error:#}");

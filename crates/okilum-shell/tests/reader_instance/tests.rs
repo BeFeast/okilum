@@ -249,3 +249,37 @@ fn fixture_closes_its_listener_fds() {
         "Listener descriptor probe passed: live +1, {CYCLES} cycles, baseline {baseline}"
     );
 }
+
+#[cfg(target_os = "linux")]
+fn okilum(home: &std::path::Path, update: bool) -> std::process::Command {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_okilum"));
+    command
+        .env("HOME", home)
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env_remove("APPIMAGE")
+        .env_remove("APPDIR")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("OKILUM_APPIMAGE_UPDATE_RECEIPT");
+    if update {
+        command.env("OKILUM_APPIMAGE_UPDATE_RECEIPT", home.join("stage"));
+    }
+    command
+}
+
+/// The update helper must tell this from a user's quit (#4252).
+#[cfg(target_os = "linux")]
+#[test]
+fn the_first_start_of_an_update_reports_that_it_handed_over() {
+    let home = tempfile::tempdir().unwrap();
+    let opts = Opts {
+        session_directory: Some(home.path().join("state/okilum")),
+        ..Default::default()
+    };
+    let primary = PrimaryFixture::start(&opts, None);
+    for (update, status) in [(false, 0), (true, okilum_appimage::HANDED_OVER_EXIT)] {
+        let ended = okilum(home.path(), update).status().unwrap();
+        assert_eq!(ended.code(), Some(status), "update {update}");
+        primary.requests.try_recv().expect("the request arrived");
+    }
+}

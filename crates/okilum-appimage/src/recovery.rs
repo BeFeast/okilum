@@ -3525,7 +3525,7 @@ exit 23
         const NAME: &str =
             "recovery::tests::confirmed_update_never_rolls_back_and_late_confirm_clears_state";
         if std::env::var_os("OKILUM_TEST_LATE_CONFIRM").is_some() {
-            assert!(crate::confirm_startup("5011", &"a".repeat(40)).unwrap());
+            assert!(crate::confirm_startup("5011", &"a".repeat(40), |_| ()).unwrap());
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -4811,7 +4811,7 @@ mod f5_launcher_refresh_tests {
         const NAME: &str =
             "recovery::f5_launcher_refresh_tests::receipt_confirmation_refreshes_pre_f1_unpacked_launcher";
         if std::env::var_os(MODE).is_some() {
-            match crate::confirm_startup("5011", &"a".repeat(40)) {
+            match crate::confirm_startup("5011", &"a".repeat(40), |_| ()) {
                 Ok(true) => return,
                 Ok(false) => std::process::exit(3),
                 Err(error) => {

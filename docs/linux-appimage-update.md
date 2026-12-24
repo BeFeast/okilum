@@ -219,6 +219,8 @@ everything after that is tidying up.
 |---|---|---|
 | before the swap | installed file and `previous.AppImage` are one file | drops the link, starts the previous build |
 | after the swap, before `started` | new file, valid backup | verifies both, renames the backup back, starts the previous build |
+| after the new build handed over (status 75), before the restoring rename | the same | the same; the previous version then hands over to the open one |
+| new build open, `started` not written yet | the same, and its process | offers to restore while that process runs; `started` ends this. If it quit first: as above |
 | after the restoring rename, at any later step | previous file, no backup, apply state | starts the previous build; tidies up again |
 | after the apply state is gone | previous file and its record | ordinary start of the previous build |
 | after `started`, before `.okilum-tree` | new file, incoming record bound to it, unproven tree | starts the new AppImage; commits, unpacks again |
@@ -244,6 +246,37 @@ different builds, the restore is refused before anything changes. `.unpacked-act
 rename. If a file cannot get a record (an install without the owner marker, or no
 known build), the selection is removed first; the AppImage itself is then right on
 either side of the rename.
+
+### Okilum opened during the update (#4252)
+
+If the installed version is opened after the old process has gone, it can own the
+instance lock before the new build. The new build then hands its request over and
+has no window of its own, so nothing shows whether it works. It ends with status 75
+(`HANDED_OVER_EXIT`), but only as the first start of an update. The helper puts the
+previous file back, starts nothing, because that version is open, and says in a
+notification and in `apply.log` why the update was not installed. The lock is not
+checked before the swap: a start may have been made by then without having reached
+the lock, so the outcome of the new build is the only answer that is always right.
+
+| Okilum is opened | Owner of the instance lock | Result |
+|---|---|---|
+| while the old process quits | the old process | not a second owner; see `docs/deep-links.md` for the request |
+| before or during the helper's checks, or before the swap | the installed version | update taken back, the user is told |
+| before the swap, but at the lock only after the new build | the new build | update stays; the late start hands over |
+| after the swap, before `started` | the new build | `okilum-launch` says that the update is starting |
+| after `started` | the new build | update stays; the start hands over |
+| twice before the swap | the first of the two | as for one |
+
+A helper of a build before this change does not know status 75 and rolls back as
+for a crash, without the explanation.
+
+### A receipt that cannot be written (#4253)
+
+The new build repeats a failed write of `started` every two seconds for as long as
+it runs, also after the helper has given up; then it commits the update itself. A
+full disk does not have to wait for that: `payload.sig` of the stage, which nothing
+reads after arming, is renamed to `started`. Only the existence of `started` counts.
+A wrong identity, a replaced AppImage or a removed stage ends the attempts.
 
 A concurrent manual restore: the helper and the recovering launcher choose under
 the update lock and then start exactly that build, or the installed AppImage,

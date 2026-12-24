@@ -40,6 +40,17 @@ if [ "$n" = "${RACE_AT:-}" ]; then
     env -u COUNT -u RACE_AT "$LAUNCHER" --restore-previous-update >/dev/null 2>&1
     /usr/bin/rm -f "$OUT"/ran-*
 fi
+if [ "$n" = "${USER_AT:-}" ]; then
+    # The user opens Okilum here, once or more. fd 9 is the helper's lock.
+    : > "$OUT/fired"
+    for _ in ${USERS:-1}; do
+        env -u COUNT -u USER_AT "$LAUNCHER" >/dev/null 2>&1 </dev/null 9>&- &
+        user=$!
+        i=0
+        while [ -z "${SLOW:-}" ] && [ ! -e "$OUT/owner-123" ] && [ "$i" -lt 20 ] &&
+            kill -0 "$user" 2>/dev/null; do i=$((i+1)); /usr/bin/sleep 0.1; done
+    done
+fi
 [ "$n" != "${FAIL_AT:-}" ] || exit 1
 case "${FAIL_RESTORE:-}:$name:$*" in 1:mv:*/previous.AppImage*) : > "$OUT/fired"; exit 1 ;; esac
 case " ${FAILING:-} " in *" $name "*)
@@ -66,13 +77,31 @@ fn template() -> &'static Path {
             let tree = |build: u64, rest: &str| {
                 format!("#!/bin/sh\n: > \"$OUT/ran-unpacked-{build}\"\n{rest}exit 0\n")
             };
+            // A build as the instance lock sees it: the owner stays open, any other
+            // start hands its request over. The user's start can be slow.
+            let instance = |build: u64| {
+                format!(
+                    "if [ -n \"${{INSTANCE:-}}\" ]; then\n\
+                     update=${{OKILUM_APPIMAGE_UPDATE_RECEIPT:-}}\n\
+                     [ -n \"$update\" ] || [ -z \"${{SLOW:-}}\" ] || /usr/bin/sleep \"$SLOW\"\n\
+                     exec 7>\"$OUT/instance.lock\"\n\
+                     if ! /usr/bin/flock -n 7; then\n\
+                     echo {build} >> \"$OUT/handed-over\"\n\
+                     [ -z \"$update\" ] || exit {}\nexit 0\nfi\n\
+                     : > \"$OUT/owner-{build}\"\n\
+                     [ -z \"$update\" ] || : > \"$update/started\"\n\
+                     while [ ! -e \"$OUT/quit\" ]; do /usr/bin/sleep 0.3; done\n\
+                     exit 0\nfi\n",
+                    crate::HANDED_OVER_EXIT
+                )
+            };
             let confirm = "if [ -n \"${OKILUM_APPIMAGE_UPDATE_RECEIPT:-}\" ]; then\n\
                  : > \"$OUT/armed\"\n\
                  while [ -n \"${HOLD:-}\" ] && [ ! -e \"$OUT/go\" ]; do /usr/bin/sleep 0.02; done\n\
                  [ -n \"${CONFIRM:-}\" ] || exit 42\n\
                  : > \"$OKILUM_APPIMAGE_UPDATE_RECEIPT/started\"\nfi\n";
             for (build, rest) in [(OLD, ""), (NEW, confirm)] {
-                let runtime = tree(build, rest);
+                let runtime = tree(build, &(instance(build) + rest));
                 let tree = root.join(format!("tree-{build}"));
                 script(tree.join("usr/bin/okilum"), runtime.clone());
                 script(tree.join("usr/lib/libsample one.so"), "library".into());
@@ -117,6 +146,11 @@ fn template() -> &'static Path {
             script(
                 root.join("bin/sleep"),
                 "#!/bin/sh\n[ \"$1\" != 1 ] || set -- 0.2\nexec /usr/bin/sleep \"$1\"\n".into(),
+            );
+            // Reached only by a test that sets DISPLAY.
+            script(
+                root.join("bin/notify-send"),
+                "#!/bin/sh\necho \"$*\" >> \"$OUT/notice\"\n".into(),
             );
             // The type-2 magic for an image that is really a shell script.
             for bin in ["bin", "bin-all"] {
@@ -169,8 +203,10 @@ impl Fault {
     /// A fault at one place has to happen there; otherwise the case is empty.
     fn must_fire(&self) -> bool {
         self.env.iter().any(|(key, value)| {
-            matches!(*key, "CRASH_AT" | "FAIL_AT" | "RACE_AT" | "FAIL_RESTORE")
-                || *key == CHECKPOINT && !value.is_empty()
+            matches!(
+                *key,
+                "CRASH_AT" | "FAIL_AT" | "RACE_AT" | "USER_AT" | "FAIL_RESTORE"
+            ) || *key == CHECKPOINT && !value.is_empty()
         })
     }
     fn failing(tools: &str, full_disk: bool) -> Self {
@@ -529,6 +565,7 @@ impl Install {
         let mut command = crate::helper_command(crate::apply_script());
         command
             .env("OUT", self.dir.path())
+            .env("LAUNCHER", launcher_path(&self.image))
             .env("PATH", template().join("bin"))
             .env("CONFIRM", if confirm { "1" } else { "" })
             .env("HOLD", if fault.full_disk { "1" } else { "" })
@@ -1469,7 +1506,7 @@ fn confirming_under_the_old_helpers_lock_refreshes_its_launcher() {
     const NAME: &str =
         "recovery::rollback_tests::confirming_under_the_old_helpers_lock_refreshes_its_launcher";
     if std::env::var_os("OKILUM_TEST_CONFIRM").is_some() {
-        assert!(crate::confirm_startup("5011", &"a".repeat(40)).unwrap());
+        assert!(crate::confirm_startup("5011", &"a".repeat(40), |_| ()).unwrap());
         return;
     }
     let install = Install::new(RECORDED);
@@ -1618,4 +1655,208 @@ fn publishing_an_existing_tree_does_not_extract_again() {
             .unwrap();
     assert_eq!(published, None);
     assert_eq!(install.active(), Some(OLD));
+}
+
+/// When the user opens Okilum during an update (#4252).
+#[derive(Clone, Copy, Debug)]
+struct Opened {
+    /// Before the helper runs, or before its n-th command that changes the disk.
+    at: usize,
+    /// Seconds that this start needs to reach the instance lock.
+    slow: &'static str,
+    users: &'static str,
+}
+
+/// Returns the owner of the instance lock: the build whose window is open.
+fn open_during_update(opened: Opened) -> u64 {
+    let install = Install::new(RECORDED);
+    let out = install.dir.path().to_owned();
+    let mut fault = Fault::count();
+    fault.env.extend([
+        ("INSTANCE", "1".into()),
+        ("SLOW", opened.slow.into()),
+        ("USERS", opened.users.into()),
+        ("DISPLAY", ":test".into()),
+    ]);
+    if opened.at > 0 {
+        fault.env.push(("USER_AT", opened.at.to_string()));
+    }
+    let mut early = Vec::new();
+    if opened.at == 0 {
+        // The old process has gone, and the helper holds the update lock.
+        let _lock = crate::update_lock(&install.image).unwrap();
+        for _ in opened.users.split(' ') {
+            let mut command = install.command(&launcher_path(&install.image), "bin", &fault);
+            early.push(retry_text_busy(|| command.spawn()).unwrap());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !out.join("owner-123").exists() {
+                assert!(Instant::now() < deadline, "the user's start is stuck");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+    let (stage, _) = install.update(true, &fault);
+    let context = format!("{opened:?}: {}", install.trace());
+    let read = |name: &str| fs::read_to_string(out.join(name)).unwrap_or_default();
+    let notice = read("notice");
+    let log = fs::read_to_string(stage.join("apply.log")).unwrap_or_default();
+    // Whoever owns the lock stays open; that is the installed build.
+    let owner = [OLD, NEW].map(|build| out.join(format!("owner-{build}")).exists());
+    assert!(owner[0] != owner[1], "{owner:?}, {context}");
+    let owner = if owner[0] { OLD } else { NEW };
+    assert_eq!(install.installed(), owner, "{context}");
+    assert!(!install.state().exists(), "{context}");
+    if owner == OLD {
+        for text in [&notice, &log] {
+            assert!(
+                text.contains("Okilum was opened while the update was being installed"),
+                "undone in silence, {context}\n{text}"
+            );
+        }
+        // The helper starts nothing: this version is open.
+        let handed: Vec<_> = read("handed-over").lines().map(str::to_owned).collect();
+        let users = opened.users.split(' ').count();
+        assert!(handed.contains(&NEW.to_string()), "{handed:?}, {context}");
+        assert!(handed.len() <= users, "{handed:?}, {context}");
+    } else {
+        assert!(stage.join("completed").exists(), "{context}");
+        assert!(!notice.contains("not installed"), "{notice}, {context}");
+    }
+    fs::write(out.join("quit"), "").unwrap();
+    for mut early in early {
+        early.wait().unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let lock = File::open(out.join("instance.lock")).unwrap();
+    while lock.try_lock().is_err() {
+        assert!(Instant::now() < deadline, "still open, {context}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(lock);
+    install.assert_starts(owner, &NONE, &context);
+    owner
+}
+
+/// In whatever order: the update stays, or the user is told why it does not.
+#[test]
+fn opening_okilum_at_any_step_of_an_update_never_undoes_it_in_silence() {
+    let install = Install::new(RECORDED);
+    install.update(true, &Fault::count());
+    let calls = install.calls();
+    let trace = install.trace();
+    let swap = 1 + trace
+        .lines()
+        .position(|line| line.starts_with("mv ") && line.contains("/new.AppImage "))
+        .unwrap();
+    let mut cases = vec![(0, "", "1"), (0, "", "1 2")];
+    for at in 1..=calls {
+        cases.push((at, "", "1"));
+        // Started now, but at the lock only later. After the swap that is no
+        // different: `okilum-launch` itself refuses or hands over.
+        if at <= swap {
+            cases.push((at, "0.4", "1"));
+        }
+    }
+    cases.extend([(swap, "", "1 2"), (swap, "0.4", "1 2"), (swap, "4", "1")]);
+    let owners = std::sync::Mutex::new(Vec::new());
+    each(&cases, |&(at, slow, users)| {
+        let owner = open_during_update(Opened { at, slow, users });
+        owners.lock().unwrap().push((at, slow, owner));
+    });
+    let owners = owners.into_inner().unwrap();
+    let owner = |at, slow| owners.iter().find(|o| (o.0, o.1) == (at, slow)).unwrap().2;
+    // Before the swap the user's start owns the lock ...
+    assert_eq!([owner(0, ""), owner(swap, "")], [OLD, OLD]);
+    // ... unless it gets there after the new build. After the swap `okilum-launch`
+    // starts nothing until the new build has confirmed.
+    assert_eq!([owner(swap, "4"), owner(swap + 1, "")], [NEW, NEW]);
+}
+
+/// A new build that crashes is rolled back and the previous one started, also
+/// when the user opens Okilum afterwards.
+#[test]
+fn only_the_hand_over_status_skips_the_relaunch() {
+    let handed_over = format!("handed_over={}\n", crate::HANDED_OVER_EXIT);
+    assert!(crate::apply_script().contains(&handed_over));
+    let install = Install::new(RECORDED);
+    let mut fault = Fault::default();
+    fault.env.push(("DISPLAY", ":test".into()));
+    install.update(false, &fault);
+    assert_eq!(install.ran(), ["unpacked-123", "unpacked-124"]);
+    let notice = fs::read_to_string(install.dir.path().join("notice"));
+    assert!(notice.is_err(), "{notice:?}");
+}
+
+const CONFIRMING: &str = "OKILUM_TEST_CONFIRMING";
+
+/// The receipt cannot be written at first (#4253). The new build stays open, the
+/// helper has given up, and a later start still keeps the update.
+#[test]
+fn a_receipt_that_cannot_be_written_at_first_does_not_undo_the_update() {
+    const NAME: &str =
+        "recovery::rollback_tests::a_receipt_that_cannot_be_written_at_first_does_not_undo_the_update";
+    if let Some(delayed) = std::env::var_os(CONFIRMING).map(PathBuf::from) {
+        let confirmed = crate::confirm_startup("124", &"a".repeat(40), |_| {
+            // An empty file needs no space.
+            File::create(delayed).unwrap();
+        });
+        assert!(confirmed.unwrap());
+        return;
+    }
+    // With the download's signature in the stage, as `Staged::prepare` leaves
+    // it, the disk may stay full. Without it the write is repeated.
+    each(&[true, false], |&signature| {
+        let install = Install::new(RECORDED);
+        let stage = install.swapped(OLD);
+        if signature {
+            fs::write(stage.join("payload.sig"), "signature").unwrap();
+        }
+        let release = serde_json::json!({
+            "schema": 1, "platform": "linux-appimage", "channel": "beta",
+            "build": NEW, "version": "0.1.124", "source": "a".repeat(40),
+            "filename": crate::IMAGE, "sha256": crate::sha(&install.image).unwrap(),
+            "size": 100, "key": format!("okilum/linux/builds/124/{}", crate::IMAGE),
+            "fingerprint": crate::FINGERPRINT, "provenance_sha256": "c".repeat(64),
+        });
+        fs::write(stage.join("expected.json"), release.to_string()).unwrap();
+        let delayed = install.dir.path().join("delayed");
+        // A soft limit, so that this test can lift it: `Fault` lowers both.
+        let limit = |soft: Option<u64>, pid: i32| unsafe {
+            let mut limit = std::mem::zeroed();
+            libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit);
+            limit.rlim_cur = soft.unwrap_or(limit.rlim_max);
+            libc::prlimit(pid, libc::RLIMIT_FSIZE, &limit, std::ptr::null_mut())
+        };
+        let mut command = install.command(&std::env::current_exe().unwrap(), "bin", &NONE);
+        unsafe {
+            command.pre_exec(move || match limit(Some(0), 0) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            });
+        }
+        command
+            .args(["--exact", NAME, "--nocapture"])
+            .env(CONFIRMING, &delayed)
+            .env("APPIMAGE", &install.image)
+            .env("OKILUM_APPIMAGE_UPDATE_RECEIPT", &stage);
+        let mut app = retry_text_busy(|| command.spawn()).unwrap();
+        let wait = |what: &str, done: &mut dyn FnMut() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}, signature {signature}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        if !signature {
+            wait("no failure", &mut || delayed.exists());
+            assert!(!stage.join("started").exists());
+            assert_eq!(limit(None, app.id() as i32), 0);
+        }
+        wait("no receipt", &mut || app.try_wait().unwrap().is_some());
+        assert!(app.wait().unwrap().success(), "signature {signature}");
+        assert_eq!(delayed.exists(), !signature);
+        assert!(stage.join("started").is_file());
+        install.assert_starts(NEW, &NONE, "after the late receipt");
+        assert!(!install.state().exists());
+    });
 }

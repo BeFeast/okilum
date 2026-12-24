@@ -1259,6 +1259,8 @@ restored_stage=
 # several seconds in, for example on a full disk (#4088): watch it for 15 s.
 restored_polls=30
 updated_polls=4
+# HANDED_OVER_EXIT
+handed_over=75
 write_state() {
     (
         umask 077
@@ -1613,6 +1615,19 @@ if test -f "$stage/started"; then
     commit_transaction
     exit 0
 fi
+if test "$child_status" = "$handed_over"; then
+    # An installed version that the user opened meanwhile owns the instance lock
+    # (#4252). The new build never got to a window, so nothing shows that it
+    # works: take it back, but say why. Its arguments are open in the running
+    # version, so there is nothing to start.
+    reason='Okilum was opened while the update was being installed, so the update was not installed. The Okilum that is open keeps working. Check for updates to try again.'
+    printf '%s\n' "$reason" >&2 || :
+    restore_previous_copy || exit 1
+    trap - EXIT
+    exec 9>&-
+    recovery_notice_sh "$reason" </dev/null >/dev/null 2>&1 || :
+    exit 0
+fi
 reason="Updated application exited before startup confirmation ($child_status)"
 printf '%s\n' "$reason; restoring previous AppImage" >&2 || :
 # Do not clobber another install/update made while the child was starting.
@@ -1633,15 +1648,96 @@ pub(crate) fn apply_script() -> &'static str {
     })
 }
 
+/// The first start of an update ends with this status when another Okilum owns
+/// the instance lock and has taken over its request (#4252). That says nothing
+/// about the update, so APPLY must not take it for a user's quit or a crash.
+pub const HANDED_OVER_EXIT: i32 = 75;
+
+/// Whether APPLY started this process as the first start of an update.
+pub fn is_update_start() -> bool {
+    std::env::var_os("OKILUM_APPIMAGE_UPDATE_RECEIPT").is_some()
+}
+
+const RECEIPT_RETRY: Duration = Duration::from_secs(2);
+
 /// Acknowledge a replacement only after the new GUI has a window. This receipt
 /// never supplies trust/feeds; it can only confirm this executable's identity.
-pub fn confirm_startup(build: &str, source: &str) -> Result<bool> {
+///
+/// Without the receipt the next start restores the previous version. So a
+/// failed write is repeated while this process runs, also when the helper has
+/// given up (#4253); `delayed` hears of the first failure. Call it on a thread
+/// of its own. An identity that does not match is an error at once.
+pub fn confirm_startup(
+    build: &str,
+    source: &str,
+    delayed: impl FnOnce(&anyhow::Error),
+) -> Result<bool> {
     let Some(directory) = std::env::var_os("OKILUM_APPIMAGE_UPDATE_RECEIPT") else {
         return Ok(false);
     };
     let directory = PathBuf::from(directory);
+    let mut delayed = Some(delayed);
+    let mut verified = None;
+    let (target, build) = loop {
+        let written = (|| {
+            if verified.is_none() {
+                verified = Some(verify_receipt(&directory, build, source)?);
+            }
+            let (target, _) = verified.as_ref().unwrap();
+            let current = fs::symlink_metadata(&target.path)?;
+            ensure!(
+                (current.dev(), current.ino()) == (target.dev, target.ino),
+                "The updated AppImage was replaced"
+            );
+            write_started(&directory)
+        })();
+        let Err(error) = written else {
+            break verified.unwrap();
+        };
+        // Only the disk can change its mind; a removed stage does not return.
+        let temporary = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .is_some_and(|cause| cause.kind() != std::io::ErrorKind::NotFound);
+        if !temporary {
+            return Err(error);
+        }
+        if let Some(delayed) = delayed.take() {
+            delayed(&error);
+        }
+        std::thread::sleep(RECEIPT_RETRY);
+    };
+    if let Ok(install_lock) = installation::lock_install_if_managed(&target.path) {
+        // A receipt start skips enter_managed; refresh the launcher here or an
+        // older one stays (#3910 F5). The install lock is enough: the helper,
+        // which may still hold the update lock, never writes it (#4238).
+        if install_lock.is_some() {
+            if let Err(error) = installation::refresh_managed_launcher_locked(&target.path) {
+                eprintln!("AppImage launcher refresh: {error:#}");
+            }
+        }
+        if let Ok(_lock) = update_lock(&target.path) {
+            if target.unchanged().is_ok() {
+                let _ = installation::commit_build_for_identity(
+                    &target.path,
+                    build,
+                    target.dev,
+                    target.ino,
+                );
+                if let Some(parent) = target.path.parent() {
+                    let _ = recovery::commit_and_clear_state(&directory, &target.path, parent);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The installed AppImage and its build, if the receipt directory expects
+/// exactly this executable.
+fn verify_receipt(directory: &Path, build: &str, source: &str) -> Result<(Target, u64)> {
     let target = Target::detect()?;
-    let metadata = fs::symlink_metadata(&directory)?;
+    let metadata = fs::symlink_metadata(directory)?;
     ensure!(
         metadata.is_dir()
             && metadata.uid() == unsafe { libc::geteuid() }
@@ -1657,7 +1753,7 @@ pub fn confirm_startup(build: &str, source: &str) -> Result<bool> {
     );
     ensure!(
         matches!(
-            classify_stage_binding(&directory, &target.path),
+            classify_stage_binding(directory, &target.path),
             StageBinding::Owned | StageBinding::Unproven
         ),
         "Update receipt is bound to a different AppImage"
@@ -1670,31 +1766,27 @@ pub fn confirm_startup(build: &str, source: &str) -> Result<bool> {
         "Restarted AppImage identity mismatch"
     );
     installation::note_verified_running(&target.path, expected.build, target.dev, target.ino);
-    atomic_receipt(&directory.join("started"), b"startup confirmed\n")?;
-    if let Ok(install_lock) = installation::lock_install_if_managed(&target.path) {
-        // A receipt start skips enter_managed; refresh the launcher here or an
-        // older one stays (#3910 F5). The install lock is enough: the helper,
-        // which may still hold the update lock, never writes it (#4238).
-        if install_lock.is_some() {
-            if let Err(error) = installation::refresh_managed_launcher_locked(&target.path) {
-                eprintln!("AppImage launcher refresh: {error:#}");
-            }
-        }
-        if let Ok(_lock) = update_lock(&target.path) {
-            if target.unchanged().is_ok() {
-                let _ = installation::commit_build_for_identity(
-                    &target.path,
-                    expected.build,
-                    target.dev,
-                    target.ino,
-                );
-                if let Some(parent) = target.path.parent() {
-                    let _ = recovery::commit_and_clear_state(&directory, &target.path, parent);
-                }
-            }
+    Ok((target, expected.build))
+}
+
+/// Only the existence of `started` counts. On a full disk the signature of the
+/// download, which nothing reads after arming, becomes it: a rename needs no
+/// space, and the user may quit before there is any (#4253).
+fn write_started(directory: &Path) -> Result<()> {
+    let started = directory.join("started");
+    let Err(error) = atomic_receipt(&started, b"startup confirmed\n") else {
+        return Ok(());
+    };
+    if !fs::symlink_metadata(&started).is_ok_and(|m| m.is_file()) {
+        let spent = directory.join("payload.sig");
+        if !fs::symlink_metadata(&spent).is_ok_and(|m| m.is_file())
+            || fs::rename(&spent, &started).is_err()
+        {
+            return Err(error);
         }
     }
-    Ok(true)
+    let _ = File::open(directory).and_then(|directory| directory.sync_all());
+    Ok(())
 }
 
 /// Publish a complete receipt only after its contents are durable.
@@ -1851,7 +1943,7 @@ pub fn acceptance_entry(build: &str, source: &str) -> Option<Result<()>> {
             )?;
             drop(probe);
             ensure!(
-                confirm_startup(build, source)?,
+                confirm_startup(build, source, |_| ())?,
                 "Missing startup transaction"
             );
             atomic_receipt(&destination, &serde_json::to_vec(&receipt)?)?;
@@ -2592,7 +2684,7 @@ sync() {
         let source = "a".repeat(40);
         match std::env::var(MODE).as_deref() {
             Ok("confirm") => {
-                assert!(confirm_startup("5010", &source).unwrap());
+                assert!(confirm_startup("5010", &source, |_| ()).unwrap());
                 return;
             }
             Ok("produce") => {}
@@ -3607,7 +3699,7 @@ trace_stage shell-start
             "tests::confirm_startup_enforces_stage_binding_and_accepts_legacy_unproven_receipt";
         let source = "a".repeat(40);
         if std::env::var_os(MODE).is_some() {
-            match confirm_startup("5010", &source) {
+            match confirm_startup("5010", &source, |_| ()) {
                 Ok(true) => return,
                 Ok(false) => std::process::exit(3),
                 Err(_) => std::process::exit(2),
