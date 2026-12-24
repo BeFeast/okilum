@@ -180,6 +180,7 @@ mod reader_editor {
     }
     mod live_preview {
         mod gutter_tests;
+        mod panel_click_tests;
         mod tests;
         mod typing_cost_tests;
     }

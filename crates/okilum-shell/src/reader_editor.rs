@@ -3808,6 +3808,7 @@ fn live_hover(
     let theme = cx.theme();
     div()
         .id("live-hover-popover")
+        .debug_selector(|| "live-hover-popover".into())
         .max_w(px(480.))
         .max_h(px(320.))
         .overflow_y_scroll()
@@ -3818,8 +3819,10 @@ fn live_hover(
         .border_1()
         .border_color(theme.border)
         .shadow_md()
-        // The pointer on the popover keeps it open for reading.
+        // The pointer on the popover keeps it open for reading, so it must not
+        // occlude the editor; a press must not reach the text beneath (#4260).
         .on_mouse_move(|_, _, cx| cx.stop_propagation())
+        .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
         .child(TextView::markdown("live-hover-text", text))
         .into_any_element()
 }
