@@ -29,7 +29,7 @@ fn launch() -> std::io::Result<i32> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     // Keep the caller's working directory so relative vault paths reach the GUI intact.
     let mut command = Command::new(current.join("okilum.exe"));
-    if is_headless(&args) {
+    if is_headless(&args) && !opens_cored_path(&args, Path::new("")) {
         // Use pipes explicitly: a GUI-subsystem child may have no console
         // handles. Forward the bytes even when this launcher is redirected.
         // Copy while the child runs: `cored mcp` answers before its input ends.
@@ -84,6 +84,12 @@ fn is_headless(args: &[OsString]) -> bool {
         ),
         _ => false,
     }
+}
+
+/// A sole `cored` naming a file or folder opens it, as `okilum_cored::app_call`.
+#[cfg(any(windows, test))]
+fn opens_cored_path(args: &[OsString], folder: &Path) -> bool {
+    matches!(args, [name] if name == "cored") && folder.join("cored").exists()
 }
 
 #[cfg(any(windows, test))]
@@ -150,6 +156,18 @@ mod tests {
                 "{args:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_sole_cored_that_exists_is_a_path() {
+        let folder = std::env::temp_dir().join(format!("okilum-cli-{}", std::process::id()));
+        let sole = [OsString::from("cored")];
+        assert!(!opens_cored_path(&sole, &folder));
+        std::fs::create_dir_all(folder.join("cored")).unwrap();
+        let found = opens_cored_path(&sole, &folder);
+        let command = opens_cored_path(&["cored".into(), "mcp".into()], &folder);
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(found && !command);
     }
 
     #[test]

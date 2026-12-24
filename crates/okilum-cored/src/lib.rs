@@ -13,8 +13,9 @@
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
+use std::ffi::OsString;
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 mod agent_cmd;
 mod agent_ops;
 mod control_plane_cmd;
@@ -35,7 +36,7 @@ USAGE:
     okilum-cored search|read|outline|fragment|backlinks|resolve ...
     okilum-cored propose|proposals|write ...
     okilum-cored skill install [--dest <DIR>]
-    okilum-cored [index|mcp] --vault <PATH> [--index-dir <PATH>] [--state-dir <PATH>]
+    okilum-cored index|mcp --vault <PATH> [--index-dir <PATH>] [--state-dir <PATH>]
     okilum-cored render --profile mobile <NOTE> --vault <PATH>
     okilum-cored render --profile mobile --view-snapshot <FILE.json>
     okilum-cored view --help
@@ -43,7 +44,6 @@ USAGE:
 
     The first three lines are the agent commands: one JSON document on stdout
             and distinct exit codes. See `okilum-cored read --help`.
-    With no subcommand, serves the JSON-lines protocol on stdin/stdout.
     `index` builds the search index and exits.
     `mcp`   serves the Model Context Protocol (JSON-RPC over stdio) instead —
             the same operations as tools, for agent clients.
@@ -61,30 +61,53 @@ USAGE:
 /// data - deleting it must always be safe.
 const INDEX_DIR_NAME: &str = ".okilum-index";
 
-/// The app's subcommand: `okilum cored <arguments of okilum-cored>`.
+/// The app's subcommand: `okilum cored <COMMAND> …`.
 const APP_SUBCOMMAND: &str = "cored";
 
-/// `Some(exit code)` when this process was started as `okilum cored …`, `None`
-/// for every other command line. The app calls it before any window, instance
-/// lock, update step or thread.
-pub fn app_entry() -> Option<i32> {
+/// The arguments after `okilum cored`.
+pub struct AppCall(Vec<OsString>);
+
+/// `Some` when this process was started as `okilum cored …`. The app asks first
+/// of all, so that no step before the command can open a window. A sole `cored`
+/// that names a file or folder here is that path, as for any other name.
+pub fn app_call() -> Option<AppCall> {
     let mut arguments = std::env::args_os().skip(1);
     if arguments.next()? != APP_SUBCOMMAND {
         return None;
     }
-    Program {
-        name: "okilum cored",
-        more_help: "",
+    let arguments: Vec<_> = arguments.collect();
+    if arguments.is_empty() && Path::new(APP_SUBCOMMAND).exists() {
+        return None;
     }
-    .select();
-    let arguments: Result<Vec<_>, _> = arguments.map(|a| a.into_string()).collect();
-    Some(match arguments {
-        Ok(arguments) => run(&arguments),
-        Err(argument) => {
-            eprintln!("not valid UTF-8: {}", argument.to_string_lossy());
-            2
+    Some(AppCall(arguments))
+}
+
+impl AppCall {
+    /// Runs the command and returns the exit code. A command must be named:
+    /// the JSON-lines server without one is only in `okilum-cored`.
+    pub fn run(self) -> i32 {
+        Program {
+            name: "okilum cored",
+            more_help: "",
         }
-    })
+        .select();
+        let arguments: Result<Vec<_>, _> = self.0.into_iter().map(OsString::into_string).collect();
+        let arguments = match arguments {
+            Ok(arguments) => arguments,
+            Err(argument) => {
+                eprintln!("not valid UTF-8: {}", argument.to_string_lossy());
+                return 2;
+            }
+        };
+        match arguments.first().map(String::as_str) {
+            Some("-h" | "--help") => run(&arguments),
+            Some(command) if !command.starts_with('-') => run(&arguments),
+            _ => {
+                eprintln!("name a command\n{USAGE}");
+                2
+            }
+        }
+    }
 }
 
 /// Runs one command line without the program name and returns its exit code.
@@ -200,7 +223,7 @@ fn render_cli(args: &[String]) -> Result<()> {
         }
     }
     anyhow::ensure!(
-        profile.as_deref() == Some(std::path::Path::new("mobile")),
+        profile.as_deref() == Some(Path::new("mobile")),
         "render requires --profile mobile\n{USAGE}"
     );
     let html = if let Some(file) = snapshot_file {

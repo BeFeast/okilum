@@ -4,10 +4,12 @@
 const PROGRAM: okilum_cored::Program = okilum_cored::Program {
     name: "okilum-cored",
     more_help: "
+    okilum-cored --vault <PATH> [--index-dir <PATH>]
     okilum-cored brain --brain-id <ID> --vault <PATH> --operational-dir <PATH>
                        --records-dir <PATH> --listen <ADDR> [--managed-brain]
                        [--config <PATH>] [--connector-config <PATH>]
 
+    With no subcommand, serves the JSON-lines protocol on stdin/stdout.
     `brain` (Unix only) serves the separate ai-brain/v1 JSON-lines service on a loopback
             TCP address (docs/ai-brain-service.md). It is not part of the
             read-only reader protocol and takes its own options.

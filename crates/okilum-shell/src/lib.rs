@@ -953,6 +953,17 @@ fn set_startup_menus(cx: &mut App) {
 /// Entry point of the shipped `okilum` binary (`src/main.rs`).
 #[doc(hidden)]
 pub fn run() {
+    // `okilum cored …` (#4282), the agent commands and MCP server, comes first:
+    // steps below can ask or refuse in a window, and nobody may be there.
+    if let Some(call) = okilum_cored::app_call() {
+        std::process::exit(match linux_sprint::initialize() {
+            Ok(()) => call.run(),
+            Err(error) => {
+                diagnostic_error!("Linux Sprint isolation: {error:#}");
+                1
+            }
+        });
+    }
     // The GPU pipeline warm-up helper (#3563): compile, report, exit.
     #[cfg(target_os = "linux")]
     if let Some(code) = gpu_warmup::child_entry() {
@@ -997,11 +1008,6 @@ pub fn run() {
         diagnostic_error!("Linux Sprint isolation: {error:#}");
         okilum_shell_platform::startup_failure::show(&error);
         std::process::exit(1);
-    }
-    // `okilum cored …` (#4282): the agent commands and MCP server, before any
-    // update step, instance lock, thread or window. Sprint state is set above.
-    if let Some(code) = okilum_cored::app_entry() {
-        std::process::exit(code);
     }
     #[cfg(target_os = "linux")]
     if !linux_sprint::enabled() {

@@ -8,10 +8,13 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 const NOTE: &str = "# Alpha\n\nold words\n";
+/// A command that opens a window waits for its user; none here takes this long.
+const LIMIT: Duration = Duration::from_secs(60);
 const STALE: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 
 struct Profile {
@@ -50,7 +53,7 @@ impl Profile {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        self.command(args).output().unwrap()
+        finish(&mut self.command(args))
     }
 
     /// Exactly one JSON line on stdout, nothing on stderr, and this exit code.
@@ -83,6 +86,25 @@ impl Profile {
             ],
         )
     }
+}
+
+/// The output of a command that ends by itself within the limit.
+fn finish(command: &mut Command) -> Output {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > LIMIT {
+            child.kill().unwrap();
+            let output = child.wait_with_output().unwrap();
+            panic!("{command:?} did not end: {}", text(&output.stderr));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    child.wait_with_output().unwrap()
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -135,13 +157,134 @@ fn refusals_have_their_own_exit_codes() {
         (2, &["cored", "read", "--vault", "."]),
         (2, &["cored", "no-such-command"]),
         (2, &["cored", "brain", "--help"]),
-        (2, &["cored"]),
     ] {
         let output = profile.run(args);
         assert_eq!(output.status.code(), Some(code), "{args:?}");
         assert_eq!(text(&output.stdout), "", "{args:?}");
         assert_ne!(text(&output.stderr), "", "{args:?}");
     }
+}
+
+fn a_command_must_be_named(with_vault: bool) {
+    let profile = Profile::new();
+    for args in [&["cored"][..], &["cored", "--vault", "."]] {
+        let mut command = profile.command(args);
+        if with_vault {
+            command.env("OKILUM_VAULT", &profile.vault);
+        }
+        let output = finish(&mut command);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(text(&output.stdout), "", "{args:?}");
+        assert!(text(&output.stderr).contains("USAGE:"), "{args:?}");
+    }
+}
+
+#[test]
+fn a_command_must_be_named_without_okilum_vault() {
+    a_command_must_be_named(false);
+}
+
+#[test]
+fn a_command_must_be_named_with_okilum_vault() {
+    a_command_must_be_named(true);
+}
+
+/// The instance lock shows an ordinary start of the app. `./cored` is the
+/// control: it never named the subcommand.
+#[cfg(target_os = "linux")]
+fn a_sole_cored_opens_its_path(with_vault: bool) {
+    for folder in [false, true] {
+        for name in ["./cored", "cored"] {
+            let profile = Profile::new();
+            let path = profile.vault.join("cored");
+            if folder {
+                fs::create_dir(&path).unwrap();
+            } else {
+                fs::write(&path, NOTE).unwrap();
+            }
+            let home = profile.state.with_file_name("home");
+            fs::create_dir(&home).unwrap();
+            let mut command = profile.command(&[name]);
+            for variable in ["HOME", "TMPDIR", "XDG_RUNTIME_DIR"] {
+                command.env(variable, &home);
+            }
+            for variable in ["CONFIG", "CACHE", "DATA", "STATE"] {
+                command.env(format!("XDG_{variable}_HOME"), home.join(variable));
+            }
+            for variable in ["APPIMAGE", "APPDIR", "DBUS_SESSION_BUS_ADDRESS"] {
+                command.env_remove(variable);
+            }
+            if with_vault {
+                command.env("OKILUM_VAULT", &profile.vault);
+            }
+            let mut child = command
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let lock = profile.state.join("reader-instance.lock");
+            let start = Instant::now();
+            while !lock.exists() && start.elapsed() < LIMIT && child.try_wait().unwrap().is_none() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let started = lock.exists();
+            let _ = child.kill();
+            child.wait().unwrap();
+            assert!(started, "{name} folder={folder} OKILUM_VAULT={with_vault}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sole_cored_that_exists_is_a_path_without_okilum_vault() {
+    a_sole_cored_opens_its_path(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sole_cored_that_exists_is_a_path_with_okilum_vault() {
+    a_sole_cored_opens_its_path(true);
+}
+
+#[test]
+fn a_closed_output_pipe_ends_the_command_quietly() {
+    let profile = Profile::new();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = profile
+        .command(&["cored", "read", "Alpha.md", "--vault", "."])
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+        .wait_with_output()
+        .unwrap();
+    assert_eq!(text(&output.stderr), "");
+    assert_eq!(output.status.code(), Some(0));
+}
+
+/// A Sprint build keeps its own state, and refuses in text, never in a window.
+#[cfg(feature = "linux-sprint")]
+#[test]
+fn sprint_distribution_commands_are_isolated_and_refuse_without_a_window() {
+    let profile = Profile::new();
+    let home = profile.state.with_file_name("home");
+    let sprint = home.join(".local/state/okilum-sprint");
+    fs::create_dir_all(&sprint).unwrap();
+    let history = json!({"default_root": profile.vault}).to_string();
+    fs::write(sprint.join("update-session.json"), history).unwrap();
+    let args = ["cored", "read", "Alpha.md"];
+    let read = finish(profile.command(&args).env("HOME", &home));
+    assert_eq!(read.status.code(), Some(0), "{}", text(&read.stderr));
+
+    let elsewhere = home.join("elsewhere");
+    fs::rename(&sprint, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &sprint).unwrap();
+    let refused = finish(profile.command(&args).env("HOME", &home));
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(text(&refused.stdout), "");
+    assert!(text(&refused.stderr).contains("Refusing symlinked Sprint directory"));
 }
 
 #[test]

@@ -325,15 +325,13 @@ fn emit_op_result(command: &str, result: AgentOpResult) -> i32 {
                     }
                 }
             }
-            print_json(&out);
-            EXIT_OK
+            print_json(&out, EXIT_OK)
         }
         AgentOpResult::Source(err) => emit_source_error(&err),
         AgentOpResult::Write(err) => emit_write_error(&err),
         AgentOpResult::Failed(msg) => {
             let out = json!({"ok": false, "error": "failed", "message": msg});
-            print_json(&out);
-            EXIT_ERROR
+            print_json(&out, EXIT_ERROR)
         }
     }
 }
@@ -344,8 +342,7 @@ fn emit_source_error(err: &okilum_core::agent_source::AgentSourceError) -> i32 {
         "error": err.code_str(),
         "message": err.message,
     });
-    print_json(&out);
-    exit_for_source(err.code)
+    print_json(&out, exit_for_source(err.code))
 }
 
 fn emit_write_error(err: &okilum_core::agent_write::AgentWriteError) -> i32 {
@@ -355,13 +352,19 @@ fn emit_write_error(err: &okilum_core::agent_write::AgentWriteError) -> i32 {
     } else {
         out = json!({"ok": false, "message": err.message});
     }
-    print_json(&out);
-    exit_for_write(err.code)
+    print_json(&out, exit_for_write(err.code))
 }
 
-fn print_json(v: &Value) {
-    let mut stdout = std::io::stdout().lock();
-    writeln!(stdout, "{}", serde_json::to_string(v).unwrap()).unwrap();
+/// Prints the document and returns `code`. A reader that closed the pipe wants
+/// no more output, so that ends quietly; any other failure is an error.
+fn print_json(v: &Value, code: i32) -> i32 {
+    match writeln!(std::io::stdout().lock(), "{v}") {
+        Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+            eprintln!("cannot write the result: {error}");
+            EXIT_ERROR
+        }
+        _ => code,
+    }
 }
 
 fn run_skill(args: &[String]) -> i32 {
@@ -414,8 +417,7 @@ fn run_skill(args: &[String]) -> i32 {
         "installed": path.display().to_string(),
         "hint": "Cursor: ~/.cursor/skills/okilum/SKILL.md; Codex: ~/.agents/skills/okilum/SKILL.md; Claude: ~/.claude/skills/okilum/SKILL.md",
     });
-    print_json(&out);
-    EXIT_OK
+    print_json(&out, EXIT_OK)
 }
 
 fn default_skill_dest() -> PathBuf {
