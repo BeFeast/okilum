@@ -43,7 +43,7 @@ chmod +x "$2"
             script = root / 'check-macos.sh'
             script.write_text(SCRIPT)
             receipts = {}
-            for mode in ('all', 'production', 'tests'):
+            for mode in ('all', 'production', 'tests', 'tests-library', 'tests-reader'):
                 receipt = root / (mode + '.receipt')
                 result = subprocess.run(['bash', str(script), mode], cwd=root,
                     env=dict(os.environ, PATH=str(binary) + os.pathsep + os.environ['PATH'],
@@ -62,6 +62,17 @@ chmod +x "$2"
                 self.assertIn(line, receipts['production'] + receipts['tests'])
             for line in receipts['tests']:
                 self.assertIn(line, receipts['all'])
+            # Each native test command runs in exactly one hosted shard (#4178).
+            def native(mode):
+                return [line for line in receipts[mode]
+                        if line.startswith('cargo ') or line == 'supervisor-bundle']
+            library, reader = native('tests-library'), native('tests-reader')
+            self.assertEqual(sorted(library + reader), sorted(native('tests')))
+            self.assertFalse(set(library) & set(reader))
+            self.assertTrue(any('--workspace --no-run' in line for line in library))
+            self.assertFalse(any('--test=reader' in line for line in library))
+            self.assertTrue(any('--test=reader' in line for line in reader))
+            self.assertTrue(any(' -p okilum-sync-controller ' in line for line in reader))
             for control in ('negative_control.py', 'sparkle-freshness/run.py'):
                 self.assertTrue(any(control in line for line in receipts['production']))
                 self.assertFalse(any(control in line for line in receipts['tests']))
@@ -76,7 +87,7 @@ chmod +x "$2"
             for line in prepared_lines:
                 self.assertIn('--features okilum-shell/reader-test-support', line)
             workflow = (Path(__file__).parents[2] / '.github/workflows/forgejo-macos.yml').read_text()
-            for job, mode in (('macos', 'tests'), ('production', 'production')):
+            for job, mode in (('macos', 'tests-library'), ('reader', 'tests-reader'), ('production', 'production')):
                 # This module also runs before dependencies on a fresh Mac.
                 # Check the two literal job blocks without a PyYAML dependency.
                 value = re.search(r'^  ' + job + r':\n(.*?)(?=^  \S|\Z)',

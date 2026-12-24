@@ -1089,6 +1089,8 @@ fn creation_destination_is_shown_and_changeable(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("vault");
     std::fs::create_dir_all(root.join("AI")).unwrap();
+    // macOS temp_dir uses /var, while Reader canonicalizes it to /private/var.
+    let root = root.canonicalize().unwrap();
     std::fs::create_dir_all(root.join("Work/Projects")).unwrap();
     std::fs::create_dir_all(root.join("Work/ops")).unwrap();
     std::fs::write(root.join("Work/ops/project.yaml"), "kind: knowledge\n").unwrap();
