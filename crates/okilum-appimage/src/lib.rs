@@ -1261,6 +1261,12 @@ restored_polls=30
 updated_polls=4
 # HANDED_OVER_EXIT
 handed_over=75
+# quit_watchdog::FORCED_EXIT
+forced_exit=124
+# Seconds for the old process to close: then the update is refused, and later
+# this helper gives up.
+close_limit=120
+close_give_up=3600
 write_state() {
     (
         umask 077
@@ -1365,6 +1371,12 @@ check_restart() {
         rc=$child_status
     else
         wait "$1" && rc=0 || rc=$?
+    fi
+    if test "$rc" -eq "$forced_exit"; then
+        # The user quit, and the quit limit ended a teardown that hung after
+        # every save was done (#4257).
+        echo "$3 was closed; its quit limit ended it (status $rc)" >&2 || :
+        return 0
     fi
     test "$rc" -eq 0 || restart_failed "$3 exited during restart (status $rc)."
 }
@@ -1472,11 +1484,20 @@ if test -e /dev/fd/8; then
     read -r _ <&8 || :
     exec 8<&-
 fi
+# A pending save can take longer than the limit and is never interrupted. The
+# update is refused then, but the user still asked for a restart: start the
+# installed version once the old process has gone (#4258). Its start time keeps a
+# reused PID from holding this helper.
+old_info=$(proc_stat_info "$pid") || old_info="gone 0"
 n=0
-while kill -0 "$pid" 2>/dev/null; do
-    n=$((n+1)); test "$n" -le 120 || { echo 'Shutdown timed out; original retained'; exit 1; }
+while child_alive "$pid" "${old_info#* }"; do
+    n=$((n+1))
+    test "$n" -ne $((close_limit+1)) || echo 'Shutdown timed out; original retained' || :
+    test "$n" -le "$close_give_up" || { echo 'Okilum is still closing; nothing was started'; exit 1; }
     sleep 1
 done
+slow_close=
+test "$n" -le "$close_limit" || slow_close=1
 # Revalidate both the original inode and the staged bytes immediately before rename.
 # Only after the service gate and shutdown wait. Keep the original log
 # descriptor as tee's stdout. GNU tee -p continues writing there if journald
@@ -1502,6 +1523,7 @@ fi
 # signal. Launched applications get the default disposition back.
 trap '' PIPE
 trap 'refuse_before_swap unexpected "Okilum could not apply the update before replacement." "$@"' EXIT
+test -z "$slow_close" || refuse_before_swap slow-close "Okilum took more than $close_limit seconds to close; refusing apply" "$@"
 test ! -L "$target" && test ! -L "$stage" && test ! -L "$stage/previous.AppImage" && test ! -L "$stage/new.AppImage" || refuse_before_swap unsafe-files 'Unsafe link; refusing apply' "$@"
 test "$target" -ef "$stage/previous.AppImage" || refuse_before_swap installed-unverified 'Original changed; refusing apply' "$@"
 if test -e "$state" || test -L "$state"; then
@@ -2407,10 +2429,14 @@ mod tests {
             let mut body =
                 script.replace(ready, &format!("{ready}printf ready > \"$stage/ready\"\n"));
             if !signal {
-                assert!(body.contains("test \"$n\" -le 120"));
-                body = body
-                    .replace("-le 120", "-le 2")
-                    .replace("sleep 1", "sleep 0.01");
+                for (limit, short) in [
+                    ("close_limit=120", "close_limit=1"),
+                    ("close_give_up=3600", "close_give_up=3"),
+                ] {
+                    assert!(body.contains(limit));
+                    body = body.replace(limit, short);
+                }
+                body = body.replace("sleep 1", "sleep 0.01");
             }
             let log = File::create(stage.path().join("apply.log")).unwrap();
             let mut child = Command::new("/bin/sh")
@@ -2437,6 +2463,7 @@ mod tests {
             let log = fs::read_to_string(stage.path().join("apply.log")).unwrap();
             if !signal {
                 assert!(log.contains("Shutdown timed out"));
+                assert!(log.contains("nothing was started"));
             }
             assert_eq!(fs::read(&target).unwrap(), b"original");
             assert_eq!(fs::metadata(&target).unwrap().nlink(), 1);
@@ -2808,8 +2835,8 @@ trace_stage shell-start
         let mut body = apply_script().to_string();
         for (before, after) in [
             (
-                "n=0\nwhile kill",
-                "trace_stage shutdown-wait\nn=0\nwhile kill",
+                "n=0\nwhile child_alive",
+                "trace_stage shutdown-wait\nn=0\nwhile child_alive",
             ),
             (
                 "# Revalidate both",

@@ -1184,6 +1184,12 @@ pub fn run() {
             Ok(reader_instance::Instance::Primary(lock, requests)) => (Some(lock), Some(requests)),
             Err(error) => {
                 diagnostic_error!("Cannot start Reader: {error:#}");
+                // The update helper waits for this exit to restore the previous
+                // version, whose own start shows what is wrong (#4254).
+                #[cfg(target_os = "linux")]
+                if okilum_appimage::is_update_start() {
+                    std::process::exit(1);
+                }
                 okilum_shell_platform::startup_failure::show(&error);
                 std::process::exit(1);
             }

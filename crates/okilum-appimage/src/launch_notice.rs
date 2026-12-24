@@ -19,17 +19,19 @@ pub enum Refusal {
     DownloadDamaged,
     InstalledUnverified,
     UnsafeFiles,
+    SlowClose,
     /// Also any code this build does not know.
     Unexpected,
 }
 
 impl Refusal {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::DiskFull,
         Self::WriteFailed,
         Self::DownloadDamaged,
         Self::InstalledUnverified,
         Self::UnsafeFiles,
+        Self::SlowClose,
         Self::Unexpected,
     ];
 
@@ -41,6 +43,7 @@ impl Refusal {
             Self::DownloadDamaged => "download-damaged",
             Self::InstalledUnverified => "installed-unverified",
             Self::UnsafeFiles => "unsafe-files",
+            Self::SlowClose => "slow-close",
             Self::Unexpected => "unexpected",
         }
     }
@@ -67,6 +70,10 @@ impl Refusal {
             Self::UnsafeFiles => {
                 "The update was not installed because Okilum found an unexpected file among \
                  its update files. Check for updates to try again."
+            }
+            Self::SlowClose => {
+                "The update was not installed because Okilum took more than two minutes to \
+                 close. Check for updates to try again."
             }
             Self::Unexpected => {
                 "The update was not installed because of an unexpected problem. \

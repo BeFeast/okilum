@@ -269,6 +269,44 @@ fn okilum(home: &std::path::Path, update: bool) -> std::process::Command {
     command
 }
 
+/// The helper restores the previous version as soon as this process ends, so
+/// the window that explains a refused start would only delay that (#4254).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_first_start_of_an_update_ends_without_a_window() {
+    use std::time::Instant;
+    let home = tempfile::tempdir().unwrap();
+    let state = home.path().join("state/okilum");
+    std::fs::create_dir_all(&state).unwrap();
+    // Another process owns the lock and answers nobody.
+    let lock = std::fs::File::create(state.join("reader-instance.lock")).unwrap();
+    lock.lock().unwrap();
+    // A display that never answers: a process that opens a window waits here.
+    let display = home.path().join("display");
+    let _display = std::os::unix::net::UnixListener::bind(&display).unwrap();
+    for update in [false, true] {
+        let mut child = okilum(home.path(), update)
+            .env("WAYLAND_DISPLAY", &display)
+            .env("XDG_RUNTIME_DIR", home.path())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(if update { 20 } else { 6 });
+        let ended = loop {
+            let ended = child.try_wait().unwrap();
+            if ended.is_some() || Instant::now() >= deadline {
+                break ended;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let _ = child.kill();
+        child.wait().unwrap();
+        let code = ended.map(|status| status.code());
+        // The ordinary start is the control: it does go on to its window.
+        assert_eq!(code, update.then_some(Some(1)), "update {update}");
+    }
+}
+
 /// The update helper must tell this from a user's quit (#4252).
 #[cfg(target_os = "linux")]
 #[test]

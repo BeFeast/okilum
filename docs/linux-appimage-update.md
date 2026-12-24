@@ -130,7 +130,8 @@ fd 0–2 cannot be replaced by the child's stdio.
 After relaunching the previous version the helper watches it for 15 seconds,
 without the update lock and without signalling it. A non-zero exit in that time
 shows a dialog with the reason the update stopped; status 0 (the user quit) does
-not. If the installed file changed and cannot be verified, it is not started and
+not, and neither does 124, the quit limit's status for a teardown that hung after
+every save (#4257): that is only logged. If the installed file changed and cannot be verified, it is not started and
 the dialog asks for a new download (#4088). After a refusal the
 active unpacked build runs only if the build record bound to the verified
 AppImage names it; otherwise the AppImage itself runs. That choice is made once,
@@ -145,7 +146,7 @@ A refusal sets `OKILUM_APPIMAGE_UPDATE_REFUSED` to a stable reason code for that
 one launch (#4235), so the reason needs no file and survives a full disk and the
 removal of the update folder. `launch_notice.rs` maps the code to the text the app
 shows once: `disk-full`, `write-failed`, `download-damaged`, `installed-unverified`,
-`unsafe-files` or `unexpected` (also for an unknown code). The app removes both
+`unsafe-files`, `slow-close` or `unexpected` (also for an unknown code). The app removes both
 variables from its environment in the first statement of `run`, before any thread
 exists; the managed-install handoff passes a refusal on explicitly, and the helper is
 started without them. The notice appears in one window. After a refusal, automatic update checks wait until
@@ -165,7 +166,10 @@ rather than invoking an older pre-#3326 `previous.AppImage` directly. A retained
 completed stage missing either required checksum receipt (`expected-sha256` or
 `previous-sha256`) — including stages created before those receipts existed — is
 refused fail-closed, leaving both the installed AppImage and the backup untouched. A crash before arming leaves
-the installed file intact; a shutdown timeout refuses the replacement. Crash
+the installed file intact. If the old process needs more than 120 seconds to close,
+for example for a slow save, the update is refused (`slow-close`), but the helper
+goes on waiting, for at most an hour, and starts the installed version once that
+process has gone (#4258). It holds the update lock meanwhile. Crash
 recovery does not silently install an unconfirmed/stale staged download.
 
 ## Which build starts, and why a rollback needs no repair (#4238)
@@ -217,7 +221,7 @@ everything after that is tidying up.
 
 | Interrupted | Next start sees | It does |
 |---|---|---|
-| before the swap | installed file and `previous.AppImage` are one file | drops the link, starts the previous build |
+| while the old process still closes, or before the swap | installed file and `previous.AppImage` are one file | drops the link, starts the previous build |
 | after the swap, before `started` | new file, valid backup | verifies both, renames the backup back, starts the previous build |
 | after the new build handed over (status 75), before the restoring rename | the same | the same; the previous version then hands over to the open one |
 | new build open, `started` not written yet | the same, and its process | offers to restore while that process runs; `started` ends this. If it quit first: as above |
@@ -266,6 +270,10 @@ the lock, so the outcome of the new build is the only answer that is always righ
 | after the swap, before `started` | the new build | `okilum-launch` says that the update is starting |
 | after `started` | the new build | update stays; the start hands over |
 | twice before the swap | the first of the two | as for one |
+
+A new build that is refused the start (its data folder or the instance connection
+fails) ends with status 1 and without the window that explains it (#4254). So the
+rollback follows at once, and the start of the previous version shows the reason.
 
 A helper of a build before this change does not know status 75 and rolls back as
 for a crash, without the explanation.

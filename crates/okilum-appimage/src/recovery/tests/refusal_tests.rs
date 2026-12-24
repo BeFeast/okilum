@@ -270,3 +270,51 @@ fn a_refusal_is_reported_each_time_and_never_after_a_later_update() {
     let (stage, seen) = apply(image("v3", "exit 42"), false);
     assert_eq!(seen, format!("v2|unset|{}\n", stage.display()));
 }
+
+/// A save keeps the old process alive beyond the limit (#4258). The installed
+/// version starts once, unchanged, and only after that process has gone.
+#[test]
+fn a_close_beyond_the_limit_refuses_the_update_but_starts_okilum_again() {
+    const IMAGE: &[u8] = br#"#!/bin/sh
+readlink "/proc/$(cat "$OUT/old-pid")/exe" >/dev/null 2>&1 && echo early >> "$OUT/launched"
+printf '%s|%s\n' "${OKILUM_APPIMAGE_UPDATE_REFUSED-unset}" "$2" >> "$OUT/launched"
+exit 0
+"#;
+    let mut script = crate::apply_script().to_owned();
+    for (real, short) in [
+        (
+            "pid=$1; target=",
+            "/usr/bin/sleep 3 9>&- & pid=$!; echo $pid > \"$OUT/old-pid\"; target=",
+        ),
+        ("close_limit=120", "close_limit=1"),
+    ] {
+        assert_eq!(script.matches(real).count(), 1, "{real}");
+        script = script.replace(real, short);
+    }
+    let started = Instant::now();
+    let (dir, stage) = apply_pre_swap_refusal_with(&script, IMAGE, "", |_, _| {});
+    assert!(started.elapsed() >= Duration::from_secs(3));
+    let launched = fs::read_to_string(dir.path().join("launched")).unwrap();
+    assert_eq!(launched, "slow-close|path with spaces\n");
+    let target = dir.path().join("Okilum.AppImage");
+    assert_eq!(fs::read(&target).unwrap(), IMAGE);
+    assert_eq!(fs::metadata(&target).unwrap().nlink(), 1);
+    assert!(!dir.path().join("dialog").exists());
+    let log = fs::read_to_string(stage.join("apply.log")).unwrap();
+    assert!(log.contains("Shutdown timed out"), "{log}");
+}
+
+/// The user quit within the watch and the quit limit ended a stuck teardown
+/// (#4257). Any other status still shows the dialog, see
+/// `apply_pre_swap_late_relaunch_exit_shows_dialog_promptly`.
+#[test]
+fn a_forced_quit_during_the_watch_is_logged_without_a_dialog() {
+    let watchdog = include_str!("../../../../okilum-shell-kit/src/quit_watchdog.rs");
+    assert!(watchdog.contains("pub const FORCED_EXIT: i32 = 124;"));
+    assert!(crate::apply_script().contains("\nforced_exit=124\n"));
+    let (dir, stage) =
+        apply_pre_swap_refusal(b"#!/bin/sh\nsleep 1\nexit 124\n", "", tamper_staged_image);
+    assert!(!dir.path().join("dialog").exists());
+    let log = fs::read_to_string(stage.join("apply.log")).unwrap();
+    assert!(log.contains("quit limit ended it (status 124)"), "{log}");
+}
