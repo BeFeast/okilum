@@ -1,0 +1,408 @@
+//! A report whose answer was lost keeps its ID when the user sends it again
+//! (#4135). The Feedback window runs against a loopback intake that behaves
+//! like the servers a build can meet.
+use super::recovery_mounted_tests::{click, draw, forget_closed_view, mount, open, Fixture};
+use ::core::prelude::v1::test;
+use gpui::*;
+use okilum_shell_feedback::model;
+use okilum_shell_platform::reader_feedback::{FeedbackView, SendState};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    sync::{Arc, Mutex},
+};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Knows {
+    /// Answers a repetition with the first issue, changed contents with 409.
+    Id,
+    /// Files every request and never looks at the ID.
+    Nothing,
+    /// Turns away a field it does not know, as the intake did before IDs.
+    NoSuchField,
+}
+#[derive(Clone, PartialEq)]
+struct Request {
+    id: Option<String>,
+    /// Every other field, so any change in a retry counts as other contents.
+    contents: Vec<(String, String)>,
+}
+impl Request {
+    fn field(&self, name: &str) -> &str {
+        let field = self.contents.iter().find(|(field, _)| field == name);
+        &field.unwrap_or_else(|| panic!("no {name} field")).1
+    }
+}
+#[derive(Default)]
+struct Seen {
+    requests: Vec<Request>,
+    issues: Vec<Request>,
+    lose_answers: usize,
+}
+#[derive(Clone)]
+struct Server {
+    endpoint: String,
+    seen: Arc<Mutex<Seen>>,
+}
+impl Server {
+    fn start(knows: Knows, lose_answers: usize) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = Self {
+            endpoint: format!("http://{}/feedback", listener.local_addr().unwrap()),
+            seen: Arc::new(Mutex::new(Seen {
+                lose_answers,
+                ..Default::default()
+            })),
+        };
+        let seen = server.seen.clone();
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let mut socket = socket.unwrap();
+                let request = read(&mut socket);
+                if let Some((status, body)) = answer(knows, &mut seen.lock().unwrap(), request) {
+                    write!(
+                        socket,
+                        "HTTP/1.1 {status} Answer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                }
+            }
+        });
+        server
+    }
+    fn requests(&self) -> Vec<Request> {
+        self.seen.lock().unwrap().requests.clone()
+    }
+    fn issues(&self) -> Vec<Request> {
+        self.seen.lock().unwrap().issues.clone()
+    }
+}
+/// `None` closes the connection: the report is filed, its answer is lost.
+fn answer(knows: Knows, seen: &mut Seen, request: Request) -> Option<(u16, String)> {
+    seen.requests.push(request.clone());
+    if knows == Knows::NoSuchField && request.id.is_some() {
+        return Some((400, r#"{"error":"unknown field"}"#.into()));
+    }
+    let known = seen
+        .issues
+        .iter()
+        .position(|issue| knows == Knows::Id && issue.id.is_some() && issue.id == request.id);
+    let number = match known {
+        Some(index) if seen.issues[index] == request => index + 1,
+        Some(_) => {
+            return Some((
+                409,
+                r#"{"error":"report id already used with different content"}"#.into(),
+            ))
+        }
+        None => {
+            seen.issues.push(request);
+            seen.issues.len()
+        }
+    };
+    if seen.lose_answers > 0 {
+        seen.lose_answers -= 1;
+        return None;
+    }
+    Some((
+        201,
+        format!(
+            r#"{{"issue_number":{number},"issue_url":"https://git.oklabs.uk/BeFeast/okilum/issues/{number}"}}"#
+        ),
+    ))
+}
+fn read(socket: &mut TcpStream) -> Request {
+    let mut reader = BufReader::new(socket);
+    let (mut length, mut boundary) = (0, String::new());
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let line = line.trim_end();
+        if let Some((name, value)) = line.split_once(": ") {
+            match name.to_ascii_lowercase().as_str() {
+                "content-length" => length = value.parse().unwrap(),
+                "content-type" => boundary = value.split_once("boundary=").unwrap().1.into(),
+                _ => {}
+            }
+        }
+        if line.is_empty() {
+            break;
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    let body = String::from_utf8_lossy(&body);
+    let mut contents: Vec<(String, String)> = body
+        .split(&format!("--{boundary}"))
+        .filter_map(|part| part.split_once("\r\n\r\n"))
+        .map(|(headers, value)| {
+            let name = headers.split("name=\"").nth(1).unwrap();
+            let name = name.split('"').next().unwrap();
+            (name.into(), value.strip_suffix("\r\n").unwrap().into())
+        })
+        .collect();
+    let id = contents.iter().position(|(name, _)| name == "report_id");
+    Request {
+        id: id.map(|index| contents.remove(index).1),
+        contents,
+    }
+}
+
+type View = Entity<FeedbackView>;
+
+fn connect(view: &View, visual: &mut VisualTestContext, endpoint: &str) {
+    let endpoint = endpoint.to_owned();
+    view.update(visual, |view, _| {
+        view.sender = Arc::new(move |report| model::send_to(&endpoint, &report));
+    });
+}
+fn write_text(view: &View, visual: &mut VisualTestContext, value: &str) {
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.text
+                .update(cx, |text, cx| text.set_value(value.to_owned(), window, cx))
+        })
+    });
+    draw(visual);
+}
+fn log(f: &Fixture, line: &str) {
+    let mut log = std::fs::File::options()
+        .append(true)
+        .open(f.directory.path().join("state/reader-diagnostic.log"))
+        .unwrap();
+    writeln!(log, "{line}").unwrap();
+}
+fn failure(view: &View, visual: &VisualTestContext) -> String {
+    view.read_with(visual, |view, _| match &view.state {
+        SendState::Failed(error) => error.clone(),
+        SendState::Sent(receipt) => panic!("sent as {}", receipt.issue_url),
+        _ => panic!("the attempt has not ended"),
+    })
+}
+fn issue(view: &View, visual: &VisualTestContext) -> u64 {
+    view.read_with(visual, |view, _| match &view.state {
+        SendState::Sent(receipt) => receipt.issue_number,
+        SendState::Failed(error) => panic!("not sent: {error}"),
+        _ => panic!("the attempt has not ended"),
+    })
+}
+/// Closes Feedback and drops its view, as an app exit does. The next `open`
+/// finds only what is on disk.
+fn restart(reader: &mut VisualTestContext, mut feedback: VisualTestContext, view: View) {
+    feedback.simulate_keystrokes("escape");
+    draw(reader);
+    forget_closed_view(reader, view);
+}
+fn id(request: &Request) -> &str {
+    request.id.as_deref().expect("the request carries an ID")
+}
+
+#[gpui::test]
+fn lost_answer_then_retry_brings_the_first_issue(cx: &mut TestAppContext) {
+    let (f, reader) = mount(cx);
+    let server = Server::start(Knows::Id, 1);
+    let (view, mut feedback) = open(reader);
+    connect(&view, &mut feedback, &server.endpoint);
+    write_text(&view, &mut feedback, "The answer gets lost Ω");
+    click(&mut feedback, "feedback-send");
+    let error = failure(&view, &feedback);
+    assert!(error.contains("Delivery is uncertain"), "{error}");
+    assert!(error.contains("check the tracker before retrying"));
+    log(&f, "written after the first attempt");
+    click(&mut feedback, "feedback-send");
+    assert_eq!(issue(&view, &feedback), 1);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(id(&requests[0]), id(&requests[1]));
+    assert_eq!(server.issues().len(), 1, "one report, one issue");
+    // The ID is random and not the installation's.
+    assert_ne!(id(&requests[0]), requests[0].field("install_id"));
+    assert!(!requests[0].field("meta").contains(id(&requests[0])));
+}
+
+#[gpui::test]
+fn restart_between_the_attempts_keeps_the_report(cx: &mut TestAppContext) {
+    let (f, reader) = mount(cx);
+    // Text and an empty, diagnostics-only report.
+    for (number, text) in [(1, "Sent before the restart"), (2, "")] {
+        let server = Server::start(Knows::Id, 1);
+        let (view, mut feedback) = open(reader);
+        connect(&view, &mut feedback, &server.endpoint);
+        write_text(&view, &mut feedback, text);
+        click(&mut feedback, "feedback-send");
+        failure(&view, &feedback);
+        restart(reader, feedback, view);
+        log(&f, "written after the restart");
+        let (view, mut feedback) = open(reader);
+        connect(&view, &mut feedback, &server.endpoint);
+        // Another window size is another system detail.
+        view.update(&mut feedback, |view, _| view.meta.window_width += 10.);
+        click(&mut feedback, "feedback-reopen-draft-0");
+        assert_eq!(server.requests().len(), 1, "recovery never sends");
+        click(&mut feedback, "feedback-send");
+        assert_eq!(issue(&view, &feedback), 1, "report {number}");
+        let requests = server.requests();
+        assert_eq!(id(&requests[0]), id(&requests[1]));
+        assert_eq!(server.issues().len(), 1);
+        restart(reader, feedback, view);
+    }
+}
+
+#[gpui::test]
+fn server_without_ids_still_gets_the_report(cx: &mut TestAppContext) {
+    let (_f, reader) = mount(cx);
+    // It ignores the ID: a second issue, which the text did not rule out.
+    let server = Server::start(Knows::Nothing, 1);
+    let (view, mut feedback) = open(reader);
+    connect(&view, &mut feedback, &server.endpoint);
+    write_text(&view, &mut feedback, "Filed twice");
+    click(&mut feedback, "feedback-send");
+    let error = failure(&view, &feedback);
+    assert!(error.contains("check the tracker before retrying"));
+    click(&mut feedback, "feedback-send");
+    assert_eq!(issue(&view, &feedback), 2);
+    let requests = server.requests();
+    assert_eq!(id(&requests[0]), id(&requests[1]));
+    restart(reader, feedback, view);
+    // It refuses the ID: the same Send delivers the report without it.
+    let server = Server::start(Knows::NoSuchField, 0);
+    let (view, mut feedback) = open(reader);
+    connect(&view, &mut feedback, &server.endpoint);
+    write_text(&view, &mut feedback, "Older server");
+    click(&mut feedback, "feedback-send");
+    assert_eq!(issue(&view, &feedback), 1);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    id(&requests[0]);
+    assert!(requests[1].id.is_none());
+    assert_eq!(requests[0].contents, requests[1].contents);
+}
+
+#[gpui::test]
+fn edited_draft_is_the_same_report_until_the_server_has_the_earlier_text(cx: &mut TestAppContext) {
+    let (f, reader) = mount(cx);
+    let server = Server::start(Knows::Id, 1);
+    // Nothing reached a server: the edited report keeps its ID and carries the
+    // log lines written since, as before.
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let nowhere = format!("http://{}/feedback", closed.local_addr().unwrap());
+    drop(closed);
+    let (view, mut feedback) = open(reader);
+    connect(&view, &mut feedback, &nowhere);
+    write_text(&view, &mut feedback, "First text");
+    let drafted = saved_id(&view, &mut feedback);
+    click(&mut feedback, "feedback-send");
+    failure(&view, &feedback);
+    log(&f, "written while offline");
+    connect(&view, &mut feedback, &server.endpoint);
+    write_text(&view, &mut feedback, "Second text");
+    click(&mut feedback, "feedback-send");
+    failure(&view, &feedback);
+    let first = server.requests().remove(0);
+    assert_eq!(id(&first), drafted);
+    assert!(first.field("log").contains("written while offline"));
+    // The server has the second text. The third is neither lost nor reported
+    // as sent, and the user decides about a separate report.
+    write_text(&view, &mut feedback, "Third text");
+    click(&mut feedback, "feedback-send");
+    let error = failure(&view, &feedback);
+    assert!(error.contains("already has an earlier version"), "{error}");
+    assert!(error.contains("this version was not sent"));
+    assert!(error.contains("as a separate report"));
+    assert_eq!(id(&server.requests()[1]), drafted);
+    assert_eq!(server.issues().len(), 1);
+    // The new ID also survives a restart.
+    restart(reader, feedback, view);
+    let (view, mut feedback) = open(reader);
+    connect(&view, &mut feedback, &server.endpoint);
+    click(&mut feedback, "feedback-reopen-draft-0");
+    click(&mut feedback, "feedback-send");
+    assert_eq!(issue(&view, &feedback), 2);
+    let issues = server.issues();
+    assert_eq!(issues[1].field("text"), "Third text");
+    assert_ne!(id(&issues[0]), id(&issues[1]));
+}
+
+/// The ID in the committed draft file, before anything is sent.
+fn saved_id(view: &View, visual: &mut VisualTestContext) -> String {
+    let directory = view.update(visual, |view, cx| {
+        assert!(view.checkpoint(cx));
+        view.draft_store.as_ref().unwrap().directory.clone()
+    });
+    let newest = std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .max_by_key(|path| {
+            let revision = path.file_stem().unwrap().to_str().unwrap();
+            revision.parse::<u64>().unwrap()
+        })
+        .unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(newest).unwrap()).unwrap();
+    let id = saved["submission"]["id"].as_str();
+    id.expect("the draft is saved with its ID").into()
+}
+
+#[gpui::test]
+fn two_drafts_and_the_report_after_a_confirmed_one_have_their_own_ids(cx: &mut TestAppContext) {
+    let (_f, reader) = mount(cx);
+    let server = Server::start(Knows::Id, 2);
+    // The same text twice: only the drafts differ.
+    for _ in 0..2 {
+        let (view, mut feedback) = open(reader);
+        connect(&view, &mut feedback, &server.endpoint);
+        write_text(&view, &mut feedback, "Same words");
+        click(&mut feedback, "feedback-send");
+        failure(&view, &feedback);
+        restart(reader, feedback, view);
+    }
+    let requests = server.requests();
+    assert_ne!(id(&requests[0]), id(&requests[1]));
+    let mut confirmed = Vec::new();
+    for _ in 0..2 {
+        let (view, mut feedback) = open(reader);
+        connect(&view, &mut feedback, &server.endpoint);
+        click(&mut feedback, "feedback-reopen-draft-0");
+        click(&mut feedback, "feedback-send");
+        confirmed.push(issue(&view, &feedback));
+        restart(reader, feedback, view);
+    }
+    confirmed.sort();
+    assert_eq!(confirmed, [1, 2], "each draft gets its own receipt");
+    let (view, mut feedback) = open(reader);
+    connect(&view, &mut feedback, &server.endpoint);
+    write_text(&view, &mut feedback, "Same words");
+    click(&mut feedback, "feedback-send");
+    assert_eq!(issue(&view, &feedback), 3, "a new report is a new issue");
+}
+
+#[gpui::test]
+fn draft_of_an_older_build_gets_one_id_for_all_later_attempts(cx: &mut TestAppContext) {
+    let (f, reader) = mount(cx);
+    let name = "87a84a24-6a4a-48c8-b5ba-34352eea1ea8";
+    std::fs::create_dir_all(f.drafts.join(name)).unwrap();
+    std::fs::write(
+        f.drafts.join(name).join("1.json"),
+        r#"{"version":1,"text":"Queued by an older build","feature":false,"include_log":true,"video":null,"screenshot":null,"status":"Sending was interrupted. Delivery is uncertain; check whether an issue was created before retrying.","sent":false,"delivery":"Uncertain"}"#,
+    )
+    .unwrap();
+    let server = Server::start(Knows::Id, 1);
+    let (view, mut feedback) = open(reader);
+    connect(&view, &mut feedback, &server.endpoint);
+    click(&mut feedback, "feedback-reopen-draft-0");
+    let reopened = failure(&view, &feedback);
+    assert!(reopened.contains("check whether an issue was created"));
+    click(&mut feedback, "feedback-send");
+    failure(&view, &feedback);
+    restart(reader, feedback, view);
+    let (view, mut feedback) = open(reader);
+    connect(&view, &mut feedback, &server.endpoint);
+    click(&mut feedback, "feedback-reopen-draft-0");
+    click(&mut feedback, "feedback-send");
+    assert_eq!(issue(&view, &feedback), 1);
+    let requests = server.requests();
+    assert_eq!(id(&requests[0]), name);
+    assert_eq!(id(&requests[1]), name);
+    assert_eq!(requests[0].field("text"), "Queued by an older build");
+}

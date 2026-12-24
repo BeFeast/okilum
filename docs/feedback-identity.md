@@ -65,17 +65,53 @@ attachment work retain the existing duplicate-submission guards.
 
 ## Replaying a saved submission
 
-Every normal send, including a diagnostics-only report, first commits a draft.
-The private draft UUID becomes the multipart report_id. It is separate from the
-installation ID. Sprint submissions keep their own transport contract.
+A lost answer does not tell whether the report arrived. When the user sends the
+draft again, the same private `report_id` (a random UUID v4) goes along, so that
+the server can recognize the repetition (#4135). Nothing is ever sent again
+without the user, except the one step described under "A server without IDs".
 
-The draft records the original system metadata and, for an included log, the
-byte boundary, size limit and digest of the selected region. A retry after an
-append uses the original region. Recovery never copies log text into the draft.
-If rotation, truncation or a tighter attachment limit prevents recovery, the
-sender stops before uploading. Check the tracker before changing attachments
-or starting another report. A changed payload can conflict with a receipt that
-was already issued for this draft. Recovery never sends anything automatically.
+**The rule.** The ID is created with the draft and saved in it. It stays the same
+over retries, app restarts and edits of the text or attachments: until a server
+says otherwise, an edited draft is still the same report. It changes only
+
+- after a confirmed report: the next report is a new draft with a new ID;
+- when the server answers that the ID can bring no receipt for this draft (409
+  or "not recorded" below). The draft stays, the user is told to check the
+  tracker, and an explicit Retry sends it as a separate report.
+
+Drafts of older builds have no saved ID. They take the random UUID of their
+folder, so all later attempts agree. A repetition of an attempt that an older
+build made cannot be recognized, because that attempt carried no ID.
+
+The ID is separate from the installation ID and is not part of the metadata,
+the log, Copy report, an export or debug output. Sprint reports carry none.
+
+**What is repeated.** The server compares the whole report, so a retry must also
+repeat what the app collects itself. The draft records the system details and the
+log region (end, size limit and digest, never the text) of the first attempt. If
+the region is gone or the log limit was changed, the current log is sent. After a
+failed connection nothing reached a server, and the next attempt collects both
+anew. The user's own attachment choices, the retry deadline and the uncertain
+state (#3804) work as before.
+
+**What the server does.** The pomoi intake
+([contract](https://git.oklabs.uk/BeFeast/pomoi/src/branch/main/docs/feedback-dispatch.md))
+answers a request that carries an ID as follows:
+
+| Answer | Meaning | Feedback |
+|---|---|---|
+| 201 | new report, or a repetition with the same contents: the first issue | sent |
+| 409 | the ID is known with other contents; these were not stored | keeps the draft, new ID |
+| 503 with `Retry-After` and a JSON error | received, issue not confirmed yet | uncertain, same ID |
+| 500 `feedback was not recorded` | no issue confirmed and none will follow | uncertain, new ID |
+| 400 `unknown field` | a server from before IDs | sends once more without the ID |
+| 503 `reliable feedback is unavailable` | IDs are switched off | sends once more without the ID |
+
+**A server without IDs.** The last two answers mean that this request was not
+stored. The same Send then delivers the report without the ID, as older builds
+do. A server that ignores the field files a second issue. The server also forgets
+an ID after 90 days. The texts therefore never promise that a retry cannot make a
+duplicate, and still ask the user to check the tracker first.
 
 ## Shared native contract
 

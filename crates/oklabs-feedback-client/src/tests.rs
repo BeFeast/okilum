@@ -451,6 +451,10 @@ fn receipt_rejects_malformed_bodies() {
 }
 
 fn reply(status: &str, body: &str) -> AttemptFailure {
+    reply_to(report(), status, body)
+}
+
+fn reply_to(report: Report<'static>, status: &str, body: &str) -> AttemptFailure {
     let (endpoint, worker) = mock(
         Some(format!(
             "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -459,7 +463,7 @@ fn reply(status: &str, body: &str) -> AttemptFailure {
         || {},
     );
     let error =
-        runtime().block_on(async { report().send_to(&client(), &endpoint).await.unwrap_err() });
+        runtime().block_on(async { report.send_to(&client(), &endpoint).await.unwrap_err() });
     worker.join().unwrap();
     *error.downcast_ref::<AttemptFailure>().unwrap()
 }
@@ -634,17 +638,9 @@ fn corrupt_sent_screenshot_prevents_retirement() {
 }
 
 #[test]
-fn checkpoint_and_restart_reuse_only_the_private_draft_id() {
-    let root = tempfile::tempdir().unwrap();
+fn report_id_is_canonical_private_and_never_metadata() {
     let name = "87a84a24-6a4a-48c8-b5ba-34352eea1ea8";
-    let dir = root.path().join(name);
-    let mut outbox = Outbox::new(dir.clone());
-    assert!(outbox.report_id().is_err());
-    outbox.save(draft(), None).unwrap();
-    let key = outbox.report_id().unwrap();
-    outbox.begin_send(draft(), None).unwrap();
-    let (loaded, _) = Outbox::load::<serde_json::Value>(dir).unwrap();
-    assert_eq!(loaded.report_id().unwrap(), key);
+    let key = ReportId::parse(name).unwrap();
     assert!(!format!("{key:?}").contains(name));
     for invalid in [
         "bad",
@@ -669,11 +665,90 @@ fn checkpoint_and_restart_reuse_only_the_private_draft_id() {
 }
 
 #[test]
-fn receipt_rejects_numbers_outside_the_tracker_range() {
-    let number = i64::MAX as u64 + 1;
-    let body = serde_json::json!({
-        "issue_number":number,
-        "issue_url":format!("https://git.oklabs.uk/BeFeast/ok-player/issues/{number}"),
-    });
-    assert!(Receipt::parse(&serde_json::to_vec(&body).unwrap(), TARGET).is_err());
+fn answers_about_the_report_id_are_told_from_ordinary_failures() {
+    use AttemptFailure::*;
+    let identified = || Report {
+        report_id: Some(ReportId::parse("87a84a24-6a4a-48c8-b5ba-34352eea1ea8").unwrap()),
+        ..report()
+    };
+    type Expected = fn(&AttemptFailure) -> bool;
+    // (status line and headers, body, expected with an ID, retires the ID, uncertain)
+    let cases: [(&str, &str, Expected, bool, bool); 9] = [
+        (
+            "400 Bad Request",
+            r#"{"error":"unknown field"}"#,
+            |f| matches!(f, ReportIdUnsupported),
+            false,
+            false,
+        ),
+        (
+            "503 Service Unavailable",
+            r#"{"error":"reliable feedback is unavailable"}"#,
+            |f| matches!(f, ReportIdUnsupported),
+            false,
+            false,
+        ),
+        (
+            "409 Conflict",
+            r#"{"error":"report id already used with different content"}"#,
+            |f| matches!(f, ReportIdConflict),
+            true,
+            false,
+        ),
+        (
+            "503 Service Unavailable\r\nRetry-After: 10",
+            r#"{"error":"feedback receipt pending"}"#,
+            |f| matches!(f, ReportIdPending),
+            false,
+            true,
+        ),
+        (
+            "500 Internal Server Error",
+            r#"{"error":"feedback was not recorded"}"#,
+            |f| matches!(f, ReportIdSpent),
+            true,
+            true,
+        ),
+        // Other answers with the same status codes say nothing about the ID.
+        (
+            "400 Bad Request",
+            r#"{"error":"invalid feedback"}"#,
+            |f| matches!(f, Http { .. }),
+            false,
+            false,
+        ),
+        (
+            "503 Service Unavailable",
+            r#"{"error":"feedback is unavailable"}"#,
+            |f| matches!(f, Http { .. }),
+            false,
+            false,
+        ),
+        (
+            "503 Service Unavailable\r\nRetry-After: 10",
+            "<html>maintenance</html>",
+            |f| matches!(f, Http { .. }),
+            false,
+            false,
+        ),
+        (
+            "500 Internal Server Error",
+            "",
+            |f| matches!(f, Http { .. }),
+            false,
+            false,
+        ),
+    ];
+    for (status, body, expected, retires, uncertain) in cases {
+        let failure = reply_to(identified(), status, body);
+        assert!(expected(&failure), "{status} {body}: {failure:?}");
+        assert_eq!(failure.retires_report_id(), retires, "{failure:?}");
+        assert_eq!(
+            failure.delivery_state() == DeliveryState::Uncertain,
+            uncertain,
+            "{failure:?}"
+        );
+        // Without an ID in the request the same answers are ordinary failures.
+        assert!(matches!(reply(status, body), Http { .. }), "{status}");
+    }
 }

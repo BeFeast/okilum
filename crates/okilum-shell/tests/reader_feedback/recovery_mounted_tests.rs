@@ -25,14 +25,14 @@ impl Drop for TestRoots {
     }
 }
 
-struct Fixture {
+pub(super) struct Fixture {
     _roots: TestRoots,
-    directory: tempfile::TempDir,
-    drafts: PathBuf,
+    pub(super) directory: tempfile::TempDir,
+    pub(super) drafts: PathBuf,
     note: PathBuf,
 }
 
-fn draw(visual: &mut VisualTestContext) {
+pub(super) fn draw(visual: &mut VisualTestContext) {
     visual.run_until_parked();
     for _ in 0..2 {
         visual.update(|window, cx| {
@@ -43,7 +43,7 @@ fn draw(visual: &mut VisualTestContext) {
     }
 }
 
-fn click(visual: &mut VisualTestContext, selector: &'static str) {
+pub(super) fn click(visual: &mut VisualTestContext, selector: &'static str) {
     let bounds = visual
         .debug_bounds(selector)
         .expect("real Feedback control painted");
@@ -51,7 +51,7 @@ fn click(visual: &mut VisualTestContext, selector: &'static str) {
     draw(visual);
 }
 
-fn mount(cx: &mut TestAppContext) -> (Fixture, &mut VisualTestContext) {
+pub(super) fn mount(cx: &mut TestAppContext) -> (Fixture, &mut VisualTestContext) {
     let directory = tempfile::tempdir().unwrap();
     let vault = directory.path().join("vault");
     std::fs::create_dir(&vault).unwrap();
@@ -97,7 +97,7 @@ fn mount(cx: &mut TestAppContext) -> (Fixture, &mut VisualTestContext) {
     )
 }
 
-fn open(reader: &mut VisualTestContext) -> (Entity<FeedbackView>, VisualTestContext) {
+pub(super) fn open(reader: &mut VisualTestContext) -> (Entity<FeedbackView>, VisualTestContext) {
     reader.update(|window, _| window.activate_window());
     draw(reader);
     click(reader, "reader-feedback");
@@ -419,7 +419,7 @@ fn saved(
     model::draft::load(directory).unwrap()
 }
 
-fn forget_closed_view(reader: &mut VisualTestContext, view: Entity<FeedbackView>) {
+pub(super) fn forget_closed_view(reader: &mut VisualTestContext, view: Entity<FeedbackView>) {
     reader.update(|window, cx| {
         let draft = cx
             .global_mut::<Drafts>()

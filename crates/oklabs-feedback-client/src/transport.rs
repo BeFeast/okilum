@@ -112,6 +112,7 @@ impl Report<'_> {
     /// Send once to an app-owned alternate endpoint using the same receipt target.
     pub async fn send_to(self, client: &Client, endpoint: &str) -> Result<Receipt> {
         let target = self.target;
+        let identified = self.report_id.is_some();
         let attachment_error = Arc::new(Mutex::new(None));
         let form = self.encode(attachment_error.clone())?;
         let response = client
@@ -145,27 +146,33 @@ impl Report<'_> {
             .and_then(RetryAfter::parse);
         let body = bounded_response(response).await;
         if status != StatusCode::CREATED {
-            let failure = AttemptFailure::Http {
-                status,
-                retry_after,
-            };
-            let bytes = body
-                .with_context(|| format!("Feedback returned HTTP {status} with an unreadable body"))
-                .map_err(|error| error.context(failure))?;
-            let message = serde_json::from_slice::<Value>(&bytes)
+            let server_message = body
+                .as_ref()
                 .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
                 .and_then(|v| {
                     v.get("error")
                         .and_then(Value::as_str)
                         .map(|s| s.chars().take(512).collect::<String>())
-                })
-                .unwrap_or_else(|| match status.as_u16() {
-                    413 => "Attachments exceed the server's size limit. Your draft is kept.".into(),
-                    415 => {
-                        "The server doesn't accept this attachment type. Your draft is kept.".into()
-                    }
-                    _ => "Feedback couldn't be sent. Your draft is kept.".into(),
                 });
+            let failure = identified
+                .then(|| {
+                    AttemptFailure::about_report_id(status, retry_after, server_message.as_deref())
+                })
+                .flatten()
+                .unwrap_or(AttemptFailure::Http {
+                    status,
+                    retry_after,
+                });
+            body.with_context(|| {
+                format!("Feedback returned HTTP {status} with an unreadable body")
+            })
+            .map_err(|error| error.context(failure))?;
+            let message = server_message.unwrap_or_else(|| match status.as_u16() {
+                413 => "Attachments exceed the server's size limit. Your draft is kept.".into(),
+                415 => "The server doesn't accept this attachment type. Your draft is kept.".into(),
+                _ => "Feedback couldn't be sent. Your draft is kept.".into(),
+            });
             return Err(anyhow::anyhow!("{message} (HTTP {})", status.as_u16()).context(failure));
         }
         let mut receipt = body
@@ -188,12 +195,45 @@ pub enum AttemptFailure {
         retry_after: Option<RetryAfter>,
     },
     Receipt,
+    /// The server refuses the `report_id` field and stored nothing. The same
+    /// report without the ID can be sent at once.
+    ReportIdUnsupported,
+    /// The server holds this ID with other contents; these were not stored.
+    ReportIdConflict,
+    /// The server holds this report, but its issue is not confirmed yet.
+    ReportIdPending,
+    /// The server gave up on this ID without a confirmed issue.
+    ReportIdSpent,
 }
 impl AttemptFailure {
+    /// Answers about the ID, as pomoi's feedback intake gives them
+    /// (docs/feedback-identity.md). Anything else is an ordinary HTTP failure.
+    fn about_report_id(
+        status: StatusCode,
+        retry_after: Option<RetryAfter>,
+        message: Option<&str>,
+    ) -> Option<Self> {
+        match (status.as_u16(), message) {
+            (400, Some("unknown field")) | (503, Some("reliable feedback is unavailable")) => {
+                Some(Self::ReportIdUnsupported)
+            }
+            (409, _) => Some(Self::ReportIdConflict),
+            // A proxy's own 503 page has no JSON message.
+            (503, Some(_)) if retry_after.is_some() => Some(Self::ReportIdPending),
+            (500, Some("feedback was not recorded")) => Some(Self::ReportIdSpent),
+            _ => None,
+        }
+    }
+    /// The ID can never bring this draft a receipt; the next send needs a new one.
+    pub fn retires_report_id(self) -> bool {
+        matches!(self, Self::ReportIdConflict | Self::ReportIdSpent)
+    }
     pub fn delivery_state(self) -> DeliveryState {
         match self {
             Self::Network(state) => state,
-            Self::Receipt | Self::Cancelled => DeliveryState::Uncertain,
+            Self::Receipt | Self::Cancelled | Self::ReportIdPending | Self::ReportIdSpent => {
+                DeliveryState::Uncertain
+            }
             Self::Http {
                 status: StatusCode::TOO_MANY_REQUESTS,
                 retry_after,
@@ -219,6 +259,10 @@ impl std::fmt::Display for AttemptFailure {
                 Ok(())
             }
             Self::Receipt => f.write_str("The server accepted your feedback, but its issue link could not be confirmed. Check the tracker before retrying. Your draft is kept."),
+            Self::ReportIdUnsupported => f.write_str("The Feedback server doesn't accept report IDs. Your draft is kept."),
+            Self::ReportIdConflict => f.write_str("The server already has an earlier version of this report, so this version was not sent. Your draft is kept. Check the tracker first: Retry sends this version as a separate report."),
+            Self::ReportIdPending => f.write_str("The server received this report but can't confirm its issue yet. Your draft is kept. Retry in a few minutes without changing it."),
+            Self::ReportIdSpent => f.write_str("The server couldn't confirm an issue for this report. Your draft is kept. Check the tracker first: Retry sends it as a new report."),
         }
     }
 }

@@ -510,8 +510,7 @@ pub struct FeedbackView {
     pub video_error: Option<String>,
     pub include_log: bool,
     pub log_path: Option<PathBuf>,
-    log_selection: Option<model::LogSelection>,
-    original_meta: Option<Metadata>,
+    submission: model::Submission,
     live_logs: Entity<FeedbackLiveLogsView>,
     _live_logs: Subscription,
     pub state: SendState,
@@ -673,8 +672,7 @@ impl FeedbackView {
             video: None,
             video_error: None,
             include_log: true,
-            log_selection: None,
-            original_meta: None,
+            submission: model::Submission::new(),
             log_path,
             live_logs,
             _live_logs: live_logs_subscription,
@@ -771,7 +769,7 @@ impl FeedbackView {
             }
         }
         if self.draft_store.is_none() {
-            // Sending even an empty, diagnostics-only report needs a retry ID.
+            // An empty, diagnostics-only report must keep its ID over a restart.
             if !matches!(self.state, SendState::Sending)
                 && self.text.read(cx).value().is_empty()
                 && self.images.is_empty()
@@ -804,8 +802,7 @@ impl FeedbackView {
                 text: self.text.read(cx).value().to_string(),
                 feature: self.kind == Kind::Feature,
                 include_log: self.include_log,
-                log_selection: self.log_selection.clone(),
-                original_meta: self.original_meta.clone(),
+                submission: Some(self.submission.clone()),
                 video: self.video.clone(),
                 images: Vec::new(),
             },
@@ -845,8 +842,10 @@ impl FeedbackView {
         };
         // Preserve unsaved authored changes under a new identity before loading
         // a revision changed by another window/process.
+        let submission = std::mem::replace(&mut self.submission, model::Submission::new());
         if !self.checkpoint(cx) {
             self.draft_store = Some(previous);
+            self.submission = submission;
             cx.notify();
             return;
         }
@@ -944,8 +943,10 @@ impl FeedbackView {
             Kind::Bug
         };
         self.include_log = saved.contents.include_log;
-        self.log_selection = saved.contents.log_selection;
-        self.original_meta = saved.contents.original_meta;
+        self.submission = saved
+            .contents
+            .submission
+            .unwrap_or_else(model::Submission::new);
         self.image_note = None;
         self.state = SendState::Failed(format!(
             "Reopened saved draft. {} Review the attachments and explicitly choose Retry.",
@@ -1123,6 +1124,9 @@ impl FeedbackView {
         }
         Ok(report)
     }
+    /// The report as it goes out. A retry repeats the ID, log lines and system
+    /// details of the first attempt, so that a server can recognize it (#4135).
+    /// Sprint reports use a separate ingestion contract without an ID.
     fn delivery_report(&mut self, cx: &App) -> anyhow::Result<Report> {
         if sprint_enabled() {
             return self.report(cx);
@@ -1137,15 +1141,17 @@ impl FeedbackView {
             let (text, selection) = model::read_log_selection(
                 path,
                 self.limits.log_bytes as usize,
-                self.log_selection.as_ref(),
+                self.submission.log.as_ref(),
             )?;
             report.log = Some(text);
-            self.log_selection = Some(selection);
+            self.submission.log = Some(selection);
         }
         report.meta = self
-            .original_meta
+            .submission
+            .meta
             .get_or_insert_with(|| report.meta.clone())
             .clone();
+        report.report_id = Some(self.submission.report_id()?);
         Ok(report)
     }
     pub fn can_send(&self, cx: &App) -> bool {
@@ -1169,6 +1175,7 @@ impl FeedbackView {
             return;
         }
         self._draft_checkpoint = None;
+        let before = self.submission.clone();
         let report = match self.delivery_report(cx) {
             Ok(report) => report,
             Err(error) => {
@@ -1199,24 +1206,6 @@ impl FeedbackView {
                 SendState::Failed("Sending stopped because the draft could not be saved.".into());
             cx.notify();
             return;
-        }
-        // The immutable outbox identity survives retries and app restarts.
-        // Sprint reports use a separate ingestion contract.
-        let mut report = report;
-        if !sprint_enabled() {
-            if let Some(store) = &self.draft_store {
-                match store.report_id() {
-                    Ok(id) => report.report_id = Some(id),
-                    Err(error) => {
-                        self.send_abort = None;
-                        *self.send_cancel.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                        self.state = SendState::Failed(error.to_string());
-                        self.checkpoint(cx);
-                        cx.notify();
-                        return;
-                    }
-                }
-            }
         }
         let sender = self.sender.clone();
         let selected_video = report.video.clone();
@@ -1259,11 +1248,24 @@ impl FeedbackView {
                     this.video_needs_reselect = selection_error.is_some();
                     this.video_error = selection_error;
                 }
-                this.delivery = result
+                let failure = result
                     .as_ref()
                     .err()
                     .and_then(|error| error.downcast_ref::<AttemptFailure>())
-                    .map_or(DeliveryState::Draft, |failure| failure.delivery_state());
+                    .copied();
+                this.delivery =
+                    failure.map_or(DeliveryState::Draft, |failure| failure.delivery_state());
+                match failure {
+                    Some(failure) if failure.retires_report_id() => {
+                        this.submission = model::Submission::new();
+                    }
+                    // Nothing reached a server: the next attempt may carry the
+                    // log lines written since.
+                    Some(AttemptFailure::Network(DeliveryState::Draft)) => {
+                        this.submission = before;
+                    }
+                    _ => {}
+                }
                 this.state = match result {
                     Ok(receipt) => SendState::Sent(receipt),
                     Err(error) => SendState::Failed(error.to_string()),
@@ -2060,8 +2062,8 @@ impl Render for FeedbackView {
                     })),
             )
             .child(div().text_sm().text_color(p.text_muted).child(
-                if self.log_selection.is_some() && !sprint_enabled() {
-                    "Retry uses the original log selection and system details. New log lines are excluded."
+                if self.submission.log.is_some() && !sprint_enabled() {
+                    "Retry repeats the log lines and system details of the first attempt, if the log still has them. The log names your vault folder and opened files."
                 } else {
                     "The log names your vault folder and opened files. Review it before sharing."
                 },
