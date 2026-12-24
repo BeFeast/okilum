@@ -19,7 +19,7 @@ INFRA_STEPS = {
     "Fetch locked public dependencies", "Save Rust downloads and target cache",
     "Prepare isolated Python test dependencies",
     "Dispatch pre-merge gate to the build-slot pool",
-    "Run pre-merge gate on hosted Linux",
+    "Run pre-merge gate on hosted Linux", "Collect pre-merge part receipts",
     "Dispatch Linux full gate to the build-slot pool",
     "Restore Windows core cache", "Preserve vendor patch line endings",
 }
@@ -50,9 +50,20 @@ FAST_REQUIRED = {"Prepare and verify pinned vendor and comrak", "Check formattin
                  "Verify every pre-merge phase passed"}
 
 
+FAST_PARTS = {f"pre-merge-part ({part})" for part in ("checks", "lint", "release")}
+
+
+def is_pre_merge_part(job):
+    """`pre-merge-part (lint)`; GitHub leaves a skipped matrix job's name unexpanded."""
+    return str(job.get("name")).startswith("pre-merge-part")
+
+
 def fast_verdict(info):
     """A pre-merge run counts only as itself: no other job may have run."""
-    jobs = info.get("jobs", [])
+    # `pre-merge` decides: its steps read the parts' receipts, and a lost part
+    # fails its collecting step. The parts only have to be there and be green.
+    parts = [job for job in info.get("jobs", []) if is_pre_merge_part(job)]
+    jobs = [job for job in info.get("jobs", []) if not is_pre_merge_part(job)]
     names = {job.get("name") for job in jobs}
     if (len(names) != len(jobs) or "pre-merge" not in names
             or not names <= {"pre-merge", "linux", "linux-pool", "windows-recovery", "macos-sync"}):
@@ -62,6 +73,8 @@ def fast_verdict(info):
     if info.get("conclusion") == "success":
         passed = {s["name"] for s in gate.get("steps", []) if s.get("conclusion") == "success"}
         return 0 if (FAST_REQUIRED <= passed and gate.get("conclusion") == "success"
+                     and {job["name"] for job in parts} == FAST_PARTS
+                     and all(job.get("conclusion") == "success" for job in parts)
                      and all(job.get("conclusion") == "skipped" for job in others)) else 75
     if info.get("conclusion") != "failure":
         return 75
@@ -86,7 +99,9 @@ def verdict(info, sha, benchmark=False, publication_controls=False, macos_sync=F
     all_jobs = info.get("jobs", [])
     if len({job.get("name") for job in all_jobs}) != len(all_jobs):
         return 75
-    jobs = [job for job in all_jobs if job.get("name") not in NON_GATING_JOBS]
+    if any(is_pre_merge_part(job) and job.get("conclusion") != "skipped" for job in all_jobs):
+        return 75
+    jobs = [job for job in all_jobs if job.get("name") not in NON_GATING_JOBS and not is_pre_merge_part(job)]
     names = {job.get("name") for job in jobs}
     if (not {"linux", "windows-recovery"} <= names
             or not names <= {"linux", "windows-recovery", "macos-sync", "pre-merge"}

@@ -64,7 +64,26 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Install publication tools (no compiler work)
-        run: pacman -Syu --noconfirm --needed nodejs git python ca-certificates openssl
+        # The download is separate from the install, and a failed download is
+        # repeated: one stalled mirror read used to fail the whole job (four jobs on
+        # 24.12, one of them a Mac promotion that then had to queue for the
+        # publication lock again). Packages and pacman's signature checks are as
+        # before. A slow download is never killed, only a failed one is repeated.
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools=(nodejs git python ca-certificates openssl)
+          for attempt in 1 2 3; do
+            if pacman -Syuw --noconfirm --needed "${tools[@]}"; then break; fi
+            # Leave the job's 20 minutes to the publication itself.
+            if [ "$attempt" = 3 ] || [ "$SECONDS" -ge 420 ]; then
+              echo "::error::Publication tools could not be downloaded (attempt $attempt, ${SECONDS}s)" >&2
+              exit 1
+            fi
+            echo "Download attempt $attempt failed after ${SECONDS}s; retrying the missing packages"
+            sleep 5
+          done
+          pacman -Su --noconfirm --needed "${tools[@]}"
       - uses: https://code.forgejo.org/actions/checkout@v4
         with:
           fetch-depth: 0

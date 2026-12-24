@@ -29,9 +29,11 @@ does not measure LaunchServices before `main`, or final GPU presentation.
   (`runtime_shaders`); the second is the Reader and Root construction; the third is
   the first frame `open_window` draws before it returns (#1008).
 - `deferred_menus_install`, `deferred_startup_done`: menus, paired Sync serving, editor
-  icons and temporary search cleanup. On Linux they follow the first frame (or a 2 s
-  limit when no window draws), so they come after `ui_scale` with reason `first_frame`
-  (#3563); on macOS and Windows they follow window creation.
+  icons and temporary search cleanup. On Linux (#3563) and macOS (#4107) they follow the
+  first frame, so they come after `ui_scale` with reason `first_frame`; on macOS the
+  menus alone belong to that frame. On Windows they follow window creation. A launch that
+  opens no window runs them after 2 s on Linux (#4256) and 250 ms elsewhere; a window that
+  draws no frame delays them by at most 2 s more on Linux and macOS.
 - `requested_path_resolve`, `startup_snapshot_load`, `warm_cache`: cache size,
   presence, or rejection reason. A missing cache means the launch is cold.
 - `history_and_primary_discovery`, `primary_selection`,
