@@ -426,6 +426,8 @@ pub(super) fn restart_managed() -> anyhow::Result<()> {
         )?;
         anyhow::ensure!(started != Some(false), "Sync helper restart request failed");
     }
+    // An explicit restart replaces what the check at app start reported.
+    set_helper_notice(None);
     Ok(())
 }
 
@@ -485,55 +487,84 @@ pub fn capture_helper_before_update() -> anyhow::Result<bool> {
     Ok(true)
 }
 
-/// #2931, at the next launch: restart only the helper captured before the
-/// update, once it no longer runs the file at its bundle path. Its runtime is
+/// What the check of the background helper at app start found, for Sync Settings.
+#[cfg(target_os = "macos")]
+static HELPER_NOTICE: std::sync::Mutex<Option<presentation::HelperNotice>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
+pub(super) fn helper_notice() -> Option<presentation::HelperNotice> {
+    HELPER_NOTICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+#[cfg(target_os = "macos")]
+fn set_helper_notice(notice: Option<presentation::HelperNotice>) {
+    *HELPER_NOTICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = notice;
+}
+
+/// #2931, at every launch: restart the account helper when it provably runs an
+/// earlier build than this bundle's. The helper captured before an update is
+/// taken first; without a usable snapshot (a Finder reinstall, a failed write)
+/// launchd's current helper is compared with the installed one. The runtime is
 /// stopped gracefully and its exit confirmed first; then SIGTERM, the restart
 /// path of `restart_managed`, so launchd starts the helper from this bundle.
-/// A settled outcome removes the snapshot; anything else retries next launch.
+/// At most one attempt per launch; Sync Settings shows the result. A settled
+/// result removes the snapshot, anything else retries next launch.
 #[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
 pub fn restart_replaced_helper(
 ) -> anyhow::Result<Option<okilum_sync_controller::sidecar::macos::replaced::Outcome>> {
-    use okilum_sync_controller::sidecar::macos::replaced::{
-        restart_captured, Launchd, Outcome, Snapshot, Waits,
-    };
+    use okilum_sync_controller::sidecar::macos::replaced::start;
     if reader_history::isolated_state_directory().is_some() {
         return Ok(None);
     }
     // Never restart the helper while an uninstall stops it (#588).
     let _serial = super::admitted_actions()?;
-    let path = helper_snapshot_path()?;
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let snapshot: Snapshot = match serde_json::from_slice(&bytes) {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            let _ = std::fs::remove_file(&path);
-            anyhow::bail!("unreadable Sync helper snapshot removed: {error}");
-        }
+    let result = check_helper_at_start();
+    set_helper_notice(
+        start::notice(&result).map(|notice| presentation::HelperNotice {
+            text: notice.text,
+            attention: notice.attention,
+        }),
+    );
+    result.map(start::Start::outcome)
+}
+
+#[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
+fn check_helper_at_start(
+) -> anyhow::Result<okilum_sync_controller::sidecar::macos::replaced::start::Start> {
+    use okilum_sync_controller::sidecar::macos::{
+        account_state_directory,
+        replaced::{start, Launchd, Snapshot, Waits},
     };
     let executable = bundle_helper()?;
-    if Path::new(&snapshot.executable) != executable {
-        // Recorded by another copy of the app; that copy settles it.
-        return Ok(Some(Outcome::Unknown(
-            "the helper snapshot belongs to another app bundle".into(),
-        )));
-    }
+    let path = helper_snapshot_path()?;
+    // An unreadable snapshot, or one of another copy of the app, names nothing
+    // here: the running helper itself is checked instead.
+    let captured = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Snapshot>(&bytes).ok())
+        .filter(|snapshot| Path::new(&snapshot.executable) == executable)
+        .map(|snapshot| snapshot.helper);
     let uid = rustix::process::geteuid().as_raw();
     let mut launchd = Launchd {
         uid,
         current: executable.clone(),
     };
-    let outcome = restart_captured(
+    let result = start::at_start(
         &mut launchd,
+        &account_state_directory()?,
+        &executable,
         uid,
-        snapshot.helper,
+        captured,
         Waits::default(),
         || {
-            // Only now, with the captured helper provably outdated: the full
-            // lifecycle and signed-bundle checks of `restart_managed`.
+            // Only now, with the helper provably outdated: the full lifecycle
+            // and signed-bundle checks of `restart_managed`.
             let managed = verified_managed()?;
             anyhow::ensure!(
                 Path::new(&managed.binding.supervisor) == executable
@@ -544,10 +575,10 @@ pub fn restart_replaced_helper(
         },
         stop_managed_runtime,
     )?;
-    if outcome.settled() {
+    if captured.is_some() && result.settled() {
         std::fs::remove_file(&path)?;
     }
-    Ok(Some(outcome))
+    Ok(result)
 }
 
 /// launchctl can hang after the service has already started. Bound only our

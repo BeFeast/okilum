@@ -601,6 +601,10 @@ impl SyncSettings {
                     }
                     this.busy = false;
                     this.refreshing = false;
+                    #[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
+                    {
+                        this.presentation.helper_notice = health::helper_notice();
+                    }
                     let succeeded = result.is_ok();
                     match result {
                         Ok(output) => {

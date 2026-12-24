@@ -1,6 +1,9 @@
 use super::*;
 use std::{cell::Cell, collections::VecDeque, rc::Rc};
 
+#[path = "start_tests.rs"]
+mod start_tests;
+
 const UID: u32 = 501;
 const CURRENT: FileId = FileId {
     device: 1,
@@ -132,6 +135,12 @@ impl HelperOs for Fake {
     }
     fn image(&mut self, _: u32) -> Result<Image> {
         Ok(Self::next(&mut self.images))
+    }
+    fn running_code(&mut self, _: u32) -> Result<start::Code> {
+        unreachable!("a captured helper is judged by its image alone")
+    }
+    fn installed_code(&mut self) -> Result<start::Code> {
+        unreachable!("a captured helper is judged by its image alone")
     }
     fn terminate(&mut self, pid: u32) -> Result<()> {
         assert!(
@@ -561,6 +570,12 @@ mod native_tests {
         fn image(&mut self, pid: u32) -> Result<Image> {
             native::image(pid, &self.current)
         }
+        fn running_code(&mut self, pid: u32) -> Result<start::Code> {
+            native::running_code(pid)
+        }
+        fn installed_code(&mut self) -> Result<start::Code> {
+            native::file_code(&self.current)
+        }
         fn terminate(&mut self, pid: u32) -> Result<()> {
             native::terminate(pid)
         }
@@ -585,6 +600,72 @@ mod native_tests {
         fs::create_dir(&aside)?;
         helper.replace(Some(&aside.join(HELPER_NAME)))?;
         assert_eq!(native::image(helper.pid(), &helper.path)?, Image::Other);
+        Ok(())
+    }
+
+    /// Without any snapshot: the kernel's identity of the running code outlives
+    /// its file, equals the file's declared identity before the replacement and
+    /// for a copy of the same build, and differs for another program.
+    #[test]
+    fn a_replaced_running_helper_keeps_a_readable_code_identity() -> Result<()> {
+        let mut helper = Helper::start()?;
+        let mut os = TestLaunchd {
+            pid: helper.pid(),
+            current: helper.path.clone(),
+        };
+        let running = native::running_code(helper.pid())?;
+        assert_eq!(running, native::file_code(&helper.path)?);
+        assert_eq!(
+            start::registered(&mut os, uid()),
+            start::Registered::Installed
+        );
+        // The same build installed again: another file, the same code.
+        fs::remove_file(&helper.path)?;
+        fs::copy("/bin/bash", &helper.path)?;
+        assert_eq!(native::image(helper.pid(), &helper.path)?, Image::Other);
+        assert_eq!(
+            start::registered(&mut os, uid()),
+            start::Registered::Installed
+        );
+        // Another program at the path: still readable, never called outdated.
+        helper.replace(None)?;
+        assert_eq!(native::running_code(helper.pid())?, running);
+        assert_ne!(native::file_code(&helper.path)?.hash, running.hash);
+        assert!(matches!(
+            start::registered(&mut os, uid()),
+            start::Registered::Unknown(_)
+        ));
+        // Another build of the same helper: signed ad hoc with its identifier.
+        fs::remove_file(&helper.path)?;
+        fs::copy("/bin/sleep", &helper.path)?;
+        let signed = Command::new("/usr/bin/codesign")
+            .args([
+                "--force",
+                "--sign",
+                "-",
+                "--identifier",
+                &running.identifier,
+            ])
+            .arg(&helper.path)
+            .output()?;
+        ensure!(
+            signed.status.success(),
+            "codesign failed: {}",
+            String::from_utf8_lossy(&signed.stderr)
+        );
+        let observed = native::process(helper.pid())?.context("helper not observed")?;
+        assert_eq!(
+            start::registered(&mut os, uid()),
+            start::Registered::Outdated(observed)
+        );
+        assert!(helper.running()?, "the comparison is read-only");
+        // An unsigned file has no identity to compare with.
+        fs::remove_file(&helper.path)?;
+        fs::write(&helper.path, b"not a program")?;
+        assert!(matches!(
+            start::registered(&mut os, uid()),
+            start::Registered::Unknown(_)
+        ));
         Ok(())
     }
 

@@ -15,8 +15,21 @@ pub enum Step {
     Merge,
 }
 
+/// Result of the background helper check at app start (#2931, macOS).
+#[cfg_attr(
+    not(all(target_os = "macos", not(any(test, feature = "test-support")))),
+    allow(dead_code)
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct HelperNotice {
+    pub text: String,
+    /// An outdated helper may still be running.
+    pub attention: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Presentation {
+    pub helper_notice: Option<HelperNotice>,
     pub wizard: Option<Step>,
     pub advanced: bool,
     pub details: bool,

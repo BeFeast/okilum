@@ -11,6 +11,8 @@
 //! - `restart_captured`, run by the next app launch: the same PID, UID and start
 //!   time, no longer mapping the file now at that path (complete region walk).
 //!
+//! `start` covers an outdated helper that no snapshot names.
+//!
 //! The owned Sync runtime is stopped gracefully first and its exit confirmed
 //! within a bounded wait; the helper's own SIGTERM cleanup would SIGKILL a slow
 //! runtime. If it is still running, nothing is signalled and the next launch
@@ -21,6 +23,8 @@
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
+
+pub mod start;
 
 /// File name of the helper executable inside `Contents/MacOS`.
 pub const HELPER_NAME: &str = "okilum-sync-supervisor";
@@ -135,6 +139,10 @@ pub trait HelperOs {
     fn children(&mut self, pid: u32) -> Result<Vec<Process>>;
     /// The process's image relative to the file at the bundle's helper path.
     fn image(&mut self, pid: u32) -> Result<Image>;
+    /// Signing identity of the image the process runs, even when its file is gone.
+    fn running_code(&mut self, pid: u32) -> Result<start::Code>;
+    /// Signing identity of the helper file in the installed bundle.
+    fn installed_code(&mut self) -> Result<start::Code>;
     /// SIGTERM to this PID. Implementations never send SIGKILL.
     fn terminate(&mut self, pid: u32) -> Result<()>;
     fn kickstart(&mut self) -> Kick;
@@ -288,6 +296,12 @@ impl HelperOs for Launchd {
     fn image(&mut self, pid: u32) -> Result<Image> {
         native::image(pid, &self.current)
     }
+    fn running_code(&mut self, pid: u32) -> Result<start::Code> {
+        native::running_code(pid)
+    }
+    fn installed_code(&mut self) -> Result<start::Code> {
+        native::file_code(&self.current)
+    }
     fn terminate(&mut self, pid: u32) -> Result<()> {
         native::terminate(pid)
     }
@@ -301,7 +315,7 @@ impl HelperOs for Launchd {
 
 #[cfg(target_os = "macos")]
 pub mod native {
-    use super::{classify, FileId, Image, Kick, Mapping, Process};
+    use super::{classify, start::Code, FileId, Image, Kick, Mapping, Process};
     use anyhow::{bail, ensure, Context, Result};
     use std::{
         io::Read,
@@ -488,6 +502,71 @@ pub mod native {
         let current = file_id(current)?;
         let (mappings, complete) = mappings(pid)?;
         Ok(classify(&mappings, complete, current))
+    }
+
+    // `csops` from libSystem and its operations (xnu bsd/sys/codesign.h); not in
+    // the libc crate. The kernel answers from the code it validated at exec, so
+    // these work after an update unlinked the file.
+    extern "C" {
+        fn csops(
+            pid: libc::pid_t,
+            operation: libc::c_uint,
+            buffer: *mut libc::c_void,
+            size: libc::size_t,
+        ) -> libc::c_int;
+    }
+    const CS_OPS_CDHASH: libc::c_uint = 5;
+    const CS_OPS_IDENTITY: libc::c_uint = 11;
+    /// `CS_CDHASH_LEN`.
+    const HASH_LENGTH: usize = 20;
+
+    fn code_operation(pid: u32, operation: libc::c_uint, buffer: &mut [u8]) -> Result<()> {
+        ensure!(pid > 0 && pid <= i32::MAX as u32, "invalid process ID");
+        let status = unsafe {
+            csops(
+                pid as i32,
+                operation,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+            )
+        };
+        ensure!(
+            status == 0,
+            "process code identity unavailable: {}",
+            std::io::Error::last_os_error()
+        );
+        Ok(())
+    }
+
+    pub fn running_code(pid: u32) -> Result<Code> {
+        let mut hash = vec![0u8; HASH_LENGTH];
+        code_operation(pid, CS_OPS_CDHASH, &mut hash)?;
+        ensure!(
+            hash.iter().any(|byte| *byte != 0),
+            "process has no code directory hash"
+        );
+        // An 8-byte header (type, big-endian total length), then a C string.
+        let mut blob = vec![0u8; 1024];
+        code_operation(pid, CS_OPS_IDENTITY, &mut blob)?;
+        let length = u32::from_be_bytes(blob[4..8].try_into()?) as usize;
+        let text = blob
+            .get(8..length)
+            .context("process has no code identifier")?;
+        let identifier = std::ffi::CStr::from_bytes_until_nul(text)?
+            .to_str()?
+            .to_owned();
+        ensure!(!identifier.is_empty(), "process has no code identifier");
+        Ok(Code { identifier, hash })
+    }
+
+    pub fn file_code(path: &Path) -> Result<Code> {
+        let (identifier, hash) =
+            crate::sidecar::supervisor::ipc::macos_peer::static_code_identity(path)?;
+        ensure!(
+            !identifier.is_empty() && hash.len() == HASH_LENGTH,
+            "installed Sync helper has no code identity"
+        );
+        Ok(Code { identifier, hash })
     }
 
     pub fn terminate(pid: u32) -> Result<()> {

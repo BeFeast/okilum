@@ -12,12 +12,15 @@ use super::{
 use anyhow::{ensure, Context, Result};
 use core_foundation_sys::{
     base::{kCFAllocatorDefault, CFGetTypeID, CFIndex, CFRelease, CFTypeRef},
-    data::CFDataCreate,
+    data::{CFDataCreate, CFDataGetBytePtr, CFDataGetLength, CFDataGetTypeID},
     dictionary::{
         kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, CFDictionaryCreate,
         CFDictionaryGetValue, CFDictionaryRef,
     },
-    string::{kCFStringEncodingUTF8, CFStringCreateWithBytes, CFStringRef},
+    string::{
+        kCFStringEncodingUTF8, CFStringCreateWithBytes, CFStringGetCString, CFStringGetTypeID,
+        CFStringRef,
+    },
     url::{
         CFURLCreateFromFileSystemRepresentation, CFURLGetFileSystemRepresentation, CFURLGetTypeID,
         CFURLRef,
@@ -40,6 +43,8 @@ type SecRequirementRef = *const c_void;
 extern "C" {
     static kSecGuestAttributeAudit: CFStringRef;
     static kSecCodeInfoMainExecutable: CFStringRef;
+    static kSecCodeInfoIdentifier: CFStringRef;
+    static kSecCodeInfoUnique: CFStringRef;
     fn SecCodeCopyGuestWithAttributes(
         host: SecCodeRef,
         attributes: CFDictionaryRef,
@@ -179,8 +184,18 @@ fn check_requirement(code: &Owned, requirement: &CodeRequirement) -> Result<()> 
 /// The caller revalidates layout/ownership before every native effect; this is
 /// not an atomic lease over a path another process can replace.
 pub fn verify_static_code(path: &Path, requirement: &CodeRequirement) -> Result<()> {
-    ensure!(path.is_absolute(), "absolute code path required");
     let compiled = compiled_requirement(requirement)?;
+    let code = static_code(path)?;
+    unsafe {
+        status(
+            "SecStaticCodeCheckValidity",
+            SecStaticCodeCheckValidity(code.0, DEFAULT_FLAGS, compiled.0),
+        )
+        .context("static code does not satisfy the signature requirement")
+    }
+}
+fn static_code(path: &Path) -> Result<Owned> {
+    ensure!(path.is_absolute(), "absolute code path required");
     unsafe {
         let bytes = path.as_os_str().as_bytes();
         let url = Owned(
@@ -198,12 +213,47 @@ pub fn verify_static_code(path: &Path, requirement: &CodeRequirement) -> Result<
             "SecStaticCodeCreateWithPath",
             SecStaticCodeCreateWithPath(url.0.cast(), DEFAULT_FLAGS, &mut code),
         )?;
-        let code = Owned(code);
+        Ok(Owned(code))
+    }
+}
+/// Signing identifier and code directory hash the file at `path` declares.
+/// Read-only and not a validity check: callers verify the code before acting on it.
+pub fn static_code_identity(path: &Path) -> Result<(String, Vec<u8>)> {
+    let code = static_code(path)?;
+    unsafe {
+        let mut information: CFDictionaryRef = std::ptr::null();
         status(
-            "SecStaticCodeCheckValidity",
-            SecStaticCodeCheckValidity(code.0, DEFAULT_FLAGS, compiled.0),
-        )
-        .context("static code does not satisfy the signature requirement")
+            "SecCodeCopySigningInformation",
+            SecCodeCopySigningInformation(code.0, DEFAULT_FLAGS, &mut information),
+        )?;
+        let information = Owned(information.cast());
+        ensure!(!information.0.is_null(), "signing information missing");
+        let identifier = CFDictionaryGetValue(information.0.cast(), kSecCodeInfoIdentifier.cast());
+        let unique = CFDictionaryGetValue(information.0.cast(), kSecCodeInfoUnique.cast());
+        ensure!(
+            !identifier.is_null()
+                && CFGetTypeID(identifier) == CFStringGetTypeID()
+                && !unique.is_null()
+                && CFGetTypeID(unique) == CFDataGetTypeID(),
+            "the code is not signed"
+        );
+        let mut buffer = [0u8; 1024];
+        ensure!(
+            CFStringGetCString(
+                identifier.cast(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len() as CFIndex,
+                kCFStringEncodingUTF8,
+            ) != 0,
+            "cannot read the code identifier"
+        );
+        let identifier = std::ffi::CStr::from_bytes_until_nul(&buffer)?
+            .to_str()?
+            .to_owned();
+        let length = usize::try_from(CFDataGetLength(unique.cast()))?;
+        ensure!(length > 0, "the code has no directory hash");
+        let hash = std::slice::from_raw_parts(CFDataGetBytePtr(unique.cast()), length).to_vec();
+        Ok((identifier, hash))
     }
 }
 fn code_path(code: &Owned) -> Result<PathBuf> {
