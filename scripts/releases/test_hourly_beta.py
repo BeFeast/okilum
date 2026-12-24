@@ -620,7 +620,7 @@ class WorkflowContract(unittest.TestCase):
         self.assertEqual(set(data['on']), {'schedule', 'workflow_dispatch'})
         self.assertIn('certification_source', data['on']['workflow_dispatch']['inputs'])
         self.assertEqual(data['concurrency']['group'],
-                         "fast-${{ github.event_name }}-${{ github.ref }}-${{ inputs.certification_source != '' && github.run_id || 'ordinary' }}")
+                         "fast-${{ github.event_name }}-${{ github.ref }}-${{ inputs.certification_source || 'ordinary' }}")
         self.assertEqual(data['concurrency']['cancel-in-progress'],
                          "${{ github.event_name == 'workflow_dispatch' && inputs.certification_source == '' }}")
         # #2589: check and shell-full wait on a bridge while GitHub's dedicated
