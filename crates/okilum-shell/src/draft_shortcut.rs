@@ -5,15 +5,9 @@ use gpui_component::{
     input::{Input, InputState},
     v_flex,
 };
-#[cfg(target_os = "linux")]
-use std::io::Write as _;
 
 #[cfg(target_os = "linux")]
-mod gnome;
-#[cfg(target_os = "linux")]
 mod hyprland;
-#[cfg(target_os = "linux")]
-mod kde;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -33,6 +27,8 @@ use okilum_draft_shortcut::{BindingStatus, Preference};
 use okilum_shell_platform::draft_shortcut_keys::Shortcut;
 #[cfg(target_os = "linux")]
 use okilum_shell_platform::draft_shortcut_keys::{read_preference, Preference};
+#[cfg(target_os = "linux")]
+use okilum_shell_platform::{draft_shortcut_gnome as gnome, draft_shortcut_kde as kde};
 
 #[cfg(target_os = "linux")]
 use okilum_shell_platform::draft_shortcut_uninstall::{Desktop, Kind, PersistentBinding, Removal};
