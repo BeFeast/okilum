@@ -235,9 +235,15 @@ CI backtraces no longer include DWARF line tables. The existing 900 s budget
 still includes compilation and every admission/review group. No prewarming,
 separate compile allowance, release-profile change or deadline increase is used.
 
-The full hosted native Mac gate runs its production Reader/Sparkle lifecycle
-and workspace release tests in independent jobs on the same source. Both jobs
-are mandatory for workflow success. Cold native run `42965153887` passed in
+The full hosted native Mac gate runs its production Reader/Sparkle lifecycle,
+its workspace release tests (`macos`) and its Reader harness with the separately
+built crates (`reader`) in independent jobs on the same source. All three
+are mandatory for workflow success. The test half was split again in December
+2026 (#4178): the workspace test build alone took 42–52 minutes, and compiling
+the Reader harness and the other closures after it reached the 75-minute limit.
+`run_tests` in `check-macos.sh` assigns each command to exactly one shard.
+
+Cold native run `42965153887` passed in
 67 minutes, but its canonical Forgejo wrapper had already been cancelled at
 the runner's 60-minute maximum. With no native cache, controller compilation
 used 4m26s, the production app 17m35s and workspace test compilation 28m34s.

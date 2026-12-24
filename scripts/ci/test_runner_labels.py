@@ -71,6 +71,9 @@ GITHUB_UNRESOLVED_EXCEPTIONS = {
     ('forgejo-macos.yml', 'production', 'vars.OKILUM_GITHUB_MACOS_RUNNER'):
         'GitHub repository variable; docs/ci/depot-pilot.md allows only `depot-macos-15` '
         '(unset falls back to the hosted `macos-15`); scripts/ci/depot_guard.py enforces `depot-`',
+    ('forgejo-macos.yml', 'reader', 'vars.OKILUM_GITHUB_MACOS_RUNNER'):
+        'GitHub repository variable; docs/ci/depot-pilot.md allows only `depot-macos-15` '
+        '(unset falls back to the hosted `macos-15`); scripts/ci/depot_guard.py enforces `depot-`',
 }
 HINT = ('use a GitHub-hosted lane through a `bridge` waiter '
         '(scripts/ci/github-pr.py); baldr and idunn are not Okilum runners (Oleg 14.11)')
