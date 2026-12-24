@@ -372,12 +372,27 @@ pub struct Target {
     hash: String,
 }
 impl Target {
+    /// The installed AppImage, to prepare an update of it.
     pub fn detect() -> Result<Self> {
-        Self::open(&PathBuf::from(
-            std::env::var_os("APPIMAGE").context("Not an AppImage launch")?,
-        ))
+        Self::open(&Self::launched()?)
+    }
+    fn launched() -> Result<PathBuf> {
+        let path = std::env::var_os("APPIMAGE").context("Not an AppImage launch")?;
+        Ok(path.into())
     }
     pub fn open(path: &Path) -> Result<Self> {
+        let target = Self::identify(path)?;
+        // Linux forbids write-opening a running executable (ETXTBSY), while
+        // replacing its directory entry is supported. Never write-open it.
+        // An actual create in the parent is necessary: access bits alone do not
+        // establish whether rename is permitted (read-only mounts, ACLs).
+        let probe = tempfile::NamedTempFile::new_in(path.parent().context("Missing parent")?)?;
+        drop(probe);
+        Ok(target)
+    }
+    /// Which file this is. Writes nothing, so it also answers on a disk where no
+    /// file can be created (#4253).
+    fn identify(path: &Path) -> Result<Self> {
         ensure!(path.is_absolute(), "APPIMAGE path must be absolute");
         let m = fs::symlink_metadata(path)?;
         ensure!(
@@ -388,12 +403,6 @@ impl Target {
             m.permissions().mode() & 0o111 != 0 && m.permissions().mode() & 0o222 != 0,
             "AppImage is not writable/executable"
         );
-        // Linux forbids write-opening a running executable (ETXTBSY), while
-        // replacing its directory entry is supported. Never write-open it.
-        // An actual create in the parent is necessary: access bits alone do not
-        // establish whether rename is permitted (read-only mounts, ACLs).
-        let probe = tempfile::NamedTempFile::new_in(path.parent().context("Missing parent")?)?;
-        drop(probe);
         Ok(Self {
             path: path.to_owned(),
             dev: m.dev(),
@@ -1736,7 +1745,7 @@ pub fn confirm_startup(
 /// The installed AppImage and its build, if the receipt directory expects
 /// exactly this executable.
 fn verify_receipt(directory: &Path, build: &str, source: &str) -> Result<(Target, u64)> {
-    let target = Target::detect()?;
+    let target = Target::identify(&Target::launched()?)?;
     let metadata = fs::symlink_metadata(directory)?;
     ensure!(
         metadata.is_dir()
@@ -1771,7 +1780,8 @@ fn verify_receipt(directory: &Path, build: &str, source: &str) -> Result<(Target
 
 /// Only the existence of `started` counts. On a full disk the signature of the
 /// download, which nothing reads after arming, becomes it: a rename needs no
-/// space, and the user may quit before there is any (#4253).
+/// space, and the user may quit before there is any (#4253). A failed sync is an
+/// error: the next call finds `started` and only repeats the sync.
 fn write_started(directory: &Path) -> Result<()> {
     let started = directory.join("started");
     let Err(error) = atomic_receipt(&started, b"startup confirmed\n") else {
@@ -1785,7 +1795,8 @@ fn write_started(directory: &Path) -> Result<()> {
             return Err(error);
         }
     }
-    let _ = File::open(directory).and_then(|directory| directory.sync_all());
+    recovery::checkpoint("receipt-sync")?;
+    File::open(directory)?.sync_all()?;
     Ok(())
 }
 

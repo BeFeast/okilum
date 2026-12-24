@@ -1219,11 +1219,11 @@ fn verify_restore(target: &Path, stage: &Path, state: &ApplyState) -> Result<()>
 
 /// Where tests interrupt a restore, or make one of its steps fail.
 #[cfg(not(test))]
-fn checkpoint(_step: &str) -> std::io::Result<()> {
+pub(crate) fn checkpoint(_step: &str) -> std::io::Result<()> {
     Ok(())
 }
 #[cfg(test)]
-use rollback_tests::checkpoint;
+pub(crate) use rollback_tests::checkpoint;
 
 fn sync_restored(target: &Path, parent: &Path) -> std::io::Result<()> {
     checkpoint("sync")?;

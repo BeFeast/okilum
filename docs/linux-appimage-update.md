@@ -275,7 +275,9 @@ for a crash, without the explanation.
 The new build repeats a failed write of `started` every two seconds for as long as
 it runs, also after the helper has given up; then it commits the update itself. A
 full disk does not have to wait for that: `payload.sig` of the stage, which nothing
-reads after arming, is renamed to `started`. Only the existence of `started` counts.
+reads after arming, is renamed to `started`. That works without a free inode too: to
+check which AppImage runs, the new build creates no file. A failed sync of the folder
+is repeated like the write. Only the existence of `started` counts.
 A wrong identity, a replaced AppImage or a removed stage ends the attempts.
 
 A concurrent manual restore: the helper and the recovering launcher choose under
