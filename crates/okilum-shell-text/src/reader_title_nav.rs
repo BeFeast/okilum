@@ -3,7 +3,10 @@ use crate::prelude::*;
 use crate::reader_shortcuts;
 use gpui_component::menu::{DropdownMenu as _, PopupMenu};
 use okilum_shell_kit::{
-    projects_picker, quick_open::NavEntry as Entry, reader_chrome::header_controls, vault_name,
+    projects_picker,
+    quick_open::{NavEntry as Entry, VAULT_DASHBOARD_LABEL},
+    reader_chrome::header_controls,
+    vault_name,
 };
 use std::cell::Cell;
 
@@ -183,9 +186,6 @@ pub trait TitleNavHost: Sized + 'static {
     }
     fn open_vault_dashboard(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
 }
-
-/// The title-bar button of the vault's Пульт (#3582).
-pub const VAULT_DASHBOARD_LABEL: &str = "Dashboard";
 
 pub fn render_title_nav<H: TitleNavHost>(host: &H, available: f32, cx: &mut Context<H>) -> Div {
     let compact = available < COMPACT_BELOW;
@@ -614,13 +614,4 @@ fn render_nav_menu<H: TitleNavHost>(host: &H, menu: Menu, cx: &mut Context<H>) -
         );
     }
     panel
-}
-
-#[cfg(test)]
-mod vault_dashboard_label_tests {
-    /// #3994: the title-bar button matches the English UI locale.
-    #[test]
-    fn title_dashboard_button_is_english() {
-        assert_eq!(super::VAULT_DASHBOARD_LABEL, "Dashboard");
-    }
 }
