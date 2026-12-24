@@ -14,6 +14,48 @@ const EMPTY_FRESH_IN_PROGRESS: &str = "За 2 дня движения нет";
 const OLD_WAITING_KEY: &str = "grove-old-waiting";
 const OLD_RUNNING_KEY: &str = "grove-old-running";
 
+const LOADING: &str = "Загрузка…";
+const FAILED_ITEMS: &str = "Не удалось прочитать журналы Пульта.";
+const FAILED_THREADS: &str = "Не удалось прочитать сессии T3.";
+const EMPTY_DONE: &str = "Пока нет результатов.";
+
+/// How far the sources of a card are read (#4233). Only `Done` lets a card
+/// without rows say that there is nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reading {
+    Loading,
+    Failed(&'static str),
+    Done,
+}
+
+impl Reading {
+    /// Both sources of one card: still loading while either is, then failed
+    /// if either failed.
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Loading, _) | (_, Self::Loading) => Self::Loading,
+            (Self::Failed(text), _) | (_, Self::Failed(text)) => Self::Failed(text),
+            (Self::Done, Self::Done) => Self::Done,
+        }
+    }
+
+    fn items(fold: Option<&Fold>) -> Self {
+        match fold {
+            None => Self::Loading,
+            Some(fold) if fold.has_unread_logs() => Self::Failed(FAILED_ITEMS),
+            Some(_) => Self::Done,
+        }
+    }
+
+    fn threads(directory: &Directory) -> Self {
+        match directory.threads_complete() {
+            None => Self::Loading,
+            Some(false) => Self::Failed(FAILED_THREADS),
+            Some(true) => Self::Done,
+        }
+    }
+}
+
 type At = chrono::DateTime<chrono::FixedOffset>;
 
 /// One project's rows in each card. The first screen shows only fresh rows
@@ -494,6 +536,8 @@ pub(super) fn cards<H: Host>(host: &H, root_entry: &T3Entry, cx: &mut Context<H>
     let blocks = &directory.dashboard.vault_blocks;
     let now = chrono::Local::now();
     let fold = topic::fold(host);
+    let items_read = Reading::items(blocks.control_plane.as_ref());
+    let activity_read = items_read.and(Reading::threads(directory));
     let rollup = match directory.dashboard.rollup.as_ref() {
         Some(RollupOutcome::Ready { rollup }) => Some(rollup),
         _ => None,
@@ -625,9 +669,17 @@ pub(super) fn cards<H: Host>(host: &H, root_entry: &T3Entry, cx: &mut Context<H>
         }
     }
 
-    let queue_items: &[QueueStateItem] = match directory.dashboard.launch_queue.as_ref() {
-        Some(Ok(items)) => items,
-        _ => &[],
+    let queue_items: &[QueueStateItem] = directory
+        .dashboard
+        .launch_queue
+        .as_deref()
+        .unwrap_or_default();
+    let queue_error = directory.dashboard.launch_queue_error.as_ref();
+    let queue_read = if directory.dashboard.launch_queue.is_none() && queue_error.is_none() {
+        Reading::Loading
+    } else {
+        // A failed read has its own line above the rows.
+        Reading::Done
     };
     let claimed = queue_claimed_threads(queue_items);
     let mut thread_titles: BTreeMap<&str, String> = BTreeMap::new();
@@ -841,6 +893,9 @@ pub(super) fn cards<H: Host>(host: &H, root_entry: &T3Entry, cx: &mut Context<H>
         Some(RollupOutcome::Invalid { error }) => {
             card("Проекты", "", cx).child(format!("Не удалось прочитать сводку: {error}"))
         }
+        Some(RollupOutcome::Absent) if items_read == Reading::Loading => {
+            card("Проекты", "", cx).child("Загрузка сводки…")
+        }
         Some(RollupOutcome::Absent) if fold.is_none() => {
             recent_notes_card(host, root_entry, now, cx)
         }
@@ -858,8 +913,27 @@ pub(super) fn cards<H: Host>(host: &H, root_entry: &T3Entry, cx: &mut Context<H>
     waiting_old.sort_by_key(|(not_blocking, _)| *not_blocking);
     let waiting_old: Vec<_> = waiting_old.into_iter().map(|(_, rows)| rows).collect();
     // #4146: unreadable log lines are named above the rows they cannot hide.
-    if let Some(row) = fold.and_then(|fold| topic::unreadable_row::<H>(fold, cx)) {
+    // Also when nothing at all was read and there is no project (#4233).
+    if let Some(row) = blocks
+        .control_plane
+        .as_ref()
+        .and_then(|fold| topic::unreadable_row::<H>(fold, cx))
+    {
         waiting.insert(0, row);
+    }
+    if let Some(error) = queue_error {
+        let color = okilum_shell_kit::brand::palette(cx).warning;
+        running.insert(
+            0,
+            div()
+                .w_full()
+                .min_w_0()
+                .py(px(2.))
+                .text_size(px(12.))
+                .text_color(color)
+                .debug_selector(|| "grove-queue-error".into())
+                .child(format!("Не удалось прочитать очередь запуска: {error}")),
+        );
     }
     let needs_me = activity_card::<H>(
         CARD_NEEDS_ME,
@@ -870,6 +944,7 @@ pub(super) fn cards<H: Host>(host: &H, root_entry: &T3Entry, cx: &mut Context<H>
         } else {
             EMPTY_NEEDS_ME
         },
+        activity_read,
         old_section(
             OLD_WAITING_KEY,
             old_waiting.waiting_label(),
@@ -888,6 +963,7 @@ pub(super) fn cards<H: Host>(host: &H, root_entry: &T3Entry, cx: &mut Context<H>
         } else {
             EMPTY_IN_PROGRESS
         },
+        activity_read.and(queue_read),
         old_section(
             OLD_RUNNING_KEY,
             old_running.running_label(),
@@ -902,7 +978,8 @@ pub(super) fn cards<H: Host>(host: &H, root_entry: &T3Entry, cx: &mut Context<H>
             "Сделано сегодня",
             String::new(),
             done,
-            "Пока нет результатов.",
+            EMPTY_DONE,
+            activity_read,
             None,
             cx,
         ),
@@ -1351,11 +1428,14 @@ fn project_group<H: Host>(name: &str, rows: Vec<AnyElement>, cx: &Context<H>) ->
         .children(rows)
 }
 
+const LOADING_HEIGHT: Pixels = px(48.);
+
 fn activity_card<H: Host>(
     title: &'static str,
     counts: String,
     groups: Vec<gpui::Div>,
     empty_label: &'static str,
+    reading: Reading,
     old: Option<OldSection>,
     cx: &mut Context<H>,
 ) -> gpui::Div {
@@ -1367,18 +1447,40 @@ fn activity_card<H: Host>(
             // scroll container (#4147): a fixed `max_h` + nested
             // `overflow_y_scroll` clips long lists and leaves blank card space
             // when the adjacent grid card is taller.
-            card.child(v_flex().id(SharedString::from(title)).children(groups))
+            card.child(
+                v_flex()
+                    .id(SharedString::from(title))
+                    .debug_selector(move || format!("{title}: rows"))
+                    .children(groups),
+            )
+        })
+        .when(!empty && reading == Reading::Loading, |card| {
+            card.child(
+                feed::status(LOADING, &palette)
+                    .debug_selector(move || format!("{title}: loading more")),
+            )
         })
         .when(empty, |card| {
+            let (text, state) = match reading {
+                Reading::Loading => (LOADING, "loading"),
+                Reading::Failed(text) => (text, "failed"),
+                Reading::Done => (empty_label, "empty"),
+            };
             card.child(
                 div()
                     .text_sm()
-                    .text_color(if old.is_some() {
+                    // The room of one project with one row, so the first rows
+                    // replace the loading text without moving the page.
+                    .when(reading == Reading::Loading, |body| {
+                        body.min_h(LOADING_HEIGHT)
+                    })
+                    .text_color(if old.is_some() || reading != Reading::Done {
                         palette.text_muted
                     } else {
                         palette.text
                     })
-                    .child(empty_label),
+                    .debug_selector(move || format!("{title}: {state}"))
+                    .child(text),
             )
         })
         .when_some(old, |card, old| {

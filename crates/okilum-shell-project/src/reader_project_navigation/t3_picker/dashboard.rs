@@ -17,6 +17,8 @@ mod folder;
 mod inbox;
 pub use inbox::inbox_manager_button;
 mod grove;
+#[cfg(test)]
+mod grove_loading_tests;
 mod ideas;
 mod life_today;
 mod replies;
@@ -133,8 +135,10 @@ pub(super) struct Dashboard {
     rollup: Option<okilum_core::control_plane::RollupOutcome>,
     rollup_load: Option<Task<()>>,
     /// Launch's queue state (`launch-queue-state/v1`) for Grove's «В работе»;
-    /// `None` until read, an error text when unreadable (#3991).
-    launch_queue: Option<Result<Vec<okilum_core::project_template::QueueStateItem>, String>>,
+    /// `None` until read (#3991).
+    launch_queue: Option<Vec<okilum_core::project_template::QueueStateItem>>,
+    /// Why the last queue read failed; `launch_queue` keeps the read before it.
+    launch_queue_error: Option<String>,
     launch_queue_load: Option<Task<()>>,
     ai_news: ai_news::State,
     life_today: life_today::State,
@@ -155,6 +159,25 @@ pub(super) struct Dashboard {
 }
 
 impl Dashboard {
+    /// Only what was read from the vault, with its loads in flight.
+    pub(super) fn vault_part(self) -> Self {
+        Self {
+            vault_sources: self.vault_sources,
+            vault_blocks: self.vault_blocks,
+            vault_load: self.vault_load,
+            rollup: self.rollup,
+            rollup_load: self.rollup_load,
+            launch_queue: self.launch_queue,
+            launch_queue_error: self.launch_queue_error,
+            launch_queue_load: self.launch_queue_load,
+            ai_news: self.ai_news,
+            life_today: self.life_today,
+            life_today_clock: self.life_today_clock,
+            ideas: self.ideas,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn toggle_details(&mut self, key: &str) {
         if !self.expanded_details.remove(key) {
             self.expanded_details.insert(key.to_owned());
@@ -476,6 +499,7 @@ pub fn sync_t3_dashboard_vault<H: Host>(
         dashboard.rollup = None;
         dashboard.launch_queue_load.take();
         dashboard.launch_queue = None;
+        dashboard.launch_queue_error = None;
     }
     if sources.as_ref().is_some_and(Sources::is_vault_root)
         && (scope_changed
@@ -492,7 +516,14 @@ pub fn sync_t3_dashboard_vault<H: Host>(
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.navigation_mut().t3.dashboard.launch_queue = Some(outcome);
+                let dashboard = &mut this.navigation_mut().t3.dashboard;
+                match outcome {
+                    Ok(items) => {
+                        dashboard.launch_queue = Some(items);
+                        dashboard.launch_queue_error = None;
+                    }
+                    Err(error) => dashboard.launch_queue_error = Some(error),
+                }
                 cx.notify();
             });
         }));
@@ -531,7 +562,8 @@ pub fn sync_t3_dashboard_vault<H: Host>(
             .await;
         let _ = this.update(cx, |this, cx| {
             let dashboard = &mut this.navigation_mut().t3.dashboard;
-            dashboard.vault_blocks = result;
+            let previous = std::mem::take(&mut dashboard.vault_blocks);
+            dashboard.vault_blocks = result.after(previous);
             if matches!(dashboard.rules_reread_status, Some(RulesRereadStatus::Sent)) {
                 dashboard.rules_reread_status = None;
             }
@@ -2815,7 +2847,7 @@ mod row_layout_tests {
         const WIDTH: f32 = 420.;
         let (_view, cx) = cx.add_window_view(|window, _| {
             let mut host = TestHost::new(root.clone(), window.window_handle());
-            host.content = Some(Box::new(move |cx| {
+            host.content = Some(Box::new(move |_, cx| {
                 div()
                     .w(px(WIDTH))
                     .child(thread_row::<TestHost>(

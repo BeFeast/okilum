@@ -38,6 +38,32 @@ pub struct Blocks {
     pub control_plane: Option<crate::control_plane::Fold>,
 }
 
+impl Blocks {
+    /// `self` read after `previous`: when the vault or its item logs could not
+    /// be read at all, what was read before stays, next to the new problems
+    /// (#4233). A successful read replaces everything, also with nothing.
+    pub fn after(mut self, mut previous: Blocks) -> Blocks {
+        let Some(fold) = self
+            .control_plane
+            .as_mut()
+            .filter(|fold| fold.read_failed())
+        else {
+            return self;
+        };
+        // `rules` is set by every load that reached the vault.
+        let vault_read = self.rules.is_some();
+        if let Some(kept) = previous.control_plane.as_mut() {
+            kept.problems = std::mem::take(&mut fold.problems);
+            if vault_read {
+                self.control_plane = previous.control_plane;
+            } else {
+                return previous;
+            }
+        }
+        self
+    }
+}
+
 pub struct Questions {
     pub path: String,
     /// Lines of `## Open` that still wait for an answer.
@@ -128,8 +154,15 @@ impl Sources {
     }
 
     pub fn load(&self, root: &Path) -> Blocks {
-        let Ok(root) = root.canonicalize() else {
-            return Blocks::default();
+        let root = match root.canonicalize() {
+            Ok(root) => root,
+            // Not «no items»: the fold carries the failure (#4233).
+            Err(_) => {
+                return Blocks {
+                    control_plane: Some(crate::control_plane::load_fold(root)),
+                    ..Blocks::default()
+                }
+            }
         };
         let goal = read_note(&root, &self.state.join("@index.md"))
             .or_else(|| read_note(&root, &self.state.join("@Index.md")))
@@ -446,6 +479,29 @@ fn beta_builds(source: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use std::fs;
+
+    /// #4233: an unmounted vault keeps what was read before it went away.
+    #[test]
+    fn a_failed_read_keeps_the_previous_blocks() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("@index.md"),
+            "# Demo\n\n## Goal\n\nShip it.\n",
+        )
+        .unwrap();
+        let sources = Sources::new(root.path(), root.path()).unwrap();
+        let read = || sources.load(root.path());
+        let failed = || sources.load(&root.path().join("unmounted"));
+        assert_eq!(read().goal.as_deref(), Some("Ship it."));
+
+        let first = failed().after(Blocks::default());
+        assert!(first.control_plane.unwrap().read_failed());
+        let kept = failed().after(read());
+        assert_eq!(kept.goal.as_deref(), Some("Ship it."));
+        assert!(kept.control_plane.unwrap().has_unread_logs());
+        let back = read().after(failed());
+        assert!(!back.control_plane.unwrap().has_unread_logs());
+    }
 
     #[test]
     fn pult_3582_answered_questions_leave_the_open_list() {
