@@ -260,7 +260,14 @@ jobs:
             libfontconfig-dev libfreetype-dev libxcb1-dev libasound2-dev
       # Dependencies only, saved by pre-merge-cache.yml on main. vendor/ is part
       # of it: Cargo compares its file times with the compiled gpui crates.
-      # vendor-setup.sh still verifies every restored tree.
+      # vendor-setup.sh still verifies every restored tree. Exact key only: any
+      # other dependency set is a cold build, never a partly matching target.
+      - name: Identify the dependency set
+        if: matrix.part != 'checks'
+        id: key
+        run: |
+          digest=$(python3 scripts/ci/pre-merge-cache-key.py)
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
       - name: Restore compiled dependencies
         if: matrix.part != 'checks'
         uses: actions/cache/restore@v4
@@ -268,9 +275,7 @@ jobs:
           path: |
             target/
             vendor/
-          key: pre-merge-${{ matrix.part }}-v1-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'scripts/vendor-setup.sh', 'scripts/*-setup.py', 'scripts/patches/*.diff', 'scripts/comrak/**', 'scripts/velopack/**', 'scripts/gpui-0.3.0/**', 'scripts/ci/pool-pre-merge.sh', 'scripts/ci/shell-feature-combos.sh', 'scripts/ci/prune-workspace-artifacts.py') }}
-          restore-keys: |
-            pre-merge-${{ matrix.part }}-v1-${{ runner.os }}-
+          key: pre-merge-${{ matrix.part }}-v2-${{ runner.os }}-${{ steps.key.outputs.digest }}
       - name: Prepare isolated Python test dependencies
         if: matrix.part == 'checks'
         run: bash scripts/ci/setup-python-tests.sh
@@ -282,11 +287,13 @@ jobs:
         run: |
           df -h .
           bash scripts/ci/pool-phase.sh --overall
-  # The required result. It runs even when a part failed or was lost, and fails
-  # unless every part delivered a full passing receipt for this commit.
+  # The required result. always(): GitHub counts a skipped required check as
+  # satisfied, so it also runs, and fails, after a cancellation. It passes only
+  # when the parts' job result is `success` and every part delivered a full
+  # passing receipt for this commit.
   pre-merge:
     needs: pre-merge-part
-    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/heads/agent-checks-fast/') || github.event_name == 'schedule') }}
+    if: ${{ always() && (startsWith(github.ref, 'refs/heads/agent-checks-fast/') || github.event_name == 'schedule') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
@@ -304,34 +311,35 @@ jobs:
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: python3 scripts/ci/hosted-pre-merge.py --collect
+      # always(): a red reporter does not hide the ones after it.
       - name: Prepare and verify pinned vendor and comrak
-        if: steps.pool.outputs.kind == 'verdict'
+        if: ${{ always() && steps.pool.outputs.kind == 'verdict' }}
         run: bash scripts/ci/pool-phase.sh "Prepare and verify pinned vendor and comrak"
       - name: Check formatting
-        if: steps.pool.outputs.kind == 'verdict'
+        if: ${{ always() && steps.pool.outputs.kind == 'verdict' }}
         run: bash scripts/ci/pool-phase.sh "Check formatting"
       - name: Verify agent helper controls
-        if: steps.pool.outputs.kind == 'verdict'
+        if: ${{ always() && steps.pool.outputs.kind == 'verdict' }}
         run: bash scripts/ci/pool-phase.sh "Verify agent helper controls"
       - name: Run CI, releases and updater Python suites
-        if: steps.pool.outputs.kind == 'verdict'
+        if: ${{ always() && steps.pool.outputs.kind == 'verdict' }}
         run: bash scripts/ci/pool-phase.sh "Run CI, releases and updater Python suites"
       - name: Verify bundled Sync Help and brand
-        if: steps.pool.outputs.kind == 'verdict'
+        if: ${{ always() && steps.pool.outputs.kind == 'verdict' }}
         run: bash scripts/ci/pool-phase.sh "Verify bundled Sync Help and brand"
       - name: Lint every workspace target offline
-        if: steps.pool.outputs.kind == 'verdict'
+        if: ${{ always() && steps.pool.outputs.kind == 'verdict' }}
         run: bash scripts/ci/pool-phase.sh "Lint every workspace target offline"
       - name: Check release binaries without test features
-        if: steps.pool.outputs.kind == 'verdict'
+        if: ${{ always() && steps.pool.outputs.kind == 'verdict' }}
         run: bash scripts/ci/pool-phase.sh "Check release binaries without test features"
       - name: Check okilum-shell harness feature combinations
-        if: steps.pool.outputs.kind == 'verdict'
+        if: ${{ always() && steps.pool.outputs.kind == 'verdict' }}
         run: bash scripts/ci/pool-phase.sh "Check okilum-shell harness feature combinations"
       # Every recorded phase, including phases without their own step above
       # and phases skipped after an earlier failure.
       - name: Verify every pre-merge phase passed
-        if: steps.pool.outputs.kind == 'verdict'
+        if: ${{ always() && steps.pool.outputs.kind == 'verdict' }}
         run: bash scripts/ci/pool-phase.sh --overall
   linux:
     if: ${{ !startsWith(github.ref, 'refs/heads/agent-checks-fast/') }}
