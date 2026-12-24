@@ -213,7 +213,7 @@ base_cargo_args=("${cargo_args[@]}")
 cargo_args+=(--features okilum-shell/reader-test-support)
 run_tests okilum-shell --test=reader reader_context_menu::tests::
 run_tests okilum-shell --test=reader reader_external_changes::tests::
-run_tests okilum-shell --test=reader reader_create::tests::deleted_folder_keyboard_creation_preserves_draft --exact
+run_tests okilum-shell --test=reader reader_create::tests::
 cargo_args=("${base_cargo_args[@]}")
 # #1731: real case-insensitive APFS note/folder rename, link rewriting and Undo.
 run_tests okilum-core --lib note_move::case_rename_native_tests::
