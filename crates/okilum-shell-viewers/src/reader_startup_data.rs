@@ -52,6 +52,8 @@ pub struct FallbackData {
 pub struct Preloaded {
     pub directory: Option<PathBuf>,
     pub restorable: Vec<(reader_open_windows::Window, bool)>,
+    /// Why `restorable` is empty although a window list was saved (#4240).
+    pub unknown: Option<reader_open_windows::Unknown>,
     pub sync_names: Vec<(PathBuf, String)>,
     pub fallback: Option<FallbackData>,
 }
@@ -131,16 +133,20 @@ pub fn load_startup_data(
     let selection_phase = diagnostics
         .as_ref()
         .map(|trace| trace.phase("startup_saved_window_selection"));
-    let restorable = directory
-        .as_deref()
-        .map(|dir| restorable_windows(dir, reader_open_windows::load_session_windows(dir)))
-        .unwrap_or_default();
+    let (restorable, unknown) = match directory.as_deref() {
+        Ok(dir) => match reader_open_windows::read_session_windows(dir) {
+            Ok(windows) => (restorable_windows(dir, windows), None),
+            Err(unknown) => (Vec::new(), Some(unknown)),
+        },
+        Err(_) => (Vec::new(), None),
+    };
     drop(selection_phase);
     // Defer start-screen `check_all` (1.5 s timeout) and draft scans when restoring windows.
     if restorable.is_empty() {
         return Preloaded {
             directory: None,
             restorable,
+            unknown,
             sync_names: Vec::new(),
             fallback: Some(load_fallback_data(directory, read_sync_names)),
         };
@@ -152,6 +158,7 @@ pub fn load_startup_data(
     Preloaded {
         directory: directory.ok(),
         restorable,
+        unknown,
         sync_names,
         fallback: None,
     }

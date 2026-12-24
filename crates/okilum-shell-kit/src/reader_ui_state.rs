@@ -548,7 +548,8 @@ pub fn state_directory(cx: &App) -> anyhow::Result<PathBuf> {
 impl Global for Store {}
 
 fn read(path: &Path) -> anyhow::Result<Saved> {
-    if !path.exists() {
+    // Only a missing file means defaults: one that cannot be examined is kept.
+    if !path.try_exists()? {
         return Ok(Saved::default());
     }
     anyhow::ensure!(
@@ -590,7 +591,7 @@ pub struct Prepared {
 impl Prepared {
     pub fn load(directory: &Path) -> Self {
         let path = directory.join("reader-ui.json");
-        let exists = path.exists();
+        let exists = path.try_exists().unwrap_or(true);
         let saved = read(&path).map(|mut saved| {
             if !exists {
                 // Legacy appearance is migration input only.
@@ -2661,6 +2662,29 @@ mod tests {
             assert_eq!(code_view("json-array", cx), Some(View::Tree));
             assert_eq!(code_view("yaml", cx), None);
         });
+    }
+
+    /// #4240: a file that cannot even be examined is not a missing one.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_state_file_that_cannot_be_examined_is_not_replaced_by_defaults(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("reader-ui.json");
+        let change = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                install(directory.path(), cx);
+                set_shortcut_toast(true, cx);
+                flush(cx);
+            })
+        };
+        // A link to itself fails for every user, yet a rename replaces it.
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        change(cx);
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
+        // Positive control: a missing file is written.
+        std::fs::remove_file(&path).unwrap();
+        change(cx);
+        assert!(path.is_file());
     }
 
     #[gpui::test]

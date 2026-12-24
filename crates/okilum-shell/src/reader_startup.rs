@@ -215,6 +215,9 @@ async fn launch_task(
                     .await
             }
         };
+        if let Some(unknown) = &preloaded.unknown {
+            cx.update(|cx| super::reader_open_windows::not_restored(unknown, cx));
+        }
         if !preloaded.restorable.is_empty() {
             let sync_names = preloaded.sync_names;
             let restorable = preloaded.restorable;
