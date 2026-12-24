@@ -166,6 +166,18 @@ class PreMergeParts(HostedCase):
                 self.assertEqual(self.phase_result("Check formatting").returncode, 0)
                 self.assertNotEqual(self.phase_result("--overall").returncode, 0)
 
+    def test_seed_saves_only_after_a_full_passing_receipt(self):
+        def saved(receipt, part="lint"):
+            env = dict(self.env, OKILUM_PRE_MERGE_PART=part, PART_RECEIPT=receipt)
+            with patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()):
+                return hosted.require_pass() == 0
+        self.assertTrue(saved(full_receipt("lint")))
+        self.assertFalse(saved(full_receipt("lint"), part="release"))
+        self.assertFalse(saved(full_receipt("release"), part="unknown"))
+        for receipt in ("", "{bad", full_receipt("lint", code=1), full_receipt("lint", source="b" * 40),
+                        *(full_receipt("lint", drop=phase) for phase in hosted.PARTS["lint"])):
+            self.assertFalse(saved(receipt), receipt)
+
     def test_a_lost_part_is_never_green(self):
         for part, phases in hosted.PARTS.items():
             for lost in (None, "", "{bad", full_receipt(part, source="b" * 40),
@@ -232,6 +244,15 @@ pool_phase() { printf '%s\\t%s\\n' "$1" "$(tr '\\n' ' ' <<<"${*:2}")"; }
         keys = [step(job, "Identify the dependency set") for job in (part, seed)]
         self.assertEqual(keys[0]["run"], keys[1]["run"])
         self.assertIn("pre-merge-cache-key.py", keys[0]["run"])
+        for job in (part, seed):
+            names = [entry.get("name") for entry in job["steps"]]
+            self.assertLess(names.index("Install system libraries"), names.index("Identify the dependency set"))
+            self.assertIn("$(cat scripts/ci/pre-merge-native-packages.txt)",
+                          step(job, "Install system libraries")["run"])
+        self.assertNotIn("if", step(seed, "Install system libraries"))
+        require = step(seed, "Require every phase, then drop this workspace's own crates")
+        self.assertEqual(require["env"], {"PART_RECEIPT": "${{ steps.pool.outputs[matrix.part] }}"})
+        self.assertTrue(require["run"].startswith("python3 scripts/ci/hosted-pre-merge.py --require-pass\n"))
         self.assertEqual(part["runs-on"], seed["runs-on"])
         self.assertEqual({k: v for k, v in part["env"].items() if k != "PUBLICATION_BASELINE"}, seed["env"])
         packages = lambda job: step(job, "Install system libraries")["run"].replace("${{ matrix.packages }}", "").split()
@@ -268,7 +289,8 @@ class PruneWorkspaceArtifacts(unittest.TestCase):
             (root / f"debug/build/serde{h}/out/text.rs").write_text("")
             self.assertEqual(prune.leftovers(root, metadata), [])
             # A directory that prune() does not know, as after a Cargo layout change.
-            for name in (f"debug/new/deep/libokilum_shell{h}.rmeta", "debug/new/okilum-shell/0123/out"):
+            for name in (f"debug/new/deep/libokilum_shell{h}.rmeta", "debug/new/okilum-shell/0123/out",
+                         f"debug/new/text{h}", f"debug/new/text{h}.d", "debug/new/examples/text"):
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
                 (root / name).write_text("")
                 self.assertEqual(len(prune.leftovers(root, metadata)), 1, name)
@@ -276,42 +298,99 @@ class PruneWorkspaceArtifacts(unittest.TestCase):
 
 
 class CacheKey(unittest.TestCase):
-    def test_key_follows_dependencies_features_and_flags_only(self):
+    # Written out, not taken from the script: dropping an input there must fail here.
+    REQUIRED = ("rust-toolchain.toml", "Cargo.lock", "Cargo.toml", "scripts/vendor-setup.sh",
+                "scripts/comrak-setup.py", "scripts/velopack-setup.py", "scripts/gpui-0.3.0-setup.py",
+                "scripts/patches/0001-a.diff", "scripts/comrak/manifest.json", "scripts/comrak/reference-audit.diff",
+                "scripts/velopack/manifest.json", "scripts/velopack/hidden-delta.diff",
+                "scripts/gpui-0.3.0/manifest.json", "scripts/ci/pool-pre-merge.sh",
+                "scripts/ci/shell-feature-combos.sh", "scripts/ci/prune-workspace-artifacts.py",
+                "scripts/ci/pre-merge-cache-key.py", "scripts/ci/pre-merge-native-packages.txt",
+                ".cargo/config.toml", "crates/a/.cargo/config")
+    MANIFEST = "crates/a/Cargo.toml"
+    BASE = '[package]\nname = "a"\nversion = "1.0.0"\n[dependencies]\nx = "1"\n[features]\nf = []\n'
+
+    def setUp(self):
         key_spec = importlib.util.spec_from_file_location("cache_key", HERE / "pre-merge-cache-key.py")
-        key = importlib.util.module_from_spec(key_spec)
-        key_spec.loader.exec_module(key)
-        manifest = "crates/a/Cargo.toml"
-        base = '[package]\nname = "a"\nversion = "1.0.0"\n[dependencies]\nx = "1"\n[features]\nf = []\n'
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            files = {pattern.replace("*", "one"): "1" for pattern in key.INPUTS}
-            for name, text in {**files, manifest: base, "crates/a/src/lib.rs": "1"}.items():
-                (root / name).parent.mkdir(parents=True, exist_ok=True)
-                (root / name).write_text(text)
-            git = lambda *args: subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
-            git("init", "-q")
-            git("-c", "core.excludesFile=/dev/null", "add", "-A")
-            first = key.digest(root)
+        self.key = importlib.util.module_from_spec(key_spec)
+        key_spec.loader.exec_module(self.key)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root, tools = Path(temp.name) / "tree", Path(temp.name) / "tools"
+        tools.mkdir()
+        files = {name: "mold\ncmake\n" for name in self.REQUIRED}
+        for name, text in {**files, self.MANIFEST: self.BASE, "crates/a/src/lib.rs": "1",
+                           "scripts/pdfium-setup.py": "1"}.items():
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / name).write_text(text)
+        self.git("init", "-q")
+        self.git("-c", "core.excludesFile=/dev/null", "add", "-A")
+        for name, body in (("cc", 'echo "cc $CC_VERSION"'), ("dpkg-query", 'printf "$DPKG"')):
+            (tools / name).write_text(f"#!/bin/sh\n{body}\n")
+            (tools / name).chmod(0o755)
+        self.env = {"PATH": f"{tools}:{os.environ['PATH']}", "ImageOS": "ubuntu24", "ImageVersion": "1",
+                    "CC_VERSION": "13", "DPKG": "mold amd64 2 installed\\ncmake amd64 3 installed\\n"}
 
-            def changed(name, text):
-                before = (root / name).read_text()
-                (root / name).write_text(text)
-                try:
-                    return key.digest(root) != first
-                finally:
-                    (root / name).write_text(before)
+    def git(self, *args):
+        subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True)
 
-            for name in files:
-                self.assertTrue(changed(name, "2"), name)
-            for text in (base.replace('x = "1"', 'x = "2"'), base.replace("f = []", 'f = ["x/std"]'),
-                         base + "[target.'cfg(unix)'.dev-dependencies]\ny = \"1\"\n"):
-                self.assertTrue(changed(manifest, text), text)
-            self.assertFalse(changed(manifest, base + '# note\n[[test]]\nname = "t"\n'))
-            self.assertFalse(changed("crates/a/src/lib.rs", "2"))
-            self.assertEqual(key.digest(root), first)
-            git("rm", "-q", "--cached", "Cargo.lock")
-            with self.assertRaises(SystemExit):
-                key.digest(root)
+    def digest(self, **changes):
+        return self.key.digest(self.root, {**self.env, **changes})
+
+    def test_every_required_file_changes_the_key_alone(self):
+        first = self.digest()
+        for name in self.REQUIRED:
+            with self.subTest(name=name):
+                before = (self.root / name).read_text()
+                (self.root / name).write_text(before + "# changed\n" if not name.endswith(".txt") else "mold cmake")
+                self.assertNotEqual(self.digest(), first)
+                (self.root / name).write_text(before)
+        self.assertEqual(self.digest(), first)
+
+    def test_manifests_count_by_dependencies_and_features_only(self):
+        first = self.digest()
+
+        def changed(name, text):
+            before = (self.root / name).read_text()
+            (self.root / name).write_text(text)
+            try:
+                return self.digest() != first
+            finally:
+                (self.root / name).write_text(before)
+
+        for text in (self.BASE.replace('x = "1"', 'x = "2"'), self.BASE.replace("f = []", 'f = ["x/std"]'),
+                     self.BASE + "[target.'cfg(unix)'.dev-dependencies]\ny = \"1\"\n"):
+            self.assertTrue(changed(self.MANIFEST, text), text)
+        self.assertFalse(changed(self.MANIFEST, self.BASE + '# note\n[[test]]\nname = "t"\n'))
+        self.assertFalse(changed("crates/a/src/lib.rs", "2"))
+        self.assertFalse(changed("scripts/pdfium-setup.py", "2"))
+
+    def test_every_native_input_changes_the_key_alone(self):
+        first = self.digest()
+        for change in ({"ImageOS": "ubuntu26"}, {"ImageVersion": "2"}, {"CC_VERSION": "14"},
+                       {"DPKG": self.env["DPKG"].replace("mold amd64 2", "mold amd64 2.1")},
+                       {"DPKG": self.env["DPKG"].replace("cmake amd64 3", "cmake amd64 3.1")},
+                       *({name: "x"} for name in (
+                           "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC", "RUSTC_WRAPPER", "RUSTUP_TOOLCHAIN",
+                           "CARGO_INCREMENTAL", "CARGO_BUILD_RUSTFLAGS", "CARGO_BUILD_TARGET",
+                           "CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_RELEASE_LTO",
+                           "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", "CC", "CXX", "CFLAGS", "CXXFLAGS",
+                           "LDFLAGS", "CC_x86_64_unknown_linux_gnu", "TARGET_CFLAGS", "PKG_CONFIG_PATH"))):
+            with self.subTest(change=change):
+                self.assertNotEqual(self.digest(**change), first)
+        # What differs between two runs of the same commit must not count.
+        self.assertEqual(self.digest(GITHUB_RUN_ID="7", RUNNER_TEMP="/x", CARGO_HOME="/y", HOME="/z"), first)
+
+    def test_an_incomplete_input_is_an_error_not_a_key(self):
+        for change in ({"DPKG": "mold amd64 2 installed\\n"}, {"ImageVersion": ""},
+                       {"DPKG": self.env["DPKG"].replace("3 installed", "3 config-files")}):
+            with self.subTest(change=change), self.assertRaises(SystemExit):
+                self.digest(**change)
+        # Outside a hosted runner the environment is recorded as far as it exists.
+        self.assertTrue(self.digest(ImageOS="", ImageVersion="", DPKG=""))
+        self.git("rm", "-q", "--cached", "Cargo.lock")
+        with self.assertRaises(SystemExit):
+            self.digest()
 
 
 class ReclaimHostedDisk(unittest.TestCase):

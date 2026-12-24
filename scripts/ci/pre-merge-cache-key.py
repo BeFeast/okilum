@@ -4,10 +4,15 @@
 Files count byte for byte, except crate manifests: only their dependency and
 feature tables select a dependency build. 16 of the 21 merges that touched one
 in the 100 before 24.12 changed only other lines, such as test targets.
+
+The native environment counts too: Cargo does not notice another C compiler or
+library behind the same path. Run this after the packages are installed.
 """
 import hashlib
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tomllib
@@ -19,7 +24,16 @@ INPUTS = ("rust-toolchain.toml", "Cargo.lock", "Cargo.toml",
           "scripts/vendor-setup.sh", "scripts/*-setup.py", "scripts/patches/*.diff",
           "scripts/comrak/*", "scripts/velopack/*", "scripts/gpui-0.3.0/*",
           "scripts/ci/pool-pre-merge.sh", "scripts/ci/shell-feature-combos.sh",
+          "scripts/ci/pre-merge-native-packages.txt",
           "scripts/ci/prune-workspace-artifacts.py", "scripts/ci/pre-merge-cache-key.py")
+# Matches a pattern above, but PDFium is loaded at run time, never compiled in.
+EXCLUDED = {Path("scripts/pdfium-setup.py")}
+PACKAGES = Path("scripts/ci/pre-merge-native-packages.txt")
+# Ambient settings that reach Cargo, rustc, or the C compiler in build scripts.
+# pool-pre-merge.sh sets its own on top; its bytes are in INPUTS.
+BUILD_ENV = re.compile(r"(CARGO_(BUILD|PROFILE|TARGET|UNSTABLE)_\w+|CARGO_INCREMENTAL|CARGO_ENCODED_RUSTFLAGS"
+                       r"|RUST(C|FLAGS|UP_TOOLCHAIN|C_\w+)|(HOST_|TARGET_)?(CC|CXX|AR|LD|(C|CXX|CPP|LD)FLAGS)(_\w+)?"
+                       r"|PKG_CONFIG\w*|CMAKE_\w+)")
 TABLES = ("dependencies", "dev-dependencies", "build-dependencies", "features")
 
 
@@ -29,23 +43,47 @@ def selected(manifest):
             "target": {cfg: tables(level) for cfg, level in manifest.get("target", {}).items()}}
 
 
-def digest(root):
+def native(root, environ):
+    """Runner image, build settings, C compiler and installed package versions."""
+    hosted = bool(environ.get("ImageOS"))
+    names = (root / PACKAGES).read_text().split()
+    try:
+        query = subprocess.run(["dpkg-query", "-W", "-f=${Package} ${Architecture} ${Version} ${db:Status-Status}\n",
+                                *names], capture_output=True, text=True, env=environ, check=False).stdout
+        compiler = subprocess.run(["cc", "--version"], capture_output=True, text=True, env=environ,
+                                  check=False).stdout
+    except FileNotFoundError:
+        query, compiler = "", ""
+    installed = sorted(line for line in query.splitlines() if line.endswith(" installed"))
+    missing = set(names) - {line.split()[0] for line in installed}
+    if hosted and (missing or not compiler or not environ.get("ImageVersion")):
+        raise SystemExit(f"pre-merge cache key: incomplete native environment, missing {sorted(missing)}")
+    return {"image": [environ.get("ImageOS", ""), environ.get("ImageVersion", "")],
+            "environment": {name: value for name, value in environ.items() if BUILD_ENV.fullmatch(name)},
+            "compiler": compiler, "packages": installed}
+
+
+def digest(root, environ=os.environ):
     listed = subprocess.check_output(["git", "ls-files", "-z"], cwd=root, text=True).split("\0")
     tracked = [Path(name) for name in listed if name]
-    result = hashlib.sha256()
+    result, files = hashlib.sha256(), []
     for pattern in INPUTS:
         depth = pattern.count("/")
-        found = sorted(path for path in tracked if path.match(pattern) and len(path.parts) == depth + 1)
+        found = sorted(path for path in tracked if path.match(pattern)
+                       and len(path.parts) == depth + 1 and path not in EXCLUDED)
         if not found:
             raise SystemExit(f"pre-merge cache key: no tracked file matches {pattern}")
-        for path in found:
-            result.update(f"{path}\0{hashlib.sha256((root / path).read_bytes()).hexdigest()}\0".encode())
+        files += found
+    files += sorted(path for path in tracked if path.parent.name == ".cargo" and path.name.startswith("config"))
+    for path in files:
+        result.update(f"{path}\0{hashlib.sha256((root / path).read_bytes()).hexdigest()}\0".encode())
     manifests = sorted(path for path in tracked if path.parts[0] == "crates" and path.name == "Cargo.toml")
     if not manifests:
         raise SystemExit("pre-merge cache key: no crate manifest")
     for path in manifests:
         tables = selected(tomllib.loads((root / path).read_text()))
         result.update(f"{path}\0{json.dumps(tables, sort_keys=True)}\0".encode())
+    result.update(json.dumps(native(root, environ), sort_keys=True).encode())
     return result.hexdigest()
 
 

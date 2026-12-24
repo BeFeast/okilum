@@ -33,13 +33,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      # Always build from an empty target: a target grown from an older entry
-      # would keep that entry's superseded crates.
+      # Before the lookup: the key contains the installed versions.
+      - name: Install system libraries
+        timeout-minutes: 10
+        run: |
+          sudo bash scripts/ci/hosted-ubuntu-apt.sh \
+            $(cat scripts/ci/pre-merge-native-packages.txt)
       - name: Identify the dependency set
         id: key
         run: |
           digest=$(python3 scripts/ci/pre-merge-cache-key.py)
           printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+      # Always build from an empty target: a target grown from an older entry
+      # would keep that entry's superseded crates.
       - name: Look for this dependency set
         id: cache
         uses: actions/cache/restore@v4
@@ -52,14 +58,6 @@ jobs:
       - name: Reclaim unused hosted SDKs for Rust artifacts
         if: steps.cache.outputs.cache-hit != 'true'
         run: bash scripts/ci/reclaim-hosted-disk.sh 14
-      - name: Install system libraries
-        if: steps.cache.outputs.cache-hit != 'true'
-        timeout-minutes: 10
-        run: |
-          sudo bash scripts/ci/hosted-ubuntu-apt.sh \
-            build-essential cmake pkg-config curl git mold zstd python3-venv tini \
-            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libfontconfig-dev libfreetype-dev libxcb1-dev libasound2-dev
       - name: Build the part's own graph
         if: steps.cache.outputs.cache-hit != 'true'
         id: pool
@@ -68,8 +66,10 @@ jobs:
       # under a key that is never written again.
       - name: Require every phase, then drop this workspace's own crates
         if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          PART_RECEIPT: ${{ steps.pool.outputs[matrix.part] }}
         run: |
-          bash scripts/ci/pool-phase.sh --overall
+          python3 scripts/ci/hosted-pre-merge.py --require-pass
           python3 scripts/ci/prune-workspace-artifacts.py
           du -sm target vendor
       - name: Save compiled dependencies

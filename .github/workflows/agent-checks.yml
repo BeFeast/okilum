@@ -255,9 +255,7 @@ jobs:
         timeout-minutes: 10
         run: |
           sudo bash scripts/ci/hosted-ubuntu-apt.sh \
-            build-essential cmake pkg-config curl git mold zstd python3-venv tini ${{ matrix.packages }} \
-            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libfontconfig-dev libfreetype-dev libxcb1-dev libasound2-dev
+            $(cat scripts/ci/pre-merge-native-packages.txt) ${{ matrix.packages }}
       # Dependencies only, saved by pre-merge-cache.yml on main. vendor/ is part
       # of it: Cargo compares its file times with the compiled gpui crates.
       # vendor-setup.sh still verifies every restored tree. Exact key only: any

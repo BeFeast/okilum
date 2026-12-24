@@ -28,13 +28,14 @@ phase or a receipt of another commit gives no verdict.
 
 `pre-merge-cache.yml` runs on every push to `main` and saves one dependency
 cache for `lint` and one for `release` when the toolchain, lock, dependency or
-feature tables, vendor inputs or phase scripts changed (`pre-merge-cache-key.py`);
-otherwise it exits after a lookup. The entry holds
+feature tables, vendor inputs, phase scripts or native environment (runner image,
+C compiler, installed package versions, build settings) changed
+(`pre-merge-cache-key.py`); otherwise it exits after a lookup. The entry holds
 compiled registry and vendored crates and `vendor/` itself (Cargo compares its
 file times), never a workspace crate (`prune-workspace-artifacts.py`), so a PR
 always compiles all of Okilum's own code. Only an exact key is restored; any
 other dependency set builds cold. Over the 100 merges before 24.12 that key would
-have hit for 85 PR heads. Branch runs save none. Remaining trust: an entry is not
+have hit for an estimated 81 to 83 PR heads with a weekly runner image change. Branch runs save none. Remaining trust: an entry is not
 signed, so a part trusts whatever a workflow run on `main` or on the same
 `agent-checks-fast/**` ref saved under that key, and only our own sessions can
 push to those refs.
