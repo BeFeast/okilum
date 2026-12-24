@@ -1,6 +1,6 @@
 //! Read-only presentation of lifecycle area and context homes.
 
-use super::{FieldSchema, Fields, NoteRecord, Projection, Source, Value};
+use super::{FieldSchema, Fields, Link, NoteRecord, Projection, Value};
 use crate::{
     document_links::{self, IndexedResolver},
     render,
@@ -9,13 +9,7 @@ use crate::{
     Resolution, Vault,
 };
 use comrak::{nodes::NodeValue, parse_document, Arena};
-use std::{
-    cmp::Reverse,
-    collections::{BTreeMap, BTreeSet},
-    fmt::Write,
-    ops::Range,
-    sync::Arc,
-};
+use std::{cmp::Reverse, collections::BTreeMap, fmt::Write, ops::Range, sync::Arc};
 use time::{Date, Duration};
 
 const START: &str = "<!-- okilum:home:start -->";
@@ -233,19 +227,13 @@ fn all_notes(
 }
 
 /// How many notes [`all_notes`] would also list without `scope.exclude` in
-/// `@Schema/fields.yaml`. They have no records, and the link graph reads
-/// `related_to` more loosely than a record does (it finds links inside prose),
-/// so it only narrows down which excluded knowledge to project and check.
-fn hidden_notes(schema: &FieldSchema, vault: &Vault, scope: &Scope<'_>, home: &str) -> usize {
+/// `@Schema/fields.yaml`. They have no records; the projection keeps their typed
+/// `related_to` links, so this reads no files.
+fn hidden_notes(projection: &Projection, vault: &Vault, scope: &Scope<'_>, home: &str) -> usize {
     let Some(context) = scope.context else {
         return 0;
     };
-    let backlinks = vault.backlinks(home);
-    let linked: BTreeSet<_> = backlinks
-        .iter()
-        .filter(|link| link.property.is_some())
-        .map(|link| link.path.as_str())
-        .collect();
+    let schema = projection.schema();
     vault
         .entries
         .iter()
@@ -254,15 +242,10 @@ fn hidden_notes(schema: &FieldSchema, vault: &Vault, scope: &Scope<'_>, home: &s
         .filter(|path| schema.hidden_by_scope_exclude(path))
         .filter(|path| {
             if suffix(path, &scope.layout.roots.knowledge).is_some() {
-                return linked.contains(path)
-                    && vault.read_note(path).is_ok_and(|text| {
-                        let source = Source {
-                            path,
-                            bytes: text.as_bytes(),
-                            mtime: None,
-                        };
-                        related_to(&super::note::project(schema, source), vault, home)
-                    });
+                return projection
+                    .hidden_related(path)
+                    .iter()
+                    .any(|link| links_home(link, path, vault, home));
             }
             super::areas::locate(scope.layout, path)
                 == Some((scope.domain.id.as_str(), Some(context)))
@@ -276,10 +259,13 @@ fn related_to(note: &NoteRecord, vault: &Vault, home: &str) -> bool {
         Some(value) => std::slice::from_ref(value),
         None => &[],
     };
-    related.iter().any(|value| {
-        matches!(value, Value::Link(link)
-            if matches!(link.resolve(vault, &note.path), Resolution::Resolved { path } if path == home))
-    })
+    related.iter().any(
+        |value| matches!(value, Value::Link(link) if links_home(link, &note.path, vault, home)),
+    )
+}
+
+fn links_home(link: &Link, from: &str, vault: &Vault, home: &str) -> bool {
+    matches!(link.resolve(vault, from), Resolution::Resolved { path } if path == home)
 }
 
 fn label<'a>(fields: &'a Fields, key: &str) -> Option<&'a str> {
@@ -488,7 +474,7 @@ pub fn document(
     rest.insert_str(insert_at, &markdown);
     if let Ok(projection) = projection {
         let notes = all_notes(projection, vault, scope, home);
-        let hidden = hidden_notes(projection.schema(), vault, scope, home);
+        let hidden = hidden_notes(projection, vault, scope, home);
         if notes.is_some() || hidden > 0 {
             rest.push_str("\n\n## All notes\n\n");
         }
@@ -572,6 +558,7 @@ fn key_knowledge_links(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{records::Source, vault::warm};
 
     const HOME: &str = "# Context\n\n<!-- okilum:home:start -->\n## Ждёт\n\nWait.\n## Сегодня\n\nNow.\n## Ключевые знания\n\nRead.\n## Изменилось за 7 дней\n\nChanged.\n<!-- okilum:home:end -->\n\nOriginal text.\n";
 
@@ -633,8 +620,6 @@ mod tests {
 
     #[test]
     fn live_sections_use_scoped_records_and_note_ages() {
-        use crate::records::Source;
-
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/lifecycle-vault");
         let vault = Vault::scan(&root).unwrap();
@@ -741,11 +726,20 @@ related_to: '[[state/health/sleep/@index]]'
     }
 
     fn all_notes_section_in(include: &str, exclude: &str, ignore: &str) -> String {
+        all_notes_section_with(include, exclude, ignore, &[])
+    }
+
+    fn all_notes_section_with(
+        include: &str,
+        exclude: &str,
+        ignore: &str,
+        extra: &[(&'static str, String)],
+    ) -> String {
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/lifecycle-vault");
         let home = "state/health/sleep/@index.md";
         let related = "---\nrelated_to: '[[state/health/sleep/@index]]'\n---\n";
-        let notes = [
+        let mut notes = vec![
             (home, "# Sleep\n".to_owned()),
             ("state/health/sleep/plan.md", "# Plan\n".to_owned()),
             ("state/health/sleep/old/a.md", "# Old state\n".to_owned()),
@@ -764,6 +758,7 @@ related_to: '[[state/health/sleep/@index]]'
                 "---\nrelated_to: 'See [[state/health/sleep/@index]]'\n---\n# Prose\n".to_owned(),
             ),
         ];
+        notes.extend_from_slice(extra);
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         std::fs::create_dir(root.join(".okilum")).unwrap();
@@ -796,6 +791,10 @@ related_to: '[[state/health/sleep/@index]]'
             }),
         );
         let scope = Scope::for_path(vault.folders().layout().unwrap(), home).unwrap();
+        // The page comes from the index alone: no note is read to render it.
+        for (path, _) in &notes {
+            std::fs::remove_file(root.join(path)).unwrap();
+        }
         let page = document(&vault, home, &scope, &notes[0].1, Ok(&projection));
         let (_, section) = page.markdown.split_once("## All notes").unwrap();
         section.to_owned()
@@ -846,6 +845,121 @@ related_to: '[[state/health/sleep/@index]]'
             section.contains("> 1 note hidden by @Schema/fields.yaml\n"),
             "{section}"
         );
+    }
+
+    #[test]
+    fn all_notes_counts_hidden_knowledge_whose_link_yaml_escapes() {
+        // No literal `[[` in the source, so the link graph has no such backlink.
+        let escaped = r#"---
+related_to: "\x5b\x5bstate/health/sleep/@index]]"
+---
+# Escaped
+"#;
+        let extra = [("knowledge/escaped/g.md", escaped.to_owned())];
+        let section = all_notes_section_with("**/*.md", "[]", "[]", &extra);
+        assert!(section.contains("escaped/g.md"), "{section}");
+        assert!(!section.contains("hidden by"), "{section}");
+
+        let section = all_notes_section_with("**/*.md", "['knowledge/escaped/**']", "[]", &extra);
+        assert!(!section.contains("escaped/g.md"), "{section}");
+        assert!(
+            section.contains("> 1 note hidden by @Schema/fields.yaml\n"),
+            "{section}"
+        );
+    }
+
+    #[test]
+    fn all_notes_counts_hidden_knowledge_of_any_size() {
+        let link = "related_to: '[[state/health/sleep/@index]]'";
+        let filler = "x".repeat(1024 * 1024);
+        let extra = [
+            (
+                "knowledge/big/body.md",
+                format!("---\n{link}\n---\n# Body\n\n{filler}\n"),
+            ),
+            (
+                "knowledge/big/frontmatter.md",
+                format!("---\nnote: {filler}\n{link}\n---\n# Frontmatter\n"),
+            ),
+            // Neither has a `related_to`: the block never closes, or it is body text.
+            (
+                "knowledge/big/open.md",
+                format!("---\n{link}\n\n{filler}\n"),
+            ),
+            (
+                "knowledge/big/late.md",
+                format!("# Late\n\n{filler}\n\n---\n{link}\n---\n"),
+            ),
+        ];
+        let section = all_notes_section_with("**/*.md", "['knowledge/big/**']", "[]", &extra);
+        assert!(
+            section.contains("> 2 notes hidden by @Schema/fields.yaml\n"),
+            "{section}"
+        );
+    }
+
+    #[test]
+    fn hidden_related_links_follow_note_changes() {
+        let schema =
+            "version: '1'\ntimezone: UTC\nscope: {include: '**/*.md', exclude: ['old/**']}\n\
+            path_projection: {templates_from: 'layout.yaml#layers'}\n\
+            fields: {}\nbuiltins: {}\ntask_fields: {}\nsection_fields: {}\n";
+        let schema = FieldSchema::from_documents(|name| {
+            Ok(match name {
+                "fields.yaml" => schema,
+                "layout.yaml" => "layers: {}\ndomains: []\n",
+                _ => "ignore_globs: []\n",
+            }
+            .into())
+        })
+        .unwrap();
+        let note = |target: &str| format!("---\nrelated_to: '[[{target}]]'\n---\n# Note\n");
+        let (first, second) = (note("one"), note("two"));
+        let source = |bytes| Source {
+            path: "old/a.md",
+            bytes,
+            mtime: None,
+        };
+        let targets = |projection: &Projection| -> Vec<String> {
+            let links = projection.hidden_related("old/a.md");
+            links.iter().map(|link| link.target.clone()).collect()
+        };
+        let mut projection = Projection::build(Arc::new(schema), [source(first.as_bytes())]);
+        assert!(projection.note("old/a.md").is_none());
+        assert_eq!(targets(&projection), ["one"]);
+        projection.apply([source(second.as_bytes())], []);
+        assert_eq!(targets(&projection), ["two"]);
+        projection.apply([source(b"# Note\n")], []);
+        assert!(targets(&projection).is_empty());
+        projection.apply([source(first.as_bytes())], []);
+        projection.apply([], ["old/a.md"]);
+        assert!(targets(&projection).is_empty());
+
+        // The reader's path: the accepted snapshot, then its incremental batches.
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("old/a.md");
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &first).unwrap();
+        let snapshot = || {
+            warm::reconcile(temp.path(), None, true, &mut |_, _| Ok(()))
+                .unwrap()
+                .1
+        };
+        let batch = |changed: &[&str], removed: &[&str]| warm::incremental::Batch {
+            affected: Default::default(),
+            changed: changed.iter().map(|&path| path.into()).collect(),
+            removed: removed.iter().map(|&path| path.into()).collect(),
+            read: 0,
+            topology_changed: false,
+        };
+        let mut projection = Projection::from_snapshot(projection.schema_arc(), &snapshot());
+        assert_eq!(targets(&projection), ["one"]);
+        std::fs::write(&path, &second).unwrap();
+        projection.apply_snapshot(&snapshot(), &batch(&["old/a.md"], &[]));
+        assert_eq!(targets(&projection), ["two"]);
+        std::fs::remove_file(&path).unwrap();
+        projection.apply_snapshot(&snapshot(), &batch(&[], &["old/a.md"]));
+        assert!(targets(&projection).is_empty());
     }
 
     #[test]
