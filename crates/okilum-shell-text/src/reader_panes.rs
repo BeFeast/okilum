@@ -1,7 +1,6 @@
 //! Two-document host and guarded ownership transitions (#773).
 //! Parent integration supplies existing rendered surfaces and FileEditor handles.
 //! The ownership model owns no watcher, cache, sidebar or persisted layout.
-//! The concrete source adapter delegates IO to the existing FileEditor.
 use super::reader_document::{Document, Identity};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -300,24 +299,3 @@ impl<S, E> Panes<S, E> {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(any(unix, windows))]
-impl Panes<crate::prepared_links::PreparedDocument, okilum_core::file_editor::FileEditor> {
-    /// FileEditor remains the authority across panes and windows. Its checked
-    /// source open, revision baseline, recovery journal and advisory lock are
-    /// retained in the owner; no rendered Markdown is used as editable source.
-    pub fn claim_source_editor(
-        &mut self,
-        id: PaneId,
-        drafts: &std::path::Path,
-    ) -> Result<(), EditError<anyhow::Error>> {
-        self.claim_editor(id, |identity| {
-            // Vault symlink notes open read-only (#3732). Hard links are still refused.
-            okilum_core::file_editor::FileEditor::open_in_vault(
-                identity.root(),
-                &identity.root().join(identity.relative()),
-                drafts,
-            )
-        })
-    }
-}
