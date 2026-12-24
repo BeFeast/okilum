@@ -265,11 +265,13 @@ pub(crate) fn protect_verified_install(
                     .as_ref()
                     .map_err(|error| anyhow::anyhow!("{error:#}"))?;
                 crate::reader_update_restart::persist(directory, cx)?;
+                okilum_shell_platform::reader_instance::announce_update(cx);
             }
             Ok(())
         },
         |_| commit(),
-        |_| {
+        |cx| {
+            okilum_shell_platform::reader_instance::withdraw_update(cx);
             if let Ok(directory) = &directory {
                 crate::reader_update_restart::clear(directory);
             }
