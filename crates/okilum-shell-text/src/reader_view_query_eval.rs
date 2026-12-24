@@ -1,6 +1,6 @@
 //! Declarative view-query state, navigation landing, and background evaluation
 //! extracted from `reader_view_query/mod.rs` (epic #3241).
-use gpui::{px, App, Entity, EntityId, ListOffset, Task};
+use gpui::{px, App, Entity, EntityId, ListOffset, ScrollDelta, ScrollEvent, Task, TouchPhase};
 use gpui_component::text::TextViewState;
 use okilum_core::document_links::HeadingEntry;
 use okilum_core::records::{
@@ -15,10 +15,48 @@ use okilum_shell_kit::reader_ui_state::{GeneratedPlace, Position};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::reader_view_query_index::Index;
 use crate::reader_view_query_markdown::unavailable;
 use crate::reader_view_query_ui::{render_document, Blocks, Expansion};
+
+/// Momentum comes once per frame, so a longer silence is the end of it. The
+/// Kit's bounce uses the same limit.
+const MOMENTUM_GAP: Duration = Duration::from_millis(250);
+
+/// Tells scrolling that began on this document from what is left of a gesture
+/// made on the one before it (#4262).
+///
+/// GPUI does not mark momentum: on macOS it comes as `Moved` after `Ended`, and
+/// Wayland sends `Moved` for all of a gesture. So a precise `Moved` continues
+/// the events before it until they pause. A wheel with notches sends lines and
+/// has no momentum.
+#[derive(Default)]
+pub struct Scrolling {
+    last: Option<Instant>,
+    left_over: bool,
+}
+
+impl Scrolling {
+    /// Another document is shown: the gesture under way was not made on it.
+    pub fn arrive(&mut self) {
+        self.left_over = true;
+    }
+
+    /// Whether `event` belongs to a gesture from before the last arrival.
+    pub fn left_over(&mut self, event: &ScrollEvent, now: Instant) -> bool {
+        let paused = self
+            .last
+            .is_none_or(|last| now.saturating_duration_since(last) >= MOMENTUM_GAP);
+        let notched = matches!(event.delta, ScrollDelta::Lines(_));
+        if paused || notched || event.touch_phase == TouchPhase::Started {
+            self.left_over = false;
+        }
+        self.last = Some(now);
+        self.left_over
+    }
+}
 
 #[derive(Default)]
 pub struct Navigation {
@@ -146,6 +184,12 @@ impl Navigation {
     /// it between two frames is the user.
     pub fn stands_in(&self, note: &Entity<TextViewState>, cx: &mut App) {
         self.pending.set(true);
+        self.excuse(note, cx);
+    }
+
+    /// What moves `note` until the running update ends is not the user. A note
+    /// that was scrolled before stays so.
+    pub fn excuse(&self, note: &Entity<TextViewState>, cx: &mut App) {
         if !self.scrolled(note, cx) {
             let (stand_in, note) = (self.stand_in.clone(), note.clone());
             cx.defer(move |cx| stand_in.set(Some(Seen::now(&note, cx))));

@@ -1975,9 +1975,7 @@ impl Reader {
             .when(self.quick_open.open, |view| {
                 view.child(self.render_quick_open(cx))
             })
-            .when(reader_ui_state::installed(cx), |view| {
-                view.child(reader_ui_state::capture_scroll(cx.entity().downgrade()))
-            })
+            .child(reader_ui_state::capture_scroll(cx.entity().downgrade()))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 reader_ui_state::capture_next_frame(cx.entity().downgrade(), window);
                 // Control is still held during the MRU gesture, so the plain

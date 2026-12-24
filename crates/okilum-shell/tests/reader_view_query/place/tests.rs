@@ -1,6 +1,7 @@
 //! Back, Forward and a relaunch return to the place on a topic page (#4192).
 use ::core::prelude::v1::test;
 use gpui::*;
+use gpui_component::text::TextViewState;
 use okilum_shell::reader_open_fixture::reader_ui_state::{flush, install, layout, Position};
 use okilum_shell::reader_open_fixture::{test_init, OpenReader, Opts};
 use std::{path::Path, time::Duration};
@@ -170,6 +171,16 @@ fn go_back<'a>(
     term: Option<&str>,
     cx: &'a mut TestAppContext,
 ) -> (OpenReader, &'a mut VisualTestContext) {
+    go_back_after(temp, term, |_| {}, cx)
+}
+
+/// `go_back` right after `gesture` on the other note.
+fn go_back_after<'a>(
+    temp: &Path,
+    term: Option<&str>,
+    gesture: impl FnOnce(&mut VisualTestContext),
+    cx: &'a mut TestAppContext,
+) -> (OpenReader, &'a mut VisualTestContext) {
     vault(&temp.join("vault"));
     cx.executor().allow_parking();
     cx.update(test_init);
@@ -186,6 +197,7 @@ fn go_back<'a>(
         reader.update_visual(visual, |reader| reader.find_in_note(term));
         visual.run_until_parked();
     }
+    gesture(visual);
     reader.update_visual(visual, |reader| reader.navigate_history(-1));
     let stands_in = |visual: &mut VisualTestContext| {
         reader.read_with(visual, |reader, cx| {
@@ -205,19 +217,39 @@ fn go_back<'a>(
     panic!("the note never stood in for its page");
 }
 
-/// Turn the wheel over the note that stands in; returns its new place.
+fn send_scroll(delta: ScrollDelta, touch_phase: TouchPhase, visual: &mut VisualTestContext) {
+    let body = visual.debug_bounds("reader-document").unwrap();
+    visual.simulate_event(ScrollEvent {
+        position: point(body.center().x, body.top() + px(300.)),
+        delta,
+        touch_phase,
+        ..Default::default()
+    });
+}
+
+fn precise(delta: f32) -> ScrollDelta {
+    ScrollDelta::Pixels(point(px(0.), px(delta)))
+}
+
+/// Scroll the note that stands in; returns its new place.
 fn wheel(reader: &OpenReader, delta: f32, visual: &mut VisualTestContext) -> Position {
+    moved(reader, visual, |_, visual| {
+        send_scroll(precise(delta), TouchPhase::Moved, visual)
+    })
+}
+
+/// The place of the note that stands in after `scroll` moved it.
+fn moved(
+    reader: &OpenReader,
+    visual: &mut VisualTestContext,
+    scroll: impl FnOnce(&Entity<TextViewState>, &mut VisualTestContext),
+) -> Position {
     let note = reader.read_with(visual, |reader, _| reader.written_note());
     let at = |visual: &VisualTestContext| {
         note.read_with(visual, |note, _| note.list_state().logical_scroll_top())
     };
     let before = Position::from(at(visual));
-    let body = visual.debug_bounds("reader-document").unwrap();
-    visual.simulate_event(ScrollEvent {
-        position: point(body.center().x, body.top() + px(300.)),
-        delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
-        ..Default::default()
-    });
+    scroll(&note, visual);
     let place = Position::from(at(visual));
     assert_ne!(place, before, "control: the note scrolled");
     place
@@ -331,4 +363,77 @@ fn a_refresh_keeps_the_place_scrolled_to_before_the_page_is_ready(cx: &mut TestA
     held(&reader, visual);
     reader.update_visual(visual, |reader| reader.close_note_find());
     assert_eq!(settled(&reader, visual), place);
+}
+
+/// A two-finger scroll as macOS sends it: the fingers, and then momentum, which
+/// has no mark of its own.
+fn fling(visual: &mut VisualTestContext) {
+    for phase in [
+        TouchPhase::Started,
+        TouchPhase::Moved,
+        TouchPhase::Ended,
+        TouchPhase::Moved,
+    ] {
+        send_scroll(precise(30.), phase, visual);
+        visual.executor().advance_clock(Duration::from_millis(16));
+    }
+}
+
+#[gpui::test]
+fn momentum_from_the_last_note_does_not_give_up_the_place_of_back(cx: &mut TestAppContext) {
+    for term in [None, Some(LAST)] {
+        let temp = tempfile::tempdir().unwrap();
+        let (reader, visual) = go_back_after(temp.path(), term, fling, cx);
+        // Find leaves the note at its end, otherwise it is at its top.
+        let delta = if term.is_some() { 60. } else { -60. };
+        wheel(&reader, delta, visual);
+        if term.is_some() {
+            for _ in 0..5 {
+                visual.executor().advance_clock(Duration::from_millis(16));
+                wheel(&reader, delta, visual);
+            }
+            held(&reader, visual);
+            reader.update_visual(visual, |reader| reader.close_note_find());
+        }
+        settled(&reader, visual);
+        assert_eq!(top(&reader, visual), Some(PLACES[1].0), "{term:?}");
+    }
+}
+
+#[gpui::test]
+fn a_new_scroll_after_momentum_gives_up_the_place_of_back(cx: &mut TestAppContext) {
+    type Scroll = fn(&Entity<TextViewState>, &mut VisualTestContext);
+    let scrolls: [(&str, Scroll); 4] = [
+        ("new gesture", |_, visual| {
+            send_scroll(precise(300.), TouchPhase::Started, visual)
+        }),
+        ("mouse wheel", |_, visual| {
+            let lines = ScrollDelta::Lines(point(0., 9.));
+            send_scroll(lines, TouchPhase::Moved, visual)
+        }),
+        ("after a pause", |_, visual| {
+            visual.executor().advance_clock(Duration::from_millis(250));
+            send_scroll(precise(300.), TouchPhase::Moved, visual)
+        }),
+        // Keys and the scrollbar move the list without a scroll event.
+        ("key or scrollbar", |note, visual| {
+            note.update(visual, |note, cx| {
+                note.list_state().scroll_by(px(-300.));
+                cx.notify();
+            })
+        }),
+    ];
+    for (name, scroll) in scrolls {
+        let temp = tempfile::tempdir().unwrap();
+        let (reader, visual) = go_back_after(temp.path(), Some(LAST), fling, cx);
+        wheel(&reader, 600., visual);
+        let place = moved(&reader, visual, scroll);
+        held(&reader, visual);
+        reader.update_visual(visual, |reader| reader.close_note_find());
+        // The paragraph is enough: a place in the gap below it can move by some
+        // pixels, see above.
+        let kept = settled(&reader, visual).item;
+        assert_eq!(kept, place.item, "{name}");
+        assert_ne!(top(&reader, visual), Some(PLACES[1].0), "{name}: control");
+    }
 }

@@ -646,9 +646,20 @@ pub(crate) fn capture_scroll(reader: WeakEntity<Reader>) -> impl IntoElement {
         |_, _, _| (),
         move |_, _, window, _| {
             let reader = reader.clone();
-            window.on_mouse_event(move |_: &ScrollEvent, phase, window, _| {
+            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if phase.capture() {
-                    capture_next_frame(reader.clone(), window);
+                    let _ = reader.update(cx, |reader, cx| {
+                        let now = cx.background_executor().now();
+                        let pane = &mut reader.pane;
+                        if pane.navigation.scrolling.left_over(event, now)
+                            && pane.query_navigation.note_shown()
+                        {
+                            pane.query_navigation.excuse(&pane.content, cx);
+                        }
+                    });
+                    if installed(cx) {
+                        capture_next_frame(reader.clone(), window);
+                    }
                 }
             });
         },
