@@ -103,6 +103,8 @@ pub mod startup_failure;
 pub mod t3_sign_in_cli;
 #[cfg(windows)]
 pub mod url_protocol;
+// #1097: the OS name in the version line and Feedback.
+pub mod version_info;
 #[cfg(any(windows, test))]
 pub mod windows_about;
 #[cfg(windows)]

@@ -1,5 +1,6 @@
+//! The operating system with its version, as the version line names it (#1097).
 #[cfg(target_os = "linux")]
-pub(crate) fn os() -> String {
+pub fn os() -> String {
     std::fs::read_to_string("/etc/os-release")
         .ok()
         .and_then(|text| os_release_name(&text))
@@ -26,7 +27,7 @@ fn os_release_name(text: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn os() -> String {
+pub fn os() -> String {
     let version = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
     if version.patchVersion > 0 {
         format!(
@@ -39,7 +40,7 @@ pub(crate) fn os() -> String {
 }
 
 #[cfg(windows)]
-pub(crate) fn os() -> String {
+pub fn os() -> String {
     let build = windows_value("CurrentBuildNumber");
     let release = windows_value("DisplayVersion");
     windows_name(build.as_deref(), release.as_deref())

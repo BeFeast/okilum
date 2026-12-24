@@ -3,6 +3,7 @@
 //! and the source commit. About shows a compact form and copies the full line;
 //! Help → Copy Version Info and the diagnostic log carry the same line.
 use gpui::{App, ClipboardItem, Menu, MenuItem};
+pub(crate) use okilum_shell_platform::version_info::os;
 
 gpui::actions!(okilum, [CopyVersionInfo]);
 
