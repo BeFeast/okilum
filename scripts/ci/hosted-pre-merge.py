@@ -4,7 +4,8 @@
 Without an argument: run one part (OKILUM_PRE_MERGE_PART, default `all`) and
 publish its receipt as a job output named after the part. With --collect: merge
 the receipts of every part (NEEDS_JSON, the `needs` context) for the named
-reporter steps of the required `pre-merge` job.
+reporter steps of the required `pre-merge` job. With --require-pass: exit 0 only
+when PART_RECEIPT is a full passing receipt of this part and commit.
 """
 import json
 import os
@@ -98,7 +99,7 @@ def part_receipt(name, text, source):
                 or not complete(phases, execution["rc"])
                 or not set(PARTS[name]) <= {phase.get("name") for phase in phases}):
             return "infra", []
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError):  # also an unknown part
         return "infra", []
     return execution["state"], phases
 
@@ -131,5 +132,13 @@ def collect():
     return 0
 
 
+def require_pass():
+    part = os.environ.get("OKILUM_PRE_MERGE_PART", "")
+    state = part_receipt(part, os.environ.get("PART_RECEIPT"), os.environ.get("OKILUM_SOURCE_COMMIT", ""))[0]
+    print(f"PRE-MERGE PART {part} state={state}", flush=True)
+    return 0 if state == "pass" else 1
+
+
 if __name__ == "__main__":
-    raise SystemExit(collect() if sys.argv[1:] == ["--collect"] else main())
+    MODES = {(): main, ("--collect",): collect, ("--require-pass",): require_pass}
+    raise SystemExit(MODES[tuple(sys.argv[1:])]())

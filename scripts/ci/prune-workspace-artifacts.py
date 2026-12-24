@@ -48,14 +48,27 @@ def prune(target, names):
 def leftovers(target, metadata):
     """Independent of the directories prune() knows: every path below target.
 
-    Test, bench and example targets are left out: their names (`text`, `cli`)
-    also occur in other crates' build output.
+    Test, bench and example targets have plain names (`text`, `cli`) that also
+    occur in other crates' build output, so those count only as Cargo writes
+    them: with its hash, or in an `examples` directory.
     """
-    names = {package["name"] for package in metadata["packages"]}
-    names |= {item["name"] for package in metadata["packages"] for item in package["targets"]
-              if not {"test", "bench", "example", "custom-build"} & set(item["kind"])}
-    names |= {name.replace("-", "_") for name in names}
-    return sorted(str(path.relative_to(target)) for path in target.rglob("*") if owned(path.name, names))
+    plain = {package["name"] for package in metadata["packages"]}
+    hashed = set()
+    for package in metadata["packages"]:
+        for item in package["targets"]:
+            kinds = set(item["kind"])
+            if kinds & {"test", "bench", "example"}:
+                hashed.add(item["name"])
+            elif "custom-build" not in kinds:
+                plain.add(item["name"])
+    plain, hashed = ({form for name in names for form in (name, name.replace("-", "_"))}
+                     for names in (plain, hashed))
+
+    def left(path):
+        cargo_name = re.search(r"-[0-9a-f]{16}(\.|$)", path.name) or path.parent.name == "examples"
+        return owned(path.name, plain) or bool(cargo_name and owned(path.name, hashed))
+
+    return sorted(str(path.relative_to(target)) for path in target.rglob("*") if left(path))
 
 
 def main():
