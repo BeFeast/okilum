@@ -415,6 +415,13 @@ class VerdictTests(unittest.TestCase):
         lost_part["conclusion"] = "failure"
         lost_part["jobs"][-1]["steps"] = [{"name": "Collect pre-merge part receipts", "conclusion": "failure"}]
         self.assertEqual(helper.verdict(lost_part, SHA, fast=True), 75, "a lost part is infrastructure")
+        # A newer push cancels the run, and `pre-merge` still runs and fails: no
+        # verdict for that commit, and none at all for the newer one.
+        lost_part["conclusion"] = "cancelled"
+        for sha in (SHA, "b" * 40):
+            self.assertEqual(helper.verdict(lost_part, sha, fast=True), 75)
+        lost_part["conclusion"] = "failure"
+        self.assertEqual(helper.verdict(lost_part, "b" * 40, fast=True), 75)
         ran = self.pre_merge_receipt()
         next(job for job in ran["jobs"] if job["name"] == "linux")["conclusion"] = "success"
         self.assertEqual(helper.verdict(ran, SHA, fast=True), 75, "a compiling job must not run")
@@ -439,10 +446,15 @@ class VerdictTests(unittest.TestCase):
         jobs = workflow["jobs"]
         self.assertEqual(jobs["pre-merge-part"]["if"],
                          "${{ " + fast + " || github.event_name == 'schedule' }}")
-        # A failed or lost part must reach the required job, never skip it.
+        # A failed, lost or cancelled part must reach the required job, never skip it.
         self.assertEqual(jobs["pre-merge"]["if"],
-                         "${{ !cancelled() && (" + fast + " || github.event_name == 'schedule') }}")
+                         "${{ always() && (" + fast + " || github.event_name == 'schedule') }}")
         self.assertEqual(jobs["pre-merge"]["needs"], "pre-merge-part")
+        # After a red reporter the later ones still run.
+        reporters = [step for step in jobs["pre-merge"]["steps"] if "pool-phase.sh" in step.get("run", "")]
+        self.assertEqual({step["name"] for step in reporters}, helper.FAST_REQUIRED)
+        for step in reporters:
+            self.assertEqual(step["if"], "${{ always() && steps.pool.outputs.kind == 'verdict' }}")
         self.assertEqual({f"pre-merge-part ({leg['part']})" for leg in
                           jobs["pre-merge-part"]["strategy"]["matrix"]["include"]}, helper.FAST_PARTS)
         for name in ("linux", "windows-recovery"):

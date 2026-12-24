@@ -45,11 +45,29 @@ def prune(target, names):
     return removed
 
 
+def leftovers(target, metadata):
+    """Independent of the directories prune() knows: every path below target.
+
+    Test, bench and example targets are left out: their names (`text`, `cli`)
+    also occur in other crates' build output.
+    """
+    names = {package["name"] for package in metadata["packages"]}
+    names |= {item["name"] for package in metadata["packages"] for item in package["targets"]
+              if not {"test", "bench", "example", "custom-build"} & set(item["kind"])}
+    names |= {name.replace("-", "_") for name in names}
+    return sorted(str(path.relative_to(target)) for path in target.rglob("*") if owned(path.name, names))
+
+
 def main():
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--no-deps", "--locked", "--offline", "--format-version", "1"]))
-    removed = prune(Path(metadata["target_directory"]), member_names(metadata))
-    print(f"removed {removed} workspace artifacts from {metadata['target_directory']}")
+    target = Path(metadata["target_directory"])
+    removed = prune(target, member_names(metadata))
+    print(f"removed {removed} workspace artifacts from {target}")
+    left = leftovers(target, metadata)
+    if left:
+        print("workspace artifacts left in the cache:", *left[:20], sep="\n  ", file=sys.stderr)
+        return 1
     return 0 if removed else 1
 
 
