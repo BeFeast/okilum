@@ -1740,6 +1740,25 @@ fn open_during_update(opened: Opened) -> u64 {
 /// In whatever order: the update stays, or the user is told why it does not.
 #[test]
 fn opening_okilum_at_any_step_of_an_update_never_undoes_it_in_silence() {
+    // In a process of its own: each of the many forks here would hold the locks
+    // and the open files of tests that run beside it until its exec.
+    const NAME: &str =
+        "recovery::rollback_tests::opening_okilum_at_any_step_of_an_update_never_undoes_it_in_silence";
+    const ALONE: &str = "OKILUM_TEST_ALONE";
+    if std::env::var_os(ALONE).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     let install = Install::new(RECORDED);
     install.update(true, &Fault::count());
     let calls = install.calls();
