@@ -9,9 +9,8 @@ use gpui_component::{
 };
 use okilum_core::agent_edit_queue::{
     self, apply_mock_batch, load_mock_response, locate_quote_range, mock_response_path,
-    write_batch_outbox, QueueAddError,
+    DocumentQueue, QueueAddError,
 };
-use okilum_core::agent_source::bytes_revision;
 use okilum_core::agent_write::AgentWriteStore;
 
 gpui::actions!(
@@ -25,8 +24,8 @@ pub const QUEUE_AGENT_EDIT_KEY: &str = "secondary-shift-a";
 pub(super) struct Prompt {
     pub open: bool,
     input: Option<Entity<InputState>>,
-    pending_range: Option<std::ops::Range<usize>>,
-    pending_quote: String,
+    /// The selection with its note and source; the pane may move on meanwhile.
+    pending: DocumentQueue,
     error: Option<String>,
     _submit: Option<Subscription>,
 }
@@ -54,7 +53,8 @@ pub(super) fn watch_editor(
         if !matches!(event, InputEvent::Change) {
             return;
         }
-        if this.pane.agent_edit_queue.items.is_empty() {
+        let pending = &this.agent_queue_prompt.pending;
+        if this.pane.agent_edit_queue.items.is_empty() && pending.items.is_empty() {
             return;
         }
         let Some(editing) = this.pane.editing.as_ref() else {
@@ -64,14 +64,14 @@ pub(super) fn watch_editor(
             return;
         }
         let new_text = editing.input().read(cx).value().to_string();
-        let old_text = this.pane.agent_edit_queue.last_text().to_owned();
-        if old_text.is_empty() {
-            this.pane.agent_edit_queue.snapshot_text(&new_text);
-            cx.notify();
-        } else if old_text != new_text {
-            this.pane
-                .agent_edit_queue
-                .remap_for_text_change(&old_text, &new_text);
+        let path = this.selected_file().to_owned();
+        let pending = &mut this.agent_queue_prompt.pending;
+        pending.note_text_changed(&path, &new_text);
+        if this
+            .pane
+            .agent_edit_queue
+            .note_text_changed(&path, &new_text)
+        {
             cx.notify();
         }
     })]
@@ -83,6 +83,13 @@ impl Reader {
             && !self.read_only
             && !self.pane.outside_link
             && !self.selected_file().is_empty()
+    }
+
+    fn queue_source(&self, cx: &App) -> String {
+        match self.pane.editing.as_ref().filter(|e| e.is_markdown()) {
+            Some(editing) => editing.input().read(cx).value().to_string(),
+            None => self.pane.note_source.to_string(),
+        }
     }
 
     fn selection_for_queue(&self, cx: &App) -> Option<(std::ops::Range<usize>, String)> {
@@ -131,16 +138,17 @@ impl Reader {
             return;
         }
         if let Some((range, quote, instruction)) = self.verify_demo_queue_next() {
+            let path = self.selected_file().to_owned();
             match self
                 .pane
                 .agent_edit_queue
-                .push_anchor(range, quote, instruction)
+                .push_anchor(&path, range, quote, instruction)
             {
                 Ok(_) => {
                     self.pane.agent_edit_queue_open = true;
                     self.pane
                         .agent_edit_queue
-                        .snapshot_text(&self.pane.note_source);
+                        .snapshot_text(&path, &self.pane.note_source);
                     reader_toast::transient("Queued for agent", window, cx);
                     cx.notify();
                 }
@@ -151,7 +159,11 @@ impl Reader {
             }
             return;
         }
-        let Some((range, quote)) = self.selection_for_queue(cx) else {
+        let (path, source) = (self.selected_file().to_owned(), self.queue_source(cx));
+        let Some(pending) = self
+            .selection_for_queue(cx)
+            .and_then(|(range, quote)| DocumentQueue::pending(&path, &source, range, quote).ok())
+        else {
             reader_toast::transient("Select text to queue an agent edit", window, cx);
             return;
         };
@@ -174,8 +186,7 @@ impl Reader {
             self.agent_queue_prompt.input = Some(input);
             self.agent_queue_prompt._submit = Some(submit);
         }
-        self.agent_queue_prompt.pending_range = Some(range);
-        self.agent_queue_prompt.pending_quote = quote;
+        self.agent_queue_prompt.pending = pending;
         self.agent_queue_prompt.error = None;
         self.agent_queue_prompt.open = true;
         let input_focus = self.agent_queue_prompt.input.clone();
@@ -195,8 +206,7 @@ impl Reader {
     pub(super) fn cancel_queue_prompt(&mut self, cx: &mut Context<Self>) {
         if self.agent_queue_prompt.open {
             self.agent_queue_prompt.open = false;
-            self.agent_queue_prompt.pending_range = None;
-            self.agent_queue_prompt.pending_quote.clear();
+            self.agent_queue_prompt.pending.clear();
             self.agent_queue_prompt.error = None;
             cx.notify();
         }
@@ -215,25 +225,13 @@ impl Reader {
             cx.notify();
             return;
         }
-        let Some(range) = self.agent_queue_prompt.pending_range.clone() else {
-            self.cancel_queue_prompt(cx);
-            return;
-        };
-        let quote = self.agent_queue_prompt.pending_quote.clone();
-        match self
-            .pane
-            .agent_edit_queue
-            .push_anchor(range, quote, instruction)
-        {
-            Ok(_) => {
+        // Only the pending note's own text moves the selection.
+        let (path, source) = (self.selected_file().to_owned(), self.queue_source(cx));
+        let pending = &mut self.agent_queue_prompt.pending;
+        pending.note_text_changed(&path, &source);
+        match self.pane.agent_edit_queue.adopt(pending, &instruction) {
+            Ok(()) => {
                 self.pane.agent_edit_queue_open = true;
-                if let Some(editing) = self.pane.editing.as_ref().filter(|e| e.is_markdown()) {
-                    let text = editing.input().read(cx).value().to_string();
-                    self.pane.agent_edit_queue.snapshot_text(&text);
-                } else {
-                    let source = self.pane.note_source.clone();
-                    self.pane.agent_edit_queue.snapshot_text(&source);
-                }
                 self.cancel_queue_prompt(cx);
                 reader_toast::transient("Queued for agent", window, cx);
             }
@@ -270,7 +268,7 @@ impl Reader {
     }
 
     pub(super) fn send_agent_edit_batch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pane.agent_edit_queue.items.is_empty() {
+        if self.pane.agent_edit_queue.items.is_empty() || self.pane.agent_edit_queue.sending {
             return;
         }
         let path = self.selected_file().to_owned();
@@ -296,13 +294,18 @@ impl Reader {
             reader_toast::error("Save the note before sending the agent batch", window, cx);
             return;
         }
-        let disk = store
+        let queue = &self.pane.agent_edit_queue;
+        let packet = match store
             .read_exact_bytes_optional(&path)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let revision = bytes_revision(&disk);
-        let packet = self.pane.agent_edit_queue.build_batch(&path, &revision);
+            .map_err(|err| err.message)
+            .and_then(|disk| queue.checked_batch(&path, disk.as_deref()))
+        {
+            Ok(packet) => packet,
+            Err(err) => {
+                reader_toast::error(format!("Agent batch was not sent: {err}"), window, cx);
+                return;
+            }
+        };
 
         let mock = std::env::var_os("OKILUM_AGENT_EDIT_QUEUE_MOCK").is_some();
 
@@ -325,15 +328,33 @@ impl Reader {
             return;
         }
 
-        if let Some(state_dir) = state_dir {
-            if let Err(err) = write_batch_outbox(&state_dir, &packet) {
-                reader_toast::error(format!("Could not queue batch: {err}"), window, cx);
-                return;
-            }
-        }
-        self.pane.agent_edit_queue.clear();
-        self.pane.agent_edit_queue_open = false;
-        reader_toast::transient("Agent edit batch sent to T3", window, cx);
+        let pane = self.pane.id();
+        self.pane.agent_edit_queue.sending = true;
+        let vault = self.vault_root.clone();
+        let sent =
+            okilum_shell_project::reader_agent_batch::send(vault, state_dir, packet.clone(), cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = sent.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Some(surface) = this.surface_mut(pane) {
+                    surface.agent_edit_queue.sending = false;
+                    if result.is_ok() {
+                        surface.agent_edit_queue.delivered(&packet);
+                        surface.agent_edit_queue_open &= !surface.agent_edit_queue.items.is_empty();
+                    }
+                }
+                match result {
+                    Ok(_) => {
+                        reader_toast::transient("Agent batch sent to a T3 session", window, cx)
+                    }
+                    Err(err) => {
+                        reader_toast::error(format!("Agent batch was not sent: {err}"), window, cx)
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -348,6 +369,7 @@ impl Reader {
         let p = brand::palette(cx);
         let input = self.agent_queue_prompt.input.clone()?;
         let error = self.agent_queue_prompt.error.clone();
+        let pending = &self.agent_queue_prompt.pending;
         Some(
             v_flex()
                 .flex_none()
@@ -369,7 +391,7 @@ impl Reader {
                     div()
                         .text_sm()
                         .text_color(p.text_muted)
-                        .child(self.agent_queue_prompt.pending_quote.clone()),
+                        .children(pending.items.first().map(|item| item.quote.clone())),
                 )
                 .child(h_flex().w_full().child(div().flex_1().child(input.clone())))
                 .when_some(error, |col, err| {
@@ -439,6 +461,7 @@ impl Reader {
                                         .small()
                                         .outline()
                                         .label("Send batch")
+                                        .disabled(self.pane.agent_edit_queue.sending)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.send_agent_edit_batch(window, cx);
                                         })),
