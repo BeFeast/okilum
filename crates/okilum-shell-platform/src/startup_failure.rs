@@ -94,6 +94,7 @@ fn refusal(error: &anyhow::Error) -> &'static str {
 /// Run a minimal app with only this window, until it is closed. The caller
 /// holds no instance lock, so nothing here may read or write Okilum's state.
 pub fn show(error: &anyhow::Error) {
+    crate::first_window::refuse(refusal(error));
     let view = Refused {
         message: refusal(error),
         details: format!("{error:#}"),

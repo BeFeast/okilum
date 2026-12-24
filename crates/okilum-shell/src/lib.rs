@@ -952,6 +952,11 @@ fn set_startup_menus(cx: &mut App) {
 /// Entry point of the shipped `okilum` binary (`src/main.rs`).
 #[doc(hidden)]
 pub fn run() {
+    // The message of a launch that could not open its first window (#4009).
+    #[cfg(windows)]
+    if let Some(code) = okilum_shell_platform::first_window::message_entry() {
+        std::process::exit(code);
+    }
     // The GPU pipeline warm-up helper (#3563): compile, report, exit.
     #[cfg(target_os = "linux")]
     if let Some(code) = gpu_warmup::child_entry() {
@@ -1071,6 +1076,8 @@ pub fn run() {
         process_start,
         reader_diagnostics::start_details(),
     );
+    // A first window that cannot open ends this process with a message (#4009).
+    okilum_shell_platform::first_window::guard(Some(diagnostics.clone()));
     // A QA binary built with GPUI test-support behaves differently (#1043).
     diagnostics.event(
         "build_info",
@@ -1309,6 +1316,7 @@ pub fn run() {
             conflict_startup_messages,
         ));
         diagnostics.event("app_run_callback", serde_json::json!({}));
+        okilum_shell_platform::first_window::watch(cx);
         // GPUI must create its NSApplication subclass before Services uses it.
         #[cfg(target_os = "macos")]
         folder_service::install(service_open_tx);

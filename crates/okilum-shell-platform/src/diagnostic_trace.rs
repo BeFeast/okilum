@@ -167,6 +167,11 @@ impl Trace {
         }
     }
 
+    /// The file this trace writes to.
+    pub fn log_file(&self) -> Option<PathBuf> {
+        log_path(self.inner.state.as_deref()).ok()
+    }
+
     /// Milliseconds on the launch clock.
     pub fn elapsed_ms(&self) -> f64 {
         self.inner.start.elapsed().as_secs_f64() * 1000.
