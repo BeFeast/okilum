@@ -128,3 +128,10 @@ fn issue4244_a_missing_folder_is_named_in_the_visible_line(cx: &mut TestAppConte
     assert_eq!(line, "Can’t prepare this vault: the folder is missing");
     assert!(tooltip.contains("No such file or directory"), "{tooltip}");
 }
+
+#[gpui::test]
+fn issue4244_a_lost_network_folder_is_named_in_the_visible_line(cx: &mut TestAppContext) {
+    let away = std::io::Error::from(std::io::ErrorKind::HostUnreachable);
+    let (line, _) = failed_line(cx, |_| {}, Some(away));
+    assert_eq!(line, "Can’t prepare this vault: network folder offline");
+}

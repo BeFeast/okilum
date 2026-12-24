@@ -62,7 +62,7 @@ impl LoadFailure {
                 Action::OpenFile(_) => format!("{what}: the file is missing"),
                 _ => format!("{what}: the folder is missing"),
             },
-            Some(Cause::NetworkAway) => format!("{what}: the network folder is unavailable"),
+            Some(Cause::NetworkAway) => format!("{what}: network folder offline"),
             None => innermost(error).unwrap_or_else(|| what.into()),
         };
         Self {
@@ -175,12 +175,12 @@ mod tests {
             (
                 ErrorKind::HostUnreachable,
                 here.path(),
-                "the network folder is unavailable",
+                "network folder offline",
             ),
             (
                 ErrorKind::StaleNetworkFileHandle,
                 here.path(),
-                "the network folder is unavailable",
+                "network folder offline",
             ),
         ] {
             let error = chain(io::Error::from(kind));
