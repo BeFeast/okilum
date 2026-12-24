@@ -25,6 +25,11 @@ use crate::reader_view_query_ui::{render_document, Blocks, Expansion};
 /// Kit's bounce uses the same limit.
 const MOMENTUM_GAP: Duration = Duration::from_millis(250);
 
+/// Fingers that never pause look like momentum on Wayland, so what is left over
+/// also ends some time after the arrival. The fastest fling GPUI knows, 8000
+/// pixels per second, takes 3.3 s to stop at the rate of `UIScrollView`.
+const LONGEST_MOMENTUM: Duration = Duration::from_millis(3400);
+
 /// Tells scrolling that began on this document from what is left of a gesture
 /// made on the one before it (#4262).
 ///
@@ -35,26 +40,28 @@ const MOMENTUM_GAP: Duration = Duration::from_millis(250);
 #[derive(Default)]
 pub struct Scrolling {
     last: Option<Instant>,
-    left_over: bool,
+    /// When the document was shown, until a scroll begins on it.
+    arrived: Option<Instant>,
 }
 
 impl Scrolling {
     /// Another document is shown: the gesture under way was not made on it.
-    pub fn arrive(&mut self) {
-        self.left_over = true;
+    pub fn arrive(&mut self, now: Instant) {
+        self.arrived = Some(now);
     }
 
     /// Whether `event` belongs to a gesture from before the last arrival.
     pub fn left_over(&mut self, event: &ScrollEvent, now: Instant) -> bool {
-        let paused = self
-            .last
-            .is_none_or(|last| now.saturating_duration_since(last) >= MOMENTUM_GAP);
+        let since = |at: Option<Instant>, limit| {
+            at.is_none_or(|at| now.saturating_duration_since(at) >= limit)
+        };
+        let over = since(self.last, MOMENTUM_GAP) || since(self.arrived, LONGEST_MOMENTUM);
         let notched = matches!(event.delta, ScrollDelta::Lines(_));
-        if paused || notched || event.touch_phase == TouchPhase::Started {
-            self.left_over = false;
+        if over || notched || event.touch_phase == TouchPhase::Started {
+            self.arrived = None;
         }
         self.last = Some(now);
-        self.left_over
+        self.arrived.is_some()
     }
 }
 

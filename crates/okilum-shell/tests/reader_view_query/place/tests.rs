@@ -448,3 +448,27 @@ fn a_new_scroll_after_momentum_gives_up_the_place_of_back(cx: &mut TestAppContex
         assert_ne!(top(&reader, visual), Some(PLACES[1].0), "{name}: control");
     }
 }
+
+/// Wayland sends the same events for fingers that never pause as for momentum.
+#[gpui::test]
+fn scrolling_on_for_longer_than_momentum_gives_up_the_place_of_back(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    let (reader, visual) = go_back_during(temp.path(), Some(LAST), Some(5.), cx);
+    let scroll_for = |frames: usize, visual: &mut VisualTestContext| {
+        let mut place = Position::default();
+        for _ in 0..frames {
+            visual.executor().advance_clock(Duration::from_millis(30));
+            place = wheel(&reader, 5., visual);
+        }
+        let landing = reader.read_with(visual, |reader, _| reader.pending_landing());
+        (place, landing)
+    };
+    let (_, landing) = scroll_for(100, visual);
+    assert!(landing, "3 s: this can still be momentum");
+    let (place, landing) = scroll_for(20, visual);
+    assert!(!landing, "3.6 s: it cannot");
+    held(&reader, visual);
+    reader.update_visual(visual, |reader| reader.close_note_find());
+    assert_eq!(settled(&reader, visual).item, place.item);
+    assert_ne!(top(&reader, visual), Some(PLACES[1].0), "control");
+}
