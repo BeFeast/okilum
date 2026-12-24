@@ -72,9 +72,12 @@ pub(crate) fn parse_build(text: &str) -> Option<u64> {
     text.parse().ok()
 }
 pub(crate) fn committed_build(image: &Path) -> Option<u64> {
+    bound_build(&build_record(image), image)
+}
+/// The build in `record` if it is bound to `image`.
+pub(crate) fn bound_build(record: &Path, image: &Path) -> Option<u64> {
     let current = fs::symlink_metadata(image).ok()?;
-    let current_identity = identity(&current);
-    read_build_record(&build_record(image), &current_identity)
+    read_build_record(record, &identity(&current))
 }
 fn recorded_build(image: &Path) -> Option<u64> {
     let current = fs::symlink_metadata(image).ok()?;

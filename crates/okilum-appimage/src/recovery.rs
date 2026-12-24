@@ -853,7 +853,7 @@ fi
 # a selection the AppImage itself runs, which is right on either side.
 if test "$target_name" = Okilum.AppImage &&
     {{ test -z "$_cur_bound" || test -z "$_prev_build"; }}; then
-    rm -f -- "$parent/.unpacked-active" ||
+    drop_active_sh ||
         refuse_restore "Could not deselect the installed build before restore"
 fi
 mv -f -- "$best_stage/previous.AppImage" "$target"
@@ -867,7 +867,7 @@ elif test "$target_name" = Okilum.AppImage; then
     fi
 fi
 # The restored build may be older and bring a launcher that reads only this.
-restore_active_sh "$best_stage" || rm -f -- "$parent/.unpacked-active" || :
+restore_active_sh "$best_stage" || drop_active_sh || :
 if test ! -L "$best_stage/apply.log" && test -w "$best_stage"; then
     printf '%s\n' 'Explicitly restored previous AppImage' >> "$best_stage/apply.log" 2>/dev/null || :
 fi
@@ -1237,13 +1237,18 @@ fn finish_restore(target: &Path, parent: &Path, stage: &Path) {
     let tidied = (|| -> Result<()> {
         let synced = sync_restored(target, parent);
         checkpoint("record")?;
-        if let Some(old_build) = read_previous_build_number(stage) {
+        if let Some(old_build) = restored_build(target, stage) {
             let _ = crate::installation::restore_build_record(target, old_build);
         } else {
             let _ = crate::installation::promote_incoming_build(target);
         }
         checkpoint("active")?;
-        crate::unpacked::restore_unpacked_active_from_stage(target, stage)?;
+        if receipts_disagree(stage) && crate::installation::recorded_build_for(target).is_none() {
+            // The build is unknown, so no selection may name one.
+            crate::unpacked::remove_active(target)?;
+        } else {
+            crate::unpacked::restore_unpacked_active_from_stage(target, stage)?;
+        }
         synced?;
         checkpoint("state")?;
         remove_apply_state_for_stage(target, stage)
@@ -1441,8 +1446,20 @@ pub(crate) fn recover_interrupted_at_path(target: &Path) -> Result<()> {
     }
 }
 
-fn read_previous_build_number(stage: &Path) -> Option<u64> {
+/// The build of the restored `target`. If the receipts of `stage` name
+/// different builds, only a record bound to that very file counts.
+fn restored_build(target: &Path, stage: &Path) -> Option<u64> {
+    if receipts_disagree(stage) {
+        return crate::installation::bound_build(&stage.join("previous-build-record"), target);
+    }
     parse_receipt(stage, "previous-build").or_else(|| parse_receipt(stage, "previous-build-record"))
+}
+
+/// Both receipts of the previous build are well-formed and name different builds.
+pub(crate) fn receipts_disagree(stage: &Path) -> bool {
+    parse_receipt(stage, "previous-build")
+        .zip(parse_receipt(stage, "previous-build-record"))
+        .is_some_and(|(number, record)| number != record)
 }
 
 /// The build that a receipt of `stage` names: one number, or in

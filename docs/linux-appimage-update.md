@@ -164,6 +164,8 @@ A start decides from what is on disk and writes nothing for it:
 1. The build is the one named by the build record **bound to the installed
    file** (size, mtime, inode): `.appimage-build-incoming` or `.appimage-build`.
    `.unpacked-active` is not consulted, so a selection of another build is ignored.
+   A record is read whatever its mode and link count, if it is an own regular file:
+   size, mtime and inode already bind it to the installed file.
 2. Only when no record is bound (a home restored from a backup, an install
    without records) does `.unpacked-active` decide, as it always did.
 3. That build runs from `unpacked/<build>` if the tree is **proven complete**;
@@ -221,6 +223,8 @@ already selected the failed build. The start then takes the previous build from 
 stage and never runs the replaced one. The clean-up puts `.unpacked-active` right:
 a selection that is already right is left alone, a failed write changes nothing, and
 without a usable previous build only a selection of the replaced build is removed.
+If the two receipts of the previous build name different builds, only a record bound
+to the restored file counts; without one no build is known and the AppImage runs.
 
 A manual restore is also one rename. Before it, both files get a bound build
 record: the installed one too, because a copy from a backup has lost its own, and

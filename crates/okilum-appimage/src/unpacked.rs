@@ -411,7 +411,11 @@ pub(crate) fn selected_build(image: &Path, restored_from: Option<&Path>) -> Opti
     if image.file_name() != Some(std::ffi::OsStr::new("Okilum.AppImage")) {
         return None;
     }
-    crate::installation::recorded_build_for(image)
+    let recorded = crate::installation::recorded_build_for(image);
+    if recorded.is_none() && restored_from.is_some_and(crate::recovery::receipts_disagree) {
+        return None;
+    }
+    recorded
         .or_else(|| {
             read_previous_unpacked_build(restored_from?)
                 .filter(|build| tree_usable(image, *build, true))
@@ -550,7 +554,7 @@ select_build_sh() {
         :
     elif test -n "${known_build:-}"; then
         build=$known_build
-    elif test "$target_name" != Okilum.AppImage || ! read_active_build_sh ||
+    elif test -n "${unknown_build:-}" || test "$target_name" != Okilum.AppImage || ! read_active_build_sh ||
         test "$build" = "${replaced_build:-}"; then
         build=
     fi
@@ -702,7 +706,7 @@ publish_unpacked_build_sh() {
         sync -- "$_aub_stage/unpacked-tree" || return 1
     # An old selection of this build must not vouch for the new files.
     if read_active_build_sh && test "$build" = "$_aub_build"; then
-        rm -f -- "$parent/.unpacked-active" || return 1
+        drop_active_sh || return 1
     fi
     mkdir -p "$parent/unpacked" || return 1
     if test -e "$_aub_dest"; then
@@ -740,6 +744,11 @@ unpack_target_into_stage_sh() {
     ) || return 1
     test -x "$_uts_stage/unpacked-next/usr/bin/okilum"
 }
+# A file that is not ours alone stays: no start reads it.
+drop_active_sh() {
+    is_owned_regular_0600 "$parent/.unpacked-active" || return 0
+    rm -f -- "$parent/.unpacked-active"
+}
 # A selection that already names $1 is left alone, so a full disk cannot lose it.
 write_active_sh() {
     if read_active_build_sh && test "$build" = "$1"; then return 0; fi
@@ -763,7 +772,7 @@ commit_active_sh() {
     test "$target_name" = Okilum.AppImage && test -n "$stage_build" || return 0
     known_build=$stage_build
     if unpacked_ready_sh "$stage_build" && write_active_sh "$stage_build"; then return 0; fi
-    rm -f -- "$parent/.unpacked-active" || :
+    drop_active_sh || :
 }
 # The build of stage $1 has been, or is about to be, replaced by the previous
 # one. Fails if the selection could not be changed; select_build_sh gets the
@@ -783,8 +792,13 @@ restore_active_sh() {
     known_build=
     read_active_build_sh || return 0
     test -z "$replaced_build" || test "$build" = "$replaced_build" || return 0
-    rm -f -- "$parent/.unpacked-active" || return 1
+    drop_active_sh || return 1
     sync -- "$parent" || :
+}
+receipts_disagree_sh() {
+    _rd_number=$(receipt_build_sh "$1" previous-build) &&
+        _rd_record=$(receipt_build_sh "$1" previous-build-record) &&
+        test "$_rd_number" != "$_rd_record"
 }
 # Tidy up once the previous image is back at $target. Which build starts does
 # not depend on it, so a failure never stops the start: it keeps the apply
@@ -792,8 +806,22 @@ restore_active_sh() {
 finish_restore_sh() {
     _fr_failed=
     sync -- "$target" "$parent" || _fr_failed=1
-    restore_previous_build_record_sh "$1" "$target" || :
-    restore_active_sh "$1" || _fr_failed=1
+    # Two well-formed receipts can name different builds. Then only a record
+    # bound to the restored file counts; without one the build is unknown, and
+    # the AppImage itself starts. The Rust twin is `restored_build`.
+    unknown_build=
+    if receipts_disagree_sh "$1" &&
+        ! record_build_sh "$1/previous-build-record" "$(file_identity_sh "$target")"; then
+        clear_incoming_build_record_sh "$target"
+        bound_build_sh || unknown_build=1
+    else
+        restore_previous_build_record_sh "$1" "$target" || :
+    fi
+    if test -n "$unknown_build"; then
+        drop_active_sh || _fr_failed=1
+    else
+        restore_active_sh "$1" || _fr_failed=1
+    fi
     if test -z "$_fr_failed" && rm -f -- "$state"; then
         sync -- "$parent" || :
         return 0

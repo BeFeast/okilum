@@ -1086,6 +1086,68 @@ fn an_automatic_rollback_ignores_a_malformed_previous_build() {
     }
 }
 
+/// Two well-formed receipts name different builds. The record counts if it is
+/// bound to the restored file; a record that the installation already has stays;
+/// without either no build is known and the AppImage itself starts.
+#[test]
+fn an_automatic_rollback_with_contradictory_receipts_starts_the_restored_build() {
+    for how in [How::Rust, How::Launcher] {
+        for case in ["bound receipt", "bound installation", "nothing bound"] {
+            for active in [OLD, NEW] {
+                let context = format!("{how:?}, {case}, active {active}");
+                let install = Install::new(RECORDED);
+                let stage = install.swapped(active);
+                copy(&format!("tree-{NEW}/.okilum-tree"), &install.tree(NEW));
+                fs::write(stage.join("previous-build"), "124").unwrap();
+                if case != "bound receipt" {
+                    fs::write(stage.join("previous-build-record"), "123 1 2 3 4").unwrap();
+                }
+                if case == "nothing bound" {
+                    fs::remove_file(install.data(".appimage-build")).unwrap();
+                }
+                let ran = install.start(how, &[], &NONE).unwrap();
+                assert_eq!(install.installed(), OLD, "{context}");
+                let recorded = crate::installation::recorded_build_for(&install.image);
+                if case == "nothing bound" {
+                    assert_eq!(ran, ["image-123"], "{context}");
+                    assert_eq!((recorded, install.active()), (None, None), "{context}");
+                } else {
+                    assert_eq!(ran, ["unpacked-123"], "{context}");
+                    assert_eq!(recorded, Some(OLD), "{context}");
+                }
+                assert!(!install.state().exists(), "{context}");
+                if case != "nothing bound" {
+                    install.assert_starts(OLD, &NONE, &context);
+                    continue;
+                }
+                for _ in 0..2 {
+                    let ran = install.start(How::Launcher, &[], &NONE).unwrap();
+                    assert_eq!(ran, ["image-123"], "{context}");
+                }
+            }
+        }
+    }
+}
+
+/// The launcher removes a selection only if it is ours alone. Any other file
+/// stays, and no start reads it.
+#[test]
+fn a_launcher_restore_leaves_a_selection_that_is_not_ours_alone() {
+    for mode in [0o600, 0o644] {
+        let install = Install::new(UNRECORDED);
+        let stage = install.updated();
+        // The previous build is unknown, so the restore has to deselect.
+        fs::remove_file(stage.join("previous-unpacked-build")).unwrap();
+        let active = install.data(".unpacked-active");
+        fs::set_permissions(&active, fs::Permissions::from_mode(mode)).unwrap();
+        for args in [&[RESTORE_FLAG][..], &[]] {
+            let ran = install.start(How::Launcher, args, &NONE).unwrap();
+            assert_eq!(ran, ["image-123"], "{mode:o}, {args:?}");
+            assert_eq!(active.exists(), mode != 0o600, "{mode:o}, {args:?}");
+        }
+    }
+}
+
 /// What one side ignores cannot refuse the restore on the other.
 #[test]
 fn a_manual_restore_ignores_the_same_receipts_in_shell_and_rust() {
