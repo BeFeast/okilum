@@ -122,7 +122,12 @@ fn archive_candidates(
     days: u32,
     cx: &mut App,
 ) {
+    // Which drafts were open at quit is not known yet (#4240): archive none.
+    let Some(unrestored) = reader_open_windows::unrestored_paths(cx) else {
+        return;
+    };
     let mut open = open_paths(cx);
+    open.extend(unrestored);
     open.extend(startup.iter().cloned());
     open.extend(reader_open::opening_draft_paths(cx));
     let open: HashSet<_> = open
@@ -143,16 +148,6 @@ fn archive_candidates(
     if moved {
         refresh(cx);
     }
-}
-
-/// The recorded windows' folders and notes, whose drafts stay.
-fn recorded_paths(session: &Path) -> Result<Vec<PathBuf>, reader_open_windows::Unknown> {
-    let windows = reader_open_windows::read_recorded_windows(session)?;
-    Ok(windows
-        .into_iter()
-        .flat_map(|((root, note), _)| [note.map(|note| root.join(note)), Some(root)])
-        .flatten()
-        .collect())
 }
 
 pub(crate) fn install(opts: &Opts, cx: &mut App) {
@@ -193,7 +188,6 @@ pub(crate) fn install(opts: &Opts, cx: &mut App) {
             startup.push(path.into());
         }
     }
-    let mut unread = false;
     // Capture the saved window set before the first restored window can
     // publish a smaller set while the other windows are still opening.
     if opts.open_path.is_none()
@@ -203,13 +197,15 @@ pub(crate) fn install(opts: &Opts, cx: &mut App) {
         && opts.brain_endpoint.is_none()
         && !opts.managed_workspace
     {
-        match recorded_paths(&session) {
-            Ok(paths) => startup.extend(paths),
-            Err(unknown) => {
-                reader_open_windows::hold(&unknown, cx);
-                // Invalid contents will never say which drafts were open.
-                unread = matches!(unknown, reader_open_windows::Unknown::Unreadable(_));
+        match reader_open_windows::read_recorded_windows(&session) {
+            Ok(windows) => {
+                startup.extend(
+                    windows
+                        .iter()
+                        .flat_map(|(w, _)| reader_open_windows::paths(w)),
+                );
             }
+            Err(unknown) => reader_open_windows::hold(&unknown, cx),
         }
     }
     cx.spawn(async move |cx| {
@@ -222,23 +218,15 @@ pub(crate) fn install(opts: &Opts, cx: &mut App) {
                 let now = reader_sidebar::now();
                 let scan = executor.spawn(async move {
                     let session = session.canonicalize().ok()?;
-                    // Which drafts were open is not known yet: archive none
-                    // (#4240). The list still holds them when it is readable.
-                    let recorded = match unread {
-                        true => recorded_paths(&session).ok()?,
-                        false => Vec::new(),
-                    };
                     let candidates = files(&drafts_directory(&session))
                         .filter(|file| {
                             Target::verify_in(&session, file, DIRECTORY)
                                 .is_ok_and(|target| eligible(&target, now, days).unwrap_or(false))
                         })
                         .collect::<Vec<_>>();
-                    Some((session, candidates, recorded))
+                    Some((session, candidates))
                 });
-                if let Some((session, candidates, recorded)) = scan.await {
-                    startup.extend(recorded);
-                    unread = false;
+                if let Some((session, candidates)) = scan.await {
                     cx.update(|cx| {
                         if reader_ui_state::draft_archive_days(cx) != Some(days) {
                             return;
@@ -321,11 +309,15 @@ mod tests {
 
         fs::remove_dir(&list).unwrap();
         fs::rename(&kept, &list).unwrap();
-        // A save in between keeps the draft in the list.
-        cx.update(reader_open_windows::quit);
-        cx.executor().advance_clock(Duration::from_secs(DAY + 1));
-        cx.run_until_parked();
-        assert!(open.is_file(), "the list says it was open");
+        cx.update(reader_open_windows::record_soon);
+        // Its window was never reopened, so no later pass takes it either.
+        for _ in 0..3 {
+            cx.executor().advance_clock(Duration::from_secs(DAY + 1));
+            cx.run_until_parked();
+            assert!(open.is_file(), "the list says it was open");
+        }
+        let saved = reader_open_windows::read_recorded_windows(&session).unwrap();
+        assert_eq!(saved.len(), 1, "it is still in the list");
         assert!(!closed.exists(), "positive control: archiving goes on");
         assert!(archived(&session, &closed).is_file());
     }

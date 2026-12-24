@@ -31,6 +31,19 @@ pub fn install_open_windows(state: PathBuf, cx: &mut App) {
     crate::reader_open_windows::install(state, cx);
 }
 
+/// Opens `note` in the Reader of `window`, as a link or the sidebar does.
+pub fn navigate(window: AnyWindowHandle, note: &str, cx: &mut App) {
+    let reader = reader_open::readers(cx)
+        .into_iter()
+        .find(|reader| reader.read(cx).reader_window == window)
+        .expect("a Reader window");
+    window
+        .update(cx, |_, window, cx| {
+            reader.update(cx, |reader, cx| reader.open_note(note, None, window, cx))
+        })
+        .unwrap();
+}
+
 pub fn quit_open_windows(cx: &mut App) {
     crate::reader_open_windows::quit(cx);
 }

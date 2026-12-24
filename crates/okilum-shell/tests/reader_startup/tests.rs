@@ -1199,6 +1199,180 @@ fn issue4240_a_failed_first_read_does_not_lose_the_saved_windows(cx: &mut TestAp
     }
 }
 
+/// Two saved windows of one folder, on A.md and B.md; the fallback opens A.md.
+struct Issue4240 {
+    _fixture: tempfile::TempDir,
+    state: PathBuf,
+    root: PathBuf,
+}
+
+impl Issue4240 {
+    fn new(single: bool) -> Self {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let (state, root) = (base.join("state"), base.join("vault"));
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        for note in ["A.md", "B.md", "C.md", "D.md"] {
+            std::fs::write(root.join(note), format!("# {note}\n")).unwrap();
+        }
+        ReadingHistory::record_document_mode(&state, &root, "A.md", single).unwrap();
+        std::fs::write(
+            state.join("open-windows.json"),
+            serde_json::json!({"version": 1, "roots": [&root, &root],
+                "notes": ["A.md", "B.md"], "single_file": [single, single]})
+            .to_string(),
+        )
+        .unwrap();
+        Self {
+            _fixture: fixture,
+            state,
+            root,
+        }
+    }
+
+    fn list(&self) -> PathBuf {
+        self.state.join("open-windows.json")
+    }
+
+    fn saved(&self) -> Vec<String> {
+        let list: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(self.list()).unwrap()).unwrap();
+        let mut notes: Vec<String> = serde_json::from_value(list["notes"].clone()).unwrap();
+        notes.sort();
+        notes
+    }
+
+    fn shown(&self, cx: &mut TestAppContext) -> Vec<String> {
+        let readers = cx.update(|cx| harness::reader_snapshots(cx));
+        let mut notes: Vec<_> = readers.into_iter().map(|r| r.current_rel).collect();
+        notes.sort();
+        notes
+    }
+
+    /// Start while the list cannot be read; then it can be again.
+    fn failed_start(&self, cx: &mut TestAppContext) {
+        let kept = self.state.join("kept.json");
+        std::fs::rename(self.list(), &kept).unwrap();
+        std::fs::create_dir(self.list()).unwrap();
+        issue4240_start(&self.state, cx);
+        assert_eq!(self.shown(cx).len(), 1, "control: only the last window");
+        std::fs::remove_dir(self.list()).unwrap();
+        std::fs::rename(&kept, self.list()).unwrap();
+    }
+
+    fn navigate(&self, note: &str, cx: &mut TestAppContext) {
+        let window = cx.update(|cx| cx.windows()[0]);
+        cx.update(|cx| harness::navigate(window, note, cx));
+        issue4240_settle(cx);
+        assert_eq!(self.shown(cx), [note], "control: the window moved on");
+    }
+
+    fn focus(&self, cx: &mut TestAppContext) {
+        let window = cx.update(|cx| cx.windows()[0]);
+        VisualTestContext::from_window(window, cx).deactivate_window();
+        cx.update(|cx| window.update(cx, |_, window, _| window.activate_window()))
+            .unwrap();
+        issue4240_settle(cx);
+    }
+
+    /// The process ends, leaving the list as it is on disk now.
+    fn end(&self, cx: &mut TestAppContext) {
+        let list = std::fs::read(self.list()).unwrap();
+        cx.update(harness::quit_open_windows);
+        cx.update(|cx| {
+            for window in cx.windows() {
+                let _ = window.update(cx, |_, window, _| window.remove_window());
+            }
+        });
+        issue4240_settle(cx);
+        std::fs::write(self.list(), list).unwrap();
+    }
+}
+
+fn issue4240_navigation_keeps_the_other_window(single: bool, cx: &mut TestAppContext) {
+    let session = Issue4240::new(single);
+    session.failed_start(cx);
+    session.focus(cx);
+    assert_eq!(session.saved(), ["A.md", "B.md"], "the first save");
+    session.navigate("C.md", cx);
+    cx.update(harness::quit_open_windows);
+    assert_eq!(session.saved(), ["B.md", "C.md"]);
+    session.end(cx);
+    issue4240_start(&session.state, cx);
+    assert_eq!(session.shown(cx), ["B.md", "C.md"], "the next start");
+}
+
+/// The window that opened moves to another note after the list was recovered.
+#[gpui::test]
+fn issue4240_navigation_keeps_the_other_vault_window(cx: &mut TestAppContext) {
+    issue4240_navigation_keeps_the_other_window(false, cx);
+}
+
+#[gpui::test]
+fn issue4240_navigation_keeps_the_other_single_file_window(cx: &mut TestAppContext) {
+    issue4240_navigation_keeps_the_other_window(true, cx);
+}
+
+/// The window moves on before the list can be read, in two starts in a row.
+#[gpui::test]
+fn issue4240_failed_starts_in_a_row_do_not_multiply_windows(cx: &mut TestAppContext) {
+    for single in [false, true] {
+        let session = Issue4240::new(single);
+        for note in ["C.md", "D.md"] {
+            let kept = session.state.join("kept.json");
+            std::fs::rename(session.list(), &kept).unwrap();
+            std::fs::create_dir(session.list()).unwrap();
+            issue4240_start(&session.state, cx);
+            session.navigate(note, cx);
+            std::fs::remove_dir(session.list()).unwrap();
+            std::fs::rename(&kept, session.list()).unwrap();
+            cx.update(harness::quit_open_windows);
+            assert_eq!(session.saved(), ["B.md", note], "single-file: {single}");
+            session.end(cx);
+        }
+    }
+}
+
+/// A list on a slow or absent disk is not read at every focus change: the next
+/// attempt waits, and still comes without another event.
+#[gpui::test]
+fn issue4240_an_unreadable_list_is_read_again_only_after_a_pause(cx: &mut TestAppContext) {
+    let session = Issue4240::new(false);
+    session.failed_start(cx);
+    let before = std::fs::read(session.list()).unwrap();
+    let window = cx.update(|cx| cx.windows()[0]);
+    for _ in 0..3 {
+        VisualTestContext::from_window(window, cx).deactivate_window();
+        cx.update(|cx| window.update(cx, |_, window, _| window.activate_window()))
+            .unwrap();
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+    }
+    let read = || std::fs::read(session.list()).unwrap();
+    assert_eq!(read(), before, "no attempt within the pause");
+    issue4240_settle(cx);
+    assert_ne!(read(), before, "then it is read and saved");
+    assert_eq!(session.saved(), ["A.md", "B.md"]);
+}
+
+/// No quit: what the first save left is what the next start restores.
+#[gpui::test]
+fn issue4240_a_crash_after_the_first_save_keeps_the_other_window(cx: &mut TestAppContext) {
+    let session = Issue4240::new(false);
+    session.failed_start(cx);
+    session.focus(cx);
+    assert_eq!(session.saved(), ["A.md", "B.md"], "the first save");
+    session.navigate("C.md", cx);
+    session.focus(cx);
+    assert_eq!(session.saved(), ["B.md", "C.md"], "saved without a quit");
+    session.end(cx);
+    issue4240_start(&session.state, cx);
+    assert_eq!(session.shown(cx), ["B.md", "C.md"]);
+}
+
 /// The list stays unreadable to the end: it is not replaced at all.
 #[cfg(unix)]
 #[gpui::test]

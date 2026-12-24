@@ -136,11 +136,14 @@ pub fn read_recorded_windows(directory: &Path) -> Result<Vec<(Window, bool)>, Un
         .collect())
 }
 
-/// The list a session that started without it must keep, read again before its
-/// first save. An error means that nothing may be saved yet. Invalid contents
-/// are moved aside, so a newer build or a person can still use them.
-pub fn recover_recorded_windows(directory: &Path) -> anyhow::Result<Vec<(Window, bool)>> {
-    match read_recorded_windows(directory) {
+/// The list that a session which started without it must keep, from a later
+/// `read`. An error means that nothing may be saved yet. Invalid contents are
+/// moved aside, so a newer build or a person can still use them.
+pub fn keep_recorded_windows(
+    directory: &Path,
+    read: Result<Vec<(Window, bool)>, Unknown>,
+) -> anyhow::Result<Vec<(Window, bool)>> {
+    match read {
         Ok(windows) => Ok(windows),
         Err(Unknown::Invalid) => {
             let name = format!("open-windows.invalid-{}.json", uuid::Uuid::new_v4());
@@ -154,30 +157,6 @@ pub fn recover_recorded_windows(directory: &Path) -> anyhow::Result<Vec<(Window,
         }
         Err(unknown) => Err(anyhow::anyhow!("{unknown}")),
     }
-}
-
-/// `open` with the windows of `saved` that this session never restored in front
-/// of it. An open window stands for one saved window of its vault and mode: the
-/// one with its note, else the last one.
-pub fn with_unrestored(
-    saved: &[(Window, bool)],
-    open: &(Vec<Window>, Vec<bool>),
-) -> (Vec<Window>, Vec<bool>) {
-    let mut rest = saved.to_vec();
-    let mut moved_on = Vec::new();
-    for (window, mode) in open.0.iter().zip(&open.1) {
-        match rest.iter().position(|(w, m)| w == window && m == mode) {
-            Some(same) => drop(rest.remove(same)),
-            None => moved_on.push((&window.0, mode)),
-        }
-    }
-    for (root, mode) in moved_on {
-        if let Some(same) = rest.iter().rposition(|((r, _), m)| r == root && m == mode) {
-            rest.remove(same);
-        }
-    }
-    let open = open.0.iter().cloned().zip(open.1.iter().copied());
-    rest.into_iter().chain(open).unzip()
 }
 
 #[cfg(test)]
@@ -247,19 +226,23 @@ mod tests {
         assert!(fixture.path().join(FILE).exists());
     }
 
+    fn keep(directory: &Path) -> anyhow::Result<Vec<(Window, bool)>> {
+        keep_recorded_windows(directory, read_recorded_windows(directory))
+    }
+
     #[test]
     fn a_missing_list_is_empty_and_an_unreadable_one_is_unknown() {
         let fixture = tempfile::tempdir().unwrap();
         let file = fixture.path().join(FILE);
         assert!(read_recorded_windows(fixture.path()).unwrap().is_empty());
-        assert!(recover_recorded_windows(fixture.path()).unwrap().is_empty());
+        assert!(keep(fixture.path()).unwrap().is_empty());
         // A folder in its place cannot be read as a file by any user.
         std::fs::create_dir(&file).unwrap();
         assert!(matches!(
             read_session_windows(fixture.path()),
             Err(Unknown::Unreadable(_))
         ));
-        assert!(recover_recorded_windows(fixture.path()).is_err());
+        assert!(keep(fixture.path()).is_err());
         assert!(file.is_dir(), "an unreadable list stays where it is");
     }
 
@@ -272,7 +255,7 @@ mod tests {
                 read_recorded_windows(fixture.path()),
                 Err(Unknown::Invalid)
             ));
-            assert!(recover_recorded_windows(fixture.path()).unwrap().is_empty());
+            assert!(keep(fixture.path()).unwrap().is_empty());
             write(fixture.path(), &[(PathBuf::from("/b"), None)]).unwrap();
             assert_eq!(load(fixture.path()), [PathBuf::from("/b")]);
             let kept: Vec<_> = std::fs::read_dir(fixture.path())
@@ -283,38 +266,6 @@ mod tests {
             assert_eq!(kept.len(), 1, "{kept:?}");
             assert_eq!(std::fs::read(&kept[0]).unwrap(), contents);
         }
-    }
-
-    #[test]
-    fn open_windows_replace_only_their_own_saved_ones() {
-        let window = |root: &str, note: &str| (PathBuf::from(root), Some(note.to_owned()));
-        let saved = [
-            (window("/a", "one.md"), false),
-            (window("/a", "two.md"), false),
-            (window("/b", "b.md"), false),
-            (window("/b", "b.md"), true),
-        ];
-        let merged = |open: Vec<Window>| {
-            let modes = vec![false; open.len()];
-            let (windows, modes) = with_unrestored(&saved, &(open, modes));
-            windows.into_iter().zip(modes).collect::<Vec<_>>()
-        };
-        assert_eq!(merged(vec![]), saved);
-        assert_eq!(
-            merged(vec![window("/a", "one.md")]),
-            [&saved[1], &saved[2], &saved[3], &saved[0]].map(Clone::clone),
-            "the window with the same note is the one that is open"
-        );
-        assert_eq!(
-            merged(vec![window("/a", "new.md"), window("/a", "two.md")]),
-            [
-                saved[2].clone(),
-                saved[3].clone(),
-                (window("/a", "new.md"), false),
-                saved[1].clone()
-            ]
-        );
-        assert_eq!(merged(vec![window("/c", "c.md")]).len(), 5);
     }
 
     #[test]
