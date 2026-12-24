@@ -1,17 +1,18 @@
 //! One desktop Reader process per application state directory. The lock is OS
 //! owned (a crash releases it); the authenticated loopback endpoint only carries
 //! open intents. Canonical path selection remains in `reader_open`.
+use anyhow::Context as _;
 use okilum_shell_kit::storage_failure;
 use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Endpoint {
-    /// Older launches send their request here without a check, so newer owners
-    /// give them no port. Descriptors of older owners have only this one.
+    /// The protocol of versions before the greeting: the launch speaks first.
+    /// Descriptors of those owners have only this port.
     pub port: u16,
     /// The owner greets every connection to this port first; see `greeting`.
     #[serde(default)]
@@ -87,7 +88,11 @@ impl StartupReservation {
     pub fn reserve(directory: PathBuf) -> anyhow::Result<Self> {
         let lock = open_lock(&directory)?;
         let lock = match lock.try_lock() {
-            Ok(()) => Some(lock),
+            Ok(()) => {
+                // Repeated, with its result, once this becomes the owner.
+                let _ = mark(&lock, &directory);
+                Some(lock)
+            }
             Err(std::fs::TryLockError::WouldBlock) => None,
             Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
         };
@@ -125,6 +130,42 @@ fn publish_endpoint(directory: &Path, descriptor: &[u8]) -> anyhow::Result<()> {
     file.write_all(descriptor)?;
     file.persist(directory.join(DESCRIPTOR))?;
     Ok(())
+}
+
+/// Tell later launches that a descriptor without a greeting, if one is still
+/// here, is not this holder's: date the lock file after it. That needs no space.
+/// Owners of older versions never change the lock file and write their descriptor
+/// after taking the lock, so theirs is never the older of the two.
+fn mark(lock: &std::fs::File, directory: &Path) -> std::io::Result<()> {
+    let left = std::fs::metadata(directory.join(DESCRIPTOR))
+        .and_then(|metadata| metadata.modified())
+        .ok();
+    // Whatever the clock says, and at the coarsest file times (FAT, 2 s).
+    let after = left.and_then(|left| left.checked_add(Duration::from_secs(2)));
+    let now = SystemTime::now();
+    lock.set_modified(after.map_or(now, |after| after.max(now)))?;
+    if left >= Some(lock.metadata()?.modified()?) {
+        return Err(std::io::Error::other("The file system keeps no lock time"));
+    }
+    Ok(())
+}
+
+/// The endpoint of the process that holds the lock now. A newer owner proves
+/// itself with its greeting; an older one is recognised by [`mark`]'s absence.
+fn described(directory: &Path) -> anyhow::Result<Endpoint> {
+    let mut file = std::fs::File::open(directory.join(DESCRIPTOR))?;
+    let written = file.metadata()?.modified()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let endpoint: Endpoint = serde_json::from_slice(&bytes)?;
+    if endpoint.greeting_port == 0 {
+        let marked = std::fs::metadata(directory.join("reader-instance.lock"))?.modified()?;
+        anyhow::ensure!(
+            written >= marked,
+            "The endpoint does not belong to the running Reader"
+        );
+    }
+    Ok(endpoint)
 }
 
 #[derive(Default)]
@@ -180,18 +221,22 @@ fn greeting(nonce: &str) -> String {
 fn own(
     directory: PathBuf,
     lock: std::fs::File,
+    mark: impl FnOnce(&std::fs::File, &Path) -> std::io::Result<()>,
     publish: impl Fn(&Path, &[u8]) -> anyhow::Result<()> + Send + 'static,
-    spawn_listener: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    spawn_listener: impl Fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
 ) -> anyhow::Result<Instance> {
+    let marked = mark(&lock, &directory);
     let mut owner = Ownership {
         stop: Arc::default(),
         retry: None,
         _lock: lock,
     };
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let local = (std::net::Ipv4Addr::LOCALHOST, 0);
+    let older = TcpListener::bind(local)?;
+    let greeting = TcpListener::bind(local)?;
     let endpoint = Endpoint {
-        port: 0,
-        greeting_port: listener.local_addr()?.port(),
+        port: older.local_addr()?.port(),
+        greeting_port: greeting.local_addr()?.port(),
         pid: std::process::id(),
         nonce: uuid::Uuid::new_v4().to_string(),
     };
@@ -201,8 +246,13 @@ fn own(
         diagnostic_error!("Cannot publish the Reader endpoint: {error:#}");
         // The one left by an earlier owner names a port and a process that may
         // belong to anyone now. Removal needs no space; should it fail too, the
-        // missing greeting still stops a later launch.
-        let _ = std::fs::remove_file(directory.join(DESCRIPTOR));
+        // missing greeting or the mark still stops a later launch.
+        match std::fs::remove_file(directory.join(DESCRIPTOR)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                marked.context("Cannot withdraw the endpoint of an earlier Reader")?;
+            }
+            _ => {}
+        }
         let stop = owner.stop.clone();
         let retry = move || {
             while !stop.wait(ENDPOINT_RETRY) {
@@ -219,14 +269,21 @@ fn own(
         );
     }
     let (send, receive) = async_channel::unbounded();
-    let stop = owner.stop.clone();
-    spawn_listener(Box::new(move || listen(listener, endpoint, send, &stop)))?;
+    // A launch of an older version waits for no greeting, so it has its own port.
+    for (listener, greets) in [(greeting, true), (older, false)] {
+        let (nonce, send) = (endpoint.nonce.clone(), send.clone());
+        let stop = owner.stop.clone();
+        spawn_listener(Box::new(move || {
+            listen(listener, &nonce, greets, send, &stop)
+        }))?;
+    }
     Ok(Instance::Primary(owner, receive))
 }
 
 fn listen(
     listener: TcpListener,
-    endpoint: Endpoint,
+    nonce: &str,
+    greets: bool,
     send: async_channel::Sender<Request>,
     stop: &Stop,
 ) {
@@ -240,10 +297,7 @@ fn listen(
         }
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-        if stream
-            .write_all(greeting(&endpoint.nonce).as_bytes())
-            .is_err()
-        {
+        if greets && stream.write_all(greeting(nonce).as_bytes()).is_err() {
             continue;
         }
         let mut line = String::new();
@@ -256,7 +310,7 @@ fn listen(
         let Ok(request) = serde_json::from_str::<Request>(&line) else {
             continue;
         };
-        if request.nonce != endpoint.nonce {
+        if request.nonce != nonce {
             continue;
         }
         // Held until acknowledged: the lock is not released in between.
@@ -307,7 +361,7 @@ pub fn connect_reserved(
         lock.try_lock()
     };
     match ownership {
-        Ok(()) => own(directory, lock, publish_endpoint, |listen| {
+        Ok(()) => own(directory, lock, mark, publish_endpoint, |listen| {
             std::thread::Builder::new()
                 .name("reader-open-intents".into())
                 .spawn(listen)
@@ -322,30 +376,31 @@ pub fn connect_reserved(
             let started = Instant::now();
             for _ in 0..20 {
                 let result = (|| -> anyhow::Result<()> {
-                    let endpoint: Endpoint =
-                        serde_json::from_slice(&std::fs::read(directory.join(DESCRIPTOR))?)?;
-                    anyhow::ensure!(
-                        endpoint.greeting_port != 0,
-                        "The running Reader is an older version"
-                    );
+                    let endpoint = described(&directory)?;
+                    let greets = endpoint.greeting_port != 0;
+                    let port = if greets {
+                        endpoint.greeting_port
+                    } else {
+                        endpoint.port
+                    };
                     let mut stream = TcpStream::connect_timeout(
-                        &std::net::SocketAddr::from((
-                            std::net::Ipv4Addr::LOCALHOST,
-                            endpoint.greeting_port,
-                        )),
+                        &std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
                         Duration::from_millis(250),
                     )?;
                     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
                     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
                     // An earlier owner's port can belong to any program now.
-                    // Send nothing before this peer has proved itself.
-                    let expected = greeting(&endpoint.nonce);
-                    let mut greeted = vec![0; expected.len()];
-                    stream.read_exact(&mut greeted)?;
-                    anyhow::ensure!(
-                        greeted == expected.as_bytes(),
-                        "The endpoint does not belong to the running Reader"
-                    );
+                    // Send nothing before this peer is known to be the owner.
+                    let proved = if greets {
+                        let expected = greeting(&endpoint.nonce);
+                        let mut greeted = vec![0; expected.len()];
+                        stream.read_exact(&mut greeted)?;
+                        greeted == expected.as_bytes()
+                    } else {
+                        // A successor may have taken the lock since.
+                        described(&directory)?.nonce == endpoint.nonce
+                    };
+                    anyhow::ensure!(proved, "The endpoint does not belong to the running Reader");
                     #[cfg(windows)]
                     unsafe {
                         windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
@@ -429,6 +484,13 @@ mod tests {
 
     impl Foreign {
         fn start(state: &Path) -> Self {
+            Self::with_descriptor(
+                state,
+                |port| serde_json::json!({ "port": port, "greeting_port": port }),
+            )
+        }
+
+        fn with_descriptor(state: &Path, ports: impl Fn(u16) -> serde_json::Value) -> Self {
             let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
             let port = listener.local_addr().unwrap().port();
             let heard = Arc::<Mutex<(usize, Vec<u8>)>>::default();
@@ -447,10 +509,9 @@ mod tests {
                 }
             });
             let foreign = Self { port, heard };
-            // Valid for launches of every version.
-            let stale = serde_json::json!({
-                "port": port, "greeting_port": port, "pid": 1, "nonce": "earlier"
-            });
+            let mut stale = ports(port);
+            stale["pid"] = 1.into();
+            stale["nonce"] = "earlier".into();
             std::fs::create_dir_all(state).unwrap();
             std::fs::write(state.join("reader-instance.json"), stale.to_string()).unwrap();
             foreign
@@ -520,6 +581,142 @@ mod tests {
         foreign.assert_heard_nothing_but_can_hear();
     }
 
+    /// The same for a descriptor of a version that knew no greeting.
+    #[cfg(unix)]
+    #[test]
+    fn an_older_descriptor_left_under_a_newer_owner_gets_no_request() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        drop(held_lock(&state));
+        let foreign = Foreign::with_descriptor(&state, |port| serde_json::json!({ "port": port }));
+        assert!(described(&state).is_ok(), "control: valid while unmarked");
+        let mode = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&state, mode(0o555)).unwrap();
+        let primary = connect_reserved(state.clone(), intent(), None);
+        let second = connect_reserved(state.clone(), intent(), None);
+        std::fs::set_permissions(&state, mode(0o755)).unwrap();
+        assert!(matches!(primary, Ok(Instance::Primary(..))));
+        assert!(
+            state.join(DESCRIPTOR).exists(),
+            "control: it could not be removed"
+        );
+        assert!(second.is_err());
+        foreign.assert_heard_nothing_but_can_hear();
+    }
+
+    /// The reservation holds the lock before the owner is set up (Windows).
+    #[test]
+    fn an_older_descriptor_gets_no_request_during_a_reservation() {
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        drop(held_lock(&state));
+        let foreign = Foreign::with_descriptor(&state, |port| serde_json::json!({ "port": port }));
+        let reservation = StartupReservation::reserve(state.clone()).unwrap();
+        assert!(reservation.allows_auto_apply(), "control: it has the lock");
+        assert!(connect_reserved(state, intent(), None).is_err());
+        foreign.assert_heard_nothing_but_can_hear();
+    }
+
+    /// Nothing tells later launches about the old descriptor: refuse the start.
+    #[test]
+    fn an_owner_that_can_neither_mark_nor_withdraw_does_not_start() {
+        let start = |withdrawable: bool| {
+            let fixture = tempfile::tempdir().unwrap();
+            let state = fixture.path().join("state");
+            let lock = held_lock(&state);
+            let descriptor = state.join(DESCRIPTOR);
+            if withdrawable {
+                std::fs::write(&descriptor, "{}").unwrap();
+            } else {
+                // No platform removes a folder as a file.
+                std::fs::create_dir(&descriptor).unwrap();
+            }
+            own(
+                state,
+                lock,
+                |_, _| Err(std::io::ErrorKind::Unsupported.into()),
+                |_, _| anyhow::bail!("injected failure"),
+                |_| Ok(()),
+            )
+            .is_ok()
+        };
+        assert!(start(true));
+        assert!(!start(false));
+    }
+
+    /// The app file was updated under a running app: its owner still speaks the
+    /// protocol without a greeting, and gets the new version's launches.
+    #[test]
+    fn a_launch_hands_over_to_a_running_owner_of_an_older_version() {
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        // A newer version ran here before a rollback, and left its mark.
+        drop(connect_reserved(state.clone(), intent(), None).unwrap());
+        std::thread::sleep(Duration::from_millis(50));
+
+        let _older = held_lock(&state);
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let descriptor = serde_json::json!({
+            "port": listener.local_addr().unwrap().port(), "pid": 1, "nonce": "older"
+        });
+        publish_endpoint(&state, descriptor.to_string().as_bytes()).unwrap();
+        // As that version answers: read the line, then acknowledge.
+        let answered = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(&mut stream)
+                .read_line(&mut line)
+                .unwrap();
+            stream.write_all(b"OK\n").unwrap();
+            line
+        });
+        let mut link = intent();
+        link.link = Some("okilum://open?note=a".into());
+        let started = Instant::now();
+        assert!(matches!(
+            connect_reserved(state, link, None).unwrap(),
+            Instance::Forwarded
+        ));
+        assert!(started.elapsed() < Duration::from_secs(1), "added wait");
+        let request: Request = serde_json::from_str(&answered.join().unwrap()).unwrap();
+        assert_eq!(request.nonce, "older");
+        assert_eq!(request.link.as_deref(), Some("okilum://open?note=a"));
+    }
+
+    /// A rollback, or an older copy: that version sends first, to `port`.
+    #[test]
+    fn a_launch_of_an_older_version_hands_over_to_this_owner() {
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        let Ok(Instance::Primary(_owner, requests)) =
+            connect_reserved(state.clone(), intent(), None)
+        else {
+            panic!("primary expected");
+        };
+        let endpoint = described(&state).unwrap();
+        let address = (std::net::Ipv4Addr::LOCALHOST, endpoint.port);
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let request = serde_json::json!({
+            "nonce": endpoint.nonce, "use_html": false, "copy_source": false,
+            "jump": false, "link": "okilum://open?note=a"
+        });
+        writeln!(stream, "{request}").unwrap();
+        let mut ack = [0; 3];
+        stream.read_exact(&mut ack).unwrap();
+        assert_eq!(&ack, b"OK\n");
+        assert_eq!(
+            requests.try_recv().unwrap().link.as_deref(),
+            Some("okilum://open?note=a")
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_retry_ends_with_its_owner_and_leaves_the_successors_endpoint() {
@@ -572,7 +769,7 @@ mod tests {
             anyhow::ensure!(writes.load(Ordering::SeqCst), "injected failure");
             publish_endpoint(directory, descriptor)
         };
-        let refused = own(state.clone(), lock, publish, |_| {
+        let refused = own(state.clone(), lock, mark, publish, |_| {
             Err(std::io::ErrorKind::OutOfMemory.into())
         });
         assert!(refused.is_err());
