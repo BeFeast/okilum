@@ -30,6 +30,7 @@ class VerifyOutputTests(unittest.TestCase):
                     self.assertEqual(verify_mod.run_in_pool(args), 0)
                     cmd = run.call_args.args[0]
                     self.assertEqual(cmd[cmd.index('--mem') + 1], expected)
+                    self.assertEqual(cmd[cmd.index('--timeout-minutes') + 1], '75')
 
     def test_pool_verify_redirects_to_log_and_caps_stdout_at_4kib(self):
         with tempfile.TemporaryDirectory() as tmp:
