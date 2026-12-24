@@ -884,7 +884,7 @@ impl Staged {
             &dir.join("expected-build"),
             self.release.build.to_string().as_bytes(),
         )?;
-        if let Some(build) = unpacked::selected_build(&self.target.path, None) {
+        if let Some(build) = unpacked::runnable_build(&self.target.path) {
             unpacked::record_previous_unpacked_build(dir, build)?;
         }
         File::open(dir)?.sync_all()?;
@@ -1371,6 +1371,7 @@ relaunch_previous() {
         select_build_sh
     else
         bound_build_sh || build=
+        require_ready_sh
     fi
     exec 9>&-
     unset APPIMAGE APPDIR LD_LIBRARY_PATH APPIMAGE_EXTRACT_AND_RUN OKILUM_APPIMAGE_UPDATE_RECEIPT
@@ -1388,6 +1389,8 @@ relaunch_previous() {
     check_restart "$restored" "${info#* }" "$relaunched" "$restored_polls"
 }
 commit_transaction() {
+    # The new window is open. Only now is there time to sync the unpacked files.
+    seal_unpacked_build_sh "$stage" || echo 'Could not seal the unpacked build' >&2 || :
     commit_active_sh "$stage"
     printf 'committed\n' > "$stage/completed.tmp"
     sync -- "$stage/completed.tmp"

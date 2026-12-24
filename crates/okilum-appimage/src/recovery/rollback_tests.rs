@@ -15,13 +15,15 @@ const WRITERS: [&str; 5] = ["mv", "rm", "sync", "mktemp", "mkdir"];
 
 /// `OKILUM_TEST_CHECKPOINT` is `crash:<step>` or `fail:<step>`.
 pub(super) fn checkpoint(step: &str) -> std::io::Result<()> {
-    match std::env::var(CHECKPOINT).ok().as_deref() {
-        Some(fault) if fault.strip_prefix("crash:") == Some(step) => unsafe { libc::_exit(99) },
-        Some(fault) if fault.strip_prefix("fail:") == Some(step) => {
-            Err(std::io::Error::from_raw_os_error(libc::EIO))
-        }
-        _ => Ok(()),
+    let fault = std::env::var(CHECKPOINT).unwrap_or_default();
+    let Some((kind, _)) = fault.split_once(':').filter(|(_, at)| *at == step) else {
+        return Ok(());
+    };
+    File::create(PathBuf::from(std::env::var_os("OUT").unwrap()).join("fired")).unwrap();
+    if kind == "crash" {
+        unsafe { libc::_exit(99) }
     }
+    Err(std::io::Error::from_raw_os_error(libc::EIO))
 }
 
 const WRAPPER: &str = r#"#!/bin/sh
@@ -31,6 +33,7 @@ n=0
 n=$((n+1))
 [ -z "${COUNT:-}" ] || echo "$n" > "$OUT/calls"
 echo "$name $*" >> "$OUT/trace" 2>/dev/null
+case $n in "${CRASH_AT:-}"|"${RACE_AT:-}"|"${FAIL_AT:-}") : > "$OUT/fired" ;; esac
 if [ "$n" = "${CRASH_AT:-}" ]; then : > "$OUT/crashed"; exec /usr/bin/sleep 60; fi
 if [ "$n" = "${RACE_AT:-}" ]; then
     # A complete manual restore between two commands of an ordinary start.
@@ -38,7 +41,9 @@ if [ "$n" = "${RACE_AT:-}" ]; then
     /usr/bin/rm -f "$OUT"/ran-*
 fi
 [ "$n" != "${FAIL_AT:-}" ] || exit 1
-case " ${FAILING:-} " in *" $name "*) [ ! -e "$OUT/armed" ] || exit 1 ;; esac
+case " ${FAILING:-} " in *" $name "*)
+    if [ -e "$OUT/armed" ]; then : > "$OUT/fired"; exit 1; fi ;;
+esac
 # A test cannot see durability, and hundreds of real syncs are slow.
 [ "$name" != sync ] || exit 0
 exec "/usr/bin/$name" "$@"
@@ -67,15 +72,24 @@ fn template() -> &'static Path {
                  : > \"$OKILUM_APPIMAGE_UPDATE_RECEIPT/started\"\nfi\n";
             for (build, rest) in [(OLD, ""), (NEW, confirm)] {
                 let runtime = tree(build, rest);
-                script(
-                    root.join(format!("tree-{build}/usr/bin/okilum")),
-                    runtime.clone(),
-                );
+                let tree = root.join(format!("tree-{build}"));
+                script(tree.join("usr/bin/okilum"), runtime.clone());
+                script(tree.join("usr/lib/libsample one.so"), "library".into());
+                script(tree.join("usr/lib/okilum/helper"), "helper".into());
+                script(tree.join("usr/share/doc/.hidden"), "doc".into());
+                fs::write(tree.join(".DirIcon"), "").unwrap();
+                std::os::unix::fs::symlink("usr/bin/okilum", tree.join("AppRun")).unwrap();
+                crate::unpacked::seal_tree(&tree, build).unwrap();
                 script(
                     root.join(format!("image-{build}")),
                     format!(
                         "#!/bin/sh\nif [ \"$1\" = --appimage-extract ]; then\n\
-                         /usr/bin/mkdir -p squashfs-root/usr/bin\n\
+                         /usr/bin/mkdir -p squashfs-root/usr/bin squashfs-root/usr/lib/okilum squashfs-root/usr/share/doc\n\
+                         printf helper > squashfs-root/usr/lib/okilum/helper\n\
+                         printf doc > squashfs-root/usr/share/doc/.hidden\n\
+                         printf library > 'squashfs-root/usr/lib/libsample one.so'\n\
+                         : > squashfs-root/.DirIcon\n\
+                         /usr/bin/ln -s usr/bin/okilum squashfs-root/AppRun\n\
                          /usr/bin/cat > squashfs-root/usr/bin/okilum <<'APP'\n{runtime}APP\n\
                          /usr/bin/chmod 755 squashfs-root/usr/bin/okilum\nexit 0\nfi\n\
                          : > \"$OUT/ran-image-{build}\"\n"
@@ -147,6 +161,17 @@ impl Fault {
             full_disk: false,
         }
     }
+    /// No fault, but the commands are counted.
+    fn count() -> Self {
+        Self::at("COUNT_ONLY", 0)
+    }
+    /// A fault at one place has to happen there; otherwise the case is empty.
+    fn must_fire(&self) -> bool {
+        self.env.iter().any(|(key, value)| {
+            matches!(*key, "CRASH_AT" | "FAIL_AT" | "RACE_AT")
+                || *key == CHECKPOINT && !value.is_empty()
+        })
+    }
     fn failing(tools: &str, full_disk: bool) -> Self {
         Self {
             env: vec![("FAILING", tools.into())],
@@ -178,13 +203,43 @@ impl Fault {
     }
 }
 
+/// How the installation came about.
+#[derive(Clone, Copy, Debug, Default)]
+struct Origin {
+    /// Build 123 had no bound record when the update was armed.
+    unrecorded: bool,
+    /// After the update the installed file was replaced by an identical copy,
+    /// as a backup does: same bytes and mtime, another inode.
+    copied: bool,
+    /// The trees were unpacked by builds that wrote no proof into them.
+    unsealed: bool,
+}
+const RECORDED: Origin = Origin {
+    unrecorded: false,
+    copied: false,
+    unsealed: false,
+};
+const UNRECORDED: Origin = Origin {
+    unrecorded: true,
+    ..RECORDED
+};
+const COPIED: Origin = Origin {
+    copied: true,
+    ..RECORDED
+};
+const UNSEALED: Origin = Origin {
+    unsealed: true,
+    ..RECORDED
+};
+
 struct Install {
     dir: tempfile::TempDir,
     image: PathBuf,
+    origin: Origin,
 }
 impl Install {
-    /// Build 123, unpacked and active. `recorded`: with its bound build record.
-    fn new(recorded: bool) -> Self {
+    /// Build 123, unpacked and active.
+    fn new(origin: Origin) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("home/.local/share/okilum");
         fs::create_dir_all(data.join("unpacked")).unwrap();
@@ -195,19 +250,28 @@ impl Install {
             &data.join(format!("unpacked/{OLD}")),
         );
         fs::write(data.join(".appimage-owner"), "Okilum managed AppImage v1\n").unwrap();
-        if recorded {
+        if origin.unsealed {
+            fs::remove_file(data.join(format!("unpacked/{OLD}/.okilum-tree"))).unwrap();
+        }
+        if !origin.unrecorded {
             crate::installation::write_build_record(&data.join(".appimage-build"), OLD, &image)
                 .unwrap();
         }
         crate::unpacked::write_active_record(&image, OLD).unwrap();
         write_launcher(&launcher_path(&image), &image).unwrap();
-        Self { dir, image }
+        Self { dir, image, origin }
     }
     fn home(&self) -> PathBuf {
         self.dir.path().join("home")
     }
     fn data(&self, name: &str) -> PathBuf {
         self.image.with_file_name(name)
+    }
+    fn tree(&self, build: u64) -> PathBuf {
+        self.data(&format!("unpacked/{build}"))
+    }
+    fn sealed(&self, build: u64) -> bool {
+        self.tree(build).join(".okilum-tree").exists()
     }
     fn active(&self) -> Option<u64> {
         crate::unpacked::read_active_build(&self.image).unwrap()
@@ -267,10 +331,11 @@ impl Install {
             crate::sha(&self.image).unwrap(),
         );
         fs::rename(stage.join("new.AppImage"), &self.image).unwrap();
-        copy(
-            &format!("tree-{NEW}"),
-            &self.data(&format!("unpacked/{NEW}")),
-        );
+        if !self.tree(NEW).exists() {
+            copy(&format!("tree-{NEW}"), &self.tree(NEW));
+            // Its proof goes in when the build has confirmed.
+            fs::remove_file(self.tree(NEW).join(".okilum-tree")).unwrap();
+        }
         crate::unpacked::write_active_record(&self.image, active).unwrap();
         let name = stage.file_name().unwrap().to_str().unwrap();
         crate::atomic_receipt(
@@ -295,9 +360,27 @@ impl Install {
     /// An update that confirmed and committed.
     fn updated(&self) -> PathBuf {
         let stage = self.swapped(NEW);
+        if !self.origin.unsealed {
+            copy(&format!("tree-{NEW}/.okilum-tree"), &self.tree(NEW));
+        }
         fs::write(stage.join("started"), "startup confirmed\n").unwrap();
         commit_and_clear_state(&stage, &self.image, self.image.parent().unwrap()).unwrap();
         assert_eq!((self.installed(), self.active()), (NEW, Some(NEW)));
+        if self.origin.copied {
+            let copied = self.data("copied");
+            let status = Command::new("cp")
+                .args(["-p", "--"])
+                .args([&self.image, &copied])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            fs::rename(&copied, &self.image).unwrap();
+            assert_eq!(
+                crate::installation::recorded_build_for(&self.image),
+                None,
+                "the copy has no bound record"
+            );
+        }
         stage
     }
 
@@ -314,7 +397,7 @@ impl Install {
         for name in self.ran() {
             fs::remove_file(self.dir.path().join(format!("ran-{name}"))).unwrap();
         }
-        for name in ["calls", "trace", "crashed"] {
+        for name in ["calls", "trace", "crashed", "fired"] {
             fs::remove_file(self.dir.path().join(name)).ok();
         }
         fs::write(self.dir.path().join("armed"), "").unwrap();
@@ -386,18 +469,36 @@ impl Install {
         };
         command.args(args);
         let child = retry_text_busy(|| command.spawn()).unwrap();
-        if self.finish(child) {
+        let crashed = self.finish(child);
+        self.assert_fired(fault);
+        if crashed {
             return None;
         }
         let ran = self.ran();
         (!ran.is_empty()).then_some(ran)
     }
 
-    /// Two consecutive starts, both ways of starting, run only `build`.
+    fn fired(&self) -> bool {
+        self.dir.path().join("fired").exists()
+    }
+    fn assert_fired(&self, fault: &Fault) {
+        assert!(
+            !fault.must_fire() || self.fired(),
+            "{fault:?} never happened: {}",
+            self.trace()
+        );
+    }
+
+    /// Consecutive starts, both ways of starting, run only `build`: from its
+    /// tree, or as the AppImage itself if nothing proves the tree complete.
     fn assert_starts(&self, build: u64, fault: &Fault, context: &str) {
         for how in [How::Launcher, How::Rust, How::Launcher] {
+            let proven = self.sealed(build) || self.active() == Some(build);
             let ran = self.start(how, &[], fault).unwrap_or_default();
             let mut expected = vec![format!("unpacked-{build}")];
+            if !proven && ran == [format!("image-{build}")] {
+                continue;
+            }
             if ran.first().is_some_and(|ran| ran.starts_with("continued")) {
                 // The installed AppImage was started directly and is right.
                 expected = vec![format!("continued-{build}")];
@@ -415,6 +516,7 @@ impl Install {
 
     /// Run the real APPLY helper. The new build confirms, or exits first.
     fn update(&self, confirm: bool, fault: &Fault) -> (PathBuf, bool) {
+        self.reset();
         let stage = self.arm();
         fs::remove_file(self.dir.path().join("armed")).ok();
         let lock = crate::update_lock(&self.image).unwrap();
@@ -462,6 +564,7 @@ impl Install {
             fs::write(self.dir.path().join("go"), "").unwrap();
         }
         let crashed = self.finish(helper);
+        self.assert_fired(fault);
         (stage, crashed)
     }
 }
@@ -513,59 +616,102 @@ fn each<T: Sync>(cases: &[T], run: impl Fn(&T) + Sync) {
     });
 }
 
-/// `(step, recorded)` for every disk-changing command of a clean run.
-fn steps(clean: impl Fn(&Install)) -> Vec<(usize, bool)> {
-    let install = Install::new(true);
-    install.reset();
-    clean(&install);
-    let calls = install.calls();
-    assert!(calls > 5, "{}", install.trace());
-    (1..=calls)
-        .flat_map(|step| [(step, true), (step, false)])
-        .collect()
+/// Kill the run before each command that changes the disk, and let each fail.
+/// The commands are counted for every case on its own, by a run without a fault.
+fn sweep<C: Copy + std::fmt::Debug + Sync>(
+    cases: &[C],
+    prepare: impl Fn(C) -> Install + Sync,
+    run: impl Fn(&Install, C, &Fault) + Sync,
+    check: impl Fn(&Install, C, &str) + Sync,
+) {
+    let mut faults = Vec::new();
+    for &case in cases {
+        let install = prepare(case);
+        run(&install, case, &Fault::count());
+        let calls = install.calls();
+        assert!(calls > 5, "{case:?}: {}", install.trace());
+        check(&install, case, "no fault");
+        for step in 1..=calls {
+            faults.push((case, "CRASH_AT", step));
+            faults.push((case, "FAIL_AT", step));
+        }
+    }
+    each(&faults, |&(case, key, step)| {
+        let install = prepare(case);
+        run(&install, case, &Fault::at(key, step));
+        let context = format!("{case:?}, {key} {step}: {}", install.trace());
+        check(&install, case, &context);
+    });
 }
+
+const NONE: Fault = Fault {
+    env: Vec::new(),
+    full_disk: false,
+};
 
 #[test]
 fn a_failed_update_interrupted_at_any_step_never_runs_again() {
-    let cases = steps(|install| {
-        install.update(false, &Fault::default());
+    for origin in [RECORDED, UNSEALED] {
+        let install = Install::new(origin);
+        install.update(false, &NONE);
         assert_eq!(install.ran(), ["unpacked-123", "unpacked-124"]);
         assert_eq!((install.installed(), install.active()), (OLD, Some(OLD)));
         assert!(!install.state().exists());
-    });
-    each(&cases, |&(step, recorded)| {
-        for key in ["CRASH_AT", "FAIL_AT"] {
-            let install = Install::new(recorded);
-            install.reset();
-            install.update(false, &Fault::at(key, step));
-            let context = format!("{key} {step}, recorded {recorded}: {}", install.trace());
-            install.assert_starts(OLD, &Fault::default(), &context);
-        }
-    });
+        assert!(!install.sealed(NEW), "nothing vouches for a failed build");
+    }
+    sweep(
+        &[RECORDED, UNRECORDED, UNSEALED],
+        Install::new,
+        |install, _, fault| {
+            install.update(false, fault);
+        },
+        |install, _, context| install.assert_starts(OLD, &NONE, context),
+    );
 }
 
 #[test]
 fn a_confirmed_update_interrupted_at_any_step_keeps_running() {
-    let cases = steps(|install| {
-        install.update(true, &Fault::default());
-        assert_eq!(install.ran(), ["unpacked-124"]);
-        assert_eq!((install.installed(), install.active()), (NEW, Some(NEW)));
-        assert!(!install.state().exists());
-    });
-    each(&cases, |&(step, recorded)| {
-        for key in ["CRASH_AT", "FAIL_AT"] {
-            let install = Install::new(recorded);
-            install.reset();
-            let (stage, _) = install.update(true, &Fault::at(key, step));
-            let build = if stage.join("started").exists() {
-                NEW
-            } else {
-                OLD
-            };
-            let context = format!("{key} {step}, recorded {recorded}: {}", install.trace());
-            install.assert_starts(build, &Fault::default(), &context);
-        }
-    });
+    let install = Install::new(RECORDED);
+    install.update(true, &NONE);
+    assert_eq!(install.ran(), ["unpacked-124"]);
+    assert_eq!((install.installed(), install.active()), (NEW, Some(NEW)));
+    assert!(!install.state().exists());
+    // The proof that the shell wrote convinces Rust without the selection.
+    crate::unpacked::remove_active(&install.image).unwrap();
+    assert!(crate::unpacked::tree_ready(&install.image, NEW));
+    install.assert_starts(NEW, &NONE, "sealed tree, no selection");
+
+    sweep(
+        &[RECORDED, UNRECORDED],
+        Install::new,
+        |install, _, fault| {
+            install.update(true, fault);
+        },
+        |install, _, context| {
+            let started = crate::owned_stages(&install.image)
+                .unwrap()
+                .iter()
+                .any(|stage| stage.join("started").exists());
+            install.assert_starts(if started { NEW } else { OLD }, &NONE, context);
+        },
+    );
+}
+
+/// The disk is full once the new build runs: it was unpacked, so it has to go
+/// on starting from its tree.
+#[test]
+fn a_build_confirmed_on_a_full_disk_keeps_its_tree() {
+    let install = Install::new(RECORDED);
+    let full = Fault::failing("", true);
+    install.update(true, &full);
+    assert!(install.sealed(NEW));
+    for _ in 0..2 {
+        assert_eq!(
+            install.start(How::Launcher, &[], &full).unwrap(),
+            ["unpacked-124"]
+        );
+    }
+    install.assert_starts(NEW, &NONE, "after a full disk");
 }
 
 /// Failures that do not go away: the helper's own relaunch and every later
@@ -573,22 +719,22 @@ fn a_confirmed_update_interrupted_at_any_step_keeps_running() {
 #[test]
 fn a_rollback_starts_the_previous_build_while_syncs_removals_or_writes_fail() {
     let mut cases = Vec::new();
-    for recorded in [true, false] {
+    for origin in [RECORDED, UNRECORDED, UNSEALED] {
         for (tools, full) in [
             ("sync", false),
             ("rm", false),
             ("", true),
             ("sync rm", true),
         ] {
-            cases.push((recorded, tools, full));
+            cases.push((origin, tools, full));
         }
     }
-    each(&cases, |&(recorded, tools, full)| {
-        let context = format!("failing {tools:?}, full {full}, recorded {recorded}");
+    each(&cases, |&(origin, tools, full)| {
+        let context = format!("failing {tools:?}, full {full}, {origin:?}");
         let fault = Fault::failing(tools, full);
-        let install = Install::new(recorded);
-        install.reset();
+        let install = Install::new(origin);
         install.update(false, &fault);
+        assert!(tools.is_empty() || install.fired(), "{context}");
         assert_eq!(install.installed(), OLD, "{context}");
         assert_eq!(
             install.ran(),
@@ -598,7 +744,7 @@ fn a_rollback_starts_the_previous_build_while_syncs_removals_or_writes_fail() {
         install.assert_starts(OLD, &fault, &context);
         assert_eq!(install.active(), Some(OLD), "{context}");
         // Repaired once the disk works again.
-        install.assert_starts(OLD, &Fault::default(), &context);
+        install.assert_starts(OLD, &NONE, &context);
         assert!(!install.state().exists(), "{context}");
     });
 }
@@ -609,16 +755,16 @@ fn a_rollback_starts_the_previous_build_while_syncs_removals_or_writes_fail() {
 fn an_interrupted_rollback_of_an_older_helper_does_not_run_the_failed_build() {
     let mut cases = Vec::new();
     for first in [How::Launcher, How::Rust] {
-        for recorded in [true, false] {
+        for origin in [RECORDED, UNRECORDED, UNSEALED] {
             for (tools, full) in [("", false), ("sync", false), ("rm", false), ("", true)] {
-                cases.push((first, recorded, tools, full));
+                cases.push((first, origin, tools, full));
             }
         }
     }
-    each(&cases, |&(first, recorded, tools, full)| {
-        let context = format!("{first:?}, recorded {recorded}, failing {tools:?}, full {full}");
+    each(&cases, |&(first, origin, tools, full)| {
+        let context = format!("{first:?}, {origin:?}, failing {tools:?}, full {full}");
         let fault = Fault::failing(tools, full);
-        let install = Install::new(recorded);
+        let install = Install::new(origin);
         install.restored(NEW);
         for _ in 0..2 {
             let ran = install.start(first, &[], &fault).unwrap_or_default();
@@ -627,42 +773,42 @@ fn an_interrupted_rollback_of_an_older_helper_does_not_run_the_failed_build() {
                 "{context}: {ran:?}\n{}",
                 install.trace()
             );
+            // Rust runs none of the tools.
+            assert!(
+                tools.is_empty() || first == How::Rust || install.fired(),
+                "{context}"
+            );
         }
     });
 }
 
 #[test]
 fn a_launcher_restore_interrupted_at_any_step_starts_the_previous_build() {
-    // `active`: 124 was selected by a helper from before #4238.
-    let restore = |install: &Install, active: u64, fault: &Fault| {
-        install.swapped(active);
-        install.start(How::Launcher, &[], fault)
-    };
-    let cases = steps(|install| {
-        let count = Fault {
-            env: vec![("COUNT", "1".into())],
-            full_disk: false,
-        };
-        assert_eq!(restore(install, NEW, &count).unwrap(), ["unpacked-123"]);
-        assert_eq!((install.installed(), install.active()), (OLD, Some(OLD)));
-        assert!(!install.state().exists());
-    });
-    each(&cases, |&(step, recorded)| {
-        for active in [OLD, NEW] {
-            for key in ["CRASH_AT", "FAIL_AT"] {
-                let install = Install::new(recorded);
-                let first = restore(&install, active, &Fault::at(key, step));
-                let context = format!(
-                    "{key} {step}, recorded {recorded}, active {active}: {}",
-                    install.trace()
-                );
-                if let Some(ran) = first {
-                    assert_eq!(ran, ["unpacked-123"], "{context}");
-                }
-                install.assert_starts(OLD, &Fault::default(), &context);
+    // Selected: 124 by a helper from before #4238.
+    let cases = [
+        (RECORDED, OLD),
+        (RECORDED, NEW),
+        (UNRECORDED, OLD),
+        (UNRECORDED, NEW),
+        (UNSEALED, NEW),
+    ];
+    sweep(
+        &cases,
+        |(origin, active)| {
+            let install = Install::new(origin);
+            install.swapped(active);
+            install
+        },
+        |install, _, fault| {
+            if let Some(ran) = install.start(How::Launcher, &[], fault) {
+                assert_eq!(ran, ["unpacked-123"], "{fault:?}: {}", install.trace());
             }
-        }
-    });
+        },
+        |install, _, context| {
+            install.assert_starts(OLD, &NONE, context);
+            assert!(!install.state().exists(), "{context}");
+        },
+    );
 }
 
 /// Here the failed build itself is the process that restores the previous one.
@@ -679,20 +825,20 @@ fn a_rust_restore_interrupted_at_any_step_starts_the_previous_build() {
         "fail:state",
         "full",
     ] {
-        for recorded in [true, false] {
+        for origin in [RECORDED, UNRECORDED, UNSEALED] {
             for active in [OLD, NEW] {
-                cases.push((fault, recorded, active));
+                cases.push((fault, origin, active));
             }
         }
     }
-    each(&cases, |&(name, recorded, active)| {
-        let context = format!("{name}, recorded {recorded}, active {active}");
+    each(&cases, |&(name, origin, active)| {
+        let context = format!("{name}, {origin:?}, active {active}");
         let fault = if name == "full" {
             Fault::failing("", true)
         } else {
             Fault::checkpoint(name)
         };
-        let install = Install::new(recorded);
+        let install = Install::new(origin);
         install.swapped(active);
         let first = install.start(How::Rust, &[], &fault);
         assert_eq!(install.installed(), OLD, "{context}");
@@ -701,7 +847,7 @@ fn a_rust_restore_interrupted_at_any_step_starts_the_previous_build() {
         } else {
             assert_eq!(first.unwrap(), ["unpacked-123"], "{context}");
         }
-        install.assert_starts(OLD, &Fault::default(), &context);
+        install.assert_starts(OLD, &NONE, &context);
         assert!(!install.state().exists(), "{context}");
     });
 }
@@ -709,18 +855,16 @@ fn a_rust_restore_interrupted_at_any_step_starts_the_previous_build() {
 /// The restored AppImage cannot be started: stop, never go on as the failed build.
 #[test]
 fn a_rust_restore_does_not_continue_as_the_failed_build() {
-    let install = Install::new(false);
+    let install = Install::new(UNRECORDED);
     install.swapped(NEW);
-    fs::remove_dir_all(install.data(&format!("unpacked/{OLD}"))).unwrap();
+    fs::remove_dir_all(install.tree(OLD)).unwrap();
     let stage = referenced_stage(&install.image).unwrap().unwrap();
     fs::set_permissions(
         stage.join("previous.AppImage"),
         fs::Permissions::from_mode(0o644),
     )
     .unwrap();
-    let ran = install
-        .start(How::Rust, &[], &Fault::default())
-        .unwrap_or_default();
+    let ran = install.start(How::Rust, &[], &NONE).unwrap_or_default();
     assert_eq!(install.installed(), OLD);
     assert!(
         ran[0].starts_with("exit Cannot launch restored AppImage"),
@@ -728,53 +872,208 @@ fn a_rust_restore_does_not_continue_as_the_failed_build() {
     );
 }
 
+/// The installations a manual restore can meet.
+const RESTORED_FROM: [Origin; 6] = [
+    RECORDED,
+    UNRECORDED,
+    COPIED,
+    UNSEALED,
+    Origin {
+        unrecorded: true,
+        ..COPIED
+    },
+    Origin {
+        unsealed: true,
+        ..COPIED
+    },
+];
+
+fn updated(origin: Origin) -> Install {
+    let install = Install::new(origin);
+    install.updated();
+    install
+}
+
 /// A user restores the previous version. Before the rename the confirmed
-/// build runs, after it the restored one, in the launcher and in Rust.
+/// build runs, after it the restored one.
 #[test]
-fn a_manual_restore_interrupted_at_any_step_starts_the_installed_build() {
-    let restore =
-        |install: &Install, fault: &Fault| install.start(How::Launcher, &[RESTORE_FLAG], fault);
-    let mut cases: Vec<(Fault, bool)> = steps(|install| {
-        install.updated();
-        let count = Fault {
-            env: vec![("COUNT", "1".into())],
-            full_disk: false,
-        };
-        assert_eq!(restore(install, &count).unwrap(), ["unpacked-123"]);
-        assert_eq!((install.installed(), install.active()), (OLD, Some(OLD)));
-    })
-    .into_iter()
-    .flat_map(|(step, recorded)| {
-        [
-            (Fault::at("CRASH_AT", step), recorded),
-            (Fault::at("FAIL_AT", step), recorded),
-        ]
-    })
-    .collect();
-    for step in [
-        "",
-        "crash:restore",
-        "crash:sync",
-        "fail:sync",
-        "crash:record",
-    ] {
-        for recorded in [true, false] {
-            cases.push((Fault::checkpoint(step), recorded));
+fn a_manual_launcher_restore_interrupted_at_any_step_starts_the_installed_build() {
+    sweep(
+        &RESTORED_FROM,
+        updated,
+        |install, _, fault| {
+            if let Some(ran) = install.start(How::Launcher, &[RESTORE_FLAG], fault) {
+                assert_eq!(ran, ["unpacked-123"], "{fault:?}: {}", install.trace());
+                assert_eq!(install.installed(), OLD);
+            }
+        },
+        |install, _, context| {
+            if context == "no fault" {
+                assert_eq!((install.installed(), install.active()), (OLD, Some(OLD)));
+            }
+            install.assert_starts(install.installed(), &NONE, context);
+        },
+    );
+}
+
+#[test]
+fn a_manual_rust_restore_interrupted_at_any_step_starts_the_installed_build() {
+    let mut cases = Vec::new();
+    for origin in RESTORED_FROM {
+        for (step, installed) in [
+            ("", OLD),
+            ("crash:bound", NEW),
+            ("crash:restore", NEW),
+            ("fail:restore", NEW),
+            ("crash:sync", OLD),
+            ("fail:sync", OLD),
+            ("crash:record", OLD),
+        ] {
+            cases.push((origin, step, installed));
         }
     }
-    each(&cases, |(fault, recorded)| {
-        let install = Install::new(*recorded);
-        install.updated();
-        if fault.env[0].0 == CHECKPOINT {
-            let mut fault = fault.clone();
-            fault.env.push(("OKILUM_TEST_ENTRY", "restore".into()));
-            install.start(How::Rust, &[], &fault);
-        } else if let Some(ran) = restore(&install, fault) {
-            assert_eq!(ran, ["unpacked-123"], "{fault:?}");
-        }
-        let context = format!("{fault:?}, recorded {recorded}: {}", install.trace());
-        install.assert_starts(install.installed(), &Fault::default(), &context);
+    each(&cases, |&(origin, step, installed)| {
+        let install = updated(origin);
+        let mut fault = Fault::checkpoint(step);
+        fault.env.push(("OKILUM_TEST_ENTRY", "restore".into()));
+        install.start(How::Rust, &[], &fault);
+        let context = format!("{step}, {origin:?}");
+        assert_eq!(install.installed(), installed, "{context}");
+        install.assert_starts(installed, &NONE, &context);
     });
+}
+
+/// A tree runs only with proof that it is complete; otherwise the AppImage does,
+/// and the background unpack replaces the tree.
+#[test]
+fn an_incomplete_tree_is_never_started_and_gets_replaced() {
+    type Damage = fn(&Install);
+    let cases: [(&str, bool, Damage); 10] = [
+        ("intact", true, |_| {}),
+        ("no selection", true, |i| {
+            crate::unpacked::remove_active(&i.image).unwrap()
+        }),
+        ("empty executable", false, |i| {
+            File::create(i.tree(OLD).join("usr/bin/okilum")).unwrap();
+        }),
+        ("missing library", false, |i| {
+            fs::remove_file(i.tree(OLD).join("usr/lib/libsample one.so")).unwrap()
+        }),
+        ("shortened library", false, |i| {
+            fs::write(i.tree(OLD).join("usr/lib/libsample one.so"), "lib").unwrap()
+        }),
+        ("empty proof", false, |i| {
+            File::create(i.tree(OLD).join(".okilum-tree")).unwrap();
+        }),
+        ("proof of another build", false, |i| {
+            copy(&format!("tree-{NEW}/.okilum-tree"), &i.tree(OLD));
+        }),
+        ("no proof, selected", true, |i| {
+            fs::remove_file(i.tree(OLD).join(".okilum-tree")).unwrap()
+        }),
+        ("no proof, not selected", false, |i| {
+            fs::remove_file(i.tree(OLD).join(".okilum-tree")).unwrap();
+            crate::unpacked::remove_active(&i.image).unwrap();
+        }),
+        ("no proof, selected, empty executable", false, |i| {
+            fs::remove_file(i.tree(OLD).join(".okilum-tree")).unwrap();
+            File::create(i.tree(OLD).join("usr/bin/okilum")).unwrap();
+        }),
+    ];
+    let _env = crate::unpacked::test_support::unpack_env_lock();
+    for (name, usable, damage) in cases {
+        let install = Install::new(RECORDED);
+        damage(&install);
+        let expected = if usable { "unpacked-123" } else { "image-123" };
+        for _ in 0..2 {
+            assert_eq!(
+                install.start(How::Launcher, &[], &NONE).unwrap_or_default(),
+                [expected],
+                "{name}: {}",
+                install.trace()
+            );
+        }
+        let program = image_command(&install.image, &[], None)
+            .get_program()
+            .to_owned();
+        assert_eq!(program != install.image.as_os_str(), usable, "{name}, Rust");
+
+        assert_eq!(publish(&install).is_some(), !usable, "{name}");
+        assert_eq!(install.active(), Some(OLD), "{name}");
+        assert!(crate::unpacked::tree_ready(&install.image, OLD), "{name}");
+        if !usable {
+            // Sealed by Rust, and accepted without the selection.
+            crate::unpacked::remove_active(&install.image).unwrap();
+            assert!(crate::unpacked::tree_ready(&install.image, OLD), "{name}");
+        }
+        assert_eq!(
+            fs::read_dir(install.data("unpacked")).unwrap().count(),
+            1,
+            "{name}: nothing is left of the replaced tree"
+        );
+    }
+}
+
+fn type2(image: &Path) {
+    let mut magic = vec![0u8; 64];
+    magic[..4].copy_from_slice(b"\x7fELF");
+    magic[8..11].copy_from_slice(b"AI\x02");
+    fs::write(image, magic).unwrap();
+}
+
+/// The launcher checks only what a start needs. The rest is checked after the
+/// first frame, and the tree is then replaced.
+#[test]
+fn the_background_unpack_replaces_a_tree_that_misses_other_files() {
+    let _env = crate::unpacked::test_support::unpack_env_lock();
+    let install = Install::new(RECORDED);
+    let missing = install.tree(OLD).join("usr/lib/okilum/helper");
+    fs::remove_file(&missing).unwrap();
+    assert_eq!(
+        install.start(How::Launcher, &[], &NONE).unwrap(),
+        ["unpacked-123"]
+    );
+    assert!(!crate::unpacked::tree_ready(&install.image, OLD));
+    assert!(publish(&install).is_some());
+    assert!(missing.is_file());
+    assert!(crate::unpacked::tree_ready(&install.image, OLD));
+}
+
+/// The background unpack of a running AppImage: a type-2 image whose contents
+/// come from the test override. The caller holds `unpack_env_lock`.
+fn publish(install: &Install) -> Option<PathBuf> {
+    type2(&install.image);
+    crate::installation::write_build_record(&install.data(".appimage-build"), OLD, &install.image)
+        .unwrap();
+    let source = install.dir.path().join("source");
+    copy(&format!("tree-{OLD}"), &source);
+    fs::remove_file(source.join(".okilum-tree")).unwrap();
+    unsafe { std::env::set_var("OKILUM_TEST_UNPACK_ROOT", &source) };
+    let published =
+        crate::installation::publish_managed_unpacked(&install.home(), &install.image, OLD);
+    unsafe { std::env::remove_var("OKILUM_TEST_UNPACK_ROOT") };
+    published.unwrap()
+}
+
+/// Everybody who comes from main has trees without that proof. Nothing gets slower:
+/// ordinary starts, a failed update, a good one and a manual restore all use them.
+#[test]
+fn trees_unpacked_by_older_builds_stay_in_use() {
+    let install = Install::new(UNSEALED);
+    install.assert_starts(OLD, &NONE, "before the update");
+    install.update(false, &NONE);
+    assert_eq!(install.ran(), ["unpacked-123", "unpacked-124"]);
+    install.assert_starts(OLD, &NONE, "after a failed update");
+    install.update(true, &NONE);
+    assert_eq!(install.ran(), ["unpacked-124"]);
+    install.assert_starts(NEW, &NONE, "after the update");
+    for expected in [Some(RESTORE_FLAG), None] {
+        let args: Vec<&str> = expected.into_iter().collect();
+        assert_eq!(
+            install.start(How::Launcher, &args, &NONE).unwrap(),
+            ["unpacked-123"]
+        );
+    }
 }
 
 /// An ordinary start takes no lock. A manual restore that runs completely
@@ -786,29 +1085,32 @@ fn an_ordinary_start_racing_a_manual_restore_runs_one_of_the_verified_builds() {
         install.reset();
         let mut command = install.command(&launcher_path(&install.image), "bin-all", fault);
         assert!(!install.finish(retry_text_busy(|| command.spawn()).unwrap()));
+        install.assert_fired(fault);
         install.ran()
     };
-    for recorded in [true, false] {
-        let install = Install::new(recorded);
-        install.updated();
-        assert_eq!(ordinary(&install, &Fault::default()), ["unpacked-124"]);
-        let calls = install.calls();
+    let mut cases = Vec::new();
+    for origin in RESTORED_FROM {
+        let install = updated(origin);
+        assert_eq!(ordinary(&install, &Fault::count()), ["unpacked-124"]);
         // No checksum and no change to the disk on the way.
         for line in install.trace().lines() {
             let tool = line.split(' ').next().unwrap();
             assert!(tool != "sha256sum" && !WRITERS.contains(&tool), "{line}");
         }
-        for step in 1..=calls {
-            let install = Install::new(recorded);
-            install.updated();
-            let ran = ordinary(&install, &Fault::at("RACE_AT", step));
-            assert_eq!(install.installed(), OLD, "the restore ran");
-            assert!(
-                ran == ["unpacked-123"] || ran == ["unpacked-124"],
-                "step {step}, recorded {recorded}: {ran:?}"
-            );
-        }
+        cases.extend((1..=install.calls()).map(|step| (origin, step)));
     }
+    each(&cases, |&(origin, step)| {
+        let install = updated(origin);
+        let ran = ordinary(&install, &Fault::at("RACE_AT", step));
+        assert_eq!(install.installed(), OLD, "the restore ran");
+        assert!(
+            ran == ["unpacked-123"]
+                || ran == ["unpacked-124"]
+                // Its proof, the selection, had just moved on.
+                || origin.unsealed && (ran == ["image-123"]),
+            "step {step}, {origin:?}: {ran:?}"
+        );
+    });
 }
 
 /// `okilum-launch` as main wrote it before #4238.
@@ -838,7 +1140,7 @@ fn confirming_under_the_old_helpers_lock_refreshes_its_launcher() {
         assert!(crate::confirm_startup("5011", &"a".repeat(40)).unwrap());
         return;
     }
-    let install = Install::new(true);
+    let install = Install::new(RECORDED);
     let stage = install.swapped(NEW);
     older_launcher(&install);
     let release = serde_json::json!({
@@ -866,13 +1168,13 @@ fn confirming_under_the_old_helpers_lock_refreshes_its_launcher() {
     assert!(install.state().exists(), "the commit is the helper's");
     assert!(launcher_is_current(&install));
     drop(lock);
-    install.assert_starts(NEW, &Fault::default(), "after the upgrade");
+    install.assert_starts(NEW, &NONE, "after the upgrade");
 }
 
 /// Arming the next update, in the session that confirmed the last one.
 #[test]
 fn arming_replaces_an_older_launcher_or_refuses() {
-    let install = Install::new(true);
+    let install = Install::new(RECORDED);
     let staged = || {
         // Another test's fork can hold the lock for a moment after its release.
         let lock = acquire_lock_wait(&install.image, Duration::from_secs(5));
@@ -919,10 +1221,10 @@ fn arming_replaces_an_older_launcher_or_refuses() {
 /// hands over to the installed one.
 #[test]
 fn a_failed_build_started_by_an_older_launcher_hands_over() {
-    let install = Install::new(true);
+    let install = Install::new(RECORDED);
     install.restored(NEW);
     older_launcher(&install);
-    let failed = install.data(&format!("unpacked/{NEW}/usr/bin/okilum"));
+    let failed = install.tree(NEW).join("usr/bin/okilum");
     let status = Command::new("cp")
         .arg("-f")
         .arg(std::env::current_exe().unwrap())
@@ -942,22 +1244,39 @@ fn a_failed_build_started_by_an_older_launcher_hands_over() {
         );
     }
     // Only a committed record may do that: an unconfirmed update has none.
-    let exe = install.data(&format!("unpacked/{OLD}/usr/bin/okilum"));
+    let exe = install.tree(OLD).join("usr/bin/okilum");
     assert!(is_replaced_runtime(&install.image, &failed));
     assert!(!is_replaced_runtime(&install.image, &exe));
     install.swapped(OLD);
     assert!(!is_replaced_runtime(&install.image, &exe));
 }
 
+/// The hand-over goes where the next start goes. Two records of the installed
+/// file that disagree would otherwise start one build again and again.
+#[test]
+fn records_that_disagree_never_hand_over() {
+    let install = Install::new(RECORDED);
+    install.restored(NEW);
+    crate::installation::note_incoming(&install.image, &install.image, NEW).unwrap();
+    assert_eq!(
+        crate::installation::committed_build(&install.image),
+        Some(OLD)
+    );
+    assert_eq!(
+        crate::installation::recorded_build_for(&install.image),
+        Some(NEW)
+    );
+    for build in [OLD, NEW] {
+        let exe = install.tree(build).join("usr/bin/okilum");
+        assert!(!is_replaced_runtime(&install.image, &exe), "{build}");
+    }
+}
+
 /// The background unpack after a restore only repairs the selection.
 #[test]
 fn publishing_an_existing_tree_does_not_extract_again() {
-    let install = Install::new(true);
-    copy(&format!("image-{OLD}"), &install.data("x"));
-    let mut magic = vec![0u8; 64];
-    magic[..4].copy_from_slice(b"\x7fELF");
-    magic[8..11].copy_from_slice(b"AI\x02");
-    fs::write(&install.image, magic).unwrap();
+    let install = Install::new(RECORDED);
+    type2(&install.image);
     crate::installation::write_build_record(&install.data(".appimage-build"), OLD, &install.image)
         .unwrap();
     crate::unpacked::remove_active(&install.image).unwrap();

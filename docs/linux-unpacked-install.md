@@ -13,6 +13,7 @@ a per-launch FUSE mount.
 | `.appimage-owner`, `.appimage-build`, `.appimage-build-incoming` | Existing install/update records |
 | `.unpacked-active` | Mode `0600`, one decimal build number; selects the runtime tree only while no build record is bound to the AppImage (#4238) |
 | `unpacked/<build>/` | Extracted AppDir payload (`usr/bin/okilum`, bundled libs) |
+| `unpacked/<build>/.okilum-tree` | Proof of a complete tree, written last, after a sync of the payload (#4238) |
 | `.okilum-update-*` stages | Unchanged; may hold `previous-unpacked-build` during apply |
 
 Launchers (`~/.local/bin/okilum`, `okilum-launch`, `.desktop`) keep targeting the
@@ -29,7 +30,8 @@ execs `unpacked/<build>/usr/bin/okilum` with `APPDIR` and `LD_LIBRARY_PATH`.
    tree). The unpack runs later in the primary instance, on a background
    thread after the first window's first frame
    (`installation::publish_managed_unpacked`, #4018): extract into
-   `.unpack-staging-<pid>-*` beside `unpacked/` without locks, then take the
+   `.unpack-staging-<pid>-*` beside `unpacked/` without locks, sync the files
+   and write `.okilum-tree`, then take the
    install and update locks without waiting, re-check the image inode, size
    and mtime, verify `usr/bin/okilum`, rename to `unpacked/<build>/`, write
    `.unpacked-active`. A busy lock or changed image discards the staging tree;
@@ -42,7 +44,8 @@ execs `unpacked/<build>/usr/bin/okilum` with `APPDIR` and `LD_LIBRARY_PATH`.
    unpack `target` into `stage/unpacked-next/`, verify, rename to
    `unpacked/<new_build>/`, then start the probe with that unpacked binary (no
    `--appimage-extract-and-run`). `.unpacked-active` keeps the previous build.
-4. **Startup confirmation / commit** — on commit, atomically write
+4. **Startup confirmation / commit** — on commit, sync the new tree and write its
+   `.okilum-tree`, atomically write
    `.unpacked-active`, then the build record, and prune older
    `unpacked/<build>/` trees except the active build and the stage’s
    `previous-unpacked-build` when still referenced.
@@ -51,7 +54,7 @@ execs `unpacked/<build>/usr/bin/okilum` with `APPDIR` and `LD_LIBRARY_PATH`.
    its build record is bound again and `.unpacked-active` never changed.
 6. **Rollback (`--restore-previous-update`)** — restoring `previous.AppImage`
    also restores `.unpacked-active` from stage metadata when available. The
-   build record and the selection are written before the rename.
+   build records of both files are written before the rename, the selection after.
 
 Every unpack (`unpacked::extract_appimage` and the APPLY helper
 `unpack_target_into_stage_sh`) runs `--appimage-extract` at `nice 19` in the
@@ -74,6 +77,7 @@ first ordinary start through it (and a receipt start) rewrites it to v2.
 | Disk full during unpack | Same; staged temp dir removed |
 | Kill mid-unpack after AppImage rename | Next launch restores the previous AppImage, whose record names its unpacked build |
 | Partial tree (no executable) | Verify fails before the tree is published |
+| Tree damaged later (power loss, partial restore from a backup) | `.okilum-tree` does not match: the AppImage runs and the tree is replaced |
 | Downgrade / foreign command | Unchanged refusal from `installation.rs` |
 | `noexec` home | Unchanged EACCES guard before publish |
 

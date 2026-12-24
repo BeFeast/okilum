@@ -118,9 +118,9 @@ stop_probe_tree() {
 }
 is_owned_regular_file() {
     test ! -L "$1" && test -f "$1" || return 1
-    _ir_uid=$(id -u)
-    _ir_meta=$(stat -c '%u %h' "$1" 2>/dev/null) || return 1
-    test "$_ir_meta" = "$_ir_uid 1"
+    test -O "$1" || return 1
+    _ir_meta=$(stat -c '%h' "$1" 2>/dev/null) || return 1
+    test "$_ir_meta" = 1
 }
 is_owned_regular_0600() {
     test ! -L "$1" && test -f "$1" || return 1
@@ -773,37 +773,51 @@ if ! is_hex64 "$_prev_exp" || test "${{_prev_sha%% *}}" != "$_prev_exp"; then
     printf '%s\n' "Previous AppImage checksum mismatch" >&2
     exit 1
 fi
-# Everything the next start may read is in place before the rename. Until then
-# the installed file keeps its own bound record, so that is made permanent
-# before the incoming record is reused for the previous file.
-commit_incoming_build_record_sh "$target"
+refuse_restore() {{
+    release_locks
+    printf '%s\n' "$1" >&2
+    exit 1
+}}
+# The rename below is the whole restore. Before it both files get a bound build
+# record, the installed one too: a copy from a backup has lost its own (#4238).
+# Then no start reads the selection, and it changes only after the rename.
+read_stage_build_sh "$best_stage"
+_cur_bound=""
 _prev_build=""
 if test "$target_name" = Okilum.AppImage && is_owned_regular_file "$parent/.appimage-owner"; then
+    if test -n "$stage_build"; then
+        _cur_id=$(file_identity_sh "$target") &&
+            {{ test "$(cat -- "$parent/.appimage-build" 2>/dev/null)" = "$stage_build $_cur_id" ||
+                write_build_record_value_sh "$stage_build $_cur_id" "$parent/.appimage-build"; }} ||
+            refuse_restore "Could not record the installed build before restore"
+        _cur_bound=1
+    else
+        commit_incoming_build_record_sh "$target"
+        if bound_build_sh; then _cur_bound=1; fi
+    fi
     if is_owned_regular_0600 "$best_stage/previous-build"; then
         _prev_build=$(cat -- "$best_stage/previous-build" 2>/dev/null) || _prev_build=""
     elif is_owned_regular_0600 "$best_stage/previous-build-record"; then
         _pbr=$(cat -- "$best_stage/previous-build-record" 2>/dev/null) || _pbr=""
         _prev_build=${{_pbr%% *}}
     fi
+    if test -z "$_prev_build" && is_owned_regular_0600 "$best_stage/previous-unpacked-build"; then
+        read -r _prev_build < "$best_stage/previous-unpacked-build" || :
+    fi
     if test -n "$_prev_build"; then
         if ! is_uint "$_prev_build" ||
             ! _prev_id=$(file_identity_sh "$best_stage/previous.AppImage") ||
             ! write_build_record_value_sh "$_prev_build $_prev_id" "$parent/.appimage-build-incoming"; then
-            release_locks
-            printf '%s\n' "Could not stage previous AppImage build record before restore" >&2
-            exit 1
+            refuse_restore "Could not stage previous AppImage build record before restore"
         fi
     fi
 fi
-if ! restore_active_sh "$best_stage"; then
-    if test -z "$_prev_build"; then
-        # Without a record the selection of the replaced build would decide.
-        release_locks
-        printf '%s\n' "Could not deselect the installed build before restore" >&2
-        exit 1
-    fi
-    # The restored build may be older and bring a launcher that reads only this.
-    rm -f -- "$parent/.unpacked-active" || :
+# Without both records the selection could decide for the wrong file. Without
+# a selection the AppImage itself runs, which is right on either side.
+if test "$target_name" = Okilum.AppImage &&
+    {{ test -z "$_cur_bound" || test -z "$_prev_build"; }}; then
+    rm -f -- "$parent/.unpacked-active" ||
+        refuse_restore "Could not deselect the installed build before restore"
 fi
 mv -f -- "$best_stage/previous.AppImage" "$target"
 sync -- "$target" "$parent" || :
@@ -815,6 +829,8 @@ elif test "$target_name" = Okilum.AppImage; then
         rm -f -- "$parent/.appimage-build" && sync -- "$parent" || :
     fi
 fi
+# The restored build may be older and bring a launcher that reads only this.
+restore_active_sh "$best_stage" || rm -f -- "$parent/.unpacked-active" || :
 if test ! -L "$best_stage/apply.log" && test -w "$best_stage"; then
     printf '%s\n' 'Explicitly restored previous AppImage' >> "$best_stage/apply.log" 2>/dev/null || :
 fi
@@ -1506,23 +1522,24 @@ fn restore_completed_previous(target: &Path, wait_for_lock: Duration) -> Result<
         crate::sha(&previous)? == previous_sha,
         "previous AppImage checksum mismatch"
     );
-    let old_build = read_previous_build_number(&stage);
-    // Stage the restored build metadata bound to previous.AppImage's inode BEFORE
-    // rename so a crash between rename and commit never leaves the build unknown.
-    // Until the rename the installed file keeps its own bound record, so that is
-    // made permanent before the incoming record is reused (#4238).
-    crate::installation::promote_incoming_build(target)?;
+    // The rename below is the whole restore. Before it both files get a bound
+    // build record, the installed one too: a copy from a backup has lost its own
+    // (#4238). Then no start reads the selection, and it changes only after the
+    // rename. A crash in between never leaves the build unknown.
+    let bound = crate::installation::bind_installed(target, crate::unpacked::stage_build(&stage))
+        .context("Could not record the installed build before restore")?;
+    checkpoint("bound")?;
+    let old_build = read_previous_build_number(&stage)
+        .or_else(|| crate::unpacked::read_previous_unpacked_build(&stage));
     if let Some(old_build) = old_build {
         crate::installation::note_incoming(target, &previous, old_build)?;
     }
-    if let Err(error) = crate::unpacked::restore_unpacked_active_from_stage(target, &stage) {
-        // Without a record the selection of the replaced build would decide.
-        ensure!(
-            old_build.is_some(),
-            "Could not deselect the installed build before restore: {error:#}"
-        );
-        // The restored build may be older and bring a launcher that reads only this.
-        let _ = crate::unpacked::remove_active(target);
+    let managed_name = target.file_name() == Some(std::ffi::OsStr::new("Okilum.AppImage"));
+    if managed_name && !(bound && old_build.is_some()) {
+        // Without both records the selection could decide for the wrong file.
+        // Without a selection the AppImage itself runs, right on either side.
+        crate::unpacked::remove_active(target)
+            .context("Could not deselect the installed build before restore")?;
     }
     checkpoint("restore")?;
     fs::rename(&previous, target)?;
@@ -1534,6 +1551,10 @@ fn restore_completed_previous(target: &Path, wait_for_lock: Duration) -> Result<
         let _ = crate::installation::restore_build_record(target, old_build);
     } else {
         crate::installation::clear_build_records(target);
+    }
+    // The restored build may be older and bring a launcher that reads only this.
+    if crate::unpacked::restore_unpacked_active_from_stage(target, &stage).is_err() {
+        let _ = crate::unpacked::remove_active(target);
     }
     let log = stage.join("apply.log");
     if !fs::symlink_metadata(&log).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -1887,9 +1908,11 @@ pub fn cli_restore_previous_update() -> Option<i32> {
     }
 }
 
-/// `exe` runs from `unpacked/<build>` beside `image`, but the committed record
-/// of the installed file names another build. An unconfirmed update has only an
-/// incoming record, so it never triggers this.
+/// `exe` runs from `unpacked/<build>` beside `image`, but the installed file is
+/// another build: the one that [`exec_image`] selects, so the build started
+/// instead never comes here again. The committed record has to say the same. An
+/// unconfirmed update has only an incoming one, and records that disagree prove
+/// nothing.
 fn is_replaced_runtime(image: &Path, exe: &Path) -> bool {
     let running = crate::unpacked::unpacked_root(image)
         .and_then(|root| Ok(fs::canonicalize(root)?))
@@ -1899,8 +1922,10 @@ fn is_replaced_runtime(image: &Path, exe: &Path) -> bool {
             build.parse::<u64>().ok()
         });
     running
-        .zip(crate::installation::committed_build(image))
-        .is_some_and(|(running, installed)| running != installed)
+        .zip(crate::unpacked::selected_build(image, None))
+        .is_some_and(|(running, selected)| {
+            running != selected && crate::installation::committed_build(image) == Some(selected)
+        })
 }
 
 /// Managed AppImage startup entry point: recover interrupted updates, install or
@@ -2917,6 +2942,8 @@ exit 23
         let new_sha = crate::sha(&new).unwrap();
         fs::write(&new, b"tampered").unwrap();
         if racing {
+            // Its own proof: the selection is about to name another build.
+            crate::unpacked::seal_tree(&tree, active).unwrap();
             let tree = crate::unpacked::version_dir(&target, 456).unwrap();
             executable(
                 &crate::unpacked::runtime_binary(&tree),

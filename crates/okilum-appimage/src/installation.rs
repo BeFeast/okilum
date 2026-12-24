@@ -57,7 +57,9 @@ fn identity(metadata: &fs::Metadata) -> String {
     )
 }
 fn read_build_record(record_path: &Path, current_identity: &str) -> Option<u64> {
-    regular(record_path).ok()?;
+    // The identity binds it, so its owner is enough, as in `bound_build_sh`.
+    let record = fs::symlink_metadata(record_path).ok()?;
+    (record.is_file() && record.uid() == unsafe { libc::geteuid() }).then_some(())?;
     let text = fs::read_to_string(record_path).ok()?;
     let (build, recorded) = text.trim().split_once(' ')?;
     (recorded == current_identity).then_some(())?;
@@ -114,6 +116,21 @@ pub(crate) fn restore_build_record(image: &Path, build: u64) -> Result<()> {
         write_build(image, build, image)?;
     }
     Ok(())
+}
+
+/// Give the installed file a committed record of its own before another file
+/// takes the incoming one (#4238). `build` is what a verified checksum says it
+/// is; without it only an existing record counts. `false`: no bound record.
+pub(crate) fn bind_installed(image: &Path, build: Option<u64>) -> Result<bool> {
+    if image.file_name() != Some(std::ffi::OsStr::new("Okilum.AppImage")) || owned(image).is_err() {
+        return Ok(false);
+    }
+    match build {
+        Some(build) if committed_build(image) == Some(build) => {}
+        Some(build) => write_build(image, build, image)?,
+        None => promote_incoming_build(image)?,
+    }
+    Ok(committed_build(image).is_some())
 }
 
 /// Commit `build` to `.appimage-build` only when `image` still resolves to the
@@ -588,7 +605,8 @@ pub(crate) fn install_with_desktop_changed(
 /// (#3910), meant for a background thread after the first frame (#4018).
 ///
 /// The extract runs without locks at the lowest CPU/IO priority into a
-/// private staging directory. Publishing then takes the install and update
+/// private staging directory, whose files are then synced; nothing waits for
+/// that (#4238). Publishing then takes the install and update
 /// locks without waiting, re-checks that the image is the same inode with
 /// the same size and mtime as before the extract, and renames the staging
 /// tree into place before writing the active record. A busy lock or a
@@ -614,7 +632,7 @@ pub fn publish_managed_unpacked(home: &Path, source: &Path, build: u64) -> Resul
     let staging = if tree_ready {
         None
     } else {
-        Some(crate::unpacked::extract_to_staging(&image)?)
+        Some(crate::unpacked::extract_to_staging(&image, publish_build)?)
     };
     let install_lock = open_install_lock(&image)?;
     match install_lock.try_lock() {
@@ -1881,7 +1899,12 @@ if [ "${2-}" = "$UPDATE_TARGET" ]; then kill -KILL "$PPID"; fi
             "record_running must not promote metadata while update_lock is held"
         );
         drop(lock);
-        record_running(home.path(), &image, 7800).unwrap();
+        // Another test's fork can hold the lock for a moment after its release,
+        // and record_running skips a busy lock.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while committed_build(&image).is_none() && Instant::now() < deadline {
+            record_running(home.path(), &image, 7800).unwrap();
+        }
         assert_eq!(committed_build(&image), Some(7800));
 
         // commit_build_for_identity refuses to stamp an old build onto a replaced inode.
