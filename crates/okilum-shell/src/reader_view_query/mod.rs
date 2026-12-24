@@ -123,18 +123,19 @@ pub(super) fn render(
                     }
                     match output {
                         Ok((headings, evaluated)) => {
-                            let configure = |text: &Entity<TextViewState>, links: &[_], cx: &mut App| {
-                                let view = reader_plugins(
-                                    reader.vault_root.clone(),
-                                    TextView::new(text),
-                                    reader_handle,
-                                    reader.sel_format,
-                                    reader.pane.link_presentations.clone(),
-                                    links,
-                                    false,
-                                );
-                                text.update(cx, |state, cx| view.prepare_state(state, cx));
-                            };
+                            let configure =
+                                |text: &Entity<TextViewState>, links: &[_], cx: &mut App| {
+                                    let view = reader_plugins(
+                                        reader.vault_root.clone(),
+                                        TextView::new(text),
+                                        reader_handle,
+                                        reader.sel_format,
+                                        reader.pane.link_presentations.clone(),
+                                        links,
+                                        false,
+                                    );
+                                    text.update(cx, |state, cx| view.prepare_state(state, cx));
+                                };
                             publish(cache, headings, evaluated, configure, cx);
                         }
                         Err(reason) => {
