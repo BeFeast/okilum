@@ -8,10 +8,12 @@ use chrono::{Datelike as _, TimeZone as _};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use okilum_core::workbench::{self, Activity, Index, Unit};
 use okilum_shell_kit::brand;
+use okilum_shell_platform::diagnostic_trace::Trace;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub fn clock() -> (u64, u64, u64) {
     let now = chrono::Local::now();
@@ -484,6 +486,64 @@ pub fn early(snapshot: &okilum_core::vault::warm::Snapshot, root: &Path) -> Opti
         labels: labels(&index),
         index: Arc::new(index),
     })
+}
+
+/// Builds early rows beside the preparation worker, which never waits for them.
+pub struct EarlyRows {
+    root: PathBuf,
+    executor: gpui::BackgroundExecutor,
+    trace: Option<Trace>,
+    wanted: Arc<dyn Fn() -> bool + Send + Sync>,
+    send: Arc<dyn Fn(Early) -> bool + Send + Sync>,
+    started: AtomicU32,
+    /// The newest build already sent: an older snapshot never follows it.
+    sent: Arc<Mutex<u32>>,
+}
+
+impl EarlyRows {
+    /// `wanted` is false once the load was cancelled; `send` publishes rows and
+    /// says whether they were taken.
+    pub fn new(
+        root: &Path,
+        executor: gpui::BackgroundExecutor,
+        trace: Option<Trace>,
+        wanted: impl Fn() -> bool + Send + Sync + 'static,
+        send: impl Fn(Early) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            root: root.to_owned(),
+            executor,
+            trace,
+            wanted: Arc::new(wanted),
+            send: Arc::new(send),
+            started: Default::default(),
+            sent: Default::default(),
+        }
+    }
+
+    pub fn build(&self, snapshot: &okilum_core::vault::warm::Snapshot) {
+        let order = self.started.fetch_add(1, Ordering::Relaxed) + 1;
+        let snapshot = snapshot.clone();
+        let (root, trace) = (self.root.clone(), self.trace.clone());
+        let (wanted, send, sent) = (self.wanted.clone(), self.send.clone(), self.sent.clone());
+        self.executor
+            .spawn(async move {
+                let _phase = trace.as_ref().map(|trace| trace.phase("now_early_build"));
+                if !wanted() {
+                    return;
+                }
+                let Some(early) = early(&snapshot, &root) else {
+                    return;
+                };
+                let Ok(mut sent) = sent.lock() else {
+                    return;
+                };
+                if *sent < order && send(early) {
+                    *sent = order;
+                }
+            })
+            .detach();
+    }
 }
 
 /// Local times of the shown changes. Timezone lookup stays off the render path.

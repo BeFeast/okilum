@@ -655,6 +655,7 @@ impl Reader {
         // A recent-notes gesture and its deferred Control release belong to the
         // pane that started them, never to the newly active one.
         self.recent_switcher.cancel();
+        self.now_row_opening = None;
         self.outline_list
             .reset_with_uniform_height(self.pane.outline.len(), px(OUTLINE_ROW_HEIGHT));
         if !self.pane.current_rel.is_empty() {

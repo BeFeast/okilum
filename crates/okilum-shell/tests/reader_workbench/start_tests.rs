@@ -271,6 +271,68 @@ fn an_older_missing_row_does_not_return_to_now(cx: &mut TestAppContext) {
     assert!(!reader.showing_now_feed(visual));
 }
 
+/// Opens a row whose note is gone, runs `views` before its result arrives, and
+/// says whether Now came back.
+fn returns_to_now(cx: &mut TestAppContext, before: &[&str], after: &[&str]) -> bool {
+    let start = Start::new();
+    let gone = start.note("Gone", 10);
+    start.note("Kept", 20);
+    start.previous_session();
+    std::fs::remove_file(start.root.join(&gone)).unwrap();
+    let (reader, visual, _load) = start.restart(cx);
+    for view in before {
+        reader.update_in(visual, |r, window| r.choose_view(view, window));
+        visual.run_until_parked();
+    }
+    let (opening, hold) = async_channel::bounded(1);
+    reader.update_in(visual, |r, window| {
+        r.open_row(&gone, Some(hold), window);
+        assert!(!r.now_page(), "the row is being opened");
+    });
+    for view in after {
+        reader.update_in(visual, |r, window| r.choose_view(view, window));
+        visual.run_until_parked();
+    }
+    opening.try_send(()).unwrap();
+    visual.run_until_parked();
+    if after.contains(&"pane") {
+        // The result waits for its own pane.
+        reader.update_in(visual, |r, window| r.choose_view("pane", window));
+        visual.run_until_parked();
+    }
+    reader.update(visual, |r| r.now_page())
+}
+
+#[gpui::test]
+fn a_missing_row_returns_to_now(cx: &mut TestAppContext) {
+    assert!(returns_to_now(cx, &[], &[]));
+}
+
+#[gpui::test]
+fn a_missing_row_keeps_a_later_tree(cx: &mut TestAppContext) {
+    assert!(!returns_to_now(cx, &[], &["tree"]));
+}
+
+#[gpui::test]
+fn a_missing_row_keeps_later_files(cx: &mut TestAppContext) {
+    assert!(!returns_to_now(cx, &[], &["files"]));
+}
+
+#[gpui::test]
+fn a_missing_row_keeps_later_projects(cx: &mut TestAppContext) {
+    assert!(!returns_to_now(cx, &[], &["projects"]));
+}
+
+#[gpui::test]
+fn a_missing_row_keeps_later_settings(cx: &mut TestAppContext) {
+    assert!(!returns_to_now(cx, &[], &["settings"]));
+}
+
+#[gpui::test]
+fn a_missing_row_keeps_a_later_pane(cx: &mut TestAppContext) {
+    assert!(!returns_to_now(cx, &["split"], &["pane"]));
+}
+
 /// Retry starts another load; an opening from before it is not taken over.
 #[gpui::test]
 fn a_retry_drops_an_opening_from_before_it(cx: &mut TestAppContext) {

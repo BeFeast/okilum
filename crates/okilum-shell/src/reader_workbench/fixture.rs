@@ -282,6 +282,26 @@ impl WorkbenchMut<'_, '_> {
         self.reader.open_now_row(path, window, self.cx);
     }
 
+    /// Chooses another view, as its control does.
+    pub fn choose_view(&mut self, view: &str, window: &mut Window) {
+        let (r, cx) = (&mut *self.reader, &mut *self.cx);
+        match view {
+            "tree" => r.set_left_mode(LeftMode::Tree, window, cx),
+            "files" => r.show_vault_files(window, cx),
+            "projects" => {
+                r.show_app_section(reader_project_navigation::Section::Projects, window, cx)
+            }
+            "settings" => reader_settings::show_vault(Some(cx.weak_entity()), cx),
+            "pane" => r.focus_other_pane(window, cx),
+            "split" => r.toggle_split(window, cx),
+            _ => panic!("unknown view {view}"),
+        }
+    }
+
+    pub fn now_page(&self) -> bool {
+        self.reader.ui_state.now_page
+    }
+
     pub fn retry(&mut self, window: &mut Window) {
         self.reader.retry_loading(window, self.cx);
     }

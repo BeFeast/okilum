@@ -6,7 +6,6 @@ use okilum_shell_text::now_workbench_ui::{self as ui, clock};
 pub(super) use okilum_shell_text::now_workbench_ui::{from_snapshot, shown_time, update_index};
 use reader_sidebar::LeftMode;
 mod early;
-pub(super) use early::EarlyRows;
 /// Entry points for the Now workbench integration harness (epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod fixture;
@@ -176,6 +175,7 @@ impl Reader {
         if self.single_file || self.project_navigation.active.is_some() {
             return;
         }
+        self.now_row_opening = None;
         if mode == LeftMode::Now {
             self.set_now_enabled(true, window, cx);
         } else {

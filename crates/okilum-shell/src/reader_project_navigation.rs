@@ -518,6 +518,7 @@ impl Reader {
         if !reader_features::enabled(reader_features::Feature::Agents, cx) {
             return;
         }
+        self.now_row_opening = None;
         self.project_navigation.generation = self.project_navigation.generation.wrapping_add(1);
         let generation = self.project_navigation.generation;
         let vault = self.vault_root.clone();

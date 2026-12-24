@@ -1,65 +1,6 @@
 //! Now rows shown before the vault is accepted, and their quiet correction (#4107).
 use super::*;
-use okilum_core::vault::warm::Snapshot;
 use okilum_shell_text::now_workbench_ui::Early;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
-
-/// Builds rows beside the preparation worker, which never waits for them.
-pub(crate) struct EarlyRows {
-    root: PathBuf,
-    send: async_channel::Sender<reader_loading::Event>,
-    cancel: reader_loading::Cancellation,
-    executor: gpui::BackgroundExecutor,
-    trace: Option<reader_diagnostics::Trace>,
-    started: AtomicU32,
-    /// The newest build already sent: an older snapshot never follows it.
-    sent: Arc<Mutex<u32>>,
-}
-
-impl EarlyRows {
-    pub(crate) fn new(
-        root: &Path,
-        send: &async_channel::Sender<reader_loading::Event>,
-        cancel: &reader_loading::Cancellation,
-        executor: gpui::BackgroundExecutor,
-        trace: Option<reader_diagnostics::Trace>,
-    ) -> Self {
-        Self {
-            root: root.to_owned(),
-            send: send.clone(),
-            cancel: cancel.clone(),
-            executor,
-            trace,
-            started: Default::default(),
-            sent: Default::default(),
-        }
-    }
-
-    pub(crate) fn build(&self, snapshot: &Snapshot) {
-        let order = self.started.fetch_add(1, Ordering::Relaxed) + 1;
-        let snapshot = snapshot.clone();
-        let (root, send, sent) = (self.root.clone(), self.send.clone(), self.sent.clone());
-        let (cancel, trace) = (self.cancel.clone(), self.trace.clone());
-        self.executor
-            .spawn(async move {
-                let _phase = trace.as_ref().map(|trace| trace.phase("now_early_build"));
-                if cancel.check().is_err() {
-                    return;
-                }
-                let Some(early) = ui::early(&snapshot, &root) else {
-                    return;
-                };
-                let Ok(mut sent) = sent.lock() else {
-                    return;
-                };
-                if *sent < order && send.try_send(reader_loading::Event::Now(early)).is_ok() {
-                    *sent = order;
-                }
-            })
-            .detach();
-    }
-}
 
 impl Reader {
     /// Rows for the page only: `workbench` stays empty until the vault is
@@ -131,7 +72,8 @@ impl Reader {
     }
 
     /// A row of Now may name a note deleted since. If its opening is still the
-    /// newest one, go back to Now with a short message instead of an error.
+    /// newest one and no other view was chosen after it (`now_row_opening`), go
+    /// back to Now with a short message instead of an error.
     pub(crate) fn return_to_now(
         &mut self,
         rel: &str,
@@ -139,11 +81,10 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let missing = error.chain().any(|cause| {
-            cause
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        });
+        // A nested error may be about another file.
+        let missing = error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound);
         let ticket = Some(self.pane.preparation_ticket());
         if !missing || self.now_row_opening.take() != ticket {
             return false;

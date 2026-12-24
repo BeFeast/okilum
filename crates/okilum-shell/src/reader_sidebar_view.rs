@@ -642,6 +642,7 @@ impl Reader {
         self.resizing_panel = None;
         self.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
         self.sidebar.files_revealed = true;
+        self.now_row_opening = None;
         self.panels.open(reader_layout::Panel::Notes);
         if self.panels.auto_hide_left {
             self.panels.reveal_panel(reader_layout::DockPanelId::Vault);
@@ -806,6 +807,7 @@ impl Reader {
         self.resizing_panel = None;
         self.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
         self.sidebar.files_revealed = true;
+        self.now_row_opening = None;
         self.panels.open(reader_layout::Panel::Notes);
         if self
             .sidebar

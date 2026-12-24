@@ -3304,8 +3304,11 @@ impl Reader {
                         send.send_blocking(Event::Siblings(vault, watcher)).map_err(|_| anyhow::anyhow!("Reader closed"))?;
                         return Ok(());
                     }
-                    let early = reader_workbench::EarlyRows::new(
-                        &root, &send, &cancel, executor, opts.diagnostics.clone(),
+                    let (rows, stop) = (send.clone(), cancel.clone());
+                    let early = okilum_shell_text::now_workbench_ui::EarlyRows::new(
+                        &root, executor, opts.diagnostics.clone(),
+                        move || stop.check().is_ok(),
+                        move |early| rows.try_send(Event::Now(early)).is_ok(),
                     );
                     let early_now = |snapshot: &_| {
                         if early_now {
