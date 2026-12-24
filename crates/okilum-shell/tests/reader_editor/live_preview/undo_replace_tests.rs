@@ -219,6 +219,50 @@ fn composing(live: bool, cx: &mut TestAppContext) {
     note.expect(&after, after.len()..after.len());
 }
 
+/// The first marked text is the selected text itself, so it changes nothing.
+fn composing_the_same(live: bool, edit_between: bool, cx: &mut TestAppContext) {
+    let mut note = open_note("", live, cx);
+    note.type_text("a");
+    note.press(SELECT_WORD);
+    note.expect("a", 0..1);
+    note.ime(live, Ime::Mark("a"));
+    let before = if edit_between { "b" } else { "a" };
+    if edit_between {
+        let input = note
+            .reader
+            .read_with(note.visual, |reader, _| reader.editing_input());
+        input.update_in(note.visual, |input, window, cx| {
+            assert!(input.replace_source_edits(&[(0..1, "b".into())], 1..1, window, cx));
+        });
+        note.visual.run_until_parked();
+    }
+    note.ime(live, Ime::Mark("á"));
+    note.ime(live, Ime::Commit("á"));
+    assert_eq!(note.text(), "á");
+    note.press(UNDO);
+    assert_eq!(note.text(), before);
+    note.press(REDO);
+    assert_eq!(note.text(), "á");
+    note.press(UNDO);
+    note.press(UNDO);
+    assert_eq!(note.text(), if edit_between { "a" } else { "" });
+}
+
+#[gpui::test]
+fn composing_the_selected_letter_in_source_keeps_it_for_undo(cx: &mut TestAppContext) {
+    composing_the_same(false, false, cx);
+}
+
+#[gpui::test]
+fn composing_the_selected_letter_in_live_preview_keeps_it_for_undo(cx: &mut TestAppContext) {
+    composing_the_same(true, false, cx);
+}
+
+#[gpui::test]
+fn an_edit_during_a_composition_in_live_preview_stays_its_own_step(cx: &mut TestAppContext) {
+    composing_the_same(true, true, cx);
+}
+
 #[gpui::test]
 fn composing_over_a_selection_in_source_is_one_undo_step(cx: &mut TestAppContext) {
     composing(false, cx);
