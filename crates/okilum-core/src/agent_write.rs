@@ -12,6 +12,8 @@
 //! - `propose_edit` stores proposals durably outside the vault and outside the deletable search
 //!   index (under `<state_dir>/agent-writes/<vault_scope>/`), never touches the note, checks
 //!   `expected_revision`, and is idempotent by `operation_id`.
+//! - Accepting a proposal moves the pending ones of the same base revision to the new revision when
+//!   their byte ranges provably do not meet it (`rebase`, #4261). All others keep the conflict.
 
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
@@ -26,6 +28,8 @@ use uuid::Uuid;
 
 use crate::agent_source::bytes_revision;
 use crate::vault;
+
+mod rebase;
 
 pub const SETTINGS_SCHEMA: &str = "okilum-agent-write/v1";
 pub const PROPOSAL_SCHEMA: &str = "okilum-agent-proposal/v1";
@@ -287,6 +291,12 @@ pub struct AgentProposal {
     pub conflict_current_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_digest: Option<String>,
+    /// The edits behind `proposed_base64`, as ranges of the `expected_revision` bytes. Absent for
+    /// whole-content proposals and those stored before #4261; such a proposal is never moved to
+    /// another revision. `proposed_base64` always stays the complete note for `expected_revision`,
+    /// so a build that ignores this field still accepts or refuses the proposal correctly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edits: Option<Vec<ByteRangeEdit>>,
 }
 
 impl AgentProposal {
@@ -356,6 +366,8 @@ pub struct AcceptProposalResult {
 #[allow(dead_code)]
 pub(crate) enum CommitPoint {
     AfterReplaceBeforeAck,
+    AckedBeforeRebase,
+    OneRebased,
 }
 
 /// Resolve the default durable application state directory (shared by `okilum-shell` and `okilum-cored`).
@@ -475,6 +487,22 @@ fn validate_id(id: &str, label: &str) -> Result<(), AgentWriteError> {
     Ok(())
 }
 
+fn replacement_bytes(edit: &ByteRangeEdit) -> Result<Vec<u8>, AgentWriteError> {
+    match (&edit.replacement, &edit.replacement_base64) {
+        (Some(text), None) => Ok(text.as_bytes().to_vec()),
+        (None, Some(b64)) => STANDARD.decode(b64).map_err(|err| {
+            AgentWriteError::new(
+                AgentWriteErrorCode::InvalidRequest,
+                format!("invalid replacement_base64: {err}"),
+            )
+        }),
+        _ => Err(AgentWriteError::new(
+            AgentWriteErrorCode::InvalidRequest,
+            "each edit must provide exactly one of `replacement` or `replacement_base64`",
+        )),
+    }
+}
+
 /// Apply either `content_base64` or non-overlapping `edits` to `current` bytes.
 pub fn resolve_proposed_bytes(
     current: Option<&[u8]>,
@@ -513,21 +541,7 @@ pub fn resolve_proposed_bytes(
                         ));
                     }
                 }
-                let replacement_bytes = match (&edit.replacement, &edit.replacement_base64) {
-                    (Some(text), None) => text.as_bytes().to_vec(),
-                    (None, Some(b64)) => STANDARD.decode(b64).map_err(|err| {
-                        AgentWriteError::new(
-                            AgentWriteErrorCode::InvalidRequest,
-                            format!("invalid replacement_base64: {err}"),
-                        )
-                    })?,
-                    _ => {
-                        return Err(AgentWriteError::new(
-                            AgentWriteErrorCode::InvalidRequest,
-                            "each edit must provide exactly one of `replacement` or `replacement_base64`",
-                        ));
-                    }
-                };
+                let replacement_bytes = replacement_bytes(edit)?;
                 normalized.push((start, end, replacement_bytes));
             }
             normalized.sort_by_key(|(start, end, _)| (*start, *end));
@@ -567,6 +581,21 @@ pub fn resolve_proposed_bytes(
             "either `content_base64` or `edits` is required",
         )),
     }
+}
+
+fn validate_write_request(request: &AgentWriteRequest) -> Result<(), AgentWriteError> {
+    validate_id(&request.operation_id, "operation_id")?;
+    validate_vault_relative_path(&request.path)?;
+    if let Some(rev) = &request.expected_revision {
+        validate_revision(rev)?;
+    }
+    if request.content_base64.is_some() == request.edits.is_some() {
+        return Err(AgentWriteError::new(
+            AgentWriteErrorCode::InvalidRequest,
+            "provide exactly one of `content_base64` or `edits`",
+        ));
+    }
+    Ok(())
 }
 
 struct VaultLock {
@@ -1005,21 +1034,21 @@ impl AgentWriteStore {
         &self,
         request: AgentWriteRequest,
         enforce_allowlist: bool,
+        hook: Option<&mut dyn FnMut(CommitPoint) -> Result<(), AgentWriteError>>,
+    ) -> Result<AgentWriteReceipt, AgentWriteError> {
+        validate_write_request(&request)?;
+        let _lock = self.lock()?;
+        self.write_source_locked(request, enforce_allowlist, hook)
+    }
+
+    /// The body of `write_source`. The caller holds this store's lock.
+    fn write_source_locked(
+        &self,
+        request: AgentWriteRequest,
+        enforce_allowlist: bool,
         mut hook: Option<&mut dyn FnMut(CommitPoint) -> Result<(), AgentWriteError>>,
     ) -> Result<AgentWriteReceipt, AgentWriteError> {
-        validate_id(&request.operation_id, "operation_id")?;
-        validate_vault_relative_path(&request.path)?;
-        if let Some(rev) = &request.expected_revision {
-            validate_revision(rev)?;
-        }
-        if request.content_base64.is_some() == request.edits.is_some() {
-            return Err(AgentWriteError::new(
-                AgentWriteErrorCode::InvalidRequest,
-                "provide exactly one of `content_base64` or `edits`",
-            ));
-        }
-
-        let _lock = self.lock()?;
+        validate_write_request(&request)?;
         let _authority = okilum_write_authority::operation(&self.vault_root).map_err(|err| {
             AgentWriteError::new(
                 AgentWriteErrorCode::Indeterminate,
@@ -1298,6 +1327,7 @@ impl AgentWriteStore {
         let req_digest = propose_request_digest(&request);
 
         let _lock = self.lock()?;
+        self.try_finish_interrupted_accepts(Some(&request.path));
 
         // Check idempotency against the stored request digest (independent of current disk bytes).
         let existing_proposals = self.load_all_proposals_unlocked()?;
@@ -1378,6 +1408,7 @@ impl AgentWriteStore {
             resulting_revision: None,
             conflict_current_revision: None,
             request_digest: Some(req_digest),
+            edits: request.edits,
         };
         self.save_proposal_unlocked(&proposal)?;
 
@@ -1453,6 +1484,7 @@ impl AgentWriteStore {
             validate_vault_relative_path(p)?;
         }
         let _lock = self.lock()?;
+        self.try_finish_interrupted_accepts(path_filter);
         let proposals = self.load_all_proposals_unlocked()?;
         Ok(proposals
             .iter()
@@ -1468,6 +1500,7 @@ impl AgentWriteStore {
     ) -> Result<Vec<AgentProposal>, AgentWriteError> {
         validate_vault_relative_path(rel_path)?;
         let _lock = self.lock()?;
+        self.try_finish_interrupted_accepts(Some(rel_path));
         let proposals = self.load_all_proposals_unlocked()?;
         Ok(proposals
             .into_iter()
@@ -1478,6 +1511,18 @@ impl AgentWriteStore {
     pub fn proposal_status(&self, proposal_id: &str) -> Result<AgentProposal, AgentWriteError> {
         validate_id(proposal_id, "proposal_id")?;
         let _lock = self.lock()?;
+        let proposal = self.existing_proposal_unlocked(proposal_id)?;
+        if proposal.status != ProposalStatus::Pending {
+            return Ok(proposal);
+        }
+        self.try_finish_interrupted_accepts(Some(&proposal.path));
+        self.existing_proposal_unlocked(proposal_id)
+    }
+
+    fn existing_proposal_unlocked(
+        &self,
+        proposal_id: &str,
+    ) -> Result<AgentProposal, AgentWriteError> {
         self.load_proposal_unlocked(proposal_id)?.ok_or_else(|| {
             AgentWriteError::new(
                 AgentWriteErrorCode::NotFound,
@@ -1489,12 +1534,12 @@ impl AgentWriteStore {
     pub fn reject_proposal(&self, proposal_id: &str) -> Result<AgentProposal, AgentWriteError> {
         validate_id(proposal_id, "proposal_id")?;
         let _lock = self.lock()?;
-        let mut proposal = self.load_proposal_unlocked(proposal_id)?.ok_or_else(|| {
-            AgentWriteError::new(
-                AgentWriteErrorCode::NotFound,
-                format!("proposal not found: {proposal_id}"),
-            )
-        })?;
+        let mut proposal = self.existing_proposal_unlocked(proposal_id)?;
+        if proposal.status == ProposalStatus::Pending {
+            // An Accept that already wrote the note cannot be rejected any more.
+            self.finish_interrupted_accepts(Some(&proposal.path))?;
+            proposal = self.existing_proposal_unlocked(proposal_id)?;
+        }
         match proposal.status {
             ProposalStatus::Rejected => Ok(proposal),
             ProposalStatus::Accepted => Err(AgentWriteError::new(
@@ -1510,56 +1555,31 @@ impl AgentWriteStore {
         }
     }
 
-    /// Record a conflict detected when accepting a proposal (e.g., from the UI).
-    pub fn mark_proposal_conflict(
-        &self,
-        proposal_id: &str,
-        current_revision: Option<String>,
-    ) -> Result<AgentProposal, AgentWriteError> {
-        validate_id(proposal_id, "proposal_id")?;
-        let _lock = self.lock()?;
-        let mut proposal = self.load_proposal_unlocked(proposal_id)?.ok_or_else(|| {
-            AgentWriteError::new(
-                AgentWriteErrorCode::NotFound,
-                format!("proposal not found: {proposal_id}"),
-            )
-        })?;
-        proposal.status = ProposalStatus::Conflict;
-        proposal.conflict_current_revision = current_revision;
-        proposal.resolved_at = Some(Utc::now().to_rfc3339());
-        self.save_proposal_unlocked(&proposal)?;
-        Ok(proposal)
-    }
-
-    /// Mark a proposal accepted after the desktop editor's normal save path committed it.
-    pub fn mark_proposal_accepted(
-        &self,
-        proposal_id: &str,
-        resulting_revision: String,
-    ) -> Result<AgentProposal, AgentWriteError> {
-        validate_id(proposal_id, "proposal_id")?;
-        let _lock = self.lock()?;
-        let mut proposal = self.load_proposal_unlocked(proposal_id)?.ok_or_else(|| {
-            AgentWriteError::new(
-                AgentWriteErrorCode::NotFound,
-                format!("proposal not found: {proposal_id}"),
-            )
-        })?;
-        proposal.status = ProposalStatus::Accepted;
-        proposal.resulting_revision = Some(resulting_revision);
-        proposal.resolved_at = Some(Utc::now().to_rfc3339());
-        self.save_proposal_unlocked(&proposal)?;
-        Ok(proposal)
-    }
-
     /// Accept a pending proposal using the revision-checked atomic write path.
-    /// If the note changed since `propose_edit`, returns `conflict` and never overwrites.
+    /// If the note changed since `propose_edit`, returns `conflict` and never overwrites. Pending
+    /// proposals of the same base revision then follow the note where that needs no guess.
     pub fn accept_proposal(
         &self,
         proposal_id: &str,
     ) -> Result<AcceptProposalResult, AgentWriteError> {
+        self.accept_proposal_inner(proposal_id, &mut |_| Ok(()))
+    }
+
+    /// One lock covers the note write and the other proposals. Order on disk: note, its receipt,
+    /// the moved proposals, and last this proposal's `Accepted`. Until that last step the pending
+    /// proposal with a committed operation tells `finish_interrupted_accepts` to resume.
+    fn accept_proposal_inner(
+        &self,
+        proposal_id: &str,
+        hook: &mut dyn FnMut(CommitPoint) -> Result<(), AgentWriteError>,
+    ) -> Result<AcceptProposalResult, AgentWriteError> {
         validate_id(proposal_id, "proposal_id")?;
-        let proposal = self.proposal_status(proposal_id)?;
+        let _lock = self.lock()?;
+        let mut proposal = self.existing_proposal_unlocked(proposal_id)?;
+        if proposal.status == ProposalStatus::Pending {
+            self.finish_interrupted_accepts(Some(&proposal.path))?;
+            proposal = self.existing_proposal_unlocked(proposal_id)?;
+        }
         if proposal.status == ProposalStatus::Accepted {
             let rev = proposal
                 .resulting_revision
@@ -1581,18 +1601,24 @@ impl AgentWriteStore {
             ));
         }
 
-        let write_req = AgentWriteRequest {
-            path: proposal.path.clone(),
-            expected_revision: proposal.expected_revision.clone(),
-            content_base64: Some(proposal.proposed_base64.clone()),
-            edits: None,
-            operation_id: format!("accept-{proposal_id}"),
-        };
+        let write_req = self.accept_request(&proposal)?;
+        let operation_id = write_req.operation_id.clone();
         // Explicit user Accept is allowed for any vault folder (bypasses direct-write allowlist),
         // while still enforcing the exact SourceWrite revision check and atomic replacement.
-        match self.write_source_inner(write_req, false, None) {
+        match self.write_source_locked(write_req, false, Some(&mut *hook)) {
             Ok(receipt) => {
-                let updated = self.mark_proposal_accepted(proposal_id, receipt.revision.clone())?;
+                hook(CommitPoint::AckedBeforeRebase)?;
+                let updated = self
+                    .finish_accept(proposal, &operation_id, &receipt, hook)
+                    .map_err(|err| {
+                        AgentWriteError::new(
+                            AgentWriteErrorCode::Indeterminate,
+                            format!(
+                                "the edit is in the note, but the proposals were not updated: {}",
+                                err.message
+                            ),
+                        )
+                    })?;
                 Ok(AcceptProposalResult {
                     proposal: updated,
                     previous_revision: receipt.previous_revision,
@@ -1600,11 +1626,13 @@ impl AgentWriteStore {
                 })
             }
             Err(err) if err.code == AgentWriteErrorCode::Conflict => {
-                let current_rev = err
+                proposal.status = ProposalStatus::Conflict;
+                proposal.conflict_current_revision = err
                     .conflict
                     .as_ref()
                     .and_then(|c| c.current_revision.clone());
-                let _ = self.mark_proposal_conflict(proposal_id, current_rev);
+                proposal.resolved_at = Some(Utc::now().to_rfc3339());
+                let _ = self.save_proposal_unlocked(&proposal);
                 Err(err)
             }
             Err(err) => Err(err),
@@ -2213,6 +2241,7 @@ mod tests {
                     AgentWriteErrorCode::Indeterminate,
                     "simulated crash after replace before ack",
                 )),
+                _ => unreachable!("only an Accept gets here"),
             })
             .unwrap_err();
         assert_eq!(crash.code, AgentWriteErrorCode::Indeterminate);
@@ -2367,6 +2396,7 @@ mod tests {
                     AgentWriteErrorCode::Indeterminate,
                     "simulated crash",
                 )),
+                _ => unreachable!("only an Accept gets here"),
             })
             .unwrap_err();
         assert_eq!(err.code, AgentWriteErrorCode::Indeterminate);
