@@ -213,13 +213,29 @@ jobs:
   # The exact-head fast gate uses hosted Linux (#3218). The shared phase
   # script retains every check and deadline, with strict hosted receipts.
   # Optional full-pool measurements remain independent in linux-pool.
-  pre-merge:
+  # Three disjoint parts of pool-pre-merge.sh on parallel runners. The required
+  # result is the `pre-merge` job below, which needs a full receipt of each part.
+  pre-merge-part:
     if: ${{ startsWith(github.ref, 'refs/heads/agent-checks-fast/') || github.event_name == 'schedule' }}
+    name: pre-merge-part (${{ matrix.part }})
     runs-on: ubuntu-24.04
     # Keep the prior 30 min execution bound inside the unchanged job ceiling.
     timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: checks
+            packages: ffmpeg libheif-examples libheif-plugin-libde265 gnupg gpgv squashfs-tools
+          - part: lint
+          - part: release
+    outputs:
+      checks: ${{ steps.pool.outputs.checks }}
+      lint: ${{ steps.pool.outputs.lint }}
+      release: ${{ steps.pool.outputs.release }}
     env:
       OKILUM_SOURCE_COMMIT: ${{ github.sha }}
+      OKILUM_PRE_MERGE_PART: ${{ matrix.part }}
       PUBLICATION_BASELINE: ${{ inputs.publication_baseline }}
     steps:
       - uses: actions/checkout@v4
@@ -236,26 +252,42 @@ jobs:
         timeout-minutes: 10
         run: |
           sudo bash scripts/ci/hosted-ubuntu-apt.sh \
-            build-essential cmake pkg-config curl git mold zstd python3-venv gnupg gpgv tini ffmpeg libheif-examples libheif-plugin-libde265 \
+            build-essential cmake pkg-config curl git mold zstd python3-venv tini ${{ matrix.packages }} \
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libfontconfig-dev libfreetype-dev libxcb1-dev libasound2-dev squashfs-tools
-      - name: Restore Rust downloads and target cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cargo/registry/
-            ~/.cargo/git/
-            target/
-            vendor/gpui-component/
-            vendor/comrak-0.47.0/
-          key: agent-fast-hosted-v1-${{ runner.os }}-${{ github.sha }}
-          restore-keys: |
-            agent-v1-${{ runner.os }}-
+            libfontconfig-dev libfreetype-dev libxcb1-dev libasound2-dev
       - name: Prepare isolated Python test dependencies
+        if: matrix.part == 'checks'
         run: bash scripts/ci/setup-python-tests.sh
       - name: Run pre-merge gate on hosted Linux
         id: pool
         run: python3 scripts/ci/hosted-pre-merge.py
+      - name: Verify every phase of this part passed
+        if: steps.pool.outputs.kind == 'verdict'
+        run: |
+          df -h .
+          bash scripts/ci/pool-phase.sh --overall
+  # The required result. It runs even when a part failed or was lost, and fails
+  # unless every part delivered a full passing receipt for this commit.
+  pre-merge:
+    needs: pre-merge-part
+    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/heads/agent-checks-fast/') || github.event_name == 'schedule') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      OKILUM_SOURCE_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Record exact source and runner
+        run: |
+          test "$(git rev-parse HEAD)" = "$OKILUM_SOURCE_COMMIT"
+          printf 'source=%s\nhost=%s\n' "$OKILUM_SOURCE_COMMIT" "$(hostname)"
+      - name: Collect pre-merge part receipts
+        id: pool
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: python3 scripts/ci/hosted-pre-merge.py --collect
       - name: Prepare and verify pinned vendor and comrak
         if: steps.pool.outputs.kind == 'verdict'
         run: bash scripts/ci/pool-phase.sh "Prepare and verify pinned vendor and comrak"

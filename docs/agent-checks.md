@@ -4,15 +4,26 @@
 
 `pre-merge` runs on GitHub-hosted `ubuntu-24.04` (#3218). `hosted-pre-merge.py`
 executes the existing `pool-pre-merge.sh` phase script directly on that runner;
-it never dispatches a build-slot job. The workflow/job names, exact SHA binding,
-every phase command and the 1800-second execution ceiling are retained. The
-wrapper refuses execution outside a GitHub-hosted runner. Only a complete
-phase receipt and matching final exit produce a verdict; missing/truncated
-receipts, timeout or cancellation are infrastructure (helper exit 75). The
-unchanged per-phase reporters and `Verify every pre-merge phase passed` reject
-failed/skipped phases; no skipped Rust/Python check can be hidden by a completed
-wrapper. The execution receipt names `github-hosted` and the exact SHA; it is
-not a build-slot/OOM receipt. Branch runs restore main's cache and save none.
+it never dispatches a build-slot job. The exact SHA binding, every phase command
+and the 1800-second execution ceiling are retained. The wrapper refuses
+execution outside a GitHub-hosted runner. Only a complete phase receipt and
+matching final exit produce a verdict; missing/truncated receipts, timeout or
+cancellation are infrastructure (helper exit 75).
+
+The phases run as three parallel `pre-merge-part` jobs (`OKILUM_PRE_MERGE_PART`):
+
+| Part | Phases |
+|---|---|
+| `checks` | vendor regeneration control, formatting, helper controls, Python suites, Sync Help and brand, line budget |
+| `lint` | workspace clippy, feature combinations that check test targets |
+| `release` | release binaries, feature combinations that check binaries only |
+
+Each part verifies its own toolchain, vendor tree and locked dependencies. The
+job `pre-merge` stays the only required result: it starts even when a part
+failed, collects the three receipts from the job outputs, and runs the same
+named reporters and `Verify every pre-merge phase passed` as before.
+`hosted-pre-merge.py` lists the phases each part must record; a missing part,
+phase or a receipt of another commit gives no verdict.
 
 The full verdict stays on the hosted Ubuntu `linux` job (`ubuntu-24.04`, the
 job as it was before #3186) until a pool run is green in ≤ 20 minutes

@@ -385,6 +385,7 @@ class VerdictTests(unittest.TestCase):
             job["steps"] = []
         data["jobs"].append({"name": "pre-merge", "conclusion": "success", "steps": [
             {"name": n, "conclusion": "success"} for n in sorted(helper.FAST_REQUIRED)]})
+        data["jobs"][:0] = [{"name": n, "conclusion": "success", "steps": []} for n in sorted(helper.FAST_PARTS)]
         return data
 
     def test_pre_merge_gate_accepts_only_its_own_scope(self):
@@ -398,8 +399,24 @@ class VerdictTests(unittest.TestCase):
                 data = self.pre_merge_receipt()
                 data["jobs"][-1]["steps"] = [s for s in data["jobs"][-1]["steps"] if s["name"] != name]
                 self.assertEqual(helper.verdict(data, SHA, fast=True), 75)
+        for name in sorted(helper.FAST_PARTS):
+            lost, red = self.pre_merge_receipt(), self.pre_merge_receipt()
+            lost["jobs"] = [job for job in lost["jobs"] if job["name"] != name]
+            next(job for job in red["jobs"] if job["name"] == name)["conclusion"] = "failure"
+            for data in (lost, red):
+                self.assertEqual(helper.verdict(data, SHA, fast=True), 75, name)
+        # A full run skips the parts; GitHub then shows the matrix job once.
+        full = receipt()
+        full["jobs"].append({"name": "pre-merge-part", "conclusion": "skipped", "steps": []})
+        self.assertEqual(helper.verdict(full, SHA), 0)
+        full["jobs"][-1]["conclusion"] = "success"
+        self.assertEqual(helper.verdict(full, SHA), 75)
+        lost_part = self.pre_merge_receipt()
+        lost_part["conclusion"] = "failure"
+        lost_part["jobs"][-1]["steps"] = [{"name": "Collect pre-merge part receipts", "conclusion": "failure"}]
+        self.assertEqual(helper.verdict(lost_part, SHA, fast=True), 75, "a lost part is infrastructure")
         ran = self.pre_merge_receipt()
-        ran["jobs"][0]["conclusion"] = "success"
+        next(job for job in ran["jobs"] if job["name"] == "linux")["conclusion"] = "success"
         self.assertEqual(helper.verdict(ran, SHA, fast=True), 75, "a compiling job must not run")
         failed = self.pre_merge_receipt()
         failed["conclusion"] = "failure"
@@ -420,8 +437,14 @@ class VerdictTests(unittest.TestCase):
             self.assertTrue(minute.isdigit() and hour.isdigit(), "at most one run a day")
         fast = "startsWith(github.ref, 'refs/heads/agent-checks-fast/')"
         jobs = workflow["jobs"]
-        self.assertEqual(jobs["pre-merge"]["if"],
+        self.assertEqual(jobs["pre-merge-part"]["if"],
                          "${{ " + fast + " || github.event_name == 'schedule' }}")
+        # A failed or lost part must reach the required job, never skip it.
+        self.assertEqual(jobs["pre-merge"]["if"],
+                         "${{ !cancelled() && (" + fast + " || github.event_name == 'schedule') }}")
+        self.assertEqual(jobs["pre-merge"]["needs"], "pre-merge-part")
+        self.assertEqual({f"pre-merge-part ({leg['part']})" for leg in
+                          jobs["pre-merge-part"]["strategy"]["matrix"]["include"]}, helper.FAST_PARTS)
         for name in ("linux", "windows-recovery"):
             self.assertEqual(jobs[name]["if"], "${{ !" + fast + " }}")
         # The pool Linux gate never runs on a fast or push ref and never fails the run.
@@ -430,7 +453,9 @@ class VerdictTests(unittest.TestCase):
         self.assertIs(jobs["linux-pool"]["continue-on-error"], True)
         steps = jobs["pre-merge"]["steps"]
         self.assertTrue(helper.FAST_REQUIRED <= {s.get("name") for s in steps})
-        self.assertEqual(jobs["pre-merge"]["runs-on"], "ubuntu-24.04")
+        for name in ("pre-merge", "pre-merge-part"):
+            self.assertEqual(jobs[name]["runs-on"], "ubuntu-24.04")
+            self.assertNotIn("continue-on-error", yaml.dump(jobs[name]))
         # Hosted Ubuntu decides the full verdict until a pool run is green in
         # <= 20 min (Oleg 21.11); the sharded pool gate runs as `linux-pool`.
         self.assertEqual(jobs["linux"]["runs-on"], "ubuntu-24.04")
@@ -438,8 +463,10 @@ class VerdictTests(unittest.TestCase):
         self.assertNotIn("pool-dispatch.sh", yaml.dump(jobs["linux"]))
         # The SAME commands run directly on the hosted runner through the
         # shared phase script. No build-slot dispatch is reachable here.
-        self.assertNotIn("pool-dispatch.sh", yaml.dump(jobs["pre-merge"]))
-        self.assertIn("hosted-pre-merge.py", yaml.dump(jobs["pre-merge"]))
+        for name in ("pre-merge", "pre-merge-part"):
+            self.assertNotIn("pool-dispatch.sh", yaml.dump(jobs[name]))
+            self.assertIn("hosted-pre-merge.py", yaml.dump(jobs[name]))
+        steps = steps + jobs["pre-merge-part"]["steps"]
         script = (ROOT / "scripts/ci/pool-pre-merge.sh").read_text()
         self.assertIn("cargo clippy --workspace --all-targets --locked -- -D warnings", script)
         check = next(line.strip() for line in script.splitlines()

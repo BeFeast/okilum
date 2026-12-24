@@ -11,14 +11,16 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import yaml
+
 HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
 spec = importlib.util.spec_from_file_location("hosted_pre_merge", HERE / "hosted-pre-merge.py")
 hosted = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hosted)
 
 
-@unittest.skipUnless(sys.platform == "linux", "Linux hosted execution")
-class HostedPreMerge(unittest.TestCase):
+class HostedCase(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -49,6 +51,9 @@ exit "$PHASE_EXIT"
         return subprocess.run(["bash", str(HERE / "pool-phase.sh"), name],
                               env=dict(os.environ, **outputs), capture_output=True, text=True, timeout=5)
 
+
+@unittest.skipUnless(sys.platform == "linux", "Linux hosted execution")
+class HostedPreMerge(HostedCase):
     def test_outside_hosted_runner_is_rejected_before_execution(self):
         for env in ({"GITHUB_ACTIONS": "false"}, {"RUNNER_ENVIRONMENT": "self-hosted"},
                     {"OKILUM_SOURCE_COMMIT": "not-a-sha"}):
@@ -100,3 +105,98 @@ exit "$PHASE_EXIT"
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(hosted.main(self.root), 75)
         self.assertFalse((self.root / "outputs").exists())
+
+
+def full_receipt(part, code=0, source="a" * 40, drop=None):
+    phases = [{"name": name, "code": 0} for name in hosted.PARTS[part] if name != drop]
+    phases[-1]["code"] = code
+    return json.dumps({"execution": {"shard": part, "state": "fail" if code else "pass",
+                                     "rc": int(bool(code)), "source": source},
+                       "phases": [*phases, {"name": hosted.COMPLETE, "code": code}]})
+
+
+@unittest.skipUnless(sys.platform == "linux", "Linux hosted execution")
+class PreMergeParts(HostedCase):
+    def collect(self, outputs):
+        for name in ("environment", "outputs"):
+            (self.root / name).unlink(missing_ok=True)
+        needs = json.dumps({"pre-merge-part": {"result": "success", "outputs": outputs}})
+        with patch.dict(os.environ, dict(self.env, NEEDS_JSON=needs)), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return hosted.collect()
+
+    def green(self, **changes):
+        return {**{part: full_receipt(part) for part in hosted.PARTS}, **changes}
+
+    def test_part_output_round_trips_into_the_required_job(self):
+        outputs = {}
+        for part in hosted.PARTS:
+            self.env["OKILUM_PRE_MERGE_PART"] = part
+            self.assertEqual(self.execute(json.loads(full_receipt(part))["phases"]), 0)
+            lines = dict(line.split("=", 1) for line in (self.root / "outputs").read_text().splitlines())
+            outputs[part] = lines[part]
+            (self.root / "outputs").unlink()
+        self.assertEqual(self.collect(outputs), 0)
+        self.assertEqual(self.phase_result("--overall").returncode, 0)
+        gate = yaml.safe_load((ROOT / ".github/workflows/agent-checks.yml").read_text())["jobs"]["pre-merge"]
+        named = [step["run"].split('"')[1] for step in gate["steps"] if 'pool-phase.sh "' in step.get("run", "")]
+        self.assertGreaterEqual(len(named), 8)
+        for name in named:
+            self.assertEqual(self.phase_result(name).returncode, 0, name)
+
+    def test_a_failure_in_any_part_fails_its_reporter_and_the_overall_step(self):
+        for part, phases in hosted.PARTS.items():
+            with self.subTest(part=part):
+                self.assertEqual(self.collect(self.green(**{part: full_receipt(part, code=101)})), 0)
+                self.assertNotEqual(self.phase_result(phases[-1]).returncode, 0)
+                self.assertNotEqual(self.phase_result("--overall").returncode, 0)
+
+    def test_a_lost_part_is_never_green(self):
+        for part, phases in hosted.PARTS.items():
+            for lost in (None, "", "{bad", full_receipt(part, source="b" * 40),
+                         full_receipt("lint" if part != "lint" else "checks"),
+                         *(full_receipt(part, drop=phase) for phase in phases)):
+                with self.subTest(part=part, lost=lost):
+                    self.assertEqual(self.collect(self.green(**{part: lost})), 75)
+                    self.assertFalse((self.root / "outputs").exists())
+        # Beside a real failure it stays a code verdict, and still not a pass.
+        self.assertEqual(self.collect(self.green(lint=full_receipt("lint", code=1), release=None)), 0)
+        self.assertNotEqual(self.phase_result("--overall").returncode, 0)
+        with patch.dict(os.environ, dict(self.env, NEEDS_JSON="{}")), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(hosted.collect(), 75)
+
+    def phases_of(self, part):
+        """The phase names and commands pool-pre-merge.sh runs for one part."""
+        library = self.root / "pool-phase-lib.sh"
+        library.write_text("""pool_receipt_init() { :; }; pool_ensure_git() { :; }; pool_finish() { :; }
+pool_phase() { printf '%s\\t%s\\n' "$1" "$(tr '\\n' ' ' <<<"${*:2}")"; }
+""")
+        script = (HERE / "pool-pre-merge.sh").read_text().replace(
+            '"$(dirname "${BASH_SOURCE[0]}")/pool-phase-lib.sh"', str(library), 1)
+        result = subprocess.run(["bash", "-c", script], env=dict(os.environ, OKILUM_PRE_MERGE_PART=part),
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0 if part != "unknown" else 64, result.stderr)
+        return dict(line.split("\t", 1) for line in result.stdout.splitlines())
+
+    def test_parts_together_run_every_phase_with_its_command(self):
+        everything = self.phases_of("all")
+        parts = {part: self.phases_of(part) for part in hosted.PARTS}
+        for part, phases in parts.items():
+            self.assertEqual(tuple(phases), hosted.PARTS[part])
+            for name, command in phases.items():
+                if name != hosted.COMBOS:
+                    self.assertEqual(command, everything[name], name)
+        self.assertEqual(set().union(*parts.values()), set(everything))
+        self.assertEqual({part: phases[hosted.COMBOS].split()[2:] for part, phases in parts.items()
+                          if hosted.COMBOS in phases}, {"lint": ["--group", "tests"], "release": ["--group", "bins"]})
+        self.assertEqual(everything[hosted.COMBOS].split()[2:], [])
+        self.phases_of("unknown")
+
+    def test_combination_groups_are_a_partition(self):
+        def names(*group):
+            return subprocess.run(["bash", str(HERE / "shell-feature-combos.sh"), *group, "--list"],
+                                  capture_output=True, text=True, check=True).stdout.split()
+        tests, bins = names("--group", "tests"), names("--group", "bins")
+        self.assertTrue(tests and bins)
+        self.assertCountEqual(tests + bins, names())

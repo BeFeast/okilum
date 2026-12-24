@@ -5,7 +5,10 @@
 # compiling fails here in minutes rather than in a native control. `cargo check` of the library (normal and
 # test cfg) and the integration tests covers both sides of cfg(test).
 #
-# Usage: scripts/ci/shell-feature-combos.sh [--list | NAME...]
+# Usage: scripts/ci/shell-feature-combos.sh [--group tests|bins] [--list | NAME...]
+# --group tests: combinations that check test targets (dev-dependency features,
+# as the workspace lint); --group bins: the others (as the release check). Each
+# combination is in exactly one group.
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.." || exit 2
 
@@ -37,6 +40,19 @@ COMBOS=(
     # (e.g. project-ui-harness against reader-test-support).
     "all-harnesses|-p okilum-shell|data-view-native-harness,reader-test-support,project-ui-harness,kubernetes-ui-harness,welcome-ui-harness,embed-native-harness,settings-ui-harness,updater-ui-harness|--lib --tests --bin okilum"
 )
+
+if [[ ${1:-} == --group ]]; then
+    group=${2:-}
+    [[ $group == tests || $group == bins ]] || { echo "shell-feature-combos: unknown group: $group" >&2; exit 2; }
+    shift 2
+    selected=()
+    for combo in "${COMBOS[@]}"; do
+        kind=bins
+        [[ " ${combo##*|} " == *" --tests "* ]] && kind=tests
+        [[ $kind == "$group" ]] && selected+=("$combo")
+    done
+    COMBOS=("${selected[@]}")
+fi
 
 if [[ ${1:-} == --list ]]; then
     printf '%s\n' "${COMBOS[@]%%|*}"
