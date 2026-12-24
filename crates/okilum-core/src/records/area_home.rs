@@ -452,18 +452,23 @@ fn live(
     [pending, active, key, recent]
 }
 
+/// `projection` is `None` while the vault's records are still being read. The
+/// page then has the sections its note holds and says that the list is coming.
 pub fn document(
     vault: &Vault,
     home: &str,
     scope: &Scope<'_>,
     source: &str,
-    projection: Result<&Projection, &str>,
+    projection: Option<Result<&Projection, &str>>,
 ) -> Presentation {
+    let pending = projection.is_none();
+    let failed = matches!(projection, Some(Err(_)));
+    let projection = projection.and_then(Result::ok);
     let body = render::without_frontmatter(source);
     let block = parse(body);
     let missing = block.sections.iter().any(Option::is_none);
     let fallback = if missing {
-        projection.ok().map(|projection| {
+        projection.map(|projection| {
             let authored_knowledge = if scope.context.is_some() && block.finding.is_none() {
                 key_knowledge_links(body, home, scope.layout, &IndexedResolver::new(vault))
             } else {
@@ -495,7 +500,7 @@ pub fn document(
     if let Some(finding) = block.finding {
         page.push(notice.clone(), &format!("\n> {finding}\n"));
     }
-    if missing && projection.is_err() {
+    if missing && failed {
         page.push(
             notice.clone(),
             "\n> Live home sections are unavailable. Check the vault field contract.\n",
@@ -537,7 +542,7 @@ pub fn document(
     for range in after {
         page.source(body, range);
     }
-    if let Ok(projection) = projection {
+    if let Some(projection) = projection {
         let notes = all_notes(projection, vault, scope, home);
         let hidden = hidden_notes(projection, vault, scope, home);
         if notes.is_some() || hidden > 0 {
@@ -550,6 +555,9 @@ pub fn document(
             page.push(list.clone(), &caption);
         }
         page.push(list, &notes.unwrap_or_default());
+    } else if pending && scope.context.is_some() {
+        page.push(Piece::Heading(Section::AllNotes), "\n\n## All notes\n\n");
+        page.push(Piece::Generated(Section::AllNotes), "Preparing the list…\n");
     }
     let frontmatter = &source[..source.len() - body.len()];
     let (document, origins) = page.render(vault, home, frontmatter);
@@ -749,7 +757,7 @@ related_to: '[[state/health/sleep/@index]]'
         assert!(!changed.contains("Outside context"));
 
         let malformed = HOME.replace("## Сегодня", "## Ждёт");
-        let presentation = document(&vault, home, &scope, &malformed, Ok(&projection));
+        let presentation = document(&vault, home, &scope, &malformed, Some(Ok(&projection)));
         assert!(presentation
             .markdown
             .contains("generated home block is malformed"));
@@ -865,7 +873,7 @@ related_to: '[[state/health/sleep/@index]]'
         for (path, _) in &notes {
             std::fs::remove_file(root.join(path)).unwrap();
         }
-        let page = document(&vault, home, &scope, &notes[0].1, Ok(&projection));
+        let page = document(&vault, home, &scope, &notes[0].1, Some(Ok(&projection)));
         let (_, section) = page.markdown.split_once("## All notes").unwrap();
         section.to_owned()
     }

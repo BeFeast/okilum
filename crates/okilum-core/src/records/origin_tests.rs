@@ -29,7 +29,7 @@ fn page(source: &str, notes: &[(&str, &str)]) -> Presentation {
         }),
     );
     let scope = Scope::for_path(layout, HOME).unwrap();
-    let page = area_home::document(&vault, HOME, &scope, source, Ok(&projection));
+    let page = area_home::document(&vault, HOME, &scope, source, Some(Ok(&projection)));
     assert!(!page.markdown.contains(MARK), "{}", page.markdown);
     page
 }
@@ -371,4 +371,95 @@ fn a_valid_home_block_is_authored_and_matches_the_raw_note() {
         assert_eq!(rendered(&page, &origin), shown);
         assert!(raw.iter().any(|(_, found)| *found == origin), "{written}");
     }
+}
+
+/// The page of `source` before the vault's records are read.
+fn early(source: &str) -> Presentation {
+    let vault = vault();
+    let scope = Scope::for_path(vault.folders().layout().unwrap(), HOME).unwrap();
+    area_home::document(&vault, HOME, &scope, source, None)
+}
+
+fn map(page: &Presentation) -> PageMap {
+    PageMap::new(&page.markdown, origins(page).clone())
+}
+
+/// The list item that starts with `text`.
+fn item(page: &Presentation, text: &str) -> usize {
+    let found = map(page)
+        .block_ranges()
+        .position(|range| page.markdown[range].starts_with(text));
+    found.unwrap_or_else(|| panic!("no {text:?} in {}", page.markdown))
+}
+
+#[test]
+fn an_early_page_has_the_sections_of_its_note_and_announces_the_list() {
+    let (early, ready) = (early(VALID), page(VALID, &[TASK]));
+    let (body, list) = early.markdown.split_once("## All notes").unwrap();
+    let (ready_body, _) = ready.markdown.split_once("## All notes").unwrap();
+    assert_eq!(body.trim_end(), ready_body.trim_end());
+    assert!(body.contains("## Waiting") && !body.contains("## Ждёт"));
+    assert!(list.contains("Preparing the list"));
+    assert!(!early.markdown.contains("unavailable"));
+    assert!(early.origins.is_some());
+}
+
+#[test]
+fn a_place_stays_on_its_block_when_sections_appear_above() {
+    let source = "# Title\n\nIntro.\n\n## Today\n\nMine.\n\nLast.\n";
+    let (early, ready) = (early(source), page(source, &[TASK]));
+    assert!(!early.markdown.contains("## Waiting"));
+    let (old, new) = (map(&early), map(&ready));
+    for text in ["# Title", "Intro.", "## Today", "Mine.", "Last."] {
+        let (from, to) = (item(&early, text), item(&ready, text));
+        assert_eq!(old.carry(&new, from, 7), Some((to, 7)), "{text}");
+        assert_eq!(new.carry(&old, to, 7), Some((from, 7)), "{text}");
+        assert!(old.survives(&new, from));
+    }
+    assert!(item(&ready, "Intro.") > item(&early, "Intro."));
+    // A generated block that is gone hands over to the text after it.
+    let waiting = item(&ready, "## Waiting");
+    assert!(!new.survives(&old, waiting));
+    let intro = item(&early, "Intro.");
+    assert_eq!(new.carry(&old, waiting, 7), Some((intro, 0)));
+}
+
+#[test]
+fn a_place_with_no_surviving_block_is_unknown() {
+    let [a, b] = [0, 1].map(|n| block(Section::AllNotes, n));
+    let old = PageMap::new("One.\n\nTwo.\n", vec![(0..4, a), (6..10, b)]);
+    let other = vec![(0..4, block(Section::Today, 0))];
+    let new = PageMap::new("New.\n", other);
+    assert_eq!(old.carry(&new, 1, 7), None);
+    assert_eq!(old.carry(&PageMap::new("", Vec::new()), 1, 7), None);
+    assert_eq!(old.carry(&new, 9, 7), None, "past the end");
+}
+
+#[test]
+fn a_place_inside_a_long_origin_and_in_the_footnotes_is_kept() {
+    let [a, b] = [0, 1].map(|n| block(Section::AllNotes, n));
+    // `b` covers three blocks, and a footnote list follows it.
+    let text = "B1.\n\nB2.\n\nB3.\n\nNote.\n";
+    let old = PageMap::new(text, vec![(0..13, b.clone())]);
+    let new = PageMap::new(
+        &format!("A.\n\n{text}"),
+        vec![(0..2, a.clone()), (4..17, b.clone())],
+    );
+    assert_eq!(old.carry(&new, 2, 7), Some((3, 7)));
+    assert_eq!(old.carry(&new, 3, 7), Some((4, 7)), "the footnotes");
+    let short = PageMap::new("A.\n\nB1.\n", vec![(0..2, a), (4..7, b)]);
+    assert_eq!(old.carry(&short, 2, 7), Some((1, 0)));
+    assert_eq!(old.carry(&short, 3, 7), None);
+}
+
+#[test]
+fn a_search_match_keeps_its_block_when_matches_appear_above() {
+    let [a, b, c] = [0, 1, 2].map(|n| block(Section::AllNotes, n));
+    let old = PageMap::new("B.\n\nC.\n", vec![(0..2, b.clone()), (4..6, c.clone())]);
+    let ranges = vec![(0..2, a), (4..6, b), (8..10, c)];
+    let new = PageMap::new("A.\n\nB.\n\nC.\n", ranges);
+    assert_eq!(old.carry_match(&new, &[1, 2], &[3, 1, 2], 0), Some((0, 3)));
+    assert_eq!(old.carry_match(&new, &[1, 2], &[3, 1, 2], 2), Some((1, 5)));
+    assert_eq!(old.carry_match(&new, &[1, 2], &[0, 0, 0], 2), Some((1, 0)));
+    assert_eq!(old.carry_match(&new, &[1, 2], &[3, 1, 2], 3), None);
 }

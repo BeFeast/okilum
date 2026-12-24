@@ -1,0 +1,257 @@
+//! A topic page keeps its place, selection and search when it is replaced.
+use super::*;
+use gpui::{TestAppContext, VisualTestContext};
+use okilum_core::records::origin::{Origin, Part, Section};
+
+const PARTS: usize = 200;
+
+fn authored(part: usize) -> Origin {
+    Origin::Authored {
+        source: part * 100..part * 100 + 50,
+    }
+}
+
+/// A page large enough to be parsed in the background: `above` generated
+/// blocks and then the authored paragraphs `parts`.
+fn page(above: usize, parts: std::ops::Range<usize>) -> (String, PageMap) {
+    let generated = (0..above).map(|block| {
+        let origin = Origin::Generated {
+            section: Section::Changed,
+            part: Part::Block(block),
+        };
+        (origin, format!("Generated text {block} of this topic."))
+    });
+    let written = parts.map(|part| {
+        let text = format!("Paragraph {part} of this topic, long enough to fill the page.");
+        (authored(part), text)
+    });
+    let (mut markdown, mut origins) = (String::new(), Vec::new());
+    for (origin, text) in generated.chain(written) {
+        let start = markdown.len();
+        markdown.push_str(&text);
+        origins.push((start..markdown.len(), origin));
+        markdown.push_str("\n\n");
+    }
+    let map = PageMap::new(&markdown, origins);
+    (markdown, map)
+}
+
+fn content((markdown, map): (String, PageMap), cx: &mut App) -> Content {
+    let mut content = new_content(cx);
+    content.map = Some(Arc::new(map));
+    content
+        .text
+        .update(cx, |state, cx| state.set_text(&markdown, cx));
+    content.markdown = markdown.into();
+    content
+}
+
+struct Fixture {
+    cache: Entity<Cache>,
+    note: Entity<TextViewState>,
+    shown: Content,
+}
+
+impl Fixture {
+    /// `shown` is on screen and `next` is prepared, but not parsed yet.
+    fn new(shown: (String, PageMap), next: (String, PageMap), cx: &mut VisualTestContext) -> Self {
+        let shown = cx.update(|_, cx| content(shown, cx));
+        cx.run_until_parked();
+        let note = cx.update(|_, cx| new_content(cx)).text;
+        let cache = cx.new(|_| Cache::default());
+        cache.update(cx, |cache, cx| {
+            cache.content = Some(shown.clone());
+            let next = content(next, cx);
+            assert!(next.text.read(cx).preparation_status().is_none());
+            prepare_next(cache, next, cx);
+        });
+        Self { cache, note, shown }
+    }
+
+    fn show(&self, find: Option<&str>, cx: &mut VisualTestContext) -> Entity<TextViewState> {
+        let find = find.map(|term| (term.to_owned(), false));
+        self.cache.update_in(cx, |cache, window, cx| {
+            show_next(cache, &self.note, find, window, cx)
+        });
+        self.cache.read_with(cx, |cache, _| {
+            let content = cache.content.as_ref();
+            content.map_or_else(|| self.note.clone(), |content| content.text.clone())
+        })
+    }
+
+    fn scroll(&self, item_ix: usize, cx: &mut VisualTestContext) {
+        self.shown.text.update(cx, |state, cx| {
+            assert!(state.scroll_to_prepared_position(at(item_ix), cx));
+        });
+    }
+}
+
+fn at(item_ix: usize) -> ListOffset {
+    ListOffset {
+        item_ix,
+        offset_in_item: px(5.),
+    }
+}
+
+fn top(text: &Entity<TextViewState>, cx: &mut VisualTestContext) -> (usize, gpui::Pixels) {
+    text.read_with(cx, |state, _| {
+        let top = state.list_state().logical_scroll_top();
+        (top.item_ix, top.offset_in_item)
+    })
+}
+
+#[gpui::test]
+fn text_added_above_does_not_move_the_block_being_read(cx: &mut TestAppContext) {
+    cx.update(crate::test_init);
+    let cx = cx.add_empty_window();
+    let fixture = Fixture::new(page(0, 0..PARTS), page(7, 0..PARTS), cx);
+    fixture.scroll(90, cx);
+    assert_eq!(fixture.show(None, cx), fixture.shown.text, "still parsing");
+    // A jump made while the next version is parsed counts.
+    fixture.scroll(40, cx);
+    cx.run_until_parked();
+    let text = fixture.show(None, cx);
+    assert_ne!(text, fixture.shown.text);
+    assert_eq!(top(&text, cx), (47, px(5.)));
+    assert!(fixture.cache.read_with(cx, |cache, _| cache.next.is_none()));
+}
+
+#[gpui::test]
+fn a_page_at_its_top_stays_there(cx: &mut TestAppContext) {
+    cx.update(crate::test_init);
+    let cx = cx.add_empty_window();
+    let fixture = Fixture::new(page(0, 0..PARTS), page(7, 0..PARTS), cx);
+    cx.run_until_parked();
+    let text = fixture.show(None, cx);
+    assert_ne!(text, fixture.shown.text);
+    assert_eq!(top(&text, cx), (0, px(0.)));
+}
+
+#[gpui::test]
+fn an_unknown_place_keeps_its_position_and_never_goes_to_the_top(cx: &mut TestAppContext) {
+    cx.update(crate::test_init);
+    let cx = cx.add_empty_window();
+    // No block of the old page is on the new one, so `map_place` has no answer.
+    let (old, new) = (page(0, 0..PARTS), page(0, PARTS..2 * PARTS));
+    assert_eq!(old.1.carry(&new.1, 40, px(5.)), None);
+    let fixture = Fixture::new(old, new, cx);
+    fixture.scroll(40, cx);
+    cx.run_until_parked();
+    let text = fixture.show(None, cx);
+    assert_ne!(text, fixture.shown.text);
+    assert_eq!(top(&text, cx), (40, px(5.)));
+    // The same without exact origins, and past the end of a shorter page.
+    let (_, map) = page(0, 0..PARTS);
+    let same = |old, new| {
+        let place = carry(old, new, at(40));
+        (place.item_ix, place.offset_in_item)
+    };
+    assert_eq!(same(None, Some(&map)), (40, px(5.)));
+    assert_eq!(same(Some(&map), None), (40, px(5.)));
+    let fixture = Fixture::new(page(0, 0..PARTS), page(0, PARTS..PARTS + 100), cx);
+    fixture.scroll(150, cx);
+    cx.run_until_parked();
+    let text = fixture.show(None, cx);
+    assert_eq!(top(&text, cx).0, 99, "the end, not the top");
+}
+
+#[gpui::test]
+fn the_next_page_waits_for_a_selection_and_asks_for_a_frame(cx: &mut TestAppContext) {
+    cx.update(crate::test_init);
+    let cx = cx.add_empty_window();
+    let fixture = Fixture::new(page(0, 0..PARTS), page(7, 0..PARTS), cx);
+    fixture.scroll(40, cx);
+    let shown = &fixture.shown.text;
+    shown.update(cx, |state, cx| state.select_all(cx));
+    cx.run_until_parked();
+    assert_eq!(&fixture.show(None, cx), shown);
+    shown.read_with(cx, |state, _| assert!(!state.selected_text().is_empty()));
+
+    let frames = std::rc::Rc::new(std::cell::Cell::new(0));
+    let _asked = cx.update(|_, cx| {
+        let frames = frames.clone();
+        cx.observe(&fixture.cache, move |_, _| frames.set(frames.get() + 1))
+    });
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    assert_eq!(frames.get(), 0, "no frames while text stays selected");
+    shown.update(cx, |state, cx| state.clear_selection(cx));
+    cx.executor().advance_clock(Duration::from_millis(150));
+    cx.run_until_parked();
+    assert_eq!(frames.get(), 1);
+    let text = fixture.show(None, cx);
+    assert_ne!(&text, shown);
+    assert_eq!(top(&text, cx), (47, px(5.)));
+}
+
+#[gpui::test]
+fn an_open_search_keeps_its_match(cx: &mut TestAppContext) {
+    cx.update(crate::test_init);
+    let cx = cx.add_empty_window();
+    let term = "OF THIS topic";
+    let fixture = Fixture::new(page(0, 0..PARTS), page(7, 0..PARTS), cx);
+    let shown = &fixture.shown.text;
+    shown.update(cx, |state, cx| {
+        state.set_search_query(term, cx);
+        state.step_search_match(40, cx);
+    });
+    cx.run_until_parked();
+    // Scrolled away from the match: a swap would scroll back to it.
+    fixture.scroll(90, cx);
+    assert_eq!(&fixture.show(Some(term), cx), shown);
+    fixture.scroll(40, cx);
+    let text = fixture.show(Some(term), cx);
+    assert_ne!(&text, shown);
+    text.read_with(cx, |state, _| {
+        assert_eq!(state.search_status(), (47, PARTS + 7), "the same paragraph");
+    });
+}
+
+#[gpui::test]
+fn the_first_page_takes_over_the_place_and_the_search_of_the_note(cx: &mut TestAppContext) {
+    cx.update(crate::test_init);
+    let cx = cx.add_empty_window();
+    let term = "of this topic";
+    let (note, note_map) = page(0, 0..PARTS);
+    let fixture = Fixture::new(page(0, 0..1), page(7, 0..PARTS), cx);
+    fixture
+        .note
+        .update(cx, |state, cx| state.set_text(&note, cx));
+    fixture.cache.update(cx, |cache, _| {
+        cache.content = None;
+        let next = cache.next.as_mut().unwrap();
+        next.content.note = Some(Arc::new(note_map));
+    });
+    cx.run_until_parked();
+    fixture.note.update(cx, |state, cx| {
+        state.set_search_query(term, cx);
+        state.step_search_match(3, cx);
+        assert!(state.scroll_to_prepared_position(at(3), cx));
+    });
+    let text = fixture.show(Some(term), cx);
+    assert_ne!(text, fixture.note);
+    assert_eq!(top(&text, cx), (10, px(5.)));
+    text.read_with(cx, |state, _| {
+        assert_eq!(state.search_status(), (10, PARTS + 7));
+    });
+}
+
+#[test]
+fn a_ready_page_is_not_replaced_by_an_early_one() {
+    let request = |source: &str, epoch, indexed| crate::reader_view_query_eval::Request {
+        epoch,
+        source: source.into(),
+        tasks: None,
+        home_day: None,
+        note: None,
+        indexed,
+    };
+    let mut cache = Cache::default();
+    assert!(cache.begin(&request("a", 0, false)));
+    assert!(!cache.begin(&request("a", 0, false)));
+    assert!(cache.begin(&request("a", 1, true)));
+    // The index is taken away while the vault is scanned again.
+    assert!(!cache.begin(&request("a", 1, false)));
+    assert!(cache.begin(&request("a", 2, true)));
+    assert!(cache.begin(&request("b", 2, false)), "another text");
+}
