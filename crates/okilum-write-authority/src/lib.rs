@@ -1243,14 +1243,6 @@ impl WriterLease {
         body()
     }
 }
-pub fn with_root<T>(root: &Path, body: impl FnOnce() -> Result<T>) -> Result<T> {
-    let _operation = operation(root)?;
-    body()
-}
-pub fn with_path<T>(path: &Path, body: impl FnOnce() -> Result<T>) -> Result<T> {
-    let _operation = operation_for_path(path)?;
-    body()
-}
 
 /// Synchronous operation scope. It is intentionally !Send: transfer a cloned
 /// WriterLease into a delayed job, then call enter on that worker instead.
