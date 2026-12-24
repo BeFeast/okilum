@@ -1,6 +1,5 @@
 //! Agent-facing CLI subcommands over the same vault operations as MCP (#3966).
 
-use std::io::Write;
 use std::path::PathBuf;
 
 use okilum_core::agent_cli::{
@@ -80,8 +79,7 @@ impl GlobalOpts {
                     state_dir = Some(flag_value(rest, &mut i, "--state-dir")?);
                 }
                 "-h" | "--help" => {
-                    print!("{USAGE}");
-                    return Err(EXIT_OK);
+                    return Err(program::print_and_exit_with(USAGE, EXIT_OK));
                 }
                 other => {
                     positional.push(other.to_owned());
@@ -355,16 +353,8 @@ fn emit_write_error(err: &okilum_core::agent_write::AgentWriteError) -> i32 {
     print_json(&out, exit_for_write(err.code))
 }
 
-/// Prints the document and returns `code`. A reader that closed the pipe wants
-/// no more output, so that ends quietly; any other failure is an error.
 fn print_json(v: &Value, code: i32) -> i32 {
-    match writeln!(std::io::stdout().lock(), "{v}") {
-        Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
-            eprintln!("cannot write the result: {error}");
-            EXIT_ERROR
-        }
-        _ => code,
-    }
+    program::print_and_exit_with(format_args!("{v}\n"), code)
 }
 
 fn run_skill(args: &[String]) -> i32 {
@@ -392,8 +382,7 @@ fn run_skill(args: &[String]) -> i32 {
                 i += 1;
             }
             "-h" | "--help" => {
-                print!("{USAGE}");
-                return EXIT_OK;
+                return program::print_and_exit_with(USAGE, EXIT_OK);
             }
             other => {
                 eprintln!("unknown skill argument: {other}");

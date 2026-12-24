@@ -956,13 +956,7 @@ pub fn run() {
     // `okilum cored …` (#4282), the agent commands and MCP server, comes first:
     // steps below can ask or refuse in a window, and nobody may be there.
     if let Some(call) = okilum_cored::app_call() {
-        std::process::exit(match linux_sprint::initialize() {
-            Ok(()) => call.run(),
-            Err(error) => {
-                diagnostic_error!("Linux Sprint isolation: {error:#}");
-                1
-            }
-        });
+        std::process::exit(call.run(linux_sprint::enabled(), linux_sprint::initialize));
     }
     // The GPU pipeline warm-up helper (#3563): compile, report, exit.
     #[cfg(target_os = "linux")]

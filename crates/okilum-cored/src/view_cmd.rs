@@ -1,6 +1,6 @@
 //! Read-only view commands shared by the CLI and MCP.
 
-use crate::program::Usage;
+use crate::program::{print, Usage};
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use okilum_core::{
@@ -260,7 +260,7 @@ fn value<'a>(args: &mut impl Iterator<Item = &'a String>, flag: &str) -> Result<
         .with_context(|| format!("missing value for {flag}"))
 }
 
-fn cli(args: &[String]) -> Result<u8> {
+fn cli(args: &[String]) -> Result<i32> {
     let mut root = std::env::var_os("OKILUM_VAULT").map(PathBuf::from);
     let mut options = RunRequest {
         path: String::new(),
@@ -275,7 +275,7 @@ fn cli(args: &[String]) -> Result<u8> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => {
-                write!(io::stdout(), "{USAGE}")?;
+                print(USAGE)?;
                 return Ok(0);
             }
             "--vault" => root = Some(value(&mut args, arg)?.into()),
@@ -304,7 +304,6 @@ fn cli(args: &[String]) -> Result<u8> {
     }
     let root = root.context("--vault is required (or set OKILUM_VAULT)")?;
     ensure!(!options.path.is_empty(), "a view path is required");
-    let mut stdout = io::stdout().lock();
     if validate_only {
         ensure!(
             options.args.is_empty()
@@ -314,8 +313,9 @@ fn cli(args: &[String]) -> Result<u8> {
             "run options cannot be used with --validate"
         );
         let validation = validate(&root, &options.path, coverage)?;
-        writeln!(stdout, "{}", serde_json::to_string_pretty(&validation)?)?;
-        return Ok(u8::from(!validation.valid));
+        let report = serde_json::to_string_pretty(&validation)?;
+        print(format_args!("{report}\n"))?;
+        return Ok(i32::from(!validation.valid));
     }
     ensure!(!coverage, "--coverage requires --validate");
     match run(&root, options)? {
@@ -328,18 +328,18 @@ fn cli(args: &[String]) -> Result<u8> {
                 Format::Json => view::render_json(&result)?,
                 Format::Markdown => view::render_markdown(&result),
             };
-            stdout.write_all(rendered.as_bytes())?;
+            print(rendered)?;
             let errors = result.findings.iter().any(Finding::is_error)
                 || result
                     .sections
                     .iter()
                     .any(|section| section.status == Status::Error);
-            Ok(u8::from(errors))
+            Ok(i32::from(errors))
         }
     }
 }
 
-pub fn run_cli(args: &[String]) -> u8 {
+pub fn run_cli(args: &[String]) -> i32 {
     match cli(args) {
         Ok(code) => code,
         Err(error) => {

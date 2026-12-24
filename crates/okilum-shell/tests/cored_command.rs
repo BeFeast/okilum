@@ -3,16 +3,19 @@
 //!
 //! This target only starts the executable; it links nothing of the shell.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 const NOTE: &str = "# Alpha\n\nold words\n";
+#[cfg(feature = "linux-sprint")]
+const NOTE_SHA256: &str = "a21c4a1f55d1f49232ddee1ef3e41d554365689585645f2e6493dfdb90eb096c";
 /// A command that opens a window waits for its user; none here takes this long.
 const LIMIT: Duration = Duration::from_secs(60);
 const STALE: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
@@ -67,34 +70,40 @@ impl Profile {
     }
 
     fn propose(&self, code: i32, revision: &str) -> Value {
+        self.propose_with(code, revision, &[])
+    }
+
+    fn propose_with(&self, code: i32, revision: &str, more: &[&str]) -> Value {
         let edits = json!([{"byte_range": [9, 18], "replacement": "new words"}]).to_string();
-        self.json(
-            code,
-            &[
-                "cored",
-                "propose",
-                "--vault",
-                ".",
-                "--path",
-                "Alpha.md",
-                "--expected-revision",
-                revision,
-                "--edits",
-                &edits,
-                "--operation-id",
-                "anchor-1",
-            ],
-        )
+        let args = [
+            "cored",
+            "propose",
+            "--vault",
+            ".",
+            "--path",
+            "Alpha.md",
+            "--expected-revision",
+            revision,
+            "--edits",
+            &edits,
+            "--operation-id",
+            "anchor-1",
+        ];
+        self.json(code, &[&args[..], more].concat())
     }
 }
 
 /// The output of a command that ends by itself within the limit.
 fn finish(command: &mut Command) -> Output {
-    let mut child = command
+    let child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    finish_child(child, command)
+}
+
+fn finish_child(mut child: Child, command: &Command) -> Output {
     let start = Instant::now();
     while child.try_wait().unwrap().is_none() {
         if start.elapsed() > LIMIT {
@@ -247,21 +256,156 @@ fn a_sole_cored_that_exists_is_a_path_with_okilum_vault() {
     a_sole_cored_opens_its_path(true);
 }
 
-#[test]
-fn a_closed_output_pipe_ends_the_command_quietly() {
+/// The same exit code and stderr as with a reader, so no panic and no complaint.
+fn ends_quietly_without_a_reader(args: &[&str]) {
     let profile = Profile::new();
+    let read = profile.run(args);
+    assert_ne!(text(&read.stdout), "", "{args:?}");
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
-    let output = profile
-        .command(&["cored", "read", "Alpha.md", "--vault", "."])
+    let mut command = profile.command(args);
+    let child = command
         .stdout(writer)
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap()
-        .wait_with_output()
         .unwrap();
-    assert_eq!(text(&output.stderr), "");
-    assert_eq!(output.status.code(), Some(0));
+    let closed = finish_child(child, &command);
+    assert_eq!(text(&closed.stderr), text(&read.stderr), "{args:?}");
+    assert_eq!(closed.status.code(), read.status.code(), "{args:?}");
+}
+
+#[test]
+fn a_closed_output_pipe_ends_an_agent_command_quietly() {
+    ends_quietly_without_a_reader(&["cored", "read", "Alpha.md", "--vault", "."]);
+}
+
+#[test]
+fn a_closed_output_pipe_ends_the_top_help_quietly() {
+    ends_quietly_without_a_reader(&["cored", "--help"]);
+}
+
+#[test]
+fn a_closed_output_pipe_ends_the_help_of_a_command_quietly() {
+    for command in ["read", "view", "control-plane", "render", "index"] {
+        ends_quietly_without_a_reader(&["cored", command, "--help"]);
+    }
+    ends_quietly_without_a_reader(&["cored", "skill", "install", "--help"]);
+}
+
+#[test]
+fn a_closed_output_pipe_ends_control_plane_quietly() {
+    ends_quietly_without_a_reader(&["cored", "control-plane", "--vault", "."]);
+}
+
+#[test]
+fn a_closed_output_pipe_ends_view_and_render_quietly() {
+    let views = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../okilum-core/tests/fixtures/views"
+    );
+    let view = ["cored", "view", "--vault", views, "@views/questions.md"];
+    ends_quietly_without_a_reader(&view);
+    ends_quietly_without_a_reader(&[&view[..], &["--validate"]].concat());
+    let render = ["cored", "render", "--profile", "mobile", "Alpha.md"];
+    ends_quietly_without_a_reader(&[&render[..], &["--vault", "."]].concat());
+}
+
+#[test]
+fn a_closed_output_pipe_ends_the_mcp_server_quietly() {
+    let profile = Profile::new();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let mut command = profile.command(&["cored", "mcp", "--vault", "."]);
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    writeln!(input, r#"{{"jsonrpc":"2.0","id":1,"method":"ping"}}"#).unwrap();
+    let closed = finish_child(child, &command);
+    drop(input);
+    assert_eq!(text(&closed.stderr), "");
+    assert_eq!(closed.status.code(), Some(0));
+}
+
+/// Every file below `folder` with its bytes, and every folder.
+fn contents(folder: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut found = BTreeMap::new();
+    for entry in fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(contents(&path));
+            found.insert(path, None);
+        } else {
+            let bytes = fs::read(&path).unwrap();
+            found.insert(path, Some(bytes));
+        }
+    }
+    found
+}
+
+#[cfg(not(feature = "linux-sprint"))]
+#[test]
+fn an_ordinary_build_keeps_the_state_dir_option() {
+    let profile = Profile::new();
+    let other = profile.state.with_file_name("other");
+    let path = other.to_str().unwrap();
+    let revision = profile.json(0, &["cored", "read", "Alpha.md", "--vault", "."]);
+    let revision = revision["revision"].as_str().unwrap();
+    profile.propose_with(0, revision, &["--state-dir", path]);
+    assert!(!contents(&other).is_empty());
+    assert!(contents(&profile.state).is_empty());
+}
+
+/// The profile of the installed app, which a Sprint build must not touch.
+#[cfg(feature = "linux-sprint")]
+#[test]
+fn sprint_distribution_commands_refuse_another_state_folder() {
+    let profile = Profile::new();
+    fs::write(profile.state.join("update-session.json"), "{}").unwrap();
+    let before = contents(&profile.state);
+    let home = profile.state.with_file_name("home");
+    fs::create_dir(&home).unwrap();
+    let other = profile.state.to_str().unwrap();
+    let edits = r#"[{"byte_range": [9, 18], "replacement": "new words"}]"#;
+    let revision = format!("sha256:{NOTE_SHA256}");
+    let revision = revision.as_str();
+    let propose = [
+        "--path",
+        "Alpha.md",
+        "--edits",
+        edits,
+        "--expected-revision",
+    ];
+    for command in [
+        [&["propose"][..], &propose, &[revision]].concat(),
+        vec!["proposals"],
+        vec!["mcp"],
+    ] {
+        let args = [
+            &["cored"],
+            &command[..],
+            &["--vault", ".", "--state-dir", other],
+        ]
+        .concat();
+        let refused = finish(profile.command(&args).env("HOME", &home));
+        assert_eq!(contents(&profile.state), before, "{args:?}");
+        assert_eq!(refused.status.code(), Some(2), "{args:?}");
+        assert_eq!(text(&refused.stdout), "", "{args:?}");
+        assert!(text(&refused.stderr).contains("--state-dir"), "{args:?}");
+        assert!(contents(&home).is_empty(), "{args:?}");
+    }
+
+    // OKILUM_STATE_DIR names it too (see `command`), and Sprint replaces it.
+    let args = [&["cored"], &propose[..], &[revision, "--vault", "."]].concat();
+    let args = [&args[..1], &["propose"], &args[1..]].concat();
+    let stored = finish(profile.command(&args).env("HOME", &home));
+    assert_eq!(stored.status.code(), Some(0), "{}", text(&stored.stderr));
+    assert_eq!(contents(&profile.state), before);
+    let sprint = home.join(".local/state/okilum-sprint/agent-writes");
+    assert!(!contents(&sprint).is_empty());
 }
 
 /// A Sprint build keeps its own state, and refuses in text, never in a window.
@@ -302,23 +446,30 @@ fn without_a_vault_argument_the_app_default_is_used() {
 #[test]
 fn the_mcp_server_answers_while_its_input_stays_open() {
     let profile = Profile::new();
-    let mut child = profile
-        .command(&["cored", "mcp", "--vault", "."])
+    let mut command = profile.command(&["cored", "mcp", "--vault", "."]);
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     let mut input = child.stdin.take().unwrap();
     writeln!(input, r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list"}}"#).unwrap();
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
+    let output = child.stdout.take().unwrap();
+    let (send, answer) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = BufReader::new(output).read_line(&mut line);
+        let _ = send.send(line);
+    });
+    let Ok(line) = answer.recv_timeout(LIMIT) else {
+        child.kill().unwrap();
+        panic!("no answer while the input stays open");
+    };
     let reply: Value = serde_json::from_str(&line).unwrap();
     let tools = reply["result"]["tools"].as_array().unwrap();
     assert!(tools.iter().any(|tool| tool["name"] == "propose_edit"));
     drop(input);
-    assert!(child.wait().unwrap().success());
+    assert!(finish_child(child, &command).status.success());
 }
 
 #[test]

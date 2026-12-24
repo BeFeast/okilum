@@ -85,7 +85,10 @@ pub fn app_call() -> Option<AppCall> {
 impl AppCall {
     /// Runs the command and returns the exit code. A command must be named:
     /// the JSON-lines server without one is only in `okilum-cored`.
-    pub fn run(self) -> i32 {
+    ///
+    /// `isolate` prepares the state folder of a Sprint build. Such a build has
+    /// `own_state` and refuses to be pointed at the folder of another Okilum.
+    pub fn run(self, own_state: bool, isolate: impl FnOnce() -> Result<()>) -> i32 {
         Program {
             name: "okilum cored",
             more_help: "",
@@ -99,14 +102,22 @@ impl AppCall {
                 return 2;
             }
         };
-        match arguments.first().map(String::as_str) {
-            Some("-h" | "--help") => run(&arguments),
-            Some(command) if !command.starts_with('-') => run(&arguments),
-            _ => {
-                eprintln!("name a command\n{USAGE}");
-                2
-            }
+        let named = arguments.first().is_some_and(|command| {
+            !command.starts_with('-') || matches!(command.as_str(), "-h" | "--help")
+        });
+        if !named {
+            eprintln!("name a command\n{USAGE}");
+            return 2;
         }
+        if own_state && arguments.iter().any(|argument| argument == "--state-dir") {
+            eprintln!("--state-dir is not available: a Sprint build keeps its own state");
+            return 2;
+        }
+        if let Err(error) = isolate() {
+            eprintln!("Linux Sprint isolation: {error:#}");
+            return 1;
+        }
+        run(&arguments)
     }
 }
 
@@ -124,8 +135,8 @@ fn dispatch(args: &[String]) -> Result<i32> {
         Some(command) if agent_cmd::is_agent_command(command) => {
             Ok(agent_cmd::run_cli(command, rest))
         }
-        Some("view") => Ok(i32::from(view_cmd::run_cli(rest))),
-        Some("control-plane") => Ok(i32::from(control_plane_cmd::run_cli(rest))),
+        Some("view") => Ok(view_cmd::run_cli(rest)),
+        Some("control-plane") => Ok(control_plane_cmd::run_cli(rest)),
         Some("render") => render_cli(rest).map(|()| 0),
         _ => serve(args).map(|()| 0),
     }
@@ -147,7 +158,7 @@ fn serve(args: &[String]) -> Result<()> {
             "--index-dir" => index_dir_arg = Some(flag_value(&mut rest, "--index-dir")),
             "--state-dir" => state_dir_arg = Some(flag_value(&mut rest, "--state-dir")),
             "-h" | "--help" => {
-                print!("{USAGE}");
+                program::print(USAGE)?;
                 return Ok(());
             }
             other => {
@@ -215,7 +226,7 @@ fn render_cli(args: &[String]) -> Result<()> {
             "--profile" => profile = Some(flag_value(&mut rest, "--profile")),
             "--view-snapshot" => snapshot_file = Some(flag_value(&mut rest, "--view-snapshot")),
             "-h" | "--help" => {
-                print!("{USAGE}");
+                program::print(USAGE)?;
                 return Ok(());
             }
             path if !path.starts_with('-') && note.is_none() => note = Some(path),
@@ -246,7 +257,7 @@ fn render_cli(args: &[String]) -> Result<()> {
         let vault = Vault::scan_metadata(&vault_root)?;
         html_profile::render_note(&vault, note)?
     };
-    std::io::stdout().lock().write_all(html.as_bytes())?;
+    program::print(html)?;
     Ok(())
 }
 
