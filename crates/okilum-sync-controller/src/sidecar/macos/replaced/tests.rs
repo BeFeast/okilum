@@ -682,10 +682,7 @@ mod native_tests {
         // An unsigned file has no identity to compare with.
         fs::remove_file(&helper.path)?;
         fs::write(&helper.path, b"not a program")?;
-        assert!(matches!(
-            compared(&mut os),
-            start::Registered::Unknown(_)
-        ));
+        assert!(matches!(compared(&mut os), start::Registered::Unknown(_)));
         assert!(helper.running()?, "the comparison is read-only");
         Ok(())
     }
