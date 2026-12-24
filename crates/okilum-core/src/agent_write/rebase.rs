@@ -14,12 +14,18 @@ fn meet(a: [usize; 2], b: [usize; 2]) -> bool {
 }
 
 /// `edits` of `base` as edits of `next`, which is `base` after `accepted`.
+///
+/// They are put in the order of their places first. A deletion can bring two insertion points
+/// together, and edits at one point apply in list order: without this the order of the request
+/// would decide there, and the text would depend on which proposal was accepted first.
 fn rebase_edits(
     edits: &[ByteRangeEdit],
     accepted: &[ByteRangeEdit],
     base: &[u8],
     next: &[u8],
 ) -> Option<Vec<ByteRangeEdit>> {
+    let mut edits: Vec<_> = edits.iter().collect();
+    edits.sort_by_key(|edit| edit.byte_range);
     let mut moved = Vec::with_capacity(edits.len());
     for edit in edits {
         let [start, end] = edit.byte_range;
@@ -198,7 +204,7 @@ impl AgentWriteStore {
     /// For reads: a failed recovery leaves every record as it was, and Accept reports it.
     pub(super) fn try_finish_interrupted_accepts(&self, path: Option<&str>) {
         if let Err(err) = self.finish_interrupted_accepts(path) {
-            eprintln!("okilum: an interrupted proposal accept is still unfinished: {err}");
+            diagnostic_error!("okilum: an interrupted proposal accept is still unfinished: {err}");
         }
     }
 

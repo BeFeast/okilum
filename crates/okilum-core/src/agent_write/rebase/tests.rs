@@ -69,16 +69,30 @@ impl Env {
         self.propose(&[([start, start + word.len()], text)])
     }
 
+    /// The version the app would list now.
+    fn shown(&self, id: &str) -> ShownProposal {
+        self.store().proposal_status(id).unwrap().shown()
+    }
+
     fn accept(&self, id: &str) {
-        self.store().accept_proposal(id).unwrap();
+        self.store().accept_proposal(&self.shown(id)).unwrap();
         assert_eq!(self.status(id), ProposalStatus::Accepted);
     }
 
     fn refused(&self, id: &str) {
         let before = self.note();
-        let err = self.store().accept_proposal(id).unwrap_err();
+        let err = self.store().accept_proposal(&self.shown(id)).unwrap_err();
         assert_eq!(err.code, AgentWriteErrorCode::Conflict, "{err}");
         assert_eq!(self.status(id), ProposalStatus::Conflict);
+        assert_eq!(self.note(), before);
+    }
+
+    /// Accepting an outdated version writes nothing and keeps it pending.
+    fn changed(&self, shown: &ShownProposal) {
+        let before = self.note();
+        let err = self.store().accept_proposal(shown).unwrap_err();
+        assert_eq!(err.code, AgentWriteErrorCode::ProposalChanged, "{err}");
+        assert_eq!(self.status(&shown.proposal_id), ProposalStatus::Pending);
         assert_eq!(self.note(), before);
     }
 
@@ -102,7 +116,7 @@ impl Env {
     fn crash(&self, id: &str, point: CommitPoint) {
         let err = self
             .store()
-            .accept_proposal_inner(id, &mut |at| {
+            .accept_proposal_inner(&self.shown(id), &mut |at| {
                 if at == point {
                     return Err(AgentWriteError::new(
                         AgentWriteErrorCode::Indeterminate,
@@ -323,8 +337,11 @@ fn a_crash_at_any_step_of_an_accept_is_finished_after_the_restart() {
         let a = env.replace("one", "first");
         let b = env.replace("two", "2");
         let c = env.replace("three", "3");
+        let before = env.stored(&c).shown();
         env.crash(&a, point);
         assert_eq!(env.note(), "first two three\n");
+        // Its diff is older than the recovery, which runs before the check.
+        env.changed(&before);
         env.accept(&c);
         assert_eq!(env.status(&a), ProposalStatus::Accepted, "{point:?}");
         env.accept(&b);
@@ -334,7 +351,7 @@ fn a_crash_at_any_step_of_an_accept_is_finished_after_the_restart() {
         let env = Env::new("one two three\n");
         let a = env.replace("one", "first");
         let b = env.replace("two", "2");
-        env.crash(&a, CommitPoint::AfterReplaceBeforeAck);
+        env.crash(&a, point);
         let pending = env.pending();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].proposal_id, b);
@@ -487,4 +504,186 @@ fn a_retried_propose_returns_the_moved_proposal() {
     assert_eq!(again.proposal_id, first.proposal_id);
     env.accept(&first.proposal_id);
     assert_eq!(env.note(), "first 2\n");
+}
+
+#[test]
+fn an_accept_writes_only_the_version_that_was_shown() {
+    // Two windows: B's diff is open in one while the other accepts A.
+    let env = Env::new("aa");
+    let b = env.propose(&[([0, 1], ""), ([2, 2], "a!")]);
+    let a = env.propose(&[([1, 1], "X")]);
+    let (window, other) = (env.store(), env.store());
+    let open = window.pending_proposals_for_path(NOTE).unwrap();
+    let diff = open.iter().find(|p| p.proposal_id == b).unwrap().shown();
+    other.accept_proposal(&env.shown(&a)).unwrap();
+    assert_eq!(env.note(), "aXa");
+    env.changed(&diff);
+    // The refreshed diff is accepted as shown.
+    let fresh = window.pending_proposals_for_path(NOTE).unwrap().remove(0);
+    window.accept_proposal(&fresh.shown()).unwrap();
+    assert_eq!(Some(env.note()), fresh.proposed_text());
+    assert_eq!(env.note(), "Xaa!");
+}
+
+#[test]
+fn insertions_that_meet_after_a_deletion_keep_the_order_of_their_places() {
+    // The request lists the later insertion first.
+    any_order(
+        "abc",
+        &[&[([1, 2], "")], &[([2, 2], "R"), ([1, 1], "L")]],
+        "aLRc",
+    );
+    any_order(
+        "abc",
+        &[&[([1, 2], "")], &[([1, 1], "L"), ([2, 2], "R")]],
+        "aLRc",
+    );
+}
+
+/// Small deterministic generator, so that a failure repeats.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 16) as usize % limit
+    }
+
+    /// Two or three proposals of one to three edits each, in any list order.
+    /// `repeats` draws all text from two letters; otherwise each is unique.
+    fn case(&mut self, repeats: bool) -> (String, Vec<Vec<ByteRangeEdit>>) {
+        let length = self.below(7);
+        let base: String = (0..length)
+            .map(|at| {
+                let letter = if repeats { self.below(2) } else { at };
+                (b'a' + letter as u8) as char
+            })
+            .collect();
+        let mut unique = b'A'..=b'Z';
+        let mut proposals = Vec::new();
+        while proposals.len() < 2 + length % 2 {
+            let edits: Vec<_> = (0..1 + self.below(3))
+                .map(|_| {
+                    let start = self.below(length + 1);
+                    let end = (start + self.below(3)).min(length);
+                    let text = (0..self.below(3))
+                        .map(|_| match repeats {
+                            true => (b'a' + self.below(2) as u8) as char,
+                            false => unique.next().unwrap_or(b'~') as char,
+                        })
+                        .collect();
+                    ByteRangeEdit {
+                        byte_range: [start, end],
+                        replacement: Some(text),
+                        replacement_base64: None,
+                    }
+                })
+                .collect();
+            if resolve_proposed_bytes(Some(base.as_bytes()), None, Some(&edits)).is_ok() {
+                proposals.push(edits);
+            }
+        }
+        (base, proposals)
+    }
+}
+
+/// All accepted edits applied to the first note at once: no order in it.
+fn at_once(base: &str, proposals: &[Vec<ByteRangeEdit>], accepted: &[usize]) -> Vec<u8> {
+    let mut accepted = accepted.to_vec();
+    accepted.sort_unstable();
+    let edits: Vec<_> = accepted
+        .iter()
+        .flat_map(|index| proposals[*index].clone())
+        .collect();
+    resolve_proposed_bytes(Some(base.as_bytes()), None, Some(&edits)).unwrap()
+}
+
+#[test]
+fn any_accepts_in_any_order_give_one_text_or_a_conflict() {
+    let mut random = Random(0x4261);
+    let (mut all, mut some) = (0, 0);
+    for round in 0..20_000 {
+        let (base, proposals) = random.case(round % 2 == 1);
+        for order in orders(proposals.len()) {
+            let mut note = base.clone().into_bytes();
+            let mut seen = vec![note.clone()];
+            let mut accepted = Vec::new();
+            // What `finish_accept` keeps: the edits and the note they are for.
+            let mut pending: Vec<_> = proposals
+                .iter()
+                .map(|e| (e.clone(), note.clone()))
+                .collect();
+            for index in &order {
+                let (edits, expected) = pending[*index].clone();
+                if expected != note {
+                    continue; // the ordinary conflict
+                }
+                let next = resolve_proposed_bytes(Some(&note), None, Some(&edits)).unwrap();
+                for (other, revision) in &mut pending {
+                    if *revision == note {
+                        if let Some(moved) = rebase_edits(other, &edits, &note, &next) {
+                            (*other, *revision) = (moved, next.clone());
+                        }
+                    }
+                }
+                accepted.push(*index);
+                note = next;
+                // Back at an earlier text its old proposals apply again, as
+                // after an undo. They are not edits of one step any more.
+                if seen.contains(&note) {
+                    accepted.clear();
+                    break;
+                }
+                seen.push(note.clone());
+                assert_eq!(
+                    String::from_utf8_lossy(&note),
+                    String::from_utf8_lossy(&at_once(&base, &proposals, &accepted)),
+                    "{base:?} {proposals:?} {order:?}"
+                );
+            }
+            match accepted.len() {
+                0 => {}
+                count if count == proposals.len() => all += 1,
+                _ => some += 1,
+            }
+        }
+    }
+    assert!(all > 5_000 && some > 5_000, "all {all}, some {some}");
+}
+
+#[test]
+fn the_store_gives_one_text_or_a_conflict_in_any_order() {
+    let mut random = Random(0x4279);
+    for _ in 0..12 {
+        let (base, proposals) = random.case(false);
+        for order in orders(proposals.len()) {
+            let env = Env::new(&base);
+            let ids: Vec<_> = proposals
+                .iter()
+                .map(|edits| env.request(None, Some(edits.clone())))
+                .collect();
+            let mut accepted = Vec::new();
+            for index in &order {
+                let shown = env.store().proposal_status(&ids[*index]).unwrap();
+                let before = env.note();
+                match env.store().accept_proposal(&shown.shown()) {
+                    Ok(_) => {
+                        accepted.push(*index);
+                        assert_eq!(Some(env.note()), shown.proposed_text());
+                    }
+                    Err(err) => {
+                        assert_eq!(err.code, AgentWriteErrorCode::Conflict);
+                        assert_eq!(env.note(), before);
+                    }
+                }
+                assert_eq!(
+                    env.note().into_bytes(),
+                    at_once(&base, &proposals, &accepted),
+                    "{base:?} {proposals:?} {order:?}"
+                );
+            }
+        }
+    }
 }

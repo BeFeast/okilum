@@ -46,6 +46,8 @@ pub enum AgentWriteErrorCode {
     InvalidRequest,
     IoError,
     Indeterminate,
+    /// The proposal is no longer the version that was shown. Nothing was written.
+    ProposalChanged,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +111,7 @@ impl AgentWriteError {
             AgentWriteErrorCode::InvalidRequest => "invalid_request",
             AgentWriteErrorCode::IoError => "io_error",
             AgentWriteErrorCode::Indeterminate => "indeterminate",
+            AgentWriteErrorCode::ProposalChanged => "proposal_changed",
         }
     }
 
@@ -299,7 +302,24 @@ pub struct AgentProposal {
     pub edits: Option<Vec<ByteRangeEdit>>,
 }
 
+/// The version of a proposal that the user saw. Accept needs it, because a pending proposal can
+/// move to another revision while its diff is on screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShownProposal {
+    pub proposal_id: String,
+    pub expected_revision: Option<String>,
+    pub proposed_revision: String,
+}
+
 impl AgentProposal {
+    pub fn shown(&self) -> ShownProposal {
+        ShownProposal {
+            proposal_id: self.proposal_id.clone(),
+            expected_revision: self.expected_revision.clone(),
+            proposed_revision: self.proposed_revision.clone(),
+        }
+    }
+
     /// Decode proposed bytes as UTF-8 text when valid UTF-8.
     pub fn proposed_text(&self) -> Option<String> {
         let bytes = STANDARD.decode(&self.proposed_base64).ok()?;
@@ -1558,11 +1578,13 @@ impl AgentWriteStore {
     /// Accept a pending proposal using the revision-checked atomic write path.
     /// If the note changed since `propose_edit`, returns `conflict` and never overwrites. Pending
     /// proposals of the same base revision then follow the note where that needs no guess.
+    /// If the proposal itself is no longer as `shown`, returns `proposal_changed`: nothing is
+    /// written and it stays pending.
     pub fn accept_proposal(
         &self,
-        proposal_id: &str,
+        shown: &ShownProposal,
     ) -> Result<AcceptProposalResult, AgentWriteError> {
-        self.accept_proposal_inner(proposal_id, &mut |_| Ok(()))
+        self.accept_proposal_inner(shown, &mut |_| Ok(()))
     }
 
     /// One lock covers the note write and the other proposals. Order on disk: note, its receipt,
@@ -1570,9 +1592,10 @@ impl AgentWriteStore {
     /// proposal with a committed operation tells `finish_interrupted_accepts` to resume.
     fn accept_proposal_inner(
         &self,
-        proposal_id: &str,
+        shown: &ShownProposal,
         hook: &mut dyn FnMut(CommitPoint) -> Result<(), AgentWriteError>,
     ) -> Result<AcceptProposalResult, AgentWriteError> {
+        let proposal_id = shown.proposal_id.as_str();
         validate_id(proposal_id, "proposal_id")?;
         let _lock = self.lock()?;
         let mut proposal = self.existing_proposal_unlocked(proposal_id)?;
@@ -1598,6 +1621,13 @@ impl AgentWriteStore {
                     "proposal {proposal_id} is {:?}, not pending",
                     proposal.status
                 ),
+            ));
+        }
+
+        if proposal.shown() != *shown {
+            return Err(AgentWriteError::new(
+                AgentWriteErrorCode::ProposalChanged,
+                "the proposal changed after it was shown; nothing was written",
             ));
         }
 
@@ -2100,6 +2130,13 @@ mod tests {
         (temp, vault, state, store)
     }
 
+    fn accept(
+        store: &AgentWriteStore,
+        proposal_id: &str,
+    ) -> Result<AcceptProposalResult, AgentWriteError> {
+        store.accept_proposal(&store.proposal_status(proposal_id)?.shown())
+    }
+
     #[test]
     fn default_allowed_folders_is_empty_and_write_source_is_forbidden() {
         let (_tmp, vault, _state, store) = test_env();
@@ -2316,7 +2353,7 @@ mod tests {
         assert_eq!(prop_retry.proposal_id, prop.proposal_id);
 
         // 2. Accept proposal -> note updated to new revision.
-        let accepted = store.accept_proposal(&prop.proposal_id).unwrap();
+        let accepted = accept(&store, &prop.proposal_id).unwrap();
         assert_eq!(accepted.proposal.status, ProposalStatus::Accepted);
         assert_eq!(
             fs::read_to_string(vault.join("Notes/plan.md")).unwrap(),
@@ -2339,7 +2376,7 @@ mod tests {
             .unwrap();
         let user_bytes = b"# Plan\n\nUser intervened.\n";
         fs::write(vault.join("Notes/plan.md"), user_bytes).unwrap();
-        let err = store.accept_proposal(&prop2.proposal_id).unwrap_err();
+        let err = accept(&store, &prop2.proposal_id).unwrap_err();
         assert_eq!(err.code, AgentWriteErrorCode::Conflict);
         assert_eq!(fs::read(vault.join("Notes/plan.md")).unwrap(), user_bytes);
         assert_eq!(
@@ -2441,7 +2478,7 @@ mod tests {
                 operation_id: Some("prop-after-reconcile".into()),
             })
             .unwrap();
-        let accepted = store.accept_proposal(&prop.proposal_id).unwrap();
+        let accepted = accept(&store, &prop.proposal_id).unwrap();
         assert_eq!(accepted.proposal.status, ProposalStatus::Accepted);
     }
 
