@@ -291,7 +291,7 @@ fn a_retry_drops_an_opening_from_before_it(cx: &mut TestAppContext) {
 
 /// Prints the memory of one early build and the time to keep a scrolled list
 /// in place, which runs on the UI thread.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "measurement"]
 fn now_early_cost() {
@@ -301,27 +301,41 @@ fn now_early_cost() {
         let kib = line.split_whitespace().nth(1).unwrap();
         kib.parse::<f64>().unwrap() / 1024.
     };
-    let start = Start::new();
-    timing_vault(&start, 9400);
-    start.previous_session();
-    let bank = load_source_bank(&start.root, &start.opts()).unwrap();
-    for _ in 0..3 {
-        // Heap freed by earlier work would hide what this build needs.
-        // SAFETY: malloc_trim only returns free memory to the system.
-        unsafe { libc::malloc_trim(0) };
+    // Each sample is a new process: heap freed by earlier work would be reused
+    // and hide what the build needs.
+    const FIXTURE: &str = "OKILUM_NOW_COST_FIXTURE";
+    if let Some(fixture) = std::env::var_os(FIXTURE).map(PathBuf::from) {
+        let root = fixture.join("vault");
+        let opts = Opts {
+            index_dir: Some(fixture.join("cache")),
+            ..Default::default()
+        };
+        let bank = load_source_bank(&root, &opts).unwrap();
         std::fs::write("/proc/self/clear_refs", "5").unwrap();
         let before = resident("VmRSS");
         let copy = bank.clone();
         let copied = resident("VmRSS");
-        let early = ui::early(&copy, &start.root).unwrap();
-        let (peak, after) = (resident("VmHWM"), resident("VmRSS"));
+        let early = ui::early(&copy, &root).unwrap();
         println!(
             "\nNOW memory MiB: before {before:.1}, copy +{:.1}, peak +{:.1}, kept +{:.1}",
             copied - before,
-            peak - before,
-            after - before
+            resident("VmHWM") - before,
+            resident("VmRSS") - before
         );
         drop((copy, early));
+        return;
+    }
+    let start = Start::new();
+    timing_vault(&start, 9400);
+    start.previous_session();
+    for _ in 0..5 {
+        let name = std::thread::current().name().unwrap().to_owned();
+        let sample = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([&name, "--exact", "--ignored", "--nocapture"])
+            .env(FIXTURE, start.root.parent().unwrap())
+            .status()
+            .unwrap();
+        assert!(sample.success());
     }
     for projects in [200, 2000, 9400] {
         let now = 40 * okilum_core::workbench::DAY;
