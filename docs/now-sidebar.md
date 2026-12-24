@@ -18,8 +18,10 @@ above them, whatever tab was saved:
   most recently edited first. The count is the number of entries in the Waiting
   section of the area's home note; clicking it opens that note.
 - A topic opens its page. It ends with **All notes**: the topic's state and log
-  notes and the knowledge related to it. Notes that the vault's field contract
-  excludes from views are not listed.
+  notes and the knowledge related to it. Notes that `scope.exclude` in
+  `@Schema/fields.yaml` keeps out of views are not listed; a caption under the
+  heading says how many of the topic's notes that is, for example
+  `3 notes hidden by @Schema/fields.yaml`. Nothing is shown when none are hidden.
 - **All files** at the bottom switches to the tree and is remembered. **Areas**
   under the tree switches back. Files and revealing a folder show the tree only
   until the window closes. **Now** is a row there when Now is enabled.

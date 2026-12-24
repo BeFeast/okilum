@@ -193,7 +193,10 @@ pub struct FieldSchema {
     pub section_fields: BTreeMap<String, Field>,
     pub jsonl_fields: BTreeMap<String, BTreeMap<String, Field>>,
     include: GlobSet,
-    exclude: GlobSet,
+    /// The contract's own `scope.exclude`.
+    scope_exclude: GlobSet,
+    /// Excluded whatever the scope says: `ignore_globs`, generated views, `@Schema`.
+    ignored: GlobSet,
     pub(super) layout: Layout,
 }
 
@@ -266,14 +269,8 @@ impl FieldSchema {
         let ignore = strings(&refs.resolve("frontmatter-schema.yaml#ignore_globs")?)?;
         let views_root = descriptor.map_or("@views", |layout| &layout.roots.views);
         let generated = format!("{}/out/**", globset::escape(views_root));
-        let exclude = globset(
-            schema
-                .scope
-                .exclude
-                .into_iter()
-                .chain(ignore)
-                .chain([generated, "@Schema/**".into()]),
-        )?;
+        let scope_exclude = globset(schema.scope.exclude)?;
+        let ignored = globset(ignore.into_iter().chain([generated, "@Schema/**".into()]))?;
         let patterns = schema
             .fields
             .iter()
@@ -302,7 +299,8 @@ impl FieldSchema {
                 .map(|(path, fields)| Ok((path, compile(fields)?)))
                 .collect::<Result<_>>()?,
             include,
-            exclude,
+            scope_exclude,
+            ignored,
             layout,
         })
     }
@@ -328,7 +326,15 @@ impl FieldSchema {
     }
 
     pub(crate) fn excludes(&self, path: &str) -> bool {
-        self.exclude.is_match(path)
+        self.scope_exclude.is_match(path) || self.ignored.is_match(path)
+    }
+
+    /// Whether `scope.exclude` in `@Schema/fields.yaml` is all that keeps the
+    /// note out: without that list, [`Self::includes`] would accept it.
+    pub(crate) fn hidden_by_scope_exclude(&self, path: &str) -> bool {
+        self.scope_exclude.is_match(path)
+            && self.include.is_match(path)
+            && !self.ignored.is_match(path)
     }
 
     pub fn note_field(&self, name: &str) -> Option<&Field> {
