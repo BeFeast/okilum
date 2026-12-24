@@ -51,6 +51,15 @@ fn click(visual: &mut VisualTestContext, selector: &'static str) {
     draw(visual);
 }
 
+/// The system details above the attachments wrap to a height that depends on
+/// the host, so a control of the scrolling form can lie outside its viewport,
+/// where a click at its debug bounds reaches nothing.
+fn click_in_form(visual: &mut VisualTestContext, selector: &'static str) {
+    let bounds = super::ui_tests::reveal_form_control(visual, selector);
+    visual.simulate_click(bounds.center(), Modifiers::default());
+    draw(visual);
+}
+
 fn mount(cx: &mut TestAppContext) -> (Fixture, &mut VisualTestContext) {
     let directory = tempfile::tempdir().unwrap();
     let vault = directory.path().join("vault");
@@ -116,7 +125,7 @@ fn open(reader: &mut VisualTestContext) -> (Entity<FeedbackView>, VisualTestCont
 }
 
 fn choose(visual: &mut VisualTestContext, path: &Path, video: bool) {
-    click(
+    click_in_form(
         visual,
         if video {
             "feedback-attach-video"
@@ -169,7 +178,7 @@ fn configure_limits(
     limits: model::Limits,
 ) {
     if view.read_with(visual, |view, _| view.limit_inputs.is_none()) {
-        click(visual, "feedback-limits");
+        click_in_form(visual, "feedback-limits");
     }
     let inputs = view.read_with(visual, |view, _| view.limit_inputs.clone().unwrap());
     for (input, value) in inputs.iter().zip(limits.fields()) {
@@ -178,7 +187,7 @@ fn configure_limits(
         });
     }
     draw(visual);
-    click(visual, "feedback-apply-limits");
+    click_in_form(visual, "feedback-apply-limits");
 }
 
 /// A report that cannot be checkpointed keeps its window on every close
@@ -615,7 +624,7 @@ fn feedback28_restart_missing_video_keeps_choice_until_actual_remove(cx: &mut Te
             Ok(receipt())
         });
     });
-    click(&mut feedback, "feedback-reopen-draft-0");
+    click_in_form(&mut feedback, "feedback-reopen-draft-0");
     assert_eq!(
         calls.load(std::sync::atomic::Ordering::SeqCst),
         0,
@@ -628,7 +637,7 @@ fn feedback28_restart_missing_video_keeps_choice_until_actual_remove(cx: &mut Te
     });
     click(&mut feedback, "feedback-send");
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-    click(&mut feedback, "feedback-remove-video");
+    click_in_form(&mut feedback, "feedback-remove-video");
     assert!(saved(&view, &feedback).1.contents.video.is_none());
     click(&mut feedback, "feedback-send");
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -668,7 +677,7 @@ fn feedback28_restart_changed_screenshot_keeps_identity_until_actual_remove(
             Ok(receipt())
         });
     });
-    click(&mut feedback, "feedback-reopen-draft-0");
+    click_in_form(&mut feedback, "feedback-reopen-draft-0");
     view.read_with(&feedback, |view, cx| {
         assert_eq!(view.unavailable_screenshot.as_ref(), Some(&identity));
         assert!(view.images.is_empty() && view.image_error.is_some());
@@ -676,7 +685,7 @@ fn feedback28_restart_changed_screenshot_keeps_identity_until_actual_remove(
     });
     click(&mut feedback, "feedback-send");
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-    click(&mut feedback, "feedback-remove");
+    click_in_form(&mut feedback, "feedback-remove");
     assert!(saved(&view, &feedback).1.screenshot.is_none());
     click(&mut feedback, "feedback-send");
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);

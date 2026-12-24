@@ -29,7 +29,7 @@ macro_rules! diagnostic_error {
     }};
 }
 
-mod viewport {
+pub(super) mod viewport {
     use gpui::{Bounds, Pixels, Point, VisualTestContext};
     use okilum_shell::reader_editor_live_preview_fixture::LivePreviewReader;
     use std::ops::Range;
@@ -1201,7 +1201,7 @@ fn live_preview_callout_chevron_toggles_fold_without_revealing(cx: &mut TestAppC
 }
 
 /// Live Preview on, caret at the note's end, blocks drawn and measured.
-fn live_fixture<'a>(
+pub(super) fn live_fixture<'a>(
     cx: &'a mut TestAppContext,
     note: &str,
 ) -> (
@@ -1342,7 +1342,7 @@ fn math_2596_live_display_renders_and_reveals_exact_source(cx: &mut TestAppConte
     }
 }
 
-fn block_draw(visual: &mut VisualTestContext) {
+pub(super) fn block_draw(visual: &mut VisualTestContext) {
     for _ in 0..3 {
         visual.run_until_parked();
         visual.update(|window, cx| window.draw(cx).clear(cx));

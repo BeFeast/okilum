@@ -1,8 +1,8 @@
 //! Read-only document decoration parsing and UI extracted from `reader_document_decorations.rs` (epic #3241).
 use gpui::{
-    canvas, div, px, AnyElement, App, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Window,
+    canvas, div, px, AnyElement, App, HitboxBehavior, InteractiveElement as _, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement as _, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants as _},
@@ -290,12 +290,12 @@ pub fn render_line_shell(
             .w_full()
             .child(
                 canvas(
-                    |bounds, window, _| bounds.intersect(&window.content_mask().bounds),
-                    |_, visible, window, _| {
-                        window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                    |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                    |_, hitbox, window, _| {
+                        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                             if phase.bubble()
                                 && event.button == MouseButton::Left
-                                && visible.contains(&event.position)
+                                && hitbox.is_hovered(window)
                             {
                                 cx.stop_propagation();
                             }

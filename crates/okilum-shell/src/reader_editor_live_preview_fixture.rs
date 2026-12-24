@@ -199,6 +199,18 @@ impl ReaderView<'_> {
         self.reader.live_preview_editing_input()
     }
 
+    pub fn editing_live_host(
+        &self,
+    ) -> Entity<okilum_shell_editor::live_preview_host::LivePreviewHost> {
+        self.reader
+            .pane
+            .editing
+            .as_ref()
+            .expect("editing")
+            .live_host
+            .clone()
+    }
+
     pub fn editing_store_dirty(&self) -> bool {
         self.reader.live_preview_editing_store_dirty()
     }
@@ -434,6 +446,12 @@ impl ReaderMut<'_, '_> {
         self.cx
     }
 
+    /// Opens or closes the Notes side panel beside the note.
+    pub fn set_notes_panel(&mut self, open: bool) {
+        self.reader.panels.notes = open;
+        self.cx.notify();
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn set_diagnostics_trace(&mut self, trace: Option<(PathBuf, PathBuf)>) {
         self.reader.loading.as_mut().unwrap().opts.diagnostics =
@@ -648,6 +666,18 @@ impl ReaderMut<'_, '_> {
     pub fn open_note_at(&mut self, rel: &str, heading: Option<&str>, window: &mut Window) {
         self.reader
             .open_note_at(rel, None, heading, window, self.cx);
+    }
+
+    /// A click on the «On this page» row of `heading`.
+    pub fn open_outline_heading(&mut self, heading: &str, window: &mut Window) {
+        let entry = self
+            .reader
+            .visible_outline()
+            .iter()
+            .find(|entry| entry.text == heading)
+            .unwrap()
+            .clone();
+        self.reader.open_outline_heading(entry, window, self.cx);
     }
 
     pub fn open_note(&mut self, rel: &str, window: &mut Window) {

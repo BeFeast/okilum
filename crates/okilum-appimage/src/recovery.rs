@@ -2237,7 +2237,11 @@ esac
     fn apply_failure_unpack_relaunches_and_reports_failed_previous() {
         let dir = apply_failure(BROKEN_IMAGE, Some(b"42"), "");
         assert!(dir.path().join("launched").exists());
-        assert!(dir.path().join("dialog").exists());
+        let dialog = fs::read_to_string(dir.path().join("dialog")).unwrap();
+        assert!(
+            dialog.contains("The restored version of Okilum exited during restart (status 23)"),
+            "{dialog}"
+        );
     }
 
     #[test]
@@ -2306,6 +2310,639 @@ chmod +x usr/bin/okilum
                 }
             }
         }
+    }
+
+    // Exercise pre-swap refusal paths (#4088) through the real APPLY script,
+    // gate, lock, and journal mirror.
+    fn apply_pre_swap_refusal(
+        current_image: &[u8],
+        fault: &str,
+        mutate: impl FnOnce(&Path, &Path),
+    ) -> (tempfile::TempDir, PathBuf) {
+        apply_pre_swap_refusal_with(crate::apply_script(), current_image, fault, mutate)
+    }
+
+    fn apply_pre_swap_refusal_with(
+        script: &str,
+        current_image: &[u8],
+        fault: &str,
+        mutate: impl FnOnce(&Path, &Path),
+    ) -> (tempfile::TempDir, PathBuf) {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let target = root.join("Okilum.AppImage");
+        executable(&target, current_image);
+        let stage = crate::stage_directory(&target).unwrap().keep();
+        fs::hard_link(&target, stage.join("previous.AppImage")).unwrap();
+        executable(&stage.join("new.AppImage"), b"#!/bin/sh\nexit 0\n");
+        let new_sha = crate::sha(&stage.join("new.AppImage")).unwrap();
+        let old_sha = crate::sha(&target).unwrap();
+        executable(
+            &root.join("zenity"),
+            b"#!/bin/sh\necho \"$*\" > \"$OUT/dialog\"\n",
+        );
+        executable(
+            &root.join("systemd-cat"),
+            br#"#!/bin/sh
+printf '%s\n' "$*" > "$OUT/journal-args"
+case $FAULT in *offline*) touch "$OUT/drained"; exit 1 ;; esac
+cat > "$OUT/journal"
+touch "$OUT/drained"
+"#,
+        );
+        executable(
+            &root.join("sync"),
+            br#"#!/bin/sh
+case "$FAULT:$2" in
+    *state-sync*:*/apply-state.tmp)
+        # Like the real tool; the pause lets a mirror with no output left quit.
+        echo "sync: no space left" >&2
+        sleep 0.3
+        exit 1
+        ;;
+esac
+exec /usr/bin/sync "$@"
+"#,
+        );
+        if fault.starts_with("signal ") {
+            // Session end stops the checksum tool as well as the helper.
+            executable(
+                &root.join("sha256sum"),
+                b"#!/bin/sh\n[ ! -e \"$OUT/hashing\" ] || exec /usr/bin/sha256sum\ntouch \"$OUT/hashing\"\nsleep 0.5\nexit 143\n",
+            );
+        }
+        executable(
+            &root.join("mv"),
+            br#"#!/bin/sh
+if [ "$FAULT" = mv ]; then
+    for arg do
+        case $arg in
+            "$OUT/Okilum.AppImage") exit 1 ;;
+        esac
+    done
+fi
+exec /usr/bin/mv "$@"
+"#,
+        );
+        mutate(root, &stage);
+        let lock = crate::update_lock(&target).unwrap();
+        let mut log = File::create(stage.join("apply.log")).unwrap();
+        if fault.contains("log-full") {
+            // Every write fails with ENOSPC; apply.log itself stays empty.
+            log = fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap();
+        }
+        let mut command = crate::helper_command(script);
+        command
+            .env("OUT", root)
+            .env("FAULT", fault)
+            .env("DISPLAY", ":test")
+            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .arg("2147483647")
+            .arg(&target)
+            .arg(&stage)
+            .arg(&new_sha)
+            .arg(&old_sha)
+            .args(["--vault", "path with spaces"])
+            .stdout(log.try_clone().unwrap())
+            .stderr(log);
+        let (mut helper, _) = crate::start_helper(command, lock.as_raw_fd(), false).unwrap();
+        drop(lock);
+        if let Some(signal) = fault.strip_prefix("signal ") {
+            wait_for_file(&root.join("hashing"), Duration::from_secs(5));
+            let signal = signal.parse().unwrap();
+            assert_eq!(unsafe { libc::kill(helper.id() as i32, signal) }, 0);
+        }
+        let status = helper.wait().unwrap();
+        assert!(!status.success(), "pre-swap refusal must exit non-zero");
+        wait_for_file(&root.join("drained"), Duration::from_secs(3));
+        (dir, stage)
+    }
+
+    const HEALTHY_CURRENT_IMAGE: &[u8] = br#"#!/bin/sh
+fd9=closed
+if test -e /proc/$$/fd/9; then fd9=present; fi
+printf '%s|%s|%s|%s\n' "${OKILUM_APPIMAGE_ROLLED_BACK:-}" "$fd9" "$1" "$2" > "$OUT/launched"
+exec >/dev/null 2>&1
+sleep 3
+"#;
+
+    fn assert_pre_swap_relaunched_and_logged(dir: &Path, stage: &Path, expected_reason: &str) {
+        let target = dir.join("Okilum.AppImage");
+        assert_eq!(fs::read(&target).unwrap(), HEALTHY_CURRENT_IMAGE);
+        assert_eq!(fs::metadata(&target).unwrap().nlink(), 1);
+        assert!(!stage.join("previous.AppImage").exists());
+        assert!(
+            !dir.join("dialog").exists(),
+            "healthy relaunch must not warn"
+        );
+        let launched = fs::read_to_string(dir.join("launched")).unwrap();
+        assert_eq!(
+            launched,
+            // Nothing was restored: the installed file never changed.
+            "|closed|--vault|path with spaces\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("journal-args")).unwrap().trim(),
+            "-t okilum-appimage-update"
+        );
+        for path in [stage.join("apply.log"), dir.join("journal")] {
+            let log = fs::read_to_string(&path).unwrap();
+            assert!(
+                log.contains(expected_reason),
+                "{expected_reason:?} missing from {}: {log}",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn apply_pre_swap_new_checksum_mismatch_relaunches_current_and_logs() {
+        let (dir, stage) = apply_pre_swap_refusal(HEALTHY_CURRENT_IMAGE, "", |_root, stage| {
+            fs::write(stage.join("new.AppImage"), b"tampered").unwrap();
+        });
+        assert_pre_swap_relaunched_and_logged(
+            dir.path(),
+            &stage,
+            "Staged AppImage checksum mismatch",
+        );
+    }
+
+    #[test]
+    fn apply_pre_swap_missing_staged_image_relaunches_current_and_logs() {
+        let (dir, stage) = apply_pre_swap_refusal(HEALTHY_CURRENT_IMAGE, "", |_root, stage| {
+            fs::remove_file(stage.join("new.AppImage")).unwrap();
+        });
+        assert_pre_swap_relaunched_and_logged(dir.path(), &stage, "Staged AppImage missing");
+    }
+
+    #[test]
+    fn apply_pre_swap_state_write_failure_relaunches_current_and_logs() {
+        let (dir, stage) =
+            apply_pre_swap_refusal(HEALTHY_CURRENT_IMAGE, "state-sync", |_root, _stage| {});
+        assert!(!apply_state_path(&dir.path().join("Okilum.AppImage"))
+            .unwrap()
+            .exists());
+        assert_pre_swap_relaunched_and_logged(dir.path(), &stage, "Could not write apply state");
+    }
+
+    #[test]
+    fn apply_pre_swap_mv_failure_relaunches_current_and_logs() {
+        let (dir, stage) = apply_pre_swap_refusal(HEALTHY_CURRENT_IMAGE, "mv", |_root, _stage| {});
+        assert!(!apply_state_path(&dir.path().join("Okilum.AppImage"))
+            .unwrap()
+            .exists());
+        assert_pre_swap_relaunched_and_logged(dir.path(), &stage, "Could not replace AppImage");
+    }
+
+    #[test]
+    fn apply_pre_swap_unsafe_apply_state_relaunches_current_and_logs() {
+        let (dir, stage) = apply_pre_swap_refusal(HEALTHY_CURRENT_IMAGE, "", |root, _stage| {
+            let state = apply_state_path(&root.join("Okilum.AppImage")).unwrap();
+            fs::write(&state, b"foreign").unwrap();
+            fs::set_permissions(&state, fs::Permissions::from_mode(0o644)).unwrap();
+        });
+        let state = apply_state_path(&dir.path().join("Okilum.AppImage")).unwrap();
+        assert_eq!(fs::read(&state).unwrap(), b"foreign");
+        assert_pre_swap_relaunched_and_logged(dir.path(), &stage, "Unsafe apply state");
+    }
+
+    #[test]
+    fn apply_pre_swap_unsafe_staged_link_relaunches_current_and_logs() {
+        let (dir, stage) = apply_pre_swap_refusal(HEALTHY_CURRENT_IMAGE, "", |root, stage| {
+            let other = root.join("other.AppImage");
+            executable(&other, b"#!/bin/sh\nexit 0\n");
+            fs::remove_file(stage.join("new.AppImage")).unwrap();
+            std::os::unix::fs::symlink(&other, stage.join("new.AppImage")).unwrap();
+        });
+        assert_pre_swap_relaunched_and_logged(dir.path(), &stage, "Unsafe link");
+    }
+
+    #[test]
+    fn apply_pre_swap_original_changed_warns_without_launching_and_logs() {
+        for (same_inode, expected_reason) in [
+            (false, "Original changed"),
+            (true, "Original AppImage checksum mismatch"),
+        ] {
+            let (dir, stage) = apply_pre_swap_refusal(HEALTHY_CURRENT_IMAGE, "", |root, _stage| {
+                let target = root.join("Okilum.AppImage");
+                let external = b"#!/bin/sh\ntouch \"$OUT/launched\"\n";
+                if same_inode {
+                    fs::write(&target, external).unwrap();
+                } else {
+                    let replacement = root.join("external.AppImage");
+                    executable(&replacement, external);
+                    fs::rename(&replacement, &target).unwrap();
+                }
+            });
+            let root = dir.path();
+            assert!(!root.join("launched").exists());
+            let dialog = fs::read_to_string(root.join("dialog")).unwrap();
+            assert!(dialog.contains("Download Okilum again"), "{dialog}");
+            assert!(!dialog.contains("Open Okilum again"), "{dialog}");
+            assert!(dialog.contains(expected_reason), "{dialog}");
+            assert_eq!(
+                fs::read_to_string(root.join("journal-args"))
+                    .unwrap()
+                    .trim(),
+                "-t okilum-appimage-update"
+            );
+            for path in [stage.join("apply.log"), root.join("journal")] {
+                let log = fs::read_to_string(&path).unwrap();
+                assert!(
+                    log.contains(expected_reason),
+                    "{expected_reason:?} missing from {}: {log}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn apply_pre_swap_refusal_shows_dialog_if_relaunch_exits() {
+        let failing_current = b"#!/bin/sh\ntouch \"$OUT/launched\"\nexit 23\n";
+        let (dir, stage) = apply_pre_swap_refusal(failing_current, "", |_root, stage| {
+            fs::write(stage.join("new.AppImage"), b"tampered").unwrap();
+        });
+        let root = dir.path();
+        assert!(root.join("launched").exists());
+        assert!(root.join("dialog").exists());
+        for path in [stage.join("apply.log"), root.join("journal")] {
+            let log = fs::read_to_string(&path).unwrap();
+            assert!(
+                log.contains("Staged AppImage checksum mismatch"),
+                "reason missing from {}: {log}",
+                path.display()
+            );
+            assert!(
+                log.contains("exited during restart (status 23)"),
+                "exit notice missing from {}: {log}",
+                path.display()
+            );
+        }
+    }
+
+    fn tamper_staged_image(_root: &Path, stage: &Path) {
+        fs::write(stage.join("new.AppImage"), b"tampered").unwrap();
+    }
+
+    #[test]
+    fn apply_pre_swap_late_relaunch_exit_shows_dialog_promptly() {
+        let started = Instant::now();
+        let (dir, stage) =
+            apply_pre_swap_refusal(b"#!/bin/sh\nsleep 3\nexit 23\n", "", tamper_staged_image);
+        // Well before the 15 s watch ends.
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let dialog = fs::read_to_string(dir.path().join("dialog")).unwrap();
+        for text in [
+            "The installed version of Okilum exited during restart (status 23)",
+            "Staged AppImage checksum mismatch",
+            "Open Okilum again to recover",
+            &format!("Update log: {}/apply.log", stage.display()),
+        ] {
+            assert!(dialog.contains(text), "{text:?} missing from {dialog}");
+        }
+    }
+
+    #[test]
+    fn apply_pre_swap_healthy_relaunch_outlives_the_watch_without_dialog() {
+        let script = crate::apply_script();
+        assert!(script.contains("restored_polls=30"));
+        let script = script.replace("restored_polls=30", "restored_polls=2");
+        let (dir, _stage) = apply_pre_swap_refusal_with(
+            &script,
+            b"#!/bin/sh\necho $$ > \"$OUT/pid\"\nexec sleep 30 >/dev/null 2>&1\n",
+            "",
+            tamper_staged_image,
+        );
+        let pid: u32 = fs::read_to_string(dir.path().join("pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let start = proc_stat_info_in(Path::new("/proc"), pid).map(|info| info.2);
+        let alive = start.is_some_and(|start| process_alive(pid, start));
+        if let Some(start) = start {
+            stop_probe_tree(pid, start);
+        }
+        assert!(alive, "the helper must leave a healthy app running");
+        assert!(!dir.path().join("dialog").exists());
+    }
+
+    /// The user quits within the watch, after the running app has taken the
+    /// update lock and pruned the old stage as a following update does.
+    #[test]
+    fn apply_pre_swap_user_quit_during_watch_is_silent_and_lock_is_free() {
+        let (dir, stage) = apply_pre_swap_refusal(
+            br#"#!/bin/sh
+sleep 1
+flock -n "$OUT/.Okilum.AppImage.update-lock" rm -rf -- "$OUT"/.okilum-update-* &&
+    touch "$OUT/next-update"
+exit 0
+"#,
+            "",
+            tamper_staged_image,
+        );
+        assert!(dir.path().join("next-update").exists());
+        assert!(!stage.exists());
+        assert!(!dir.path().join("dialog").exists());
+    }
+
+    #[test]
+    fn apply_pre_swap_unwritable_log_puts_the_reason_in_the_dialog() {
+        let (dir, stage) =
+            apply_pre_swap_refusal(b"#!/bin/sh\nexit 1\n", "log-full", tamper_staged_image);
+        assert_eq!(fs::read(stage.join("apply.log")).unwrap(), b"");
+        let dialog = fs::read_to_string(dir.path().join("dialog")).unwrap();
+        for text in [
+            "exited during restart (status 1)",
+            "Staged AppImage checksum mismatch",
+            "The update log is not available",
+        ] {
+            assert!(dialog.contains(text), "{text:?} missing from {dialog}");
+        }
+        assert!(!dialog.contains("apply.log"), "{dialog}");
+        let journal = fs::read_to_string(dir.path().join("journal")).unwrap();
+        assert!(
+            journal.contains("Staged AppImage checksum mismatch"),
+            "{journal}"
+        );
+    }
+
+    /// A file replaced, removed, linked or made unreadable after the swap is
+    /// as unverified as one changed before it.
+    #[test]
+    fn apply_failure_external_change_after_swap_advises_a_new_download() {
+        for change in [
+            "printf other > \"$OUT/other\"; mv \"$OUT/other\" \"$T\"",
+            "rm \"$T\"",
+            "mv \"$T\" \"$OUT/moved\"; ln -s \"$OUT/moved\" \"$T\"",
+            "chmod 000 \"$T\"",
+        ] {
+            if change.starts_with("chmod") && unsafe { libc::geteuid() } == 0 {
+                continue; // root reads it anyway
+            }
+            let payload = format!("#!/bin/sh\nT=$OUT/Okilum.AppImage\n{change}\nexit 42\n");
+            let dir = apply_failure(payload.as_bytes(), None, "");
+            assert!(!dir.path().join("launched").exists(), "{change}");
+            let dialog = fs::read_to_string(dir.path().join("dialog")).unwrap();
+            assert!(
+                dialog.contains("Download Okilum again"),
+                "{change}: {dialog}"
+            );
+            assert!(!dialog.contains("Open Okilum again"), "{change}: {dialog}");
+        }
+    }
+
+    #[test]
+    fn apply_pre_swap_missing_or_linked_target_advises_a_new_download() {
+        for link in [false, true] {
+            let (dir, _stage) =
+                apply_pre_swap_refusal(HEALTHY_CURRENT_IMAGE, "", |root, _stage| {
+                    let target = root.join("Okilum.AppImage");
+                    let moved = root.join("moved");
+                    fs::rename(&target, &moved).unwrap();
+                    if link {
+                        symlink(&moved, &target).unwrap();
+                    }
+                });
+            assert!(!dir.path().join("launched").exists());
+            let dialog = fs::read_to_string(dir.path().join("dialog")).unwrap();
+            assert!(dialog.contains("Download Okilum again"), "{dialog}");
+        }
+    }
+
+    #[test]
+    fn apply_pre_swap_session_end_stops_without_relaunch_or_dialog() {
+        for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+            let (dir, stage) = apply_pre_swap_refusal(
+                HEALTHY_CURRENT_IMAGE,
+                &format!("signal {signal}"),
+                |_, _| {},
+            );
+            let root = dir.path();
+            assert!(
+                !root.join("launched").exists(),
+                "signal {signal}: relaunched"
+            );
+            assert!(!root.join("dialog").exists(), "signal {signal}: dialog");
+            let target = root.join("Okilum.AppImage");
+            assert_eq!(fs::read(&target).unwrap(), HEALTHY_CURRENT_IMAGE);
+            assert_eq!(fs::metadata(&target).unwrap().nlink(), 1);
+            assert!(!stage.join("previous.AppImage").exists());
+            assert!(!apply_state_path(&target).unwrap().exists());
+            drop(crate::update_lock(&target).expect("lock released"));
+        }
+    }
+
+    /// Another update rewrites the active record right after it was read. The
+    /// choice stands, and it was made while the update lock was held.
+    const RACING_HEAD: &[u8] = br#"#!/bin/sh
+/usr/bin/head "$@"
+if flock -n "$DATA/.Okilum.AppImage.update-lock" true; then touch "$OUT/unlocked"; fi
+printf '%s\n' 456 > "$DATA/.unpacked-active"
+"#;
+
+    /// Processes other than this one with a file under `root` open.
+    fn holders_of(root: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for process in fs::read_dir("/proc").unwrap().flatten() {
+            if process.file_name().to_str() == Some(&std::process::id().to_string()) {
+                continue;
+            }
+            let Ok(fds) = fs::read_dir(process.path().join("fd")) else {
+                continue;
+            };
+            for fd in fds.flatten() {
+                if fs::read_link(fd.path()).is_ok_and(|path| path.starts_with(root)) {
+                    found.push(fd.path());
+                }
+            }
+        }
+        found
+    }
+
+    /// Journal disconnected and log disk full at once: the helper still
+    /// relaunches and reports, the app keeps a usable stderr, and the pipe's
+    /// reader leaves with its writers.
+    #[test]
+    fn apply_pre_swap_survives_losing_every_output() {
+        for (fault, reason) in [
+            ("offline log-full", "Staged AppImage checksum mismatch"),
+            ("offline log-full state-sync", "Could not write apply state"),
+        ] {
+            let (dir, _stage) = apply_pre_swap_refusal(
+                br#"#!/bin/sh
+touch "$OUT/launched"
+grep SigIgn /proc/$$/status > "$OUT/signals"
+sleep 1
+echo first >&2
+sleep 0.3
+echo second >&2
+flock -n "$OUT/.Okilum.AppImage.update-lock" touch "$OUT/lock-free"
+exit 23
+"#,
+                fault,
+                |root, stage| {
+                    if !fault.contains("state-sync") {
+                        tamper_staged_image(root, stage);
+                    }
+                },
+            );
+            let root = dir.path();
+            assert!(root.join("launched").exists(), "{fault}: no relaunch");
+            let dialog = fs::read_to_string(root.join("dialog"))
+                .unwrap_or_else(|error| panic!("{fault}: no dialog: {error}"));
+            // 23, not 141: the app survived writing to stderr too.
+            assert!(dialog.contains("(status 23)"), "{fault}: {dialog}");
+            assert!(dialog.contains(reason), "{fault}: {dialog}");
+            assert!(root.join("lock-free").exists(), "{fault}: lock held");
+            let signals = fs::read_to_string(root.join("signals")).unwrap();
+            let ignored =
+                u64::from_str_radix(signals.split_whitespace().nth(1).unwrap(), 16).unwrap();
+            assert_eq!(ignored & (1 << (libc::SIGPIPE - 1)), 0, "{signals}");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !holders_of(root).is_empty() {
+                assert!(Instant::now() < deadline, "{:?}", holders_of(root));
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+
+    /// Managed install of build 123 whose active unpacked build is `active`.
+    /// The staged file is refused. Returns what was launched.
+    fn refuse_with_unpacked(active: u64, racing: bool) -> String {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let target = root.join("Okilum.AppImage");
+        executable(&target, b"#!/bin/sh\necho image >> \"$OUT/ran\"\n");
+        crate::installation::write_build_record(&root.join(".appimage-build"), 123, &target)
+            .unwrap();
+        let tree = crate::unpacked::version_dir(&target, active).unwrap();
+        executable(
+            &crate::unpacked::runtime_binary(&tree),
+            format!("#!/bin/sh\necho unpacked-{active} >> \"$OUT/ran\"\n").as_bytes(),
+        );
+        crate::unpacked::write_active_record(&target, active).unwrap();
+        let stage = crate::stage_directory(&target).unwrap().keep();
+        fs::hard_link(&target, stage.join("previous.AppImage")).unwrap();
+        let new = stage.join("new.AppImage");
+        executable(&new, b"#!/bin/sh\nexit 42\n");
+        let new_sha = crate::sha(&new).unwrap();
+        fs::write(&new, b"tampered").unwrap();
+        if racing {
+            let tree = crate::unpacked::version_dir(&target, 456).unwrap();
+            executable(
+                &crate::unpacked::runtime_binary(&tree),
+                b"#!/bin/sh\necho unpacked-456 >> \"$OUT/ran\"\n",
+            );
+            executable(&root.join("head"), RACING_HEAD);
+        }
+        let lock = crate::update_lock(&target).unwrap();
+        let log = File::create(stage.join("apply.log")).unwrap();
+        let mut command = crate::helper_command(crate::apply_script());
+        command
+            .env("OUT", root)
+            .env("DATA", root)
+            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .arg("2147483647")
+            .arg(&target)
+            .arg(&stage)
+            .arg(new_sha)
+            .arg(crate::sha(&target).unwrap())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log);
+        let (mut helper, _) = crate::start_helper(command, lock.as_raw_fd(), false).unwrap();
+        drop(lock);
+        helper.wait().unwrap();
+        assert!(!root.join("unlocked").exists(), "selected without the lock");
+        // The refusal reads the selection and never changes it.
+        assert_eq!(
+            crate::unpacked::read_active_build(&target).unwrap(),
+            Some(if racing { 456 } else { active })
+        );
+        fs::read_to_string(root.join("ran")).unwrap_or_else(|error| {
+            let log = fs::read_to_string(stage.join("apply.log")).unwrap();
+            panic!("nothing launched: {error}: {log}")
+        })
+    }
+
+    #[test]
+    fn apply_pre_swap_refusal_runs_only_an_unpacked_build_of_the_verified_image() {
+        // 456 does not belong to the verified build 123.
+        assert_eq!(refuse_with_unpacked(456, false), "image\n");
+        assert_eq!(refuse_with_unpacked(123, false), "unpacked-123\n");
+        // Selected once, under the lock.
+        assert_eq!(refuse_with_unpacked(123, true), "unpacked-123\n");
+    }
+
+    /// Refusal, then a successful retry, then a real rollback, all armed by an
+    /// app that still has an earlier rollback notice in its environment.
+    #[test]
+    fn apply_reports_a_restoration_only_after_a_real_rollback() {
+        use std::os::fd::AsRawFd;
+        const TEST: &str =
+            "recovery::tests::apply_reports_a_restoration_only_after_a_real_rollback";
+        const CASE: &str = "OKILUM_TEST_ROLLED_BACK_CASE";
+        if std::env::var_os(CASE).is_none() {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([TEST, "--exact", "--nocapture"])
+                .env(CASE, "1")
+                .env(ROLLED_BACK_ENV, "/earlier/stage")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let target = root.join("Okilum.AppImage");
+        let image = |name: &str, after: &str| {
+            format!(
+                "#!/bin/sh\nprintf '{name}|%s\\n' \"${{{ROLLED_BACK_ENV}:-}}\" > \"$OUT/seen\"\n{after}\n"
+            )
+        };
+        let confirm = "touch \"$OKILUM_APPIMAGE_UPDATE_RECEIPT/started\"";
+        executable(&target, image("v1", "exit 0").as_bytes());
+        let apply = |payload: String, tamper: bool| {
+            let stage = crate::stage_directory(&target).unwrap().keep();
+            fs::hard_link(&target, stage.join("previous.AppImage")).unwrap();
+            let new = stage.join("new.AppImage");
+            executable(&new, payload.as_bytes());
+            let new_sha = crate::sha(&new).unwrap();
+            if tamper {
+                fs::write(&new, b"tampered").unwrap();
+            }
+            let lock = crate::update_lock(&target).unwrap();
+            let log = File::create(stage.join("apply.log")).unwrap();
+            let mut command = crate::helper_command(crate::apply_script());
+            command
+                .env("OUT", root)
+                .arg("2147483647")
+                .arg(&target)
+                .arg(&stage)
+                .arg(new_sha)
+                .arg(crate::sha(&target).unwrap())
+                .stdout(log.try_clone().unwrap())
+                .stderr(log);
+            let (mut helper, _) = crate::start_helper(command, lock.as_raw_fd(), false).unwrap();
+            drop(lock);
+            helper.wait().unwrap();
+            (stage, fs::read_to_string(root.join("seen")).unwrap())
+        };
+        assert_eq!(apply(image("v2", confirm), true).1, "v1|\n");
+        assert_eq!(apply(image("v2", confirm), false).1, "v2|\n");
+        let (stage, seen) = apply(image("v3", "exit 42"), false);
+        assert_eq!(seen, format!("v2|{}\n", stage.display()));
     }
 
     #[test]
@@ -3562,6 +4199,9 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
                     );
                     std::thread::sleep(Duration::from_millis(20));
                 }
+            } else {
+                // Give an unwanted background refresh time to show itself.
+                std::thread::sleep(Duration::from_millis(300));
             }
             return;
         }
@@ -3589,6 +4229,11 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
         executable(&target, b"#!/bin/sh\nexit 0\n");
         crate::installation::install(&home, &target, 2).unwrap();
 
+        // A desktop session has already indexed the entry. Without a fresh
+        // cache "unchanged" means stale, and the background refresh races exit.
+        let (desktop, _) = crate::desktop::paths(&home).unwrap();
+        fs::write(desktop.with_file_name("mimeinfo.cache"), b"").unwrap();
+
         // 1. Unchanged desktop entry & icon: enter_managed must not run cache refreshers.
         let probe_unchanged = sandbox.path().join("probe-unchanged");
         let out = Command::new(std::env::current_exe().unwrap())
@@ -3613,7 +4258,6 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
 
         // 2. Changed desktop entry (simulating update): enter_managed must return
         // without blocking and refresh caches on a background thread.
-        let (desktop, _) = crate::desktop::paths(&home).unwrap();
         let mut content = fs::read_to_string(&desktop).unwrap();
         content.push_str("# stale entry before update\n");
         fs::write(&desktop, content).unwrap();
@@ -3896,13 +4540,13 @@ mod f5_launcher_refresh_tests {
     /// return the `APPIMAGE` the unpacked runtime saw.
     fn launch_appimage_seen(command: &Path, receipt: &Path) -> String {
         fs::remove_file(receipt).ok();
-        let output = Command::new(command)
+        let mut start = Command::new(command);
+        start
             .env_remove("APPIMAGE")
             .env_remove("APPIMAGE_EXTRACT_AND_RUN")
             .env_remove("OKILUM_APPIMAGE_UPDATE_RECEIPT")
-            .env_remove(ROLLED_BACK_ENV)
-            .output()
-            .unwrap();
+            .env_remove(ROLLED_BACK_ENV);
+        let output = crate::tests::retry_text_busy(|| start.output()).unwrap();
         assert!(
             output.status.success(),
             "launch failed: {}",

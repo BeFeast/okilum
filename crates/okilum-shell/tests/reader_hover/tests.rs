@@ -479,3 +479,49 @@ fn inline_hover_uses_exact_geometry_and_reports_leave(cx: &mut gpui::TestAppCont
         "blank line area is not a link"
     );
 }
+
+/// #4296: the click that opens a link's file menu beats the 150 ms hover delay.
+/// The card used to appear over the menu, and the closed menu kept the focus,
+/// so Find did not answer its key.
+#[gpui::test]
+fn outside_file_menu_stops_the_link_card_and_gives_the_focus_back(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, root) = fixture(cx);
+    let outside = tempfile::tempdir().unwrap();
+    let file = outside.path().canonicalize().unwrap().join("map.md");
+    std::fs::write(&file, "# Map\n").unwrap();
+    let url = url::Url::from_file_path(&file).unwrap();
+    std::fs::write(root.join("Links.md"), format!("[Map of files]({url})\n")).unwrap();
+    let state = tempfile::tempdir().unwrap();
+    reader.update_visual(visual, |r| {
+        r.prepare_hover_document(state.path(), "Links.md", true);
+    });
+    visual.run_until_parked();
+    let link = reader.read_with(visual, |r, _| r.paragraph_origin(0)) + point(px(25.), px(10.));
+
+    visual.simulate_mouse_move(link, None, Modifiers::default());
+    visual.run_until_parked();
+    reader.read_with(visual, |r, _| {
+        assert!(r.link_card_active(), "control: the hover started a card")
+    });
+    visual.simulate_click(link, Modifiers::default());
+    visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_millis(500));
+    visual.run_until_parked();
+    reader.read_with(visual, |r, _| {
+        assert!(r.file_menu_open(), "the click opened the file menu");
+        assert!(!r.link_card_active(), "no card may cover the menu");
+    });
+
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    reader.read_with(visual, |r, _| assert!(!r.file_menu_open()));
+    visual.simulate_keystrokes("secondary-f");
+    visual.run_until_parked();
+    reader.read_with(visual, |r, _| {
+        assert!(
+            r.note_find_open(),
+            "Find answers its key after the menu closed"
+        )
+    });
+    std::fs::remove_dir_all(root).unwrap();
+}

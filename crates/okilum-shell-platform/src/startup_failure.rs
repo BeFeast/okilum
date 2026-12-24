@@ -22,7 +22,7 @@ pub fn install_unsaved_notice(cx: &mut App) {
     cx.spawn(async move |cx| {
         while let Ok(reason) = failed.recv().await {
             // The endpoint and markers fail before any window exists.
-            while !cx.update(|cx| show_unsaved_notice(reason, cx)) {
+            while !cx.update(|cx| show_unsaved_notice(reason.message(), cx)) {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
                     .await;
@@ -32,10 +32,31 @@ pub fn install_unsaved_notice(cx: &mut App) {
     .detach();
 }
 
+/// The list of open windows could not be read at the start (#4240). A disk
+/// outage already on screen explains more, and a later one replaces this.
+pub fn show_unread_session(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        while !cx.update(|cx| {
+            storage_failure::outage()
+                || show_unsaved_notice(
+                    "Okilum couldn’t read which windows were open last time, so it didn’t \
+                     reopen them. The saved list is kept, and Okilum tries again at the \
+                     next start.",
+                    cx,
+                )
+        }) {
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+        }
+    })
+    .detach();
+}
+
 /// A repeated notice replaces the one still open instead of stacking.
 struct Unsaved;
 
-fn show_unsaved_notice(reason: Reason, cx: &mut App) -> bool {
+fn show_unsaved_notice(message: &'static str, cx: &mut App) -> bool {
     let windows = cx.active_window().into_iter().chain(cx.windows());
     let Some(window) = windows.into_iter().find_map(|w| w.downcast::<Root>()) else {
         return false;
@@ -46,7 +67,7 @@ fn show_unsaved_notice(reason: Reason, cx: &mut App) -> bool {
             window.defer(cx, move |window, cx| {
                 let notice = Notification::new()
                     .id::<Unsaved>()
-                    .message(reason.message())
+                    .message(message)
                     .placement(Anchor::BottomRight)
                     .py_2()
                     .autohide(false);
