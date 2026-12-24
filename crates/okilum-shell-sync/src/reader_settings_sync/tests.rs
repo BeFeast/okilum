@@ -222,7 +222,7 @@ fn issue2589_mac_first_add_mints_url_without_runtime_or_approval() -> anyhow::Re
         "receiving still requires authenticated runtime preparation"
     );
     assert!(user_error(&error).contains("Login Items"));
-    assert!(user_error(&anyhow::anyhow!("Sync is disabled")).contains("Features"));
+    assert!(user_error(&anyhow::anyhow!("Sync is disabled")).contains("Modules"));
     Ok(())
 }
 

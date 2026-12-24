@@ -138,6 +138,8 @@ impl Render for MathPreview {
                         div()
                             .id("math-preview-card")
                             .debug_selector(|| "math-preview-card".into())
+                            // No press may reach the text beneath (#4260).
+                            .block_mouse_except_scroll()
                             .max_w(px(640.))
                             .overflow_hidden()
                             .px_3()

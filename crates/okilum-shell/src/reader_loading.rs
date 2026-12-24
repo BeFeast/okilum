@@ -2170,6 +2170,9 @@ impl Reader {
             }
         }
         reader_open_windows::record_soon(cx);
+        let opening = (pending.log.as_ref().map(|log| log.rel.clone()))
+            .or_else(|| plain_file.clone())
+            .unwrap_or_else(|| self.selected_file().to_owned());
         let first_link = self
             .loading
             .as_ref()
@@ -2206,6 +2209,9 @@ impl Reader {
         } else if created_note && self.pane.editing.is_none() {
             self.toggle_source(window, cx);
         }
+        // A preview can fail, or a queued note can take its place.
+        let shown = self.selected_file() == opening;
+        self.window_opened(shown.then_some(&opening), cx);
         self.sync_layout_search(window, cx);
         self.refresh_quick_open(cx);
         if let Some(trace) = &self.loading.as_ref().unwrap().opts.diagnostics {
@@ -2739,7 +2745,14 @@ impl Reader {
                         }
                     })
                     .await;
+                if result.is_ok() {
+                    okilum_shell_kit::storage_failure::saved("history");
+                }
                 if let Err(error) = result {
+                    if okilum_shell_kit::storage_failure::report("history", &error) {
+                        diagnostic_error!("Reading history could not be saved: {error:#}");
+                        continue;
+                    }
                     let _ = this.update(cx, |this, cx| {
                         if this.vault_root == requested_root
                             && this.selected_file() == requested_document
@@ -3050,6 +3063,9 @@ impl Reader {
         // owns the intent to publish. Explicit Cancel uses cancel_loading.
         if let Some(load) = &self.loading {
             load.cancellation.cancel();
+            // Failed, cancelled or superseded: a later load is not how the
+            // window opened. A published one has already been counted.
+            self.window_opened(None, cx);
         }
         self.pane.pending_open_document = None;
         let generation = self

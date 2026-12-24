@@ -3,7 +3,6 @@
 use super::*;
 use crate::line_hits::probe;
 use crate::projection::{LineIndent, ProjectionMarker, ProjectionStyle};
-use gpui::TestAppContext;
 
 /// Source shown as is, with the given presentation.
 struct Shown {
@@ -11,6 +10,7 @@ struct Shown {
     styles: Vec<ProjectionStyle>,
     markers: Vec<ProjectionMarker>,
     indents: Vec<LineIndent>,
+    scales: Vec<crate::projection::LineScale>,
     decorations: ProjectionDecorations,
 }
 impl SourceProjection for Shown {
@@ -25,6 +25,9 @@ impl SourceProjection for Shown {
     }
     fn markers(&self) -> &[ProjectionMarker] {
         &self.markers
+    }
+    fn line_scales(&self) -> &[crate::projection::LineScale] {
+        &self.scales
     }
     fn line_indents(&self) -> &[LineIndent] {
         &self.indents
@@ -133,6 +136,7 @@ fn shown(lines: usize) -> (Shown, Vec<Range<usize>>) {
         indents: (0..lines)
             .map(|line| LineIndent { line, prefix: 8 })
             .collect(),
+        scales: Vec::new(),
         decorations,
     };
     (shown, on_lines("wrods"))
@@ -153,65 +157,41 @@ fn drawn(leaf: &ProjectedLeaf) -> String {
     format!(
         "{:?}\n{:?}\n{:?}\n{overlays:?}\n{:?}\n{}",
         (leaf.key, &leaf.block, &leaf.markers),
-        (&leaf.map, &leaf.place, leaf.scale, leaf.hang_bytes),
+        (leaf.scale, leaf.hang_bytes),
         (&leaf.tag_ranges, &leaf.link_ranges, &leaf.spelling_ranges),
         (&leaf.hang_prefix, leaf.heading_rule, &leaf.column_text),
         leaf.prefix.as_deref().map(drawn).unwrap_or_default(),
     )
 }
 
-/// The drawn leaves of a note of `lines` lines and the ranges looked at.
-fn build(lines: usize, scan_all: bool, cx: &mut TestAppContext) -> (Vec<String>, usize) {
+fn display(lines: usize) -> DisplayLines {
     let (shown, spelling) = shown(lines);
-    let window = cx.add_empty_window();
-    let (items, visited) = window.update(|window, cx| {
-        probe::measure(scan_all, || {
-            build_display_items(
-                shown.source.text.rope(),
-                Some(&shown),
-                None,
-                px(600.),
-                gpui::white(),
-                &spelling,
-                window,
-                cx,
-            )
-        })
-    });
-    let leaves = items
-        .iter()
-        .map(|item| match item {
-            DisplayItem::Leaf(leaf) => drawn(leaf),
-            DisplayItem::RenderedBlock { .. } => panic!("no block renderer was given"),
-        })
-        .collect();
-    (leaves, visited)
+    let rope = shown.source.text.rope().clone();
+    DisplayLines::new(
+        &rope,
+        Some(Arc::new(shown)),
+        false,
+        gpui::white(),
+        &spelling,
+    )
 }
 
-#[gpui::test]
-fn lines_draw_what_a_scan_of_every_range_draws(cx: &mut TestAppContext) {
-    let (leaves, _) = build(12, false, cx);
-    let (reference, _) = build(12, true, cx);
+/// The drawn leaves of a note of `lines` lines and the ranges looked at.
+fn build(lines: usize, scan_all: bool) -> (Vec<String>, usize) {
+    probe::measure(scan_all, || {
+        let display = display(lines);
+        (0..lines).map(|ix| drawn(&display.leaf(ix))).collect()
+    })
+}
+
+#[test]
+fn lines_draw_what_a_scan_of_every_range_draws() {
+    let (leaves, _) = build(12, false);
+    let (reference, _) = build(12, true);
     assert_eq!(leaves.len(), 12);
     // Positive control: every kind of range reached the leaves.
-    let (shown, spelling) = shown(12);
-    let window = cx.add_empty_window();
-    let items = window.update(|window, cx| {
-        build_display_items(
-            shown.source.text.rope(),
-            Some(&shown),
-            None,
-            px(600.),
-            gpui::white(),
-            &spelling,
-            window,
-            cx,
-        )
-    });
-    for item in &items {
-        let DisplayItem::Leaf(leaf) = item else {
-            panic!("a text leaf")
-        };
+    let display = display(12);
+    for leaf in (0..12).map(|ix| display.leaf(ix)) {
         let prefix = leaf.prefix.as_deref().expect("a hanging prefix");
         assert_eq!(prefix.overlay_markers.len(), 2);
         assert!(leaf.markers.iter().any(|(_, color)| *color == CHECKED));
@@ -222,17 +202,64 @@ fn lines_draw_what_a_scan_of_every_range_draws(cx: &mut TestAppContext) {
     assert_eq!(leaves, reference);
 }
 
-#[gpui::test]
-fn ranges_looked_at_per_line_do_not_grow_with_the_note(cx: &mut TestAppContext) {
-    let (_, short) = build(20, false, cx);
-    let (_, long) = build(200, false, cx);
+#[test]
+fn ranges_looked_at_per_line_do_not_grow_with_the_note() {
+    let (_, short) = build(20, false);
+    let (_, long) = build(200, false);
     assert!(short > 0, "positive control: the probe counts");
-    assert_eq!(long, short * 10);
+    // Only the first line has no line before it whose quote marks it reads.
+    assert!(long.abs_diff(short * 10) <= 20, "{short} -> {long}");
     // Control: the scan of every range grows with the square of the lines.
-    let (_, short_scan) = build(20, true, cx);
-    let (_, long_scan) = build(200, true, cx);
+    let (_, short_scan) = build(20, true);
+    let (_, long_scan) = build(200, true);
     assert!(long_scan > short_scan * 50, "{short_scan} -> {long_scan}");
     assert!(long * 50 < long_scan, "{long} against {long_scan}");
+}
+
+/// A row keeps its height only while nothing that moves its glyphs changes.
+#[test]
+fn a_shape_follows_the_fonts_of_a_line_not_its_place_or_colours() {
+    let shapes = |change: &dyn Fn(&mut Shown)| {
+        let (mut shown, _) = shown(3);
+        change(&mut shown);
+        let rope = shown.source.text.rope().clone();
+        let lines = DisplayLines::new(&rope, Some(Arc::new(shown)), false, gpui::white(), &[]);
+        [lines.shape(0), lines.shape(1), lines.shape(2)]
+    };
+    let plain = shapes(&|_| {});
+    assert_eq!(plain[0], plain[1], "equal lines share a shape");
+    assert_eq!(plain[1], plain[2]);
+    let recoloured = shapes(&|shown| {
+        for style in &mut shown.styles {
+            style.color = Some(gpui::green());
+        }
+    });
+    assert_eq!(plain, recoloured);
+    // Each change is of the middle line alone; `styles` lists the links last
+    // line first, then the bold words.
+    type Change<'a> = &'a dyn Fn(&mut Shown);
+    let changes: [(&str, Change); 7] = [
+        ("bold", &|shown| shown.styles[1].bold = false),
+        ("italic", &|shown| shown.styles[1].italic = true),
+        ("strike", &|shown| shown.styles[1].strikethrough = true),
+        ("code", &|shown| {
+            shown.styles[1].font_family = Some("Mono".into())
+        }),
+        ("range", &|shown| shown.styles[1].range.end.0 -= 1),
+        ("prefix", &|shown| shown.indents[1].prefix = 2),
+        ("scale", &|shown| {
+            shown.scales = vec![crate::projection::LineScale {
+                line: 1,
+                scale: 1.5,
+                hang: 0,
+            }]
+        }),
+    ];
+    for (name, change) in changes {
+        let changed = shapes(change);
+        assert_ne!(changed[1], plain[1], "{name}");
+        assert_eq!((changed[0], changed[2]), (plain[0], plain[2]), "{name}");
+    }
 }
 
 #[test]

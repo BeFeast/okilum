@@ -1,0 +1,50 @@
+# #4260: a press on Quick Open's footer stays with the panel. In Live Preview it
+# moved the caret of the note beneath. The paragraph fills the whole area under
+# the panel. Links and task checkboxes: panel_click_tests.rs.
+appearance: light
+# A single click needs a pointer that outlives the press.
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+note: |-
+  Harbor log
+
+  lantern cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water cedar forest trail along quiet water
+region: [285, 48, 1081, 720]
+ready_text: Harbor log
+steps:
+  - id: enter-edit
+    keys: [e]
+    mods: [ctrl, shift]
+    text: Harbor log
+  - id: caret-at-start
+    keys: [Home]
+    mods: [ctrl]
+  - id: open-panel
+    keys: [k]
+    mods: [ctrl]
+    wait: 0.7
+    text: Next section
+  - id: press-on-footer
+    click_word: {word: section}
+    wait: 0.7
+    # The pointer now covers the pressed word.
+    text: Quick open
+  - id: close-panel
+    keys: [Escape]
+    wait: 0.7
+    text: Harbor log
+    text_absent: Quick open
+  # The caret is still at the start: the word lands before the first line.
+  - id: type-at-the-caret
+    type: 'Quartz '
+    text: Quartz Harbor log
+  # Control: without the panel the pressed pixel moves the caret,
+  # so the next word does not follow the first one.
+  - id: same-pixel-without-the-panel
+    click_at_pointer: true
+    wait: 0.7
+  - id: type-at-the-pressed-place
+    type: 'Zebra'
+    text: [Quartz Harbor log, Zebra]

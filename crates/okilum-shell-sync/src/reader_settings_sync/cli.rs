@@ -341,7 +341,34 @@ fn running_message(pid: u32) -> String {
     )
 }
 fn quit_app(directory: &Path, pid: u32) -> anyhow::Result<()> {
+    quit_app_with(directory, pid, ask_to_quit)
+}
+fn quit_app_with(
+    directory: &Path,
+    pid: u32,
+    ask: impl FnOnce(u32) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    // A running app has no descriptor while its disk is full (#4232). Process 0
+    // would be this command's own group, and macOS quits by name, which can
+    // reach another copy.
+    anyhow::ensure!(
+        pid != 0,
+        "Okilum is running, but its process is not known, so it was not signalled. \
+         Quit Okilum from its window, then run this command again"
+    );
     diagnostic_error!("okilum sync: quitting Okilum: {}", quit_command(pid));
+    ask(pid)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while running_app(directory)?.is_some() {
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "Okilum is still running after 30 seconds; check it for an open dialog"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Ok(())
+}
+fn ask_to_quit(pid: u32) -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     {
         let _ = pid;
@@ -352,7 +379,6 @@ fn quit_app(directory: &Path, pid: u32) -> anyhow::Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
-        anyhow::ensure!(pid != 0, "cannot find the running Okilum process");
         let pid = libc::pid_t::try_from(pid)?;
         // SAFETY: kill sends a signal and touches no memory of this process.
         anyhow::ensure!(
@@ -360,14 +386,6 @@ fn quit_app(directory: &Path, pid: u32) -> anyhow::Result<()> {
             "cannot signal Okilum: {}",
             std::io::Error::last_os_error()
         );
-    }
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while running_app(directory)?.is_some() {
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "Okilum is still running after 30 seconds; check it for an open dialog"
-        );
-        std::thread::sleep(Duration::from_millis(250));
     }
     Ok(())
 }
@@ -966,7 +984,20 @@ mod tests {
                 "kill 4242"
             })
         );
-        drop(lock);
+        // The app keeps no descriptor while its disk is full. Neither platform
+        // may then ask any process to quit.
+        std::fs::remove_file(directory.path().join("reader-instance.json")).unwrap();
+        assert_eq!(running_app(directory.path()).unwrap(), Some(0));
+        let refused = quit_app_with(directory.path(), 0, |_| panic!("asked process 0"));
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("was not signalled"), "{refused}");
+        // Control: a known process is asked, and its exit is awaited.
+        quit_app_with(directory.path(), 4242, |pid| {
+            assert_eq!(pid, 4242);
+            drop(lock);
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(running_app(directory.path()).unwrap(), None, "app quit");
     }
 

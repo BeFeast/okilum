@@ -51,6 +51,8 @@ pub fn panel(
             v_flex()
                 .id("recent-switcher")
                 .debug_selector(|| "recent-switcher".into())
+                // No press may reach the note beneath (#4236); the wheel does.
+                .block_mouse_except_scroll()
                 .w(px(560.))
                 .max_w_full()
                 .max_h(px(360.))

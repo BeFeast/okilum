@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::reading_density::ReadingDensity;
 
+/// This writer's name in the shared unsaved-state notice.
+const UI_STATE: &str = "ui";
 const VERSION: u32 = 1;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -546,7 +548,8 @@ pub fn state_directory(cx: &App) -> anyhow::Result<PathBuf> {
 impl Global for Store {}
 
 fn read(path: &Path) -> anyhow::Result<Saved> {
-    if !path.exists() {
+    // Only a missing file means defaults: one that cannot be examined is kept.
+    if !path.try_exists()? {
         return Ok(Saved::default());
     }
     anyhow::ensure!(
@@ -588,7 +591,7 @@ pub struct Prepared {
 impl Prepared {
     pub fn load(directory: &Path) -> Self {
         let path = directory.join("reader-ui.json");
-        let exists = path.exists();
+        let exists = path.try_exists().unwrap_or(true);
         let saved = read(&path).map(|mut saved| {
             if !exists {
                 // Legacy appearance is migration input only.
@@ -1406,7 +1409,10 @@ fn schedule(cx: &mut App) {
             match result {
                 Ok(true) => cx.update(|cx| mark_saved(generation, cx)),
                 Ok(false) => {}
-                Err(error) => diagnostic_error!("Cannot save UI state: {error:#}"),
+                Err(error) => {
+                    crate::storage_failure::report(UI_STATE, &error);
+                    diagnostic_error!("Cannot save UI state: {error:#}");
+                }
             }
         }
     });
@@ -1460,6 +1466,7 @@ pub fn flush_async(cx: &mut App) -> Task<anyhow::Result<()>> {
                 Ok(())
             }
             Err(error) => {
+                crate::storage_failure::report(UI_STATE, &error);
                 diagnostic_error!("Cannot flush UI state: {error:#}");
                 Err(error)
             }
@@ -1507,7 +1514,10 @@ pub fn flush(cx: &mut App) {
     if let Some(job) = job(cx).filter(|job| job.generation > 0) {
         match job.run_serialized(&writer, &written, true) {
             Ok(_) => mark_saved(job.generation, cx),
-            Err(error) => diagnostic_error!("Cannot flush UI state: {error:#}"),
+            Err(error) => {
+                crate::storage_failure::report(UI_STATE, &error);
+                diagnostic_error!("Cannot flush UI state: {error:#}");
+            }
         }
     } else {
         drop(writer.lock());
@@ -2575,6 +2585,7 @@ pub fn set_reading(font: f32, width: f32, cx: &mut App) {
 }
 
 fn mark_saved(generation: u64, cx: &mut App) {
+    crate::storage_failure::saved(UI_STATE);
     if cx.try_global::<Store>().is_none() {
         return;
     }
@@ -2651,6 +2662,29 @@ mod tests {
             assert_eq!(code_view("json-array", cx), Some(View::Tree));
             assert_eq!(code_view("yaml", cx), None);
         });
+    }
+
+    /// #4240: a file that cannot even be examined is not a missing one.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_state_file_that_cannot_be_examined_is_not_replaced_by_defaults(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("reader-ui.json");
+        let change = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                install(directory.path(), cx);
+                set_shortcut_toast(true, cx);
+                flush(cx);
+            })
+        };
+        // A link to itself fails for every user, yet a rename replaces it.
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        change(cx);
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
+        // Positive control: a missing file is written.
+        std::fs::remove_file(&path).unwrap();
+        change(cx);
+        assert!(path.is_file());
     }
 
     #[gpui::test]

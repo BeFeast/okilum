@@ -190,6 +190,8 @@ fn issue2953_live_preview_hover_shows_the_latin_form(cx: &mut TestAppContext) {
     assert_eq!(hover_text(visual, &input, &stale, term + 2), None);
 
     // The real pointer reaches the hover over the marked term in Live.
+    input.update(visual, |input, cx| input.set_selected_range(0..0, cx));
+    visual.run_until_parked();
     let point = visual.update(|_, cx| {
         reader
             .painted_range_bounds(term..term + "Воркер".len(), cx)
@@ -206,6 +208,17 @@ fn issue2953_live_preview_hover_shows_the_latin_form(cx: &mut TestAppContext) {
     }
     input.read_with(visual, |input, _| {
         assert!(input.hover_popover().is_some(), "Live shows the term hover")
+    });
+    // A press on the popover leaves the caret of the text beneath (#4260).
+    let caret = |visual: &VisualTestContext| input.read_with(visual, |i, _| i.selected_range());
+    let popover = visual
+        .debug_bounds("live-hover-popover")
+        .expect("the popover is drawn");
+    let on_popover = popover.center();
+    visual.simulate_click(on_popover, Modifiers::default());
+    assert_eq!(caret(visual), 0..0, "a press went through the popover");
+    input.read_with(visual, |input, _| {
+        assert!(input.hover_popover().is_some(), "the press keeps it open")
     });
 
     // Without marks Live keeps its projection: no native hover is installed.
@@ -226,6 +239,8 @@ fn issue2953_live_preview_hover_shows_the_latin_form(cx: &mut TestAppContext) {
         );
         assert!(input.hover_popover().is_none(), "no stale term popover");
     });
+    visual.simulate_click(on_popover, Modifiers::default());
+    assert_ne!(caret(visual), 0..0, "control: text lies under the popover");
     // Leaving and re-entering Live with marks installs it on the toggle path.
     std::fs::write(root.join("@Schema/language.yaml"), POLICY).unwrap();
     visual.update(|_, cx| reader.policy_changed(cx));

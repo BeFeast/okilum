@@ -152,10 +152,11 @@ and open its PR there as usual. The merge gate (`devctl gate`, merged by the
 PR's author at the exact head) is in `AGENTS.md`.
 Forgejo CI does not run on PRs; main has no required status checks. Forgejo
 suites run nightly and on workflow_dispatch; pre-Stable certification remains
-source-pinned and on demand. Main pushes only mirror source and build the beta of
+source-pinned, dispatched at night or by hand. Main pushes only mirror source and build the beta of
 that exact commit for every OS.
 Ordinary fast manual retries on one ref supersede older manual runs; each
-certification dispatch has its own concurrency group and is never cancelled.
+certified source has its own concurrency group and is never cancelled, so the
+certifications of two Stable candidates run at the same time.
 
 The standard public `ubuntu-24.04` runner has 4 vCPUs. This worker lane omits
 dev/test debug symbols to keep the complete desktop and test targets within the
@@ -235,9 +236,15 @@ CI backtraces no longer include DWARF line tables. The existing 900 s budget
 still includes compilation and every admission/review group. No prewarming,
 separate compile allowance, release-profile change or deadline increase is used.
 
-The full hosted native Mac gate runs its production Reader/Sparkle lifecycle
-and workspace release tests in independent jobs on the same source. Both jobs
-are mandatory for workflow success. Cold native run `42965153887` passed in
+The full hosted native Mac gate runs its production Reader/Sparkle lifecycle,
+its workspace release tests (`macos`) and its Reader harness with the separately
+built crates (`reader`) in independent jobs on the same source. All three
+are mandatory for workflow success. The test half was split again in December
+2026 (#4178): the workspace test build alone took 42–52 minutes, and compiling
+the Reader harness and the other closures after it reached the 75-minute limit.
+`run_tests` in `check-macos.sh` assigns each command to exactly one shard.
+
+Cold native run `42965153887` passed in
 67 minutes, but its canonical Forgejo wrapper had already been cancelled at
 the runner's 60-minute maximum. With no native cache, controller compilation
 used 4m26s, the production app 17m35s and workspace test compilation 28m34s.

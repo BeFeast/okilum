@@ -5,7 +5,7 @@ use okilum_t3::projects::{catalog, Kind};
 use okilum_t3::ServerIdentity;
 
 /// What a layout test draws in the host window.
-pub(super) type Content = Box<dyn Fn(&mut Context<TestHost>) -> AnyElement>;
+pub(super) type Content = Box<dyn Fn(&TestHost, &mut Context<TestHost>) -> AnyElement>;
 
 pub(super) struct TestHost {
     pub(super) vault_root: PathBuf,
@@ -40,7 +40,7 @@ impl TestHost {
 impl Render for TestHost {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         match &self.content {
-            Some(content) => content(cx),
+            Some(content) => content(self, cx),
             None => div().into_any_element(),
         }
     }

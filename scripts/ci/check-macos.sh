@@ -2,6 +2,10 @@
 # Native PR gate: no signing, packaging, notarization or publishing.
 set -Eeuo pipefail
 mode=${1:-all}
+# Hosted jobs split `tests` in two: compiling both halves in one job outgrew its
+# 75 minutes (#4178). `run_tests` sends every call to exactly one of them.
+shard=all
+case "$mode" in tests-library|tests-reader) shard=${mode#tests-}; mode=tests ;; esac
 case "$mode" in all|production|tests) ;; *) echo "Unknown native gate mode: $mode" >&2; exit 2 ;; esac
 [[ $(uname -s) = Darwin && $(uname -m) = arm64 ]]
 # Exercise optional signing arrays with macOS /bin/bash 3.2 before any Cargo work.
@@ -59,6 +63,13 @@ run_tests() {
     shift 3
     local selection=(-p "$package")
     case "$package" in okilum-core|okilum-pdf|okilum-shell|okilum-shell-kit|okilum-shell-platform|okilum-shell-text|okilum-shell-viewers|okilum-shell-logs|okilum-shell-sync|okilum-shell-project|okilum-shell-brain|okilum-shell-editor) selection=("${SHARED[@]}") ;; esac
+    # The Reader harness (its own feature set) and crates outside the shared
+    # selection each compile again after the workspace build.
+    local suite=library
+    if [[ "${selection[0]}" == -p || " ${cargo_args[*]} " == *' okilum-shell/reader-test-support '* ]]; then
+        suite=reader
+    fi
+    if [[ "${shard:-all}" != all && "$shard" != "$suite" ]]; then return 0; fi
     # Positive control: a renamed/removed filter must not silently run zero tests.
     if ! cargo "${cargo_args[@]}" "${selection[@]}" "$target" "$filter" -- --list "$@" \
         | tee "${RUNNER_TEMP}/macos-test-list.txt"; then
@@ -89,7 +100,9 @@ if [[ "$mode" == production ]]; then
     exit 0
 fi
 # Compile every workspace test target, including test-only cfg branches and integration tests.
-cargo "${cargo_args[@]}" --workspace --no-run
+if [[ "$shard" != reader ]]; then
+    cargo "${cargo_args[@]}" --workspace --no-run
+fi
 
 # #2708: persist native Zoom separately from the normal frame.
 # window_state moved into okilum-shell-kit (#3233).
@@ -200,7 +213,7 @@ base_cargo_args=("${cargo_args[@]}")
 cargo_args+=(--features okilum-shell/reader-test-support)
 run_tests okilum-shell --test=reader reader_context_menu::tests::
 run_tests okilum-shell --test=reader reader_external_changes::tests::
-run_tests okilum-shell --test=reader reader_create::tests::deleted_folder_keyboard_creation_preserves_draft --exact
+run_tests okilum-shell --test=reader reader_create::tests::
 cargo_args=("${base_cargo_args[@]}")
 # #1731: real case-insensitive APFS note/folder rename, link rewriting and Undo.
 run_tests okilum-core --lib note_move::case_rename_native_tests::
@@ -244,7 +257,9 @@ run_tests okilum-sync-supervisor --tests ""
 # #1083: the exit path, deterministically (the integration tests above only race it).
 run_tests okilum-sync-supervisor --lib serve::unix::tests::a_connection_pending_under_the_state_lock_does_not_block_clearing_the_hint --exact
 # #1013: the supervisor's packaging steps, as the release runs them, on a real Mac.
-bash scripts/ci/check-supervisor-bundle.sh || macos_rust_failed=1
+if [[ "$shard" != library ]]; then
+    bash scripts/ci/check-supervisor-bundle.sh || macos_rust_failed=1
+fi
 
 # #477: real Quick Look providers, bounded Retina output and cancellation.
 export OKILUM_THUMBNAIL_EVIDENCE_DIR="${RUNNER_TEMP}/thumbnail-evidence"

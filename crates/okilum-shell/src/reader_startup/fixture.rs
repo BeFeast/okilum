@@ -31,6 +31,35 @@ pub fn install_open_windows(state: PathBuf, cx: &mut App) {
     crate::reader_open_windows::install(state, cx);
 }
 
+/// Opens `note` in the Reader of `window`, as a link or the sidebar does.
+pub fn navigate(window: AnyWindowHandle, note: &str, cx: &mut App) {
+    let reader = reader_open::readers(cx)
+        .into_iter()
+        .find(|reader| reader.read(cx).reader_window == window)
+        .expect("a Reader window");
+    window
+        .update(cx, |_, window, cx| {
+            reader.update(cx, |reader, cx| reader.open_note(note, None, window, cx))
+        })
+        .unwrap();
+}
+
+/// Cancel in the progress line of the window that loads `root`.
+pub fn cancel_loading(root: &Path, cx: &mut App) {
+    let mut readers = reader_open::readers(cx).into_iter();
+    let reader = readers.find(|reader| reader.read(cx).vault_root == root);
+    reader.unwrap().update(cx, |r, cx| r.cancel_loading(cx));
+}
+
+/// Any event that saves the open windows.
+pub fn record_open_windows(cx: &mut App) {
+    crate::reader_open_windows::record_soon(cx);
+}
+
+pub fn quit_open_windows(cx: &mut App) {
+    crate::reader_open_windows::quit(cx);
+}
+
 pub fn install_ui_state(state: &Path, cx: &mut App) {
     crate::reader_ui_state::install(state, cx);
 }
@@ -159,6 +188,9 @@ pub struct ReaderSnapshot {
     pub vault_dashboard: bool,
     /// The inline notice under the title bar, if any.
     pub link_notice: Option<String>,
+    pub inventory_scanned: bool,
+    /// The finished load's status line; "Ready" when it succeeded.
+    pub load_phase: Option<String>,
 }
 
 /// An `okilum://dashboard` link still waits for a vault window (#4148).
@@ -194,6 +226,10 @@ pub fn reader_snapshots(cx: &App) -> Vec<ReaderSnapshot> {
                     .link_notice
                     .as_ref()
                     .map(|notice| notice.text.clone()),
+                inventory_scanned: reader.vault.inventory_scanned,
+                load_phase: (reader.loading.as_ref())
+                    .filter(|load| !load.active)
+                    .map(|load| load.phase.clone()),
             }
         })
         .collect()

@@ -1,13 +1,15 @@
 use okilum_shell::reader_instance_fixture::{connect, connect_reserved};
 use okilum_shell::reader_open_fixture::Opts;
-use okilum_shell_platform::reader_instance::{Endpoint, Instance, Request, StartupReservation};
+use okilum_shell_platform::reader_instance::{
+    Endpoint, Instance, Ownership, Request, StartupReservation,
+};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
 struct PrimaryFixture {
-    _lock: std::fs::File,
+    _lock: Ownership,
     requests: async_channel::Receiver<Request>,
     endpoint: Endpoint,
 }

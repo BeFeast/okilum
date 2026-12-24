@@ -17,8 +17,13 @@ mod folder;
 mod inbox;
 pub use inbox::inbox_manager_button;
 mod grove;
+use grove::{Reading, Source};
+#[cfg(test)]
+mod grove_loading_tests;
 mod ideas;
 mod life_today;
+#[cfg(test)]
+mod project_loading_tests;
 mod replies;
 pub(super) mod template;
 #[cfg(test)]
@@ -133,8 +138,10 @@ pub(super) struct Dashboard {
     rollup: Option<okilum_core::control_plane::RollupOutcome>,
     rollup_load: Option<Task<()>>,
     /// Launch's queue state (`launch-queue-state/v1`) for Grove's «В работе»;
-    /// `None` until read, an error text when unreadable (#3991).
-    launch_queue: Option<Result<Vec<okilum_core::project_template::QueueStateItem>, String>>,
+    /// `None` until read (#3991).
+    launch_queue: Option<Vec<okilum_core::project_template::QueueStateItem>>,
+    /// Why the last queue read failed; `launch_queue` keeps the read before it.
+    launch_queue_error: Option<String>,
     launch_queue_load: Option<Task<()>>,
     ai_news: ai_news::State,
     life_today: life_today::State,
@@ -155,6 +162,25 @@ pub(super) struct Dashboard {
 }
 
 impl Dashboard {
+    /// Only what was read from the vault, with its loads in flight.
+    pub(super) fn vault_part(self) -> Self {
+        Self {
+            vault_sources: self.vault_sources,
+            vault_blocks: self.vault_blocks,
+            vault_load: self.vault_load,
+            rollup: self.rollup,
+            rollup_load: self.rollup_load,
+            launch_queue: self.launch_queue,
+            launch_queue_error: self.launch_queue_error,
+            launch_queue_load: self.launch_queue_load,
+            ai_news: self.ai_news,
+            life_today: self.life_today,
+            life_today_clock: self.life_today_clock,
+            ideas: self.ideas,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn toggle_details(&mut self, key: &str) {
         if !self.expanded_details.remove(key) {
             self.expanded_details.insert(key.to_owned());
@@ -476,6 +502,7 @@ pub fn sync_t3_dashboard_vault<H: Host>(
         dashboard.rollup = None;
         dashboard.launch_queue_load.take();
         dashboard.launch_queue = None;
+        dashboard.launch_queue_error = None;
     }
     if sources.as_ref().is_some_and(Sources::is_vault_root)
         && (scope_changed
@@ -492,7 +519,14 @@ pub fn sync_t3_dashboard_vault<H: Host>(
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.navigation_mut().t3.dashboard.launch_queue = Some(outcome);
+                let dashboard = &mut this.navigation_mut().t3.dashboard;
+                match outcome {
+                    Ok(items) => {
+                        dashboard.launch_queue = Some(items);
+                        dashboard.launch_queue_error = None;
+                    }
+                    Err(error) => dashboard.launch_queue_error = Some(error),
+                }
                 cx.notify();
             });
         }));
@@ -531,7 +565,8 @@ pub fn sync_t3_dashboard_vault<H: Host>(
             .await;
         let _ = this.update(cx, |this, cx| {
             let dashboard = &mut this.navigation_mut().t3.dashboard;
-            dashboard.vault_blocks = result;
+            let previous = std::mem::take(&mut dashboard.vault_blocks);
+            dashboard.vault_blocks = result.after(previous);
             if matches!(dashboard.rules_reread_status, Some(RulesRereadStatus::Sent)) {
                 dashboard.rules_reread_status = None;
             }
@@ -1009,7 +1044,23 @@ fn project_cards<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> Vec
     let fold = topic::fold(host);
     let topic_done_empty =
         fold.is_none_or(|fold| view::done_today(fold, now.date_naive(), &chrono::Local).is_empty());
-    let topic_waiting = fold.map_or_else(Vec::new, |fold| topic::waiting_rows::<H>(fold, cx));
+    // Also without a topic, so an unreadable log is named (#4233).
+    let topic_waiting = blocks
+        .control_plane
+        .as_ref()
+        .map_or_else(Vec::new, |fold| topic::waiting_rows::<H>(fold, cx));
+    let items_read = vault_reading(host, entry);
+    let threads_read = Reading::threads(directory.project_threads_complete(entry));
+    let questions_read = if blocks.questions_unread {
+        Reading::Failed(Source::Questions)
+    } else {
+        Reading::Done
+    };
+    let waiting_read = match items_read {
+        Reading::Loading => Reading::Loading,
+        // Its first row already names an unreadable log.
+        _ => questions_read.and(threads_read),
+    };
     let topic_done = fold.map_or_else(Vec::new, |fold| topic::done_rows::<H>(fold, cx));
     let has_waiting = blocks
         .questions
@@ -1056,13 +1107,16 @@ fn project_cards<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> Vec
                 .enumerate()
                 .map(|(index, note)| review_row(host, index, &note.title, &note.path, cx)),
         )
-        .when(!has_waiting, |card| {
-            card.child(empty(
+        .children(read_state(
+            "Waiting for you",
+            waiting_read,
+            has_waiting,
+            (
                 "Nothing is waiting for you.",
                 "Open questions from ops/oleg-questions.md and T3 threads that ask for your input appear here.",
-                cx,
-            ))
-        })
+            ),
+            cx,
+        ))
         // Lines the manager already marked answered or closed stay out
         // of the first screen (#3582), one click away.
         .when_some(
@@ -1205,13 +1259,16 @@ fn project_cards<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> Vec
             .take(visible)
             .map(|thread| t3_thread_row::<H>(thread, RowKind::Done, now, cx)),
     )
-    .when(done_empty, |card| {
-        card.child(empty(
+    .children(read_state(
+        "Done today",
+        items_read.and(threads_read),
+        !done_empty,
+        (
             "Nothing finished today yet.",
             "Threads settled today and their merged PRs appear here.",
-            cx,
-        ))
-    });
+        ),
+        cx,
+    ));
 
     let notes_card = if let Some(fold) = fold {
         topic::topics_card::<H>(fold, &directory.dashboard.expanded_details, cx)
@@ -1260,13 +1317,21 @@ fn recent_notes_card<H: Host>(
                     cx,
                 )
             }))
-            .when(blocks.notes.is_empty(), |card| {
-                card.child(empty(
+            .children(read_state(
+                "Notes",
+                match vault_reading(host, entry) {
+                    // `rules` is set by every load that reached the vault.
+                    Reading::Failed(_) if blocks.rules.is_none() => Reading::Failed(Source::Folder),
+                    Reading::Failed(_) => Reading::Done,
+                    reading => reading,
+                },
+                !blocks.notes.is_empty(),
+                (
                     "No notes yet.",
                     "Notes from the project's vault folder and its log appear here, newest first.",
-                    cx,
-                ))
-            })
+                ),
+                cx,
+            ))
             .child(h_flex().child(t3_dashboard_files(
                 host,
                 "t3-project-all-notes",
@@ -1635,6 +1700,59 @@ fn card<H: Host>(
                         .child(source.into()),
                 ),
         )
+}
+
+/// The vault read behind the dashboard of `entry`. A project without a folder
+/// in this vault has nothing to read there.
+fn vault_reading<H: Host>(host: &H, entry: &T3Entry) -> Reading {
+    let in_vault = entry
+        .vault_folder
+        .as_deref()
+        .is_some_and(|folder| Sources::new(host.vault_root(), folder).is_some());
+    let blocks = &host.navigation().t3.dashboard.vault_blocks;
+    if in_vault {
+        Reading::items(blocks.control_plane.as_ref())
+    } else {
+        Reading::Done
+    }
+}
+
+/// What `card` says next to its rows (#4233): that they are being read, that a
+/// read failed or, only after a completed read without rows, `nothing`.
+fn read_state<H: Host>(
+    card: &'static str,
+    reading: Reading,
+    has_rows: bool,
+    nothing: (&'static str, &'static str),
+    cx: &mut Context<H>,
+) -> Option<gpui::Div> {
+    let (state, (title, detail)) = match reading {
+        Reading::Done if has_rows => return None,
+        Reading::Done => ("empty", nothing),
+        Reading::Loading => ("loading", ("Loading…", "")),
+        Reading::Failed(source) => (
+            "failed",
+            match source {
+                Source::Items => (
+                    "The item logs could not be read.",
+                    "Results may be missing here. «Waiting for you» names the log.",
+                ),
+                Source::Threads => (
+                    "T3 activity unavailable.",
+                    "See the Manager panel for details.",
+                ),
+                Source::Questions => (
+                    "The questions could not be read.",
+                    "Check ops/oleg-questions.md in the project's folder.",
+                ),
+                Source::Folder => (
+                    "The project's folder could not be read.",
+                    "Check that the vault is available.",
+                ),
+            },
+        ),
+    };
+    Some(empty(title, detail, cx).debug_selector(move || format!("{card}: {state}")))
 }
 
 /// A designed empty state: what is missing, then where it comes from.
@@ -2815,7 +2933,7 @@ mod row_layout_tests {
         const WIDTH: f32 = 420.;
         let (_view, cx) = cx.add_window_view(|window, _| {
             let mut host = TestHost::new(root.clone(), window.window_handle());
-            host.content = Some(Box::new(move |cx| {
+            host.content = Some(Box::new(move |_, cx| {
                 div()
                     .w(px(WIDTH))
                     .child(thread_row::<TestHost>(

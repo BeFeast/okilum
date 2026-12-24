@@ -85,7 +85,7 @@ fn prepare_next(cache: &mut Cache, content: Content, cx: &mut Context<Cache>) {
     let parsed = cx.observe(&content.text, |_, _, cx| cx.notify());
     cache.next = Some(Next {
         content,
-        parsed,
+        parsed: Some(parsed),
         waiting: None,
     });
     cx.notify();
@@ -135,7 +135,8 @@ fn hits(text: &TextViewState, map: &PageMap, term: &str, sensitive: bool) -> Opt
 ///
 /// The swap, the first one too, waits while text is selected, and while a search
 /// is open whose current match is not at the top: a search always scrolls to its
-/// match.
+/// match. For the same reason it waits if only the next page has a match, unless
+/// the page is at its top.
 ///
 /// A place in `navigation` that was asked for before the index was ready wins
 /// over the one on screen, as long as nobody scrolled.
@@ -171,10 +172,21 @@ pub fn show_next(
         if block.is_some_and(|block| block != place.item_ix) {
             return;
         }
+        // Only the next page itself knows what Find finds there: its rendered text
+        // joins table cells that are searched one by one. It is parsed, so nobody
+        // has to hear from it any more, and a search there asks for no frame. It
+        // keeps its result: the same search again is no work.
+        if let Some(next) = &mut cache.next {
+            next.parsed = None;
+        }
         content.text.update(cx, |state, cx| {
             state.set_search_case_sensitive(*sensitive, cx);
             state.set_search_query(term.clone(), cx);
         });
+        let at_top = place.item_ix == 0 && place.offset_in_item == px(0.);
+        if block.is_none() && !at_top && content.text.read(cx).search_status().1 > 0 {
+            return;
+        }
         let (ordinal, _) = shown.read(cx).search_status();
         let carried = old_map.zip(new_map).and_then(|(old, new)| {
             let old_hits = hits(shown.read(cx), old, term, *sensitive)?;
@@ -182,6 +194,11 @@ pub fn show_next(
             old.carry_match(new, &old_hits, &new_hits, ordinal)
         });
         current = carried.map_or(ordinal, |(_, number)| number);
+    } else {
+        // Find was closed while the page waited.
+        content
+            .text
+            .update(cx, |state, cx| state.set_search_query("", cx));
     }
     let focused = shown.read(cx).focus_handle().is_focused(window);
     let wish = navigation.wished(cache.content.as_ref(), &shown, cx);
