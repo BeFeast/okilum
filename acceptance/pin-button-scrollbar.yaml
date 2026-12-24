@@ -1,0 +1,58 @@
+# #4170: in a file tree long enough to scroll, the scrollbar overlays the rows'
+# right edge. A row's pin button stays clear of its track and pins the note.
+# Rows end at x=272, the scrollbar track is x=256..272; Row 05 is y=292..320.
+note: '# Acceptance Reader'
+appearance: light
+preferences:
+  note_open_mode: read
+rig:
+  persistent_pointer: true
+region: [280, 40, 806, 690]
+ready_text: Acceptance Reader
+wait_for_vault: 20
+generate_numbered:
+  - {path: 'Work/Row {i:02}.md', count: 80, text: "# Fixture note {i:02}\n"}
+steps:
+  - id: select-folder
+    click_word: Work
+    click_region: [0, 50, 260, 160]
+  - id: overflowing-tree
+    keys: [Right]
+    wait: 1
+    region: [0, 120, 256, 580]
+    text: Row 05
+    text_absent: Row 79
+  - id: hover-shows-pin
+    hover: [150, 306]
+    wait: .5
+    pixels:
+      region: [238, 292, 34, 28]
+      expression: 'r<0.85?1:0'
+      min: 25
+      max: 90
+  - id: pin-clear-of-track
+    pixels:
+      region: [256, 292, 16, 28]
+      expression: 'r<0.85?1:0'
+      min: 0
+      max: 0
+  - id: click-pin
+    click: [250, 306]
+    hover: [700, 600]
+    wait: 1
+    text: [Fixture note 05, Acceptance Reader]
+  - id: pinned-menu
+    click: [180, 22]
+    wait: 1
+    # Left of the pinned row above the document, so only the menu can match.
+    region: [130, 44, 148, 50]
+    text: Fixture note 05
+  - id: close-menu
+    keys: [Escape]
+  - id: track-press-scrolls
+    # Control: the scrollbar is live on that edge and takes a press there.
+    click: [264, 690]
+    wait: 1
+    region: [0, 120, 256, 580]
+    text: Row 79
+    text_absent: Row 05
