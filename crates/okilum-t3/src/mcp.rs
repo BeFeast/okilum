@@ -885,6 +885,18 @@ impl ManagerGateway for McpGateway {
         // The consolidated tool promises ids, not a count or question bodies.
         // Keep the previous requestIds response and tolerate the equivalent
         // bare-array/ids projections. Unknown shapes remain visibly unavailable.
+        // An answer that calls itself incomplete cannot withdraw a question.
+        let more = ["hasMore", "hasMoreHistory", "truncated", "partial"]
+            .iter()
+            .any(|key| pending.get(key).and_then(Value::as_bool) == Some(true))
+            || ["nextCursor", "historyCursor"]
+                .iter()
+                .any(|key| pending.get(key).is_some_and(|cursor| !cursor.is_null()));
+        if more {
+            return Err(GatewayError::Protocol(
+                "T3 listed only part of the pending questions".into(),
+            ));
+        }
         let ids = pending
             .get("requestIds")
             .or_else(|| pending.get("ids"))

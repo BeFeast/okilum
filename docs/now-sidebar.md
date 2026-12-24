@@ -115,7 +115,25 @@ A single keyed question can offer quick options and a custom reply when the
 server permits it. A request with several keyed questions can accept a reply
 for each. The row also opens the manager for legacy requests and answer modes
 that require the full T3 composer. An accepted response refreshes the pending
-list. Failed responses leave the form and its text available.
+list. A response that never reached T3 leaves the form and its text available.
+
+Each answer is dispatched at most once (#2344). T3's `t3_pending_request`
+`respond` takes no caller-chosen command ID, so repeating it is not a safe retry.
+Okilum reads the request again right before sending; one that was answered,
+withdrawn or reworded gets nothing. It then records the exact question (T3
+environment, project, thread, request ID and question payload, no answer text)
+in `t3-question-answers` in the app state directory, outside the rebuildable
+index. A timeout, an unreadable reply or an unknown T3 failure keeps that
+record, also across restarts: while T3 still lists the question, its row says
+*answer sent, not confirmed* and opens the manager thread instead of offering
+the form. The same request ID with a changed question is a new question.
+The tool reports neither the run attempt nor the native answers, so Okilum never
+claims delivery, and a replacement between the last read and the send can only be
+refused by T3.
+
+A pending list that calls itself incomplete (`hasMore`, a next cursor,
+`truncated`) counts as a failed read: known rows stay, marked stale, and the
+source is shown as unavailable.
 
 A snapshot question with `answer_target: {kind: t3_manager}` (an open item of a
 project's `ops/oleg-questions.md`) and no `act` response has a reply field when

@@ -393,6 +393,7 @@ fn waiting_read(
         okilum_t3::projects::waiting::Read {
             source: Some(source.clone()),
             questions: Default::default(),
+            unconfirmed: Default::default(),
             texts: ids
                 .as_ref()
                 .map(|ids| {
