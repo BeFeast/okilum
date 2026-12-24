@@ -9,7 +9,7 @@ pub(crate) use okilum_shell_kit::reader_features::enable_test_modules;
 #[cfg(test)]
 pub(crate) use okilum_shell_kit::reader_features::install;
 pub(crate) use okilum_shell_kit::reader_features::{
-    access, enabled, install_defaults, install_prepared, Feature, Features, Prepared,
+    access, enable_failed, enabled, install_defaults, install_prepared, Feature, Features, Prepared,
 };
 
 pub(crate) fn set_enabled(feature: Feature, enabled: bool, cx: &mut App) {

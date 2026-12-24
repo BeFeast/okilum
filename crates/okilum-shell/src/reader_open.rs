@@ -2209,7 +2209,7 @@ fn answer_logs_link_offer(enable: bool, window: &mut Window, cx: &mut App) {
     super::reader_features::set_enabled(super::reader_features::Feature::Logs, true, cx);
     if !super::reader_features::enabled(super::reader_features::Feature::Logs, cx) {
         super::reader_toast::error(
-            "Could not enable Logs. Check Settings \u{2192} Features.",
+            super::reader_features::enable_failed(super::reader_features::Feature::Logs),
             window,
             cx,
         );
