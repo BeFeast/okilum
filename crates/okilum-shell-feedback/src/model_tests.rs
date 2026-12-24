@@ -6,6 +6,7 @@ pub(super) fn meta() -> Metadata {
         version: "0.1.123".into(),
         build: "123".into(),
         channel: "beta".into(),
+        test_build: None,
         source: "a".repeat(40),
         os: "linux".into(),
         os_version: "Linux".into(),
@@ -106,6 +107,7 @@ fn network_failures_offer_remediation_and_keep_the_underlying_cause() {
     let error = send_to(&endpoint, &draft).unwrap_err();
     assert!(String::from_utf8_lossy(&disconnected.join().unwrap()).contains(&draft.text));
     assert!(error.to_string().contains("Check your connection and VPN"));
+    assert!(error.to_string().contains("check the tracker"));
     assert!(error.to_string().contains("Host: 127.0.0.1"));
     assert!(error.to_string().contains("diagnostic.log") || !cfg!(windows));
     assert!(error.chain().any(|cause| cause.is::<reqwest::Error>()));
@@ -310,6 +312,23 @@ fn payload_character_limits_and_metadata_are_explicit() {
         .contains("Ubuntu 26.04.1 · wayland · GNOME"));
 }
 #[test]
+fn only_a_test_build_names_its_contents_in_the_report() {
+    let published = meta();
+    let sent = serde_json::to_value(&published).unwrap();
+    assert!(sent.get("test_build").is_none());
+    assert!(!published.summary().contains("test build"));
+    let shared = Metadata {
+        test_build: Some("main 5fb49b5e + #3107".into()),
+        ..published
+    };
+    let sent = serde_json::to_value(&shared).unwrap();
+    assert_eq!(sent["test_build"], "main 5fb49b5e + #3107");
+    assert_eq!(sent["channel"], "beta");
+    assert!(shared
+        .summary()
+        .contains("beta · test build: main 5fb49b5e + #3107"));
+}
+#[test]
 fn png_jpeg_and_clipboard_bmp_have_real_png_payloads_and_removable_previews() {
     for format in [
         image::ImageFormat::Png,
@@ -458,7 +477,7 @@ fn a_video_that_grew_past_the_cap_or_a_bare_413_keeps_the_draft_with_a_reason() 
 }
 
 #[test]
-fn fallback_rebuilds_the_same_report_after_transport_failure() {
+fn lost_response_does_not_replay_the_report() {
     // Keep the primary port owned until the request arrives. Dropping a bound
     // listener first lets parallel HTTP fixtures reuse it and answer this request.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -493,17 +512,22 @@ fn fallback_rebuilds_the_same_report_after_transport_failure() {
     report.log = Some("selected diagnostic attachment".into());
     let before = report.copy_text();
     let (fallback, received) = mock(201, RECEIPT);
-    let receipt = send_using(&primary, &fallback, &report).unwrap();
-    assert_eq!(receipt.issue_number, 123);
+    let error = send_using(&primary, &fallback, &report).unwrap_err();
     assert_eq!(
-        receipt.delivery_endpoint.as_deref(),
-        Some(fallback.as_str())
+        error
+            .downcast_ref::<AttemptFailure>()
+            .unwrap()
+            .delivery_state(),
+        DeliveryState::Uncertain
     );
+    assert!(error.to_string().contains("check the tracker"));
     let primary_wire = failed_primary.join().unwrap();
     let primary_text = String::from_utf8_lossy(&primary_wire);
     assert!(primary_text.contains(&report.text));
     assert!(primary_text.contains("selected diagnostic attachment"));
     assert!(primary_wire.windows(8).any(|b| b == b"\x89PNG\r\n\x1a\n"));
+    // Only a fresh explicit attempt should consume the mock receipt.
+    assert_eq!(send_to(&fallback, &report).unwrap().issue_number, 123);
     let wire = received.join().unwrap();
     let text = String::from_utf8_lossy(&wire);
     assert!(text.contains(&report.text));
@@ -551,7 +575,7 @@ fn primary_delivery_wins_and_server_cannot_spoof_its_address() {
 }
 
 #[test]
-fn interrupted_primary_upload_reopens_video_for_the_one_fallback() {
+fn interrupted_primary_upload_requires_explicit_retry() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let primary = format!("http://{}/feedback", listener.local_addr().unwrap());
     let interrupted = std::thread::spawn(move || {
@@ -570,8 +594,20 @@ fn interrupted_primary_upload_reopens_video_for_the_one_fallback() {
     let mut report = report();
     report.video = Some(video_file(&video_path).unwrap());
     let (fallback, received) = mock(201, RECEIPT);
-    let receipt = send_using(&primary, &fallback, &report).unwrap();
+    let error = send_using(&primary, &fallback, &report).unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<AttemptFailure>()
+            .unwrap()
+            .delivery_state(),
+        DeliveryState::Uncertain
+    );
+    assert!(error.to_string().contains("check the tracker"));
     interrupted.join().unwrap();
+    assert_eq!(std::fs::read(&video_path).unwrap(), video_bytes);
+
+    // A connect error cannot have delivered the report. The alternate may upload it.
+    let receipt = send_using("http://127.0.0.1:0/feedback", &fallback, &report).unwrap();
     assert_eq!(
         receipt.delivery_endpoint.as_deref(),
         Some(fallback.as_str())

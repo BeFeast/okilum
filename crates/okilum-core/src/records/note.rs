@@ -230,6 +230,35 @@ pub(crate) fn project(schema: &FieldSchema, source: Source<'_>) -> NoteRecord {
     row
 }
 
+/// The links in a note's `related_to`, typed exactly as [`project`] types them.
+/// Only the frontmatter is hashed and parsed: the field never depends on the body.
+pub(super) fn related_links(schema: &FieldSchema, path: &str, bytes: &[u8]) -> Vec<value::Link> {
+    let Ok((text, _)) = crate::text_encoding::decode_note(bytes) else {
+        return Vec::new();
+    };
+    let frontmatter = &text[..text.len() - render::without_frontmatter(&text).len()];
+    if frontmatter.is_empty() {
+        return Vec::new();
+    }
+    let source = Source {
+        path,
+        bytes: frontmatter.as_bytes(),
+        mtime: None,
+    };
+    let values = match project(schema, source).fields.remove("related_to") {
+        Some(Value::List(values)) => values,
+        Some(value) => vec![value],
+        None => Vec::new(),
+    };
+    values
+        .into_iter()
+        .filter_map(|value| match value {
+            Value::Link(link) => Some(link),
+            _ => None,
+        })
+        .collect()
+}
+
 fn fallback(fields: &mut Fields, invalid: &BTreeSet<String>, name: &str, value: Option<Value>) {
     if !invalid.contains(name) && !fields.contains_key(name) {
         if let Some(value) = value {

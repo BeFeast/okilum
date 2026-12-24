@@ -1,6 +1,6 @@
 # Markdown reading density
 
-The app-wide **Reading density** row is in **Settings → Reader**.
+The app-wide **Reading density** row is in **Settings → Reading and editing**.
 Its single-selection button group offers **Compact / Comfortable /
 Spacious** («Плотно / Удобно / Свободно»). Open Reader windows reflow in place,
 and the selection persists across launches.
@@ -78,7 +78,7 @@ when the note is scrolled.
    740 px normal width, 15.5 px body size, 100% text and UI zoom and a
    1366 × 768 light-theme rig.
 2. Capture a fresh profile, then select Compact, Comfortable, and Spacious
-   through Settings → Reader with the note open. Reuse the same region
+   through Settings → Reading and editing with the note open. Reuse the same region
    and `layout:` word pairs. Measure the two lines of prose, the last line of
    one paragraph to the next paragraph, the last line before H2 to H2, and H2
    to its following paragraph. Use `more_than` for paragraph gap versus the

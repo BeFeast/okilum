@@ -1,4 +1,4 @@
-//! Fixture entry points for `tests/reader_capture.rs` (#3988, epic #3241).
+//! Fixture entry points for `tests/reader.rs` (`reader_capture`) (#3988, epic #3241).
 //! Compiled only into the `reader-test-support` library. The production menu
 //! item is mounted unmodified in a small host; `Reader` stays private and is
 //! reached through `CaptureReader`. The preparation hold below is the only
@@ -90,7 +90,7 @@ pub fn init(cx: &mut App) {
     crate::bind_keys(cx);
 }
 
-// A small menu host mounts the production PopupMenuItem unmodified. The shared
+// A small menu host mounts the production menu command unmodified. The shared
 // Reader menu route is the separately cleared two-line integration, not a test hook.
 struct MenuHost {
     reader: Option<Entity<Reader>>,
@@ -108,7 +108,11 @@ impl Render for MenuHost {
                         .label("Capture menu")
                         .debug_selector(|| "capture-test-menu".into())
                         .dropdown_menu(move |menu, _, cx| {
-                            menu.item(menu_item(weak.clone(), root.clone(), cx))
+                            let run = command(weak.clone(), root.clone(), cx);
+                            menu.item(
+                                gpui_component::menu::PopupMenuItem::new("Quick capture…")
+                                    .on_click(move |_, window, cx| run(window, cx)),
+                            )
                         }),
                 )
                 .child(reader.clone());

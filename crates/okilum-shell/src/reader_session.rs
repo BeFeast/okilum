@@ -180,7 +180,7 @@ impl Reader {
             self.shared_service_version = published.service_version;
             self.refresh_service_metadata(window, cx);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "reader-test-support"))]
         let _work = reader_editor::work::scope();
         if self.loading.is_none() {
             self.loading = Some(reader_loading::Loading {

@@ -57,6 +57,7 @@ impl Editing {
     }
 
     #[cfg(any(test, feature = "reader-test-support"))]
+    #[cfg_attr(test, allow(dead_code))]
     pub(crate) fn cursor_layout(&self, cx: &App) -> Option<(Bounds<Pixels>, Pixels)> {
         if self.live_host_painted() {
             self.live_host.read(cx).cursor_layout(cx)
@@ -132,13 +133,6 @@ pub(crate) mod test_support {
         visual: &VisualTestContext,
     ) -> Option<usize> {
         with_editing(reader, visual, |editing, cx| editing.top_visible_line(cx))
-    }
-
-    pub(crate) fn cursor_layout(
-        reader: &Entity<Reader>,
-        visual: &VisualTestContext,
-    ) -> Option<(Bounds<Pixels>, Pixels)> {
-        with_editing(reader, visual, |editing, cx| editing.cursor_layout(cx))
     }
 
     pub(crate) fn scroll_line_to_top(

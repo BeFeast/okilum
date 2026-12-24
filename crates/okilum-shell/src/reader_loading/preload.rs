@@ -1,0 +1,209 @@
+//! The first window's vault, read while the platform starts (#4107, #3797).
+//!
+//! A large vault's startup snapshot and file tree take about 100 ms to load.
+//! AppKit starts for longer than that before any window can exist, so the work
+//! runs then instead of after the window opened. It holds no note: whatever
+//! asks for the first window (the saved session, `--vault`, or a link that
+//! arrives from the system) picks its own note from the prepared vault.
+use super::*;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Mutex};
+use std::time::{Duration, Instant};
+
+/// A vault nobody took is dropped after this: the launch did not want it, and
+/// newer derived data may exist.
+const FRESH: Duration = Duration::from_secs(10);
+
+/// A read still running may hang on a dead volume. Past this the window reads
+/// the vault itself, which can be cancelled.
+const PATIENCE: Duration = Duration::from_millis(500);
+
+pub(super) struct Warm {
+    pub(super) snapshot: okilum_core::vault::warm::StartupSnapshot,
+    pub(super) vault: Vault,
+    pub(super) tree: Box<reader_tree::Listing>,
+    pub(super) lease: Option<Arc<reader_cache::Lease>>,
+    root: PathBuf,
+    base: PathBuf,
+}
+
+struct Slot {
+    id: u64,
+    root: PathBuf,
+    started: Instant,
+    ready: Arc<AtomicBool>,
+    receive: mpsc::Receiver<Warm>,
+}
+
+/// Filled at most once per launch; the first vault window empties it.
+static SLOT: Mutex<Option<Slot>> = Mutex::new(None);
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+/// Read the vault at `root` on its own thread. Touches no disk itself.
+pub(crate) fn start(root: &Path, opts: &Opts) {
+    let Ok(mut current) = SLOT.lock() else {
+        return;
+    };
+    *current = spawn(root, opts);
+}
+
+fn spawn(root: &Path, opts: &Opts) -> Option<Slot> {
+    let (send, receive) = mpsc::sync_channel(1);
+    let ready = Arc::new(AtomicBool::new(false));
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let (work_root, work_opts, done) = (root.to_owned(), opts.clone(), ready.clone());
+    std::thread::Builder::new()
+        .name("startup-vault".into())
+        .spawn(move || {
+            if let Some(warm) = load(&work_root, &work_opts) {
+                if send.send(warm).is_ok() {
+                    done.store(true, Ordering::Release);
+                }
+            }
+            drop((send, work_opts));
+            std::thread::sleep(FRESH);
+            if let Ok(mut current) = SLOT.lock() {
+                if current.as_ref().is_some_and(|slot| slot.id == id) {
+                    *current = None;
+                }
+            }
+        })
+        .ok()?;
+    Some(Slot {
+        id,
+        root: root.to_owned(),
+        started: Instant::now(),
+        ready,
+        receive,
+    })
+}
+
+fn load(root: &Path, opts: &Opts) -> Option<Warm> {
+    let _phase = opts
+        .diagnostics
+        .as_ref()
+        .map(|trace| trace.phase("startup_vault_preload"));
+    let root = okilum_core::vault::canonical_root(root).ok()?;
+    let base = reader_open::cache_path_for(&root, opts).ok()?;
+    validate_external_cache(&base, &root).ok()?;
+    let lease = opts
+        .index_dir
+        .is_none()
+        .then(|| acquire_cache_lease(&root, opts))
+        .flatten();
+    let snapshot = okilum_core::vault::warm::StartupSnapshot::load(&base, &root).ok()?;
+    let vault = snapshot.vault();
+    let tree = Box::new(reader_tree::Listing::new(&vault.entries));
+    Some(Warm {
+        snapshot,
+        vault,
+        tree,
+        lease,
+        root,
+        base,
+    })
+}
+
+impl Slot {
+    fn finish(self, root: &Path, base: &Path) -> Option<Warm> {
+        if self.started.elapsed() >= FRESH {
+            return None;
+        }
+        self.receive
+            .recv_timeout(PATIENCE)
+            .ok()
+            .filter(|warm| self.started.elapsed() < FRESH && warm.root == root && warm.base == base)
+    }
+}
+
+/// Whether the vault a window opens is already in memory.
+pub(super) fn ready(opts: &Opts) -> bool {
+    let Some(root) = opts.vault.as_deref().filter(|_| !opts.single_file) else {
+        return false;
+    };
+    SLOT.lock().is_ok_and(|slot| {
+        slot.as_ref().is_some_and(|slot| {
+            slot.root == root
+                && slot.started.elapsed() < FRESH
+                && slot.ready.load(Ordering::Acquire)
+        })
+    })
+}
+
+/// The prepared vault for `root` and its cache at `base`; one for anything
+/// else is dropped.
+pub(super) fn take(root: &Path, base: &Path) -> Option<Warm> {
+    let slot = SLOT.lock().ok()?.take()?;
+    // Another vault: do not wait for it. A saved root is canonical unless its
+    // folder moved behind a link since; that window loads as before.
+    (slot.root == root)
+        .then(|| slot.finish(root, base))
+        .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn a_prepared_vault_serves_only_its_own_root_and_cache() {
+        let fixture = tempfile::tempdir().unwrap();
+        let vault = fixture.path().canonicalize().unwrap().join("vault");
+        std::fs::create_dir(&vault).unwrap();
+        std::fs::write(vault.join("a.md"), "# A").unwrap();
+        let opts = Opts {
+            cache_base_override: Some(fixture.path().join("cache")),
+            ..Default::default()
+        };
+        let base = reader_open::cache_path_for(&vault, &opts).unwrap();
+        // No saved snapshot yet: the window prepares the vault itself.
+        assert!(spawn(&vault, &opts)
+            .unwrap()
+            .finish(&vault, &base)
+            .is_none());
+
+        let (scanned, snapshot, _) =
+            okilum_core::vault::warm::reconcile(&vault, None, false, &mut |_, _| Ok(())).unwrap();
+        okilum_core::vault::warm::save_provisional(&snapshot, &scanned, &base, Some("a.md"))
+            .unwrap();
+        let warm = spawn(&vault, &opts)
+            .unwrap()
+            .finish(&vault, &base)
+            .expect("a saved vault is ready for its first window");
+        assert!(warm.vault.entries.iter().any(|entry| entry.path == "a.md"));
+        // Another vault, or this one with another cache, reads for itself.
+        let other = fixture.path().join("other");
+        assert!(spawn(&vault, &opts)
+            .unwrap()
+            .finish(&other, &base)
+            .is_none());
+        assert!(spawn(&vault, &opts)
+            .unwrap()
+            .finish(&vault, &other)
+            .is_none());
+
+        // The same prepared vault, too old: before the wait, and by its end.
+        let mut old = spawn(&vault, &opts).unwrap();
+        old.started = Instant::now().checked_sub(FRESH).unwrap();
+        assert!(old.finish(&vault, &base).is_none());
+        let late = |age: Duration| {
+            let warm = spawn(&vault, &opts).unwrap().receive.recv().unwrap();
+            let (send, receive) = mpsc::sync_channel(1);
+            let slot = Slot {
+                id: u64::MAX,
+                root: vault.clone(),
+                started: Instant::now().checked_sub(age).unwrap(),
+                ready: Default::default(),
+                receive,
+            };
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                let _ = send.send(warm);
+            });
+            slot.finish(&vault, &base)
+        };
+        assert!(late(Duration::ZERO).is_some());
+        assert!(late(FRESH - Duration::from_millis(100)).is_none());
+    }
+}

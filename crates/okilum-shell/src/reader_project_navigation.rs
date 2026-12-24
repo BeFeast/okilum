@@ -1,7 +1,7 @@
 //! Reader-coupled workspace/tree glue for
 //! `okilum_shell_project::reader_project_navigation` (#3401, epic #3241). Its
 //! Reader workspace, icon save and local-without-T3 tests run from
-//! `tests/reader_project_navigation.rs` (#3983, #4008).
+//! `tests/reader.rs` (`reader_project_navigation`) (#3983, #4008).
 use super::*;
 use gpui_component::menu::PopupMenu;
 use okilum_shell_project::reader_project_navigation::{
@@ -304,6 +304,7 @@ impl Reader {
     pub(super) fn show_vault_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_vault_project(window, cx);
         self.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
+        self.sidebar.files_revealed = true;
         self.resizing_panel = None;
         self.panels.open(reader_layout::Panel::Notes);
         self.tree_focus.focus(window, cx);

@@ -1,0 +1,32 @@
+# Open a formatted link table followed by real wiki image embeds in Reader.
+appearance: light
+accessibility: true
+vault: crates/okilum-core/tests/fixtures/viewers/images
+note: |
+  ---
+  title: Image showcase
+  ---
+  # Image showcase
+
+  Compare the samples. Проверка `JPEG` and `BMP`.
+
+  | Sample | Type | Size | Details |
+  | --- | --- | --- | --- |
+  | **[Baseline](photo.jpg)** | JPEG | small | [Photo](photo.jpg) |
+  | [Bitmap](bitmap.bmp) | BMP | small | *[Original](bitmap.bmp)* |
+
+  ![[photo.jpg]] **Photo caption**
+
+  ![[bitmap.bmp]]
+
+  End of samples
+region: [300, 90, 990, 650]
+ready_text: Compare the samples
+steps:
+  - id: table
+    text: [Baseline, Photo caption]
+    pixels:
+      region: [300, 220, 990, 480]
+      expression: "r>0.8 && g<0.45 && b<0.45 ? 1 : 0"
+      min: 7000
+      max: 10000

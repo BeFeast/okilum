@@ -6,10 +6,38 @@ destinations. With Agents enabled, a configured `start.dashboard` takes
 precedence over the default Now page. Single-file windows keep their existing
 document-only experience.
 
-Every vault's sidebar is the file tree, with **Tree | Now** controls in its
-header; the tree stays visible alongside the feed. Switching preserves the
-tree's expanded folders, cursor and scroll. The Areas tab (with its Now and
-Inbox rows) was removed in #3723: a saved `areas` tab reopens as the tree.
+The sidebar is the file tree, with **Tree | Now** controls in its header; the
+tree stays visible alongside the feed. Switching preserves the tree's expanded
+folders, cursor and scroll.
+
+A vault with a lifecycle layout opens on its **areas** instead, without tabs
+above them, whatever tab was saved:
+
+- An area opens in place, one at a time, and opens by itself for the note that
+  is open. Its topics join `state/<area>/<topic>` and `log/<area>/<topic>`, the
+  most recently edited first. The count is the number of entries in the Waiting
+  section of the area's home note; clicking it opens that note.
+- A topic opens its page. It ends with **All notes**: the topic's state and log
+  notes and the knowledge related to it. Notes that `scope.exclude` in
+  `@Schema/fields.yaml` keeps out of views are not listed; a caption under the
+  heading says how many of the topic's notes that is, for example
+  `3 notes hidden by @Schema/fields.yaml`. Nothing is shown when none are hidden.
+  Before the vault's index is ready the page already shows the sections its note
+  holds, and **All notes** says that the list is being prepared. The full page
+  then replaces it in one step and keeps the block being read, the focus and the
+  current Find match. It waits while text is selected or while Find is open and
+  the page is scrolled away from the current match.
+  Back, Forward, a relaunch and a split pane return to the same block of the page.
+  A generated block is saved by its section and number, with the nearest block of
+  the note as the fallback. If the index is not ready yet, the page goes to the
+  saved block when its lists arrive, unless it was scrolled in the meantime.
+- **All files** at the bottom switches to the tree and is remembered. **Areas**
+  under the tree switches back. Files and revealing a folder show the tree only
+  until the window closes. **Now** is a row there when Now is enabled.
+- The areas are saved with the sidebar state for the first frame of the next
+  start. They are not used after an area or the log root changed in the layout.
+  The first launch lists topics from the file inventory; dates and counts
+  follow with the index.
 
 A saved `left_mode: now` opens the feed in the pane beside the tree. Older window layouts without
 `sidebar_tab` fall back to the per-vault preference and then the default.
@@ -91,7 +119,25 @@ A single keyed question can offer quick options and a custom reply when the
 server permits it. A request with several keyed questions can accept a reply
 for each. The row also opens the manager for legacy requests and answer modes
 that require the full T3 composer. An accepted response refreshes the pending
-list. Failed responses leave the form and its text available.
+list. A response that never reached T3 leaves the form and its text available.
+
+Each answer is dispatched at most once (#2344). T3's `t3_pending_request`
+`respond` takes no caller-chosen command ID, so repeating it is not a safe retry.
+Okilum reads the request again right before sending; one that was answered,
+withdrawn or reworded gets nothing. It then records the exact question (T3
+environment, project, thread, request ID and question payload, no answer text)
+in `t3-question-answers` in the app state directory, outside the rebuildable
+index. A timeout, an unreadable reply or an unknown T3 failure keeps that
+record, also across restarts: while T3 still lists the question, its row says
+*answer sent, not confirmed* and opens the manager thread instead of offering
+the form. The same request ID with a changed question is a new question.
+The tool reports neither the run attempt nor the native answers, so Okilum never
+claims delivery, and a replacement between the last read and the send can only be
+refused by T3.
+
+A pending list that calls itself incomplete (`hasMore`, a next cursor,
+`truncated`) counts as a failed read: known rows stay, marked stale, and the
+source is shown as unavailable.
 
 A snapshot question with `answer_target: {kind: t3_manager}` (an open item of a
 project's `ops/oleg-questions.md`) and no `act` response has a reply field when

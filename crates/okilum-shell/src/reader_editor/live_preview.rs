@@ -166,7 +166,7 @@ impl LivePreview {
 
 #[cfg(any(test, feature = "reader-test-support"))]
 impl LivePreview {
-    #[cfg(test)]
+    #[cfg_attr(test, allow(dead_code))]
     pub(super) fn accepted_provider(&self) -> Option<Arc<CachedProvider>> {
         self.accepted.clone()
     }

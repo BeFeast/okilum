@@ -446,6 +446,7 @@ fn starts_block(line: &str) -> bool {
         || t.starts_with("* ")
         || t.starts_with("+ ")
         || t.starts_with("[^")
+        || t.starts_with(crate::records::origin::MARK)
         || t.split_once(['.', ')']).is_some_and(|(n, rest)| {
             !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && rest.starts_with(' ')
         })

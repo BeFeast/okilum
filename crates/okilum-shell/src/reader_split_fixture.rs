@@ -1,4 +1,4 @@
-//! Fixture entry points for `tests/reader_split.rs` (#3988, epic #3241).
+//! Fixture entry points for `tests/reader.rs` (`reader_split`) (#3988, epic #3241).
 //! Compiled only into the `reader-test-support` library; `Reader` stays private
 //! to the app and is reached through a narrow handle.
 use crate::{reader_features, reader_layout, Opts, Reader};

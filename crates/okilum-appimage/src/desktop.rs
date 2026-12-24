@@ -59,12 +59,45 @@ fn atomic_write(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<bool> {
 }
 
 // Exec quoting has two layers: desktop-entry string escaping and Exec quoting.
+// Leave paths without reserved characters unquoted: xdg-open's generic desktop
+// handler (used on Hyprland, Sway, etc.) runs `set -- $(... | last_word)`
+// without stripping double quotes, so quoting a normal path passes literal `"`
+// characters to `/usr/bin/env` and fails silently with ENOENT (#4134).
+fn needs_exec_quotes(value: &str) -> bool {
+    value.is_empty()
+        || value.chars().any(|ch| {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '"' | '\''
+                        | '\\'
+                        | '>'
+                        | '<'
+                        | '~'
+                        | '|'
+                        | '&'
+                        | ';'
+                        | '$'
+                        | '*'
+                        | '?'
+                        | '#'
+                        | '('
+                        | ')'
+                        | '`'
+                        | '%'
+                )
+        })
+}
+
 pub fn exec_path(image: &Path) -> Result<String> {
     let value = image.to_str().context("AppImage path is not UTF-8")?;
     ensure!(
         !value.chars().any(char::is_control),
         "AppImage path contains controls"
     );
+    if !needs_exec_quotes(value) {
+        return Ok(value.to_string());
+    }
     let mut escaped = String::from("\"");
     for ch in value.chars() {
         match ch {
@@ -812,8 +845,80 @@ for section, target, expected in cases:
         assert!(exec_path(Path::new("/tmp/bad\nimage")).is_err());
         assert!(paths(Path::new("relative")).is_err());
         assert_eq!(
+            exec_path(Path::new(
+                "/home/user/.local/share/okilum/okilum-desktop-launch"
+            ))
+            .unwrap(),
+            "/home/user/.local/share/okilum/okilum-desktop-launch"
+        );
+        assert_eq!(
             exec_path(Path::new("/tmp/a\\b\"`$%.AppImage")).unwrap(),
             "\"/tmp/a\\\\\\\\b\\\\\"\\\\`\\\\$%%.AppImage\""
+        );
+    }
+
+    #[test]
+    fn xdg_open_generic_dispatches_okilum_scheme_url() {
+        // Reproduce #4134: on generic desktops (Hyprland/Sway/X-Generic),
+        // xdg-open splits Exec with shell word splitting without unquoting.
+        // A quoted launcher path fails with `env: '"..."': No such file`.
+        let home = tempfile::tempdir().unwrap();
+        let image = home.path().join("Okilum.AppImage");
+        let receipt = home.path().join("launched-url");
+        fs::write(
+            &image,
+            b"#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$OKILUM_DESKTOP_PROBE\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o755)).unwrap();
+        install(home.path(), &image).unwrap();
+        let (desktop, _) = paths(home.path()).unwrap();
+        let entry = fs::read_to_string(&desktop).unwrap();
+        let launch = launcher(home.path()).unwrap();
+        assert!(
+            entry.contains(&format!("Exec=/usr/bin/env -- {} %u\n", launch.display())),
+            "normal launcher path must be unquoted in Exec= for xdg-open generic: {entry}"
+        );
+        // Simulate xdg-open's search_desktop_file: `set -- $(... | last_word)`
+        // and `env "$command" "$@"`.
+        let url = "okilum://note/test-4134";
+        let status = std::process::Command::new("/bin/sh")
+            .args([
+                "-eu",
+                "-c",
+                r#"
+file="$1"
+url="$2"
+exec_line=$(sed -n '/^\[Desktop Entry\]/,/^\[/{s/^Exec=//p}' "$file" | head -n 1)
+read -r cmd rest <<EOF
+$exec_line
+EOF
+set -- $rest
+args=$#
+while [ "$args" -gt 0 ]; do
+    case "$1" in
+        %u|%U) shift; set -- "$@" "$url" ;;
+        *) arg="$1"; shift; set -- "$@" "$arg" ;;
+    esac
+    args=$((args - 1))
+done
+env "$cmd" "$@"
+"#,
+                "xdg-open-sim",
+            ])
+            .arg(&desktop)
+            .arg(url)
+            .env("OKILUM_DESKTOP_PROBE", &receipt)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "xdg-open generic Exec dispatch failed: {status}"
+        );
+        assert_eq!(
+            fs::read_to_string(&receipt).unwrap().trim(),
+            url,
+            "okilum:// URL must reach the launcher intact"
         );
     }
 

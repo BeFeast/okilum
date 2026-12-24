@@ -7,6 +7,8 @@ use crate::{
 };
 use std::sync::{Arc, Mutex};
 
+mod answers;
+
 struct Fake {
     calls: Mutex<Vec<String>>,
     /// `(thread, request)` of every question-text read.
@@ -14,6 +16,11 @@ struct Fake {
     /// Disable Now (revoke the read's permit) during the first text read.
     revoke_on_text_read: bool,
     answers: BTreeMap<String, GatewayResult<Vec<String>>>,
+    /// Another question under the same request id.
+    reworded: bool,
+    /// What T3 replies to an answer, and every answer it received.
+    respond: GatewayResult<()>,
+    sent: Mutex<Vec<(String, String, serde_json::Value)>>,
 }
 impl Fake {
     fn new(answers: impl IntoIterator<Item = (&'static str, GatewayResult<Vec<String>>)>) -> Self {
@@ -21,6 +28,9 @@ impl Fake {
             calls: Mutex::new(Vec::new()),
             reads: Mutex::new(Vec::new()),
             revoke_on_text_read: false,
+            reworded: false,
+            respond: Ok(()),
+            sent: Mutex::new(Vec::new()),
             answers: answers
                 .into_iter()
                 .map(|(thread, answer)| (thread.to_owned(), answer))
@@ -69,10 +79,26 @@ impl crate::ManagerGateway for Fake {
         }
         Ok(vec![PendingQuestion {
             header: "Header".into(),
-            question: format!("Ship  {request}\n now?"),
+            question: if self.reworded {
+                format!("Drop {request}?")
+            } else {
+                format!("Ship  {request}\n now?")
+            },
             id: Some("choice".into()),
             ..PendingQuestion::default()
         }])
+    }
+    fn respond_pending_request(
+        &self,
+        thread: &str,
+        request: &str,
+        answers: &serde_json::Value,
+    ) -> GatewayResult<()> {
+        self.sent
+            .lock()
+            .unwrap()
+            .push((thread.into(), request.into(), answers.clone()));
+        self.respond.clone()
     }
     fn read_thread(&self, _: &ThreadQuery) -> GatewayResult<ThreadPage> {
         unimplemented!()
@@ -176,6 +202,7 @@ fn rows_carry_the_exact_project_thread_and_request_identity() {
                 ..PendingQuestion::default()
             }],
             stale: false,
+            unconfirmed: false,
             observed_at: 100,
         })
     );
@@ -370,6 +397,7 @@ fn a_text_read_failure_keeps_the_known_text_and_a_withdrawn_question_drops_it() 
             ids: Ok(vec!["q1".into()]),
             texts: BTreeMap::new(),
             questions: BTreeMap::new(),
+            unconfirmed: BTreeSet::new(),
         },
     )]);
     ledger.apply(reads.clone(), 200);
@@ -451,6 +479,7 @@ fn inline_questions_require_live_distinct_answer_keys() {
         text: Some("Which option?".into()),
         questions: vec![PendingQuestion::default()],
         stale: false,
+        unconfirmed: false,
         observed_at: 1,
     };
     assert!(row.inline_questions().is_none());

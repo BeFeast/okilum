@@ -166,7 +166,7 @@ pub fn error_text(error: &UploadError) -> String {
     let detail = match error {
         UploadError::NoToken => {
             return format!(
-                "Sharing needs a {provider} token. Add one in Settings → Editor → {provider} token."
+                "Sharing needs a {provider} token. Add one in Settings → Files and images → {provider} token."
             )
         }
         UploadError::TooLarge => "The note is larger than can be shared.".to_owned(),

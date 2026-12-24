@@ -215,11 +215,46 @@ def trace_events(root):
     return events
 
 
+# `FORCED_EXIT` in crates/okilum-shell-kit/src/quit_watchdog.rs.
+FORCED_EXIT = 124
+
+
+def quit_stalls(events):
+    """Quits the app's own watchdog had to report (#4193)."""
+    return [event for event in events if event.get('phase') == 'quit_stalled']
+
+
+def check_quit(code, events, check):
+    """Record any stall first, so that a failed quit keeps its diagnosis."""
+    stalls = quit_stalls(events)
+    if stalls:
+        check['quit_stalled'] = stalls
+        print(f'verify: quit stalled: {json.dumps(stalls)}', flush=True)
+    require(code != FORCED_EXIT, 'App hung while quitting and its watchdog ended it')
+    require(code == 0, f'App did not exit cleanly: {code}')
+
+
 def pixels(path, region, expression):
     x, y, width, height = region
     # ImageMagick 7.1.1 also emits "list" before the numeric -fx readout.
     return float(capture('convert', path, '-crop', f'{width}x{height}+{x}+{y}',
                          '+repage', '-fx', expression, '-format', '%[fx:mean*w*h]', 'info:').splitlines()[-1])
+
+
+def distinct_pixel_regions(path, rule):
+    """Pairwise differing pixels between equally sized regions' `expression` masks."""
+    masks = []
+    for x, y, width, height in rule['regions']:
+        mask = command('convert', path, '-crop', f'{width}x{height}+{x}+{y}',
+                       '+repage', '-fx', rule['expression'], '-colorspace', 'Gray',
+                       '-depth', '8', 'gray:-', capture_output=True).stdout
+        # ImageMagick 7.1.1 also emits this diagnostic on stdout.
+        mask = mask.removeprefix(b'list\n')
+        require(any(mask) and len(mask) == width * height, {'empty_region': [x, y, width, height]})
+        masks.append(mask)
+    require(len({len(mask) for mask in masks}) == 1, 'Expected equally sized pixel regions')
+    return [sum(a != b for a, b in zip(left, right))
+            for i, left in enumerate(masks) for right in masks[i + 1:]]
 
 
 def analyze_audio_pcm(raw_bytes, sample_rate=48000, channels=2, target_hz=None):
@@ -507,6 +542,22 @@ def generate_tar_gz(spec):
             info.mtime = int(entry.get('mtime', 1730000000))
             archive.addfile(info, io.BytesIO(data))
     return buf.getvalue()
+
+
+def measure_video_fps(rig, rule):
+    """Count distinct compositor samples in a changing video patch (logical pixels)."""
+    x, y, w, h = rule['region']
+    seen = set()
+    samples = 0
+    start = time.monotonic()
+    while time.monotonic() - start < rule['seconds']:
+        data = subprocess.check_output(
+            ['grim', '-g', f'{x},{y} {w}x{h}', '-t', 'ppm', '-'], env=rig.env)
+        seen.add(hashlib.sha256(data).digest())
+        samples += 1
+    elapsed = time.monotonic() - start
+    return {'samples': samples, 'distinct': len(seen), 'seconds': elapsed,
+            'fps': (len(seen) - 1) / elapsed}
 
 
 def generate_video(spec, target):
@@ -1038,7 +1089,7 @@ def check_feedback_export(path, rule, previous_report_dir=None, previous_diagnos
     return check, str(report_dir), diagnostics_text
 
 
-def start_feedback_intake(output):
+def start_feedback_intake(output, config):
     """Local multipart feedback intake server for acceptance scenarios (#3801)."""
     from email.parser import BytesParser
     from email.policy import default as email_policy
@@ -1046,6 +1097,8 @@ def start_feedback_intake(output):
 
     request_file = output / 'intake-request.json'
     screenshot_file = output / 'intake-screenshot.png'
+    retry_after = config.get('retry_after') if isinstance(config, dict) else None
+    count = 0
 
     def read_chunked(rfile):
         chunks = []
@@ -1092,7 +1145,10 @@ def start_feedback_intake(output):
                         fields[name] = payload.decode('utf-8', 'replace')
             if screenshot_bytes is not None:
                 screenshot_file.write_bytes(screenshot_bytes)
+            nonlocal count
+            count += 1
             record = {
+                'count': count,
                 'path': self.path,
                 'fields': sorted(fields.keys()) + (['screenshot'] if screenshot_bytes is not None else []),
                 'text': fields.get('text', ''),
@@ -1103,6 +1159,12 @@ def start_feedback_intake(output):
             tmp = request_file.with_suffix('.json.tmp')
             tmp.write_text(json.dumps(record, indent=2), encoding='utf-8')
             os.replace(tmp, request_file)
+            if count == 1 and retry_after is not None:
+                self.send_response(429)
+                self.send_header('Retry-After', str(retry_after))
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
             response = json.dumps({
                 'issue_number': 3801,
                 'issue_url': 'https://git.oklabs.uk/BeFeast/okilum/issues/3801',
@@ -1233,9 +1295,11 @@ def click_word(rig, spec, shot, default_region, right=False):
     the first OCR word box (plus `offset`) that matches after trimming border noise.
     `below` picks the first match under that word, for repeated labels. The string form
     (one exact, unique match) is unchanged. `hold` keeps a modifier (`ctrl`) pressed
-    during a left click, as for Ctrl+click on a link in the source editor (#3950)."""
-    require(set(spec) <= {'word', 'below', 'region', 'offset', 'hold'}, f'Unknown click_word keys: {spec}')
-    require(not (right and 'hold' in spec), 'hold is only for left clicks')
+    during a left click, as for Ctrl+click on a link in the source editor (#3950).
+    `count: 2|3` makes it a double/triple left click on the same pixel (#4162)."""
+    require(set(spec) <= {'word', 'below', 'region', 'offset', 'hold', 'count'}, f'Unknown click_word keys: {spec}')
+    require(not (right and ('hold' in spec or 'count' in spec)), 'hold and count are only for left clicks')
+    require(spec.get('count', 1) in (1, 2, 3), f'click_word count must be 1, 2 or 3: {spec}')
     subprocess.run(['grim', str(shot)], env=rig.env, check=True)
     found = words(shot, spec.get('region', default_region or [0, 0, 1366, 768]))
     def clean(text):
@@ -1253,7 +1317,7 @@ def click_word(rig, spec, shot, default_region, right=False):
     if right:
         rig.right_click(*point)
     else:
-        rig.click(*point, hold=spec.get('hold'))
+        rig.click(*point, hold=spec.get('hold'), count=spec.get('count', 1))
     return point
 
 
@@ -1274,7 +1338,7 @@ def _count_color_pixels(image_path, rgb):
 def check_feedback_intake(output, rule):
     """Verify a Feedback submission received by the local fake intake server (#3801)."""
     require(set(rule) <= {'text_contains', 'screenshot_present', 'screenshot_has_colors',
-                          'screenshot_absent_colors', 'wait'},
+                          'screenshot_absent_colors', 'count', 'wait'},
             f'Unknown feedback_intake_check keys: {rule}')
     request_file = output / 'intake-request.json'
     deadline = time.monotonic() + float(rule.get('wait', 15))
@@ -1287,6 +1351,9 @@ def check_feedback_intake(output, rule):
         'text': record.get('text', ''),
         'screenshot_bytes': record.get('screenshot_bytes', 0),
     }
+    if 'count' in rule:
+        check['count'] = record['count']
+        require(record['count'] == rule['count'], check)
     if 'text_contains' in rule:
         needle = rule['text_contains']
         check['text_contains'] = needle in record.get('text', '')
@@ -1814,6 +1881,8 @@ def run_app(args, scenario, output, result):
             build_env['OKILUM_BUILD_VERSION'] = str(version)
         if 'build_change_history' in scenario:
             build_env['OKILUM_CHANGE_HISTORY'] = scenario['build_change_history']
+        if 'build_test_build' in scenario:
+            build_env['OKILUM_TEST_BUILD'] = scenario['build_test_build']
         if app == 'okilum-pdf':
             command('cargo', 'build', '-p', 'okilum-pdf-app', '--bin', 'okilum-pdf', cwd=ROOT)
             result['build_seconds'] = round(time.monotonic() - start, 3)
@@ -2038,7 +2107,7 @@ def run_app(args, scenario, output, result):
                 target.write_text(spec['text'], encoding='utf-8')
         apply_mtimes(state, scenario.get('state_mtime', {}), result, 'state_mtimes')
         rig_options = scenario.get('rig', {})
-        require(set(rig_options) <= {'output_scale', 'floating', 'persistent_pointer', 'audio_sink'},
+        require(set(rig_options) <= {'output_scale', 'floating', 'persistent_pointer', 'audio_sink', 'bare_floating'},
                 f'Unknown rig keys: {rig_options}')
         rig = Rig(root, 1366, input_methods=None, **rig_options)
         rig.env['OKILUM_STATE_DIR'] = str(state)
@@ -2085,6 +2154,13 @@ def run_app(args, scenario, output, result):
         dns_marker = None
         dns_min_attempts = 2
         try:
+            if scenario.get('accessibility'):
+                # Request AccessKit text runs on the rig's private session bus.
+                require(getattr(rig, 'dbus_pid', None), 'private D-Bus session required')
+                command('gdbus', 'call', '--session', '--dest', 'org.a11y.Bus',
+                        '--object-path', '/org/a11y/bus', '--method',
+                        'org.freedesktop.DBus.Properties.Set', 'org.a11y.Status',
+                        'IsEnabled', '<true>', env=rig.env)
             for spec in scenario.get('data_files', ()):
                 create_vault_text(data, spec)
             kibana_link = None
@@ -2123,7 +2199,7 @@ def run_app(args, scenario, output, result):
                     ui_file.write_text(ui_text.replace(
                         '{languagetool_endpoint}', result['languagetool_endpoint']), encoding='utf-8')
             if scenario.get('feedback_intake'):
-                feedback_intake_server, feedback_intake_endpoint = start_feedback_intake(output)
+                feedback_intake_server, feedback_intake_endpoint = start_feedback_intake(output, scenario['feedback_intake'])
                 result['feedback_intake_endpoint'] = feedback_intake_endpoint
                 rig.env['OKILUM_VERIFY_FEEDBACK_ENDPOINT'] = feedback_intake_endpoint
                 rig.env['OKILUM_VERIFY_OPEN_FEEDBACK'] = '1'
@@ -2186,7 +2262,7 @@ def run_app(args, scenario, output, result):
             cursor_trace = any('cursor_shape' in step.get('window_drag', {})
                                for step in scenario['steps'])
             with (output / 'app.log').open('w') as log:
-                def launch(note, *, restore=False, cutover=False):
+                def launch(note, *, restore=False, cutover=False, url=None):
                     if app == 'okilum-pdf':
                         argv = [binary]
                         if note is not None:
@@ -2208,6 +2284,11 @@ def run_app(args, scenario, output, result):
                     if not restore:
                         # Extra launch flags, e.g. `--query` (#3771).
                         argv.extend(str(a) for a in scenario.get('launch_args', ()))
+                    if url is not None:
+                        # A cold start through a link, as the desktop file's `%u` passes it (#4148).
+                        require(restore and str(url).startswith('okilum://'),
+                                'restart_url needs restart: session and an okilum:// URL')
+                        argv.append(str(url))
                     launch_env = {**rig.env, **appimage_env, **slow_io_env}
                     if cursor_trace:
                         launch_env['WAYLAND_DEBUG'] = 'client'
@@ -2348,6 +2429,8 @@ def run_app(args, scenario, output, result):
                                 rig.keys(*step['keys'], mods=step.get('mods', ()))
                             if 'click' in step:
                                 rig.click(*step['click'])
+                            if 'external_text_drop' in step:
+                                rig.external_text_drop(*step['external_text_drop'])
                             if 'drag' in step:
                                 rig.drag(*step['drag'])
                             if 'window_click' in step:
@@ -2476,7 +2559,8 @@ def run_app(args, scenario, output, result):
                                 create_vault_text(outside_dir, step['outside_create'])
                             if step.get('restart'):
                                 rig.keys('q', mods=['ctrl'])
-                                require(proc.wait(timeout=15) == 0, 'App did not exit cleanly')
+                                code = proc.wait(timeout=15)
+                                check_quit(code, trace_events(root), check)
                                 proc = None
                             if 'reopen' in step:
                                 proc.terminate()
@@ -2522,7 +2606,7 @@ def run_app(args, scenario, output, result):
                                 cutover = 'cutover' in step
                                 proc = launch(step.get('reopen'),
                                               restore=cutover or step.get('restart') == 'session',
-                                              cutover=cutover)
+                                              cutover=cutover, url=step.get('restart_url'))
                             if from_first_frame:
                                 first_frame, event = wait_first_frame(root, proc, previous_launches)
                                 check['first_frame_event'] = event
@@ -2882,6 +2966,9 @@ def run_app(args, scenario, output, result):
                         if 'trash_text' in step:
                             trash = Path(rig.env['XDG_DATA_HOME']) / 'Trash/files'
                             check['trash_text'] = check_file_text(trash, step['trash_text'])
+                        if 'video_fps' in step:
+                            check['video_fps'] = measure_video_fps(rig, step['video_fps'])
+                            require(check['video_fps']['fps'] >= step['video_fps']['min'], check)
                         if 'max_ms' not in step and 'pixels' in step:
                             rule = step['pixels']
                             check['pixels'] = pixels(shot, rule['region'], rule['expression'])
@@ -2929,6 +3016,11 @@ def run_app(args, scenario, output, result):
                                 pixels(diff, region, 'max(r,max(g,b))>0.08?1:0') for region in regions)
                             require(check['changed_pixels'] >= step.get('min_changed_pixels', 100), check)
                             require(check['changed_pixels'] <= step.get('max_changed_pixels', float('inf')), check)
+                        if 'distinct_pixels' in step:
+                            rule = step['distinct_pixels']
+                            check['pixel_differences'] = distinct_pixel_regions(shot, rule)
+                            require(check['pixel_differences']
+                                    and min(check['pixel_differences']) >= rule['min_difference'], check)
                         if 'window_title' in step:
                             check['window_title'] = (rig.window() or {}).get('name')
                             require(check['window_title'] == step['window_title'], check)
@@ -3111,7 +3203,7 @@ def run_in_pool(args):
            '--label', f'verify-{args.scenario}', '--require-host',
            os.environ.get('OKILUM_VERIFY_HOST', 'okilum-dev'),
            '--env', f'OKILUM_SOURCE_COMMIT={revision}',
-           '--mem', os.environ.get('OKILUM_VERIFY_MEM_GB', '6'),
+           '--mem', os.environ.get('OKILUM_VERIFY_MEM_GB', '4'),
            *incremental_env(),
            '--source-dir', str(ROOT), '--receipt', str(args.output / 'slot.json'),
            '--', 'python3', 'scripts/verify.py', args.scenario,

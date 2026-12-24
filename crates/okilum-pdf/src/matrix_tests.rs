@@ -265,7 +265,7 @@ fn structure_fixture_has_outlines_forms_annotations_sizes_and_rotation() {
             .iter()
             .filter(|annotation| annotation.annotation_type() == PdfPageAnnotationType::Link)
             .count();
-        // pdfium-render 0.9.6 `PdfPageLinks::get(i)` passes `i` as the
+        // pdfium-render 0.9.8 `PdfPageLinks::get(i)` passes `i` as the
         // FPDFLink_Enumerate annotation cursor, so a non-link annotation
         // before a link (the widget here) yields that link twice.
         let enumerated = page.links().iter().count();

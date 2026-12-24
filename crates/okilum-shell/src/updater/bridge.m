@@ -1,9 +1,19 @@
 // Sparkle owns selection, validation and installation. Okilum owns all update
 // presentation through Rust About; neither updater creates standard windows.
 #import <AppKit/AppKit.h>
+#import <Security/Security.h>
 #import <Sparkle/Sparkle.h>
+#include <errno.h>
+#include <pthread.h>
+#include <time.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdbool.h>
 #include <stdlib.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 static NSString *const TSBetaKey = @"OkilumReceiveBetaBuilds";
 
@@ -424,6 +434,236 @@ static void TSCheckFreshness(SUAppcastItem *item, BOOL foreground, void (^comple
 }
 @end
 
+// The first run of a published (notarized) build on a Mac waits 1.1-1.4 s
+// before main() for a system policy check (#3797). The person sees an app that
+// does not open. Sparkle's own Gatekeeper scan does not cover it, and a build
+// signed on the same Mac does not show it. Run the verified, unpacked update
+// once while this version is still in use; the result stays with the files
+// when Sparkle swaps them in.
+// At Ready the payload Sparkle verified is always unpacked here, so a single
+// match is that payload. With a second build of the same version, or anything
+// here that cannot be read, there is no telling which one it is: run neither.
+static NSURL *TSStagedBundle(NSBundle *host, NSString *version) {
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSURL *caches = [files URLForDirectory:NSCachesDirectory inDomain:NSUserDomainMask
+                         appropriateForURL:nil create:NO error:nil];
+    if (!caches || !host.bundleIdentifier) return nil;
+    NSURL *root = [[caches.URLByResolvingSymlinksInPath URLByAppendingPathComponent:host.bundleIdentifier]
+        URLByAppendingPathComponent:@"org.sparkle-project.Sparkle/Installation"];
+    // Installation/<random>/<random>/Okilum.app
+    NSArray<NSURL *> *level = @[root];
+    for (int depth = 0; depth < 3; depth++) {
+        NSMutableArray<NSURL *> *next = [NSMutableArray array];
+        for (NSURL *directory in level) {
+            NSNumber *isDirectory = nil;
+            if (![directory getResourceValue:&isDirectory forKey:NSURLIsDirectoryKey error:nil]) return nil;
+            if (!isDirectory.boolValue) continue;
+            NSArray<NSURL *> *entries = [files contentsOfDirectoryAtURL:directory
+                includingPropertiesForKeys:@[NSURLIsDirectoryKey] options:0 error:nil];
+            if (!entries) return nil;
+            [next addObjectsFromArray:entries];
+        }
+        level = next;
+    }
+    NSURL *match = nil;
+    for (NSURL *candidate in level) {
+        if (![candidate.pathExtension isEqualToString:@"app"]) continue;
+        if (![candidate.URLByResolvingSymlinksInPath.path isEqualToString:candidate.path]) return nil;
+        NSDictionary *info = [NSDictionary dictionaryWithContentsOfURL:
+            [candidate URLByAppendingPathComponent:@"Contents/Info.plist"] error:nil];
+        if (!info) return nil;
+        if (![info[@"CFBundleIdentifier"] isEqual:host.bundleIdentifier]
+            || ![info[@"CFBundleVersion"] isEqual:version]) continue;
+        if (match) return nil;
+        match = candidate;
+    }
+    return match;
+}
+// The running app's designated requirement: its identifier and Developer ID team.
+static SecRequirementRef TSCopyHostRequirement(void) {
+    SecCodeRef host = NULL;
+    SecStaticCodeRef file = NULL;
+    SecRequirementRef requirement = NULL;
+    if (SecCodeCopySelf(kSecCSDefaultFlags, &host) == errSecSuccess
+        && SecCodeCopyStaticCode(host, kSecCSDefaultFlags, &file) == errSecSuccess)
+        SecCodeCopyDesignatedRequirement(file, kSecCSDefaultFlags, &requirement);
+    if (file) CFRelease(file);
+    if (host) CFRelease(host);
+    return requirement;
+}
+static NSDictionary *TSCodeInformation(SecStaticCodeRef code) {
+    CFDictionaryRef information = NULL;
+    if (SecCodeCopySigningInformation(code, kSecCSDefaultFlags, &information) != errSecSuccess) return nil;
+    return CFBridgingRelease(information);
+}
+// The code directory hash that names this exact build.
+static NSData *TSBundleIdentity(NSURL *bundle) {
+    SecStaticCodeRef code = NULL;
+    if (SecStaticCodeCreateWithPath((__bridge CFURLRef)bundle, kSecCSDefaultFlags, &code) != errSecSuccess) return nil;
+    NSData *identity = TSCodeInformation(code)[(__bridge NSString *)kSecCodeInfoUnique];
+    CFRelease(code);
+    return identity;
+}
+// The check is on the process, before its first instruction: validly signed by
+// this app's team, the very build that was selected, and of the offered version.
+// So a file replaced after the selection does not run. Whoever can write to this
+// folder already runs as this user; only builds this team signed get this far.
+static BOOL TSProcessSatisfies(pid_t pid, SecRequirementRef requirement, NSData *identity, NSString *version) {
+    SecCodeRef code = NULL;
+    NSDictionary *attributes = @{(__bridge NSString *)kSecGuestAttributePid : @(pid)};
+    BOOL valid = SecCodeCopyGuestWithAttributes(NULL, (__bridge CFDictionaryRef)attributes, kSecCSDefaultFlags, &code) == errSecSuccess
+        && SecCodeCheckValidity(code, kSecCSDefaultFlags, requirement) == errSecSuccess;
+    if (valid) {
+        NSDictionary *information = TSCodeInformation((SecStaticCodeRef)code);
+        NSDictionary *info = information[(__bridge NSString *)kSecCodeInfoPList];
+        valid = [information[(__bridge NSString *)kSecCodeInfoUnique] isEqual:identity]
+            && [info[@"CFBundleVersion"] isEqual:version];
+    }
+    if (code) CFRelease(code);
+    return valid;
+}
+// Starts nothing unless every step succeeds. `group` 0 makes a new process group.
+static pid_t TSSpawn(char *const arguments[], char *const variables[], int input, pid_t group, short flags) {
+    posix_spawnattr_t attributes;
+    posix_spawn_file_actions_t files;
+    pid_t pid = -1;
+    if (posix_spawnattr_init(&attributes) != 0) return -1;
+    if (posix_spawn_file_actions_init(&files) == 0) {
+        if (posix_spawnattr_setflags(&attributes, flags | POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT) != 0
+            || posix_spawnattr_setpgroup(&attributes, group) != 0
+            || (input >= 0 ? posix_spawn_file_actions_adddup2(&files, input, STDIN_FILENO)
+                           : posix_spawn_file_actions_addopen(&files, STDIN_FILENO, "/dev/null", O_RDONLY, 0)) != 0
+            || posix_spawn_file_actions_addopen(&files, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) != 0
+            || posix_spawn_file_actions_addopen(&files, STDERR_FILENO, "/dev/null", O_WRONLY, 0) != 0
+            || posix_spawn(&pid, arguments[0], &files, &attributes, arguments, variables) != 0) pid = -1;
+        posix_spawn_file_actions_destroy(&files);
+    }
+    posix_spawnattr_destroy(&attributes);
+    return pid;
+}
+static pid_t TSSpawnSuspended(NSString *executable, NSURL *state, pid_t group) {
+    // `--build-info` prints and exits: no window, no AppKit. With its own state
+    // directory, and none of this process's OKILUM_ overrides, it neither reads
+    // nor writes this profile.
+    NSMutableArray<NSString *> *environment = [NSMutableArray array];
+    [NSProcessInfo.processInfo.environment enumerateKeysAndObjectsUsingBlock:^(NSString *key, NSString *value, BOOL *stop) {
+        if (![key hasPrefix:@"OKILUM_"] && ![key hasPrefix:@"DYLD_"])
+            [environment addObject:[NSString stringWithFormat:@"%@=%@", key, value]];
+    }];
+    [environment addObject:[@"OKILUM_STATE_DIR=" stringByAppendingString:state.path]];
+    char **variables = calloc(environment.count + 1, sizeof(char *));
+    if (!variables) return -1;
+    for (NSUInteger i = 0; i < environment.count; i++) variables[i] = (char *)environment[i].UTF8String;
+    char *arguments[] = {(char *)executable.fileSystemRepresentation, "--build-info", NULL};
+    pid_t pid = TSSpawn(arguments, variables, -1, group, POSIX_SPAWN_START_SUSPENDED);
+    free(variables);
+    return pid;
+}
+// One run belongs to one Ready update. Its guard is a shell that waits on a pipe
+// only this process holds and then kills its process group, which the update
+// joins. So the update cannot outlive this process, suspended or stalled,
+// however this process ends. The lock is never held across a spawn: cancel, a
+// new cycle and Quit do not wait for one.
+static pthread_mutex_t TSWarmLock = PTHREAD_MUTEX_INITIALIZER;
+static NSUInteger TSWarmTicket;
+static int TSWarmPipe = -1;
+static NSUInteger TSEndWarmRun(void) {
+    pthread_mutex_lock(&TSWarmLock);
+    if (TSWarmPipe >= 0) close(TSWarmPipe);
+    TSWarmPipe = -1;
+    NSUInteger ticket = ++TSWarmTicket;
+    pthread_mutex_unlock(&TSWarmLock);
+    return ticket;
+}
+static BOOL TSWarmRunCurrent(NSUInteger ticket) {
+    pthread_mutex_lock(&TSWarmLock);
+    BOOL current = ticket == TSWarmTicket;
+    pthread_mutex_unlock(&TSWarmLock);
+    return current;
+}
+// A fifo, because pipe() cannot make its ends close-on-exec in one step: a
+// process started elsewhere in between would keep the guard waiting.
+static BOOL TSOpenWarmPipe(NSURL *state, int ends[2]) {
+    const char *path = [state URLByAppendingPathComponent:@"guard"].fileSystemRepresentation;
+    if (mkfifo(path, 0600) != 0) return NO;
+    ends[0] = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    ends[1] = ends[0] >= 0 ? open(path, O_WRONLY | O_CLOEXEC) : -1;
+    unlink(path);
+    if (ends[1] >= 0 && fcntl(ends[0], F_SETFL, 0) == 0) return YES;    // the guard's read blocks
+    if (ends[0] >= 0) close(ends[0]);
+    if (ends[1] >= 0) close(ends[1]);
+    return NO;
+}
+static pid_t TSStartWarmGuard(NSUInteger ticket, NSURL *state) {
+    int ends[2];
+    if (!TSOpenWarmPipe(state, ends)) return -1;
+    char *arguments[] = {"/bin/sh", "-c", "read _; kill -9 0", NULL};
+    char *variables[] = {NULL};
+    pid_t guard = TSSpawn(arguments, variables, ends[0], 0, 0);
+    close(ends[0]);
+    pthread_mutex_lock(&TSWarmLock);
+    if (guard > 0 && ticket == TSWarmTicket) TSWarmPipe = ends[1];
+    else close(ends[1]);
+    pthread_mutex_unlock(&TSWarmLock);
+    return guard;
+}
+static BOOL TSResumeWarmRun(NSUInteger ticket, pid_t pid) {
+    pthread_mutex_lock(&TSWarmLock);
+    BOOL resumed = ticket == TSWarmTicket && kill(pid, SIGCONT) == 0;
+    pthread_mutex_unlock(&TSWarmLock);
+    return resumed;
+}
+static double TSUptimeMs(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6; }
+// Only this thread reaps the two children, so their ids stay valid until then.
+static BOOL TSRunOnce(NSUInteger ticket, NSURL *bundle, NSString *executable, NSString *version) {
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSURL *state = [[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES]
+        URLByAppendingPathComponent:[@"okilum-update-warm-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+    SecRequirementRef requirement = TSCopyHostRequirement();
+    NSData *identity = TSBundleIdentity(bundle);
+    BOOL finished = NO;
+    if (requirement && identity && [files createDirectoryAtURL:state withIntermediateDirectories:YES attributes:nil error:nil]) {
+        double started = TSUptimeMs();
+        pid_t guard = TSStartWarmGuard(ticket, state);
+        pid_t pid = guard > 0 && TSWarmRunCurrent(ticket) ? TSSpawnSuspended([bundle.path stringByAppendingPathComponent:
+            [@"Contents/MacOS" stringByAppendingPathComponent:executable]], state, guard) : -1;
+        if (pid > 0) {
+            BOOL resumed = TSProcessSatisfies(pid, requirement, identity, version) && TSResumeWarmRun(ticket, pid);
+            if (!resumed) kill(pid, SIGKILL);
+            double running = TSUptimeMs();
+            int status = 0;
+            pid_t reaped = 0;
+            while ((reaped = waitpid(pid, &status, WNOHANG)) == 0 || (reaped < 0 && errno == EINTR)) {
+                if (!TSWarmRunCurrent(ticket) || TSUptimeMs() - running > 30000) kill(pid, SIGKILL);
+                usleep(20000);
+            }
+            finished = resumed && reaped == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+            NSLog(@"Okilum update %@ %@ before install: %.0f ms", version,
+                finished ? @"ran once" : @"did not run", TSUptimeMs() - started);
+        }
+        if (guard > 0) {
+            kill(guard, SIGKILL);
+            while (waitpid(guard, NULL, 0) < 0 && errno == EINTR) {}
+        }
+        pthread_mutex_lock(&TSWarmLock);
+        if (ticket == TSWarmTicket && TSWarmPipe >= 0) { close(TSWarmPipe); TSWarmPipe = -1; }
+        pthread_mutex_unlock(&TSWarmLock);
+    }
+    if (requirement) CFRelease(requirement);
+    [files removeItemAtURL:state error:nil];
+    return finished;
+}
+static void TSWarmStagedUpdate(NSString *version) {
+    NSCAssert(NSThread.isMainThread, @"Sparkle is main-thread only");
+    NSBundle *host = TSUpdater.hostBundle;
+    NSString *executable = host.executableURL.lastPathComponent;
+    NSUInteger ticket = TSEndWarmRun();
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSURL *bundle = TSStagedBundle(host, version);
+        if (bundle && executable) TSRunOnce(ticket, bundle, executable, version);
+    });
+}
+
 @interface TSTerminationDelegate : NSObject <NSApplicationDelegate>
 @property(nonatomic, strong) id<NSApplicationDelegate> original;
 @property(nonatomic) BOOL verifiedQuit;
@@ -492,6 +732,7 @@ static TSTerminationDelegate *TSTermination;
     void (^cancellation)(void) = self.cancellation;
     void (^ready)(SPUUserUpdateChoice) = self.restartReply;
     if (!cancellation && !ready) return;
+    TSEndWarmRun();
     TSCancelledCycle = YES;
     TSInstallRequested = NO;
     TSRestartAfterCycle = NO;
@@ -556,6 +797,7 @@ static TSTerminationDelegate *TSTermination;
     TSGuardRequested = NO;
     TSInstallOnQuitArmed = NO;
     if (self.quitReply) { void (^quit)(BOOL) = self.quitReply; self.quitReply = nil; quit(NO); }
+    TSEndWarmRun();
     TSRestartAfterCycle = error == nil;
     TSReplacementForeground = self.foreground;
     self.replacing = error == nil;
@@ -600,6 +842,7 @@ static TSTerminationDelegate *TSTermination;
         driver.preparing = NO;
         if (!current) { [driver cancelForReplacement:reply error:error]; return; }
         driver.restartReply = reply;
+        TSWarmStagedUpdate(driver.item.versionString);
         if (driver.quitReply) {
             driver.verifiedRestart = YES;
             TSGuardRequested = YES;
@@ -743,6 +986,7 @@ static TSTerminationDelegate *TSTermination;
 }
 - (void)dismissUpdateInstallation {
     NSAssert(NSThread.isMainThread, @"Sparkle is main-thread only");
+    TSEndWarmRun();
     TSClearAdmission();
     self.cancellation = nil;
     self.retryTermination = nil;
@@ -773,6 +1017,7 @@ static TSTerminationDelegate *TSTermination;
     // GPUI reads its original delegate's native ivar after NSApp.run returns.
     // Restore that exact object before forwarding shutdown; never impersonate
     // or copy GPUI's private native state into this adapter.
+    TSEndWarmRun();
     if (!TSQuittingForInstall) [TSDriver dismissUpdateInstallation];
     NSApp.delegate = self.original;
     if ([self.original respondsToSelector:_cmd]) [self.original applicationWillTerminate:notification];
@@ -931,6 +1176,7 @@ bool okilum_updater_install_authorized(void) {
 static void TSAbandonPreparing(void) {
     if (!TSDriver || (!TSDriver.preparing && !TSDriver.verifying)) return;
     if (okilum_updater_install_authorized()) return;
+    TSEndWarmRun();
     TSPreparingAbandoned = YES;
     // Only set TSCancelledCycle when a Ready installer is being skipped below;
     // during stuck extraction there is no installer armed on Quit, so Cmd+Q

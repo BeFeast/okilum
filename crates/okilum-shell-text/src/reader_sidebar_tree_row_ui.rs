@@ -266,12 +266,13 @@ pub fn render_sidebar_tree_row(
             let icon = match row.kind {
                 EntryKind::Directory if vault_name.is_some() => None,
                 EntryKind::Directory if row.depth == 0 && row.nested_boundary.is_none() => None,
-                EntryKind::Directory if row.expanded => Some(IconName::FolderOpen),
-                EntryKind::Directory => Some(IconName::Folder),
+                EntryKind::Directory if row.expanded => Some(Icon::new(IconName::FolderOpen)),
+                EntryKind::Directory => Some(Icon::new(IconName::Folder)),
                 // The folder's index note has its own glyph (#1512).
-                EntryKind::Markdown if row.index => Some(IconName::BookOpen),
-                EntryKind::Markdown => Some(IconName::FileText),
-                EntryKind::Attachment => Some(IconName::File),
+                EntryKind::Markdown if row.index => Some(Icon::new(IconName::BookOpen)),
+                EntryKind::Markdown | EntryKind::Attachment => {
+                    Some(okilum_shell_kit::file_glyph::for_path(&row.path))
+                }
             };
             let group = SharedString::from(format!("tree-row-{}", row.path));
             let pinnable = row.kind != EntryKind::Attachment && !(directory && row.depth == 0);
@@ -309,6 +310,9 @@ pub fn render_sidebar_tree_row(
                 })
                 .group(group.clone())
                 .pl(px(4. + row.depth as f32 * 14.))
+                // The tree's scrollbar overlays the row's right edge and takes
+                // every press on its track: keep the pin clear of it (#4170).
+                .pr(gpui_base::Scrollbar::width())
                 .when(directory, |d| {
                     let path = if let Some(name) = vault_name {
                         format!("Separate vault “{name}”\n{}", row.path)
@@ -377,7 +381,7 @@ pub fn render_sidebar_tree_row(
                     div().w(px(14.)).flex_none().into_any_element()
                 })
                 .when_some(icon, |d, icon| {
-                    d.child(Icon::new(icon).small().text_color(host.palette.text_muted))
+                    d.child(icon.small().text_color(host.palette.text_muted))
                 })
                 .when(vault_name.is_some(), |d| d.child(brand::logo(14., cx)))
                 .child(

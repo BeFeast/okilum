@@ -94,7 +94,7 @@ An absent binding displays “not connected”; Okilum neither creates T3 resour
 nor guesses a newer manager. A changed binding gets a separate view. Drafts for
 an unchanged binding survive note navigation and closing/reopening Project.
 
-Settings → T3 owns the app-wide sign-in (#1758), described in the
+Settings → Agents and T3 owns the app-wide sign-in (#1758), described in the
 [connection contract](project-navigation.md#one-authenticated-connection-per-app-1758).
 It checks and reuses the origin-bound OS credential, offers authorization and
 retains callback recovery after timeout. Mac sign-in shares the Manager panel's

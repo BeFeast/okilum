@@ -1,5 +1,5 @@
 //! Fixture entry points for the progressive loading integration harness
-//! (`tests/reader_loading.rs`, epic #3241). Compiled only into the
+//! (`tests/reader.rs` (`reader_loading`), epic #3241). Compiled only into the
 //! `reader-test-support` library. The preparation workers and their `Event`
 //! stream are reached directly; `Reader` stays private to the app and is
 //! reached through the `Reader` handle, whose `ReaderRef`/`ReaderMut` views
@@ -24,6 +24,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use crate::prepared_links::fixture::markdown_plugins;
+#[cfg(any(unix, windows))]
+pub use crate::reader_external_changes::open_first_session;
 pub use open_fixture::{bind_keys, test_init, FirstDocumentRead, IndexBuildHook, Opts};
 
 /// The worker's in-memory search budget (`MAX_MEMORY_SEARCH_BYTES`).
@@ -167,6 +169,8 @@ pub mod reader_open {
     }
 }
 
+// The shell's `reader_sync_conflicts` module is Linux-only (lib.rs).
+#[cfg(target_os = "linux")]
 pub mod reader_sync_conflicts {
     pub fn recover_before_open(opts: &super::Opts) -> Vec<String> {
         crate::reader_sync_conflicts::recover_before_open(&super::opts(opts))
@@ -267,6 +271,10 @@ impl std::fmt::Debug for Reader {
 }
 
 impl Reader {
+    pub fn show_settings(&self, cx: &mut App) {
+        crate::reader_settings::show(Some(self.0.downgrade()), cx);
+    }
+
     pub fn entity_id(&self) -> EntityId {
         self.0.entity_id()
     }
@@ -327,6 +335,16 @@ impl std::ops::DerefMut for ReaderCx<'_, '_> {
 
 /// Read access to one Reader's state.
 pub struct ReaderRef<'a>(&'a crate::Reader);
+
+impl ReaderRef<'_> {
+    pub fn reader_window(&self) -> gpui::AnyWindowHandle {
+        self.0.reader_window
+    }
+
+    pub fn quick_open_inventory(&self) -> &Option<Arc<Vec<okilum_core::vault::Note>>> {
+        &self.0.quick_open.inventory
+    }
+}
 
 /// One Reader inside its entity's update.
 pub struct ReaderMut<'a>(&'a mut crate::Reader);
@@ -762,3 +780,83 @@ impl ReaderMut<'_> {
 
 /// One shallow listing request's identity (`QuickFolderRefresh`).
 pub struct QuickFolderRequest(QuickFolderRefresh);
+
+pub use crate::reader_files::{read_selected_source, Selection};
+
+impl ReaderMut<'_> {
+    pub fn folder_selection(&self) -> Selection {
+        Selection::capture(self.0)
+    }
+
+    pub fn selection_is_current(&self, selected: &Selection) -> bool {
+        selected.is_current(self.0)
+    }
+
+    pub fn publish_single_folder_document(
+        &mut self,
+        selected: Selection,
+        source: Option<String>,
+        window: &mut Window,
+        cx: &mut ReaderCx,
+    ) {
+        self.0
+            .publish_single_folder_document(selected, source, window, cx.0);
+    }
+}
+
+/// Match the Trash tests that initialize components without installing app hooks.
+#[cfg(unix)]
+pub fn init_components(cx: &mut App) {
+    gpui_component::init(cx);
+    cx.set_global(crate::reader_window_state::UnitTestDefaults);
+}
+
+#[cfg(unix)]
+impl ReaderRef<'_> {
+    pub fn trash_items(&self) -> &[crate::reader_trash_fs::Trashed] {
+        self.0.trash_undo.items()
+    }
+    pub fn trash_redo(&self) -> &[(PathBuf, String)] {
+        self.0.trash_undo.redo()
+    }
+    pub fn trash_visible(&self) -> bool {
+        self.0.trash_undo.visible()
+    }
+    pub fn trash_pending(&self) -> bool {
+        self.0.trash_pending
+    }
+}
+
+#[cfg(unix)]
+impl ReaderMut<'_> {
+    pub fn trash_pending(&self) -> bool {
+        self.0.trash_pending
+    }
+    pub fn push_trashed(&mut self, item: crate::reader_trash_fs::Trashed) {
+        self.0.trash_undo.push(item);
+    }
+    pub fn push_trash_progress(&self, window: &mut Window, cx: &mut ReaderCx) {
+        self.0.fixture_push_trash_progress(window, cx.0);
+    }
+    pub fn show_trash_toast(&mut self, window: &mut Window, cx: &mut ReaderCx) {
+        self.0.fixture_show_trash_toast(window, cx.0);
+    }
+    pub fn dismiss_trash_toast(&mut self, window: &mut Window, cx: &mut ReaderCx) {
+        self.0.dismiss_trash_toast(window, cx.0);
+    }
+    pub fn undo_last_trash(&mut self, window: &mut Window, cx: &mut ReaderCx) {
+        self.0.undo_last_trash(window, cx.0);
+    }
+    pub fn redo_last_trash(&mut self, window: &mut Window, cx: &mut ReaderCx) {
+        self.0.redo_last_trash(window, cx.0);
+    }
+    pub fn delete_path(&mut self, path: String, window: &mut Window, cx: &mut ReaderCx) {
+        self.0.delete_path(path, window, cx.0);
+    }
+    pub fn track_deleted_note(&mut self, cx: &mut ReaderCx) -> bool {
+        self.0.track_deleted_note(&Default::default(), cx.0)
+    }
+    pub fn reveal_in_tree(&mut self, path: &str, window: &mut Window, cx: &mut ReaderCx) {
+        self.0.reveal_in_tree(path, window, cx.0);
+    }
+}

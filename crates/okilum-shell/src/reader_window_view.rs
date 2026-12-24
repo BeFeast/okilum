@@ -9,154 +9,226 @@ pub(super) use okilum_shell_kit::reader_window_chrome::{
 
 pub(super) use okilum_shell_kit::reader_chrome::{preserve_reader_selection, reader_icon_button};
 
-/// More (⋯): open actions and appearance. Themes are picked in Settings (#349).
+/// More (⋯): every application command in named groups, with one search over
+/// them (#3107). Themes are picked in Settings (#349).
 pub(super) fn reader_more_menu(
     vault: PathBuf,
     _selected: String,
     show_hidden: bool,
     mode_label: Option<&'static str>,
     reader: WeakEntity<Reader>,
-    cx: &App,
+    _cx: &App,
 ) -> impl IntoElement {
-    use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+    okilum_shell_kit::command_menu::CommandMenuButton::new("reader-more", "More", move |_, cx| {
+        more_menu_rows(&vault, show_hidden, mode_label, &reader, cx)
+    })
+}
+
+fn more_menu_rows(
+    vault: &Path,
+    show_hidden: bool,
+    mode_label: Option<&'static str>,
+    reader: &WeakEntity<Reader>,
+    cx: &App,
+) -> Vec<okilum_shell_kit::command_menu::Row> {
     use gpui_component::ThemeMode;
+    use okilum_shell_kit::command_menu::{Command, Row};
+    use reader_project_navigation::Section;
+    let in_vault = cfg!(any(unix, windows)) && mode_label.is_some();
+    let feature = |feature| reader_features::enabled(feature, cx);
+
+    let mut new: Vec<Row> = Vec::new();
+    if in_vault {
+        new.extend([
+            Command::action("Note…", NewNote)
+                .full("New note…")
+                .words("create")
+                .into(),
+            Command::action("Note from template…", NewFromTemplate)
+                .full("New note from template…")
+                .words("create")
+                .into(),
+            Command::action("Today's note", OpenDailyNote)
+                .words("daily journal")
+                .into(),
+            Command::new("Quick capture…", {
+                reader_capture::command(reader.clone(), vault.to_owned(), cx)
+            })
+            .words("inbox")
+            .into(),
+            Row::Separator,
+            Command::action("Untitled file", NewUntitled)
+                .full("New untitled file")
+                .words("create draft")
+                .into(),
+            Command::action("Draft of type…", reader_untitled::types::NewDraftOfType)
+                .full(reader_untitled::types::NEW_LABEL)
+                .words("create code json")
+                .into(),
+            Command::action("Folder", NewFolder)
+                .full("New folder")
+                .words("create")
+                .into(),
+            Row::Separator,
+        ]);
+    }
+    new.push(
+        Command::action("Window", reader_open::NewWindow)
+            .full("New window")
+            .into(),
+    );
+
+    let mut open: Vec<Row> = vec![
+        Command::action("Recent (all vaults)…", ShowRecentFiles)
+            .words("everywhere history files")
+            .into(),
+        Command::action("File…", reader_open::OpenFile)
+            .full("Open file…")
+            .into(),
+        Command::action("Folder…", reader_open::OpenFolder)
+            .full("Open folder…")
+            .words("vault")
+            .into(),
+    ];
+    if let Some(label) = mode_label {
+        open.push(Row::Separator);
+        open.push(Command::action(label, SwitchWindowMode).into());
+    }
+
+    let go = |label: &'static str, section| {
+        let reader = reader.clone();
+        Row::from(Command::new(label, move |window, cx| {
+            let _ = reader.update(cx, |this, cx| this.show_app_section(section, window, cx));
+        }))
+    };
+    let mut go_to = vec![go("Reader", Section::Reader), go("Inbox", Section::Inbox)];
+    if feature(reader_features::Feature::Agents) {
+        go_to.push(go("Projects", Section::Projects));
+    }
+    if feature(reader_features::Feature::Logs) {
+        go_to.push(go("Logs", Section::Logs));
+    }
+    #[cfg(all(unix, feature = "brain"))]
+    if feature(reader_features::Feature::SecondBrain) {
+        go_to.push(
+            Command::new("Second brain…", |_, cx| {
+                reader_features::open_second_brain(cx)
+            })
+            .into(),
+        );
+    }
+
     let current = cx.try_global::<AppearancePreference>().and_then(|p| p.0);
-    reader_icon_button("reader-more", IconName::Ellipsis, "More", cx)
-        .debug_selector(|| "reader-more".into())
-        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
-            let menu = menu
-                .scrollable(true)
-                .max_h((window.viewport_size().height - px(80.)).max(px(40.)));
-            let appearance = |label: &'static str, mode: Option<ThemeMode>| {
-                let vault = vault.clone();
-                PopupMenuItem::new(label)
-                    .checked(current == mode)
-                    .on_click(move |_, window, cx| set_appearance(mode, Some(&vault), window, cx))
-            };
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            let settings_reader_for_sync = reader.clone();
-            let settings_reader = reader.clone();
-            let wrap_reader = reader.clone();
-            let reader = reader.clone();
-            // `.action` only shows the bound key; the click handler still runs.
-            let app_section = |label, section| {
-                let reader = reader.clone();
-                PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                    let _ =
-                        reader.update(cx, |this, cx| this.show_app_section(section, window, cx));
-                })
-            };
-            menu.item(app_section(
-                "Reader",
-                reader_project_navigation::Section::Reader,
-            ))
-            .item(app_section(
-                "Inbox",
-                reader_project_navigation::Section::Inbox,
-            ))
-            .when(
-                reader_features::enabled(reader_features::Feature::Agents, cx),
-                |menu| {
-                    menu.item(app_section(
-                        "Projects",
-                        reader_project_navigation::Section::Projects,
-                    ))
-                },
-            )
-            .when(
-                reader_features::enabled(reader_features::Feature::Logs, cx),
-                |menu| {
-                    menu.item(app_section(
-                        "Logs",
-                        reader_project_navigation::Section::Logs,
-                    ))
-                },
-            )
-            .when(
-                cfg!(all(unix, feature = "brain"))
-                    && reader_features::enabled(reader_features::Feature::SecondBrain, cx),
-                |menu| {
-                    #[cfg(all(unix, feature = "brain"))]
-                    let menu = menu.item(
-                        PopupMenuItem::new("Second brain…")
-                            .on_click(|_, _, cx| reader_features::open_second_brain(cx)),
-                    );
-                    menu
-                },
-            )
-            .separator()
-            .item(
-                PopupMenuItem::new("Settings…")
-                    .action(Box::new(reader_settings::OpenSettings))
-                    .on_click(move |_, _, cx| {
-                        reader_settings::show(Some(settings_reader.clone()), cx);
-                    }),
-            )
-            .when(mode_label.is_some(), |menu| {
-                menu.menu(
-                    "Project service storage…",
-                    Box::new(reader_service_storage::OpenServiceStorage),
-                )
+    let appearance = |label: &'static str, mode: Option<ThemeMode>| {
+        let vault = vault.to_owned();
+        Row::from(
+            Command::new(label, move |window, cx| {
+                set_appearance(mode, Some(&vault), window, cx)
             })
-            .map(|menu| {
-                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-                let menu = menu.item(reader_settings::share_sync_menu_item(
-                    settings_reader_for_sync.clone(),
-                ));
-                menu
-            })
-            .menu("Keyboard shortcuts", Box::new(ToggleShortcutSheet))
-            .menu("Maximize note", Box::new(MaximizeNote))
-            .when(cfg!(any(unix, windows)) && mode_label.is_some(), |menu| {
-                menu.separator()
-                    .menu("New note…", Box::new(NewNote))
-                    .menu("New untitled file", Box::new(NewUntitled))
-                    .menu(
-                        reader_untitled::types::NEW_LABEL,
-                        Box::new(reader_untitled::types::NewDraftOfType),
-                    )
-                    .menu("New Folder", Box::new(NewFolder))
-                    .menu("New note from template…", Box::new(NewFromTemplate))
-                    .menu("Today's note", Box::new(OpenDailyNote))
-                    .item(reader_capture::menu_item(reader.clone(), vault.clone(), cx))
-                    .menu("Recover notes…", Box::new(RecoverUnsavedNotes))
-                    .menu("Recover link moves…", Box::new(RecoverLinkMoves))
-            })
-            .separator()
-            .menu("Recent (all vaults)…", Box::new(ShowRecentFiles))
-            .menu("Open file…", Box::new(reader_open::OpenFile))
-            .menu("Open folder…", Box::new(reader_open::OpenFolder))
-            .when_some(mode_label, |menu, label| {
-                menu.menu(label, Box::new(SwitchWindowMode))
-            })
-            .menu("New Window", Box::new(reader_open::NewWindow))
-            .separator()
-            .item(
-                PopupMenuItem::new(HIDDEN_FILES_MENU)
-                    .checked(show_hidden)
-                    .action(Box::new(ToggleHiddenFiles))
-                    .on_click(move |_, _, cx| {
-                        let _ = reader.update(cx, |this, cx| this.toggle_hidden_files(cx));
-                    }),
-            )
-            .item(
-                PopupMenuItem::new("Wrap long lines")
-                    .checked(reader_ui_state::code_soft_wrap(cx))
-                    .action(Box::new(ToggleSoftWrap))
-                    .on_click(move |_, window, cx| {
-                        let _ = wrap_reader
-                            .update(cx, |this, cx| this.toggle_code_soft_wrap(window, cx));
-                    }),
-            )
-            .separator()
-            .menu("Collapse all folders", Box::new(CollapseFolders))
-            .separator()
-            .label("Appearance")
-            .item(appearance("System", None))
-            .item(appearance("Light", Some(ThemeMode::Light)))
-            .item(appearance("Dark", Some(ThemeMode::Dark)))
-            .map(desktop_app_menu::append)
+            .full(format!("Appearance: {label}"))
+            .words("theme mode")
+            .checked(current == mode),
+        )
+    };
+    let hidden_reader = reader.clone();
+    let wrap_reader = reader.clone();
+    let view = vec![
+        Command::action("Maximize note", MaximizeNote)
+            .words("full screen")
+            .into(),
+        Command::action("Collapse all folders", CollapseFolders)
+            .words("tree sidebar")
+            .into(),
+        Command::new(HIDDEN_FILES_MENU, move |_, cx| {
+            let _ = hidden_reader.update(cx, |this, cx| this.toggle_hidden_files(cx));
         })
+        .words("dotfiles tree")
+        .key_of(ToggleHiddenFiles)
+        .checked(show_hidden)
+        .into(),
+        Command::new("Wrap long lines", move |window, cx| {
+            let _ = wrap_reader.update(cx, |this, cx| this.toggle_code_soft_wrap(window, cx));
+        })
+        .words("soft code")
+        .key_of(ToggleSoftWrap)
+        .checked(reader_ui_state::code_soft_wrap(cx))
+        .into(),
+        Row::Separator,
+        Row::Note("Appearance".into()),
+        appearance("System", None),
+        appearance("Light", Some(ThemeMode::Light)),
+        appearance("Dark", Some(ThemeMode::Dark)),
+    ];
+
+    let mut recover: Vec<Row> = Vec::new();
+    if in_vault {
+        recover.extend([
+            Command::action("Notes…", RecoverUnsavedNotes)
+                .full("Recover notes…")
+                .words("unsaved lost restore")
+                .into(),
+            Command::action("Link moves…", RecoverLinkMoves)
+                .full("Recover link moves…")
+                .words("restore rename")
+                .into(),
+        ]);
+    }
+    if mode_label.is_some() {
+        recover.push(
+            Command::action(
+                "Project service storage…",
+                reader_service_storage::OpenServiceStorage,
+            )
+            .words("space disk clean")
+            .into(),
+        );
+    }
+
+    let group = |label, icon: Icon, rows| Row::Group {
+        label,
+        icon: Box::new(icon),
+        rows,
+    };
+    let mut rows = vec![
+        group("New", Icon::new(IconName::Plus), new),
+        group("Open", Icon::new(IconName::FolderOpen), open),
+        group(
+            "Go to",
+            Icon::default().path(brand::READER_OPEN_ICON),
+            go_to,
+        ),
+        group("View", Icon::new(IconName::Eye), view),
+    ];
+    if !recover.is_empty() {
+        rows.push(group("Recover", Icon::new(IconName::Undo2), recover));
+    }
+    rows.push(Row::Separator);
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    {
+        let reader = reader.clone();
+        rows.push(
+            Command::new(reader_settings::SHARE_SYNC_LABEL, move |_, cx| {
+                reader_settings::share_sync(reader.clone(), cx)
+            })
+            .words("sync pair device")
+            .into(),
+        );
+    }
+    let settings_reader = reader.clone();
+    rows.extend([
+        Command::action("Keyboard shortcuts", ToggleShortcutSheet)
+            .words("keys hotkeys")
+            .into(),
+        Command::new("Settings…", move |_, cx| {
+            reader_settings::show(Some(settings_reader.clone()), cx)
+        })
+        .words("preferences options")
+        .key_of(reader_settings::OpenSettings)
+        .into(),
+        Row::Separator,
+    ]);
+    desktop_app_menu::append(&mut rows);
+    rows
 }
 
 impl Reader {
@@ -433,8 +505,7 @@ impl Reader {
 
     pub(super) fn render_main(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.pane.typed_navigation.active.set(false);
-        self.pane.query_navigation.active.borrow_mut().take();
-        self.pane.query_navigation.pending.set(false);
+        self.pane.query_navigation.begin_frame();
         if let Some(preview) = self.render_tree_quick_look() {
             return preview;
         }

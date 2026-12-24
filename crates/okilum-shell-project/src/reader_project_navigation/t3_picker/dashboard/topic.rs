@@ -74,6 +74,30 @@ pub(super) fn topic_row<H: Host>(
 /// same rule as Grove's «Нужно от меня», [`view::is_actionable_for_user`]);
 /// blocking topics first.
 pub(super) fn waiting_rows<H: Host>(fold: &Fold, cx: &mut Context<H>) -> Vec<AnyElement> {
+    unreadable_row::<H>(fold, cx)
+        .map(IntoElement::into_any_element)
+        .into_iter()
+        .chain(waiting_topic_rows::<H>(fold, cx))
+        .collect()
+}
+
+/// The visible «unreadable item» line (#4146): log lines the reader could
+/// not use are counted and the first is named, never dropped silently.
+pub(super) fn unreadable_row<H: Host>(fold: &Fold, cx: &mut Context<H>) -> Option<gpui::Div> {
+    let summary = view::unreadable_summary(fold)?;
+    let palette = okilum_shell_kit::brand::palette(cx);
+    Some(
+        div()
+            .w_full()
+            .min_w_0()
+            .py(px(2.))
+            .text_size(px(12.))
+            .text_color(palette.warning)
+            .child(summary),
+    )
+}
+
+fn waiting_topic_rows<H: Host>(fold: &Fold, cx: &mut Context<H>) -> Vec<AnyElement> {
     view::actionable_waiting_topics(fold)
         .into_iter()
         .enumerate()
@@ -110,22 +134,40 @@ pub(super) fn done_rows<H: Host>(fold: &Fold, cx: &mut Context<H>) -> Vec<AnyEle
         .into_iter()
         .enumerate()
         .map(|(index, row)| {
-            let meta = format!(
-                "{} · {} {} · {}",
-                view::topic_title(row.topic),
-                row.results,
-                if row.results == 1 {
-                    "result"
-                } else {
-                    "results"
-                },
-                when(&row.latest.item.at)
-            );
+            // A question closed without an answer is flagged, not counted as
+            // a result (#4147).
+            let unanswered = row.unanswered.last().copied();
+            let mut meta = vec![view::topic_title(row.topic).to_owned()];
+            if row.results > 0 {
+                meta.push(format!(
+                    "{} {}",
+                    row.results,
+                    if row.results == 1 {
+                        "result"
+                    } else {
+                        "results"
+                    }
+                ));
+            }
+            if !row.unanswered.is_empty() {
+                meta.push(format!("{} closed without an answer", row.unanswered.len()));
+            }
+            meta.push(when(&row.latest.item.at));
+            let (tag, title) = match unanswered {
+                Some(item) => (
+                    pill::<H>("closed unanswered", Tone::Warning, cx),
+                    item.item.title.clone(),
+                ),
+                None => (
+                    pill::<H>("result", Tone::Success, cx),
+                    row.latest.item.title.clone(),
+                ),
+            };
             topic_row::<H>(
                 format!("t3-topic-done-{index}"),
-                pill::<H>("result", Tone::Success, cx),
-                row.latest.item.title.clone(),
-                meta,
+                tag,
+                title,
+                meta.join(" · "),
                 &row.topic.id,
                 cx,
             )
@@ -645,6 +687,14 @@ fn item_block<H: Host>(
                 )
             },
         )
+        .when_some(item.options_problem.as_ref(), |block, reason| {
+            block.child(
+                div()
+                    .text_sm()
+                    .text_color(palette.warning)
+                    .child(format!("Read-only: {reason}. Answer it in T3.")),
+            )
+        })
         .when_some(item.answer.as_ref(), |block, answer| {
             block.child(div().text_sm().text_color(palette.success).child(format!(
                     "Answer{}: {}",

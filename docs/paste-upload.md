@@ -1,6 +1,6 @@
 # Upload of pasted and dropped files (#1073)
 
-Settings → Editor → **Upload pasted and dropped files to pomoi.co**. Off by
+Settings → Files and images → **Upload pasted and dropped files to pomoi.co**. Off by
 default.
 
 ## Behaviour
@@ -66,7 +66,7 @@ default.
 
 - Stored in the OS credential store (Keychain, Credential Manager, Secret
   Service) under its own key, never in the vault, the settings file or logs.
-  Entered and removed in Settings → Editor; the field is never prefilled.
+  Entered and removed in Settings → Files and images; the field is never prefilled.
 - Also used by **Share note** (`note-share.md`).
 - Read lazily: on the first upload, the first pomoi image shown, or when
   Editor settings open. Launch never touches the credential store for it.

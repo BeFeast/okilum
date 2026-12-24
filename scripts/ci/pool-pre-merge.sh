@@ -63,4 +63,8 @@ pool_phase "Lint every workspace target offline" \
 # dev-dependency features (#2916).
 pool_phase "Check release binaries without test features" \
     cargo check --release --locked -p okilum-shell -p okilum-sync-controller --bin okilum --bin okilum-sync-launch
+# Every okilum-shell harness feature combination that native controls,
+# workflows and packaging build; the workspace lint enables none of them (#4145).
+pool_phase "Check okilum-shell harness feature combinations" \
+    bash scripts/ci/shell-feature-combos.sh
 pool_finish

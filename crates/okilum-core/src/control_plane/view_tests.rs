@@ -136,7 +136,11 @@ fn waiting_lists_blocking_topics_and_done_today_lists_results() {
             .collect::<Vec<_>>(),
         ["apertune/issue-2", "apertune/t-apertune-manager"]
     );
-    assert!(overview_done_today(&fold, day, &chrono::Utc).is_empty());
+    // Both results were written `resolved` (rev 2): they are still today's
+    // outcomes (#4147).
+    assert!(done
+        .iter()
+        .all(|row| row.latest.item.status == Status::Resolved && row.unanswered.is_empty()));
     assert!(done_today(&fold, day.succ_opt().unwrap(), &chrono::Utc).is_empty());
     assert_eq!(
         recent_topics(&fold)
@@ -692,5 +696,131 @@ fn pult3582_project_topics_and_entries_fold_old_history_into_earlier() {
     assert_eq!(
         corrections,
         ["01M90DWJ0000000000000000D3", "01M90DWJ0000000000000000D2"]
+    );
+}
+
+/// #4147: the overseer writes outcomes already `resolved`, and some
+/// questions are closed `resolved` without an answer.
+#[test]
+fn done4147_lists_resolved_results_and_flags_questions_closed_unanswered() {
+    let line = |id: &str, kind: &str, status: &str, at: &str, answer: serde_json::Value| {
+        serde_json::json!({
+            "schema": ITEMS_SCHEMA, "id": id, "rev": 1, "at": at, "project": "ok-player",
+            "topic": {"id": "ok-player/t-manager", "title": "OK Player manager"},
+            "kind": kind, "status": status, "blocking": false, "title": format!("{kind} {id}"),
+            "answer": answer,
+        })
+        .to_string()
+    };
+    let none = serde_json::Value::Null;
+    let answered = serde_json::json!({"text": "Yes", "via": "assistant"});
+    let lines = [
+        line(
+            "01MAC0ZQTCHMXXC3WNEVJWZ4M1",
+            "result",
+            "resolved",
+            "2026-12-21T09:00:00Z",
+            none.clone(),
+        ),
+        line(
+            "01MAC0ZQTCHMXXC3WNEVJWZ4M2",
+            "result",
+            "open",
+            "2026-12-21T09:10:00Z",
+            none.clone(),
+        ),
+        line(
+            "01MAC0ZQTCHMXXC3WNEVJWZ4M3",
+            "question",
+            "resolved",
+            "2026-12-21T09:20:00Z",
+            none.clone(),
+        ),
+        line(
+            "01MAC0ZQTCHMXXC3WNEVJWZ4M4",
+            "decision",
+            "resolved",
+            "2026-12-21T09:30:00Z",
+            none.clone(),
+        ),
+        // Settled properly: an answered question, a resolved question with
+        // its answer, a withdrawn result, a resolved result of yesterday.
+        line(
+            "01MAC0ZQTCHMXXC3WNEVJWZ4M5",
+            "question",
+            "answered",
+            "2026-12-21T09:40:00Z",
+            answered.clone(),
+        ),
+        line(
+            "01MAC0ZQTCHMXXC3WNEVJWZ4M6",
+            "question",
+            "resolved",
+            "2026-12-21T09:50:00Z",
+            answered,
+        ),
+        line(
+            "01MAC0ZQTCHMXXC3WNEVJWZ4M7",
+            "result",
+            "withdrawn",
+            "2026-12-21T10:00:00Z",
+            none.clone(),
+        ),
+        line(
+            "01MAC0ZQTCHMXXC3WNEVJWZ4M8",
+            "result",
+            "resolved",
+            "2026-12-20T10:00:00Z",
+            none,
+        ),
+    ]
+    .join("\n");
+    let fold = fold_logs([(
+        "state/dev/ok-player/ops/items/2026-12.jsonl",
+        lines.as_bytes(),
+    )]);
+    assert!(fold.problems.is_empty(), "{:?}", fold.problems);
+    let day = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+    let done = done_today(&fold, day, &chrono::Utc);
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].results, 2);
+    assert_eq!(
+        done[0]
+            .unanswered
+            .iter()
+            .map(|item| item.item.id.as_str())
+            .collect::<Vec<_>>(),
+        ["01MAC0ZQTCHMXXC3WNEVJWZ4M3", "01MAC0ZQTCHMXXC3WNEVJWZ4M4"]
+    );
+    assert_eq!(done[0].latest.item.id, "01MAC0ZQTCHMXXC3WNEVJWZ4M4");
+    // The status stays as written: nothing is reopened into «Нужно от меня».
+    assert!(actionable_waiting_topics(&fold).is_empty());
+}
+
+/// #4146: the real keyless #107 question reaches «Нужно от меня».
+#[test]
+fn waiting4146_shows_the_urgent_question_whose_options_have_no_key() {
+    let own = include_str!("../../tests/fixtures/control-plane/malformed-options-own.jsonl");
+    let fold = fold_logs([(
+        "state/dev/launchbay/ops/items/2026-12.jsonl",
+        own.as_bytes(),
+    )]);
+    let rows = actionable_waiting_topics(&fold);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].latest.item.id, "01MA90ZG4SW4PWWDPY9AKSKY0K");
+    assert_eq!(rows[0].blocking, 1);
+    assert_eq!(unreadable_summary(&fold), None);
+    let bad = format!("{own}not json\n");
+    let fold = fold_logs([(
+        "state/dev/launchbay/ops/items/2026-12.jsonl",
+        bad.as_bytes(),
+    )]);
+    assert_eq!(actionable_waiting_topics(&fold).len(), 1);
+    assert_eq!(
+        unreadable_summary(&fold).as_deref(),
+        Some(
+            "Журнал Пульта: не прочитано записей — 1. Первая: \
+             state/dev/launchbay/ops/items/2026-12.jsonl:4: expected ident at line 1 column 2"
+        )
     );
 }

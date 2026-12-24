@@ -214,6 +214,7 @@ impl Reader {
             .map(UnavailableNoteLink::message)
             .map(Into::into);
         self.pane.link_choices.clear();
+        let place = self.retained_document_position(cx);
         // A root publication clears history before replacing its old document;
         // do not attribute that old viewport to the newly published root.
         if self
@@ -225,9 +226,7 @@ impl Reader {
         {
             self.pane.navigation.places.insert(
                 (self.vault_root.clone(), self.pane.current_rel.clone()),
-                self.pane.navigation.pending_landing.unwrap_or_else(|| {
-                    self.pane.content.read(cx).list_state().logical_scroll_top()
-                }),
+                place,
             );
         }
         self.cancel_pending_landing();
@@ -239,7 +238,7 @@ impl Reader {
                 .history_positions
                 .get_mut(self.pane.navigation.history_ix)
             {
-                *position = self.pane.content.read(cx).list_state().logical_scroll_top();
+                *position = place;
             }
         }
         // Focus inside the table overlay returns to the document when a link
@@ -262,6 +261,7 @@ impl Reader {
             && self.focus_handle.is_focused(window);
         // A new state owns this document's parse/list. An old document's list
         // can never satisfy heading/Back readiness while replacement parses.
+        let staged = prepared_content.is_some();
         self.pane.content = prepared_content.unwrap_or_else(|| {
             cx.new(|cx| {
                 let state = if self.pane.use_html {
@@ -359,7 +359,9 @@ impl Reader {
             .map(okilum_core::properties::parse)
             .unwrap_or_else(|| Ok(Vec::new()));
         self.pane.typed_navigation = Default::default();
-        self.pane.query_navigation = Default::default();
+        let same =
+            self.pane.current_rel == rel && self.pane.note_canonical_source == canonical_source;
+        self.pane.query_navigation.replace_document(same);
         self.pane.note_source = source;
         self.pane.note_canonical_source = canonical_source;
         self.pane.built_in_document = built_in;
@@ -455,7 +457,7 @@ impl Reader {
             self.pane.navigation.history_ix = index;
         }
         if let Some(position) = request.restore_position {
-            self.scroll_to_position(position, cx);
+            self.land_position(position, staged, cx);
         }
         if self.shared_session.is_some() {
             self.restore_ui_state(window, cx);
@@ -560,6 +562,21 @@ impl Reader {
         );
     }
 
+    /// Land at a saved place, at once if the note is prepared. False if it lands later.
+    pub(super) fn restore_place(
+        &mut self,
+        place: reader_ui_state::Position,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let home = reader_typed_view::is_area_home(self);
+        let content = &self.pane.content;
+        if !home && content.update(cx, |s, cx| s.scroll_to_prepared_position(place.list(), cx)) {
+            return true;
+        }
+        self.land_position(place, home, cx);
+        self.pane.navigation.pending_landing.is_none()
+    }
+
     pub(super) fn clear_landing_notice(&mut self) -> bool {
         if self.link_notice.as_deref().is_some_and(|notice| {
             notice.starts_with("The document did not finish rendering at the requested position.")
@@ -579,8 +596,12 @@ impl Reader {
             self.pane.navigation.landing_generation.wrapping_add(1);
     }
 
-    pub(super) fn scroll_to_position(&mut self, position: ListOffset, cx: &mut Context<Self>) {
-        self.land_position(position, false, cx);
+    pub(super) fn scroll_to_position(
+        &mut self,
+        position: impl Into<reader_ui_state::Position>,
+        cx: &mut Context<Self>,
+    ) {
+        self.land_position(position.into(), false, cx);
     }
 
     /// Scroll to top-level block `ix` as a click on an «On this page» row
@@ -590,9 +611,9 @@ impl Reader {
     /// finishes (#4052).
     pub(super) fn jump_to_block(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.land_position(
-            ListOffset {
-                item_ix: ix,
-                offset_in_item: px(0.),
+            reader_ui_state::Position {
+                item: ix,
+                ..Default::default()
             },
             true,
             cx,
@@ -603,7 +624,12 @@ impl Reader {
     /// document is prepared. `now` tries that before the first poll: the
     /// poll runs on a 50 ms timer, independent of painting, so without it a
     /// ready document kept showing the old place for one or more frames.
-    fn land_position(&mut self, position: ListOffset, now: bool, cx: &mut Context<Self>) {
+    fn land_position(
+        &mut self,
+        position: reader_ui_state::Position,
+        now: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_pending_landing();
         self.pane.navigation.pending_landing = Some(position);
         let landing = self.pane.navigation.landing_generation;
@@ -635,7 +661,7 @@ impl Reader {
         landing: u64,
         ticket: reader_pane::Ticket,
         content: gpui::EntityId,
-        position: ListOffset,
+        place: reader_ui_state::Position,
         cx: &mut Context<Self>,
     ) -> bool {
         // Started for another pane: leave this one's landing alone.
@@ -651,7 +677,7 @@ impl Reader {
         }
         if self.pane.typed_navigation.active.get() {
             self.pane.navigation.pending_landing = None;
-            if let Err(reason) = reader_typed_view::land(self, position.item_ix) {
+            if let Err(reason) = reader_typed_view::land(self, place.item) {
                 self.link_notice = Some(reason.into());
             }
             cx.notify();
@@ -662,7 +688,7 @@ impl Reader {
         }
         let query = self.pane.query_navigation.active.borrow().clone();
         let (visible, position) = if let Some(query) = &query {
-            match query.landing(&self.pane.outline, position) {
+            match query.landing(&self.pane.outline, place) {
                 Ok(position) => (query.text.clone(), position),
                 Err(reason) => {
                     self.pane.navigation.pending_landing = None;
@@ -672,7 +698,7 @@ impl Reader {
                 }
             }
         } else {
-            (self.pane.content.clone(), position)
+            (self.pane.content.clone(), place.list())
         };
         // Parsing owns readiness. A hidden Reader (Source/Live
         // session restoration) never renders its list, so waiting
@@ -693,6 +719,9 @@ impl Reader {
                 visible.update(cx, |s, cx| {
                     s.scroll_to_prepared_position(position, cx);
                 });
+                if reader_typed_view::is_area_home(self) {
+                    self.pane.query_navigation.landed(place, &visible, cx);
+                }
                 self.pane.navigation.pending_landing = None;
                 let flash = self.pane.navigation.flash_pending.take();
                 if query.is_some() {
@@ -759,7 +788,7 @@ impl Reader {
             return;
         }
         self.pane.navigation.history_positions[self.pane.navigation.history_ix] =
-            self.pane.content.read(cx).list_state().logical_scroll_top();
+            self.retained_document_position(cx);
         let rel = self.pane.navigation.history[target as usize].clone();
         self.pane.navigation.history_nav = Some(target as usize);
         self.open_note(&rel, None, window, cx);

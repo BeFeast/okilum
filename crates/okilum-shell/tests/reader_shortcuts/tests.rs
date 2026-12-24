@@ -151,7 +151,13 @@ fn linux_paste_variants_own_their_chords(cx: &mut TestAppContext) {
 #[gpui::test]
 fn every_bound_reader_action_is_listed(cx: &mut TestAppContext) {
     // Bound only in the separate settings window, which has no sheet.
-    const NOT_IN_READER: [&str; 1] = ["okilum_settings::CloseSettings"];
+    const NOT_IN_READER: [&str; 5] = [
+        "okilum_settings::CloseSettings",
+        "okilum_settings::FindSetting",
+        "okilum_settings::NextFoundSetting",
+        "okilum_settings::PreviousFoundSetting",
+        "okilum_settings::LeaveSettingsSearch",
+    ];
     let keymap = reader_keymap(cx);
     assert!(
         keymap.bindings().len() > 40,

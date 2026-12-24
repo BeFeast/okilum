@@ -309,721 +309,151 @@ impl TableGrid {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ::core::prelude::v1::test;
-
-    const SOURCE: &str = "Before\n\n| Имя | 值 |\n|:--|--:|\n| old | 😀 |\n| next | 東京 |\n\nUntouched\n\n| keep | this |\n|--|--|\n| byte | exact |\n";
-
-    fn open(
-        cx: &mut TestAppContext,
-        grid_mode: bool,
-    ) -> (
-        Entity<Reader>,
-        Entity<EditorState>,
-        Entity<TableGrid>,
-        &mut VisualTestContext,
-        tempfile::TempDir,
-    ) {
-        cx.update(|cx| {
-            crate::test_init(cx);
-            crate::bind_keys(cx);
-        });
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().join("vault");
-        std::fs::create_dir(&root).unwrap();
-        std::fs::write(root.join("note.md"), SOURCE).unwrap();
-        let mut reader = None;
-        let (_, visual) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| {
-                Reader::new(
-                    Opts {
-                        vault: Some(root.clone()),
-                        open_path: Some(root.join("note.md")),
-                        index_dir: Some(directory.path().join("index")),
-                        session_directory: Some(directory.path().join("state")),
-                        ..Default::default()
-                    },
-                    window,
-                    cx,
-                )
-            });
-            reader = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let reader = reader.unwrap();
-        visual.run_until_parked();
-        reader.update_in(visual, |reader, window, cx| {
-            reader.toggle_source(window, cx);
-            reader.set_live_preview(true, window, cx);
-        });
-        visual.run_until_parked();
-        let (input, grid) = reader.read_with(visual, |reader, _| {
-            let editing = reader.pane.editing.as_ref().unwrap();
-            (editing.input.clone(), editing.table_grid.clone())
-        });
-        if grid_mode {
-            // Both fixture tables have the same row/column debug selectors.
-            // Bind the first table's exact current revision explicitly; the
-            // existing grid click regression covers the native entry route.
-            let range = SOURCE.find("| Имя").unwrap()..SOURCE.find("\n\nUntouched").unwrap();
-            let stamp = input.read_with(visual, |state, _| state.source_stamp());
-            grid.update_in(visual, |grid, window, cx| {
-                assert!(grid.open_cell(range.clone(), stamp, &SOURCE[range], 1, 0, window, cx));
-            });
-        } else {
-            let at = SOURCE.find("old").unwrap();
-            input.update(visual, |state, cx| state.set_selected_range(at..at + 3, cx));
-        }
-        visual.run_until_parked();
-        if grid_mode {
-            assert!(
-                visual.debug_bounds("editable-table-grid").is_some(),
-                "positive control: persistent grid mounted"
-            );
-        }
-        (reader, input, grid, visual, directory)
+#[cfg(all(feature = "reader-test-support", not(test)))]
+impl Reader {
+    pub(crate) fn tables_idle_table_range(
+        text: &str,
+        touched: Range<usize>,
+    ) -> Option<Range<usize>> {
+        table_range(text, touched)
     }
 
-    fn wait(visual: &mut VisualTestContext, millis: u64) {
-        visual
-            .executor()
-            .advance_clock(std::time::Duration::from_millis(millis));
-        visual.run_until_parked();
+    pub(crate) fn tables_idle_delete_row_action() -> Box<dyn gpui::Action> {
+        Box::new(TableDeleteRow)
     }
 
-    fn value(input: &Entity<EditorState>, visual: &mut VisualTestContext) -> String {
-        input.read_with(visual, |state, _| state.value().to_string())
+    pub(crate) fn tables_idle_input(&self) -> Entity<gpui_component::input::EditorState> {
+        self.pane.editing.as_ref().unwrap().input.clone()
     }
 
-    fn exercise_idle(cx: &mut TestAppContext, grid_mode: bool) {
-        let (reader, input, grid, visual, directory) = open(cx, grid_mode);
-        wait(visual, 900);
-        assert_eq!(
-            value(&input, visual),
-            SOURCE,
-            "opening or focusing never formats untouched source"
-        );
-        if grid_mode {
-            visual.simulate_input("Привет😀");
-        } else {
-            // One committed replacement supplies one prior source Undo entry;
-            // the grid path above exercises grouping across real keystrokes.
-            input.update_in(visual, |state, window, cx| {
-                state.replace_text_in_range(None, "Привет😀", window, cx);
-            });
-        }
-        visual.run_until_parked();
-        let typed = SOURCE.replace("old", "Привет😀");
-        assert_eq!(
-            value(&input, visual),
-            typed,
-            "positive control: edit reached canonical source"
-        );
-        let cell = if grid_mode {
-            Some(grid.read_with(visual, |grid, _| grid.cells[1][0].clone()))
-        } else {
-            None
-        };
-        let selected = cell
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn tables_idle_open_cell(
+        reader: &Entity<Self>,
+        range: Range<usize>,
+        stamp: okilum_shell_editor::projection::SourceStamp,
+        source: &str,
+        row: usize,
+        col: usize,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let grid = reader
+            .read(cx)
+            .pane
+            .editing
             .as_ref()
-            .map(|cell| cell.read_with(visual, |cell, _| cell.selected_range()));
-        wait(visual, 600);
-        assert_eq!(value(&input, visual), typed, "before the deadline");
-        wait(visual, 200);
-        let formatted = value(&input, visual);
-        assert_ne!(formatted, typed, "positive control: idle formatter fired");
-        let untouched = &SOURCE[SOURCE.find("\n\nUntouched").unwrap()..];
-        assert!(formatted.ends_with(untouched));
-        assert!(
-            formatted.contains("| :------- | ---: |"),
-            "display-width delimiter: {formatted}"
-        );
-        if let Some(cell) = cell {
-            assert!(
-                visual.debug_bounds("editable-table-grid").is_some(),
-                "formatting keeps the editable grid painted"
-            );
-            assert_eq!(
-                grid.read_with(visual, |grid, _| grid.cells[1][0].clone()),
-                cell
-            );
-            assert_eq!(
-                cell.read_with(visual, |cell, _| cell.selected_range()),
-                selected.unwrap()
-            );
-            visual.update(|window, cx| assert!(cell.read(cx).focus_handle(cx).is_focused(window)));
-        } else {
-            let caret = input.read_with(visual, |state, _| state.selected_range());
-            assert!(caret.is_empty());
-            assert!(formatted[..caret.start].ends_with("Привет😀"));
-        }
-        reader.update(visual, |reader, cx| assert!(reader.save_source(cx)));
-        assert_eq!(
-            std::fs::read_to_string(directory.path().join("vault/note.md")).unwrap(),
-            formatted,
-            "safe save writes the canonical formatted draft"
-        );
-        visual.dispatch_action(Undo);
-        visual.run_until_parked();
-        assert_eq!(
-            value(&input, visual),
-            typed,
-            "formatting is exactly one Undo step"
-        );
-        wait(visual, 900);
-        assert_eq!(
-            value(&input, visual),
-            typed,
-            "Undo does not rearm formatting"
-        );
-        visual.dispatch_action(Redo);
-        visual.run_until_parked();
-        assert_eq!(value(&input, visual), formatted);
-        visual.dispatch_action(Undo);
-        visual.run_until_parked();
-        visual.dispatch_action(Undo);
-        visual.run_until_parked();
-        assert_eq!(
-            value(&input, visual),
-            SOURCE,
-            "typing keeps its own Undo group"
-        );
+            .unwrap()
+            .table_grid
+            .clone();
+        grid.update(cx, |grid, cx| {
+            grid.open_cell(range, stamp, source, row, col, window, cx)
+        })
     }
 
-    #[gpui::test]
-    fn live_grid_idle_format_preserves_native_caret_and_source_undo(cx: &mut TestAppContext) {
-        exercise_idle(cx, true);
+    pub(crate) fn tables_idle_grid_cell(
+        &self,
+        row: usize,
+        col: usize,
+        cx: &App,
+    ) -> Entity<gpui_component::input::TextareaState> {
+        self.pane
+            .editing
+            .as_ref()
+            .unwrap()
+            .table_grid
+            .read(cx)
+            .cells[row][col]
+            .clone()
     }
 
-    #[gpui::test]
-    fn live_source_idle_format_preserves_cell_caret_and_source_undo(cx: &mut TestAppContext) {
-        exercise_idle(cx, false);
+    pub(crate) fn tables_idle_grid_cells_len(&self, cx: &App) -> usize {
+        self.pane
+            .editing
+            .as_ref()
+            .unwrap()
+            .table_grid
+            .read(cx)
+            .cells
+            .len()
     }
 
-    #[gpui::test]
-    fn a_new_buffer_edit_cancels_the_old_format_and_stale_revisions_are_refused(
-        cx: &mut TestAppContext,
+    pub(crate) fn tables_idle_grid_selected(&self, cx: &App) -> (usize, usize) {
+        self.pane
+            .editing
+            .as_ref()
+            .unwrap()
+            .table_grid
+            .read(cx)
+            .selected
+    }
+
+    pub(crate) fn tables_idle_grid_focus_cell(
+        reader: &Entity<Self>,
+        row: usize,
+        col: usize,
+        window: &mut Window,
+        cx: &mut App,
     ) {
-        let (_reader, input, grid, visual, _directory) = open(cx, false);
-        visual.simulate_input("Привет😀");
-        visual.run_until_parked();
-        let typed = value(&input, visual);
-        let stale = input.read_with(visual, |state, _| state.source_stamp());
-        let range = table_range(
-            &typed,
-            typed.find("Привет").unwrap()..typed.find("Привет").unwrap(),
-        )
-        .unwrap();
-        wait(visual, 500);
-        // A real edit outside any table cancels the pending table format.
-        input.update(visual, |state, cx| state.set_selected_range(0..0, cx));
-        visual.simulate_input("changed ");
-        visual.run_until_parked();
-        wait(visual, 900);
-        let changed = format!("changed {typed}");
-        assert_eq!(value(&input, visual), changed);
-        grid.update_in(visual, |grid, window, cx| {
-            grid.format_idle(stale, &typed, range, window, cx)
-        });
-        assert_eq!(value(&input, visual), changed, "stale worker refused");
-        let at = changed.find("Привет").unwrap();
-        input.update(visual, |state, cx| state.set_selected_range(at..at, cx));
-        visual.simulate_input("x");
-        visual.run_until_parked();
-        let typed = value(&input, visual);
-        wait(visual, 800);
-        assert_ne!(
-            value(&input, visual),
-            typed,
-            "positive control: a new table edit arms a current format"
-        );
+        let grid = reader
+            .read(cx)
+            .pane
+            .editing
+            .as_ref()
+            .unwrap()
+            .table_grid
+            .clone();
+        grid.update(cx, |grid, cx| grid.focus_cell(row, col, window, cx));
     }
 
-    #[gpui::test]
-    fn an_edit_and_undo_to_identical_bytes_still_cancels_the_idle_revision(
-        cx: &mut TestAppContext,
+    pub(crate) fn tables_idle_grid_format_idle(
+        reader: &Entity<Self>,
+        stamp: okilum_shell_editor::projection::SourceStamp,
+        text: &str,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut App,
     ) {
-        let (_reader, input, grid, visual, _directory) = open(cx, false);
-        visual.simulate_input("Привет😀");
-        visual.run_until_parked();
-        let typed = value(&input, visual);
-        let stale = input.read_with(visual, |state, _| state.source_stamp());
-        let at = typed.find("Привет").unwrap();
-        let range = table_range(&typed, at..at).unwrap();
-        wait(visual, 100);
-        input.update(visual, |state, cx| state.set_selected_range(0..0, cx));
-        visual.simulate_input("x");
-        visual.run_until_parked();
-        visual.dispatch_action(Undo);
-        visual.run_until_parked();
-        assert_eq!(
-            value(&input, visual),
-            typed,
-            "positive control: Undo restored exactly the old bytes"
-        );
-        assert_ne!(
-            input.read_with(visual, |state, _| state.source_stamp()),
-            stale
-        );
-        grid.update_in(visual, |grid, window, cx| {
-            grid.format_idle(stale, &typed, range, window, cx)
+        let grid = reader
+            .read(cx)
+            .pane
+            .editing
+            .as_ref()
+            .unwrap()
+            .table_grid
+            .clone();
+        grid.update(cx, |grid, cx| {
+            grid.format_idle(stamp, text, range, window, cx)
         });
-        wait(visual, 900);
-        assert_eq!(
-            value(&input, visual),
-            typed,
-            "old revision never formats an ABA buffer"
-        );
-        input.update(visual, |state, cx| state.set_selected_range(at..at, cx));
-        visual.simulate_input("y");
-        visual.run_until_parked();
-        let current = value(&input, visual);
-        wait(visual, 800);
-        assert_ne!(
-            value(&input, visual),
-            current,
-            "positive control: current revision formats"
-        );
     }
 
-    #[gpui::test]
-    fn grid_row_keys_skip_header_move_rows_append_and_undo(cx: &mut TestAppContext) {
-        let (_reader, input, grid, visual, _directory) = open(cx, true);
-        visual.simulate_keystrokes("alt-down");
-        visual.run_until_parked();
-        let moved = value(&input, visual);
-        assert!(
-            moved.find("next").unwrap() < moved.find("old").unwrap(),
-            "positive control: Alt+Down moved data row"
-        );
-        visual.simulate_keystrokes("alt-up");
-        visual.run_until_parked();
-        assert_eq!(value(&input, visual), SOURCE, "Alt+Up restores the row");
-        visual.simulate_keystrokes("alt-up");
-        visual.run_until_parked();
-        assert_eq!(value(&input, visual), SOURCE, "header is never moved");
-        visual.simulate_keystrokes("secondary-enter");
-        visual.run_until_parked();
-        assert_eq!(
-            grid.read_with(visual, |grid, _| grid.cells.len()),
-            4,
-            "Cmd/Ctrl+Enter inserts row"
-        );
-        visual.dispatch_action(Undo);
-        visual.run_until_parked();
-        assert_eq!(value(&input, visual), SOURCE);
-        grid.update_in(visual, |grid, window, cx| {
-            grid.focus_cell(0, 1, window, cx);
-        });
-        visual.simulate_keystrokes("tab");
-        visual.run_until_parked();
-        assert_eq!(
-            grid.read_with(visual, |grid, _| grid.selected),
-            (1, 0),
-            "Tab skips delimiter"
-        );
-        visual.simulate_keystrokes("shift-tab");
-        visual.run_until_parked();
-        assert_eq!(grid.read_with(visual, |grid, _| grid.selected), (0, 1));
-        grid.update_in(visual, |grid, window, cx| {
-            grid.focus_cell(2, 1, window, cx);
-        });
-        visual.simulate_keystrokes("tab");
-        visual.run_until_parked();
-        assert_eq!(
-            grid.read_with(visual, |grid, _| grid.cells.len()),
-            4,
-            "final Tab appends"
-        );
-        assert_eq!(grid.read_with(visual, |grid, _| grid.selected), (3, 0));
-        visual.dispatch_action(Undo);
-        visual.run_until_parked();
-        assert_eq!(value(&input, visual), SOURCE);
+    pub(crate) fn tables_idle_grid_active_range_start(&self, cx: &App) -> Option<usize> {
+        self.pane
+            .editing
+            .as_ref()
+            .unwrap()
+            .table_grid
+            .read(cx)
+            .active_range(cx)
+            .map(|r| r.start)
     }
 
-    #[gpui::test]
-    fn raw_table_row_keys_and_final_tab_use_the_source_history(cx: &mut TestAppContext) {
-        let (_reader, input, _grid, visual, _directory) = open(cx, false);
-        visual.simulate_keystrokes("alt-down");
-        visual.run_until_parked();
-        let moved = value(&input, visual);
-        assert!(
-            moved.find("next").unwrap() < moved.find("old").unwrap(),
-            "positive control: source row key fired"
-        );
-        visual.simulate_keystrokes("alt-up");
-        visual.run_until_parked();
-        assert_eq!(value(&input, visual), SOURCE);
-        visual.simulate_keystrokes("secondary-enter");
-        visual.run_until_parked();
-        assert_eq!(
-            value(&input, visual).lines().count(),
-            SOURCE.lines().count() + 1
-        );
-        visual.dispatch_action(Undo);
-        visual.run_until_parked();
-        assert_eq!(value(&input, visual), SOURCE);
-        let end = SOURCE.find("東京").unwrap() + "東京".len();
-        input.update(visual, |state, cx| state.set_selected_range(end..end, cx));
-        visual.simulate_keystrokes("tab");
-        visual.run_until_parked();
-        assert_eq!(
-            value(&input, visual).lines().count(),
-            SOURCE.lines().count() + 1
-        );
-        visual.dispatch_action(Undo);
-        visual.run_until_parked();
-        assert_eq!(value(&input, visual), SOURCE);
-    }
-
-    #[gpui::test]
-    fn grid_preedit_blocks_idle_format_and_row_keys_until_commit(cx: &mut TestAppContext) {
-        let (_reader, input, grid, visual, _directory) = open(cx, true);
-        visual.simulate_input("Привет");
-        visual.run_until_parked();
-        let typed = value(&input, visual);
-        let cell = grid.read_with(visual, |grid, _| grid.cells[1][0].clone());
-        cell.update_in(visual, |state, window, cx| {
-            state.replace_and_mark_text_in_range(None, "に", None, window, cx)
-        });
-        visual.run_until_parked();
-        visual.simulate_keystrokes("alt-down");
-        visual.run_until_parked();
-        wait(visual, 900);
-        assert_eq!(
-            value(&input, visual),
-            typed,
-            "preedit neither formats nor moves a row"
-        );
-        cell.update_in(visual, |state, window, cx| {
-            let marked = state.marked_text_range(window, cx);
-            assert!(marked.is_some(), "positive control: native preedit exists");
-            state.replace_text_in_range(marked, "日", window, cx);
-        });
-        visual.run_until_parked();
-        let committed = value(&input, visual);
-        assert_ne!(
-            committed, typed,
-            "positive control: committed text reaches source"
-        );
-        wait(visual, 800);
-        assert_ne!(
-            value(&input, visual),
-            committed,
-            "committed text rearms idle format"
-        );
-        visual.simulate_keystrokes("alt-down");
-        visual.run_until_parked();
-        let moved = value(&input, visual);
-        assert!(moved.find("next").unwrap() < moved.find("Привет").unwrap());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[gpui::test]
-    fn grid_context_menu_row_column_alignment_actions_round_trip_through_undo(
-        cx: &mut TestAppContext,
+    pub(crate) fn tables_idle_focus_live_host(
+        reader: &Entity<Self>,
+        window: &mut Window,
+        cx: &mut App,
     ) {
-        let (_reader, input, grid, visual, _directory) = open(cx, true);
-        for index in 1..=8 {
-            let cell = grid.read_with(visual, |grid, _| grid.cells[1][0].clone());
-            let at = cell.read_with(visual, |cell, _| cell.input_bounds().center());
-            visual.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
-            visual.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
-            visual.run_until_parked();
-            assert!(
-                visual.debug_bounds("editable-table-grid").is_some(),
-                "right-click keeps the cell editor mounted"
-            );
-            visual.simulate_keystrokes("up");
-            visual.run_until_parked();
-            visual.simulate_keystrokes("right");
-            visual.run_until_parked();
-            for _ in 0..index {
-                visual.simulate_keystrokes("down");
-                visual.run_until_parked();
-            }
-            visual.simulate_keystrokes("enter");
-            visual.run_until_parked();
-            let changed = value(&input, visual);
-            match index {
-                1 => assert_eq!(changed.lines().count(), SOURCE.lines().count() + 1),
-                2 => {
-                    assert_eq!(changed.lines().count(), SOURCE.lines().count() - 1);
-                    assert!(!changed.contains("old"));
-                }
-                3 => assert!(changed.contains("| Имя | | 值 |")),
-                4 => {
-                    assert!(!changed.contains("Имя"));
-                    assert!(changed.contains("😀") && changed.contains("東京"));
-                }
-                6 => assert!(changed.contains("|:--:|--:|")),
-                7 => assert!(changed.contains("|--:|--:|")),
-                8 => assert!(changed.contains("| :--- | ---: |")),
-                _ => {}
-            }
-            // Left alignment is already authored in SOURCE, so it is a no-op.
-            if index != 5 {
-                assert_ne!(
-                    changed, SOURCE,
-                    "positive control: native Table action {index} fired"
-                );
-                visual.dispatch_action(Undo);
-                visual.run_until_parked();
-            }
-            assert_eq!(
-                value(&input, visual),
-                SOURCE,
-                "Table action {index} uses source Undo"
-            );
-        }
+        let host = reader
+            .read(cx)
+            .pane
+            .editing
+            .as_ref()
+            .unwrap()
+            .live_host
+            .clone();
+        host.focus_handle(cx).focus(window, cx);
     }
 
-    #[gpui::test]
-    fn changing_grid_focus_keeps_the_old_table_format_and_the_new_cell_caret(
-        cx: &mut TestAppContext,
-    ) {
-        let (_reader, input, grid, visual, _directory) = open(cx, true);
-        visual.simulate_input("Привет😀");
-        visual.run_until_parked();
-        let typed = value(&input, visual);
-        let at = typed.find("| keep").unwrap();
-        let range = table_range(&typed, at..at).unwrap();
-        let stamp = input.read_with(visual, |state, _| state.source_stamp());
-        grid.update_in(visual, |grid, window, cx| {
-            assert!(grid.open_cell(range.clone(), stamp, &typed[range], 1, 1, window, cx));
-        });
-        visual.run_until_parked();
-        let cell = grid.read_with(visual, |grid, _| grid.cells[1][1].clone());
-        let caret = cell.read_with(visual, |cell, _| cell.selected_range());
-        wait(visual, 800);
-        let formatted = value(&input, visual);
-        assert_ne!(
-            formatted, typed,
-            "positive control: previous edited table formats after focus moved"
-        );
-        assert!(formatted.ends_with(&SOURCE[SOURCE.find("\n\nUntouched").unwrap()..]));
-        assert!(
-            visual.debug_bounds("editable-table-grid").is_some(),
-            "the relocated grid remains painted"
-        );
-        assert_eq!(
-            grid.read_with(visual, |grid, _| grid.cells[1][1].clone()),
-            cell
-        );
-        assert_eq!(
-            cell.read_with(visual, |cell, _| cell.selected_range()),
-            caret
-        );
-        visual.update(|window, cx| assert!(cell.read(cx).focus_handle(cx).is_focused(window)));
-        visual.dispatch_action(Undo);
-        visual.run_until_parked();
-        assert_eq!(value(&input, visual), typed);
-        assert_eq!(
-            grid.read_with(visual, |grid, cx| grid.active_range(cx).unwrap().start),
-            typed.find("| keep").unwrap()
-        );
-    }
-
-    #[gpui::test]
-    fn raw_ime_commit_identical_to_preedit_still_arms_the_formatter(cx: &mut TestAppContext) {
-        let (_reader, input, _grid, visual, _directory) = open(cx, false);
-        input.update_in(visual, |state, window, cx| {
-            state.replace_and_mark_text_in_range(None, "日", None, window, cx);
-        });
-        visual.run_until_parked();
-        let preedit = value(&input, visual);
-        assert_eq!(
-            preedit,
-            SOURCE.replace("old", "日"),
-            "positive control: real source preedit"
-        );
-        wait(visual, 900);
-        assert_eq!(value(&input, visual), preedit, "preedit is never formatted");
-        input.update_in(visual, |state, window, cx| {
-            let marked = state.marked_text_range(window, cx);
-            assert!(marked.is_some());
-            state.replace_text_in_range(marked, "日", window, cx);
-        });
-        visual.run_until_parked();
-        assert_eq!(
-            value(&input, visual),
-            preedit,
-            "commit keeps identical candidate bytes"
-        );
-        wait(visual, 800);
-        assert_ne!(
-            value(&input, visual),
-            preedit,
-            "positive control: the committed candidate formats"
-        );
-    }
-
-    #[gpui::test]
-    fn exact_clipboard_paste_formats_once_and_undo_never_rearms_it(cx: &mut TestAppContext) {
-        use gpui_component::input::clipboard::{
-            ClipboardReadError, ClipboardReadRequest, ExactClipboardProvider,
-        };
-        struct Exact;
-        impl ExactClipboardProvider for Exact {
-            fn read_text_now(&self, _: &App) -> Option<Result<Option<String>, ClipboardReadError>> {
-                Some(Ok(Some("Привет😀".into())))
-            }
-            fn read_text(
-                &self,
-                _: ClipboardReadRequest,
-                _: &App,
-            ) -> Task<Result<Option<String>, ClipboardReadError>> {
-                Task::ready(Ok(Some("Привет😀".into())))
-            }
-        }
-        let (reader, input, _grid, visual, _directory) = open(cx, false);
-        // GPUI Kit 1.0: Live Preview's painted source editor, and so the
-        // target of a real Cmd/Ctrl+V, is the host over the native input.
-        let host = reader.read_with(visual, |reader, _| {
-            reader.pane.editing.as_ref().unwrap().live_host.clone()
-        });
-        input.update_in(visual, |state, window, cx| {
-            state.set_exact_clipboard_provider(Some(Arc::new(Exact)), cx);
-            host.focus_handle(cx).focus(window, cx);
-            window.activate_window();
-        });
-        visual.run_until_parked();
-        visual.simulate_keystrokes("secondary-v");
-        visual.run_until_parked();
-        let pasted = SOURCE.replace("old", "Привет😀");
-        assert_eq!(
-            value(&input, visual),
-            pasted,
-            "positive control: exact paste was applied"
-        );
-        wait(visual, 800);
-        assert_ne!(
-            value(&input, visual),
-            pasted,
-            "the committed Silent paste arms formatting"
-        );
-        visual.dispatch_action(Undo);
-        visual.run_until_parked();
-        assert_eq!(
-            value(&input, visual),
-            pasted,
-            "one Undo removes only the format"
-        );
-        wait(visual, 900);
-        assert_eq!(
-            value(&input, visual),
-            pasted,
-            "an unclaimed Silent Undo never rearms"
-        );
-        visual.dispatch_action(Undo);
-        visual.run_until_parked();
-        assert_eq!(
-            value(&input, visual),
-            SOURCE,
-            "the paste keeps its original atomic Undo"
-        );
-    }
-
-    fn exercise_final_row_deletion(cx: &mut TestAppContext, grid_mode: bool) {
-        let (_reader, input, grid, visual, _directory) = open(cx, grid_mode);
-        if grid_mode {
-            grid.update_in(visual, |grid, window, cx| {
-                grid.focus_cell(2, 0, window, cx);
-            });
-        } else {
-            let at = SOURCE.find("next").unwrap();
-            input.update(visual, |state, cx| state.set_selected_range(at..at + 4, cx));
-        }
-        visual.dispatch_action(TableDeleteRow);
-        visual.run_until_parked();
-        let deleted = value(&input, visual);
-        assert!(
-            !deleted.contains("next"),
-            "positive control: final row deleted"
-        );
-        assert!(
-            !deleted.contains("| 😀 |\n\n\nUntouched"),
-            "no additional blank line appears"
-        );
-        wait(visual, 800);
-        assert_ne!(
-            value(&input, visual),
-            deleted,
-            "the deleted table still formats"
-        );
-        if grid_mode {
-            assert!(visual.debug_bounds("editable-table-grid").is_some());
-        }
-        visual.dispatch_action(Undo);
-        visual.run_until_parked();
-        assert_eq!(value(&input, visual), deleted, "format is one Undo step");
-        visual.dispatch_action(Undo);
-        visual.run_until_parked();
-        assert_eq!(
-            value(&input, visual),
-            SOURCE,
-            "row deletion is one earlier Undo step"
-        );
-    }
-
-    #[gpui::test]
-    fn deleting_the_final_row_keeps_the_idle_grid_lease_and_atomic_undo(cx: &mut TestAppContext) {
-        exercise_final_row_deletion(cx, true);
-    }
-
-    #[gpui::test]
-    fn deleting_the_final_source_row_still_formats_the_touched_table(cx: &mut TestAppContext) {
-        exercise_final_row_deletion(cx, false);
-    }
-
-    #[gpui::test]
-    fn literal_header_block_markers_stay_a_table_before_save_and_after_idle(
-        cx: &mut TestAppContext,
-    ) {
-        let (reader, input, grid, visual, directory) = open(cx, false);
-        let bare = SOURCE
-            .replace("| Имя | 值 |", "Имя | 值")
-            .replace("|:--|--:|", ":--|--:")
-            .replace("| old | 😀 |", "old | 😀")
-            .replace("| next | 東京 |", "next | 東京");
-        input.update_in(visual, |state, window, cx| {
-            state.set_value(bare.clone(), window, cx)
-        });
-        visual.run_until_parked();
-        let at = bare.find("Имя").unwrap();
-        let range = table_range(&bare, at..at).expect("positive control: bare table admitted");
-        let stamp = input.read_with(visual, |state, _| state.source_stamp());
-        grid.update_in(visual, |grid, window, cx| {
-            assert!(grid.open_cell(range.clone(), stamp, &bare[range], 0, 0, window, cx));
-        });
-        visual.run_until_parked();
-        visual.simulate_input("# Заголовок😀");
-        visual.run_until_parked();
-        let typed = value(&input, visual);
-        let at = typed.find("# Заголовок").unwrap();
-        assert!(
-            table_range(&typed, at..at).is_some(),
-            "literal header text cannot turn the file into a heading"
-        );
-        reader.update(visual, |reader, cx| assert!(reader.save_source(cx)));
-        assert_eq!(
-            std::fs::read_to_string(directory.path().join("vault/note.md")).unwrap(),
-            typed
-        );
-        let cell = grid.read_with(visual, |grid, _| grid.cells[0][0].clone());
-        wait(visual, 800);
-        let formatted = value(&input, visual);
-        assert_ne!(
-            formatted, typed,
-            "positive control: the same table formats after idle"
-        );
-        assert!(formatted.contains("| # Заголовок😀"));
-        assert_eq!(
-            grid.read_with(visual, |grid, _| grid.cells[0][0].clone()),
-            cell
-        );
-        assert!(visual.debug_bounds("editable-table-grid").is_some());
+    pub(crate) fn tables_idle_save_source(&mut self, cx: &mut Context<Self>) -> bool {
+        self.save_source(cx)
     }
 }

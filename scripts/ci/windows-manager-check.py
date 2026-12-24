@@ -11,11 +11,10 @@ REGRESSION = "project::tests::windows_manager_1788_uses_native_constructor"
 
 def run(package, selected, *args):
     command = ["cargo", "test", "--locked", "-p", package]
-    if package == "okilum-shell":
-        if selected == REGRESSION:
-            command += ["--features", "reader-test-support", "--test", "project"]
-        else:
-            command += ["--lib"]
+    if selected == REGRESSION:
+        command += ["--features", "reader-test-support", "--test", "reader"]
+    else:
+        command += ["--lib"]
     return subprocess.run([*command, selected, "--", *args], cwd=ROOT,
                           text=True, capture_output=True, timeout=1800)
 
@@ -36,12 +35,12 @@ def main():
         raise RuntimeError("Native Windows required")
     for package, selected in (
         ("okilum-shell", REGRESSION),
-        ("okilum-shell", "project::native::tests::"),
-        ("okilum-shell", "project::native::actions::question_progress_tests::"),
-        ("okilum-shell", "project::native::onboarding::tests::"),
-        ("okilum-shell", "project::credentials::tests::"),
-        ("okilum-shell", "reader_t3_settings::manager::tests::"),
-        ("okilum-shell", "project::threads::tests::"),
+        ("okilum-shell-project", "project::native::tests::"),
+        ("okilum-shell-project", "project::native::actions::question_progress_tests::"),
+        ("okilum-shell-project", "project::native::onboarding::tests::"),
+        ("okilum-shell-project", "project::credentials::tests::"),
+        ("okilum-shell-project", "reader_t3_settings::manager::tests::"),
+        ("okilum-shell-project", "project::threads::tests::"),
         ("okilum-t3", "stream::tests::"),
     ):
         require_run(package, selected)

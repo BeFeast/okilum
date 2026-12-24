@@ -1,5 +1,5 @@
 //! Fixture entry points for the rename/move integration harness
-//! (`tests/reader_move.rs`, #4047, epic #3241). Compiled only into the
+//! (`tests/reader.rs` (`reader_move`), #4047, epic #3241). Compiled only into the
 //! `reader-test-support` library; `Reader` stays private to the app and is
 //! reached through the narrow handle below.
 use super::*;

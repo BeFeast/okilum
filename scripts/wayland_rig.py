@@ -53,7 +53,8 @@ class Rig:
     """Headless sway + a virtual keyboard + fcitx5 with the input methods."""
 
     def __init__(self, root, width, input_methods=(), path_prefix=None, output_scale=None,
-                 floating=False, persistent_pointer=False, audio_sink=False):
+                 floating=False, persistent_pointer=False, audio_sink=False,
+                 bare_floating=False):
         """output_scale: a (fractional) output scale such as 1.3; floating: every
         window floats with client-side decorations (sway's `border csd`, as on
         GNOME, which has no server decorations), so sway follows the client's
@@ -121,9 +122,13 @@ class Rig:
         conf = f'output HEADLESS-1 resolution {width}x768\ndefault_border none\n'
         if output_scale is not None:
             conf += f'output HEADLESS-1 scale {float(output_scale)}\n'
+        if bare_floating:
+            # Server-decorated floating windows without any compositor border.
+            conf += 'default_floating_border none\n'
         if floating:
             size = f', resize set {int(floating[0])} {int(floating[1])}' if isinstance(floating, (list, tuple)) else ''
             conf += f'for_window [app_id=".*"] floating enable, border csd{size}\n'
+        conf += 'for_window [title="^VerifyDragSource$"] floating enable, border none, move position 0 0\n'
         (root / 'sway.conf').write_text(conf)
         env = {k: v for k, v in os.environ.items() if k not in ('DISPLAY', 'WAYLAND_DISPLAY')}
         env.update(HOME=str(root / 'home'), XDG_CONFIG_HOME=str(cfg), XDG_RUNTIME_DIR=str(self.run),
@@ -229,16 +234,38 @@ class Rig:
         wayland_request(self.pointer, 4, 1, struct.pack('=IIIII', now, x, y, *self.output_size))
         wayland_request(self.pointer, 4, 4)  # frame
 
-    def click(self, x, y, hold=None):
-        """A left click at output pixel (x, y), optionally with a modifier held."""
+    def click(self, x, y, hold=None, count=1):
+        """A left click at output pixel (x, y), optionally with a modifier held.
+        `count` > 1 sends that many presses back to back without moving, so the
+        app sees one double/triple click (#4162)."""
         self.move_pointer(x, y)
         time.sleep(.3)
         holder = subprocess.Popen(['wtype', '-M', hold, '-s', '2500', '-m', hold], env=self.env) if hold else None
         time.sleep(.6 if hold else 0)
-        subprocess.run(['wlrctl', 'pointer', 'click', 'left'], env=self.env, check=True)
+        for _ in range(count):
+            subprocess.run(['wlrctl', 'pointer', 'click', 'left'], env=self.env, check=True)
         if holder:
             holder.wait(timeout=10)
         time.sleep(.6)
+
+    def external_text_drop(self, x, y, text):
+        """Start a real selection drag without a mouse move in the destination."""
+        source = Path(__file__).with_name('verify_drag_source.py')
+        proc = subprocess.Popen(['python3', source, text], env=dict(self.env, GDK_BACKEND='wayland'))
+        try:
+            for _ in range(50):
+                time.sleep(.1)
+                tree = subprocess.check_output(['swaymsg', '-t', 'get_tree'], env=self.env)
+                if b'VerifyDragSource' in tree:
+                    break
+                if proc.poll() is not None:
+                    raise RuntimeError('GTK drag source exited early')
+            else:
+                raise RuntimeError('GTK drag source did not map')
+            self.drag(120, 60, x, y, press_delay=.15)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
 
     def drag(self, x1, y1, x2, y2, *, press_delay=0):
         """Move with the left button held on one Wayland virtual pointer."""

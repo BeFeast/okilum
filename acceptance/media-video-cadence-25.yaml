@@ -1,0 +1,26 @@
+# Temporal grain gives each source frame a distinct centre patch.
+generate:
+  - path: Cadence.mp4
+    kind: video
+    width: 640
+    height: 360
+    fps: 25
+    noise: 24
+    segment_seconds: 10
+    preset: ultrafast
+open: Cadence.mp4
+appearance: dark
+rig:
+  output_scale: 2
+  persistent_pointer: true
+region: [0, 0, 1366, 768]
+ready_text: Cadence
+wait_for_vault: 20
+steps:
+  - id: focus-stage
+    click: [370, 160]
+    render_scale: 2
+  - id: play
+    keys: [space]
+    wait: 1
+    video_fps: {region: [330, 180, 24, 24], seconds: 2, min: 22.5}

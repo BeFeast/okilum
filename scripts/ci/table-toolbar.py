@@ -12,8 +12,8 @@ ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / 'target/table-toolbar-controls'
 OUT.mkdir(parents=True, exist_ok=True)
 # table2812_ runs from the reader-test-support integration target
-# tests/reader_delimited.rs (#3983).
-TARGET = 'reader_delimited'
+# tests/reader.rs (#3983, #4016).
+TARGET = 'reader'
 BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--test', TARGET,
         '--features', 'data-view-native-harness,reader-test-support']
 if '--release' in sys.argv:

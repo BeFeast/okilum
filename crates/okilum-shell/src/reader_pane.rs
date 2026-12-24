@@ -223,6 +223,11 @@ impl Surface {
         }
     }
 
+    /// The place being read, on the topic page if the note is shown as one.
+    pub(super) fn place(&self, cx: &App) -> reader_ui_state::Position {
+        self.query_navigation.place(&self.content, cx)
+    }
+
     pub(super) fn id(&self) -> PaneId {
         self.id
     }
@@ -274,6 +279,7 @@ impl Surface {
     /// Test-only: this surface is closed and a fresh one takes its place with
     /// the same generations, so only the pane identity tells them apart.
     #[cfg(any(test, feature = "reader-test-support"))]
+    #[cfg_attr(test, allow(dead_code, reason = "called only by integration fixtures"))]
     pub(super) fn reopen_as_new_pane(&mut self) {
         self.id = PaneId::next();
     }
@@ -646,6 +652,9 @@ impl Reader {
     /// Linked from, the window title, the session record and the document
     /// itself, re-read in case the source changed while the pane was inactive.
     pub(super) fn pane_activated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A recent-notes gesture and its deferred Control release belong to the
+        // pane that started them, never to the newly active one.
+        self.recent_switcher.cancel();
         self.outline_list
             .reset_with_uniform_height(self.pane.outline.len(), px(OUTLINE_ROW_HEIGHT));
         if !self.pane.current_rel.is_empty() {

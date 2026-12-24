@@ -982,7 +982,7 @@ impl Render for Workspace {
                 .when(self.reader.is_none(), |view| {
                     view.child("Second brain is off.").child(
                         gpui_component::button::Button::new("workspace-features")
-                            .label("Settings → Features")
+                            .label("Settings → Modules")
                             .on_click(|_, _, cx| hooks::show_features(cx)),
                     )
                 })

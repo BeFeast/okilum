@@ -4,21 +4,59 @@ use okilum_shell_platform::running_clock::RunningClock;
 pub(super) use okilum_shell_viewers::reader_code_file::toolbar_native::trace;
 use std::time::{Duration, Instant};
 
-fn submit_frame(window: &mut Window) -> f64 {
-    let mut frames = gpui::profiler::FrameTimingCollector::new();
-    let started = Instant::now();
-    window.present_if_needed();
-    let present_ms = started.elapsed().as_secs_f64() * 1000.;
-    assert!(
-        frames.collect_unseen().iter().any(|event| matches!(
-            event,
-            gpui::profiler::FrameEvent::Present(frame)
-                if frame.window_id == window.window_handle().window_id()
-                    && frame.present_start >= started
-        )),
-        "native budget must submit each newly drawn frame"
-    );
-    present_ms
+/// A scene `Window::draw` built outside the native frame loop.
+struct Drawn {
+    frames: gpui::profiler::FrameTimingCollector,
+    drawn: Instant,
+    window: WindowId,
+}
+
+/// Call right after `Window::draw`, inside the same window update. The empty
+/// next-frame callback wakes demand-driven frame sources (Wayland) as well.
+fn drawn(window: &Window) -> Drawn {
+    window.on_next_frame(|_, _| {});
+    Drawn {
+        frames: gpui::profiler::FrameTimingCollector::new(),
+        drawn: Instant::now(),
+        window: window.window_handle().window_id(),
+    }
+}
+
+/// The submission of the drawn scene: a present of the same window that
+/// started after the draw.
+fn presented(
+    events: Vec<gpui::profiler::FrameEvent>,
+    window: WindowId,
+    drawn: Instant,
+) -> Option<Duration> {
+    events.into_iter().find_map(|event| match event {
+        gpui::profiler::FrameEvent::Present(frame)
+            if frame.window_id == window && frame.present_start >= drawn =>
+        {
+            Some(frame.present_end.duration_since(frame.present_start))
+        }
+        _ => None,
+    })
+}
+
+/// Wait until the native frame loop submits the drawn scene; returns the
+/// platform submission time in ms. GPUI 0.3 keeps its synchronous present
+/// crate-private (#4145), but a draw marks the window as needing a present and
+/// the next frame callback submits it, so no sample starts with an
+/// unsubmitted scene (native GPU atlas commands would accumulate otherwise).
+async fn submit_frame(mut drawn: Drawn, cx: &AsyncApp) -> f64 {
+    loop {
+        if let Some(present) = presented(drawn.frames.collect_unseen(), drawn.window, drawn.drawn) {
+            return present.as_secs_f64() * 1000.;
+        }
+        assert!(
+            drawn.drawn.elapsed() < Duration::from_secs(5),
+            "native budget must submit each newly drawn frame"
+        );
+        cx.background_executor()
+            .timer(Duration::from_millis(1))
+            .await;
+    }
 }
 
 /// Budget for UI-thread Running time in every scroll frame.
@@ -56,16 +94,21 @@ pub(super) fn entry() -> bool {
         gpui::profiler::set_trace_enabled(true);
         cx.activate(true);
         let startup_text_probe=platform::text_diagnostics::Probe::start();
-        let mut reader = None;
-        let handle = cx.open_window(WindowOptions {
+        // GPUI 0.3 opens windows asynchronously with a 'static builder.
+        let built = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = built.clone();
+        let window_directory = directory.clone();
+        let opened = cx.open_window(WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(0.),px(0.)), size:size(px(1100.),px(800.)) })),
             ..Default::default()
-        }, |w,cx| {
+        }, move |w,cx| {
+            let directory=window_directory;
             let entity = cx.new(|cx|Reader::new(Opts {vault:Some(directory.join("vault")),note:Some("api.json".into()),index_dir:Some(directory.join("index")),session_directory:Some(directory.join("session")),..Default::default()},w,cx));
-            reader=Some(entity.clone()); cx.new(|cx|Root::new(entity,w,cx))
-        }).unwrap();
-        let reader=reader.unwrap(); let window:AnyWindowHandle=handle.into();
+            *slot.borrow_mut()=Some(entity.clone()); cx.new(|cx|Root::new(entity,w,cx))
+        });
         cx.spawn(async move |cx| {
+            let window:AnyWindowHandle=opened.await.unwrap().into();
+            let reader=built.borrow_mut().take().unwrap();
             let start=Instant::now();
             let code=loop {
                 cx.background_executor().timer(Duration::from_millis(50)).await;
@@ -76,7 +119,8 @@ pub(super) fn entry() -> bool {
                 }
             };
             // Drain one real native draw after the worker installed its snapshot.
-            window.update(cx,|_,w,cx|{w.refresh();w.draw(cx).clear(cx);submit_frame(w);}).unwrap();
+            let frame=window.update(cx,|_,w,cx|{w.refresh();w.draw(cx).clear(cx);drawn(w)}).unwrap();
+            submit_frame(frame,cx).await;
             let initial_rasterizations=startup_text_probe.report()["work"]["glyph_bitmap"]["calls"].as_u64().unwrap();
             assert!(initial_rasterizations>0,"native glyph observer must see initial painting");
             drop(startup_text_probe);
@@ -86,14 +130,13 @@ pub(super) fn entry() -> bool {
                 assert_eq!(doc.container(paths),Some((document::ContainerKind::Object,414)));
                 (paths,doc.text.len())
             });
-            let open_ms=window.update(cx,|_,w,cx|{
+            let (open_ms,frame)=window.update(cx,|_,w,cx|{
                 let start=Instant::now();
                 code.update(cx,|p,cx|{p.structure.toggle(paths,p.document.as_ref().unwrap());cx.notify();});
                 w.draw(cx).clear(cx);
-                let ms=start.elapsed().as_secs_f64()*1000.;
-                submit_frame(w);
-                ms
+                (start.elapsed().as_secs_f64()*1000.,drawn(w))
             }).unwrap();
+            submit_frame(frame,cx).await;
             diagnostic_println!("CODE2810_OPEN wall_ms={open_ms}");
             assert!(smoke || open_ms<=100.,"paths opening exceeded 100 ms: {open_ms}");
             let running=RunningClock::verified();
@@ -154,12 +197,12 @@ pub(super) fn entry() -> bool {
                         let cpu_ms=running.now_ms()-cpu_before;
                         let text_work=text_probe.report();
                         let subtree_work=trace::report();
-                        let present_ms=submit_frame(w);
-                        (ms,rows,offset.as_f32(),update_ms,cpu_ms,draw_ms,clear_ms,text_work,subtree_work,present_ms)
+                        (ms,rows,offset.as_f32(),update_ms,cpu_ms,draw_ms,clear_ms,text_work,subtree_work,drawn(w))
                     }).unwrap();
+                    let present_ms=submit_frame(ms.9,cx).await;
                     scroll_rasterizations+=ms.7["work"]["glyph_bitmap"]["calls"].as_u64().unwrap();
-                    frames.push(serde_json::json!({"marks":marked,"sample":sample,"cpu_draw_ms":ms.0,"rows_built":ms.1,"scroll_y":ms.2,"update_ms":ms.3,"running_ms":ms.4,"draw_ms":ms.5,"clear_ms":ms.6,"text_work":ms.7,"subtree_work":ms.8,"present_ms":ms.9}));
-                    diagnostic_println!("CODE2810_FRAME marks={marked} sample={sample} wall_ms={} update_ms={} running_ms={} draw_ms={} clear_ms={} text_work={} subtree_work={} present_ms={}",ms.0,ms.3,ms.4,ms.5,ms.6,ms.7,ms.8,ms.9);
+                    frames.push(serde_json::json!({"marks":marked,"sample":sample,"cpu_draw_ms":ms.0,"rows_built":ms.1,"scroll_y":ms.2,"update_ms":ms.3,"running_ms":ms.4,"draw_ms":ms.5,"clear_ms":ms.6,"text_work":ms.7,"subtree_work":ms.8,"present_ms":present_ms}));
+                    diagnostic_println!("CODE2810_FRAME marks={marked} sample={sample} wall_ms={} update_ms={} running_ms={} draw_ms={} clear_ms={} text_work={} subtree_work={} present_ms={}",ms.0,ms.3,ms.4,ms.5,ms.6,ms.7,ms.8,present_ms);
                     let (wall,running_ms)=(ms.0,ms.4);
                     // A meter that runs ahead of the wall clock is miscalibrated.
                     assert!(running_ms<=wall*1.05+1.,"Running {running_ms} ms exceeds wall {wall} ms (marks={marked}, sample={sample})");
@@ -184,17 +227,46 @@ pub(super) fn entry() -> bool {
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
+    use gpui::profiler::{FrameEvent, PresentTiming};
 
-    #[gpui::test]
-    fn code2810_native_budget_submits_each_draw_before_next_sample(cx: &mut TestAppContext) {
-        let (_, visual, _temp) =
-            super::super::preview_harness::fixture(cx, "data.json", "{\"answer\":42}");
-        gpui::profiler::set_trace_enabled(true);
-        visual.update(|window, cx| {
-            window.refresh();
-            window.draw(cx).clear(cx);
-            submit_frame(window);
-        });
-        gpui::profiler::set_trace_enabled(false);
+    fn present(window: u64, start: Instant, ms: u64) -> FrameEvent {
+        FrameEvent::Present(PresentTiming {
+            window_id: WindowId::from(window),
+            present_start: start,
+            present_end: start + Duration::from_millis(ms),
+            animation_interval: None,
+        })
+    }
+
+    #[test]
+    fn code2810_native_budget_submits_each_draw_before_next_sample() {
+        let before = Instant::now();
+        let drawn = before + Duration::from_millis(10);
+        let window = WindowId::from(1);
+        // Positive control: the drawn window's later present is the submission.
+        assert_eq!(
+            presented(vec![present(1, drawn, 3)], window, drawn),
+            Some(Duration::from_millis(3))
+        );
+        // An earlier present or another window's present never counts.
+        assert_eq!(
+            presented(
+                vec![present(1, before, 2), present(2, drawn, 4)],
+                window,
+                drawn
+            ),
+            None
+        );
+        assert_eq!(
+            presented(
+                vec![
+                    present(2, drawn, 4),
+                    present(1, drawn + Duration::from_millis(16), 5)
+                ],
+                window,
+                drawn
+            ),
+            Some(Duration::from_millis(5))
+        );
     }
 }

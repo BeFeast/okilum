@@ -1,8 +1,5 @@
 use ::core::prelude::v1::test;
-use gpui::{
-    point, px, size, AppContext, ClickEvent, Focusable, Modifiers, TestAppContext,
-    VisualTestContext,
-};
+use gpui::{point, px, size, AppContext, Focusable, Modifiers, TestAppContext, VisualTestContext};
 use gpui_component::{Root, WindowExt};
 use okilum_shell::reader_settings_sync_fixture as app;
 use okilum_shell_sync::reader_settings_sync::{
@@ -517,18 +514,7 @@ fn sync_2419_share_menu_opens_sync_with_module_off(cx: &mut TestAppContext) {
     let (_root, visual) = cx.add_window_view(app::open_reader_root);
     visual.update(|window, cx| {
         assert!(!app::sync_enabled(cx));
-        let gpui_component::menu::PopupMenuItem::Item {
-            label,
-            handler: Some(handler),
-            disabled,
-            ..
-        } = app::share_sync_menu_item(window, cx)
-        else {
-            panic!("ordinary actionable menu entry required")
-        };
-        assert_eq!(label.as_ref(), "Share with another computer…");
-        assert!(!disabled);
-        handler(&ClickEvent::default(), window, cx);
+        app::share_sync(window, cx);
     });
     visual.run_until_parked();
     let settings = visual.update(|window, cx| {

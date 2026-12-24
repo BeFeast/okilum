@@ -12,7 +12,7 @@ import time
 TEST = ("reader_editor::code_operations::row_layout_tests::"
         "edit2803_paragraph_direction_does_not_copy_reused_long_note_rows")
 COMMAND = ["cargo", "test", "--locked", "-p", "okilum-shell",
-           "--features", "reader-test-support", "--test", "reader_editor_row_layout"]
+           "--features", "reader-test-support", "--test", "reader"]
 LIB_COMMAND = ["cargo", "test", "--locked", "-p", "okilum-shell", "--lib"]
 STATE = Path("vendor/gpui-component/crates/base/src/input/base/state.rs")
 SUPERVISOR = Path(__file__).with_name("test-group.py").resolve()
@@ -58,7 +58,7 @@ def run(evidence, label, limit, command, *, cwd=None):
     return subprocess.CompletedProcess(command, status, "".join(lines))
 
 
-def compile_binary(evidence, label, command=COMMAND, target_name="reader_editor_row_layout"):
+def compile_binary(evidence, label, command=COMMAND, target_name="reader"):
     # Match the existing shell-full compilation ceiling, independently of the
     # unchanged 3600 s outer control bound. Runtime never invokes Cargo.
     result = run(evidence, f"{label}-compile", 840,

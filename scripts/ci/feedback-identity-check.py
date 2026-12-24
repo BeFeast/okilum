@@ -8,18 +8,18 @@ import sys
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 QA = Path("qa/feedback-identity-2683")
-BASE = ["cargo", "test", "--locked", "-p", "okilum-shell", "--lib"]
-# The Feedback window tests run from the reader-test-support integration target (#3977);
-# the Reader-mounted recovery tests stay in the app's unit tests (BASE).
-HARNESS = ["cargo", "test", "--locked", "-p", "okilum-shell", "--features", "reader-test-support",
-           "--test", "reader_feedback"]
+SHELL = ["cargo", "test", "--locked", "-p", "okilum-shell", "--features", "reader-test-support"]
+# Both Feedback suites run from the Reader integration harness (#4016).
+HARNESS = [*SHELL, "--test", "reader"]
+RECOVERY = HARNESS
+UI = "reader_feedback::ui_tests::"
 # The Feedback payload model lives below the app crate (epic #3241).
 MODEL = ["cargo", "test", "--locked", "-p", "okilum-shell-feedback", "--lib"]
 REGRESSION = "model::tests::feedback2683_identity_uses_private_parts_and_is_omitted_when_name_is_empty"
 FAST_REPORTING = "reader_feedback::ui_tests::feedback2749_"
 
 
-def run(label, *args, base=BASE):
+def run(label, *args, base):
     result = subprocess.run([*base, *args], text=True, encoding="utf-8", errors="replace",
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
     (QA / f"{label}.log").write_text(result.stdout, encoding="utf-8")
@@ -62,14 +62,17 @@ def main():
     QA.mkdir(parents=True, exist_ok=True)
     model = run("model-inventory", "model::", "--", "--list", base=MODEL)
     assert model.returncode == 0 and f"{REGRESSION}: test" in model.stdout.splitlines()
-    listed = run("inventory", "reader_feedback::", "--", "--list", base=HARNESS)
+    listed = run("inventory", UI, "--", "--list", base=HARNESS)
     assert listed.returncode == 0
     assert "reader_feedback::ui_tests::feedback2683_mounted_reporter_persists_privately_and_clears_without_changing_install: test" in listed.stdout.splitlines()
     assert sum(line.startswith(FAST_REPORTING) and line.endswith(": test") for line in listed.stdout.splitlines()) == 3
-    complete = run("complete", "reader_feedback::", "--", "--nocapture", "--test-threads=1", base=HARNESS)
+    complete = run("complete", UI, "--", "--nocapture", "--test-threads=1", base=HARNESS)
     assert complete.returncode == 0 and "0 failed" in complete.stdout
-    recovery = run("recovery-complete", "reader_feedback::", "--", "--nocapture", "--test-threads=1")
+    recovery = run("recovery-complete", "reader_feedback::recovery_mounted_tests::", "--",
+                   "--nocapture", "--test-threads=1", base=RECOVERY)
     assert recovery.returncode == 0 and "0 failed" in recovery.stdout
+    expected = 7 if sys.platform.startswith("linux") else 6  # Drawn close button is Linux-only.
+    assert f"{expected} passed; 0 failed" in recovery.stdout
     complete = run("model-complete", "--", "--nocapture", "--test-threads=1", base=MODEL)
     assert complete.returncode == 0 and "0 failed" in complete.stdout
     path = Path("crates/oklabs-feedback-client/src/transport.rs")

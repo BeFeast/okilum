@@ -236,7 +236,7 @@ impl Reader {
             return;
         }
         reader_toast::error(
-            "Ask AI requires the Second brain module in Settings → Features.",
+            "Ask AI requires the Second brain module in Settings → Modules.",
             window,
             cx,
         );
@@ -485,12 +485,6 @@ impl Reader {
         .detach();
     }
 
-    /// Section rows; headers are mounted outside their content viewports (#434).
-    #[cfg(test)]
-    pub(super) fn sidebar_items(&self) -> Vec<SideItem> {
-        self.sidebar_items_named(&vault_name::folder_name(&self.vault_root))
-    }
-
     /// The left sidebar is the folder tree only (#1508): root folders and
     /// files sit directly under the sidebar header, with no Folders row that
     /// could fold the whole root away (#1512, #1474). Recent / Pinned live in
@@ -542,7 +536,11 @@ impl Reader {
                 .tree_source
                 .as_ref()
                 .is_some_and(|source| source.root == self.vault.root);
-            self.tree.refresh_from_vault(&self.vault_root, &self.vault);
+            let listing = self.tree_listing.take().and_then(|(source, listing)| {
+                std::ptr::eq(source.as_ptr(), Arc::as_ptr(&self.vault)).then_some(*listing)
+            });
+            self.tree
+                .refresh_from_vault(&self.vault_root, &self.vault, listing);
             self.tree_sticky.clear();
             self.tree_earlier_roots.clear();
             self.tree_source = Some(self.vault.clone());
@@ -643,6 +641,7 @@ impl Reader {
         self.tree.clear_selection();
         self.resizing_panel = None;
         self.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
+        self.sidebar.files_revealed = true;
         self.panels.open(reader_layout::Panel::Notes);
         if self.panels.auto_hide_left {
             self.panels.reveal_panel(reader_layout::DockPanelId::Vault);
@@ -806,6 +805,7 @@ impl Reader {
         }
         self.resizing_panel = None;
         self.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
+        self.sidebar.files_revealed = true;
         self.panels.open(reader_layout::Panel::Notes);
         if self
             .sidebar
@@ -983,9 +983,12 @@ impl Reader {
             okilum_shell_kit::project_avatar::project_avatar(project, SIDEBAR_AVATAR, cx)
                 .into_any_element()
         });
-        let modes_visible = !self.single_file && project.is_none();
+        let areas = self.shows_areas() || self.sidebar_undecided();
+        let modes_visible = !self.single_file && project.is_none() && !areas;
         let modes_inline = modes_visible && width >= 260.;
-        let actions = if self.read_only {
+        let actions = if areas {
+            &SidebarAction::ALL[..0]
+        } else if self.read_only {
             &SidebarAction::ALL[3..]
         } else if project.is_none() {
             &SidebarAction::ALL[..0]
@@ -1188,10 +1191,18 @@ impl Reader {
         if !self.shows_notes_sidebar() {
             return div().into_any_element();
         }
+        let content = if self.shows_areas() {
+            self.render_areas(window, cx)
+        } else if self.sidebar_undecided() {
+            div().into_any_element()
+        } else {
+            let tree = self.render_tree(window, cx);
+            self.with_areas_footer(tree, cx)
+        };
         okilum_shell_kit::reader_sidebar_shell_ui::render_sidebar_shell(
             self.contextual_offer_slot(cx),
             None,
-            self.render_tree(window, cx),
+            content,
             self.render_sync_offer(cx),
             self.render_contextual_offer(cx),
         )

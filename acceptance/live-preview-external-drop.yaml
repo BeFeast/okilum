@@ -1,0 +1,21 @@
+# #4111: enter Live Preview by keyboard, then drag from another application
+# without moving the pointer over the editor first. No heading or code fence.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+note: |
+  First paragraph.
+
+  Second paragraph.
+region: [300, 60, 900, 640]
+ready_text: Second paragraph
+steps:
+  - id: live-preview
+    keys: [e]
+    mods: [ctrl, shift]
+    text: First paragraph
+  - id: external-text
+    external_text_drop: [750, 320, DropMarker]
+    text: DropMarker

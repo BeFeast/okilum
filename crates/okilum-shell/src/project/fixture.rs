@@ -1,4 +1,4 @@
-//! Fixture entry points for the Project integration harness (`tests/project.rs`,
+//! Fixture entry points for the Project integration harness (`tests/reader.rs` (`project`),
 //! #3981, epic #3241). Compiled only into the `reader-test-support` library;
 //! `Reader` stays private to the app and is reached through `ProjectReader`.
 use crate::{reader_features, reader_layout, reader_project_navigation, Opts, Reader};

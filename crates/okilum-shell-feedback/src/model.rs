@@ -235,6 +235,9 @@ pub struct Metadata {
     pub version: String,
     pub build: String,
     pub channel: String,
+    /// What a test build is made of; absent in a published build (#4182).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_build: Option<String>,
     pub source: String,
     pub os: String,
     pub os_version: String,
@@ -261,10 +264,14 @@ impl Metadata {
         .collect::<Vec<_>>()
         .join(" · ");
         format!(
-            "{} · Build {} · {} · {} · {} · {} · {}×{} @{}× · {}{}",
+            "{} · Build {} · {}{} · {} · {} · {} · {}×{} @{}× · {}{}",
             self.version,
             self.build,
             self.channel,
+            self.test_build
+                .as_ref()
+                .map(|mark| format!(" · test build: {mark}"))
+                .unwrap_or_default(),
             self.source,
             self.os_version,
             self.arch,
@@ -556,27 +563,8 @@ fn send_using_cancellable(
     report: &Report,
     cancel: Option<CancelSignal>,
 ) -> Result<Receipt> {
-    let mut uncertain = false;
-    let result = okilum_http::primary_then_fallback(primary, fallback, |endpoint| {
-        let result = send_to_cancellable(endpoint, report, cancel.clone());
-        if let Err(error) = &result {
-            uncertain |= matches!(
-                error.downcast_ref::<AttemptFailure>(),
-                Some(AttemptFailure::Network(DeliveryState::Uncertain))
-            );
-        }
-        result
-    });
-    result.map_err(|error| {
-        if uncertain {
-            let message =
-                format!("{error} Delivery is uncertain; check the tracker before retrying.");
-            error
-                .context(AttemptFailure::Network(DeliveryState::Uncertain))
-                .context(message)
-        } else {
-            error
-        }
+    okilum_http::primary_then_fallback(primary, fallback, |endpoint| {
+        send_to_cancellable(endpoint, report, cancel.clone())
     })
 }
 #[cfg_attr(not(test), allow(dead_code, reason = "exercised only by tests"))]
@@ -665,7 +653,18 @@ async fn send_to_async(endpoint: &str, report: &Report) -> Result<Receipt> {
         Err(error) => {
             use AttemptFailure::*;
             match error.downcast_ref::<AttemptFailure>().copied() {
-                Some(Network(_)) => Err(network_failure(okilum_http::transport_failure(error))),
+                // Only a failed connection is safe to replay. A lost response
+                // may hide a successful issue creation on the primary.
+                Some(Network(DeliveryState::Draft)) => {
+                    Err(network_failure(okilum_http::transport_failure(error)))
+                }
+                Some(Network(_)) => {
+                    let error = network_failure(error);
+                    let message = format!(
+                        "{error} Delivery is uncertain; check the tracker before retrying."
+                    );
+                    Err(error.context(message))
+                }
                 Some(Http {
                     status,
                     retry_after,

@@ -1,4 +1,4 @@
-//! Fixture entry points for `tests/app_footprint.rs` (#4005, epic #3241).
+//! Fixture entry points for `tests/reader.rs` (`app_footprint`) (#4005, epic #3241).
 //! Compiled only into the `reader-test-support` library; uninstall orchestration
 //! stays private to the app and is reached through the helpers below.
 use super::*;

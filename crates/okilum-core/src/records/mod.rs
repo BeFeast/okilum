@@ -1,7 +1,9 @@
 //! Rebuildable typed records over canonical Markdown source publications.
 pub mod area_home;
+pub mod areas;
 mod layout;
 mod note;
+pub mod origin;
 mod schema;
 pub(crate) mod value;
 
@@ -73,6 +75,9 @@ pub struct Source<'a> {
 pub struct Projection {
     schema: Arc<FieldSchema>,
     notes: BTreeMap<String, Arc<NoteRecord>>,
+    /// The typed `related_to` links of notes that only `scope.exclude` keeps
+    /// out of `notes`; those without such links are absent.
+    hidden_related: BTreeMap<String, Vec<Link>>,
 }
 
 impl Projection {
@@ -80,15 +85,13 @@ impl Projection {
         schema: Arc<FieldSchema>,
         sources: impl IntoIterator<Item = Source<'a>>,
     ) -> Self {
-        let sources: Vec<_> = sources
-            .into_iter()
-            .filter(|source| schema.includes(source.path))
-            .collect();
-        let rows = project_sources(&sources, |source| record(&schema, *source));
-        Self {
+        let mut projection = Self {
             schema,
-            notes: rows.into_iter().collect(),
-        }
+            notes: BTreeMap::new(),
+            hidden_related: BTreeMap::new(),
+        };
+        projection.apply(sources, []);
+        projection
     }
 
     pub fn from_snapshot(schema: Arc<FieldSchema>, snapshot: &Snapshot) -> Self {
@@ -97,10 +100,13 @@ impl Projection {
             .filter(|path| schema.includes(path))
             .collect();
         let rows = project_sources(&paths, |path| snapshot_record(&schema, snapshot, path));
-        Self {
+        let mut projection = Self {
             schema,
             notes: rows.into_iter().flatten().collect(),
-        }
+            hidden_related: BTreeMap::new(),
+        };
+        projection.update_hidden_from(snapshot, snapshot.source_paths());
+        projection
     }
 
     pub fn schema(&self) -> &FieldSchema {
@@ -119,6 +125,41 @@ impl Projection {
         self.notes.get(path).map(Arc::as_ref)
     }
 
+    /// The `related_to` links of a note that only `scope.exclude` hides, typed
+    /// as its record would have them.
+    pub(crate) fn hidden_related(&self, path: &str) -> &[Link] {
+        self.hidden_related.get(path).map_or(&[], Vec::as_slice)
+    }
+
+    fn update_hidden(&mut self, rows: Vec<(String, Vec<Link>)>) {
+        for (path, links) in rows {
+            if links.is_empty() {
+                self.hidden_related.remove(&path);
+            } else {
+                self.hidden_related.insert(path, links);
+            }
+        }
+    }
+
+    fn update_hidden_from<'a>(
+        &mut self,
+        snapshot: &Snapshot,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) {
+        let paths: Vec<_> = paths
+            .into_iter()
+            .filter(|path| self.schema.hidden_by_scope_exclude(path))
+            .collect();
+        let rows = project_sources(&paths, |&path| {
+            let links = snapshot
+                .source_slice(path)
+                .filter(|_| snapshot.is_note_source(path))
+                .map(|bytes| note::related_links(&self.schema, path, bytes));
+            (path.to_owned(), links.unwrap_or_default())
+        });
+        self.update_hidden(rows);
+    }
+
     /// Consume the upserts and removals from a completed vault publication.
     /// Renames are a removal and an upsert. Upserts take precedence on overlap.
     pub fn apply<'a>(
@@ -128,13 +169,19 @@ impl Projection {
     ) {
         for path in removed {
             self.notes.remove(path);
+            self.hidden_related.remove(path);
         }
-        let changed: Vec<_> = changed
+        let (changed, mut hidden): (Vec<_>, Vec<_>) = changed
             .into_iter()
-            .filter(|source| self.schema.includes(source.path))
-            .collect();
+            .partition(|source| self.schema.includes(source.path));
+        hidden.retain(|source| self.schema.hidden_by_scope_exclude(source.path));
         let rows = project_sources(&changed, |source| record(&self.schema, *source));
         self.notes.extend(rows);
+        let rows = project_sources(&hidden, |source| {
+            let links = note::related_links(&self.schema, source.path, source.bytes);
+            (source.path.to_owned(), links)
+        });
+        self.update_hidden(rows);
     }
 
     /// Update from the exact source bank accepted by the incremental worker.
@@ -148,7 +195,9 @@ impl Projection {
         let rows = project_sources(&paths, |path| snapshot_record(&self.schema, snapshot, path));
         for path in &batch.removed {
             self.notes.remove(path);
+            self.hidden_related.remove(path);
         }
+        self.update_hidden_from(snapshot, batch.changed.iter().map(String::as_str));
         for (path, row) in paths.into_iter().zip(rows) {
             if let Some((path, row)) = row {
                 self.notes.insert(path, row);

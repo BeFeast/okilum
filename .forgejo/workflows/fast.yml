@@ -83,10 +83,11 @@ jobs:
             echo "::error::Source $PR_HEAD_SHA predates hosted check (#2589); certify a newer main commit" >&2
             exit 1
           fi
-          # A shallow commit can be pushed only if GitHub already mirrors it.
-          # Connect it to full history so a not-yet-mirrored main still pushes.
-          if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
-            timeout 60 git fetch -q --no-tags --unshallow origin "$PR_HEAD_SHA"
+          # A shallow commit can be pushed directly when GitHub already mirrors it.
+          # Connect it to full history only when GitHub does not yet have it.
+          if [ "$(git rev-parse --is-shallow-repository)" = true ] \
+            && ! python3 "$OKILUM_HOSTED_BRIDGE/github-macos.py" has-commit; then
+            timeout 60 git fetch -q --no-tags --filter=blob:none --unshallow origin "$PR_HEAD_SHA"
           fi
           python3 "$OKILUM_HOSTED_BRIDGE/github-pr.py"
 
@@ -160,10 +161,11 @@ jobs:
             echo "::error::Source $PR_HEAD_SHA predates hosted shell-full (#2589); certify a newer main commit" >&2
             exit 1
           fi
-          # A shallow commit can be pushed only if GitHub already mirrors it.
-          # Connect it to full history so a not-yet-mirrored main still pushes.
-          if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
-            timeout 60 git fetch -q --no-tags --unshallow origin "$PR_HEAD_SHA"
+          # A shallow commit can be pushed directly when GitHub already mirrors it.
+          # Connect it to full history only when GitHub does not yet have it.
+          if [ "$(git rev-parse --is-shallow-repository)" = true ] \
+            && ! python3 "$OKILUM_HOSTED_BRIDGE/github-macos.py" has-commit; then
+            timeout 60 git fetch -q --no-tags --filter=blob:none --unshallow origin "$PR_HEAD_SHA"
           fi
           python3 "$OKILUM_HOSTED_BRIDGE/github-pr.py"
 
@@ -257,9 +259,10 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$PR_HEAD_SHA"
-          # A shallow commit can be pushed only if GitHub already mirrors it.
-          # Connect it to full history so a not-yet-mirrored main still pushes.
-          if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
-            timeout 60 git fetch -q --no-tags --unshallow origin "$PR_HEAD_SHA"
+          # A shallow commit can be pushed directly when GitHub already mirrors it.
+          # Connect it to full history only when GitHub does not yet have it.
+          if [ "$(git rev-parse --is-shallow-repository)" = true ] \
+            && ! python3 "$OKILUM_HOSTED_BRIDGE/github-macos.py" has-commit; then
+            timeout 60 git fetch -q --no-tags --filter=blob:none --unshallow origin "$PR_HEAD_SHA"
           fi
           python3 "$OKILUM_HOSTED_BRIDGE/github-pr.py"

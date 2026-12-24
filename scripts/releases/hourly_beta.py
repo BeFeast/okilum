@@ -230,10 +230,16 @@ def certification_source(env):
     checkout = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
     if checkout != env['GITHUB_SHA']:
         raise ValueError('Certification workflow checkout mismatched')
-    # Keep this validator from the workflow revision even when certifying a
-    # pre-fix product source. Both compiler jobs execute the exact product tree.
-    subprocess.run(['git', 'fetch', '--no-tags', '--depth=1', 'origin', source], check=True)
-    subprocess.run(['git', 'checkout', '--detach', source], check=True)
+    if checkout != source:
+        # Keep this validator from the workflow revision even when certifying a
+        # pre-fix product source. Fetch only commit/trees and reuse blobs already
+        # in the workflow checkout; checkout lazily pulls only changed blobs.
+        subprocess.run(
+            ['git', '-c', 'protocol.version=2', 'fetch', '--no-tags',
+             '--depth=1', '--filter=blob:none', 'origin', source],
+            check=True,
+        )
+        subprocess.run(['git', 'checkout', '--detach', source], check=True)
     if subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip() != source:
         raise ValueError('Certification product checkout mismatched')
     print('Certifying exact main source ' + source)

@@ -31,7 +31,7 @@ shows "Share note is only available for vault notes."
 
 ## Token
 
-The same token as pasted-file uploads: Settings → Editor → **pomoi.co
+The same token as pasted-file uploads: Settings → Files and images → **pomoi.co
 token**, stored in the OS credential store, never in the vault, the
 settings file or logs. Without one the command says so and makes no
 network request.

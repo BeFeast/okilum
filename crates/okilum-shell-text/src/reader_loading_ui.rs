@@ -64,7 +64,7 @@ pub fn cloud_pending_row(
             tooltip,
             on_download,
         } = download;
-        return h_flex()
+        h_flex()
             .gap_2()
             .child(pending)
             .child(
@@ -80,7 +80,7 @@ pub fn cloud_pending_row(
                     .tooltip(tooltip)
                     .on_click(click(&on_download)),
             )
-            .into_any_element();
+            .into_any_element()
     }
     #[cfg(not(target_os = "macos"))]
     {

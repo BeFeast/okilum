@@ -1,0 +1,26 @@
+# #4172: with server-side decorations the Feedback window draws its own frame.
+appearance: light
+preferences: {note_open_mode: read}
+rig: {persistent_pointer: true, bare_floating: true}
+note: |
+  # Harbor
+
+  Lantern light.
+ready_text: Lantern light
+region: [0, 0, 1366, 768]
+steps:
+  - id: feedback-open
+    click: [1281, 22]
+    wait: 1.5
+    text: Send feedback
+  # The 980x700 window is centered: left edge x=193, bottom edge y=733.
+  - id: left-edge
+    pixels: &frame
+      region: [193, 100, 1, 500]
+      expression: 'abs(r-196/255)<0.02 && abs(g-199/255)<0.02 && abs(b-204/255)<0.02 ? 1 : 0'
+      min: 495
+      max: 500
+  - id: bottom-edge
+    pixels:
+      <<: *frame
+      region: [300, 733, 500, 1]

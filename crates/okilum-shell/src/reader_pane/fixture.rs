@@ -1,5 +1,5 @@
 //! Fixture entry points for the split-pane integration harness
-//! (`tests/reader_pane.rs`, #3980, epic #3241). Compiled only into the
+//! (`tests/reader.rs` (`reader_pane`), #3980, epic #3241). Compiled only into the
 //! `reader-test-support` library; `Reader` stays private to the app and is
 //! reached through the accessors below.
 use super::*;
@@ -305,6 +305,11 @@ impl PaneReader {
         })
     }
 
+    pub fn recent_switcher_open(&self, visual: &mut VisualTestContext) -> bool {
+        self.entity
+            .read_with(visual, |r, _| r.recent_switcher.open())
+    }
+
     pub fn has_split(&self, visual: &mut VisualTestContext) -> bool {
         self.entity.read_with(visual, |r, _| r.split.is_some())
     }
@@ -390,7 +395,7 @@ impl PaneReader {
     ) {
         self.entity.update(visual, |r, cx| {
             r.scroll_to_position(start, cx);
-            r.pane.navigation.pending_landing = Some(marker);
+            r.pane.navigation.pending_landing = Some(marker.into());
             if reopen {
                 r.pane.reopen_as_new_pane();
             } else {
@@ -401,7 +406,7 @@ impl PaneReader {
 
     pub fn take_pending_landing_item(&self, visual: &mut VisualTestContext) -> Option<usize> {
         self.entity.update(visual, |r, _| {
-            r.pane.navigation.pending_landing.take().map(|p| p.item_ix)
+            r.pane.navigation.pending_landing.take().map(|p| p.item)
         })
     }
 

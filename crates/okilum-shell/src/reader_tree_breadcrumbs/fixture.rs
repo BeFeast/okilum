@@ -1,5 +1,5 @@
 //! Fixture entry points for the Tree integration harnesses
-//! (`tests/reader_tree_breadcrumbs.rs`, `tests/reader_batch.rs`, #3241).
+//! (`tests/reader.rs` (`reader_tree_breadcrumbs`), `tests/reader.rs` (`reader_batch`), #3241).
 //! Compiled only into the `reader-test-support` library; `Reader` stays
 //! private and is reached through [`TreeView`], which exposes what the tests
 //! drive and assert.

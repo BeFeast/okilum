@@ -91,7 +91,7 @@ def project(snapshot, config, thread, history=None):
     require(snapshot.get('payloadBudgetExceeded', False) is False, 'partial_source')
     require(history_complete(snapshot) or snapshot.get('hasMoreHistory') is True, 'partial_source')
     sequence = snapshot.get('snapshotSequence')
-    require(type(sequence) is int and 0 < sequence < 2**63)
+    require(type(sequence) is int and 0 < sequence < 2**63 - 1)
     p = snapshot.get('projection', {})
     require(p.get('thread', {}).get('id') == thread and
             p['thread'].get('projectId') == config['source_project_id'], 'source_scope')
@@ -158,11 +158,18 @@ def project(snapshot, config, thread, history=None):
         status = request.get('status')
         require(status in ('pending', 'resolved', 'expired', 'cancelled'))
         capability = request.get('responseCapability', {})
-        live = capability.get('type') == 'live' and isinstance(capability.get('providerSessionId'), str)
+        live = capability.get('type') == 'live'
+        if live:
+            text(capability.get('providerSessionId'))
+        # Keep the old digest as a prefix for upgrading observations at an
+        # unchanged native cursor. Replies must match the entire revision.
+        content = digest({'source': source, 'fields': fields, 'capability': capability})
+        issuance = digest({'turn': turn_id, 'node': request.get('nodeId'),
+                           'created': request.get('createdAt'), 'ref': request.get('nativeRequestRef'),
+                           'item': item.get('id')})
         q = {'id': str(uuid.uuid5(NAMESPACE, canonical(source))),
              'project_id': config['project_id'], 'source': source,
-             'source_revision': digest({'source': source, 'fields': fields,
-                                        'capability': capability}),
+             'source_revision': content + '.' + issuance,
              'state': {'pending': 'pending', 'resolved': 'answered',
                        'expired': 'withdrawn', 'cancelled': 'withdrawn'}[status],
              'fields': fields, 'can_reply': status == 'pending' and live and
@@ -299,6 +306,10 @@ class Journal:
                 # One cursor is one source state. Recovery may add or lose
                 # older rows between polls, but never change a known question.
                 now, before = without_titles(body), without_titles(old[1])
+                for key in now.keys() & before.keys():
+                    revision = now[key][0]['source_revision']
+                    if before[key][0]['source_revision'] == revision.partition('.')[0]:
+                        before[key][0]['source_revision'] = revision
                 require(all(now[k] == before[k] for k in now.keys() & before.keys()),
                         'source_cursor_conflict')
         with self.db:
@@ -368,17 +379,20 @@ class T3(Http):
         return self.request('GET', '/api/orchestration/threads/' + urllib.parse.quote(thread, safe='') +
                             '/history?' + urllib.parse.urlencode({'cursor': cursor}))
 
-    def respond(self, command):
+    def respond(self, command, before_send):
         # Transport is deliberately limited to native question answers.
         require(command['type'] == 'runtime-request.respond', 'unsupported_command')
-        result = self._rpc('orchestration.dispatchCommand', command)
+        result = self._rpc('orchestration.dispatchCommand', command, before_send)
+        if result is None:
+            return False
         require(type(result.get('sequence')) is int, 'source_outcome_uncertain')
+        return True
 
     def launch(self, command):
         result = self._rpc('orchestration.launchThread', command)
         require(result.get('threadId') == command['threadId'], 'source_outcome_uncertain')
 
-    def _rpc(self, method, command):
+    def _rpc(self, method, command, before_send=None):
         require(method in ('orchestration.dispatchCommand', 'orchestration.launchThread'), 'unsupported_command')
         try:
             from websockets.sync.client import connect
@@ -387,8 +401,11 @@ class T3(Http):
                 parts.netloc, parts.path + '/ws', 'orchestrationProtocol=2', ''))
             with connect(url, additional_headers={'Authorization': 'Bearer ' + self.token},
                          proxy=None, open_timeout=15, close_timeout=1, max_size=LIMIT) as ws:
-                ws.send(canonical({'_tag':'Request','id':command['commandId'],
-                    'tag':method,'headers':[],'payload':command}))
+                frame = canonical({'_tag':'Request','id':command['commandId'],
+                    'tag':method,'headers':[],'payload':command})
+                if before_send is not None and not before_send():
+                    return None
+                ws.send(frame)
                 deadline = time.monotonic() + 20
                 while time.monotonic() < deadline:
                     incoming = json.loads(ws.recv(timeout=max(0.01, deadline-time.monotonic())))
@@ -400,6 +417,8 @@ class T3(Http):
                             require(result.get('_tag') == 'Success' and isinstance(result.get('value'), dict), 'source_outcome_uncertain')
                             return result['value']
                 raise Unavailable('source_outcome_uncertain')
+        except Unavailable:
+            raise
         except Exception:
             raise Unavailable('source_outcome_uncertain') from None
 
@@ -446,13 +465,18 @@ class Runner:
         history = recover_history(self.source, thread, snapshot, missing) if missing else {}
         sequence, records, incomplete = project(snapshot, self.config, thread, history)
         self.journal.observe(thread, sequence, records)
-        for question, _ in records.values():
-            self.inbox.observe(question, sequence)
+        self.publish(records, sequence)
         if recover and incomplete:
             self.partial[thread] = incomplete
         elif recover:
             self.partial.pop(thread, None)
         return records, incomplete
+
+    def publish(self, records, sequence):
+        # Inbox forbids revision changes at equal cursors. Reserve one step
+        # for the issuance digest upgrade, keeping raw cursors in the journal.
+        for question, _ in records.values():
+            self.inbox.observe(question, sequence + 1)
 
     def step(self):
         """One poll. Returns threads whose source is partial (held, not failed).
@@ -555,8 +579,25 @@ class Runner:
         self.inbox.advance(op, 'uncertain', 'recovery_required' if recovery or not fresh else None)
         if recovery or not fresh:
             return
-        self.journal.mark_attempt(op, command)
-        self.source.respond(command)
+
+        def before_send():
+            # Inbox writes and the WebSocket handshake can both outlive the
+            # question. Do no network I/O between this check and ws.send.
+            thread = source['thread_id']
+            sequence, records, incomplete = project(self.source.snapshot(thread), self.config, thread)
+            self.journal.observe(thread, sequence, records)
+            if not self._dispatchable(q, (records, incomplete)):
+                self.publish(records, sequence)
+                if q['id'] in incomplete:
+                    self.partial.setdefault(thread, set()).update(incomplete)
+                else:
+                    self.inbox.advance(op, 'rejected', 'source_stale')
+                return False
+            self.journal.mark_attempt(op, command)
+            return True
+
+        if not self.source.respond(command, before_send):
+            return
         # A receipt means accepted, not delivered. Lost receipts are reconciled
         # on a later step without invoking respond again.
         self.inbox.advance(op, 'accepted')

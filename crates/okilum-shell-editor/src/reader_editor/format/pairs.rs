@@ -71,25 +71,29 @@ pub fn typed_text(
             return Some(edit);
         }
     }
-    let lstart = rope_text::line_start(text, selection.start);
-    if !may_format(ch, !selection.is_empty(), pairing) || rope_text::in_code(text, lstart) {
+    if !may_format(ch, !selection.is_empty(), pairing) {
         return None;
     }
-    if !selection.is_empty() {
+    let lstart = rope_text::line_start(text, selection.start);
+    let edit = if selection.is_empty() {
+        let at = selection.start;
+        let next = text.rope().slice(at..).chars().next();
+        typed_on_rope(text, lstart, at, next, ch)?
+    } else {
         let close = if WRAP.contains(&ch) { ch } else { closer(ch)? };
         let width = ch.len_utf8();
-        return Some(TypedEdit {
+        TypedEdit {
             insert_typed: false,
             edits: vec![
                 (selection.start..selection.start, ch.to_string()),
                 (selection.end..selection.end, close.to_string()),
             ],
             selection: selection.start + width..selection.end + width,
-        });
-    }
-    let at = selection.start;
-    let next = text.rope().slice(at..).chars().next();
-    typed_on_rope(text, lstart, at, next, ch)
+        }
+    };
+    // Last: this scans the note from its start to the caret, and most typed
+    // quotes and brackets ("don't", a closer) have no edit to refuse (#3564).
+    (!rope_text::in_code(text, lstart)).then_some(edit)
 }
 
 fn typed_on_rope(
@@ -299,6 +303,33 @@ mod tests {
         }
         let close = closer(ch)?;
         free.then(|| pair(close))
+    }
+
+    /// #3564: a typed character that pairs nothing must not look for fences
+    /// from the start of the note; one that pairs still must.
+    #[test]
+    fn issue3564_only_a_character_with_an_edit_scans_the_note() {
+        let pairing = Pairing {
+            brackets: true,
+            markdown: true,
+            fences: true,
+        };
+        let prose = "plain prose line\n".repeat(8 * 1024);
+        let scan = |tail: &str, ch: char| {
+            let text = Text::from(format!("{prose}{tail}"));
+            let at = text.len();
+            reset_work();
+            let edit = typed_text(&text, at..at, ch, pairing);
+            (edit.is_some(), take_work().scanned_bytes)
+        };
+        for (tail, ch) in [("don", '\''), ("say \"hi", '"'), ("f(x", ')'), ("a", '*')] {
+            let (edited, scanned) = scan(tail, ch);
+            assert!(!edited, "{tail}{ch}");
+            assert!(scanned < 256, "{tail}{ch} scanned {scanned} bytes");
+        }
+        let (edited, scanned) = scan("call", '(');
+        assert!(edited);
+        assert!(scanned >= prose.len(), "control: {scanned}");
     }
 
     #[test]

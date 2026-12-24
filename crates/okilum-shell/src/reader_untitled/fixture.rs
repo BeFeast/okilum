@@ -1,5 +1,5 @@
 //! Fixture entry points for the untitled draft integration harness
-//! (`tests/reader_untitled.rs`, #4008, epic #3241). Compiled only into the
+//! (`tests/reader.rs` (`reader_untitled`), #4008, epic #3241). Compiled only into the
 //! `reader-test-support` library; `Reader` stays private to the app and is
 //! reached through the narrow handle below.
 use super::*;

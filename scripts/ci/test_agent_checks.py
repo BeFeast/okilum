@@ -1088,6 +1088,11 @@ class HelperFlowTests(unittest.TestCase):
                     for package in ('okilum-write-authority', 'okilum-core',
                                     'okilum-shell', 'okilum-t3'):
                         self.assertIn('-p ' + package, selected[0])
+                # Short reader-test-support suites must scope to explicit --test targets
+                # so they do not compile every integration harness inside a 120-300s group (#4016).
+                for call in calls:
+                    if 'reader-test-support' in call and '-p okilum-pdf ' not in call:
+                        self.assertIn('--test ', call, call)
                 # Separate feature/no-default policies retain their own roots.
                 image = next(call for call in calls if '--all-features' in call)
                 portable = next(call for call in calls if '--test portable_reader' in call)

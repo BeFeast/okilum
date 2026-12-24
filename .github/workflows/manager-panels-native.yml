@@ -64,7 +64,7 @@ jobs:
           cargo test --locked -p okilum-shell --lib project:: -- --nocapture --test-threads=1
           # Project navigation Reader tests (workspace #3983; icons and
           # local-without-T3 #4008) run from the reader-test-support target.
-          harness=(-p okilum-shell --features reader-test-support --test reader_project_navigation)
+          harness=(-p okilum-shell --features reader-test-support --test reader)
           cargo test --locked "${harness[@]}" reader_project_navigation:: -- --list > "$RUNNER_TEMP/manager-tests.txt"
           grep -q ': test$' "$RUNNER_TEMP/manager-tests.txt"
           cargo test --locked "${harness[@]}" reader_project_navigation:: -- --nocapture --test-threads=1

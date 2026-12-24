@@ -313,3 +313,25 @@ in its ancestry and offers version 2 built from it (uppercase, padded, to
 exercise normalization): no offer, no archive request, `report 0`, version 1
 still installed. `newer-source` is the positive control with a source outside
 the ancestry: the same lifecycle as `unchanged` installs version 2.
+
+## One run before install (#3797)
+
+macOS checks a published, notarized build before its first instruction. On an
+M4 this held the first launch after an update for 1.1–1.4 s. At verified Ready
+the bridge starts the unpacked update once with `--build-info`, so that wait
+passes while the person still works in the old version. The run needs the running
+app's designated requirement and the selected build's code hash and version, all
+checked on the suspended process. It gets its own
+state directory and none of the parent's `OKILUM_` variables. Two unpacked builds
+of the same version, or an entry that cannot be read, are ambiguous: nothing runs. The update shares a process
+group with a small guard that kills the group when Okilum closes its pipe or
+exits, so cancel, a new cycle, Quit and a crash all end the run without waiting.
+
+Hosted regressions: `warm-run` requires exactly one such run of version 2 before
+Restart, then installs it; its negative control removes the call. Every other
+scenario requires that no update ran: their ad-hoc signatures do not satisfy the
+requirement. `scripts/ci/sparkle-warm-run.py` holds the
+process at fixed points and checks each outcome by process id: a trusted run, a
+foreign signature, two matching builds, a build replaced after selection, cancel during the spawn and during the
+check, a stalled update, and Okilum exiting around a stalled or suspended one.
+The delay itself needs a notarized build and is not measured there.

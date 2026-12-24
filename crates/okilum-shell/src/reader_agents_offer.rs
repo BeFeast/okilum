@@ -458,7 +458,7 @@ impl Reader {
         reader_features::set_enabled(feature, true, cx);
         if !reader_features::enabled(feature, cx) {
             reader_toast::error(
-                format!("Could not enable {module}. Check Settings → Features."),
+                format!("Could not enable {module}. Check Settings → Modules."),
                 window,
                 cx,
             );

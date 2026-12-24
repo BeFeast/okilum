@@ -352,7 +352,17 @@ class Admission(unittest.TestCase):
         with patch.object(hourly.subprocess, 'check_output', side_effect=[self.tip, SOURCE]), \
                 patch.object(hourly.subprocess, 'run') as run:
             hourly.certification_source(env)
+            self.assertEqual(run.call_args_list[0].args[0],
+                             ['git', '-c', 'protocol.version=2', 'fetch', '--no-tags',
+                              '--depth=1', '--filter=blob:none', 'origin', SOURCE])
             self.assertEqual(run.call_args_list[-1].args[0], ['git', 'checkout', '--detach', SOURCE])
+        # When the workflow checkout already matches the requested certification
+        # source, skip redundant fetch/checkout while keeping all validations.
+        same_env = dict(env, CERTIFICATION_SOURCE=self.tip, GITHUB_SHA=self.tip)
+        with patch.object(hourly.subprocess, 'check_output', side_effect=[self.tip, self.tip]), \
+                patch.object(hourly.subprocess, 'run') as run:
+            hourly.certification_source(same_env)
+            run.assert_not_called()
         for change in [dict(CERTIFICATION_SOURCE='main'), dict(GITHUB_REF='refs/heads/feature'),
                        dict(GITHUB_EVENT_NAME='pull_request')]:
             with self.subTest(change=change), self.assertRaises(ValueError):

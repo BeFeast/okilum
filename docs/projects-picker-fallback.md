@@ -22,7 +22,7 @@ match.
 
 | Origin | How the picker knows | Data A4 may use | Result |
 |---|---|---|---|
-| This machine | The primary T3 connection (Settings → T3) has a loopback host: `localhost`, `127.0.0.0/8` or `::1` | The reported `workspaceRoot`, made canonical on this machine. It must be absolute and an existing directory. Lifecycle descriptors on the canonical path between the goal folder and the workspace | Binds when the A4 conditions below hold |
+| This machine | The primary T3 connection (Settings → Agents and T3) has a loopback host: `localhost`, `127.0.0.0/8` or `::1` | The reported `workspaceRoot`, made canonical on this machine. It must be absolute and an existing directory. Lifecycle descriptors on the canonical path between the goal folder and the workspace | Binds when the A4 conditions below hold |
 | Direct remote server | The primary connection has any other host, including a LAN address or name that happens to reach this machine | Nothing | Never binds automatically. Path, symlinks and lifecycle at the same spelling on this machine say nothing about the server |
 | Linked machine | The row comes from a `t3_environment_links` peer | Nothing | Never binds automatically. A resolved local vault copy still serves the dashboard and files, as before |
 

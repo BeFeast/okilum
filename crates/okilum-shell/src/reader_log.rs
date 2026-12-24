@@ -50,12 +50,10 @@ impl Reader {
         });
         view.read(cx).focus_handle().clone().focus(window, cx);
         preview.log = Some(view);
+        self.clear_hover(cx);
         self.pane.file_preview = Some(preview);
         self.pane.navigation.history = vec![rel.clone()];
-        self.pane.navigation.history_positions = vec![ListOffset {
-            item_ix: 0,
-            offset_in_item: px(0.),
-        }];
+        self.pane.navigation.history_positions = vec![Default::default()];
         self.pane.navigation.history_ix = 0;
         self.pane.find_open = false;
         self.link_notice = None;

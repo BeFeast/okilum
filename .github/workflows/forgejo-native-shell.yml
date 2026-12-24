@@ -93,7 +93,7 @@ jobs:
         foreach ($pair in @(
             @('okilum-shell-platform', 'windows_clipboard', '--lib'),
             @('okilum-shell-platform', 'windows_note_clipboard', '--lib'),
-            @('okilum-shell', 'windows_note_clipboard', '--features=reader-test-support --test=windows_note_clipboard_reader'),
+            @('okilum-shell', 'windows_note_clipboard', '--features=reader-test-support --test=reader'),
             @('okilum-shell-platform', 'note_paste::router::tests::', '--lib'),
             @('okilum-shell-platform', 'note_paste::title::tests::', '--lib'))) {
           $pkg = $pair[0]
@@ -119,12 +119,17 @@ jobs:
       run: |
         $env:OKILUM_WINDOWS_ICON = Join-Path $env:GITHUB_WORKSPACE 'target/windows-dist/okilum.ico'
         rustup show active-toolchain; if ($LASTEXITCODE) { exit $LASTEXITCODE }
-        $a = @('test', '--locked', '-p', 'okilum-shell', '--lib', $env:FILTER)
+        # The first-run Reader tests moved out of okilum-shell's lib (#4001)
+        # into reader_open, now a module of the one `reader` target (#4144);
+        # `--lib` matches none of them. The Sync pairing `guided_first_run_*`
+        # tests in the same target are not part of this lane.
+        $a = @('test', '--locked', '-p', 'okilum-shell', '--features', 'reader-test-support', '--test', 'reader', $env:FILTER)
+        $skip = @('--skip', 'guided_first_run')
         # Positive control: a renamed test must not leave this lane running nothing.
-        $list = & cargo @a -- --list; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        $list = & cargo @a -- @skip --list; if ($LASTEXITCODE) { exit $LASTEXITCODE }
         $list
         if (-not ($list | Select-String ': test$')) { Write-Error "No test matches $env:FILTER"; exit 1 }
-        & cargo @a -- --nocapture --test-threads=1; exit $LASTEXITCODE
+        & cargo @a -- @skip --nocapture --test-threads=1; exit $LASTEXITCODE
       name: Run native tests
     - shell: pwsh
       env:
@@ -154,7 +159,7 @@ jobs:
       run: |
         # #3109: the Velopack hook stops Sync first and keeps Okilum\Sync on NTFS.
         $env:OKILUM_WINDOWS_ICON = Join-Path $env:GITHUB_WORKSPACE 'target/windows-dist/okilum.ico'
-        $shellList = & cargo test --locked -p okilum-shell --features reader-test-support --test app_footprint app_footprint::tests:: -- --list
+        $shellList = & cargo test --locked -p okilum-shell --features reader-test-support --test reader app_footprint::tests:: -- --list
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         $platformList = & cargo test --locked -p okilum-shell-platform --lib app_footprint_purge::tests:: -- --list
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -176,7 +181,7 @@ jobs:
         }
         cargo test --locked -p okilum-shell-platform --lib app_footprint_purge::tests:: -- --nocapture --test-threads=1
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
-        cargo test --locked -p okilum-shell --features reader-test-support --test app_footprint app_footprint::tests:: -- --nocapture --test-threads=1
+        cargo test --locked -p okilum-shell --features reader-test-support --test reader app_footprint::tests:: -- --nocapture --test-threads=1
         exit $LASTEXITCODE
 
     - name: Run owned non-modal tool regressions
@@ -191,10 +196,10 @@ jobs:
         }
         cargo test --locked -p okilum-shell-platform --lib reader_owned_windows:: -- --nocapture --test-threads=1
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
-        cargo test --locked -p okilum-shell --features reader-test-support --test reader_settings owned_ -- --nocapture --test-threads=1
+        cargo test --locked -p okilum-shell --features reader-test-support --test reader reader_settings::tests::owned_ -- --nocapture --test-threads=1
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         # The owned Feedback window runs from the reader-test-support integration target (#3977).
-        cargo test --locked -p okilum-shell --features reader-test-support --test reader_feedback owned_ -- --nocapture --test-threads=1
+        cargo test --locked -p okilum-shell --features reader-test-support --test reader reader_feedback::ui_tests::owned_ -- --nocapture --test-threads=1
         exit $LASTEXITCODE
 
     - name: Run own-window capture regressions
@@ -203,7 +208,7 @@ jobs:
         # #1502: PrintWindow on our own HWND, GDI and the GPUI-style
         # DirectComposition swap chain, plus the Feedback button route.
         $env:OKILUM_WINDOWS_ICON = Join-Path $env:GITHUB_WORKSPACE 'target/windows-dist/okilum.ico'
-        foreach ($pair in @(@('okilum-shell-platform', '--lib', 'own_window_capture'), @('okilum-shell', '--features', 'reader-test-support', '--test', 'reader_feedback', 'feedback1502_'))) {
+        foreach ($pair in @(@('okilum-shell-platform', '--lib', 'own_window_capture'), @('okilum-shell', '--features', 'reader-test-support', '--test', 'reader', 'feedback1502_'))) {
           $pkg = $pair[0]
           $target = $pair[1..($pair.Length - 2)]
           $filter = $pair[$pair.Length - 1]

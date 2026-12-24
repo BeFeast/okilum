@@ -5,6 +5,7 @@ use crate::appearance::AppearancePreference;
 use crate::prelude::*;
 use anyhow::Context as _;
 use gpui_component::ThemeMode;
+use okilum_core::records::origin::GeneratedBlock;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
@@ -15,17 +16,39 @@ use crate::reading_density::ReadingDensity;
 const VERSION: u32 = 1;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// A reading place: a list item of the rendered note and the distance into it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Position {
     pub item: usize,
     pub offset: f32,
+    /// The place on a topic page, if a generated block was at the top (#4192).
+    /// `item` is then the nearest block of the note itself.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_place"
+    )]
+    pub generated: Option<GeneratedPlace>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GeneratedPlace {
+    #[serde(flatten)]
+    pub block: GeneratedBlock,
+    pub offset: f32,
+}
+/// A section this build does not know loses the place, not the whole layout.
+fn known_place<'de, D: serde::Deserializer<'de>>(
+    from: D,
+) -> Result<Option<GeneratedPlace>, D::Error> {
+    let value = serde_json::Value::deserialize(from)?;
+    Ok(serde_json::from_value(value).ok())
 }
 impl From<ListOffset> for Position {
     fn from(value: ListOffset) -> Self {
         Self {
             item: value.item_ix,
             offset: value.offset_in_item.into(),
+            generated: None,
         }
     }
 }
@@ -665,7 +688,9 @@ pub fn install_prepared(prepared: Prepared, cx: &mut App) {
         flush_gate: Arc::new(async_lock::Mutex::new(())),
         pending: None,
     });
-    cx.on_app_quit(|cx| {
+    let mut saving = Some(crate::quit_watchdog::saving());
+    cx.on_app_quit(move |cx| {
+        let _saving = saving.take();
         record_open_windows(cx);
         flush(cx);
         async {}
@@ -2783,6 +2808,36 @@ mod tests {
     }
 
     #[test]
+    fn a_topic_page_place_survives_a_restart_and_never_breaks_a_layout() {
+        use okilum_core::records::origin::{Part, Section};
+        let position = Position {
+            item: 2,
+            offset: 0.,
+            generated: Some(GeneratedPlace {
+                block: GeneratedBlock {
+                    section: Section::AllNotes,
+                    part: Part::Block(1),
+                    nth: 3,
+                },
+                offset: 12.,
+            }),
+        };
+        let json = serde_json::to_string(&position).unwrap();
+        assert_eq!(serde_json::from_str::<Position>(&json).unwrap(), position);
+        // State written before the field, and by a build with another section.
+        let plain = Position {
+            generated: None,
+            ..position
+        };
+        let old = r#"{"item":2,"offset":0.0}"#;
+        assert_eq!(serde_json::to_string(&plain).unwrap(), old);
+        assert_eq!(serde_json::from_str::<Position>(old).unwrap(), plain);
+        let unknown = json.replace("all_notes", "a_later_section");
+        assert_ne!(unknown, json);
+        assert_eq!(serde_json::from_str::<Position>(&unknown).unwrap(), plain);
+    }
+
+    #[test]
     fn split_layout_is_versioned_optional_and_never_inherited() {
         let legacy: Layout = serde_json::from_str(r#"{"note":"home.md"}"#).unwrap();
         assert!(legacy.split.is_none());
@@ -2795,11 +2850,13 @@ mod tests {
                     position: Position {
                         item: 7,
                         offset: -3.,
+                        generated: None,
                     },
                 }],
                 position: Position {
                     item: 7,
                     offset: -3.,
+                    generated: None,
                 },
                 source: true,
                 active_left: false,
@@ -3690,6 +3747,7 @@ mod tests {
             position: Position {
                 item: 5,
                 offset: 14.,
+                generated: None,
             },
         });
         cx.update(|cx| {

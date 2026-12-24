@@ -52,6 +52,22 @@ fn open_file<'a>(
     )
 }
 
+/// A new editor can get the memory of a released one. Replacing the state in
+/// place makes that certain, instead of leaving it to the allocator (#4178).
+#[gpui::test]
+fn source_stamp_of_a_new_editor_differs_in_reused_memory(cx: &mut TestAppContext) {
+    cx.update(fixture::test_init);
+    let visual = cx.add_empty_window();
+    let input = visual.update(|window, cx| cx.new(|cx| EditorState::new(window, cx)));
+    input.update_in(visual, |input, window, cx| {
+        let old = input.source_stamp();
+        *input = EditorState::new(window, cx);
+        let new = input.source_stamp();
+        assert_eq!(new.generation, old.generation);
+        assert_ne!(new.document, old.document);
+    });
+}
+
 #[gpui::test]
 fn edit2804_read_releases_editor_before_focus_lookup_and_preserves_history(
     cx: &mut TestAppContext,

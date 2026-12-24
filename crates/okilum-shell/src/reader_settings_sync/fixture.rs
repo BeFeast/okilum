@@ -1,5 +1,5 @@
 //! Fixture entry points for the Sync settings integration harness
-//! (`tests/reader_settings_sync.rs`, #3981, epic #3241). Compiled only into the
+//! (`tests/reader.rs` (`reader_settings_sync`), #3981, epic #3241). Compiled only into the
 //! `reader-test-support` library on Unix; `Reader` and app globals stay private
 //! and are reached through the functions below.
 use crate::{
@@ -151,8 +151,8 @@ pub fn open_reader_root(window: &mut Window, cx: &mut Context<Root>) -> Root {
     Root::new(reader, window, cx)
 }
 
-/// Builds the Share with Sync menu item for the Reader mounted in `window`.
-pub fn share_sync_menu_item(window: &mut Window, cx: &App) -> gpui_component::menu::PopupMenuItem {
+/// Runs «Share with another computer…» for the Reader mounted in `window`.
+pub fn share_sync(window: &mut Window, cx: &mut App) {
     let root = window.root::<Root>().flatten().expect("a Reader window");
     let reader: Entity<Reader> = root
         .read(cx)
@@ -160,5 +160,5 @@ pub fn share_sync_menu_item(window: &mut Window, cx: &App) -> gpui_component::me
         .clone()
         .downcast::<Reader>()
         .expect("the root view is a Reader");
-    reader_settings::share_sync_menu_item(reader.downgrade())
+    reader_settings::share_sync(reader.downgrade(), cx)
 }

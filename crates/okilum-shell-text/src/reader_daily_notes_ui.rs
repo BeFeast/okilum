@@ -174,7 +174,7 @@ pub fn setup_dialog(dialog: Dialog, props: SetupDialogProps, cx: &mut App) -> Di
                 .debug_selector(|| "daily-setup".into())
                 .child(div().text_sm().child(
                     "Today's note goes into a folder of its own, created from a template. \
-                     You can change both later in Settings → Vault.",
+                     You can change both later in Settings → Daily notes.",
                 ))
                 .child(row(
                     "Folder",

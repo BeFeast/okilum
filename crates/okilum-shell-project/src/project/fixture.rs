@@ -57,6 +57,9 @@ pub struct Fake {
     pub local_projects: Mutex<Option<Vec<Project>>>,
     pub local_creates: Mutex<Vec<String>>,
     pub local_starts: Mutex<Vec<String>>,
+    /// `(project, title)` of every edit-batch session (#3961); `None` keeps
+    /// the gateway's own refusal to create sessions.
+    pub batch_sessions: Mutex<Option<Vec<(String, String)>>>,
     /// Replays one frame of the recorded T3 launch fixture (#1420):
     /// `{"frame": {manager, executors}, "timelines": {...}, "receipt": {...}}`.
     pub launch_t3: Mutex<Option<serde_json::Value>>,
@@ -123,6 +126,30 @@ impl ManagerGateway for Fake {
     fn start_manager(&self, project: &str, _: &str, _: &str) -> Result<String> {
         self.local_starts.lock().unwrap().push(project.into());
         Ok("mcp:fixture-local-manager".into())
+    }
+    fn manager_operation_scope(&self, _: Option<&str>) -> Result<String> {
+        match *self.batch_sessions.lock().unwrap() {
+            Some(_) => Ok("fixture-scope".into()),
+            None => Err(GatewayError::NotConnected),
+        }
+    }
+    fn create_empty_manager(
+        &self,
+        _: Option<&str>,
+        project: &str,
+        title: &str,
+        _: &str,
+        _: &str,
+    ) -> Result<String> {
+        match self.batch_sessions.lock().unwrap().as_mut() {
+            Some(sessions) => {
+                sessions.push((project.into(), title.into()));
+                Ok("mcp:fixture-batch".into())
+            }
+            None => Err(GatewayError::Unsupported {
+                tool: "t3_thread_launch".into(),
+            }),
+        }
     }
     fn list_threads(&self, project: &str) -> Result<Vec<ThreadSummary>> {
         if let Some(t3) = self.launch_t3.lock().unwrap().as_ref() {
@@ -459,7 +486,7 @@ pub fn open_with_mounted_header(
         open_mounted_header(state, gateway, cx);
         return true;
     }
-    cx.open_window(
+    let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
@@ -481,8 +508,10 @@ pub fn open_with_mounted_header(
             });
             cx.new(|cx| Root::new(view, window, cx))
         },
-    )
-    .expect("Project fixture window");
+    );
+    // GPUI 0.3 opens the window asynchronously.
+    cx.spawn(async move |_| opened.await.expect("Project fixture window"))
+        .detach();
     true
 }
 

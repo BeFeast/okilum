@@ -22,7 +22,9 @@ pub(super) fn install(
     cx.on_action(move |_: &NewDraftWindow, cx| {
         super::open(session.clone(), None, cx);
     });
-    cx.set_dock_menu(vec![gpui::MenuItem::action("New draft", NewDraftWindow)]);
+    after_first_frame::run_once(after_first_frame::Moment::FirstFrame, cx, |cx| {
+        cx.set_dock_menu(vec![gpui::MenuItem::action("New draft", NewDraftWindow)]);
+    });
 }
 
 fn local(key: Option<okilum_draft_shortcut::Key>) -> Result<()> {
@@ -67,8 +69,11 @@ fn prepared(mut preference: Preference) -> Result<Preference> {
     Ok(preference)
 }
 
-pub(super) fn start(preference: Preference, cx: &mut App) {
+/// Probe the agent and register the key; runs after the first frame (#3814).
+pub(super) fn start(cx: &mut App) {
     let state = cx.global::<State>();
+    // Settings may have changed it since launch.
+    let preference = state.preference.clone();
     let managed = state.macos.managed;
     if state.error.is_none() && (preference.enabled || managed) {
         apply(preference, false, cx);

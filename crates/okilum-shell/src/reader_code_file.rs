@@ -13,8 +13,6 @@ pub(crate) use okilum_shell_viewers::reader_code_file::{
 #[cfg(feature = "data-view-native-harness")]
 pub(crate) mod native_harness;
 #[cfg(feature = "data-view-native-harness")]
-mod preview_harness;
-#[cfg(feature = "data-view-native-harness")]
 mod toolbar_native;
 
 impl Reader {
@@ -142,6 +140,7 @@ impl Reader {
 impl Reader {
     /// Native regression tests inspect the loaded read-only editor directly.
     #[cfg(any(test, feature = "reader-test-support"))]
+    #[cfg_attr(test, allow(dead_code))]
     pub(crate) fn code_view_input(&self, cx: &App) -> Option<Entity<EditorState>> {
         self.pane
             .file_preview

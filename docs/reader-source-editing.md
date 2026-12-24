@@ -195,7 +195,7 @@ fence (#1893). The caret stays at the opener for the language; Enter enters the
 empty block. An adjacent empty closer grows with a longer opening fence.
 Existing code bodies/closers and nonempty line suffixes stay literal. One Undo
 removes the assistance while retaining the typed opening marks. The independent
-Settings → Editor → Close code fences switch defaults on, including in older
+Settings → Reading and editing → Close code fences switch defaults on, including in older
 profiles without that key. Quote markers and original indentation are retained;
 each opening-line list marker, including an ordered marker, becomes continuation
 spaces at its own nesting level. Fence marks on the same line after a task
@@ -242,7 +242,7 @@ nothing says why.
 Smart paste (#1611) decides by the clipboard and the caret, first match wins:
 inside a fenced code block the plain text (with the fence's quote or list
 prefix); files, copied into the attachment folder in the background and
-embedded (vault files are linked in place; above Settings > Editor's threshold a
+embedded (vault files are linked in place; above Settings > Files and images' threshold a
 Copy / Link to Original / Cancel prompt); image data, saved and embedded; IDE
 code (VS Code editor data, or all-monospace HTML/RTF over several lines) as a
 fence with its language; HTML or RTF converted to Markdown by `okilum-paste`,

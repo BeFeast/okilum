@@ -1,5 +1,5 @@
-# Settings → Features explains where Now lives (#3513). An ordinary vault in
-# Tree opens Features, which names Now beside Tree and keeps it apart from the
+# Settings → Modules explains where Now lives (#3513). An ordinary vault in
+# Tree opens Modules, which names Now beside Tree and keeps it apart from the
 # managed Workspace switch. Leaving Settings returns to the unchanged Tree;
 # Now appears only after the user selects it in the sidebar.
 note: |
@@ -24,7 +24,7 @@ steps:
     keys: [comma]
     mods: [ctrl]
     wait: 1
-    region: [480, 160, 590, 480]
+    region: [480, 100, 590, 600]
     text: beside Tree
   - id: tree-unchanged
     keys: [Escape]
@@ -33,7 +33,7 @@ steps:
     text: scenario
     text_absent: Rescan
   - id: select-now
-    click: [245, 70]
+    click: [191, 70]
     wait: 1
     region: [280, 40, 1060, 705]
     text: Rescan

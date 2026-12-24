@@ -46,6 +46,7 @@ FAST_REQUIRED = {"Prepare and verify pinned vendor and comrak", "Check formattin
                  "Verify agent helper controls", "Run CI, releases and updater Python suites",
                  "Verify bundled Sync Help and brand", "Lint every workspace target offline",
                  "Check release binaries without test features",
+                 "Check okilum-shell harness feature combinations",
                  "Verify every pre-merge phase passed"}
 
 

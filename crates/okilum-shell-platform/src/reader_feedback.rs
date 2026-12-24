@@ -18,6 +18,7 @@ pub struct FeedbackUiHooks {
     pub build_version: &'static str,
     pub source_commit: &'static str,
     pub channel: fn() -> &'static str,
+    pub test_build: fn() -> Option<&'static str>,
     pub os_version: fn() -> String,
     pub network_failure: fn(&str, &anyhow::Error),
     pub feedback_delivery: fn(&str),
@@ -158,6 +159,7 @@ pub fn metadata(window: &Window, cx: &App) -> Metadata {
         version: h.release_version.into(),
         build: h.build_version.into(),
         channel: (h.channel)().to_ascii_lowercase(),
+        test_build: (h.test_build)().map(Into::into),
         source: h.source_commit.into(),
         os: std::env::consts::OS.into(),
         os_version: (h.os_version)(),
@@ -377,11 +379,16 @@ struct FeedbackWindow {
     _state: Subscription,
 }
 impl Render for FeedbackWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = self.view.clone();
         let p = brand::palette(cx);
+        // A tiling compositor decorates the window itself but may draw no
+        // border, and the form has its owner's background color (#4172).
+        let own_frame = cfg!(target_os = "linux")
+            && matches!(window.window_decorations(), gpui::Decorations::Server);
         v_flex()
             .size_full()
+            .when(own_frame, |view| view.border_1().border_color(p.border))
             .bg(p.surface)
             .text_color(p.text)
             .key_context("OkilumFeedbackWindow")
@@ -604,6 +611,9 @@ impl FeedbackView {
         {
             Ok(saved) => {
                 let (drafts, errors) = saved.unwrap_or_default();
+                for error in &errors {
+                    eprintln!("Feedback recovery: {error}");
+                }
                 (drafts, (!errors.is_empty()).then(|| errors.join("\n")))
             }
             Err(error) => (
@@ -1115,6 +1125,11 @@ impl FeedbackView {
     }
     pub fn send(&mut self, cx: &mut Context<Self>) {
         if !self.can_send(cx) {
+            return;
+        }
+        if let Err(error) = self.delivery.check_retry() {
+            self.state = SendState::Failed(error.to_string());
+            cx.notify();
             return;
         }
         self._draft_checkpoint = None;

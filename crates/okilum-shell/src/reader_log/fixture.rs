@@ -1,5 +1,5 @@
 //! Fixture entry points for the Reader log integration harness
-//! (`tests/reader_log.rs`, epic #3241). Compiled only into the
+//! (`tests/reader.rs` (`reader_log`), epic #3241). Compiled only into the
 //! `reader-test-support` library; `Reader` stays private to the app and is
 //! reached through borrowed views that expose what the log tests assert.
 use super::*;

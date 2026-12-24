@@ -1,7 +1,7 @@
 //! Open / Drafts sidebar section UI below the app crate (epic #3241).
 use crate::prelude::*;
 use crate::reader_chrome::{reader_icon_button, READER_ICON_BUTTON_SIZE};
-use gpui_component::IconName;
+use gpui_component::{Icon, IconName};
 
 /// Header row height (`Button::small()` is `h_6`, 1.5 rem; set explicitly below).
 const HEADER_HEIGHT_REMS: f32 = 1.5;
@@ -29,6 +29,8 @@ pub type DraftAppAction = Rc<dyn Fn(&mut App)>;
 
 pub struct OpenDraftRowView {
     pub key: SharedString,
+    /// The file's type glyph.
+    pub glyph: Icon,
     pub label: String,
     pub suffix: Option<String>,
     pub dirty: bool,
@@ -91,6 +93,7 @@ pub fn render_open_drafts(
                             .child(div().w(px(8.)).flex_shrink_0().when(row.dirty, |marker| {
                                 marker.child(div().size(px(5.)).rounded_full().bg(primary))
                             }))
+                            .child(row.glyph.xsmall().text_color(muted))
                             .child(
                                 div()
                                     .flex_1()
@@ -144,6 +147,7 @@ mod tests {
                 (0..count)
                     .map(|index| OpenDraftRowView {
                         key: format!("draft-{index}").into(),
+                        glyph: crate::file_glyph::for_path("draft.md"),
                         label: format!("Draft {index}"),
                         suffix: None,
                         dirty: index % 2 == 0,

@@ -265,7 +265,7 @@ fn without_a_token_nothing_is_sent() {
     let Outcome::Failed { message } = outcome(Err(error)) else {
         panic!("an error is not a share");
     };
-    assert!(message.contains("Settings → Editor"), "{message}");
+    assert!(message.contains("Settings → Files and images"), "{message}");
 }
 
 #[test]

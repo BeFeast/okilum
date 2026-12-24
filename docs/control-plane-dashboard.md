@@ -246,7 +246,19 @@ revision would bring its open revision back to «Ждёт тебя»: `via` may 
 string or missing (unknown channels are kept as written), `operation_id` may
 be `null` or missing (the overseer writes `null` for answers that did not
 come from Okilum), and other answer fields are ignored. A dangling
-`supersedes` is reported too. The fold is rebuilt on every load; there is no index on disk to delete. Check it with:
+`supersedes` is reported too.
+
+Options are read leniently too (#4146: the overseer wrote options without
+`key` on 2026-12, and each such line hid its item, among them an open
+blocking question). An option without a `key` gets its position key (`a`,
+`b`, …; answers name an option by position, the key is only shown), and the
+line reads as usual. When the options cannot be keyed safely (a position key
+equals a written one, an option has no label or is not an object, the
+options are not a list), the item is still shown, read-only, with the reason
+(`options_problem` in the `okilum-cored` output); its answer goes through T3.
+A bad line keeps the item `id` when it can be read (`item_id`). The Пульт
+names unreadable lines in one line at the top of «Нужно от меня» / «Waiting
+for you» (how many, and the first file and line). The fold is rebuilt on every load; there is no index on disk to delete. Check it with:
 
 ```sh
 okilum-cored control-plane --vault <vault> [--project <slug>] --format json
@@ -269,8 +281,13 @@ Choices made here (the simplest that fits the PRD):
   and waiting threads stay below it unchanged, so a new question shows before
   its log line arrives.
 - **Done today.** One row per topic with results written today (local
-  date), superseded and withdrawn results left out; settled threads stay
-  below.
+  date), superseded and withdrawn results left out (a `resolved` result is
+  listed: the overseer writes outcomes resolved, #4147); settled threads stay
+  below. The Grove card uses the same rule. A question or decision written
+  `resolved` today without an answer is inconsistent (both kinds wait for
+  Oleg's answer): its topic row is marked «без ответа» / «closed unanswered»
+  with that item's title. Its status is kept as written; it is not moved to
+  «Нужно от меня».
 - **Topics** replaces Notes when the folder's projects have items; every
   topic, last activity first. Notes stays for projects without logs.
 - **Topic column.** A row opens the topic in the dashboard's centered
@@ -359,8 +376,11 @@ On the matching paired T3 connection, the dashboard flushes queued replies
 when the live directory connects. Answers are delivered one at a time, and the
 vault's item logs are reloaded right before each dispatch. Only answers whose
 retained revision is still the open, unsuperseded revision with the same reply
-target are sent. While any item log is unreadable or has an unreadable line,
-nothing is sent: that line may be the item's newer revision. The topic shows
+target are sent. While a line that may be the item's newer revision is
+unreadable, its answer is not sent: a bad line of the same item `id`, or a
+line, file or folder whose item cannot be told in the `ops/items` folder of
+the item's winning revision (#4146). A bad line of another item, or in
+another project's folder, does not hold the answer. The topic shows
 why the answer is held, and the next flush or «Retry answer» checks again. A
 queued pending-request response is also checked against T3's live request
 right before dispatch. An item that was answered elsewhere (another

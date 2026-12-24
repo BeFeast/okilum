@@ -819,6 +819,56 @@ fn drawn(visual: &mut VisualTestContext, selector: &str) -> bool {
         .is_some_and(|b| b.size.width > px(1.) && b.left() >= px(0.) && b.right() <= viewport.width)
 }
 
+/// #4170: in a tree long enough to scroll, the scrollbar overlays the rows'
+/// right edge. The row's pin button stays clear of its track and clickable.
+#[gpui::test]
+fn the_pin_button_is_clickable_beside_the_tree_scrollbar(cx: &mut TestAppContext) {
+    let fixture = tempfile::tempdir().unwrap();
+    let vault = fixture.path().join("vault");
+    std::fs::create_dir_all(vault.join("Work")).unwrap();
+    std::fs::write(vault.join("note.md"), "# Note\n").unwrap();
+    for n in 10..90 {
+        std::fs::write(vault.join(format!("Work/n{n}.md")), "# Row\n").unwrap();
+    }
+    let (reader, visual) = open_reader(cx, fixture.path(), &vault);
+    reader.show_tree(visual);
+    visual.run_until_parked();
+    let rows = reader.tree_row_paths(visual);
+    if !rows.iter().any(|r| r == "Work/n10.md") {
+        click(visual, "folder-disclosure-Work");
+    }
+    assert!(drawn(visual, "tree-row-Work/n12.md"));
+    assert!(
+        !drawn(visual, "tree-row-Work/n89.md"),
+        "control: the tree overflows"
+    );
+
+    click(visual, "pin-tree-row-Work/n12.md");
+    assert!(
+        reader.is_pinned(visual, "Work/n12.md"),
+        "the press reaches the pin button, not the scrollbar"
+    );
+    assert!(drawn(visual, "pin-tree-row-Work/n12.md"));
+    let pin = visual.debug_bounds("pin-tree-row-Work/n12.md").unwrap();
+    let body = visual.debug_bounds("sidebar-tree-body").unwrap();
+    let track = body.right() - gpui_base::Scrollbar::width();
+    assert!(
+        pin.right() <= track,
+        "{pin:?} overlaps the track at {track:?}"
+    );
+
+    // Control: the scrollbar is live on that edge and takes a press there.
+    visual.simulate_click(
+        point(body.right() - px(8.), body.bottom() - px(4.)),
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    assert!(
+        drawn(visual, "tree-row-Work/n89.md"),
+        "a press on the track scrolls the tree"
+    );
+}
+
 /// #4003: a pinned folder chosen while the left panel is hidden (closed, or
 /// auto-hidden at the edge) brings the Folders tree back with the folder
 /// drawn, selected and expanded; it never changes state out of sight.

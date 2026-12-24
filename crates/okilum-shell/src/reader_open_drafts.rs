@@ -97,7 +97,11 @@ impl Render for OpenDraftsView {
         match rendered {
             Some((key, Some(element))) => {
                 self.last_key = Some(key);
-                div().size_full().child(element).into_any_element()
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .child(element)
+                    .into_any_element()
             }
             Some((key, None)) => {
                 self.last_key = Some(key);
@@ -112,20 +116,20 @@ impl Render for OpenDraftsView {
 /// hot typing frame (#3564).
 const OPEN_DRAFTS_NOTIFY_THROTTLE: Duration = Duration::from_millis(100);
 
-#[cfg(test)]
+#[cfg(all(feature = "reader-test-support", not(test)))]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct RenderedOpenDraftRow {
-    pub(super) label: String,
-    pub(super) dirty: bool,
+pub struct RenderedOpenDraftRow {
+    pub label: String,
+    pub dirty: bool,
 }
 
-#[cfg(test)]
+#[cfg(all(feature = "reader-test-support", not(test)))]
 thread_local! {
     static RENDERED_OPEN_DRAFTS: std::cell::RefCell<HashMap<EntityId, Vec<RenderedOpenDraftRow>>> =
         std::cell::RefCell::new(HashMap::new());
 }
 
-#[cfg(test)]
+#[cfg(all(feature = "reader-test-support", not(test)))]
 fn record_rendered_open_drafts(reader: EntityId, rows: &[Row]) {
     let snapshot = rows
         .iter()
@@ -139,8 +143,9 @@ fn record_rendered_open_drafts(reader: EntityId, rows: &[Row]) {
     });
 }
 
-#[cfg(test)]
-pub(super) fn rendered_open_drafts(reader: EntityId) -> Vec<RenderedOpenDraftRow> {
+/// The Open drafts rows last drawn for `reader` (#3564).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub fn rendered_open_drafts(reader: EntityId) -> Vec<RenderedOpenDraftRow> {
     RENDERED_OPEN_DRAFTS
         .with(|rendered| rendered.borrow().get(&reader).cloned().unwrap_or_default())
 }
@@ -177,7 +182,7 @@ impl Reader {
         self.open_drafts.view = Some(OpenDraftsView::new(cx));
     }
 
-    #[cfg(test)]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     pub(super) fn open_drafts_view(&self) -> Option<Entity<OpenDraftsView>> {
         self.open_drafts.view.clone()
     }
@@ -592,7 +597,7 @@ impl Reader {
         }
         let rows = self.open_draft_rows(cx.entity_id(), cx);
         let key = self.open_drafts_key_from_rows(true, &rows, cx);
-        #[cfg(test)]
+        #[cfg(all(feature = "reader-test-support", not(test)))]
         record_rendered_open_drafts(cx.entity_id(), &rows);
         if rows.is_empty() {
             return (key, None);
@@ -624,6 +629,7 @@ impl Reader {
                     let close_reader = reader.clone();
                     let root = vault_root.clone();
                     okilum_shell_kit::reader_open_drafts_ui::OpenDraftRowView {
+                        glyph: okilum_shell_kit::file_glyph::for_path(&key),
                         key,
                         label: row.label,
                         suffix: row.suffix,

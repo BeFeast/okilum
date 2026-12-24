@@ -77,6 +77,60 @@ jobs:
           app="$scratch/Okilum.app"
           draft_shortcut_stage "$app" target/debug/okilum-draft-shortcut
           draft_shortcut_sign "$app/Contents/MacOS/okilum-draft-shortcut" - com.befeast.okilum
+      - name: Verify macOS release dSYM packaging on real helper binaries
+        run: |
+          set -Eeuo pipefail
+          rustup target add aarch64-apple-darwin
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          target_dir="$scratch/target"
+          rel_dir="$target_dir/aarch64-apple-darwin/release"
+          CARGO_TARGET_DIR="$target_dir" \
+            CARGO_PROFILE_RELEASE_DEBUG="line-tables-only" \
+            CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO="packed" \
+            CARGO_PROFILE_RELEASE_STRIP="symbols" \
+            OKILUM_SIGNING_TEAM_ID="ABCDE12345" \
+            OKILUM_BUNDLE_ID="org.example.okilum" \
+            cargo build --release --locked --target aarch64-apple-darwin \
+              -p okilum-sync-supervisor -p okilum-draft-shortcut
+          printf 'fn main() {}\n' > "$scratch/okilum.rs"
+          rustc --crate-name okilum --target aarch64-apple-darwin \
+            -C opt-level=2 -C debuginfo=line-tables-only \
+            -C split-debuginfo=packed -C strip=symbols \
+            "$scratch/okilum.rs" -o "$rel_dir/okilum"
+          out_dir="$scratch/out"
+          app_dir="$out_dir/Okilum.app"
+          mkdir -p "$app_dir/Contents/MacOS"
+          cp "$rel_dir/okilum" "$rel_dir/okilum-sync-supervisor" "$rel_dir/okilum-draft-shortcut" "$app_dir/Contents/MacOS/"
+          python3 - "$app_dir" "$out_dir" "$target_dir" <<'PY'
+          import os, subprocess, sys, zipfile
+          from pathlib import Path
+          app_dir, out_dir, target_dir = sys.argv[1:4]
+          script = Path("scripts/build-macos-ci.sh").read_text()
+          start = script.index("okilum_phase package-dsym\n") + len("okilum_phase package-dsym\n")
+          end = script.index("\nokilum_phase sign-notarize-staple-app")
+          block = script[start:end]
+          env = os.environ.copy()
+          env.update({
+              "CARGO_TARGET_DIR": target_dir,
+              "APP": app_dir,
+              "OUTPUT": out_dir,
+              "SOURCE_SHA": "0" * 40,
+          })
+          env.pop("GITHUB_STEP_SUMMARY", None)
+          subprocess.run(["/bin/bash", "-Eeuo", "pipefail", "-c", block], env=env, check=True)
+          dsym_zip = Path(out_dir) / f"okilum-macos-arm64-{'0' * 40}-dsym.zip"
+          assert dsym_zip.is_file(), f"missing {dsym_zip}"
+          with zipfile.ZipFile(dsym_zip) as zf:
+              names = set(zf.namelist())
+          for expected in (
+              "okilum.dSYM/Contents/Resources/DWARF/okilum",
+              "okilum-sync-supervisor.dSYM/Contents/Resources/DWARF/okilum_sync_supervisor",
+              "okilum-draft-shortcut.dSYM/Contents/Resources/DWARF/okilum_draft_shortcut",
+          ):
+              assert expected in names, f"missing {expected} in {sorted(names)}"
+          print("Verified real macOS package-dsym archive:", sorted(n for n in names if "/DWARF/" in n))
+          PY
       - name: Run native Mac Sync controls
         run: python3 scripts/ci/macos-sync-source.py
   windows-recovery:
@@ -223,6 +277,9 @@ jobs:
       - name: Check release binaries without test features
         if: steps.pool.outputs.kind == 'verdict'
         run: bash scripts/ci/pool-phase.sh "Check release binaries without test features"
+      - name: Check okilum-shell harness feature combinations
+        if: steps.pool.outputs.kind == 'verdict'
+        run: bash scripts/ci/pool-phase.sh "Check okilum-shell harness feature combinations"
       # Every recorded phase, including phases without their own step above
       # and phases skipped after an earlier failure.
       - name: Verify every pre-merge phase passed

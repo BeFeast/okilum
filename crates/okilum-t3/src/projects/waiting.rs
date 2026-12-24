@@ -6,8 +6,11 @@
 //! read stays a row and says so.
 use super::{Manager, Project};
 use crate::{NetworkAccess, PendingQuestion};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+
+mod answers;
+pub use answers::{Answers, SendError};
 
 /// At most this many questions per manager thread become rows. The rest is
 /// counted, never silently dropped.
@@ -61,6 +64,7 @@ pub fn read(
                 ids: Err(problem.clone()),
                 texts: BTreeMap::new(),
                 questions: BTreeMap::new(),
+                unconfirmed: BTreeSet::new(),
             },
             Ok(source) => {
                 let mut texts = BTreeMap::new();
@@ -104,6 +108,7 @@ pub fn read(
                     ids,
                     texts,
                     questions,
+                    unconfirmed: BTreeSet::new(),
                 }
             }
         };
@@ -137,6 +142,9 @@ pub struct Read {
     /// Question text per pending id, for the ids whose text could be read.
     pub texts: BTreeMap<String, String>,
     pub questions: BTreeMap<String, Vec<PendingQuestion>>,
+    /// Ids whose exact question already had an answer dispatched from here;
+    /// see [`Answers::mark`].
+    pub unconfirmed: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -147,6 +155,7 @@ struct Entry {
     /// Question text of `ids`, where known.
     texts: BTreeMap<String, String>,
     questions: BTreeMap<String, Vec<PendingQuestion>>,
+    unconfirmed: BTreeSet<String>,
     /// When `ids` were confirmed. `None`: never read successfully.
     observed_at: Option<u64>,
     problem: Option<String>,
@@ -167,17 +176,28 @@ pub struct Row {
     pub questions: Vec<PendingQuestion>,
     /// The source's latest read failed; this row is the last confirmed state.
     pub stale: bool,
+    /// An answer was dispatched but T3 still lists the question.
+    pub unconfirmed: bool,
     pub observed_at: u64,
 }
 
 impl Row {
-    /// Inline replies require keys for every question. Legacy or stale rows
-    /// can still be opened in the manager.
+    /// What the row says beside its project while it is not stale.
+    pub fn hint(&self) -> &'static str {
+        if self.unconfirmed {
+            "answer sent, not confirmed · open the manager thread"
+        } else {
+            "open the manager thread"
+        }
+    }
+
+    /// Inline replies require keys for every question. Legacy, stale or
+    /// already answered rows can still be opened in the manager.
     pub fn inline_questions(&self) -> Option<Vec<(&str, &PendingQuestion)>> {
-        if self.stale || self.questions.is_empty() {
+        if self.stale || self.unconfirmed || self.questions.is_empty() {
             return None;
         }
-        let mut ids = std::collections::BTreeSet::new();
+        let mut ids = BTreeSet::new();
         self.questions
             .iter()
             .map(|question| {
@@ -237,11 +257,18 @@ impl Ledger {
                     let mut texts = previous.texts;
                     texts.retain(|id, _| ids.contains(id));
                     texts.extend(read.texts);
+                    // A question that could not be read back is not a new
+                    // one: its dispatched answer stays on record.
+                    let mut unconfirmed = previous.unconfirmed;
+                    let kept = |id: &String| ids.contains(id) && !read.questions.contains_key(id);
+                    unconfirmed.retain(kept);
+                    unconfirmed.extend(read.unconfirmed);
                     Entry {
                         source: read.source,
                         ids,
                         texts,
                         questions: read.questions,
+                        unconfirmed,
                         observed_at: Some(at),
                         problem: None,
                     }
@@ -253,6 +280,7 @@ impl Ledger {
                         ids: previous.ids,
                         texts: previous.texts,
                         questions: BTreeMap::new(),
+                        unconfirmed: previous.unconfirmed,
                         observed_at: previous.observed_at,
                         problem: Some(problem),
                     }
@@ -268,6 +296,16 @@ impl Ledger {
         self.entries.get(&source.folder).is_some_and(|entry| {
             entry.source.as_ref() == Some(source) && entry.ids.iter().any(|id| id == request_id)
         })
+    }
+
+    /// Whether an accepted answer still explains this pending id. The same id
+    /// asking something new is shown again; a source that cannot be read, or a
+    /// question that cannot be read back, is no evidence of that.
+    pub fn answer_holds(&self, source: &Source, request_id: &str) -> bool {
+        self.contains(source, request_id)
+            && self.entries.get(&source.folder).is_some_and(|entry| {
+                entry.unconfirmed.contains(request_id) || !entry.questions.contains_key(request_id)
+            })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -298,6 +336,7 @@ impl Ledger {
                     text: entry.texts.get(id).cloned(),
                     questions: entry.questions.get(id).cloned().unwrap_or_default(),
                     stale: entry.problem.is_some(),
+                    unconfirmed: entry.unconfirmed.contains(id),
                     observed_at,
                 });
             }

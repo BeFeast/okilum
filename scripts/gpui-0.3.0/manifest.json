@@ -14,7 +14,7 @@
         },
         {
           "path": "../patches/gpui/0002-external-data-drops.diff",
-          "sha256": "9780a5ff078742077899127542c1b0a89c0acb1b4d09c481ea761bcb3577595c"
+          "sha256": "5dec4dd8cf4ac27a78f319d7e1e990fcdf61843e11c6b5703dfdea6f7e39d95e"
         },
         {
           "path": "../patches/gpui/0003-window-ui-scale.diff",
@@ -28,7 +28,7 @@
         "src/window.rs"
       ],
       "generated_path": "vendor/gpui-0.3.0",
-      "tree_sha256": "d121e5ade35e553e66889ecd56fc8fb4a49e5f4661978b2a18f77eff9276bdcf"
+      "tree_sha256": "a623334aec38197565183d93c9c94a5ddbfb4a8a94f2e8340d556604e9918fa0"
     },
     {
       "package": "gpui_platform_linux",

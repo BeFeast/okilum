@@ -86,6 +86,7 @@ pub mod reader_view_query_eval;
 pub mod reader_view_query_graph;
 pub mod reader_view_query_index;
 pub mod reader_view_query_markdown;
+pub mod reader_view_query_refresh;
 pub mod reader_view_query_set;
 pub mod reader_view_query_set_ui;
 pub mod reader_view_query_ui;

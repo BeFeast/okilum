@@ -20,7 +20,7 @@ preferences:
 languagetool_mock:
   username: verify-user@example.org
   api_key: verify-key-3927
-region: [292, 100, 782, 560]
+region: [292, 40, 782, 665]
 ready_text: Spelling client
 steps:
   - id: open-spelling-settings
@@ -29,7 +29,7 @@ steps:
     wait: 1.2
     text: [Check spelling with LanguageTool, Okilum sends no note text anywhere]
   - id: service-on
-    click: [1033, 261]
+    click: [1033, 201]
     wait: 0.5
     text: note text is sent to the server below
     # Settings writes are debounced; a loaded rig has taken over 4 s.
@@ -38,7 +38,7 @@ steps:
       reader-ui.json:
         spellcheck.enabled: true
   - id: focus-endpoint
-    click: [790, 397]
+    click: [790, 337]
     wait: 0.3
   - id: type-mock-endpoint
     keys: [a]
@@ -46,7 +46,7 @@ steps:
     type: '{languagetool_endpoint}'
     wait: 0.3
   - id: save-endpoint
-    click: [1030, 397]
+    click: [1030, 337]
     wait: 0.5
     text_absent: Use https, or http only
     languagetool_requests:

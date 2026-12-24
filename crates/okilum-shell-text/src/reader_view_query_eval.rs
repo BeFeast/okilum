@@ -1,13 +1,17 @@
 //! Declarative view-query state, navigation landing, and background evaluation
 //! extracted from `reader_view_query/mod.rs` (epic #3241).
-use gpui::{Entity, ListOffset, Task};
+use gpui::{px, App, Entity, EntityId, ListOffset, Task};
 use gpui_component::text::TextViewState;
 use okilum_core::document_links::HeadingEntry;
-use okilum_core::records::area_home;
+use okilum_core::records::{
+    area_home,
+    origin::{self, PageMap},
+};
 use okilum_core::search::Searcher;
 use okilum_core::tasks::Index as TasksIndex;
 use okilum_core::vault::Vault;
 use okilum_core::view;
+use okilum_shell_kit::reader_ui_state::{GeneratedPlace, Position};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -19,16 +23,123 @@ use crate::reader_view_query_ui::{render_document, Blocks, Expansion};
 pub struct Navigation {
     pub active: std::cell::RefCell<Option<Content>>,
     pub pending: std::cell::Cell<bool>,
+    /// The page of this document while something else is drawn in its place.
+    pub hidden: std::cell::RefCell<Option<Content>>,
+    wish: std::cell::Cell<Option<Wish>>,
+}
+
+/// A place that was asked for before the vault's index was ready. The page did
+/// not have all its blocks then, so it is asked for again on the next version,
+/// unless the view was scrolled since.
+#[derive(Clone, Copy)]
+struct Wish {
+    place: Position,
+    view: EntityId,
+    top: ListOffset,
+}
+
+impl Wish {
+    /// Nothing but the layout moved the view: it pulls a list back that would
+    /// end above the bottom of the window.
+    fn waits(&self, text: &Entity<TextViewState>, cx: &App) -> bool {
+        let list = text.read(cx).list_state();
+        let top = list.logical_scroll_top();
+        let key = |at: ListOffset| (at.item_ix, at.offset_in_item);
+        let fits = || {
+            let height = list.viewport_bounds().size.height;
+            height > px(0.) && list.max_offset_for_scrollbar().y <= px(0.)
+        };
+        text.entity_id() == self.view
+            && (key(top) == key(self.top)
+                || key(top) < key(self.top) && (list.is_scrolled_to_end() == Some(true) || fits()))
+    }
+}
+
+impl Navigation {
+    /// A new frame: what it draws makes itself active.
+    pub fn begin_frame(&self) {
+        self.pending.set(false);
+        if let Some(content) = self.active.borrow_mut().take() {
+            *self.hidden.borrow_mut() = Some(content);
+        }
+    }
+
+    /// The document is replaced, by itself if it is the `same`.
+    pub fn replace_document(&mut self, same: bool) {
+        self.begin_frame();
+        if !same {
+            *self = Self::default();
+        }
+    }
+
+    /// A page that is drawn again continues where it was.
+    pub fn cache(&self) -> Cache {
+        let hidden = self.hidden.borrow();
+        Cache {
+            content: hidden.clone().filter(|page| page.home_links.is_some()),
+            ..Default::default()
+        }
+    }
+
+    /// The place being read, to be saved. `note` is the note as written.
+    pub fn place(&self, note: &Entity<TextViewState>, cx: &App) -> Position {
+        let (active, hidden) = (self.active.borrow(), self.hidden.borrow());
+        let page = active.as_ref().or(hidden.as_ref());
+        let shown = page.map_or(note, |page| &page.text);
+        if let Some(wish) = self.wish(page, shown, cx) {
+            return wish.place;
+        }
+        let top = |text: &Entity<TextViewState>| text.read(cx).list_state().logical_scroll_top();
+        page.and_then(|page| page.place(top(&page.text)))
+            .unwrap_or_else(|| top(note).into())
+    }
+
+    fn wish(
+        &self,
+        page: Option<&Content>,
+        shown: &Entity<TextViewState>,
+        cx: &App,
+    ) -> Option<Wish> {
+        self.wish
+            .get()
+            .filter(|wish| page.is_none_or(|page| !page.indexed) && wish.waits(shown, cx))
+    }
+
+    /// The place asked for in `shown`, if the next version should go there.
+    pub fn wished(
+        &self,
+        page: Option<&Content>,
+        shown: &Entity<TextViewState>,
+        cx: &App,
+    ) -> Option<Position> {
+        self.wish(page, shown, cx).map(|wish| wish.place)
+    }
+
+    /// `text` of a home page was just scrolled to `place`, or near it.
+    pub fn landed(&self, place: Position, text: &Entity<TextViewState>, cx: &App) {
+        self.wish.set(Some(Wish {
+            place,
+            view: text.entity_id(),
+            top: text.read(cx).list_state().logical_scroll_top(),
+        }));
+    }
 }
 
 #[derive(Clone)]
 pub struct Content {
     pub text: Entity<TextViewState>,
+    /// The Markdown of a home page, its blocks, and the blocks of its note as
+    /// written. Empty for a view; a map is absent when origins are not exact.
+    pub markdown: Arc<str>,
+    pub map: Option<Arc<PageMap>>,
+    pub note: Option<Arc<PageMap>>,
     pub headings: Arc<[HeadingEntry]>,
     pub heading_labels: Arc<BTreeMap<String, String>>,
     pub actions: Arc<Blocks>,
     pub tree_expansion: Expansion,
     pub home_links: Option<Arc<[okilum_core::document_links::prepared::LinkIdentity]>>,
+    /// Whether the page was made with the vault's index.
+    pub indexed: bool,
 }
 
 impl Content {
@@ -38,17 +149,62 @@ impl Content {
             .map_or(source, String::as_str)
     }
 
+    /// The saved form of a place on this page: the place in the note as written,
+    /// and the generated block if one is being read. `None` without exact maps.
+    fn place(&self, top: ListOffset) -> Option<Position> {
+        let (note, page) = self.note.as_deref().zip(self.map.as_deref())?;
+        if top.item_ix == 0 && top.offset_in_item == px(0.) {
+            return Some(Position::default());
+        }
+        let written = page.carry(note, top.item_ix, top.offset_in_item);
+        let (item, offset) = written.unwrap_or_default();
+        Some(Position {
+            item,
+            offset: offset.into(),
+            generated: page.generated(top.item_ix).map(|block| GeneratedPlace {
+                block,
+                offset: top.offset_in_item.into(),
+            }),
+        })
+    }
+
     /// Source offsets still belong to the canonical note. Resolve its heading
     /// against the generated document before scrolling the visible list.
     pub fn landing(
         &self,
         source: &[HeadingEntry],
-        position: ListOffset,
+        place: Position,
     ) -> Result<ListOffset, &'static str> {
+        let generated = place.generated.zip(self.map.as_deref());
+        if let Some((item, offset)) =
+            generated.and_then(|(at, map)| Some((map.find_generated(at.block)?, at.offset)))
+        {
+            return Ok(Position {
+                item,
+                offset,
+                generated: None,
+            }
+            .list());
+        }
+        let position = place.list();
         if position.item_ix == 0 {
             return Ok(position);
         }
-        let Some(heading) = source.iter().find(|h| h.target.block == position.item_ix) else {
+        let heading = source.iter().find(|h| h.target.block == position.item_ix);
+        if let Some((note, page)) = self.note.as_deref().zip(self.map.as_deref()) {
+            // A link to a heading that is not on the page must say so.
+            if heading.is_none() || note.survives(page, position.item_ix) {
+                if let Some((item_ix, offset_in_item)) =
+                    note.carry(page, position.item_ix, position.offset_in_item)
+                {
+                    return Ok(ListOffset {
+                        item_ix,
+                        offset_in_item,
+                    });
+                }
+            }
+        }
+        let Some(heading) = heading else {
             return Err("This source position has no heading in the query view.");
         };
         let label = self.heading_label(&heading.text);
@@ -73,6 +229,10 @@ pub struct Request {
     pub source: Arc<str>,
     pub tasks: Option<Arc<TasksIndex>>,
     pub home_day: Option<time::Date>,
+    /// A home note as the Reader shows it before its page is ready.
+    pub note: Option<Arc<str>>,
+    /// Whether the vault's index is ready.
+    pub indexed: bool,
 }
 
 impl PartialEq for Request {
@@ -80,6 +240,8 @@ impl PartialEq for Request {
         self.epoch == other.epoch
             && self.source == other.source
             && self.home_day == other.home_day
+            && self.note == other.note
+            && self.indexed == other.indexed
             && match (&self.tasks, &other.tasks) {
                 (Some(left), Some(right)) => Arc::ptr_eq(left, right),
                 (None, None) => true,
@@ -95,7 +257,37 @@ pub struct Cache {
     pub request: Option<Request>,
     pub fallback: bool,
     pub content: Option<Content>,
+    /// The next version of a home page, prepared apart from the shown one.
+    pub next: Option<Next>,
     pub task: Option<Task<()>>,
+}
+
+impl Cache {
+    /// Whether `request` needs a new evaluation, which then replaces the one
+    /// under way. A page made with the index stays while the index is rebuilt.
+    pub fn begin(&mut self, request: &Request) -> bool {
+        if let Some(previous) = &self.request {
+            let same_source = previous.source == request.source;
+            if previous == request || same_source && previous.indexed && !request.indexed {
+                return false;
+            }
+            if !same_source {
+                self.content = None;
+                self.fallback = false;
+            }
+        }
+        self.next = None;
+        self.request = Some(request.clone());
+        true
+    }
+}
+
+/// A page that replaces the shown one in a single step once it is parsed.
+pub struct Next {
+    pub content: Content,
+    pub parsed: gpui::Subscription,
+    /// Runs while the page waits for a selection in the shown one to go.
+    pub waiting: Option<Task<()>>,
 }
 
 pub struct Evaluated {
@@ -103,12 +295,14 @@ pub struct Evaluated {
     pub labels: BTreeMap<String, String>,
     pub blocks: Blocks,
     pub home: Option<area_home::Presentation>,
+    pub map: Option<PageMap>,
+    pub note: Option<PageMap>,
 }
 
 pub fn evaluate(
     path: &str,
     request: &Request,
-    index: &Index,
+    index: Option<&Index>,
     vault: &Vault,
     searcher: Option<&Searcher>,
 ) -> Result<Evaluated, String> {
@@ -122,13 +316,23 @@ pub fn evaluate(
             path,
             &scope,
             &request.source,
-            index.home_projection(),
+            index.map(|index| index.home_projection()),
         );
+        let map = home
+            .origins
+            .take()
+            .map(|origins| PageMap::new(&home.markdown, origins));
+        let note = request.note.as_deref().and_then(|rendered| {
+            let origins = origin::note_origins(vault, path, &request.source, rendered)?;
+            Some(PageMap::new(rendered, origins))
+        });
         return Ok(Evaluated {
             markdown: String::new(),
             labels: std::mem::take(&mut home.heading_labels),
             blocks: Blocks::new(),
             home: Some(home),
+            map,
+            note,
         });
     }
     let doc = view::parse(path, &request.source).map_err(|findings| {
@@ -138,6 +342,9 @@ pub fn evaluate(
             .collect::<Vec<_>>()
             .join(" ")
     })?;
+    let Some(index) = index else {
+        return Err("The view index is not ready.".into());
+    };
     let projection = match &index.projection {
         Ok(projection) => projection,
         Err(error) => {
@@ -146,6 +353,8 @@ pub fn evaluate(
                 labels: BTreeMap::new(),
                 blocks: Blocks::new(),
                 home: None,
+                map: None,
+                note: None,
             })
         }
     };
@@ -160,5 +369,7 @@ pub fn evaluate(
         labels: result.heading_labels,
         blocks,
         home: None,
+        map: None,
+        note: None,
     })
 }

@@ -7,7 +7,7 @@ use crate::{
     reader_settings::{
         compact_vault_path, draft_archive_controls, image_import_settings, log_sources_heading,
         navigation_width, note_open_mode_setting, paste_size_stepper, ui_zoom_step_setting,
-        vault_color_swatches, Section, CUSTOM_COLOR_HELP, CUSTOM_COLOR_INVALID,
+        vault_color_swatches, Section, CUSTOM_COLOR_HELP, CUSTOM_COLOR_INVALID, GROUPS, INBOX_HELP,
     },
     reader_sidebar, reader_ui_state, reading_density,
     settings_row::setting_row,
@@ -354,6 +354,12 @@ pub fn features_section(
                 .debug_selector(|| "settings-features-now".into())
                 .child(setting_row("Now", reader_features::NOW_GUIDANCE, div(), cx)),
         )
+        .child(setting_row(
+            "Inbox",
+            INBOX_HELP,
+            div().text_color(p.text_muted).child("Not connected"),
+            cx,
+        ))
         .children(reader_features::error(cx).map(|error| div().text_color(p.danger).child(error)))
         .into_any_element()
 }
@@ -405,131 +411,33 @@ pub fn appearance_section(
                         .icon(icon)
                         .selected(selected)
                         .when(selected, |button| button.primary())
-                        .on_click(move |_, window, cx| {
-                            on_set(mode, vault.as_deref(), window, cx)
-                        })
-                }),
-            ),
-            cx,
-        ))
-        .child(setting_row(
-            "Open another vault",
-            "Choose where another vault opens. New Window always creates a window.",
-            h_flex().gap_1().children(
-                [
-                    ("current", "In this window"),
-                    ("new", "In a new window"),
-                    ("ask", "Ask every time"),
-                ]
-                .into_iter()
-                .map(|(value, label)| {
-                    Button::new(SharedString::from(format!("vault-open-{value}")))
-                        .label(label)
-                        .selected(reader_ui_state::vault_open(cx) == value)
-                        .on_click(move |_, _, cx| reader_ui_state::set_vault_open(value, cx))
+                        .on_click(move |_, window, cx| on_set(mode, vault.as_deref(), window, cx))
                 }),
             ),
             cx,
         ))
         .child(reader_reading_controls::render(window, cx))
-        .child(setting_row(
-            "File tree labels",
-            "Show file names as on disk, or note titles. Sorting follows the chosen label.",
-            h_flex().gap_1().children(
-                [
-                    ("settings-tree-file-name", "File name", false),
-                    ("settings-tree-note-title", "Title", true),
-                ]
-                .into_iter()
-                .map(|(id, label, titles)| {
-                    Button::new(id)
-                        .debug_selector(move || id.into())
-                        .label(label)
-                        .selected(reader_ui_state::tree_note_titles(cx) == titles)
-                        .on_click(move |_, _, cx| {
-                            reader_ui_state::set_tree_note_titles(titles, cx)
-                        })
-                }),
-            ),
-            cx,
-        ))
-        .child(setting_row(
-            "Show the open note in the file tree",
-            "Opening a note expands its folders and selects it in the sidebar. When off, Reveal in sidebar does this on request.",
-            div()
-                .debug_selector(|| "settings-tree-auto-reveal-control".into())
-                .child(
-                    Switch::new("settings-tree-auto-reveal")
-                        .accessibility_label("Show the open note in the file tree")
-                        .checked(reader_ui_state::tree_auto_reveal(cx))
-                        .on_click(|value, _, cx| {
-                            reader_ui_state::set_tree_auto_reveal(*value, cx)
-                        }),
-                ),
-            cx,
-        ))
-        .child(setting_row(
-            "Show labels on toolbar buttons",
-            "Show names beside icons when there is room.",
-            div()
-                .debug_selector(|| "settings-toolbar-labels-control".into())
-                .child(
-                    Switch::new("settings-toolbar-labels")
-                        .accessibility_label("Show labels on toolbar buttons")
-                        .checked(reader_ui_state::toolbar_labels(cx))
-                        .on_click(|value, _, cx| reader_ui_state::set_toolbar_labels(*value, cx)),
-                ),
-            cx,
-        ))
-        .child(setting_row(
-            "Show previews in Recent",
-            "Display scaled-down note previews in the Recent switcher. When off, Recent shows a compact list.",
-            div()
-                .debug_selector(|| "settings-recent-previews-control".into())
-                .child(
-                    Switch::new("settings-recent-previews")
-                        .accessibility_label("Show previews in Recent")
-                        .checked(reader_ui_state::recent_previews(cx))
-                        .on_click(|value, _, cx| {
-                            reader_ui_state::set_recent_previews(*value, cx)
-                        }),
-                ),
-            cx,
-        ))
         .child(ui_zoom_step_setting(cx))
         .child(v_flex().gap_2().child("Color theme").child(theme_picker))
         .child(font_picker)
         .into_any_element()
 }
 
-pub fn reader_section(content: Div, cx: &App) -> AnyElement {
+pub fn editor_section(content: Div, cx: &App) -> AnyElement {
     content
+        .child(note_open_mode_setting(cx))
         .child(setting_row(
             "Reading density",
             "Line and paragraph spacing in Markdown notes.",
             reading_density::control(cx),
             cx,
         ))
-        .into_any_element()
-}
-
-pub fn editor_section(content: Div, upload: AnyElement, cx: &App) -> AnyElement {
-    content
-        .child(note_open_mode_setting(cx))
         .child(setting_row(
             "Archive closed scratch drafts",
             "Move empty or inactive scratch drafts to Archived drafts in Recent. Restore them at any time.",
             draft_archive_controls(cx),
             cx,
         ))
-        .child(image_import_settings(cx))
-        .child(setting_row(
-            "Ask before copying files larger than",
-            "Pasting or dropping a file larger than this asks whether to copy it into the vault or link to the original.",
-            paste_size_stepper(cx),
-            cx,
-        ))
-        .child(upload)
         .child(setting_row(
             "Close brackets and quotes",
             "Typing ( [ { \" ' or « adds the closing one; typing it again steps over it.",
@@ -580,9 +488,139 @@ pub fn editor_section(content: Div, upload: AnyElement, cx: &App) -> AnyElement 
         .into_any_element()
 }
 
+/// The open vault's hidden-files switch, shown with the rest of the sidebar.
+pub struct HiddenFiles {
+    pub vault: String,
+    pub shown: bool,
+    pub on_toggle: Rc<dyn Fn(&mut App)>,
+}
+
+/// File tree, toolbar and Recent (#3107).
+pub fn sidebar_section(content: Div, hidden: Option<HiddenFiles>, cx: &App) -> AnyElement {
+    content
+        .child(setting_row(
+            "File tree labels",
+            "Show file names as on disk, or note titles. Sorting follows the chosen label.",
+            h_flex().gap_1().children(
+                [
+                    ("settings-tree-file-name", "File name", false),
+                    ("settings-tree-note-title", "Title", true),
+                ]
+                .into_iter()
+                .map(|(id, label, titles)| {
+                    Button::new(id)
+                        .debug_selector(move || id.into())
+                        .label(label)
+                        .selected(reader_ui_state::tree_note_titles(cx) == titles)
+                        .on_click(move |_, _, cx| {
+                            reader_ui_state::set_tree_note_titles(titles, cx)
+                        })
+                }),
+            ),
+            cx,
+        ))
+        .child(setting_row(
+            "Show the open note in the file tree",
+            "Opening a note expands its folders and selects it in the sidebar. When off, Reveal in sidebar does this on request.",
+            div()
+                .debug_selector(|| "settings-tree-auto-reveal-control".into())
+                .child(
+                    Switch::new("settings-tree-auto-reveal")
+                        .accessibility_label("Show the open note in the file tree")
+                        .checked(reader_ui_state::tree_auto_reveal(cx))
+                        .on_click(|value, _, cx| {
+                            reader_ui_state::set_tree_auto_reveal(*value, cx)
+                        }),
+                ),
+            cx,
+        ))
+        .children(hidden.map(|hidden| {
+            let on_toggle = hidden.on_toggle;
+            setting_row(
+                "Show hidden files",
+                format!("In this vault: {}.", hidden.vault),
+                div()
+                    .debug_selector(|| "settings-hidden-files".into())
+                    .child(
+                        Switch::new("settings-hidden-files-switch")
+                            .accessibility_label("Show hidden files")
+                            .checked(hidden.shown)
+                            .on_click(move |_, _, cx| on_toggle(cx)),
+                    ),
+                cx,
+            )
+        }))
+        .child(setting_row(
+            "Show labels on toolbar buttons",
+            "Show names beside icons when there is room.",
+            div()
+                .debug_selector(|| "settings-toolbar-labels-control".into())
+                .child(
+                    Switch::new("settings-toolbar-labels")
+                        .accessibility_label("Show labels on toolbar buttons")
+                        .checked(reader_ui_state::toolbar_labels(cx))
+                        .on_click(|value, _, cx| reader_ui_state::set_toolbar_labels(*value, cx)),
+                ),
+            cx,
+        ))
+        .child(setting_row(
+            "Show previews in Recent",
+            "Display scaled-down note previews in the Recent switcher. When off, Recent shows a compact list.",
+            div()
+                .debug_selector(|| "settings-recent-previews-control".into())
+                .child(
+                    Switch::new("settings-recent-previews")
+                        .accessibility_label("Show previews in Recent")
+                        .checked(reader_ui_state::recent_previews(cx))
+                        .on_click(|value, _, cx| {
+                            reader_ui_state::set_recent_previews(*value, cx)
+                        }),
+                ),
+            cx,
+        ))
+        .into_any_element()
+}
+
+/// How another vault opens, above the list of known vaults.
+pub fn open_vault_setting(cx: &App) -> AnyElement {
+    v_flex()
+        .child(setting_row(
+            "Open another vault",
+            "Choose where another vault opens. New Window always creates a window.",
+            h_flex().gap_1().children(
+                [
+                    ("current", "In this window"),
+                    ("new", "In a new window"),
+                    ("ask", "Ask every time"),
+                ]
+                .into_iter()
+                .map(|(value, label)| {
+                    Button::new(SharedString::from(format!("vault-open-{value}")))
+                        .label(label)
+                        .selected(reader_ui_state::vault_open(cx) == value)
+                        .on_click(move |_, _, cx| reader_ui_state::set_vault_open(value, cx))
+                }),
+            ),
+            cx,
+        ))
+        .into_any_element()
+}
+
+pub fn files_section(content: Div, upload: AnyElement, cx: &App) -> AnyElement {
+    content
+        .child(image_import_settings(cx))
+        .child(setting_row(
+            "Ask before copying files larger than",
+            "Pasting or dropping a file larger than this asks whether to copy it into the vault or link to the original.",
+            paste_size_stepper(cx),
+            cx,
+        ))
+        .child(upload)
+        .into_any_element()
+}
+
 pub struct CurrentVaultCardProps {
     pub root: PathBuf,
-    pub hidden: bool,
     pub now_enabled: bool,
     pub is_default: bool,
     pub current_actions: Option<AnyElement>,
@@ -590,12 +628,9 @@ pub struct CurrentVaultCardProps {
     pub custom_color: AnyElement,
     pub templates: AnyElement,
     pub attachments: Option<AnyElement>,
-    pub daily_notes: AnyElement,
-    pub reminders: AnyElement,
     pub on_rename: Rc<dyn Fn(PathBuf, &mut Window, &mut App)>,
     pub on_reveal: Rc<dyn Fn(&Path, &mut Window, &mut App)>,
     pub on_toggle_now: Rc<dyn Fn(bool, &mut Window, &mut App)>,
-    pub on_toggle_hidden: Rc<dyn Fn(&mut App)>,
 }
 
 pub fn current_vault_card(props: CurrentVaultCardProps, cx: &App) -> AnyElement {
@@ -610,7 +645,6 @@ pub fn current_vault_card(props: CurrentVaultCardProps, cx: &App) -> AnyElement 
     let on_rename = props.on_rename;
     let on_reveal = props.on_reveal;
     let on_toggle_now = props.on_toggle_now;
-    let on_toggle_hidden = props.on_toggle_hidden;
     v_flex()
         .debug_selector(|| "settings-current-vault".into())
         .gap_4()
@@ -718,19 +752,6 @@ pub fn current_vault_card(props: CurrentVaultCardProps, cx: &App) -> AnyElement 
                 ),
             cx,
         ))
-        .child(setting_row(
-            "Show hidden files",
-            "Include hidden files in this vault’s sidebar.",
-            div()
-                .debug_selector(|| "settings-hidden-files".into())
-                .child(
-                    Switch::new("settings-hidden-files-switch")
-                        .accessibility_label("Show hidden files")
-                        .checked(props.hidden)
-                        .on_click(move |_, _, cx| on_toggle_hidden(cx)),
-                ),
-            cx,
-        ))
         .children(props.stignore_row)
         .child(setting_row(
             "Vault colour",
@@ -761,8 +782,6 @@ pub fn current_vault_card(props: CurrentVaultCardProps, cx: &App) -> AnyElement 
         )
         .child(props.templates)
         .children(props.attachments)
-        .child(props.daily_notes)
-        .child(props.reminders)
         .into_any_element()
 }
 
@@ -889,57 +908,94 @@ pub fn logs_section(
 
 pub fn navigation_sidebar(
     current: Section,
+    search: Option<&Entity<InputState>>,
     window: &Window,
-    on_select: Rc<dyn Fn(Section, &mut App)>,
+    on_select: Rc<dyn Fn(Section, &mut Window, &mut App)>,
     cx: &App,
 ) -> AnyElement {
+    let muted = brand::palette(cx).text_muted;
     v_flex()
-        .id("settings-navigation")
-        .debug_selector(|| "settings-navigation".into())
         .w(navigation_width(window))
         .h_full()
-        .overflow_y_scroll()
         .flex_none()
-        .p_3()
-        .gap_1()
-        .children(
-            Section::NAVIGATION
-                .iter()
-                .copied()
-                .filter(|section| section.available(cx))
-                .map(|section| {
-                    let on_select = on_select.clone();
-                    div()
-                        .debug_selector(move || format!("settings-section-{}", section.label()))
+        .children(search.map(|search| {
+            div()
+                .key_context("SettingsSearch")
+                .debug_selector(|| "settings-search".into())
+                .flex_none()
+                .px_3()
+                .pt_2()
+                .child(
+                    Input::new(search)
+                        .small()
+                        .cleanable(true)
+                        .prefix(Icon::new(IconName::Search).small().text_color(muted)),
+                )
+        }))
+        .child(
+            v_flex()
+                .id("settings-navigation")
+                .debug_selector(|| "settings-navigation".into())
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px_3()
+                .pb_2()
+                .children(GROUPS.iter().map(|(group, sections)| {
+                    v_flex()
+                        .flex_none()
                         .child(
-                            Button::new(section.label())
-                                .w_full()
-                                .ghost()
-                                .accessibility_label(section.label())
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .gap_2()
-                                        .child(div().flex_none().child(section.icon().size_4()))
-                                        .child(
-                                            div()
-                                                .debug_selector(move || {
-                                                    format!("settings-label-{}", section.key())
-                                                })
-                                                .flex_none()
-                                                .font_family(brand::SANS_FONT)
-                                                .font_weight(FontWeight::NORMAL)
-                                                .text_sm()
-                                                .whitespace_nowrap()
-                                                .child(section.label()),
-                                        ),
-                                )
-                                .selected(current == section)
-                                .on_click(move |_, _, cx| on_select(section, cx)),
+                            div()
+                                .debug_selector(move || format!("settings-group-{group}"))
+                                .px_2p5()
+                                .pt_2()
+                                .pb_0p5()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(muted)
+                                .child(*group),
                         )
-                }),
+                        .children(sections.iter().map(|section| {
+                            navigation_button(*section, current == *section, on_select.clone())
+                        }))
+                })),
         )
         .into_any_element()
+}
+
+fn navigation_button(
+    section: Section,
+    selected: bool,
+    on_select: Rc<dyn Fn(Section, &mut Window, &mut App)>,
+) -> impl IntoElement {
+    div()
+        .debug_selector(move || format!("settings-section-{}", section.label()))
+        .child(
+            Button::new(section.label())
+                .w_full()
+                .h(px(26.))
+                .ghost()
+                .accessibility_label(section.label())
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .child(div().flex_none().child(section.icon().size_4()))
+                        .child(
+                            div()
+                                .debug_selector(move || format!("settings-label-{}", section.key()))
+                                .flex_none()
+                                .font_family(brand::SANS_FONT)
+                                .font_weight(FontWeight::NORMAL)
+                                .text_sm()
+                                .whitespace_nowrap()
+                                .child(section.label()),
+                        ),
+                )
+                .selected(selected)
+                .on_click(move |_, window, cx| on_select(section, window, cx)),
+        )
 }
 
 pub struct TemplateControlsProps {

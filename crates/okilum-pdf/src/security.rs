@@ -11,7 +11,7 @@ use std::ffi::{c_int, c_ulong, c_void};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-// pdfium-render 0.9.6 keeps the Chromium 8125 bindgen constant private.
+// pdfium-render 0.9.8 keeps the Chromium 8125 bindgen constant private.
 // Mirror FPDF_REMOVE_SECURITY from bindgen/pdfium_8125.rs (3 is deprecated).
 pub(crate) const FPDF_REMOVE_SECURITY: u32 = 4;
 

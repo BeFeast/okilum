@@ -96,9 +96,8 @@ impl Drop for PdfDocument {
 /// be opened or its signature status cannot be determined.
 pub fn has_signatures(bytes: &[u8], password: Option<&SecretString>) -> Result<bool, OpenError> {
     with_engine(|engine| {
-        let (handle, _) = engine.load_raw_document(bytes, password)?;
-        unsafe { engine.bindings().FPDF_CloseDocument(handle) };
-        Ok::<(), OpenError>(())
+        // SAFETY: `bytes` outlives the document, which is closed right here.
+        unsafe { engine.load_document(bytes, password) }.map(drop)
     })??;
     Ok(signature_status(bytes, password)? != SignatureStatus::Unsigned)
 }

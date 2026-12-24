@@ -206,6 +206,10 @@ pub struct Item {
     pub reply: Option<Reply>,
     #[serde(default)]
     pub answer: Option<Answer>,
+    /// Why the options cannot be keyed safely (#4146). Set by the reader, never
+    /// read from the log: such an item is shown read-only, with this reason.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub options_problem: Option<String>,
 }
 
 /// The winning revision of an item, with where it was read.
@@ -256,6 +260,27 @@ pub struct Problem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<usize>,
     pub message: String,
+    /// The item the bad line belongs to, when its `id` could still be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+}
+
+impl Problem {
+    /// Whether this problem may hide a newer revision of `item` (#4146): a
+    /// line of the same item, or a line, file or directory whose item cannot
+    /// be told, in the `ops/items` folder the item's winning revision is in.
+    /// A bad line of another item, or in another folder, does not.
+    pub fn affects(&self, item: &FoldedItem) -> bool {
+        match &self.item_id {
+            Some(id) => *id == item.item.id,
+            None => {
+                let folder =
+                    |path: &str| path.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
+                let item_folder = folder(&item.path);
+                item_folder == folder(&self.path) || item_folder == self.path
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -271,6 +296,13 @@ impl Fold {
             .iter()
             .flat_map(|project| project.topics.iter())
             .flat_map(|topic| topic.items.iter())
+    }
+
+    /// The problems that may hide a newer revision of `item` ([`Problem::affects`]).
+    pub fn problems_for<'a>(&'a self, item: &'a FoldedItem) -> impl Iterator<Item = &'a Problem> {
+        self.problems
+            .iter()
+            .filter(move |problem| problem.affects(item))
     }
 
     /// Keeps only `project` (the goals.yaml key carried by each item).
@@ -373,6 +405,7 @@ pub fn load_fold(vault_root: &Path) -> Fold {
                 path: rel,
                 line: None,
                 message,
+                item_id: None,
             }),
         }
     }
@@ -455,11 +488,12 @@ pub fn fold_logs<'a>(inputs: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> F
             let parsed = parse_line(raw_line);
             let (item, at, raw) = match parsed {
                 Ok(parsed) => parsed,
-                Err(message) => {
+                Err((message, item_id)) => {
                     problems.push(Problem {
                         path: path.to_string(),
                         line: Some(line),
                         message,
+                        item_id,
                     });
                     continue;
                 }
@@ -489,6 +523,7 @@ pub fn fold_logs<'a>(inputs: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> F
                                 "item {} rev {} differs from {}:{}; the later line is shown",
                                 item.id, item.rev, current.path, current.line
                             ),
+                            item_id: Some(item.id.clone()),
                         });
                     }
                     if item.rev >= current.item.rev {
@@ -525,6 +560,7 @@ pub fn fold_logs<'a>(inputs: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> F
                     path: winner.path.clone(),
                     line: Some(winner.line),
                     message: format!("item {id} supersedes {target}, which is not in the logs"),
+                    item_id: Some(id.clone()),
                 });
             }
         }
@@ -597,15 +633,33 @@ pub fn fold_logs<'a>(inputs: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> F
     }
 }
 
-fn parse_line(bytes: &[u8]) -> Result<(Item, DateTime<FixedOffset>, serde_json::Value), String> {
-    let text = std::str::from_utf8(bytes).map_err(|_| "not UTF-8".to_string())?;
-    let raw: serde_json::Value = serde_json::from_str(text).map_err(|error| one_line(&error))?;
+type Parsed = (Item, DateTime<FixedOffset>, serde_json::Value);
+
+/// A bad line's message, and its item's `id` when that much could be read.
+fn parse_line(bytes: &[u8]) -> Result<Parsed, (String, Option<String>)> {
+    let text = std::str::from_utf8(bytes).map_err(|_| ("not UTF-8".to_string(), None))?;
+    let raw: serde_json::Value =
+        serde_json::from_str(text).map_err(|error| (one_line(&error), None))?;
+    let id = raw
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| is_ulid(id))
+        .map(str::to_owned);
+    check_line(&raw)
+        .map(|(item, at)| (item, at, raw))
+        .map_err(|message| (message, id))
+}
+
+fn check_line(raw: &serde_json::Value) -> Result<(Item, DateTime<FixedOffset>), String> {
     if let Some(schema) = raw.get("schema").and_then(serde_json::Value::as_str) {
         if schema != ITEMS_SCHEMA {
             return Err(format!("unsupported schema {schema}"));
         }
     }
-    let item = Item::deserialize(&raw).map_err(|error| one_line(&error))?;
+    let mut keyed = raw.clone();
+    let options_problem = key_options(&mut keyed);
+    let mut item = Item::deserialize(&keyed).map_err(|error| one_line(&error))?;
+    item.options_problem = options_problem;
     if !is_ulid(&item.id) {
         return Err(format!("id {} is not a ULID", item.id));
     }
@@ -627,7 +681,75 @@ fn parse_line(bytes: &[u8]) -> Result<(Item, DateTime<FixedOffset>, serde_json::
             return Err("item supersedes itself".into());
         }
     }
-    Ok((item, at, raw))
+    Ok((item, at))
+}
+
+/// The key an option without one gets: its position, `a`, `b`, … as the
+/// overseer keys them, then `27`, `28`, … past `z`.
+fn position_key(index: usize) -> String {
+    match u8::try_from(index) {
+        Ok(index) if index < 26 => char::from(b'a' + index).to_string(),
+        _ => (index + 1).to_string(),
+    }
+}
+
+/// Gives options written without a `key` their position key, in place, so a
+/// line the overseer wrote without keys still reads (#4146; the keys are only
+/// shown, answers name an option by its position). Returns why the options
+/// cannot be keyed safely: then the item stays visible but read-only. The
+/// options are cleared when they are not a list of labelled objects, and kept
+/// for display when a position key collides with a written one.
+fn key_options(raw: &mut serde_json::Value) -> Option<String> {
+    let options = raw.get_mut("options")?;
+    if options.is_null() {
+        return None;
+    }
+    let Some(list) = options.as_array_mut() else {
+        *options = serde_json::Value::Array(Vec::new());
+        return Some("options are not a list".into());
+    };
+    let mut derived = false;
+    for (index, option) in list.iter_mut().enumerate() {
+        let Some(fields) = option.as_object_mut() else {
+            list.clear();
+            return Some(format!("option {} is not an object", index + 1));
+        };
+        if fields
+            .get("label")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(|label| label.trim().is_empty())
+        {
+            list.clear();
+            return Some(format!("option {} has no label", index + 1));
+        }
+        let written = fields
+            .get("key")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|key| !key.trim().is_empty());
+        if !written {
+            if fields
+                .get("key")
+                .is_some_and(|key| !key.is_null() && !key.is_string())
+            {
+                list.clear();
+                return Some(format!("option {} has a key that is not text", index + 1));
+            }
+            fields.insert("key".into(), position_key(index).into());
+            derived = true;
+        }
+    }
+    if derived {
+        let mut seen = std::collections::HashSet::new();
+        for option in list.iter() {
+            let key = option["key"].as_str().unwrap_or_default();
+            if !seen.insert(key.to_owned()) {
+                return Some(format!(
+                    "options without a key cannot be keyed: key {key} is used twice"
+                ));
+            }
+        }
+    }
+    None
 }
 
 fn is_ulid(id: &str) -> bool {
@@ -659,6 +781,7 @@ fn find_logs(vault_root: &Path, problems: &mut Vec<Problem>) -> Vec<std::path::P
                         path: relative(vault_root, path),
                         line: None,
                         message: one_line(&error),
+                        item_id: None,
                     });
                 }
                 continue;
@@ -676,6 +799,7 @@ fn find_logs(vault_root: &Path, problems: &mut Vec<Problem>) -> Vec<std::path::P
                 path: relative(vault_root, path),
                 line: None,
                 message: "symlink: not followed".into(),
+                item_id: None,
             });
             continue;
         }
@@ -690,6 +814,7 @@ fn find_logs(vault_root: &Path, problems: &mut Vec<Problem>) -> Vec<std::path::P
                 path: relative(vault_root, path),
                 line: None,
                 message: format!("more than {MAX_LOG_FILES} item logs; the rest are skipped"),
+                item_id: None,
             });
             break;
         }

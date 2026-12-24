@@ -3242,3 +3242,70 @@ fn refused_actual_reader_inputs_have_zero_snapshot_construction_calls(cx: &mut T
         );
     });
 }
+
+/// #4162: in Edit mode a double click selects the word under the pointer
+/// and a triple click its source line, also inside concealed bold markers.
+/// A single click (the control) only moves the caret.
+#[gpui::test]
+fn double_click_selects_word_and_triple_click_selects_line(cx: &mut TestAppContext) {
+    let note = "Papa quebec **romeo** sierra\n\nSecond line here\n";
+    let (reader, input, visual, _directory) = live_fixture(cx, note);
+    let point_in = |visual: &mut VisualTestContext, word: &str| {
+        let at = note.find(word).unwrap() + 2;
+        block_draw(visual);
+        let caret = viewport::range_to_bounds(&reader, visual, &(at..at))
+            .expect("positive control: the word is laid out");
+        point(
+            caret.origin.x + px(2.),
+            caret.origin.y + caret.size.height / 2.,
+        )
+    };
+    let range_of = |word: &str| {
+        let at = note.find(word).unwrap();
+        at..at + word.len()
+    };
+
+    // Control: one click places a caret inside the word, nothing selected.
+    let quebec = point_in(visual, "quebec");
+    press(visual, quebec, 1);
+    block_draw(visual);
+    let caret = input.read_with(visual, |i, _| i.selected_range());
+    assert!(caret.is_empty(), "single click selects nothing: {caret:?}");
+    assert!(range_of("quebec").contains(&caret.start));
+
+    // The second press of the same gesture selects the word.
+    press(visual, quebec, 2);
+    block_draw(visual);
+    input.read_with(visual, |i, _| {
+        assert_eq!(i.selected_range(), range_of("quebec"), "double click");
+    });
+
+    // A word inside concealed markers: the word alone, without `**`.
+    let romeo = point_in(visual, "romeo");
+    press(visual, romeo, 1);
+    press(visual, romeo, 2);
+    block_draw(visual);
+    input.read_with(visual, |i, _| {
+        assert_eq!(
+            i.selected_range(),
+            range_of("romeo"),
+            "double click in bold"
+        );
+    });
+
+    // Triple click selects the source line of the clicked word.
+    let here = point_in(visual, "here");
+    press(visual, here, 1);
+    press(visual, here, 2);
+    press(visual, here, 3);
+    block_draw(visual);
+    input.read_with(visual, |i, _| {
+        let line = i.selected_range();
+        assert_eq!(
+            &note[line.start..line.end].trim_end_matches('\n'),
+            &"Second line here",
+            "triple click"
+        );
+        assert_eq!(i.value().as_ref(), note, "selection does not edit");
+    });
+}

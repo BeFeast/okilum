@@ -3,8 +3,8 @@
 use crate::doc::{EncryptionInfo, OpenError, Permissions};
 use crate::render::PageSize;
 use pdfium_render::prelude::{
-    Pdfium, PdfiumInternalError, PdfiumLibraryBindings, PdfiumLibraryBindingsAccessor,
-    FPDF_DOCUMENT, FPDF_PAGE, FPDF_TEXTPAGE, FS_SIZEF,
+    PdfDocument as PdfiumDocument, Pdfium, PdfiumError, PdfiumInternalError, PdfiumLibraryBindings,
+    PdfiumLibraryBindingsAccessor, FPDF_DOCUMENT, FPDF_PAGE, FPDF_TEXTPAGE, FS_SIZEF,
 };
 use secrecy::{ExposeSecret, SecretString};
 use std::collections::{HashMap, VecDeque};
@@ -121,14 +121,17 @@ pub fn library_location() -> LibraryLocation {
 
 pub(crate) struct RegisteredDocument {
     pub(crate) handle: FPDF_DOCUMENT,
-    // PDFium may read this buffer at any time until FPDF_CloseDocument.
+    // Owns `handle` and closes it on drop. PDFium may read `bytes` until then, so
+    // this field must stay declared, and therefore dropped, before `bytes`.
+    _document: PdfiumDocument<'static>,
     bytes: Vec<u8>,
     pub(crate) allow_copy: bool,
 }
 
 /// Process-wide PDFium state owned exclusively by the `okilum-pdfium` thread.
 pub struct Engine {
-    pdfium: Pdfium,
+    // Leaked: registered documents borrow it for the life of the process.
+    pdfium: &'static Pdfium,
     load_document: LoadDocument,
     _library: libloading::Library,
     documents: HashMap<u64, RegisteredDocument>,
@@ -157,7 +160,11 @@ impl Engine {
             }) else {
                 continue;
             };
-            let pdfium = Pdfium::new(bindings);
+            let pdfium: &'static Pdfium = Box::leak(Box::new(Pdfium::new(bindings)));
+            // pdfium-render 0.9.8 initializes PDFium in `Pdfium::new` only with its
+            // `thread_safe` feature, which this single-thread engine leaves off.
+            // PDFium ignores a repeated call.
+            unsafe { pdfium.bindings().FPDF_InitLibrary() };
             return Ok(Self {
                 pdfium,
                 load_document,
@@ -171,7 +178,7 @@ impl Engine {
 
     /// High-level `pdfium-render` entry point bound to the loaded PDFium library.
     pub fn pdfium(&self) -> &Pdfium {
-        &self.pdfium
+        self.pdfium
     }
 
     /// Raw `pdfium-render` library bindings on the engine thread.
@@ -194,40 +201,12 @@ impl Engine {
         bytes: Vec<u8>,
         password: Option<&SecretString>,
     ) -> Result<(u64, Vec<PageSize>, Option<EncryptionInfo>), OpenError> {
-        let password = password
-            .map(|secret| {
-                let bytes = secret.expose_secret().as_bytes();
-                if bytes.contains(&0) {
-                    return Err(OpenError::WrongPassword);
-                }
-                let mut terminated = Zeroizing::new(Vec::with_capacity(bytes.len() + 1));
-                terminated.extend_from_slice(bytes);
-                terminated.push(0);
-                Ok(terminated)
-            })
-            .transpose()?;
+        // SAFETY: `bytes` is declared before `document`, so it outlives it on every
+        // early return. Its heap buffer does not move when both are registered, and
+        // `RegisteredDocument` drops the document first.
+        let (document, has_nonempty_password) = unsafe { self.load_document(&bytes, password) }?;
         let api = self.pdfium.bindings();
-        let handle = unsafe {
-            (self.load_document)(
-                bytes.as_ptr().cast(),
-                bytes.len(),
-                password.as_ref().map_or(null(), |p| p.as_ptr().cast()),
-            )
-        };
-        if handle.is_null() {
-            let code = unsafe { api.FPDF_GetLastError() } as isize;
-            return Err(if code == PdfiumInternalError::PasswordError as isize {
-                if password.is_some() {
-                    OpenError::WrongPassword
-                } else {
-                    OpenError::NeedsPassword
-                }
-            } else if code == PdfiumInternalError::SecurityError as isize {
-                OpenError::Unsupported
-            } else {
-                OpenError::Unreadable
-            });
-        }
+        let handle = api.get_handle_from_document(&document);
         let count = unsafe { api.FPDF_GetPageCount(handle) };
         let sizes = (0..count)
             .map(|index| {
@@ -251,16 +230,13 @@ impl Engine {
             .collect::<Result<Vec<_>, _>>();
         let sizes = match sizes {
             Ok(sizes) if !sizes.is_empty() => sizes,
-            _ => {
-                unsafe { api.FPDF_CloseDocument(handle) };
-                return Err(OpenError::Unreadable);
-            }
+            _ => return Err(OpenError::Unreadable),
         };
         let revision = unsafe { api.FPDF_GetSecurityHandlerRevision(handle) };
         let encryption = (revision >= 0).then(|| {
             // Only an explicit nonempty credential can grant owner privileges.
             let bits = unsafe {
-                if password.as_ref().is_some_and(|p| p.len() > 1) {
+                if has_nonempty_password {
                     api.FPDF_GetDocPermissions(handle)
                 } else {
                     api.FPDF_GetDocUserPermissions(handle)
@@ -281,6 +257,7 @@ impl Engine {
             id,
             RegisteredDocument {
                 handle,
+                _document: document,
                 bytes,
                 allow_copy: encryption.is_none_or(|info| info.permissions.copy),
             },
@@ -305,16 +282,15 @@ impl Engine {
 
     /// Register a new, empty PDFium document (`FPDF_CreateNewDocument`).
     pub(crate) fn create_document(&mut self) -> Option<u64> {
-        let handle = unsafe { self.pdfium.bindings().FPDF_CreateNewDocument() };
-        if handle.is_null() {
-            return None;
-        }
+        let document = self.pdfium.create_new_pdf().ok()?;
+        let handle = self.pdfium.bindings().get_handle_from_document(&document);
         let id = self.next_id;
         self.next_id += 1;
         self.documents.insert(
             id,
             RegisteredDocument {
                 handle,
+                _document: document,
                 bytes: Vec::new(),
                 allow_copy: true,
             },
@@ -322,14 +298,20 @@ impl Engine {
         Some(id)
     }
 
-    /// Open a raw `FPDF_DOCUMENT` handle on the engine thread using the
-    /// zeroizing password loader. The caller owns `handle` and must close it
-    /// with `FPDF_CloseDocument` while `bytes` remains alive and unmoved.
-    pub(crate) fn load_raw_document(
+    /// Open `bytes` with the zeroizing password loader and hand the raw handle to
+    /// `pdfium-render`, which closes it when the returned document is dropped.
+    /// The flag tells whether a nonempty password was used.
+    ///
+    /// # Safety
+    ///
+    /// PDFium reads `bytes` lazily: the buffer must stay allocated, unmoved and
+    /// unchanged until the returned document is dropped. The `'static` lifetime
+    /// covers only the PDFium instance, not this buffer.
+    pub(crate) unsafe fn load_document(
         &self,
         bytes: &[u8],
         password: Option<&SecretString>,
-    ) -> Result<(FPDF_DOCUMENT, bool), OpenError> {
+    ) -> Result<(PdfiumDocument<'static>, bool), OpenError> {
         let password = password
             .map(|secret| {
                 let bytes = secret.expose_secret().as_bytes();
@@ -342,36 +324,36 @@ impl Engine {
                 Ok(terminated)
             })
             .transpose()?;
-        let api = self.pdfium.bindings();
-        let handle = unsafe {
-            (self.load_document)(
+        // SAFETY: Both buffers are live for the call. The handle comes from the
+        // PDFium library `self.pdfium` is bound to, is owned by nothing else, and a
+        // null handle is passed on at once so its error code is still current.
+        let document = unsafe {
+            let handle = (self.load_document)(
                 bytes.as_ptr().cast(),
                 bytes.len(),
                 password.as_ref().map_or(null(), |p| p.as_ptr().cast()),
-            )
-        };
-        if handle.is_null() {
-            let code = unsafe { api.FPDF_GetLastError() } as isize;
-            return Err(if code == PdfiumInternalError::PasswordError as isize {
+            );
+            self.pdfium.load_pdf_from_handle(handle)
+        }
+        .map_err(|error| match error {
+            PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::PasswordError) => {
                 if password.is_some() {
                     OpenError::WrongPassword
                 } else {
                     OpenError::NeedsPassword
                 }
-            } else if code == PdfiumInternalError::SecurityError as isize {
+            }
+            PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::SecurityError) => {
                 OpenError::Unsupported
-            } else {
-                OpenError::Unreadable
-            });
-        }
+            }
+            _ => OpenError::Unreadable,
+        })?;
         let has_nonempty_password = password.as_ref().is_some_and(|p| p.len() > 1);
-        Ok((handle, has_nonempty_password))
+        Ok((document, has_nonempty_password))
     }
 
     pub(crate) fn close_document(&mut self, id: u64) {
-        if let Some(source) = self.documents.remove(&id) {
-            unsafe { self.pdfium.bindings().FPDF_CloseDocument(source.handle) };
-        }
+        self.documents.remove(&id);
     }
 
     pub(crate) fn page<R>(
@@ -408,15 +390,6 @@ impl Engine {
             Some(result)
         })
         .flatten()
-    }
-}
-
-impl Drop for Engine {
-    fn drop(&mut self) {
-        let api = self.pdfium.bindings();
-        for (_, source) in self.documents.drain() {
-            unsafe { api.FPDF_CloseDocument(source.handle) };
-        }
     }
 }
 

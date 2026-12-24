@@ -1,0 +1,45 @@
+# #4117: the caret stays at Home while the drag targets the second paragraph.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+note: |
+  ---
+  category: example
+  ---
+
+  First paragraph.
+
+  Second paragraph.
+
+  Final paragraph.
+region: [300, 60, 800, 580]
+ready_text: Second paragraph
+steps:
+  - id: live-preview
+    keys: [e]
+    mods: [ctrl, shift]
+    text: Second paragraph
+  - id: home
+    keys: [Home]
+    mods: [ctrl]
+    text: First paragraph
+  - id: external-text
+    external_text_drop: [650, 252, " DropMarker"]
+    text: DropMarker
+  - id: save
+    keys: [s]
+    mods: [ctrl]
+    wait: 1.5
+    vault_text:
+      scenario.md: |
+        ---
+        category: example
+        ---
+
+        First paragraph.
+
+        Second paragraph. DropMarker
+
+        Final paragraph.

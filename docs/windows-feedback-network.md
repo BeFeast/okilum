@@ -16,9 +16,17 @@ Integrated NTLM/Kerberos proxy authentication is not implemented; an authenticat
 challenge is reported rather than silently using the user's login.
 
 The UI reports a short certificate/proxy/timeout/HTTP cause and preserves the draft.
-The existing bounded diagnostic log records the full error chain. After a DNS/TCP/TLS/timeout failure, the explicitly approved alternate endpoint
-`https://feedback.befeast.com/api/feedback/okilum` is attempted once. Any HTTP
-rejection, malformed receipt, invalid issue link or local payload error stops
+The existing bounded diagnostic log records the full error chain. Only failures
+before delivery is possible (such as a DNS, TCP or TLS connection failure)
+allow one attempt at `https://feedback.befeast.com/api/feedback/okilum`.
+A lost response or interrupted upload leaves delivery uncertain (#3804).
+The reporter must check the tracker before explicitly retrying. A 429 with
+a valid Retry-After blocks another attempt on that draft until the deadline,
+including after restart. Both delta-seconds and HTTP dates are capped at one
+hour from receipt. Invalid or expired headers and legacy deadlines more than
+an hour ahead permit immediate manual retry. Expiry never triggers a background
+send. Any HTTP rejection, malformed receipt, invalid issue link or local
+payload error stops
 without fallback. A received HTTP 201 also stops automatic retries when its
 receipt body is interrupted, because the server may already have created the
 issue; the UI states that acceptance could not be confirmed. Each attempt rebuilds multipart from the retained report;
@@ -30,6 +38,14 @@ same 201/issue-link validation applies to both addresses. Only the successful
 local attempt sets the UI delivery host and diagnostic delivery endpoint; these
 cannot be supplied by the server. No infrastructure change is made by the app.
 
+On all platforms, Feedback keeps the latest two committed revisions per
+draft and the individual and composed screenshots those revisions reference.
+Cleanup runs after durable publication and during discovery. Discovery retains
+the ten most recently sent reports by final revision modification time.
+Unsent drafts never expire. If a revision cannot be read or validated, cleanup
+leaves that directory intact for recovery. Video selections refer to external
+files that cleanup never touches.
+
 The tester subsequently updated successfully through About, so updater changes
 are deferred. Velopack 1.2.161 has no agent injection point in HttpSource, but its
 public UpdateSource extension permits a future transport change without forking
@@ -40,7 +56,7 @@ current-user Root store, an inspecting proxy for the Feedback host, cleared prox
 environment variables and a controlled HTTP receipt. Negative controls remove
 trust or use the old bundled-root/environment-only policy. Positive controls prove
 static system proxy and PAC routing and capture the production client's User-Agent.
-Mocks cover primary success, transport fallback, HTTP errors without fallback,
+Mocks cover primary success, connection fallback, lost responses without replay,
 invalid receipts without fallback and the two-attempt maximum. No valid test
 payload is sent to either public endpoint. Application before/after evidence must distinguish fixture delivery from the real
 Feedback service and retain the source/artifact identity. Rollback removes the

@@ -136,6 +136,61 @@ fn generates_and_opens_the_encrypted_matrix() {
     assert!(text.contains("Okilum sample page 1"), "{text}");
 }
 
+/// #3381: password-opened documents reach the high-level API through the
+/// zeroizing loader, so no password goes to `load_pdf_from_byte_vec`.
+#[test]
+fn password_opened_documents_use_the_high_level_api() {
+    let files = crate::spikes::encrypted_matrix();
+    let read = |variant| std::fs::read(files.path().join(format!("{variant}.pdf"))).unwrap();
+    let locked = read('a');
+    let owner_only = read('b');
+    // Page count and first-page text, plus the nonempty-password flag.
+    let load = |bytes: &[u8], password: Option<&str>| {
+        let password = password.map(SecretString::from);
+        with_engine(|engine| {
+            // SAFETY: `bytes` outlives the document, which this closure drops.
+            let (document, nonempty) = unsafe { engine.load_document(bytes, password.as_ref()) }?;
+            let page = document.pages().get(0).unwrap();
+            let text = page.text().unwrap().all();
+            Ok::<_, OpenError>((document.pages().len(), text.contains("sample"), nonempty))
+        })
+        .unwrap()
+    };
+
+    assert_eq!(load(&locked, Some("user123")), Ok((3, true, true)));
+    assert_eq!(load(&locked, Some("owner123")), Ok((3, true, true)));
+    assert_eq!(load(&locked, None), Err(OpenError::NeedsPassword));
+    for rejected in ["wrong", "", "user123\0", "user123\0tail"] {
+        assert_eq!(
+            load(&locked, Some(rejected)),
+            Err(OpenError::WrongPassword),
+            "{rejected:?}"
+        );
+    }
+    // Opens without a password: an empty credential must not count as one.
+    assert_eq!(load(&owner_only, None), Ok((3, true, false)));
+    assert_eq!(load(&owner_only, Some("")), Ok((3, true, false)));
+    // A failure that is not about the password keeps its own error.
+    assert_eq!(
+        load(b"not a PDF", Some("user123")),
+        Err(OpenError::Unreadable)
+    );
+}
+
+#[test]
+fn empty_password_is_wrong_when_required_and_grants_nothing_when_not() {
+    let files = crate::spikes::encrypted_matrix();
+    let read = |variant| std::fs::read(files.path().join(format!("{variant}.pdf"))).unwrap();
+    let empty = SecretString::from("");
+    assert_eq!(
+        PdfDocument::open(read('a'), Some(&empty)).err(),
+        Some(OpenError::WrongPassword)
+    );
+    let restricted = PdfDocument::open(read('b'), Some(&empty)).unwrap();
+    let permissions = restricted.encryption().unwrap().permissions;
+    assert!(!permissions.copy && !permissions.print);
+}
+
 #[test]
 fn broken_and_empty_files_are_unreadable() {
     assert_eq!(

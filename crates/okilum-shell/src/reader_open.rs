@@ -670,12 +670,14 @@ pub(crate) fn open_deep_link(link: &str, cx: &mut App) {
 /// `open_deep_link` against an explicit list of known vault roots.
 fn open_deep_link_among(link: &str, known: &[PathBuf], cx: &mut App) {
     use okilum_core::deep_link::{parse, resolve, Resolution};
-    super::reader_startup::supersede(cx);
-    // `okilum://dashboard` opens the vault's Пульт (#3582).
+    // `okilum://dashboard` opens the vault's Пульт (#3582). It supersedes
+    // startup only once a vault window can take it: at a cold start the
+    // launch's own vault window is where it opens (#4148).
     if okilum_core::control_plane::view::is_dashboard_link(link) {
         open_vault_dashboard_link(cx);
         return;
     }
+    super::reader_startup::supersede(cx);
     // `okilum://control-plane` opens a topic in the Пульт (#3578).
     if let Some(topic) = okilum_core::control_plane::view::parse_topic_link(link) {
         match topic {
@@ -822,16 +824,140 @@ fn open_vault_dashboard_link(cx: &mut App) {
         .or(windows.last())
         .cloned();
     let Some(reader) = reader else {
-        return show_error(
-            anyhow::anyhow!("Open your vault in Okilum first; the link opens its Dashboard."),
-            cx,
-        );
+        return defer_dashboard_link(cx);
     };
+    super::reader_startup::supersede(cx);
     let handle = reader.read(cx).reader_window;
     let _ = handle.update(cx, |_, window, cx| {
         window.activate_window();
         reader.update(cx, |reader, cx| reader.open_vault_dashboard(window, cx));
     });
+}
+
+/// An `okilum://dashboard` link that arrived before any vault window was up
+/// (#4148). It lives only while a launch or a loading vault window will take
+/// it: the first vault window to restore its state, an explicit open, or the
+/// end of a launch without a vault window clears it.
+#[derive(Default)]
+pub(crate) struct PendingDashboardLink(pub(crate) bool);
+impl Global for PendingDashboardLink {}
+
+/// Whether a dashboard link is waiting for this vault window; clears it.
+pub(crate) fn take_pending_dashboard_link(cx: &mut App) -> bool {
+    cx.try_global::<PendingDashboardLink>()
+        .is_some_and(|pending| pending.0)
+        && std::mem::take(&mut cx.global_mut::<PendingDashboardLink>().0)
+}
+
+pub(crate) fn clear_pending_dashboard_link(cx: &mut App) {
+    if cx.has_global::<PendingDashboardLink>() {
+        cx.global_mut::<PendingDashboardLink>().0 = false;
+    }
+}
+
+/// Clears a pending dashboard link that no vault window is coming for.
+pub(crate) fn drop_unclaimed_dashboard_link(cx: &mut App) {
+    if !vault_window_opening(cx) {
+        clear_pending_dashboard_link(cx);
+    }
+}
+
+/// A full-vault Reader window exists, published or still loading.
+fn vault_window_opening(cx: &App) -> bool {
+    cx.windows().into_iter().any(|handle| {
+        handle
+            .downcast::<Root>()
+            .and_then(|root| root.read(cx).ok())
+            .and_then(|root| root.view().clone().downcast::<super::Reader>().ok())
+            .is_some_and(|reader| !reader.read(cx).single_file)
+    })
+}
+
+/// What a dashboard link does when no published vault window can take it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ColdDashboard {
+    /// Startup is still choosing the vault; its window takes the link.
+    AwaitStartup,
+    /// A vault window is loading; it takes the link once it restores.
+    AwaitWindow,
+    /// The start screen is up: bring it forward, nothing waits.
+    ShowStart,
+    /// Only other windows (a single file, logs, an error) are up: say so.
+    Refuse,
+    /// Nothing is running: start like a plain launch (the last vault).
+    Launch,
+}
+
+impl ColdDashboard {
+    /// Whether a vault window will take the link later.
+    pub(crate) fn waits(&self) -> bool {
+        matches!(self, Self::AwaitStartup | Self::AwaitWindow | Self::Launch)
+    }
+}
+
+pub(crate) fn cold_dashboard(
+    launching: bool,
+    vault_opening: bool,
+    start_window: bool,
+    windows: usize,
+) -> ColdDashboard {
+    if launching {
+        ColdDashboard::AwaitStartup
+    } else if vault_opening {
+        ColdDashboard::AwaitWindow
+    } else if start_window {
+        ColdDashboard::ShowStart
+    } else if windows > 0 {
+        ColdDashboard::Refuse
+    } else {
+        ColdDashboard::Launch
+    }
+}
+
+/// A cold start through `okilum://dashboard` (macOS open-URL event or the
+/// Linux `%u` argument) opens the last vault and its Пульт, never an error
+/// window (#4148).
+fn defer_dashboard_link(cx: &mut App) {
+    let startup = cx.try_global::<super::reader_startup::Startup>();
+    let launching = startup.is_some_and(|startup| startup.launching());
+    let entry = startup.and_then(|startup| startup.entry_window());
+    let base = cx
+        .try_global::<super::reader_startup::ReopenBase>()
+        .map(|base| base.0.clone());
+    let mut action = cold_dashboard(
+        launching,
+        vault_window_opening(cx),
+        entry.is_some(),
+        cx.windows().len(),
+    );
+    if action == ColdDashboard::Launch && base.is_none() {
+        action = ColdDashboard::Refuse;
+    }
+    if let Some(trace) = super::reader_diagnostics::trace(cx) {
+        trace.event(
+            "dashboard_link_deferred",
+            serde_json::json!({ "action": format!("{action:?}") }),
+        );
+    }
+    cx.set_global(PendingDashboardLink(action.waits()));
+    match action {
+        ColdDashboard::AwaitStartup | ColdDashboard::AwaitWindow => {}
+        ColdDashboard::ShowStart => {
+            if let Some(entry) = entry {
+                let _ = entry.update(cx, |_, window, _| window.activate_window());
+            }
+        }
+        ColdDashboard::Refuse => show_error(
+            anyhow::anyhow!("Open your vault in Okilum first; the link opens its Dashboard."),
+            cx,
+        ),
+        ColdDashboard::Launch => {
+            cx.set_global(super::reader_startup::Startup::default());
+            if let Some(base) = base {
+                super::reader_startup::launch(base, cx);
+            }
+        }
+    }
 }
 
 fn open_remote_logs(
@@ -1629,7 +1755,12 @@ pub(crate) fn open_reader_window(
         let window = opened?;
         let handle: AnyWindowHandle = window.into();
         cx.update(|cx| {
-            super::reader_startup::supersede(cx);
+            if let Some(reader) = super::reader_startup::reader_in(handle, cx) {
+                let _ = handle.update(cx, |_, window, cx| {
+                    reader.update(cx, |reader, cx| reader.stage_first_after_draw(window, cx));
+                });
+            }
+            super::reader_startup::retire(cx);
             match behind {
                 Some(front) => super::window_state::reveal_behind(handle, front, cx),
                 None => {
@@ -2159,8 +2290,9 @@ pub(crate) fn receive_events(receiver: async_channel::Receiver<Vec<String>>, cx:
     .detach();
 }
 
-#[cfg(all(test, unix, feature = "brain"))]
-pub(crate) fn reader_locations(cx: &App) -> Vec<(PathBuf, String)> {
+#[cfg(all(any(test, feature = "reader-test-support"), unix, feature = "brain"))]
+#[cfg_attr(test, allow(dead_code))]
+pub fn reader_locations(cx: &App) -> Vec<(PathBuf, String)> {
     cx.global::<Readers>()
         .0
         .iter()

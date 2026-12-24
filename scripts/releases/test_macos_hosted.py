@@ -195,6 +195,10 @@ class ShippingPolicy(unittest.TestCase):
         self.assertIn("path: dist/macos-dsym/*", gh)
         self.assertLess(gh.index("path: dist/macos-dsym/*"),
                         gh.index("- name: Remove ephemeral signing material"))
+        # hashFiles() over the dSYM archives timed out after 120 s on the hosted runner and failed
+        # shipping (run 50797320459); the upload must be gated by a cheap existence check instead.
+        self.assertNotIn("hashFiles('dist/macos-dsym", gh)
+        self.assertIn("steps.dsym.outputs.present == 'true'", gh)
 
     def test_macos_release_strips_and_splits_dsym_before_signing_without_changing_other_platforms(self):
         root = Path(__file__).resolve().parents[2]
@@ -361,7 +365,10 @@ class ShippingPolicy(unittest.TestCase):
                 for b in shipped_bins:
                     (app_macos / b).write_text(binary_uuids[b])
                 for b, uuid in dsym_uuids.items():
-                    dwarf = rel_dir / f'{b}.dSYM/Contents/Resources/DWARF/{b}'
+                    # Cargo uplifts <bin>.dSYM with hyphens, while rustc/dsymutil
+                    # names the inner DWARF binary after the underscore crate name.
+                    dwarf_name = b.replace('-', '_')
+                    dwarf = rel_dir / f'{b}.dSYM/Contents/Resources/DWARF/{dwarf_name}'
                     dwarf.parent.mkdir(parents=True)
                     dwarf.write_text(uuid)
 
@@ -387,7 +394,10 @@ class ShippingPolicy(unittest.TestCase):
                     self.assertTrue(dsym_zip.is_file())
                     with zipfile.ZipFile(dsym_zip) as zf:
                         entries = set(zf.namelist())
-                    expected = {f'{b}.dSYM/Contents/Resources/DWARF/{b}' for b in dsym_uuids}
+                    expected = {
+                        f'{b}.dSYM/Contents/Resources/DWARF/{b.replace("-", "_")}'
+                        for b in dsym_uuids
+                    }
                     self.assertEqual(entries, expected)
                 else:
                     self.assertNotEqual(proc.returncode, 0, msg=f'expected failure for {name}')

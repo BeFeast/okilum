@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 VERIFY_PATH = Path(__file__).resolve().parent / 'verify.py'
@@ -16,6 +17,20 @@ spec.loader.exec_module(verify_mod)
 
 
 class VerifyOutputTests(unittest.TestCase):
+    def test_pool_memory_reservation_default_and_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = SimpleNamespace(scenario='reader-basic', output=Path(tmp),
+                                   measure_incremental=False, live_cutover=False)
+            for env, expected in [({}, '4'), ({'OKILUM_VERIFY_MEM_GB': '5'}, '5')]:
+                with self.subTest(env=env), mock.patch.dict(os.environ, env, clear=True), \
+                     mock.patch.object(verify_mod, 'capture', return_value='deadbeef'), \
+                     mock.patch.object(verify_mod.subprocess, 'run',
+                                       return_value=SimpleNamespace(returncode=0)) as run, \
+                     redirect_stdout(io.StringIO()):
+                    self.assertEqual(verify_mod.run_in_pool(args), 0)
+                    cmd = run.call_args.args[0]
+                    self.assertEqual(cmd[cmd.index('--mem') + 1], expected)
+
     def test_pool_verify_redirects_to_log_and_caps_stdout_at_4kib(self):
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp)
@@ -55,6 +70,33 @@ class VerifyOutputTests(unittest.TestCase):
             log_text = (out_dir / 'verify.log').read_text(encoding='utf-8')
             self.assertIn('cargo build line 1 ', log_text)
             self.assertIn('cargo build line 2999 ', log_text)
+
+    def test_quit_stall_is_found_among_the_apps_events(self):
+        stall = {'phase': 'quit_stalled', 'details': {'during': 'teardown', 'threads': []}}
+        self.assertEqual(verify_mod.quit_stalls([{'phase': 'app_quit'}, stall, {}]), [stall])
+        self.assertEqual(verify_mod.quit_stalls([{'phase': 'app_quit'}]), [])
+
+    def test_forced_exit_fails_a_restart_and_keeps_its_trace(self):
+        stall = {'phase': 'quit_stalled', 'details': {'during': 'teardown', 'threads': []}}
+        check = {}
+        with redirect_stdout(io.StringIO()) as out, \
+             self.assertRaisesRegex(AssertionError, 'watchdog'):
+            verify_mod.check_quit(verify_mod.FORCED_EXIT, [stall], check)
+        self.assertEqual(check['quit_stalled'], [stall])
+        self.assertIn('quit_stalled', out.getvalue())
+        # The status is enough when the report itself was lost.
+        with self.assertRaisesRegex(AssertionError, 'watchdog'):
+            verify_mod.check_quit(verify_mod.FORCED_EXIT, [], {})
+        with self.assertRaisesRegex(AssertionError, 'cleanly: 1'):
+            verify_mod.check_quit(1, [], {})
+        check = {}
+        verify_mod.check_quit(0, [{'phase': 'app_quit'}], check)
+        self.assertEqual(check, {})
+
+    def test_forced_exit_status_matches_the_app(self):
+        source = (VERIFY_PATH.parents[1]
+                  / 'crates/okilum-shell-kit/src/quit_watchdog.rs').read_text(encoding='utf-8')
+        self.assertIn(f'pub const FORCED_EXIT: i32 = {verify_mod.FORCED_EXIT};', source)
 
     def test_pass_summary_is_compact(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,4 +1,4 @@
-# A profile with no saved density opens in Spacious. Settings → Reader
+# A profile with no saved density opens in Spacious. Settings → Reading and editing
 # switches the open note between the three modes. Spacious survives restart.
 note: |
   # Field notebook
@@ -22,7 +22,7 @@ rig:
   persistent_pointer: true
 preferences:
   note_open_mode: read
-  settings_section: appearance
+  settings_section: editor
   font_size: 15.5
   reading_width: 740
 region: [300, 95, 770, 660]
@@ -36,18 +36,14 @@ steps:
       - {a: Mooring, b: Vessels}
       - {a: Vessels, b: Heading, more_than: {a: Mooring, b: Vessels, ratio: 1.25}}
       - {a: Heading, b: Travelers, less_than: {a: Vessels, b: Heading}}
-  - id: appearance
+  - id: reading-settings
     keys: [comma]
     mods: [ctrl]
     wait: 1
-    region: [480, 174, 200, 43]
-    text: Appearance
-  - id: reader-settings
-    click: [350, 244]
-    region: &settings_row [480, 221, 310, 71]
+    region: &settings_row [480, 295, 310, 60]
     text: Reading density
   - id: choose-compact
-    click: [835, 251]
+    click: [855, 325]
   - id: compact
     keys: [Escape]
     text: eastern shore
@@ -63,7 +59,7 @@ steps:
     region: *settings_row
     text: Reading density
   - id: choose-comfortable
-    click: [923, 251]
+    click: [935, 325]
   - id: comfortable
     keys: [Escape]
     text: eastern shore
@@ -79,7 +75,7 @@ steps:
     region: *settings_row
     text: Reading density
   - id: choose-spacious
-    click: [1013, 251]
+    click: [1016, 325]
   - id: spacious
     keys: [Escape]
     text: eastern shore

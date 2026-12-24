@@ -616,12 +616,14 @@ fn restored_split(cx: &mut gpui::TestAppContext, keep_second: bool) -> tempfile:
         position: Position {
             item: 6,
             offset: 0.,
+            generated: None,
         },
         history: vec![Visit {
             note: "Meadow.md".into(),
             position: Position {
                 item: 6,
                 offset: 0.,
+                generated: None,
             },
         }],
         split: Some(SplitLayout {
@@ -631,11 +633,13 @@ fn restored_split(cx: &mut gpui::TestAppContext, keep_second: bool) -> tempfile:
                 position: Position {
                     item: 11,
                     offset: 0.,
+                    generated: None,
                 },
             }],
             position: Position {
                 item: 11,
                 offset: 0.,
+                generated: None,
             },
             active_left: false,
             left_ratio: 0.25,
@@ -711,4 +715,96 @@ fn split3522_relaunch_restores_both_panes(cx: &mut gpui::TestAppContext) {
 #[gpui::test]
 fn split3522_missing_second_note_restores_one_pane(cx: &mut gpui::TestAppContext) {
     let _fixture = restored_split(cx, false);
+}
+
+/// A.md | B.md with B.md active and C.md in neither pane. The recent order is
+/// B, A, C, so two Ctrl+Tab steps select C.md from either pane.
+fn split_recent_fixture(
+    cx: &mut gpui::TestAppContext,
+) -> (PaneReader, &mut gpui::VisualTestContext, tempfile::TempDir) {
+    let (reader, visual, dir) = fixture(cx);
+    for rel in ["C.md", "A.md"] {
+        reader.open_note(visual, rel);
+        settle(visual);
+    }
+    reader.open_beside(visual, "B.md");
+    visual.update(|window, _| window.activate_window());
+    settle(visual);
+    assert_panes(&reader, visual, "B.md", "A.md");
+    (reader, visual, dir)
+}
+
+#[track_caller]
+fn assert_panes(
+    reader: &PaneReader,
+    visual: &mut gpui::VisualTestContext,
+    active: &str,
+    other: &str,
+) {
+    assert_eq!(reader.current_rel(visual), active, "active pane");
+    assert_eq!(reader.other_rel(visual), other, "inactive pane");
+}
+
+/// Selects C.md with Control still held: a highlight, not a navigation.
+fn select_third_recent(reader: &PaneReader, visual: &mut gpui::VisualTestContext) {
+    let before = reader.current_rel(visual);
+    visual.simulate_keystrokes("ctrl-tab ctrl-tab");
+    visual.run_until_parked();
+    assert!(reader.recent_switcher_open(visual), "the gesture started");
+    assert_eq!(reader.current_rel(visual), before);
+}
+
+fn release_control(visual: &mut gpui::VisualTestContext) {
+    visual.simulate_event(gpui::ModifiersChangedEvent::default());
+    visual.run_until_parked();
+}
+
+#[gpui::test]
+fn recent_gesture_is_cancelled_when_another_pane_is_activated(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = split_recent_fixture(cx);
+    select_third_recent(&reader, visual);
+    // The path a click in the inactive pane takes while Control is held.
+    reader.focus_other_pane(visual);
+    release_control(visual);
+    settle(visual);
+    assert_panes(&reader, visual, "A.md", "B.md");
+    assert!(!reader.recent_switcher_open(visual));
+    // Positive control: a fresh gesture in the new active pane still commits.
+    select_third_recent(&reader, visual);
+    release_control(visual);
+    settle(visual);
+    assert_panes(&reader, visual, "C.md", "B.md");
+}
+
+#[gpui::test]
+fn activating_another_pane_cancels_a_queued_recent_release(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = split_recent_fixture(cx);
+    select_third_recent(&reader, visual);
+    release_control(visual);
+    assert!(
+        reader.recent_switcher_open(visual),
+        "positive control: the release is still deferred"
+    );
+    reader.focus_other_pane(visual);
+    assert!(!reader.recent_switcher_open(visual));
+    settle(visual);
+    assert_panes(&reader, visual, "A.md", "B.md");
+}
+
+#[gpui::test]
+fn guarding_the_other_pane_keeps_the_recent_gesture(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = split_recent_fixture(cx);
+    let active = reader.pane_id(visual);
+    reader.focus_other_pane(visual);
+    let other = reader.pane_id(visual);
+    reader.focus_other_pane(visual);
+    assert_eq!(reader.pane_id(visual), active);
+    settle(visual);
+    select_third_recent(&reader, visual);
+    // The guard swaps panes temporarily; the user has not changed pane.
+    assert_eq!(reader.guard_pane_exit(visual, other), Ok(()));
+    assert!(reader.recent_switcher_open(visual));
+    release_control(visual);
+    settle(visual);
+    assert_panes(&reader, visual, "C.md", "A.md");
 }

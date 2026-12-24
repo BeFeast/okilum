@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// How many notes the title-bar Recent menu lists before «Show all» (#1517).
 pub const RECENT_SHOWN: usize = 6;
@@ -19,6 +20,16 @@ pub const RECENT_KEPT: usize = 40;
 pub const INBOX_WINDOW_SECS: u64 = 14 * 24 * 60 * 60;
 /// `first_seen` marker for notes that existed when the baseline was taken.
 const PRESENT_AT_BASELINE: u64 = 0;
+
+/// The newest `all_files_at` read or issued by this process. Its windows share
+/// it, so a later choice gets a later stamp even when the clock moves back.
+static NEWEST_ALL_FILES_AT: Mutex<u64> = Mutex::new(0);
+
+fn newest_all_files_at() -> MutexGuard<'static, u64> {
+    NEWEST_ALL_FILES_AT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -100,6 +111,29 @@ pub struct State {
     /// The contextual Sync offer was answered for this vault folder.
     #[serde(default)]
     pub sync_offer_answered: bool,
+    /// «All files» was chosen: the file tree replaces the areas.
+    #[serde(default)]
+    all_files: bool,
+    /// When that was chosen, in unix milliseconds, or just after the newest
+    /// known choice if the clock is behind it: several windows of a vault save
+    /// this state, and the newest choice wins.
+    #[serde(default)]
+    all_files_at: u64,
+    /// The tree shows only until the window closes: a folder was revealed.
+    #[serde(skip)]
+    pub files_revealed: bool,
+    /// The one area open in the sidebar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_area: Option<String>,
+    /// Every topic of the open area is listed.
+    #[serde(skip)]
+    pub all_topics: bool,
+    /// The note whose area was opened last, so that it opens only once.
+    #[serde(skip)]
+    pub area_followed: String,
+    /// Last published areas: they show in the first frame, before the index.
+    #[serde(default, with = "shared", skip_serializing_if = "Option::is_none")]
+    pub areas: Option<Arc<okilum_core::records::areas::Areas>>,
     #[serde(default)]
     pub now_collapsed: BTreeSet<String>,
     #[serde(default)]
@@ -152,6 +186,26 @@ pub struct State {
     pub nav_all_vault: BTreeSet<String>,
 }
 
+/// Shared with the published index: saving clones the state on the UI thread.
+mod shared {
+    use super::Arc;
+    use okilum_core::records::areas::Areas;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        areas: &Option<Arc<Areas>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        areas.as_deref().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Arc<Areas>>, D::Error> {
+        Ok(Option::<Areas>::deserialize(deserializer)?.map(Arc::new))
+    }
+}
+
 pub mod cutover;
 pub mod identity;
 pub mod inbox;
@@ -189,6 +243,8 @@ impl State {
                 if legacy_choice {
                     state.now_enabled = Some(true);
                 }
+                let mut newest = newest_all_files_at();
+                *newest = state.all_files_at.max(*newest);
                 Some(state)
             })
             .unwrap_or_default()
@@ -217,6 +273,21 @@ impl State {
     pub fn tab_to_save(&self) -> Option<LeftMode> {
         self.saved_tab()
             .or(self.legacy_now().then_some(LeftMode::Tree))
+    }
+
+    pub fn all_files(&self) -> bool {
+        self.all_files
+    }
+
+    pub fn choose_all_files(&mut self, all_files: bool) {
+        self.all_files = all_files;
+        self.files_revealed = false;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |time| time.as_millis() as u64);
+        let mut newest = newest_all_files_at();
+        *newest = now.max(newest.saturating_add(1));
+        self.all_files_at = *newest;
     }
 
     pub fn legacy_now(&self) -> bool {
@@ -278,6 +349,10 @@ impl State {
         next.agents_offer_answered |= previous.agents_offer_answered;
         next.logs_offer_answered |= previous.logs_offer_answered;
         next.sync_offer_answered |= previous.sync_offer_answered;
+        if previous.all_files_at > next.all_files_at {
+            next.all_files = previous.all_files;
+            next.all_files_at = previous.all_files_at;
+        }
         std::fs::write(&temporary, serde_json::to_vec(&next)?)?;
         std::fs::rename(&temporary, path).inspect_err(|_| {
             let _ = std::fs::remove_file(&temporary);
@@ -445,6 +520,54 @@ pub fn age_label(then: u64, now: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_newest_all_files_choice_wins_over_another_window() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sidebar.json");
+        let mut first = State {
+            areas: Some(Arc::default()),
+            ..State::default()
+        };
+        let mut second = first.clone();
+        first.choose_all_files(true);
+        first.save(&path).unwrap();
+        second.record_open("Other.md", 5);
+        second.save(&path).unwrap();
+        let saved = State::load(&path);
+        assert!(saved.all_files(), "a stale window kept the choice");
+        assert_eq!(saved.recent.len(), 1);
+        assert_eq!(saved.areas, second.areas);
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        second.choose_all_files(false);
+        second.save(&path).unwrap();
+        first.save(&path).unwrap();
+        assert!(!State::load(&path).all_files());
+    }
+
+    #[test]
+    fn a_later_all_files_choice_wins_after_the_clock_moves_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sidebar.json");
+        // The other window opened before the first one chose, and that choice
+        // was made while the clock was ahead (2100-01-01).
+        let mut second = State::default();
+        std::fs::write(&path, r#"{"all_files":true,"all_files_at":4102444800000}"#).unwrap();
+        let mut first = State::load(&path);
+        assert!(first.all_files());
+
+        second.choose_all_files(false);
+        second.save(&path).unwrap();
+        assert!(!State::load(&path).all_files(), "the later Areas choice");
+        first.save(&path).unwrap();
+        assert!(!State::load(&path).all_files(), "a stale window saved");
+
+        first.choose_all_files(true);
+        first.save(&path).unwrap();
+        second.save(&path).unwrap();
+        assert!(State::load(&path).all_files(), "the later All files choice");
+    }
 
     #[test]
     fn a_saved_areas_tab_reopens_as_the_tree_and_keeps_the_profile() {

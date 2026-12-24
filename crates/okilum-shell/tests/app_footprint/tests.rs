@@ -14,7 +14,8 @@ fn write(path: &Path, text: &str) {
 fn windows_hook_keeps_an_unexported_draft_and_reports_it() {
     let fixture = tempfile::tempdir().unwrap();
     let host = FakeHost::new(fixture.path());
-    let journal = host.state.join("editor-drafts/k.json");
+    // Native separators: the notice names the journal as listed on disk.
+    let journal = host.state.join("editor-drafts").join("k.json");
     let text = serde_json::json!({
         "path": fixture.path().join("O’Brien.md"), "base": "", "text": "only"
     })
@@ -116,7 +117,8 @@ fn a_slow_notice_launch_does_not_delay_the_stop_or_the_purge() {
 fn windows_hook_names_the_drafts_that_stay_when_sync_cannot_be_stopped() {
     let fixture = tempfile::tempdir().unwrap();
     let mut host = FakeHost::new(fixture.path());
-    let journal = host.state.join("editor-drafts/k.json");
+    // Native separators: the notice names the journal as listed on disk.
+    let journal = host.state.join("editor-drafts").join("k.json");
     let text = serde_json::json!({"path": fixture.path().join("n.md"), "base": "", "text": "only"})
         .to_string();
     write(&journal, &text);
@@ -147,6 +149,30 @@ fn windows_hook_names_the_drafts_that_stay_when_sync_cannot_be_stopped() {
     let notice = host.notice.borrow().clone().unwrap();
     assert!(notice.contains(&journal.display().to_string()), "{notice}");
     assert!(notice.contains("kept its app data"), "{notice}");
+}
+
+/// #4016: the drafts folder is offered as Okilum names it first, then as
+/// resolved. The fallback notice and the Windows cleanup helper read the
+/// first spelling that exists; sorting put `\\?\C:\…` (or here, a resolved
+/// target that sorts earlier) ahead of the folder the app uses.
+#[cfg(unix)]
+#[test]
+fn draft_spellings_keep_the_folder_as_named_first() {
+    let fixture = tempfile::tempdir().unwrap();
+    // The resolved target sorts before the named path.
+    let real = fixture.path().join("a-real");
+    write(&real.join("editor-drafts").join("k.json"), "{}");
+    let state = fixture.path().join("z-state");
+    std::os::unix::fs::symlink(&real, &state).unwrap();
+    let named = state.join("editor-drafts");
+    let spellings = draft_spellings(&state);
+    // Control: the resolved spelling is offered too and differs.
+    let resolved = std::fs::canonicalize(&named).unwrap();
+    assert_ne!(resolved, named);
+    assert!(spellings.contains(&resolved), "{spellings:?}");
+    assert_eq!(spellings.first(), Some(&named), "{spellings:?}");
+    let unique: std::collections::BTreeSet<_> = spellings.iter().collect();
+    assert_eq!(unique.len(), spellings.len(), "{spellings:?}");
 }
 
 /// #3307: the post-quit macOS cleanup never removes a Library folder
@@ -929,8 +955,11 @@ const BASE_DIRECTORY_SITES: &[(&str, usize)] = &[
     ("crates/okilum-shell/src/linux_sprint.rs", 5),
     // KDE's marked launcher is removed through the same backend that
     // writes it. Linux also looks up the installed AppImage launcher.
-    ("crates/okilum-shell/src/draft_shortcut/kde.rs", 1),
-    ("crates/okilum-shell/src/draft_shortcut/linux.rs", 1),
+    ("crates/okilum-shell-platform/src/draft_shortcut_kde.rs", 1),
+    (
+        "crates/okilum-shell-platform/src/draft_shortcut_launcher.rs",
+        1,
+    ),
     // Hyprland's config folder: uninstall removes Okilum's binding file
     // and include block there (docs/uninstall.md, New draft shortcut).
     (

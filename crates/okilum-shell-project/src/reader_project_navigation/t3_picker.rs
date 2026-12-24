@@ -866,7 +866,7 @@ fn set_topic_reply_connection<H: Host>(
     }
 }
 
-fn picker_origin(state: Option<&Path>) -> anyhow::Result<okilum_t3::Environment> {
+pub(crate) fn picker_origin(state: Option<&Path>) -> anyhow::Result<okilum_t3::Environment> {
     if let Some(origin) = project::prefill_app_browser_origin(state)? {
         return okilum_t3::Environment::new("app", &origin);
     }
@@ -882,7 +882,7 @@ fn picker_origin(state: Option<&Path>) -> anyhow::Result<okilum_t3::Environment>
     anyhow::bail!("Choose a T3 connection in Settings");
 }
 
-fn picker_gateway(
+pub(crate) fn picker_gateway(
     environment: okilum_t3::Environment,
     fixture: Option<Arc<dyn okilum_t3::ManagerGateway>>,
     access: okilum_t3::NetworkAccess,

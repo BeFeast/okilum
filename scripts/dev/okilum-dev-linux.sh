@@ -401,7 +401,9 @@ src=$root/src
 case "$script_dir/" in "$src"/*) die "Run this script from your checkout, not from the build worktree $src." ;; esac
 if git check-ref-format --branch "$ref" >/dev/null 2>&1 &&
     git -C "$checkout" ls-remote --exit-code --heads origin "refs/heads/$ref" >/dev/null 2>&1; then
-    git -C "$checkout" fetch --quiet origin "+refs/heads/$ref:refs/remotes/origin/$ref"
+    # main too: the "Test build" mark names the main commit this build is made of (#4182).
+    git -C "$checkout" fetch --quiet origin "+refs/heads/$ref:refs/remotes/origin/$ref" \
+        "+refs/heads/main:refs/remotes/origin/main"
     sha=$(git -C "$checkout" rev-parse "refs/remotes/origin/$ref^{commit}")
 elif [[ $ref =~ ^[0-9a-fA-F]{7,40}$ ]]; then
     git -C "$checkout" fetch --quiet origin '+refs/heads/*:refs/remotes/origin/*'

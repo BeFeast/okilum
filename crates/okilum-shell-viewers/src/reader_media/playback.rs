@@ -213,6 +213,45 @@ fn bounded_native_frame_size((width, height): (u32, u32)) -> (u32, u32) {
     (even(width), even(height))
 }
 
+/// The window's display in device pixels, for the size fullscreen can reach.
+#[cfg(target_os = "linux")]
+fn display_pixels(window: &Window, cx: &App) -> Option<(u32, u32)> {
+    let size = window.display(cx)?.bounds().size;
+    let scale = display_scale(
+        cx.compositor_name(),
+        window.scale_factor() / window.ui_scale(),
+    );
+    let pixels = |length: Pixels| (f32::from(length) * scale).round() as u32;
+    Some((pixels(size.width), pixels(size.height)))
+}
+
+/// The scale the platform divided the display bounds by. Wayland uses the
+/// output's integer scale, the window's fractional scale rounded up; X11 uses
+/// the window's scale itself.
+#[cfg(target_os = "linux")]
+fn display_scale(compositor: &str, window_scale: f32) -> f32 {
+    if compositor == "Wayland" {
+        window_scale.ceil()
+    } else {
+        window_scale
+    }
+}
+
+/// `size` scaled down to fit the display, never up.
+#[cfg(target_os = "linux")]
+fn fit_display((width, height): (u32, u32), display: Option<(u32, u32)>) -> (u32, u32) {
+    let Some((display_width, display_height)) = display.filter(|(w, h)| *w > 0 && *h > 0) else {
+        return (width, height);
+    };
+    let scale = (f64::from(display_width) / f64::from(width))
+        .min(f64::from(display_height) / f64::from(height));
+    if scale >= 1. {
+        return (width, height);
+    }
+    let even = |value: u32| ((f64::from(value) * scale / 2.).round() as u32 * 2).max(2);
+    (even(width), even(height))
+}
+
 fn codec_label(name: &str) -> String {
     match name {
         "h264" | "avc1" => "H.264".into(),
@@ -227,6 +266,11 @@ pub(super) fn preview_frame(root: &Path, relative: &str) -> anyhow::Result<Arc<R
 }
 
 struct Poster {
+    #[cfg(target_os = "linux")]
+    frame_rate: backend::FrameRate,
+    /// Set when the clip is too heavy for the CPU; the turn it needs.
+    #[cfg(target_os = "linux")]
+    gpu_turn: Option<backend::Turn>,
     image: Arc<RenderImage>,
     display_size: Option<(u32, u32)>,
     codec: Option<String>,
@@ -239,6 +283,10 @@ impl Poster {
         codec: Option<String>,
     ) -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            frame_rate: backend::FrameRate::default(),
+            #[cfg(target_os = "linux")]
+            gpu_turn: None,
             image: Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])),
             display_size,
             codec,
@@ -306,6 +354,10 @@ struct SessionHandle {
 
 #[derive(Clone)]
 struct SessionOptions {
+    #[cfg(target_os = "linux")]
+    frame_rate: Option<backend::FrameRate>,
+    #[cfg(target_os = "linux")]
+    gpu_turn: Option<backend::Turn>,
     frame_size: Option<(u32, u32)>,
     #[cfg_attr(not(windows), allow(dead_code))]
     duration: Option<Duration>,
@@ -525,12 +577,21 @@ impl VideoPlayer {
         let frame_in_flight = Arc::new(AtomicBool::new(false));
         let frame_in_flight_ui = frame_in_flight.clone();
         let mut options = SessionOptions {
+            #[cfg(target_os = "linux")]
+            frame_rate: self.poster.as_ref().map(|poster| poster.frame_rate),
+            #[cfg(target_os = "linux")]
+            gpu_turn: self.poster.as_ref().and_then(|poster| poster.gpu_turn),
             // File playback fills the pane/fullscreen, so decode at native
             // (bounded) size; inline embeds stay at the poster size they
             // are displayed at.
             frame_size: self.poster.as_ref().map(|poster| {
                 if self.controls.is_some() {
-                    poster.playback_frame_size()
+                    let size = poster.playback_frame_size();
+                    // Every frame is copied to the window on the CPU: send no
+                    // more pixels than the screen can show (#4128).
+                    #[cfg(target_os = "linux")]
+                    let size = fit_display(size, display_pixels(window, cx));
+                    size
                 } else {
                     poster.frame_size()
                 }
@@ -1401,7 +1462,10 @@ impl VideoPlayer {
         if controls.fullscreen {
             return deferred(
                 anchored().position(point(px(0.), px(0.))).child(
+                    // The anchored overlay has no remaining pane space to
+                    // distribute. Keep the explicit viewport dimensions.
                     stage
+                        .flex_none()
                         .w(window.viewport_size().width)
                         .h(window.viewport_size().height)
                         .rounded(px(0.))

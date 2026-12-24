@@ -1,4 +1,4 @@
-//! Fixture entry points for `tests/reader_settings.rs` (#4005, epic #3241).
+//! Fixture entry points for `tests/reader.rs` (`reader_settings`) (#4005, epic #3241).
 //! Compiled only into the `reader-test-support` library; Settings and Reader
 //! internals stay private to the app and are reached through the helpers below.
 use super::*;
@@ -194,7 +194,7 @@ pub fn logged_window_closed_origin(state: &Path, id: WindowId) -> Option<String>
 }
 
 #[cfg(all(target_os = "linux", feature = "settings-ui-harness"))]
-pub fn updater_channel() -> crate::updater::Channel {
+pub fn updater_channel() -> &'static str {
     crate::updater::channel()
 }
 
@@ -262,7 +262,7 @@ pub fn add_settings_preview_updates_view(
     let (root, visual) = cx.add_window_view(|window, cx| {
         let view = cx.new(|cx| {
             let mut s = Settings::new(None, cx);
-            s.section = Section::Updates;
+            s.section = Section::About;
             s.preview_beta = Some(false);
             s
         });

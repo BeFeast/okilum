@@ -4,7 +4,7 @@ Okilum updates itself with stock [Sparkle 2](https://sparkle-project.org) (2.10.
 pinned by `scripts/updater/sparkle-lock.json`). The app uses
 `SPUUpdater` with a public custom `SPUUserDriver`; About owns progress, errors,
 Cancel update and Restart now. The metadata/freshness driver is also custom
-and creates no windows. Settings → Updates offers three persisted modes:
+and creates no windows. Settings → Updates and About offers three persisted modes:
 background download (default), ask before downloading, and Off (manual only).
 The background mode drives the existing silent metadata probe into the custom
 download driver, which stops at Ready. Ask/Off show the available version and a

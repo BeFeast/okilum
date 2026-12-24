@@ -1,0 +1,69 @@
+diff --git a/crates/base/src/text/range_highlight.rs b/crates/base/src/text/range_highlight.rs
+--- a/crates/base/src/text/range_highlight.rs
++++ b/crates/base/src/text/range_highlight.rs
+@@ -524,17 +524,22 @@
+                 self.push_leaf(&code, key, Vec::new());
+             }
+             BlockNode::Custom { node, state } => {
+-                self.push_object_source(self.text.len(), node.as_text(), node.source_range());
+-                self.push_atom(state.key(), node.as_text(), node.source_range());
++                // Part documents own their separators and use part-local source
++                // offsets. Keep the parent as one source atom, as for hit testing.
++                let parts = (!node.parts.is_empty()).then(|| block.text());
++                let text = parts.as_deref().unwrap_or_else(|| node.as_text());
++                self.push_object_source(start, text, node.source_range());
++                self.push_atom(state.key(), text, node.source_range());
+                 if self.in_surface
+                     && let Some(source) = node.source_range()
+                 {
+-                    self.surface_customs.push((
+-                        self.text.len()..self.text.len() + node.as_text().len(),
+-                        TextLeafKey::block(source.start),
+-                    ));
++                    self.surface_customs
++                        .push((start..start + text.len(), TextLeafKey::block(source.start)));
++                }
++                self.text.push_str(text);
++                if parts.is_some() {
++                    return;
+                 }
+-                self.text.push_str(node.as_text());
+             }
+             BlockNode::Definition { .. }
+             | BlockNode::Break { .. }
+@@ -948,4 +953,35 @@
+     #[test]
++    fn custom_image_parts_keep_following_selection_offsets() {
++        use crate::text::{MarkdownExtensions, MarkdownNode};
++
++        let extensions = MarkdownExtensions::default().block_parser(|node, cx| {
++            let source = cx.node_source(node)?;
++            source.starts_with("![").then(|| {
++                MarkdownNode::new("local-image", ())
++                    .markdown_part("caption", source.split_once(") ").map_or("", |(_, s)| s))
++            })
++        });
++        let mut cx = NodeContext {
++            markdown_extensions: extensions.into(),
++            ..NodeContext::default()
++        };
++        let source = "![a](a.jpg) **Фото**\n\n![b](b.bmp)\n\nAfter конец";
++        let document = format::markdown::parse(source, &mut cx).unwrap();
++        let plain = document.text();
++        assert_eq!(plain, "Фото\nAfter конец\n");
++        let text = rendered(document);
++        assert_eq!(text.as_str(), plain);
++        let selection = nth(&plain, "конец", 0);
++        assert_eq!(
++            text.range_for_source(nth(source, "конец", 0)),
++            Some(selection.clone())
++        );
++        let pieces = text.index().resolve(&selection).unwrap();
++        assert_eq!(pieces.len(), 1);
++        assert_eq!(pieces[0].1, nth("After конец", "конец", 0));
++    }
++
++    #[test]
+     fn table_row_index_keeps_empty_cells_in_their_row() {
+         let source = "| a | b |\n|---|---|\n| é |   |\n|   |   |\n| c | d |\n";
+         let document = parse(source);

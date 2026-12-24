@@ -20,6 +20,8 @@ pub mod board;
 pub mod chat;
 pub mod chat_drafts;
 pub mod connection;
+#[cfg(any(unix, windows))]
+pub mod edit_batch;
 mod environment;
 pub mod executors;
 mod gateway;

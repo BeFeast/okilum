@@ -903,6 +903,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             activate_pid(active_proc.pid)
             png2 = out_dir / "02-open-grove-files.png"
             cap2_ok, win2, cap2_err, ocr2 = snap_ocr(png2)
+            opened_from_areas = False
+            has_areas = lib.vault_has_areas(vault_path)
             if ax_ok:
                 files_btn = lib.find_header_files_button(ocr2)
                 if files_btn is not None:
@@ -913,8 +915,36 @@ def main(argv: Optional[List[str]] = None) -> int:
                         png2, lambda o: lib.find_header_files_button(o) is None, 5.0
                     )
                 tree_tab = lib.find_sidebar_tree_tab(ocr2)
-                if tree_tab is None:
+                all_files = lib.find_sidebar_all_files(ocr2)
+                if tree_tab is None and all_files is None:
                     send_key_code_pid(active_proc.pid, 42, ["command", "shift"])
+                    _, cap2_ok, win2, cap2_err, ocr2 = snap_until(
+                        png2,
+                        lambda o: lib.find_sidebar_tree_tab(o) is not None
+                        or lib.find_sidebar_all_files(o) is not None,
+                        5.0,
+                    )
+                    tree_tab = lib.find_sidebar_tree_tab(ocr2)
+                    all_files = lib.find_sidebar_all_files(ocr2)
+                if has_areas and tree_tab is not None:
+                    # Files or the shortcut only reveals the tree until the window
+                    # closes. Return to the areas to choose All files from there.
+                    _, cap2_ok, win2, cap2_err, ocr2 = snap_until(
+                        png2, lambda o: lib.find_sidebar_areas(o) is not None, 10.0
+                    )
+                    areas_row = lib.find_sidebar_areas(ocr2)
+                    if areas_row is not None:
+                        helper.click_window_norm(win2, *areas_row)
+                        _, cap2_ok, win2, cap2_err, ocr2 = snap_until(
+                            png2, lambda o: lib.find_sidebar_all_files(o) is not None, 5.0
+                        )
+                    tree_tab = lib.find_sidebar_tree_tab(ocr2)
+                    all_files = lib.find_sidebar_all_files(ocr2)
+                if tree_tab is None and all_files is not None:
+                    # A lifecycle vault opens on its areas. Choose All files as a
+                    # user does: that choice, unlike a reveal, survives the
+                    # restart that step 08c checks.
+                    opened_from_areas = helper.click_window_norm(win2, *all_files)
                     _, cap2_ok, win2, cap2_err, ocr2 = snap_until(
                         png2, lambda o: lib.find_sidebar_tree_tab(o) is not None, 5.0
                     )
@@ -942,14 +972,23 @@ def main(argv: Optional[List[str]] = None) -> int:
                 lib.normalize_path(str(vault_path)) in roots2
                 or vault_path.name.lower() in text2.lower()
             )
-            step2_ok = cap2_ok and vault_open and not in_proj2 and sidebar_visible2 and tree_populated
+            # Without that choice step 08c fails later for a reason of its own.
+            all_files_chosen = opened_from_areas or not has_areas or not ax_ok
+            step2_ok = (
+                cap2_ok
+                and vault_open
+                and not in_proj2
+                and sidebar_visible2
+                and tree_populated
+                and all_files_chosen
+            )
             add_step(
                 "02-open-grove-files",
                 "PASS" if step2_ok else "FAIL",
                 (
                     f"vault={vault_path.name} open in Files (sidebar={sidebar_visible2})"
                     if step2_ok
-                    else f"Files mode not confirmed (vault_open={vault_open}, in_project={in_proj2}, tree_populated={tree_populated})"
+                    else f"Files mode not confirmed (vault_open={vault_open}, in_project={in_proj2}, tree_populated={tree_populated}, all_files_chosen={all_files_chosen})"
                 ),
                 screenshot=png2,
                 timings_ms={"step_ms": round((time.monotonic() - t2) * 1000.0, 1)},
@@ -959,6 +998,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "in_project_mode": in_proj2,
                     "tree_populated": tree_populated,
                     "sidebar_visible": sidebar_visible2,
+                    "opened_from_areas": opened_from_areas,
                     "ocr_lines": len(ocr2),
                 },
             )
@@ -1514,7 +1554,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "note_visible_ms": metrics7.get("note_visible_ms"),
                     "wall_window_ms": metrics7.get("wall_window_ms"),
                 },
-                details={"launch_id": metrics7.get("launch_id"), "isolated_pid": active_proc.pid},
+                details={
+                    "launch_id": metrics7.get("launch_id"),
+                    "isolated_pid": active_proc.pid,
+                    "phases": metrics7.get("phases"),
+                },
             )
 
             # ------------------------------------------------------------------

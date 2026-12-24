@@ -67,10 +67,14 @@ runs are affected: CI, full checks and release/beta builds stay
 non-incremental, and pool config/`BASE_ENV` are untouched. Opt out with
 `OKILUM_VERIFY_INCREMENTAL=0`.
 
-`scripts/verify` reserves 6 GiB per run (`okilum-slot run --mem 6`) instead of
-the project default 9 GiB, so two verifies fit okilum-dev's 12 GiB budget and
-run concurrently. Measured: 44 verify runs over 3 days peaked at 5.2 GiB anon.
-Override with `OKILUM_VERIFY_MEM_GB=<GiB>`.
+`scripts/verify` reserves 4 GiB per run (`okilum-slot run --mem 4`).
+The December 23 three-day sample put `verify-*` at about 3.3 GiB peak anonymous
+memory. Override with `OKILUM_VERIFY_MEM_GB=<GiB>` for a larger workload.
+
+For a standalone development build or ordinary check, pass `okilum-slot run
+--mem 5 …` explicitly. Use `--mem 9` for measured high-memory runs, including
+the card 32 Reader/unit recipes and builds that link the full
+`okilum-shell` test binary. Python-only checks can request `--mem 2`.
 
 Each command streams the working tree (including an uncommitted acceptance
 file) into `okilum-slot`, builds the app alone in its shared target, starts an
@@ -187,9 +191,10 @@ LanguageTool and OCR clicks (#3927):
   checks the recorded forms (`acceptance/spelling-languagetool-client.yaml`).
 - `state_text_absent: {<state file>: [strings]}` fails if a state file contains a string
   (a secret that must stay in the credential store or memory).
-- `click_word` also takes a mapping `{word, below, region, offset}`: the first OCR match
+- `click_word` also takes a mapping `{word, below, region, offset, count}`: the first OCR match
   after trimming border noise (`\_Check`), under the word `below` when given, for
   repeated labels. The string form keeps needing one exact, unique match.
+  `count: 2|3` sends a double/triple click on that pixel (`acceptance/edit-double-click-word.yaml`).
 
 Word geometry:
 

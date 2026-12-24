@@ -496,3 +496,133 @@ fn delivery_state_follows_the_response() {
         DeliveryState::Draft
     );
 }
+
+#[test]
+fn outbox_refuses_early_retry_without_replacing_the_saved_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("draft");
+    let mut saved = draft();
+    saved.delivery = DeliveryState::RateLimited(RetryAfter::parse("3600"));
+    Outbox::new(path.clone()).save(saved.clone(), None).unwrap();
+    let (mut outbox, recovered) = Outbox::load::<serde_json::Value>(path.clone()).unwrap();
+    let error = outbox.begin_send(recovered, None).unwrap_err();
+    assert!(error.to_string().contains("Retry after"));
+    assert!(!path.join("2.json").exists());
+    assert_eq!(
+        Outbox::load::<serde_json::Value>(path).unwrap().1.delivery,
+        saved.delivery
+    );
+    for deadline in [RetryAfter::parse("Wed, 21 Oct 2015 07:28:00 GMT"), None] {
+        saved.delivery = DeliveryState::RateLimited(deadline);
+        outbox.begin_send(saved.clone(), None).unwrap();
+    }
+}
+
+#[test]
+fn retry_deadlines_are_bounded_even_after_recovery() {
+    for value in [
+        "99999999999",
+        "9999999999999999999999999999",
+        "Fri, 31 Dec 9999 23:59:59 GMT",
+    ] {
+        let before = SystemTime::now();
+        let deadline = RetryAfter::parse(value).unwrap();
+        let hour = Duration::from_secs(3600);
+        assert!(SystemTime::from(deadline.0) >= before + hour);
+        assert!(SystemTime::from(deadline.0) <= SystemTime::now() + hour);
+        assert!(DeliveryState::RateLimited(Some(deadline))
+            .check_retry()
+            .is_err());
+    }
+    for value in ["Wed, 21 Oct 2015 07:28:00 GMT", "garbage", "0"] {
+        DeliveryState::RateLimited(RetryAfter::parse(value))
+            .check_retry()
+            .unwrap();
+    }
+    let legacy = RetryAfter(chrono::DateTime::from(
+        SystemTime::now() + Duration::from_secs(86400),
+    ));
+    DeliveryState::RateLimited(Some(legacy))
+        .check_retry()
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn private_outbox_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("feedback-drafts");
+    let path = root.join("draft");
+    Outbox::new(path.clone())
+        .save(draft(), Some(b"private"))
+        .unwrap();
+    let mode = |path: &std::path::Path| path.metadata().unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&root), 0o700);
+    assert_eq!(mode(&path), 0o700);
+    for entry in std::fs::read_dir(path).unwrap() {
+        assert_eq!(mode(&entry.unwrap().path()), 0o600);
+    }
+}
+
+#[test]
+fn sent_retention_preserves_unsent_and_corrupt_drafts() {
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let unsent = root.join("unsent");
+    Outbox::new(unsent.clone())
+        .save(draft(), Some(b"unsent"))
+        .unwrap();
+    let corrupt = root.join("broken");
+    fs::create_dir(&corrupt).unwrap();
+    fs::write(corrupt.join("1.json"), b"broken").unwrap();
+    for i in 0..12 {
+        let mut saved = draft();
+        saved.sent = true;
+        let path = root.join(format!("sent-{i:02}"));
+        Outbox::new(path.clone())
+            .save(saved, Some(b"sent"))
+            .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path.join("1.json"))
+            .unwrap()
+            .set_times(
+                fs::FileTimes::new()
+                    .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(i + 1)),
+            )
+            .unwrap();
+    }
+    let (found, errors) = discover::<serde_json::Value>(root, |_| Ok(())).unwrap();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].0.directory, unsent);
+    assert_eq!(
+        found[0].0.screenshot(&found[0].1).unwrap().unwrap(),
+        b"unsent"
+    );
+    assert_eq!(fs::read(corrupt.join("1.json")).unwrap(), b"broken");
+    assert!(!root.join("sent-01").exists());
+    assert!(root.join("sent-02/1.json").exists());
+}
+
+#[test]
+fn corrupt_sent_screenshot_prevents_retirement() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..11 {
+        let path = dir.path().join(format!("sent-{i:02}"));
+        let mut saved = draft();
+        saved.sent = true;
+        Outbox::new(path.clone())
+            .save(saved, Some(b"original"))
+            .unwrap();
+        if i == 0 {
+            let (_, saved) = Outbox::load::<serde_json::Value>(path.clone()).unwrap();
+            std::fs::write(path.join(saved.screenshot.unwrap()), b"changed").unwrap();
+        }
+    }
+    let (_, errors) = discover::<serde_json::Value>(dir.path(), |_| Ok(())).unwrap();
+    assert_eq!(errors.len(), 1);
+    assert!(dir.path().join("sent-00/1.json").exists());
+}

@@ -12,9 +12,10 @@ const MAX_MEMORY_SEARCH_BYTES: usize = 128 * 1024 * 1024;
 const HISTORY_LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
 use okilum_shell_text::reader_loading_ui as loading_ui;
 
-/// Fixture entry points of `tests/reader_loading.rs` (epic #3241).
+/// Fixture entry points of `tests/reader.rs` (`reader_loading`) (epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod fixture;
+pub(crate) mod preload;
 
 pub(super) struct SessionRecord {
     pub(super) root: PathBuf,
@@ -71,12 +72,18 @@ impl Drop for Loading {
 pub(crate) struct FirstReceiver {
     generation: u64,
     receive: async_channel::Receiver<Event>,
+    /// The document was ready before the window opened (#4107).
+    preloaded: bool,
 }
 
 /// How long a new window's first draw waits for its prepared note (#3563).
 /// The worker usually sends it a few milliseconds after the Reader starts;
 /// a slower preparation keeps the placeholder frame.
 const FIRST_DOCUMENT_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The same for a document prepared before its window: only the parse and the
+/// publication remain (#4107).
+const PRELOADED_DOCUMENT_WAIT: std::time::Duration = std::time::Duration::from_millis(30);
 
 /// Whether a warm publication should immediately schedule the delayed toolbar
 /// progress indicator (#3689). When a cached search index is already open,
@@ -103,6 +110,8 @@ fn warm_phase_needs_progress(phase: &str) -> bool {
         || phase.starts_with("Indexing ·")
 }
 
+// A few events per load go through one channel; none is stored in bulk.
+#[allow(clippy::large_enum_variant)]
 pub enum Event {
     First {
         intent: reader_open::OpenIntent,
@@ -114,6 +123,8 @@ pub enum Event {
         published: Option<async_channel::Sender<()>>,
         recovery_notice: Option<String>,
         path_moves: reader_path_moves::Plan,
+        /// The file tree of a cached inventory, sorted off the UI thread (#4107).
+        tree: Option<Box<reader_tree::Listing>>,
         /// A log opened in the quick viewer; `document` is then the empty selection.
         log: Option<reader_log::LogDocument>,
     },
@@ -230,9 +241,14 @@ fn prepare_first_with_ui_notes(
         intent,
         recovery_notice: notice,
         path_moves,
+        vault,
+        tree,
         ..
     } = &mut event
     {
+        if !intent.single_file && vault.inventory_scanned && tree.is_none() {
+            *tree = Some(Box::new(reader_tree::Listing::new(&vault.entries)));
+        }
         *notice = recovery_notice;
         if !intent.single_file {
             *path_moves =
@@ -269,6 +285,7 @@ fn prepare_log(path: &Path, root: Option<&Path>, cancel: &Cancellation) -> Resul
         published: None,
         recovery_notice: None,
         path_moves: Default::default(),
+        tree: None,
         log: Some(reader_log::LogDocument {
             rel,
             file: Arc::new(file),
@@ -303,6 +320,7 @@ fn prepare_folder_view(root: &Path, cancel: &Cancellation) -> Result<Event> {
         published: None,
         recovery_notice: None,
         path_moves: Default::default(),
+        tree: None,
         log: None,
     })
 }
@@ -331,6 +349,7 @@ fn prepare_plain_file(path: &Path, root: Option<&Path>, cancel: &Cancellation) -
         published: None,
         recovery_notice: None,
         path_moves: Default::default(),
+        tree: None,
         log: None,
     })
 }
@@ -467,6 +486,7 @@ fn prepare_first_existing_document(
             published: None,
             recovery_notice: None,
             path_moves: Default::default(),
+            tree: None,
             log: None,
         });
     }
@@ -482,13 +502,29 @@ fn prepare_first_existing_document(
     if let (Some(trace), Some(root)) = (&opts.diagnostics, &candidate_root) {
         scoped_opts.diagnostics = Some(trace.for_root(root.clone()));
     }
+    let warm = candidate_root
+        .as_ref()
+        .and_then(|root| preload::take(root, &reader_open::cache_path_for(root, opts).ok()?));
+    if let Some(trace) = &opts.diagnostics {
+        trace.event(
+            "startup_vault_taken",
+            serde_json::json!({ "used": warm.is_some() }),
+        );
+    }
+    let (warm, warm_vault) = match warm {
+        Some(warm) => {
+            scoped_opts.cache_lease = warm.lease;
+            (Some(warm.snapshot), Some((warm.vault, warm.tree)))
+        }
+        None => (None, None),
+    };
     if opts.index_dir.is_none() {
         if let Some(root) = &candidate_root {
-            scoped_opts.cache_lease = acquire_cache_lease(root, opts);
+            scoped_opts.cache_lease = acquire_cache_lease(root, &scoped_opts);
         }
     }
     let opts = &scoped_opts;
-    let snapshot = candidate_root.as_ref().and_then(|root| {
+    let snapshot = warm.or_else(|| candidate_root.as_ref().and_then(|root| {
         let base = reader_open::cache_path_for(root, opts)
             .ok()?;
         validate_external_cache(&base, root).ok()?;
@@ -498,7 +534,7 @@ fn prepare_first_existing_document(
             trace.event("warm_cache", serde_json::json!({ "found": result.is_ok(), "reason": result.as_ref().err().map(|error| format!("{error:#}")), "startup_bytes": std::fs::metadata(base.join("reader-startup.json")).ok().map(|m| m.len()), "source_bank_bytes": std::fs::metadata(base.join(okilum_core::vault::warm::SNAPSHOT_FILE)).ok().map(|m| m.len()) }));
         }
         result.ok()
-    });
+    }));
     let cached_primary = candidate_root
         .as_ref()
         .and_then(|root| {
@@ -605,11 +641,14 @@ fn prepare_first_existing_document(
         .diagnostics
         .as_ref()
         .map(|trace| trace.phase("cached_inventory_construct"));
-    let mut vault = snapshot
-        .as_ref()
-        .map(|snapshot| snapshot.vault())
+    let (warm_vault, tree) = warm_vault.unzip();
+    let mut vault = warm_vault
+        .or_else(|| snapshot.as_ref().map(|snapshot| snapshot.vault()))
         .unwrap_or_else(|| {
-            Vault::from_note_paths(selected.iter().filter(|rel| !rel.is_empty()).cloned())
+            Vault::before_inventory(
+                &intent.root,
+                selected.iter().filter(|rel| !rel.is_empty()).cloned(),
+            )
         });
     vault.root = intent.root.clone();
     drop(inventory_phase);
@@ -696,6 +735,7 @@ fn prepare_first_existing_document(
         published: None,
         recovery_notice: None,
         path_moves: Default::default(),
+        tree,
         log: None,
     })
 }
@@ -1561,6 +1601,7 @@ type PreparedOutline = (Vec<okilum_core::document_links::HeadingEntry>, f64);
 pub(crate) struct PendingDocument {
     intent: reader_open::OpenIntent,
     path_moves: reader_path_moves::Plan,
+    tree: Option<Box<reader_tree::Listing>>,
     vault: Vault,
     searcher: Option<Box<Searcher>>,
     rel: String,
@@ -1658,32 +1699,12 @@ mod source_open_probe {
 }
 
 impl Reader {
-    #[allow(clippy::too_many_arguments)] // One atomic document/inventory publication.
-    fn stage_first_document(
-        &mut self,
-        intent: reader_open::OpenIntent,
-        vault: Vault,
-        document: Option<(String, prepared_links::PreparedDocument)>,
-        searcher: Option<Box<Searcher>>,
-        published: Option<async_channel::Sender<()>>,
-        log: Option<reader_log::LogDocument>,
-        path_moves: reader_path_moves::Plan,
-        window: &mut Window,
+    fn stage_document_content(
+        &self,
+        rel: &str,
+        document: &prepared_links::PreparedDocument,
         cx: &mut Context<Self>,
-    ) {
-        let Some((rel, document)) = document else {
-            // A terminal candidate result is not a publication. Keep every
-            // field of the previously usable Reader, including its watcher.
-            if let Some(load) = &mut self.loading {
-                load.phase = "This folder contains no readable Markdown documents.".into();
-                load.active = false;
-                load.opts.cache_lease = None;
-                load.cancellation.cancel();
-            }
-            drop(published);
-            cx.notify();
-            return;
-        };
+    ) -> Entity<TextViewState> {
         let configured = reader_plugins(
             self.vault_root.clone(),
             TextView::markdown("prepared-reader-configuration", ""),
@@ -1693,7 +1714,7 @@ impl Reader {
             &self.pane.link_identities,
             !self.single_file
                 && reader_features::enabled(reader_features::Feature::Agents, cx)
-                && okilum_core::agent_imports::is_agent_document(&rel),
+                && okilum_core::agent_imports::is_agent_document(rel),
         );
         let _phase = self.loading.as_ref().and_then(|load| {
             load.opts
@@ -1701,7 +1722,7 @@ impl Reader {
                 .as_ref()
                 .map(|trace| trace.phase("text_state_stage"))
         });
-        let content = cx.new(|cx| {
+        cx.new(|cx| {
             let mut state = if self.pane.use_html {
                 TextViewState::html("", cx)
             } else {
@@ -1718,7 +1739,37 @@ impl Reader {
                 cx,
             );
             state
-        });
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)] // One atomic document/inventory publication.
+    fn stage_first_document(
+        &mut self,
+        intent: reader_open::OpenIntent,
+        vault: Vault,
+        document: Option<(String, prepared_links::PreparedDocument)>,
+        searcher: Option<Box<Searcher>>,
+        published: Option<async_channel::Sender<()>>,
+        log: Option<reader_log::LogDocument>,
+        path_moves: reader_path_moves::Plan,
+        tree: Option<Box<reader_tree::Listing>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((rel, document)) = document else {
+            // A terminal candidate result is not a publication. Keep every
+            // field of the previously usable Reader, including its watcher.
+            if let Some(load) = &mut self.loading {
+                load.phase = "This folder contains no readable Markdown documents.".into();
+                load.active = false;
+                load.opts.cache_lease = None;
+                load.cancellation.cancel();
+            }
+            drop(published);
+            cx.notify();
+            return;
+        };
+        let content = self.stage_document_content(&rel, &document, cx);
         // The pending document belongs to this pane. While another pane is
         // active its parse progress waits; `resume_active_pane` publishes it
         // once this pane is active again.
@@ -1748,6 +1799,7 @@ impl Reader {
         self.pane.pending_open_document = Some(PendingDocument {
             intent,
             path_moves,
+            tree,
             vault,
             searcher,
             rel,
@@ -2001,6 +2053,9 @@ impl Reader {
         self.panel_preferences_ready = false;
         self.resizing_panel = None;
         self.vault = Arc::new(pending.vault);
+        self.tree_listing = pending
+            .tree
+            .map(|listing| (Arc::downgrade(&self.vault), listing));
         self.outside_notes = self
             .loading
             .as_ref()
@@ -2266,7 +2321,7 @@ impl Reader {
 
     /// A hidden document's list may have been reset by a derived replacement.
     /// Its stored place, or a still-pending landing, remains authoritative.
-    pub(super) fn retained_document_position(&self, cx: &App) -> ListOffset {
+    pub(super) fn retained_document_position(&self, cx: &App) -> reader_ui_state::Position {
         self.pane
             .navigation
             .pending_landing
@@ -2282,7 +2337,7 @@ impl Reader {
                     })
                     .flatten()
             })
-            .unwrap_or_else(|| self.pane.content.read(cx).list_state().logical_scroll_top())
+            .unwrap_or_else(|| self.pane.place(cx))
     }
 
     pub(super) fn reconcile_document_source(
@@ -2401,10 +2456,69 @@ impl Reader {
                         {
                             Ok(None)
                         } else {
+                            // An inventory update can resolve images while the user is
+                            // navigating the same note. Keep its outline available at
+                            // publication instead of briefly installing an empty one.
+                            if !html
+                                && document.canonical_source.is_some()
+                                && document.canonical_source == previous_canonical
+                            {
+                                document.outline = Some(
+                                    std::panic::catch_unwind(|| {
+                                        crate::note_outline(&document.source)
+                                    })
+                                    .unwrap_or_else(|_| {
+                                        diagnostic_error!("Note outline preparation panicked");
+                                        Vec::new()
+                                    }),
+                                );
+                            }
                             Ok(Some(document))
                         }
                     })
                     .await;
+            // Keep the current list (and its scroll position) live until the
+            // presentation of the same source is ready. In particular, a
+            // heading clicked during preparation must win over the old top.
+            let replacement = result
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .filter(|doc| !html && doc.outline.is_some() && doc.canonical_source.is_some());
+            let staged = if let Some(document) = replacement {
+                let staged = this
+                    .update(cx, |this, cx| {
+                        if !this.pane.owns(navigation)
+                            || !this.pane.holds_navigation(navigation)
+                            || this.pane.note_canonical_source != document.canonical_source
+                            || this.pane.navigation.reconciliation_generation != reconciliation
+                            || this.pane.editing.is_some()
+                        {
+                            return None;
+                        }
+                        let content = this.stage_document_content(&rel, document, cx);
+                        let (signal, ready) = async_channel::bounded(1);
+                        let observer = cx.observe(&content, move |_, state, cx| {
+                            if state.read(cx).preparation_status().is_some() {
+                                let _ = signal.try_send(());
+                            }
+                        });
+                        let pending = content.read(cx).preparation_status().is_none();
+                        Some((content, observer, pending.then_some(ready)))
+                    })
+                    .ok()
+                    .flatten();
+                if let Some((content, _observer, ready)) = staged {
+                    if let Some(ready) = ready {
+                        let _ = ready.recv().await;
+                    }
+                    Some(content)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let _ = this.update_in_own_window(cx, move |this, window, cx| {
                 this.run_for_pane(navigation.pane(), window, cx, move |this, window, cx| {
                     if this.vault_root != root
@@ -2436,17 +2550,32 @@ impl Reader {
                     // landing. Carry that intent through this same-document derived
                     // replacement instead of substituting the not-yet-landed top.
                     let position = this.retained_document_position(cx);
+                    let source = result.as_ref().ok();
+                    let stays =
+                        this.home_page_stays(source.and_then(|doc| doc.canonical_source.as_ref()));
                     let request = prepared_links::DocumentRequest {
                         rel,
                         jump: None,
                         heading: None,
                         history_index: Some(this.pane.navigation.history_ix),
-                        restore_position: Some(position),
+                        restore_position: (!stays).then_some(position),
                     };
                     // A watcher refresh updates the retained document, not the
                     // user's project surface. Explicit note navigation still leaves the dashboard.
                     let dashboard_visible = this.project_navigation.dashboard_visible;
-                    this.accept_prepared_document(request, result, window, cx);
+                    if let Some(content) = staged {
+                        this.accept_prepared_document_using(
+                            request,
+                            result,
+                            Some(content),
+                            window,
+                            cx,
+                        );
+                        #[cfg(any(unix, windows))]
+                        this.refresh_agent_proposals(cx);
+                    } else {
+                        this.accept_prepared_document(request, result, window, cx);
+                    }
                     this.project_navigation.dashboard_visible = dashboard_visible;
                     if dashboard_visible {
                         // Its TextView is unmounted behind the dashboard. Keep the reading
@@ -3006,6 +3135,7 @@ impl Reader {
                 Some((root.clone(), paths))
             })
             .collect();
+        let preloaded = !refresh_worker && preload::ready(&opts);
         let live_navigation = refresh_worker.then(|| self.navigation_paths());
         let archive_cutover = refresh
             .as_ref()
@@ -3201,6 +3331,7 @@ impl Reader {
         self.first_receiver = (!refresh_worker).then(|| FirstReceiver {
             generation,
             receive: receive.clone(),
+            preloaded,
         });
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = receive.recv().await {
@@ -3226,27 +3357,64 @@ impl Reader {
     /// code-language and outline work a parsed note waits for; the remaining
     /// events and any work past the budget reach the Reader as usual.
     pub(crate) fn stage_first_before_draw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // GPUI's test scheduler times out a blocking wait at random; tests
+        // keep the asynchronous publication they were written against.
+        if super::reader_window_state::unit_test_defaults(cx) {
+            self.first_receiver = None;
+            return;
+        }
+        // A vault still loading outlasts this wait on macOS: a link's window
+        // stood 100 ms longer and drew its placeholder anyway (#3797).
+        if cfg!(target_os = "macos")
+            && self
+                .loading
+                .as_ref()
+                .is_some_and(|load| !load.opts.single_file)
+        {
+            // Even a prepared note stays out of this draw and follows in the
+            // next one: drawing it first made both later on an M4 (#4107).
+            self.first_receiver = self.first_receiver.take().filter(|first| first.preloaded);
+            return;
+        }
+        self.stage_first_within(FIRST_DOCUMENT_WAIT, window, cx);
+    }
+
+    /// The first draw is done. A prepared note that stayed out of it is
+    /// published at the start of the next frame, after that frame's earlier
+    /// callbacks: AppKit still orders the window in and activates the app
+    /// then, and queued tasks wait ~90 ms for it (#4107).
+    pub(crate) fn stage_first_after_draw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.first_receiver.is_none() {
+            return;
+        }
+        let reader = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let _ = reader.update(cx, |reader, cx| {
+                reader.stage_first_within(PRELOADED_DOCUMENT_WAIT, window, cx);
+            });
+        });
+    }
+
+    fn stage_first_within(
+        &mut self,
+        wait: std::time::Duration,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(FirstReceiver {
             generation,
             receive,
+            ..
         }) = self.first_receiver.take()
         else {
             return;
         };
-        // GPUI's test scheduler times out a blocking wait at random; tests
-        // keep the asynchronous publication they were written against.
-        // Restored macOS windows draw while their documents are prepared.
-        if super::reader_window_state::unit_test_defaults(cx)
-            || (cfg!(target_os = "macos")
-                && self
-                    .loading
-                    .as_ref()
-                    .is_some_and(|load| load.opts.frame_slot.is_some()))
-        {
+        // The queued delivery came first.
+        if self.document_ready() || self.pane.pending_open_document.is_some() {
             return;
         }
         let started = std::time::Instant::now();
-        let deadline = started + FIRST_DOCUMENT_WAIT;
+        let deadline = started + wait;
         let mut outcome = "timeout";
         self.first_draw_deadline = Some(deadline);
         loop {
@@ -3336,13 +3504,14 @@ impl Reader {
                 recovery_notice,
                 log,
                 path_moves,
+                tree,
             } => {
                 if let Some(trace) = &self.loading.as_ref().unwrap().opts.diagnostics {
                     trace.event("first_event_received", serde_json::json!({}));
                 }
                 self.loading.as_mut().unwrap().opts.cache_lease = cache_lease;
                 self.stage_first_document(
-                    intent, vault, document, searcher, published, log, path_moves, window, cx,
+                    intent, vault, document, searcher, published, log, path_moves, tree, window, cx,
                 );
                 #[cfg(target_os = "linux")]
                 reader_sync_conflicts::show_startup_notice(window, cx);
@@ -3971,7 +4140,7 @@ impl Reader {
                     }
                 }
                 if updated {
-                    this.tree.refresh_from_vault(&root, &this.vault);
+                    this.tree.refresh_from_vault(&root, &this.vault, None);
                     if let Some(index) = reveal.as_deref().and_then(|path| this.tree.reveal(path)) {
                         this.scroll_tree_to(index);
                     }

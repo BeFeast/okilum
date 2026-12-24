@@ -12,7 +12,17 @@ use okilum_shell_kit::spelling_settings::SpellingSettings;
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod fixture;
 
-gpui::actions!(okilum_settings, [OpenSettings, CloseSettings]);
+gpui::actions!(
+    okilum_settings,
+    [
+        OpenSettings,
+        CloseSettings,
+        FindSetting,
+        NextFoundSetting,
+        PreviousFoundSetting,
+        LeaveSettingsSearch
+    ]
+);
 
 #[derive(Default)]
 struct SettingsWindow(Option<WindowHandle<Root>>);
@@ -29,6 +39,15 @@ pub(crate) fn install(cx: &mut App) {
         gpui::key_binding("secondary-,", OpenSettings, None),
         gpui::key_binding("secondary-w", CloseSettings, Some("OkilumSettings")),
         gpui::key_binding("escape", CloseSettings, Some("OkilumSettings")),
+        gpui::key_binding("secondary-f", FindSetting, Some("OkilumSettings")),
+        gpui::key_binding("secondary-f", FindSetting, Some("OkilumSettings > Input")),
+        gpui::key_binding("down", NextFoundSetting, Some("SettingsSearch > Input")),
+        gpui::key_binding("up", PreviousFoundSetting, Some("SettingsSearch > Input")),
+        gpui::key_binding(
+            "escape",
+            LeaveSettingsSearch,
+            Some("SettingsSearch > Input"),
+        ),
     ]);
     cx.on_action(|_: &OpenSettings, cx| show(None, cx));
 }
@@ -75,11 +94,11 @@ pub(crate) fn show_sync_pairing(window: &mut Window, cx: &mut App) {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub(super) fn share_sync_menu_item(
-    reader: WeakEntity<Reader>,
-) -> gpui_component::menu::PopupMenuItem {
-    gpui_component::menu::PopupMenuItem::new("Share with another computer…")
-        .on_click(move |_, _, cx| show_section(Some(reader.clone()), Some(Section::Sync), cx))
+pub(super) const SHARE_SYNC_LABEL: &str = "Share with another computer…";
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(super) fn share_sync(reader: WeakEntity<Reader>, cx: &mut App) {
+    show_section(Some(reader), Some(Section::Sync), cx);
 }
 
 pub(crate) fn show_features(cx: &mut App) {
@@ -87,12 +106,12 @@ pub(crate) fn show_features(cx: &mut App) {
 }
 
 pub(crate) fn show_t3(cx: &mut App) {
-    show_section(None, Some(Section::T3), cx);
+    show_section(None, Some(Section::Agents), cx);
 }
 
 #[cfg(any(target_os = "macos", all(feature = "reader-test-support", not(test))))]
 pub(crate) fn show_updates(cx: &mut App) {
-    show_section(None, Some(Section::Updates), cx);
+    show_section(None, Some(Section::About), cx);
 }
 
 /// Open the current vault card at the top of Vaults (#2572).
@@ -130,7 +149,8 @@ pub(crate) fn show_about_in(window: &Window, cx: &mut App) {
 fn window_options(owner: Option<AnyWindowHandle>, cx: &mut App) -> WindowOptions {
     let mut options = reader_owned_windows::options(
         owner,
-        size(px(780.), px(520.)),
+        // Tall enough for the whole grouped list (#3107).
+        size(px(780.), px(640.)),
         size(px(700.), px(440.)),
         cx,
     );
@@ -206,6 +226,8 @@ fn show_section_from(
                                 settings.set_reader(Some(reader), cx);
                             }
                             if let Some(section) = section {
+                                // Search results would cover the page asked for.
+                                settings.clear_search(window, cx);
                                 settings.show_entry_section(section, cx);
                             }
                         });
@@ -274,6 +296,8 @@ use okilum_shell_kit::reader_settings::Section;
 use okilum_shell_kit::reader_settings_body_ui as settings_body_ui;
 use okilum_shell_kit::reader_settings_ui as ui;
 use okilum_shell_kit::reader_settings_updates_ui as updates_ui;
+use okilum_shell_kit::settings_row::{FoundSetting, Reveal};
+use okilum_shell_kit::settings_search;
 struct Settings {
     caption: caption::Caption,
     vaults: Option<Entity<reader_settings_vaults::Vaults>>,
@@ -286,6 +310,11 @@ struct Settings {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     sync: Option<Entity<reader_settings_sync::SyncSettings>>,
     section: Section,
+    /// Search over every page (#3107), made on the first render.
+    search: Option<(Entity<InputState>, Subscription)>,
+    search_selected: usize,
+    /// The row the last search result opened, highlighted in this window only.
+    found: FoundSetting,
     theme_picker: Entity<theme_picker::ThemePicker>,
     font_picker: Entity<reader_fonts::Picker>,
     keyboard: Option<Entity<reader_keymap::KeyboardSettings>>,
@@ -370,7 +399,65 @@ impl Settings {
         true
     }
 
+    fn query(&self, cx: &App) -> String {
+        self.search
+            .as_ref()
+            .map(|(input, _)| input.read(cx).value().trim().to_owned())
+            .unwrap_or_default()
+    }
+
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((input, _)) = &self.search {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.search_selected = 0;
+        cx.notify();
+    }
+
+    fn move_found(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let count = settings_search::find(&self.query(cx)).len();
+        if count > 0 {
+            self.search_selected = (self.search_selected.min(count - 1) as isize + delta)
+                .rem_euclid(count as isize) as usize;
+            self.found.reveal.request();
+            cx.notify();
+        }
+    }
+
+    /// Open the page of a search result and point at its row. Finding a
+    /// setting never turns a module on: Sync or T3 that is off shows the
+    /// switch of its module.
+    fn open_found(
+        &mut self,
+        entry: &'static settings_search::Entry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (mut section, mut label) = (entry.section, entry.label);
+        if section == Section::Agents
+            && label == "T3"
+            && !reader_features::enabled(reader_features::Feature::Agents, cx)
+        {
+            section = Section::Features;
+            label = reader_features::Feature::Agents.label();
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if section == Section::Sync && !reader_features::enabled(reader_features::Feature::Sync, cx)
+        {
+            section = Section::Features;
+        }
+        self.clear_search(window, cx);
+        self.select_section(section, cx);
+        self.found.label = Some(label);
+        self.found.reveal.request();
+        self.focus.clone().focus(window, cx);
+    }
+
     fn select_section(&mut self, section: Section, cx: &mut Context<Self>) {
+        self.found = FoundSetting {
+            label: None,
+            reveal: Reveal::new(self.content_scroll.clone()),
+        };
         if section != Section::Keyboard {
             if let Some(keyboard) = &self.keyboard {
                 keyboard.update(cx, |keyboard, cx| keyboard.deactivate(cx));
@@ -382,12 +469,8 @@ impl Settings {
             return;
         }
         self.content_scroll.set_offset(point(px(0.), px(0.)));
-        self.section = if section.available(cx) {
-            section
-        } else {
-            Section::Features
-        };
-        if section == Section::Vaults {
+        self.section = section;
+        if matches!(section, Section::Vaults | Section::AllVaults) {
             if let Some(vaults) = &self.vaults {
                 vaults.update(cx, |vaults, cx| vaults.reload(cx));
             }
@@ -399,6 +482,7 @@ impl Settings {
 
     /// Explicit entries do not replace the pane chosen in the sidebar (#1496).
     fn show_entry_section(&mut self, section: Section, cx: &mut Context<Self>) {
+        self.found.label = None;
         if section != Section::Keyboard {
             if let Some(keyboard) = &self.keyboard {
                 keyboard.update(cx, |keyboard, cx| keyboard.deactivate(cx));
@@ -410,11 +494,7 @@ impl Settings {
             return;
         }
         self.content_scroll.set_offset(point(px(0.), px(0.)));
-        self.section = if section.available(cx) {
-            section
-        } else {
-            Section::Features
-        };
+        self.section = section;
         cx.notify();
     }
 
@@ -423,6 +503,7 @@ impl Settings {
             .as_ref()
             .and_then(WeakEntity::upgrade)
             .map(|reader| cx.observe(&reader, |_, _, cx| cx.notify()));
+        let content_scroll = ScrollHandle::new();
         Self {
             caption: caption::Caption::default(),
             _features: cx.observe_global::<reader_features::Features>(|this, cx| {
@@ -436,19 +517,22 @@ impl Settings {
                         this.section = Section::Features;
                     }
                 }
-                if !this.section.available(cx) {
-                    this.section = Section::Features;
-                }
                 cx.notify();
             }),
             vaults: None,
             attachments: None,
             agent_write_folders: None,
             _vaults_changes: None,
-            content_scroll: ScrollHandle::new(),
+            content_scroll: content_scroll.clone(),
 
             t3: None,
             section: Section::remembered(cx),
+            search: None,
+            search_selected: 0,
+            found: FoundSetting {
+                label: None,
+                reveal: Reveal::new(content_scroll),
+            },
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             sync: None,
             theme_picker: cx.new(|cx| theme_picker::ThemePicker::new(None, cx)),
@@ -925,7 +1009,6 @@ impl Settings {
             .update(cx, |picker, cx| picker.set_vault(vault.clone(), cx));
         let vaults_card = if let Some(reader) = self.vault(cx) {
             let state = reader.read(cx);
-            let hidden = state.sidebar.show_hidden;
             let root = state.vault_root.clone();
             let now_enabled = state.ui_state.now_page;
             let is_default = self
@@ -937,20 +1020,10 @@ impl Settings {
                 .as_ref()
                 .map(|vaults| reader_settings_vaults::Vaults::current_actions(vaults, &root, cx));
             let stignore_row = reader_stignore::settings_row(&reader, cx);
-            let weak = reader.downgrade();
-            let now_reader = weak.clone();
-            #[cfg(any(unix, windows))]
-            let daily_notes = reader_daily_notes::controls(&reader, cx);
-            #[cfg(not(any(unix, windows)))]
-            let daily_notes = div().into_any_element();
-            #[cfg(any(unix, windows))]
-            let reminders = reader_reminder_settings::controls(&reader, cx);
-            #[cfg(not(any(unix, windows)))]
-            let reminders = div().into_any_element();
+            let now_reader = reader.downgrade();
             ui::current_vault_card(
                 ui::CurrentVaultCardProps {
                     root,
-                    hidden,
                     now_enabled,
                     is_default,
                     current_actions,
@@ -961,8 +1034,6 @@ impl Settings {
                         .attachments
                         .clone()
                         .map(|entity| entity.into_any_element()),
-                    daily_notes,
-                    reminders,
                     on_rename: Rc::new(|root, window, cx| {
                         crate::vault_name::open_rename(root, window, cx)
                     }),
@@ -970,9 +1041,6 @@ impl Settings {
                     on_toggle_now: Rc::new(move |enabled, window, cx| {
                         let _ = now_reader
                             .update(cx, |reader, cx| reader.set_now_enabled(enabled, window, cx));
-                    }),
-                    on_toggle_hidden: Rc::new(move |cx| {
-                        let _ = weak.update(cx, |reader, cx| reader.toggle_hidden_files(cx));
                     }),
                 },
                 cx,
@@ -982,6 +1050,29 @@ impl Settings {
                 .child("Open a vault to change its name, colour and files.")
                 .into_any_element()
         };
+        let hidden_files = self.vault(cx).map(|reader| {
+            let state = reader.read(cx);
+            let weak = reader.downgrade();
+            ui::HiddenFiles {
+                vault: crate::vault_name::shown(&state.vault_root, cx),
+                shown: state.sidebar.show_hidden,
+                on_toggle: Rc::new(move |cx| {
+                    let _ = weak.update(cx, |reader, cx| reader.toggle_hidden_files(cx));
+                }),
+            }
+        });
+        #[cfg(any(unix, windows))]
+        let daily = match self.vault(cx) {
+            Some(reader) => vec![
+                reader_daily_notes::controls(&reader, cx),
+                reader_reminder_settings::controls(&reader, cx),
+            ],
+            None => vec![div()
+                .child("Open a vault to set up its daily notes and reminders.")
+                .into_any_element()],
+        };
+        #[cfg(not(any(unix, windows)))]
+        let daily = Vec::new();
         let log_root = self
             .vault(cx)
             .map(|reader| reader.read(cx).vault_root.clone());
@@ -1058,6 +1149,8 @@ impl Settings {
                 font_picker: self.font_picker.clone().into_any_element(),
                 on_appearance: Rc::new(set_appearance),
             },
+            hidden_files,
+            daily,
             vaults_card,
             vaults_list: self
                 .vaults
@@ -1102,6 +1195,7 @@ impl Settings {
             },
             updates: updates_ui::UpdatesSection {
                 version_line,
+                test_build: crate::version_info::test_build(),
                 controls,
                 repair,
                 on_retry_repair: Rc::new(|cx| {
@@ -1127,9 +1221,6 @@ impl Settings {
 }
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.section.available(cx) {
-            self.section = Section::Features;
-        }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if self.section == Section::Sync
             && !reader_features::enabled(reader_features::Feature::Sync, cx)
@@ -1143,6 +1234,28 @@ impl Render for Settings {
         {
             self.sync = Some(reader_settings_sync::shared(window, cx));
         }
+        if self.search.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
+            let subscription =
+                cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
+                    match event {
+                        InputEvent::Change => {
+                            this.search_selected = 0;
+                            this.content_scroll.set_offset(point(px(0.), px(0.)));
+                            cx.notify();
+                        }
+                        InputEvent::PressEnter { .. } => {
+                            let found = settings_search::find(&this.query(cx));
+                            let selected = this.search_selected.min(found.len().saturating_sub(1));
+                            if let Some(entry) = found.get(selected) {
+                                this.open_found(entry, window, cx);
+                            }
+                        }
+                        _ => {}
+                    }
+                });
+            self.search = Some((input, subscription));
+        }
         #[cfg(any(unix, windows))]
         self.refresh_template_folder(cx);
         // Daily notes rows show the vault's choice, read once (#3182).
@@ -1153,7 +1266,7 @@ impl Render for Settings {
         if self.section == Section::Spelling && self.spelling.is_none() {
             self.spelling = Some(cx.new(|cx| SpellingSettings::new(window, cx)));
         }
-        if self.section == Section::Editor && self.upload_token.is_none() {
+        if self.section == Section::Files && self.upload_token.is_none() {
             self.upload_token = Some(cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("Paste a pomoi.co token")
@@ -1268,7 +1381,10 @@ impl Render for Settings {
                     InputState::new(window, cx).placeholder("Build path, e.g. /src/ordgw")
                 }));
         }
-        if self.section == Section::T3 && self.t3.is_none() {
+        if self.section == Section::Agents
+            && reader_features::enabled(reader_features::Feature::Agents, cx)
+            && self.t3.is_none()
+        {
             let reader = self.reader.as_ref().and_then(WeakEntity::upgrade);
             let project = reader
                 .as_ref()
@@ -1304,7 +1420,7 @@ impl Render for Settings {
                 cx,
             );
         }
-        if self.section == Section::Vaults && self.vaults.is_none() {
+        if matches!(self.section, Section::Vaults | Section::AllVaults) && self.vaults.is_none() {
             let directory = self
                 .reader
                 .as_ref()
@@ -1321,15 +1437,39 @@ impl Render for Settings {
             self.keyboard =
                 Some(cx.new(|cx| reader_keymap::panel::new(self.reader.clone(), window, cx)));
         }
-        let body = self.body(window, cx);
+        cx.set_global(self.found.clone());
+        let query = self.query(cx);
+        let searching = !query.is_empty();
+        let body = if searching {
+            let owner = cx.entity().downgrade();
+            settings_search::results(
+                &query,
+                self.search_selected,
+                &self.found.reveal,
+                Rc::new(move |entry, window, cx| {
+                    let _ = owner.update(cx, |this, cx| this.open_found(entry, window, cx));
+                }),
+                cx,
+            )
+        } else {
+            self.body(window, cx)
+        };
         let owner = cx.entity().downgrade();
         let content = ui::settings_content_pane(ui::SettingsContentPaneProps {
-            section_key: self.section.key(),
+            section_key: if searching {
+                "search"
+            } else {
+                self.section.key()
+            },
             navigation: ui::navigation_sidebar(
                 self.section,
+                self.search.as_ref().map(|(input, _)| input),
                 window,
-                Rc::new(move |section, cx| {
-                    let _ = owner.update(cx, |this, cx| this.select_section(section, cx));
+                Rc::new(move |section, window, cx| {
+                    let _ = owner.update(cx, |this, cx| {
+                        this.clear_search(window, cx);
+                        this.select_section(section, cx)
+                    });
                 }),
                 cx,
             ),
@@ -1357,6 +1497,20 @@ impl Render for Settings {
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &CloseSettings, window, cx| {
                 this.close("Close Settings command", window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &FindSetting, window, cx| {
+                if let Some((input, _)) = &this.search {
+                    input.update(cx, |input, cx| input.focus(window, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NextFoundSetting, _, cx| this.move_found(1, cx)))
+            .on_action(cx.listener(|this, _: &PreviousFoundSetting, _, cx| this.move_found(-1, cx)))
+            .on_action(cx.listener(|this, _: &LeaveSettingsSearch, window, cx| {
+                if this.query(cx).is_empty() {
+                    cx.propagate();
+                } else {
+                    this.clear_search(window, cx);
+                }
             }))
             .on_action(cx.listener(|_, _: &OpenSettings, window, cx| {
                 window.activate_window();
@@ -1449,7 +1603,7 @@ pub(crate) fn render_update_status(
 // channel fixtures. These adapters are absent from normal product builds.
 #[cfg(all(target_os = "linux", feature = "appimage-acceptance-harness"))]
 pub(crate) fn acceptance_show(cx: &mut App) {
-    show_section(None, Some(Section::Updates), cx);
+    show_section(None, Some(Section::About), cx);
 }
 #[cfg(all(target_os = "linux", feature = "appimage-acceptance-harness"))]
 pub(crate) fn acceptance_channel(beta: bool, cx: &mut App) -> anyhow::Result<()> {

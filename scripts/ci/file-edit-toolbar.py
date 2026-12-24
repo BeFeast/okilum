@@ -16,14 +16,17 @@ ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / 'target/file-edit-toolbar-controls'
 OUT.mkdir(parents=True, exist_ok=True)
 # file2811_pending_read_restore_yields_to_a_new_view_choice runs from the
-# reader_code_file reader-test-support integration target (#3987).
+# reader-test-support integration harness tests/reader.rs (#3987, #4016).
 BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell',
-        '--test', 'reader_code_file',
+        '--test', 'reader',
         '--features', 'data-view-native-harness,reader-test-support']
-# file_chrome tests run from the reader-test-support integration target (#3982).
+# file_chrome tests run from the same harness (#3982, #4016).
 FILE_CHROME = ['cargo', 'test', '--locked', '-p', 'okilum-shell',
-               '--test', 'reader_editor_file_chrome',
+               '--test', 'reader',
                '--features', 'data-view-native-harness,reader-test-support']
+# Both suites share the harness binary; this prefix keeps the file_chrome runs to
+# their own tests (#4016).
+FILE_CHROME_TESTS = 'reader_editor::code_operations::file_chrome::tests::file2811_'
 # brand moved into okilum-shell-kit (#3233): its icon control runs that crate's
 # own test binary.
 KIT = ['cargo', 'test', '--locked', '-p', 'okilum-shell-kit', '--lib']
@@ -233,12 +236,12 @@ reader.pane.editing.as_ref().map(|e| if crate::file2811_control("source-header")
         assert build.returncode == 0, 'compiled controls must compile before any negative can count'
         artifacts = [json.loads(s) for s in build.stdout.splitlines() if s.startswith('{')]
         binary = next(x['executable'] for x in artifacts if x.get('reason') == 'compiler-artifact'
-                      and x.get('executable') and x.get('profile', {}).get('test') and x['target']['name'] == 'reader_code_file')
+                      and x.get('executable') and x.get('profile', {}).get('test') and x['target']['name'] == 'reader')
         chrome_build = run('compile-file-chrome-controls', FILE_CHROME + ['--no-run', '--message-format=json-render-diagnostics'])
         assert chrome_build.returncode == 0, 'compiled file_chrome controls must compile before any negative can count'
         file_chrome_binary = next(x['executable'] for x in (json.loads(s) for s in chrome_build.stdout.splitlines() if s.startswith('{'))
                                   if x.get('reason') == 'compiler-artifact' and x.get('executable')
-                                  and x.get('profile', {}).get('test') and x['target']['name'] == 'reader_editor_file_chrome')
+                                  and x.get('profile', {}).get('test') and x['target']['name'] == 'reader')
         kit_build = run('compile-kit-controls', KIT + ['--no-run', '--message-format=json-render-diagnostics'])
         assert kit_build.returncode == 0, 'compiled kit controls must compile before any negative can count'
         kit_binary = next(x['executable'] for x in (json.loads(s) for s in kit_build.stdout.splitlines() if s.startswith('{'))
@@ -252,7 +255,7 @@ reader.pane.editing.as_ref().map(|e| if crate::file2811_control("source-header")
         positive(platform_binary, 'platform::shaped_line_cache::tests::edit2803_native_geometry_', expected=3)
         positive(kit_binary, 'brand::tests::every_local_functional_icon_is_embedded')
         positive(binary, 'file2811_pending_read_restore_yields_to_a_new_view_choice')
-        positive(file_chrome_binary, 'file2811_')
+        positive(file_chrome_binary, FILE_CHROME_TESTS)
         for control, test in CONTROLS:
             owner = (kit_binary if test.startswith('brand::') else
                      platform_binary if test.startswith('edit2803_') else
@@ -275,9 +278,9 @@ finally:
         path.write_bytes(data)
 assert all(p.read_bytes() == data for p, data in original.items())
 if '--check-mutations' not in sys.argv:
-    restored = run('restored-production', BASE + ['file2811_', '--', '--nocapture', '--test-threads=1'])
+    restored = run('restored-production', BASE + ['reader_code_file::review_tests::file2811_', '--', '--nocapture', '--test-threads=1'])
     assert restored.returncode == 0 and re.search(r'test result: ok\. [1-9]\d* passed', restored.stdout)
-    restored_chrome = run('restored-file-chrome', FILE_CHROME + ['file2811_', '--', '--nocapture', '--test-threads=1'])
+    restored_chrome = run('restored-file-chrome', FILE_CHROME + [FILE_CHROME_TESTS, '--', '--nocapture', '--test-threads=1'])
     assert restored_chrome.returncode == 0 and re.search(r'test result: ok\. [1-9]\d* passed', restored_chrome.stdout)
     restored_geometry = run('restored-native-geometry', PLATFORM + [
         'platform::shaped_line_cache::tests::edit2803_native_geometry_', '--', '--nocapture', '--test-threads=1'])

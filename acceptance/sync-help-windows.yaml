@@ -18,32 +18,31 @@ steps:
     keys: [comma]
     mods: [ctrl]
     wait: 2
-    region: [292, 100, 782, 545]
-    text: Features
+    region: [292, 40, 782, 665]
+    text: Modules
   - id: sync-settings
-    click_word: Sync
-    click_region: [300, 380, 160, 40]
+    click: [346, 455]
     wait: 2
-    region: [292, 100, 782, 545]
-    text: Add computer
+    region: [292, 40, 782, 665]
+    text: Local vaults
   - id: sync-scrolled
     scroll: [770, 500, 2000]
     wait: 1
-    region: [292, 100, 782, 545]
+    region: [292, 40, 782, 665]
     text: Advanced
   - id: sync-advanced
     click_word: Advanced
-    click_region: [460, 130, 610, 510]
+    click_region: [460, 70, 610, 625]
     wait: 1
-    region: [292, 100, 782, 545]
+    region: [292, 40, 782, 665]
     text_absent: Network, existing
   - id: help-button
     scroll: [770, 500, 60]
     wait: 1
-    region: [292, 100, 782, 545]
+    region: [292, 40, 782, 665]
     text: "Help:"
   - id: sync-help-windows
     click_word: "Help:"
-    click_region: [460, 130, 610, 510]
+    click_region: [460, 70, 610, 625]
     wait: 1.5
     text: Firewall

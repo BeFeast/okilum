@@ -24,6 +24,7 @@ tempfile = "3"
 zeroize = "1.9"
 
 [dev-dependencies]
+gpui = { package = "okilum-gpui", path = "../okilum-gpui", features = ["test-support"] }
 okilum-pdf = { path = "../okilum-pdf", features = ["fixture-matrix"] }
 
 [target.'cfg(unix)'.dependencies]

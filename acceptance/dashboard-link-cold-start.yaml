@@ -1,0 +1,50 @@
+# #4148: Okilum is not running; `okilum://dashboard` starts it (the desktop
+# file passes the link as `%u`). State: a vault with start.dashboard: true,
+# last left in Files on a note. Action: quit, then start the app with only the
+# link. Visible: the vault's Dashboard (its Lighthouse project), not a
+# «Cannot open document» window and not the saved Files view.
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+region: [280, 98, 800, 600]
+ready_text: Workspace entry
+wait_for_vault: 20
+rig:
+  persistent_pointer: true
+generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"version":1,"name":"Grove Desk","start":{"dashboard":true}}'
+  - path: Hummingbird.md
+    kind: text
+    text: |
+      # Hummingbird fixture body
+
+      Workspace restoration check.
+  - path: '@views/out/control-plane.json'
+    kind: text
+    text: |
+      {"schema":"control-plane-rollup/v1","generated":"2026-12-04T12:00:00Z","open":1,"blocking":1,"projects":{"lighthouse":{"open":1,"blocking":1,"last_at":"2026-12-04T09:00:00Z","title":"Lighthouse","folder":"state/dev/lighthouse","topics":{}}}}
+t3_projects:
+  projects:
+    - {id: grove, title: Grove Desk, workspaceRoot: '{vault}'}
+  threads: []
+steps:
+  - id: files-note-before-quit
+    click: [100, 137]
+    wait: 1
+    text: Workspace restoration check
+    text_absent: Lighthouse
+  - id: cold-start-dashboard-link
+    restart: session
+    restart_url: okilum://dashboard
+    wait: 2
+    region: [0, 0, 1366, 768]
+    text: Lighthouse
+    text_absent: [Cannot open, Open your vault]

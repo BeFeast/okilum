@@ -45,7 +45,7 @@ pub fn collect(cx: &mut App) {
     cx.spawn(async move |_cx| {
         loop {
             _cx.background_executor().timer(Duration::from_millis(250)).await;
-            let work = std::mem::replace(&mut *WORK.lock().unwrap(), [(0, 0); 31]);
+            let work = std::mem::take(&mut *WORK.lock().unwrap());
             diagnostic_error!("WORK {}", json!({"unix": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64(),"board":work[0],"card":work[1],"row":work[2],"stages":&work[3..15],"composer":{"build":work[27],"phases":&work[15..19]},"manager_chrome":{"build":work[28],"phases":&work[19..23]},"reader_header":{"build":work[29],"phases":&work[23..27]},"reader_build":work[30]}));
             for event in collector.collect_unseen() {
                 if let gpui::profiler::FrameEvent::Present(frame) = event {

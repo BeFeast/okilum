@@ -5,7 +5,7 @@
 //! stalls typing; these helpers inspect bounded slices and stream rope chunks
 //! directly with identical semantics to the `&str` implementations.
 use crate::reader_editor::lists::SCAN_LINES;
-use okilum_core::source_projection::revision::Text;
+use okilum_core::source_projection::revision::{charge_scanned, Text};
 use std::ops::Range;
 
 /// The body of a fenced code block: whole lines between the fences.
@@ -196,6 +196,7 @@ fn stream_lines(
 
     for chunk in text.rope().slice(from..limit).chunks() {
         let bytes = chunk.as_bytes();
+        charge_scanned(bytes.len());
         let mut i = 0;
         while i < bytes.len() {
             match state {

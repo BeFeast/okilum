@@ -128,7 +128,7 @@ beta delivery are recorded in [#2043](https://git.oklabs.uk/BeFeast/okilum/issue
 
 **Scratch draft archive (#3462).** At startup and daily thereafter Okilum
 moves closed empty scratch drafts and drafts inactive for 30 days into
-`drafts-archive` in app state. Settings → Editor accepts 1–365 days or
+`drafts-archive` in app state. Settings → Reading and editing accepts 1–365 days or
 **Never**. Drafts with open windows, editor locks, or pending recovery stay in
 place. Recent and the start screen show **Archived drafts (N)**. One Restore
 action brings back the original draft and its attachments, with a day's grace
@@ -137,7 +137,7 @@ rename and does not modify the vault.
 
 **System shortcut for scratch drafts (#3473).** `okilum --new-draft` opens a
 focused Markdown draft window and starts Okilum if needed. The running app
-reuses its existing process. Settings → Keyboard Shortcuts can enable, change
+reuses its existing process. Settings → Shortcuts can enable, change
 and disable the system shortcut. On macOS the default is Ctrl+Option+Command+N.
 The signed app's background agent also handles the shortcut after Quit once
 macOS approves the agent. Until approval, the shortcut works while Okilum is
@@ -200,15 +200,16 @@ key recording, conflict/reassignment choices and reset. Displayed shortcut hints
 follow the active keymap; OS-reserved combinations may remain unavailable.
 
 **Core-first optional modules (#2091/#2092, 2026-10-31):**
-[Settings → Features](optional-features.md) makes Agents, Second brain, Sync and Logs
+[Settings → Modules](optional-features.md) makes Agents, Second brain, Sync and Logs
 opt-in, off by default, with immediate UI/lifecycle changes and no disabled-module
 requests. The existing managed Workspace is the Second brain surface; Now remains
 separate work in #1927.
 
 **Second brain vault navigation (#3662):** The [Now feed](now-sidebar.md)
 opens in the main pane on a fresh vault open. A restart restores the feed or
-note. Every vault's sidebar is the file tree with Tree and Now controls; the
-Areas tab and the note location/purpose line were removed in #3723. Temporary navigation leaves the saved tab
+note. The sidebar is the file tree with Tree and Now controls; a vault with a
+lifecycle layout shows its areas and their topics instead, with the tree under
+All files. The note location/purpose line was removed in #3723. Temporary navigation leaves the saved tab
 choice in place. No note metadata changes are required.
 
 **Image import (#1743, 2026-10-29):** [WebP image paste and import](image-import.md)
