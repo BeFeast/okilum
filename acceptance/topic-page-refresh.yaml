@@ -264,7 +264,7 @@ steps:
     wait_for_text: 30
     text_order: [Sleep routine, Changed in 7 days, Harbor lantern]
   - id: read-the-list
-    scroll: [680, 400, 110]
+    scroll: [680, 400, 35]
     wait: 2
     text: Harbor lantern
     text_absent: Sleep routine
