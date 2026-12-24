@@ -2,7 +2,7 @@
 //! with explicit revision-bound task actions and T3 navigation controls.
 use super::*;
 use okilum_shell_text::reader_view_query_eval::{evaluate, Cache, Request};
-pub(super) use okilum_shell_text::reader_view_query_eval::{Content, Navigation};
+pub(super) use okilum_shell_text::reader_view_query_eval::Navigation;
 use okilum_shell_text::reader_view_query_refresh::{publish, show_next};
 
 mod actions;
