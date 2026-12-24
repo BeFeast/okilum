@@ -62,3 +62,31 @@ These shortcuts are scoped to the description, so editing the name or attachment
 limits cannot submit a report. Active IME composition and the 500 ms commit-settle
 window consume Enter without sending or altering the candidate. Sending and
 attachment work retain the existing duplicate-submission guards.
+
+## Replaying a saved submission
+
+Every normal send, including a diagnostics-only report, first commits a draft.
+The private draft UUID becomes the multipart report_id. It is separate from the
+installation ID. Sprint submissions keep their own transport contract.
+
+The draft records the original system metadata and, for an included log, the
+byte boundary, size limit and digest of the selected region. A retry after an
+append uses the original region. Recovery never copies log text into the draft.
+If rotation, truncation or a tighter attachment limit prevents recovery, the
+sender stops before uploading. Check the tracker before changing attachments
+or starting another report. A changed payload can conflict with a receipt that
+was already issued for this draft. Recovery never sends anything automatically.
+
+## Shared native contract
+
+The MIT-licensed [oklabs-feedback-wire](../crates/oklabs-feedback-client/wire)
+crate is the source of truth for the v1 native contract. It validates private
+UUIDs, constructs ordered report fields, binds receipts to the configured issue
+tracker and persists retry deadlines as absolute times. Its version identifies
+the Rust contract. No additional version field goes to the intake service.
+
+Okilum uses the crate through the asynchronous feedback client. OK Player pins
+an identical copy for offline builds and uses its own HTTP encoder. Each app
+owns draft storage, video consent and streaming, and the decision to retry.
+Keep old drafts readable. When changing the contract, bump the crate version,
+update the consumer pin and replay a saved request across the upgrade.

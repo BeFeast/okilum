@@ -15,6 +15,10 @@ pub struct Contents {
     pub text: String,
     pub feature: bool,
     pub include_log: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_selection: Option<super::LogSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_meta: Option<super::Metadata>,
     pub video: Option<Video>,
     /// Content-addressed `<sha256>.png` filenames for multi-image drafts (#3801).
     /// Empty for legacy v1 single-screenshot drafts (which fall back to `Draft::screenshot`).
@@ -140,6 +144,8 @@ mod tests {
                 text: "Authored Ελληνικά draft".into(),
                 feature: true,
                 include_log: true,
+                log_selection: None,
+                original_meta: None,
                 video: None,
                 images: Vec::new(),
             },
@@ -149,6 +155,43 @@ mod tests {
             delivery: Default::default(),
         }
     }
+    #[test]
+    fn empty_report_keeps_metadata_and_exact_diagnostics_after_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("87a84a24-6a4a-48c8-b5ba-34352eea1ea8");
+        let log = root.path().join("source.log");
+        fs::write(&log, "original entry\n").unwrap();
+        let (text, pin) = super::super::read_log_selection(&log, 64, None).unwrap();
+        let mut draft = saved();
+        draft.contents.text.clear();
+        draft.contents.original_meta = Some(super::super::tests::meta());
+        draft.contents.log_selection = Some(pin);
+        let mut store = Store::new(path.clone());
+        store.begin_send(draft, None).unwrap();
+        let key = store.report_id().unwrap();
+        assert!(!fs::read_to_string(path.join("1.json"))
+            .unwrap()
+            .contains("original entry"));
+        fs::write(&log, "original entry\nadded after sending\n").unwrap();
+        let (store, recovered) = load(path).unwrap();
+        assert_eq!(key, store.report_id().unwrap());
+        let pin = recovered.contents.log_selection.as_ref();
+        assert_eq!(
+            super::super::read_log_selection(&log, 64, pin).unwrap().0,
+            text
+        );
+        assert!(super::super::read_log_selection(&log, 4, pin).is_err());
+        let meta = recovered.contents.original_meta.unwrap();
+        assert_eq!(
+            serde_json::to_value(meta).unwrap(),
+            serde_json::to_value(super::super::tests::meta()).unwrap()
+        );
+        fs::write(&log, "other contents here\n").unwrap();
+        assert!(super::super::read_log_selection(&log, 64, pin).is_err());
+        fs::write(&log, "short").unwrap();
+        assert!(super::super::read_log_selection(&log, 64, pin).is_err());
+    }
+
     #[test]
     fn restart_recovers_exact_authored_state_and_refuses_stale_writer() {
         let dir = tempfile::tempdir().unwrap();
