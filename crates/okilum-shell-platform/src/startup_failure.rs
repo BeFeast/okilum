@@ -94,7 +94,9 @@ fn show_unsaved_notice(message: &'static str, outage: Option<Outage>, cx: &mut A
         let mut places = [open.window, open.main].into_iter();
         places.find(|window| all.contains(window))
     });
-    let windows = kept.into_iter().chain(cx.active_window()).chain(all);
+    // The window that has just closed may still be named the active one.
+    let active = cx.active_window().filter(|window| all.contains(window));
+    let windows = kept.into_iter().chain(active).chain(all);
     let Some(window) = windows.into_iter().find_map(|w| w.downcast::<Root>()) else {
         return false;
     };

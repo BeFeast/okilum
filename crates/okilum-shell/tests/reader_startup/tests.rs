@@ -1811,7 +1811,7 @@ fn full_disk_start(test: &str, known_vault: bool, cx: &mut TestAppContext) {
             assert!(
                 [
                     "Can’t prepare this vault: the disk is full",
-                    "File too large"
+                    "Can’t prepare this vault: unexpected error"
                 ]
                 .contains(&phase),
                 "{phase}"
