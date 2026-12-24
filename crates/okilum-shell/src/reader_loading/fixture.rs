@@ -93,7 +93,24 @@ pub fn prepare_rest_with_snapshot(
     send: &async_channel::Sender<Event>,
     previous: Option<okilum_core::vault::warm::Snapshot>,
 ) -> Result<Event> {
-    super::prepare_rest_with_snapshot(root, &self::opts(opts), cancel, send, previous)
+    prepare_rest_with_early_now(root, opts, cancel, send, previous, &|_| {})
+}
+
+/// `prepare_rest_with_snapshot`, giving `early_now` each snapshot that Now's
+/// early rows are built from.
+pub fn prepare_rest_with_early_now(
+    root: &Path,
+    opts: &Opts,
+    cancel: &Cancellation,
+    send: &async_channel::Sender<Event>,
+    previous: Option<okilum_core::vault::warm::Snapshot>,
+    early_now: &dyn Fn(&okilum_core::vault::warm::Snapshot),
+) -> Result<Event> {
+    super::prepare_rest_with_snapshot(root, &self::opts(opts), cancel, send, previous, early_now)
+}
+
+pub fn load_source_bank(root: &Path, opts: &Opts) -> Option<okilum_core::vault::warm::Snapshot> {
+    super::load_source_bank(root, &self::opts(opts))
 }
 
 #[allow(clippy::too_many_arguments)] // Mirrors the worker's own signature.

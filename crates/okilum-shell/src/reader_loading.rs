@@ -154,8 +154,14 @@ pub enum Event {
         /// Evaluated off the UI thread so ambiguous root EACCES checks never block GPUI.
         root_unavailable: bool,
     },
+    /// Now rows built before the vault is ready (#4107).
+    Now(okilum_shell_text::now_workbench_ui::Early),
     Failed(String, Option<PathBuf>),
 }
+
+/// Given a source snapshot as soon as one exists: before the search data, the
+/// saved snapshot and the other indexes, none of which Now's rows need.
+type EarlyNow<'a> = &'a dyn Fn(&okilum_core::vault::warm::Snapshot);
 
 #[cfg(all(feature = "reader-test-support", not(test)))]
 fn prepare_first(opts: &Opts, cancel: &Cancellation) -> Result<Event> {
@@ -810,6 +816,7 @@ fn prepare_rest_with_snapshot(
     cancel: &Cancellation,
     send: &async_channel::Sender<Event>,
     previous: Option<okilum_core::vault::warm::Snapshot>,
+    early_now: EarlyNow,
 ) -> Result<Event> {
     let network = okilum_core::watch::is_network_root(root);
     #[cfg(all(target_os = "linux", debug_assertions))]
@@ -839,7 +846,37 @@ fn prepare_rest_with_snapshot(
         MAX_MEMORY_SEARCH_BYTES,
         previous,
         true,
+        early_now,
     )
+}
+
+/// The source bank of the last session, for a vault whose cache is usable.
+fn load_source_bank(root: &Path, opts: &Opts) -> Option<okilum_core::vault::warm::Snapshot> {
+    let base = reader_open::cache_path_for(root, opts).ok()?;
+    validate_external_cache(&base, root).ok()?;
+    load_source_bank_at(&base, root, opts)
+}
+
+fn load_source_bank_at(
+    base: &Path,
+    root: &Path,
+    opts: &Opts,
+) -> Option<okilum_core::vault::warm::Snapshot> {
+    let _phase = opts
+        .diagnostics
+        .as_ref()
+        .map(|trace| trace.phase("reconcile_source_bank_load"));
+    let loaded = okilum_core::vault::warm::Snapshot::load_checked(base, root);
+    if let Some(trace) = &opts.diagnostics {
+        trace.event(
+            "reconcile_source_cache",
+            serde_json::json!({
+                "found": loaded.is_ok(),
+                "reason": loaded.as_ref().err().map(|error| format!("{error:#}")),
+            }),
+        );
+    }
+    loaded.ok()
 }
 
 #[cfg(all(feature = "reader-test-support", not(test)))]
@@ -881,6 +918,7 @@ fn prepare_rest_with_io(
         memory_search_budget,
         None,
         false,
+        &|_| {},
     )
 }
 
@@ -896,6 +934,7 @@ fn prepare_rest_with_io_and_snapshot(
     memory_search_budget: usize,
     previous: Option<okilum_core::vault::warm::Snapshot>,
     parallel: bool,
+    early_now: EarlyNow,
 ) -> Result<Event> {
     cancel.check()?;
     let outside_capture = if opts.publication_vault.is_some() {
@@ -941,28 +980,11 @@ fn prepare_rest_with_io_and_snapshot(
     };
     drop(watcher_phase);
     use okilum_core::vault::warm;
-    let bank_phase = opts
-        .diagnostics
-        .as_ref()
-        .map(|trace| trace.phase("reconcile_source_bank_load"));
     let mut previous = if disk_search {
-        previous.or_else(|| {
-            let loaded = warm::Snapshot::load_checked(&base, root);
-            if let Some(trace) = &opts.diagnostics {
-                trace.event(
-                    "reconcile_source_cache",
-                    serde_json::json!({
-                        "found": loaded.is_ok(),
-                        "reason": loaded.as_ref().err().map(|error| format!("{error:#}")),
-                    }),
-                );
-            }
-            loaded.ok()
-        })
+        previous.or_else(|| load_source_bank_at(&base, root, opts))
     } else {
         None
     };
-    drop(bank_phase);
     let replay_phase = opts
         .diagnostics
         .as_ref()
@@ -1109,6 +1131,9 @@ fn prepare_rest_with_io_and_snapshot(
             vault: published.clone(),
         })
         .map_err(|_| anyhow::anyhow!("Reader closed"))?;
+        if !stats.graph_reused || !stats.affected.is_empty() || stats.read > 0 {
+            early_now(&snapshot);
+        }
         #[cfg(any(test, feature = "reader-test-support"))]
         if let Some(hook) = &opts.rest_snapshot_hook {
             hook();
@@ -3038,7 +3063,12 @@ impl Reader {
                 drop(retired);
             })
             .detach();
-        self.workbench_ready = None;
+        // A refresh keeps the shown Now rows until it has newer ones (#4107).
+        self.workbench_current = false;
+        if refresh.is_none() {
+            self.workbench_ready = None;
+        }
+        let early_now = self.workbench_ready.is_none();
         self.workbench_pending = self.workbench_pending.wrapping_add(1);
         self.incremental_initializing = false;
         self.incremental_active = false;
@@ -3140,6 +3170,7 @@ impl Reader {
         let archive_cutover = refresh
             .as_ref()
             .is_some_and(okilum_core::Changes::archive_cutover);
+        let executor = cx.background_executor().clone();
         cx.background_executor()
             .spawn(async move {
                 let mut opts = opts;
@@ -3266,6 +3297,22 @@ impl Reader {
                         send.send_blocking(Event::Siblings(vault, watcher)).map_err(|_| anyhow::anyhow!("Reader closed"))?;
                         return Ok(());
                     }
+                    let early = reader_workbench::EarlyRows::new(
+                        &root, &send, &cancel, executor, opts.diagnostics.clone(),
+                    );
+                    let early_now = |snapshot: &_| {
+                        if early_now {
+                            early.build(snapshot);
+                        }
+                    };
+                    let previous = if refresh_worker {
+                        previous
+                    } else {
+                        previous.or_else(|| load_source_bank(&root, &opts))
+                    };
+                    if let Some(saved) = &previous {
+                        early_now(saved);
+                    }
                     #[cfg(any(test, feature = "reader-test-support"))]
                     if let Some(hold) = &opts.preparation_hold {
                         hold.recv()
@@ -3273,7 +3320,7 @@ impl Reader {
                             .map_err(|_| anyhow::anyhow!("Test hold closed"))?;
                         cancel.check()?;
                     }
-                    let mut ready = prepare_rest_with_snapshot(&root, &opts, &cancel, &send, previous)
+                    let mut ready = prepare_rest_with_snapshot(&root, &opts, &cancel, &send, previous, &early_now)
                         .with_context(|| {
                             format!("Prepare vault {}", okilum_core::vault::display_path(&root))
                         })
@@ -3624,7 +3671,15 @@ impl Reader {
                 {
                     self.move_index = None;
                 }
+                let index_trace = self
+                    .loading
+                    .as_ref()
+                    .and_then(|load| load.opts.diagnostics.clone());
+                let (rows, accepted_rows) = async_channel::bounded(1);
                 let index_task = cx.background_executor().spawn(async move {
+                    let _phase = index_trace
+                        .as_ref()
+                        .map(|trace| trace.phase("ready_indexes_build"));
                     let tasks = reader_tasks::from_snapshot(&move_snapshot);
                     let projects =
                         Arc::new(okilum_core::projects::Index::from_snapshot(&move_snapshot));
@@ -3634,6 +3689,8 @@ impl Reader {
                         &state_vault.root,
                         &view_query,
                     );
+                    // Now does not wait for the slower update baseline (#4107).
+                    let _ = rows.try_send(workbench);
                     let state = okilum_core::vault::warm::incremental::State::new(
                         (*state_vault).clone(),
                         *move_snapshot,
@@ -3645,7 +3702,7 @@ impl Reader {
                     } else {
                         Arc::default()
                     };
-                    (state, tasks, projects, view_query, workbench, sources, {
+                    (state, tasks, projects, view_query, sources, {
                         #[cfg(any(unix, windows))]
                         {
                             Some(candidates)
@@ -3657,17 +3714,25 @@ impl Reader {
                     })
                 });
                 cx.spawn(async move |this, cx| {
-                    let (state, tasks, projects, view_query, workbench, sources, candidates) =
-                        index_task.await;
-                    let _ = this.update(cx, |this, cx| {
-                        if this.vault_root == index_root
+                    let accepted = |this: &Self| {
+                        this.vault_root == index_root
                             && this.incremental_epoch == epoch
                             && this.loading.as_ref().map(|load| load.generation) == generation
-                        {
+                    };
+                    if let Ok(workbench) = accepted_rows.recv().await {
+                        let _ = this.update(cx, |this, cx| {
+                            if accepted(this) {
+                                this.publish_workbench(workbench, cx);
+                            }
+                        });
+                    }
+                    let (state, tasks, projects, view_query, sources, candidates) =
+                        index_task.await;
+                    let _ = this.update(cx, |this, cx| {
+                        if accepted(this) {
                             this.tasks_index = Some(tasks);
                             this.projects = projects;
                             this.publish_view_query(view_query, cx);
-                            this.publish_workbench(workbench, cx);
                             this.incremental_state = Some(state);
                             this.incremental_initializing = false;
                             #[cfg(any(unix, windows))]
@@ -3720,6 +3785,7 @@ impl Reader {
                     trace.event("vault_ready", serde_json::json!({ "notes": self.vault.notes.len(), "unreadable": self.vault.unreadable.len(), "cloud_pending": self.vault.cloud_placeholders.len() }));
                 }
             }
+            Event::Now(early) => self.show_early_workbench(early, cx),
             Event::Failed(error, replaced_root) => {
                 self.loading.as_mut().unwrap().active = false;
                 let load = self.loading.as_mut().unwrap();

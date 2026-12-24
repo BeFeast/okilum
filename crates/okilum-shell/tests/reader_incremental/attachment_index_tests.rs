@@ -142,7 +142,7 @@ fn edit2803_body_batches_retire_indexes_off_ui(cx: &mut TestAppContext) {
         temp.path().join("state"),
     );
     visual.run_until_parked();
-    let (inventory, titles, old_workbench) = visual.update(|_, cx| {
+    let (inventory, titles) = visual.update(|_, cx| {
         assert!(reader.incremental_state_present(cx));
         assert_eq!(reader.quick_open_len(cx), 192);
         assert_eq!(
@@ -150,11 +150,7 @@ fn edit2803_body_batches_retire_indexes_off_ui(cx: &mut TestAppContext) {
             192,
             "full title-map control"
         );
-        (
-            reader.weak_inventory(cx),
-            reader.weak_titles(cx),
-            reader.weak_workbench(cx),
-        )
+        (reader.weak_inventory(cx), reader.weak_titles(cx))
     });
     let source = "# Changed title\n\n- [ ] New task\n";
     std::fs::write(root.join("note-0.md"), source).unwrap();
@@ -184,6 +180,10 @@ fn edit2803_body_batches_retire_indexes_off_ui(cx: &mut TestAppContext) {
             source
         );
     });
+    // The first index after the load is shown at once (#4107). This batch's
+    // index waits, and the next batch supersedes it.
+    let old_workbench = visual.update(|_, cx| reader.weak_workbench(cx));
+    assert!(old_workbench.upgrade().is_some(), "pending index control");
     visual.executor().advance_clock(Duration::from_millis(250));
     visual.run_until_parked();
     reader.start_incremental(

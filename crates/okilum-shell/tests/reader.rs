@@ -479,6 +479,7 @@ mod reader_viewer_chrome {
 mod reader_viewer_tests;
 
 mod reader_workbench {
+    mod start_tests;
     mod tests;
 }
 

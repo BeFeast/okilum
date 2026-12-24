@@ -301,6 +301,8 @@ impl Reader {
             view_query_generation: 0,
             workbench: Arc::default(),
             workbench_ready: None,
+            workbench_current: false,
+            now_rows_traced: None,
             workbench_pending: 0,
             workbench_clock_minute: 0,
             workbench_times: Default::default(),

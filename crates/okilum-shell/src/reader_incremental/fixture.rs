@@ -292,6 +292,7 @@ impl ReaderMut<'_, '_> {
     pub fn retire_workbench(&mut self) {
         self.reader.workbench = Arc::default();
         self.reader.workbench_ready = None;
+        self.reader.workbench_current = false;
     }
     /// The next incremental worker waits until `hold` receives.
     pub fn hold_incremental(&mut self, hold: async_channel::Receiver<()>) {

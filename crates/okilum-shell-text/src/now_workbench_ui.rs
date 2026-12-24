@@ -11,6 +11,7 @@ use okilum_shell_kit::brand;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub fn clock() -> (u64, u64, u64) {
     let now = chrono::Local::now();
@@ -438,8 +439,247 @@ pub fn now_toolbar(props: NowToolbarProps, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// How far the shown Now rows can be trusted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refresh {
+    /// Built from the accepted vault.
+    Current,
+    /// Rows of the last session or of an unfinished read; the read goes on.
+    Updating,
+    /// The read stopped. The rows, if any, stay as they were.
+    Failed,
+}
+
+/// Now rows built before the vault is accepted: from the source bank the last
+/// session saved, or from a finished scan whose search data is still being
+/// prepared (#4107). The time of their data is unknown, so `observed_at` is 0.
+pub struct Early {
+    pub index: Arc<Index>,
+    pub labels: BTreeMap<u64, String>,
+}
+
+/// None without rows: loading must not look like an empty vault.
+pub fn early(snapshot: &okilum_core::vault::warm::Snapshot, root: &Path) -> Option<Early> {
+    let schema =
+        okilum_core::records::FieldSchema::load_with_folders(root, snapshot.vault().folders());
+    let projection = schema
+        .ok()
+        .map(|schema| okilum_core::records::Projection::from_snapshot(Arc::new(schema), snapshot));
+    let (now, midnight, yesterday) = clock();
+    let mut index = Index::from_snapshot(
+        snapshot,
+        units(root),
+        projection.as_ref(),
+        now,
+        midnight,
+        yesterday,
+    );
+    index.observed_at = 0;
+    let view = &index.view;
+    let rows = !view.days.is_empty()
+        || !view.active.is_empty()
+        || !view.older_active.is_empty()
+        || !view.other.is_empty();
+    (rows && !view.layout_unavailable).then(|| Early {
+        labels: labels(&index),
+        index: Arc::new(index),
+    })
+}
+
+/// Local times of the shown changes. Timezone lookup stays off the render path.
+pub fn labels(index: &Index) -> BTreeMap<u64, String> {
+    let rows = index.view.days.iter().flat_map(|day| &day.groups);
+    std::iter::once(index.observed_at)
+        .filter(|at| *at > 0)
+        .chain(rows.flat_map(|group| &group.rows).map(|row| row.modified))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|at| (at, shown_time(at)))
+        .collect()
+}
+
+/// What the project list shows, apart from its look.
+pub struct Projects<'a> {
+    pub index: &'a Index,
+    pub t3_activity: &'a BTreeMap<String, u64>,
+    pub current_rel: &'a str,
+    pub now_expanded: &'a BTreeSet<String>,
+}
+
+/// One line of the project list. Every line has a fixed height, so the place
+/// of a project is known before the list is laid out.
+enum ProjectItem<'a> {
+    Group {
+        label: &'a str,
+        domain: Option<&'a str>,
+        count: usize,
+    },
+    Project {
+        activity: &'a Activity,
+        selected: bool,
+    },
+    More {
+        key: String,
+        names: String,
+        count: usize,
+    },
+    Empty,
+    Section {
+        key: &'static str,
+        title: &'static str,
+        count: usize,
+    },
+}
+
+impl ProjectItem<'_> {
+    fn height(&self) -> f32 {
+        match self {
+            Self::Group { .. } | Self::More { .. } => 24.,
+            Self::Project { .. } => 26.,
+            Self::Empty => 32.,
+            Self::Section { .. } => 28.,
+        }
+    }
+}
+
+fn project_items<'a>(
+    projects: &Projects<'a>,
+    order: &'a workbench::Ordered,
+) -> Vec<ProjectItem<'a>> {
+    let index = projects.index;
+    let managed = index.view.managed;
+    let current = index.unit_for(projects.current_rel);
+    let project = |activity: &'a Activity| ProjectItem::Project {
+        activity,
+        selected: current == Some(activity.unit.path.as_str()),
+    };
+    type GroupKey<'a> = (&'a str, Option<(&'a str, &'a str)>);
+    let mut groups: Vec<(GroupKey, Vec<&Activity>)> = Vec::new();
+    for activity in &order.active {
+        let group = if managed {
+            match index.activity_context(activity) {
+                Some((context, domain)) => (context.name, Some((domain, context.domain))),
+                None => ("—", None),
+            }
+        } else {
+            (activity.legacy_domain(), None)
+        };
+        match groups.iter_mut().find(|(key, _)| *key == group) {
+            Some((_, rows)) => rows.push(activity),
+            None => groups.push((group, vec![activity])),
+        }
+    }
+    groups.sort_by(|(a, a_rows), (b, b_rows)| {
+        let tie = |&(label, domain): &GroupKey| (managed && domain.is_none(), String::from(label));
+        b_rows[0]
+            .modified
+            .cmp(&a_rows[0].modified)
+            .then_with(|| tie(a).cmp(&tie(b)))
+    });
+    let mut items = Vec::new();
+    for ((label, domain), rows) in groups {
+        items.push(ProjectItem::Group {
+            label,
+            domain: domain.map(|(name, _)| name),
+            count: rows.len(),
+        });
+        let key = if let Some((_, domain_id)) = domain {
+            format!("active-context-{domain_id}:{label}")
+        } else if managed {
+            "active-context-unassigned".into()
+        } else {
+            format!("domain-{label}")
+        };
+        let shown = if projects.now_expanded.contains(&key) {
+            rows.len()
+        } else {
+            4
+        };
+        items.extend(rows.iter().take(shown).map(|row| project(row)));
+        items.extend(
+            rows.iter()
+                .skip(shown)
+                .find(|row| current == Some(row.unit.path.as_str()))
+                .map(|row| project(row)),
+        );
+        if rows.len() > shown {
+            items.push(ProjectItem::More {
+                key,
+                names: rows
+                    .iter()
+                    .skip(shown)
+                    .take(3)
+                    .map(|row| row.unit.title.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+                count: rows.len() - shown,
+            });
+        }
+    }
+    if order.active.is_empty() {
+        items.push(ProjectItem::Empty);
+    }
+    for (key, title, rows) in [
+        ("older", "More in the last 14 days", &order.older),
+        ("other", "OTHER", &order.other),
+    ] {
+        if rows.is_empty() {
+            continue;
+        }
+        items.push(ProjectItem::Section {
+            key,
+            title,
+            count: rows.len(),
+        });
+        if projects.now_expanded.contains(key) {
+            items.extend(rows.iter().map(project));
+        }
+    }
+    items
+}
+
+/// How far the list must move so that the project at `offset` from its top
+/// stays in place when `next` replaces `previous`. A project that is gone
+/// hands its place to the next one that is still there.
+pub fn anchored_shift(previous: &Projects<'_>, next: &Projects<'_>, offset: f32) -> f32 {
+    let tops = |projects: &Projects<'_>| {
+        let order = projects.index.view.ordered(projects.t3_activity);
+        let mut top = 0.;
+        let mut tops = Vec::new();
+        for item in project_items(projects, &order) {
+            let end = top + item.height();
+            if let ProjectItem::Project { activity, .. } = item {
+                tops.push((activity.unit.path.clone(), top, end));
+            }
+            top = end;
+        }
+        tops
+    };
+    let next: BTreeMap<_, _> = tops(next)
+        .into_iter()
+        .map(|(path, top, _)| (path, top))
+        .collect();
+    tops(previous)
+        .into_iter()
+        .filter(|(_, _, end)| *end > offset)
+        .find_map(|(path, top, _)| Some(next.get(&path)? - top))
+        .unwrap_or_default()
+}
+
+impl<'a> WorkbenchBodyProps<'a> {
+    fn projects(&self) -> Projects<'a> {
+        Projects {
+            index: self.index,
+            t3_activity: self.t3_activity,
+            current_rel: self.current_rel,
+            now_expanded: self.now_expanded,
+        }
+    }
+}
+
 pub struct WorkbenchBodyProps<'a> {
     pub index: &'a Index,
+    pub refresh: Refresh,
     pub t3_activity: &'a BTreeMap<String, u64>,
     pub current_rel: &'a str,
     pub now_expanded: &'a BTreeSet<String>,
@@ -462,7 +702,6 @@ pub fn render_workbench_body(props: WorkbenchBodyProps<'_>, cx: &App) -> AnyElem
     let tokens = brand::palette(cx);
     let view = &props.index.view;
     let built_at = view.built_at;
-    let current_unit = props.index.unit_for(props.current_rel);
     let order = view.ordered(props.t3_activity);
     let heading = |key: String, title: String, count: usize, expanded: bool| -> AnyElement {
         let open = if expanded {
@@ -476,177 +715,94 @@ pub fn render_workbench_body(props: WorkbenchBodyProps<'_>, cx: &App) -> AnyElem
             .on_click(move |_, _, cx| on_toggle(click_key.clone(), expanded, cx))
             .into_any_element()
     };
-    type GroupKey<'a> = (&'a str, Option<(&'a str, &'a str)>);
-    let mut groups: Vec<(GroupKey, Vec<&Activity>)> = Vec::new();
-    for activity in &order.active {
-        let group = if view.managed {
-            match props.index.activity_context(activity) {
-                Some((context, domain)) => (context.name, Some((domain, context.domain))),
-                None => ("—", None),
-            }
-        } else {
-            (activity.legacy_domain(), None)
-        };
-        match groups.iter_mut().find(|(key, _)| *key == group) {
-            Some((_, rows)) => rows.push(activity),
-            None => groups.push((group, vec![activity])),
-        }
-    }
-    groups.sort_by(|(a, a_rows), (b, b_rows)| {
-        let tie =
-            |&(label, domain): &GroupKey| (view.managed && domain.is_none(), String::from(label));
-        b_rows[0]
-            .modified
-            .cmp(&a_rows[0].modified)
-            .then_with(|| tie(a).cmp(&tie(b)))
-    });
+    let items = project_items(&props.projects(), &order);
     let mut active = v_flex().w_full().min_w_0().pb_2();
-    for ((label, domain), rows) in groups {
-        active = active.child(
-            h_flex()
-                .px_3()
-                .h(px(24.))
-                .gap_1()
-                .text_size(px(10.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(tokens.text_muted)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .child(label.to_owned()),
-                )
-                .when_some(domain, |header, (name, _)| {
-                    header.child(
+    for item in items {
+        let height = px(item.height());
+        active = match item {
+            ProjectItem::Group {
+                label,
+                domain,
+                count,
+            } => active.child(
+                h_flex()
+                    .px_3()
+                    .flex_none()
+                    .h(height)
+                    .gap_1()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(tokens.text_muted)
+                    .child(
                         div()
-                            .flex_none()
-                            .max_w(px(100.))
+                            .flex_1()
+                            .min_w_0()
                             .overflow_hidden()
                             .text_ellipsis()
-                            .child(name.to_owned()),
+                            .child(label.to_owned()),
                     )
-                })
-                .child(rows.len().to_string()),
-        );
-        let key = if let Some((_, domain_id)) = domain {
-            format!("active-context-{domain_id}:{label}")
-        } else if view.managed {
-            "active-context-unassigned".into()
-        } else {
-            format!("domain-{label}")
-        };
-        let shown = if props.now_expanded.contains(&key) {
-            rows.len()
-        } else {
-            4
-        };
-        for row in rows.iter().take(shown) {
-            active = active.child(now_project_row(
-                row,
-                current_unit == Some(row.unit.path.as_str()),
+                    .when_some(domain, |header, name| {
+                        header.child(
+                            div()
+                                .flex_none()
+                                .max_w(px(100.))
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(name.to_owned()),
+                        )
+                    })
+                    .child(count.to_string()),
+            ),
+            ProjectItem::Project { activity, selected } => active.child(now_project_row(
+                activity,
+                selected,
                 built_at,
                 props.on_open_project.clone(),
                 props.decorate.clone(),
                 cx,
-            ));
-        }
-        if let Some(row) = rows
-            .iter()
-            .skip(shown)
-            .find(|row| current_unit == Some(row.unit.path.as_str()))
-        {
-            active = active.child(now_project_row(
-                row,
-                true,
-                built_at,
-                props.on_open_project.clone(),
-                props.decorate.clone(),
-                cx,
-            ));
-        }
-        if rows.len() > shown {
-            let on_toggle = props.on_toggle_section.clone();
-            let names = rows
-                .iter()
-                .skip(shown)
-                .take(3)
-                .map(|row| row.unit.title.as_str())
-                .collect::<Vec<_>>()
-                .join(" · ");
-            let preview: String = names.chars().take(30).collect();
-            let preview = if names.chars().count() > 30 {
-                format!("{preview}…")
-            } else {
-                preview
-            };
-            active = active.child(
-                Button::new(SharedString::from(key.clone()))
-                    .ghost()
-                    .small()
-                    .w_full()
-                    .label(format!("{preview}  +{}", rows.len() - shown))
-                    .tooltip(names)
-                    .text_size(px(10.))
-                    .debug_selector(|| "now-more-projects".into())
-                    .on_click(move |_, _, cx| on_toggle(key.clone(), true, cx)),
-            );
-        }
-    }
-    if order.active.is_empty() {
-        active = active.child(
-            div()
-                .px_3()
-                .py_2()
-                .text_size(px(11.))
-                .text_color(tokens.text_muted)
-                .child(if view.managed {
-                    "No context activity this week"
+            )),
+            ProjectItem::More { key, names, count } => {
+                let on_toggle = props.on_toggle_section.clone();
+                let preview: String = names.chars().take(30).collect();
+                let preview = if names.chars().count() > 30 {
+                    format!("{preview}…")
                 } else {
-                    "No project activity this week"
-                }),
-        );
-    }
-    if !order.older.is_empty() {
-        active = active.child(heading(
-            "older".into(),
-            "More in the last 14 days".into(),
-            order.older.len(),
-            true,
-        ));
-        if props.now_expanded.contains("older") {
-            for row in &order.older {
-                active = active.child(now_project_row(
-                    row,
-                    current_unit == Some(row.unit.path.as_str()),
-                    built_at,
-                    props.on_open_project.clone(),
-                    props.decorate.clone(),
-                    cx,
-                ));
+                    preview
+                };
+                active.child(
+                    Button::new(SharedString::from(key.clone()))
+                        .ghost()
+                        .small()
+                        .w_full()
+                        .flex_none()
+                        .h(height)
+                        .label(format!("{preview}  +{count}"))
+                        .tooltip(names)
+                        .text_size(px(10.))
+                        .debug_selector(|| "now-more-projects".into())
+                        .on_click(move |_, _, cx| on_toggle(key.clone(), true, cx)),
+                )
             }
-        }
-    }
-    if !order.other.is_empty() {
-        active = active.child(heading(
-            "other".into(),
-            "OTHER".into(),
-            order.other.len(),
-            true,
-        ));
-        if props.now_expanded.contains("other") {
-            for row in &order.other {
-                active = active.child(now_project_row(
-                    row,
-                    current_unit == Some(row.unit.path.as_str()),
-                    built_at,
-                    props.on_open_project.clone(),
-                    props.decorate.clone(),
-                    cx,
-                ));
+            ProjectItem::Empty => active.child(
+                h_flex()
+                    .debug_selector(|| "now-projects-empty".into())
+                    .px_3()
+                    .flex_none()
+                    .h(height)
+                    .text_size(px(11.))
+                    .text_color(tokens.text_muted)
+                    .child(match (props.refresh, view.managed) {
+                        // Only a finished read may say that there is nothing.
+                        (Refresh::Updating, _) => "Looking for project activity…",
+                        (Refresh::Failed, _) => "Project activity could not be read",
+                        (Refresh::Current, true) => "No context activity this week",
+                        (Refresh::Current, false) => "No project activity this week",
+                    }),
+            ),
+            ProjectItem::Section { key, title, count } => {
+                active.child(heading(key.into(), title.into(), count, true))
             }
-        }
+        };
     }
     let mut changes = v_flex().w_full().min_w_0().pb_2();
     for period in &view.days {

@@ -793,6 +793,11 @@ struct Reader {
     view_query_generation: u64,
     workbench: Arc<okilum_core::workbench::Index>,
     workbench_ready: Option<Arc<okilum_core::workbench::Index>>,
+    /// `workbench_ready` was built from the accepted vault. False while a load
+    /// or refresh runs, and after one failed: the rows may be stale (#4107).
+    workbench_current: bool,
+    /// The root and kind of rows `now_rows_drawn` was last recorded for.
+    now_rows_traced: Option<(PathBuf, bool)>,
     workbench_pending: u64,
     workbench_clock_minute: u64,
     workbench_times: std::collections::BTreeMap<u64, String>,

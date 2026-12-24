@@ -5,6 +5,8 @@ use okilum_core::workbench::Index;
 use okilum_shell_text::now_workbench_ui::{self as ui, clock};
 pub(super) use okilum_shell_text::now_workbench_ui::{from_snapshot, shown_time, update_index};
 use reader_sidebar::LeftMode;
+mod early;
+pub(super) use early::EarlyRows;
 /// Entry points for the Now workbench integration harness (epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod fixture;
@@ -52,7 +54,7 @@ impl Reader {
     pub(super) fn refresh_workbench_clock(&mut self, cx: &mut Context<Self>) {
         let minute = reader_sidebar::now() / 60;
         if !self.showing_now_feed()
-            || self.workbench_ready.is_none()
+            || !self.workbench_current
             || minute == self.workbench_clock_minute
         {
             return;
@@ -94,27 +96,18 @@ impl Reader {
         let root = self.vault_root.clone();
         let generation = self.watcher_generation;
         let prepared = index.clone();
-        let labels = cx.background_executor().spawn(async move {
-            // Local timezone lookup/formatting stays off the render path too.
-            let mut labels = std::collections::BTreeMap::new();
-            labels.insert(prepared.observed_at, shown_time(prepared.observed_at));
-            for row in prepared
-                .view
-                .days
-                .iter()
-                .flat_map(|day| &day.groups)
-                .flat_map(|group| &group.rows)
-            {
-                labels
-                    .entry(row.modified)
-                    .or_insert_with(|| shown_time(row.modified));
-            }
-            labels
-        });
+        let labels = cx
+            .background_executor()
+            .spawn(async move { ui::labels(&prepared) });
+        // Batches of later changes settle first. Nothing current is shown yet
+        // after a load, so its rows do not wait (#4107).
+        let settle = self.workbench_current;
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(500))
-                .await;
+            if settle {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+            }
             let labels = labels.await;
             #[cfg(any(test, feature = "reader-test-support"))]
             let _work = reader_editor::work::scope();
@@ -138,6 +131,8 @@ impl Reader {
                             this.save_sidebar(cx);
                         }
                         let (index, labels) = publication.take().unwrap();
+                        this.keep_now_place(&index);
+                        this.workbench_current = true;
                         // This is the delayed owner of the previous published
                         // index; releasing it also walks vault-sized metadata.
                         let retired = (
@@ -407,12 +402,22 @@ impl Reader {
             return self.render_now_feed(window, cx);
         }
         let Some(index) = self.workbench_ready.clone() else {
+            let (selector, text) = if self.now_refresh() == ui::Refresh::Failed {
+                (
+                    "now-unavailable",
+                    "Now is not available: the vault could not be read",
+                )
+            } else {
+                ("now-preparing", "Preparing Now…")
+            };
             return div()
+                .debug_selector(|| selector.into())
                 .p_2()
                 .text_color(tokens.text_muted)
-                .child("Preparing Now…")
+                .child(text)
                 .into_any_element();
         };
+        self.trace_now_rows(&index, window, cx);
         if index.view.layout_unavailable {
             return div()
                 .p_2()
@@ -421,12 +426,23 @@ impl Reader {
                 .into_any_element();
         }
         let network = self.loading.as_ref().is_some_and(|load| load.network);
-        let fresh = format!(
-            "{} · snapshot {}",
-            if network { "NFS" } else { "live" },
-            self.workbench_time(index.observed_at)
-        );
-        let freshness = self.now_toolbar(fresh, !network, cx);
+        let refresh = self.now_refresh();
+        let state = match refresh {
+            ui::Refresh::Current if network => "NFS",
+            ui::Refresh::Current => "live",
+            ui::Refresh::Updating => "Updating…",
+            ui::Refresh::Failed => "Not updated",
+        };
+        let fresh = if index.observed_at == 0 {
+            state.to_owned()
+        } else {
+            format!(
+                "{state} · snapshot {}",
+                self.workbench_time(index.observed_at)
+            )
+        };
+        let live = refresh == ui::Refresh::Current && !network;
+        let freshness = self.now_toolbar(fresh, live, cx);
         let warning = self.render_now_feed_warning(cx);
         let waiting = self.render_now_waiting(cx);
         let t3_activity = self.now_t3_activity();
@@ -462,6 +478,7 @@ impl Reader {
         ui::render_workbench_body(
             ui::WorkbenchBodyProps {
                 index: &index,
+                refresh,
                 t3_activity: &t3_activity,
                 current_rel: &self.pane.current_rel,
                 now_expanded: &self.sidebar.now_expanded,
@@ -481,7 +498,7 @@ impl Reader {
                 on_open_project: std::rc::Rc::new(move |open, window, cx| {
                     let _ = open_reader.update(cx, |this, cx| {
                         if this.vault_root == open_root && this.watcher_generation == generation {
-                            this.open_note(&open, None, window, cx);
+                            this.open_now_row(open, window, cx);
                         }
                     });
                 }),
@@ -491,14 +508,7 @@ impl Reader {
                         {
                             return;
                         }
-                        if this.vault.entries.iter().any(|entry| {
-                            entry.path == path
-                                && entry.kind == okilum_core::vault::EntryKind::Directory
-                        }) {
-                            this.reveal_in_tree(&path, window, cx);
-                        } else {
-                            this.open_note(&path, None, window, cx);
-                        }
+                        this.open_now_row(path, window, cx);
                     });
                 }),
                 decorate: std::rc::Rc::new(move |row, path, title, is_folder| {

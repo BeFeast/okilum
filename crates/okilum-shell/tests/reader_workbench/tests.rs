@@ -245,7 +245,6 @@ fn projection_debounce_rejects_an_old_vault_and_preserves_source_bytes(cx: &mut 
         now.saturating_sub(workbench::DAY),
     );
     reader.update(visual, |r| r.publish_workbench(Arc::new(index.clone())));
-    visual.run_until_parked();
     assert!(reader.workbench_ready(visual).is_none());
     reader.update(visual, |r| r.bump_watcher_generation());
     visual.executor().advance_clock(Duration::from_millis(501));
@@ -255,8 +254,6 @@ fn projection_debounce_rejects_an_old_vault_and_preserves_source_bytes(cx: &mut 
         "old owner cannot publish"
     );
     reader.update(visual, |r| r.publish_workbench(Arc::new(index)));
-    visual.run_until_parked();
-    visual.executor().advance_clock(Duration::from_millis(501));
     visual.run_until_parked();
     assert!(
         visual.debug_bounds("now-feed-pane").is_some(),
