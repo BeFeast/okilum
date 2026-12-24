@@ -142,7 +142,7 @@ impl Prepared {
     pub fn load(directory: &Path) -> Self {
         // Publish fail-closed defaults even when the profile is unreadable.
         let path = directory.join("features.json");
-        let saved = if path.exists() {
+        let saved = if path.try_exists().unwrap_or(true) {
             std::fs::symlink_metadata(&path)
                 .ok()
                 .filter(|m| m.is_file() && m.len() <= 16 * 1024)
@@ -245,7 +245,7 @@ fn save(path: &Path, feature: Feature, enabled: bool) -> anyhow::Result<()> {
         .write(true)
         .open(parent.join("features.lock"))?;
     lock.try_lock()?;
-    let mut latest: serde_json::Value = if path.exists() {
+    let mut latest: serde_json::Value = if path.try_exists()? {
         anyhow::ensure!(
             std::fs::symlink_metadata(path)?.is_file()
                 && std::fs::metadata(path)?.len() <= 16 * 1024,
@@ -269,7 +269,7 @@ fn save(path: &Path, feature: Feature, enabled: bool) -> anyhow::Result<()> {
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub fn enable_saved(directory: &Path, feature: Feature) -> anyhow::Result<()> {
     let path = directory.join("features.json");
-    if path.exists() {
+    if path.try_exists()? {
         anyhow::ensure!(
             std::fs::symlink_metadata(&path)?.is_file()
                 && std::fs::metadata(&path)?.len() <= 16 * 1024,
@@ -355,6 +355,29 @@ mod tests {
         });
         assert_eq!(std::fs::read(&note).unwrap(), original);
         assert_eq!(std::fs::read(&credential).unwrap(), original_connection);
+    }
+
+    /// #4240: a file that cannot even be examined is not a missing one.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_state_file_that_cannot_be_examined_is_not_taken_for_a_new_profile(
+        cx: &mut TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("features.json");
+        // A link to itself fails for every user, yet a rename replaces it.
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        cx.update(|cx| {
+            install(temp.path(), cx);
+            assert!(error(cx).is_some());
+            set_enabled(Feature::Agents, true, cx);
+        });
+        assert!(save(&path, Feature::Agents, true).is_err());
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
+        // Positive control: a missing file is written.
+        std::fs::remove_file(&path).unwrap();
+        save(&path, Feature::Agents, true).unwrap();
+        assert!(path.is_file());
     }
 
     #[gpui::test]
