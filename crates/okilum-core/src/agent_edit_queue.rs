@@ -202,6 +202,8 @@ impl DocumentQueue {
     fn remap_for_text_change(&mut self, path: &str, old_text: &str, new_text: &str) {
         let Some(replace) = single_replace_span(old_text, new_text) else {
             self.reconcile_against_text(path, new_text);
+            // The next edit is compared with this text, not the one before it.
+            self.snapshot_text(path, new_text);
             return;
         };
         for item in self.items.iter_mut().filter(|item| item.path == path) {
@@ -664,6 +666,26 @@ mod tests {
         queue.adopt(&pending, "make it blue").unwrap();
         assert!(queue.items[0].target_deleted);
         assert!(queue.checked_batch("a.md", Some(b"blue red")).is_err());
+    }
+
+    #[test]
+    fn an_edit_inside_a_unicode_character_still_moves_the_baseline() {
+        let source = "red é tail";
+        let mut pending = DocumentQueue::pending("a.md", source, 0..3, "red".into()).unwrap();
+        // é and ê share their first byte, so there is no single replace span.
+        assert_eq!(single_replace_span(source, "red ê tail"), None);
+        assert!(pending.note_text_changed("a.md", "red ê tail"));
+        assert!(pending.note_text_changed("a.md", "X red ê tail"));
+
+        let mut queue = DocumentQueue::default();
+        queue.adopt(&pending, "recolour").unwrap();
+        assert_eq!(queue.items[0].byte_range, [2, 5]);
+        assert!(!queue.items[0].target_deleted);
+        let packet = queue
+            .checked_batch("a.md", Some("X red ê tail".as_bytes()))
+            .unwrap();
+        assert_eq!(packet.items[0].byte_range, [2, 5]);
+        assert!(!packet.items[0].target_deleted);
     }
 
     #[test]
