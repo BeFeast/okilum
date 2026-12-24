@@ -74,8 +74,9 @@ const SUBPIXEL_SHADERS: &str = concat!(
 pub const CHILD_FLAG: &str = "--gpu-pipeline-warmup-helper";
 /// Set by the parent to its pid; the helper refuses to run without a match.
 const PARENT_ENV: &str = "OKILUM_GPU_WARMUP_PARENT";
-/// Set by the parent to the marker it looked for; the helper writes that one.
-const MARKER_ENV: &str = "OKILUM_GPU_WARMUP_MARKER";
+/// Set by the parent to the fingerprint it looked for. Never a path: any
+/// launcher can set it, so the helper validates it and picks the directory.
+const FINGERPRINT_ENV: &str = "OKILUM_GPU_WARMUP_FINGERPRINT";
 
 /// Longest the first window waits, counted from the helper's start. A cold
 /// warm-up measured 67–127 ms on Iris Xe (4c/8t) and 185–225 ms on Skylake
@@ -168,12 +169,12 @@ pub fn start(trace: TraceEventSink) {
             if !forced && !only_intel_gpus(drm_vendors()) {
                 return Err(off("not a single Intel GPU"));
             }
-            let marker = marker_path();
+            let fingerprint = marker_fingerprint();
             // Warm already: no helper, no Vulkan.
-            if marker.as_ref().is_some_and(|marker| marker.exists()) {
+            if marker_path(&fingerprint).is_some_and(|marker| marker.exists()) {
                 return Err(skipped("already warm"));
             }
-            Ok(helper_command(env, marker.as_deref()))
+            Ok(helper_command(env, &fingerprint))
         },
         trace,
         Duration::ZERO,
@@ -181,23 +182,17 @@ pub fn start(trace: TraceEventSink) {
     *PENDING.lock().unwrap_or_else(|error| error.into_inner()) = Some(pending);
 }
 
-fn helper_command(
-    env: impl Fn(&str) -> Option<std::ffi::OsString>,
-    marker: Option<&std::path::Path>,
-) -> Command {
+fn helper_command(env: impl Fn(&str) -> Option<std::ffi::OsString>, fingerprint: &str) -> Command {
     // `/proc/self/exe` pins this process's own image: a package update that
     // replaces the installed file cannot make the helper a different build.
     let mut command = Command::new("/proc/self/exe");
     command
         .arg(CHILD_FLAG)
-        .env(PARENT_ENV, std::process::id().to_string());
-    // The window waits for the helper, so it does not hash the marker again.
-    // A driver replaced in between leaves the old driver's marker, which the
-    // next launch no longer looks for: it warms again.
-    match marker {
-        Some(marker) => command.env(MARKER_ENV, marker),
-        None => command.env_remove(MARKER_ENV),
-    };
+        .env(PARENT_ENV, std::process::id().to_string())
+        // The window waits for the helper, so it does not hash the marker again.
+        // A driver replaced in between leaves the old driver's marker, which the
+        // next launch no longer looks for: it warms again.
+        .env(FINGERPRINT_ENV, fingerprint);
     // Default warmup only targets Intel ANV. Loading unrelated Mesa ICDs
     // (and their dependencies) delays the first window even when enumeration
     // ultimately returns just Intel. Filter known non-Intel manifests only in
@@ -228,6 +223,18 @@ fn supervise(
     trace: TraceEventSink,
     exec_delay: Duration,
 ) -> Pending {
+    supervise_on(std::thread::Builder::new(), prepare, trace, exec_delay)
+}
+
+/// [`supervise`] on a thread started from `worker`. When that thread cannot
+/// start, there is no helper: the failure is logged, the waiter is released
+/// and the window compiles its pipelines itself.
+fn supervise_on(
+    worker: std::thread::Builder,
+    prepare: impl FnOnce() -> Result<Command, serde_json::Value> + Send + 'static,
+    trace: TraceEventSink,
+    exec_delay: Duration,
+) -> Pending {
     let started = Instant::now();
     let child = Arc::new(Mutex::new(None));
     let aborted = Arc::new(AtomicBool::new(false));
@@ -238,6 +245,7 @@ fn supervise(
     let spawn_aborted = Arc::clone(&aborted);
     let spawn_settled = Arc::clone(&settled);
     let spawn_started = started;
+    let worker_trace = trace.clone();
 
     fn release_waiter(
         release: &Arc<Mutex<Option<mpsc::SyncSender<&'static str>>>>,
@@ -252,7 +260,7 @@ fn supervise(
         }
     }
 
-    std::thread::Builder::new()
+    let worker = worker
         .name("gpu-warmup-spawn".into())
         .spawn(move || {
             let mut command = match prepare() {
@@ -404,8 +412,16 @@ fn supervise(
                     );
                 }
             }
-        })
-        .expect("gpu-warmup-spawn thread");
+        });
+    if let Err(error) = worker {
+        // The closure was dropped with the only sender, so `finish` returns
+        // "failed" at once.
+        settled.store(true, Ordering::Release);
+        worker_trace(
+            "gpu_pipeline_warmup",
+            serde_json::json!({ "outcome": "failed", "error": error.to_string() }),
+        );
+    }
     Pending {
         done,
         child,
@@ -638,15 +654,39 @@ fn locate_library(manifest: &std::path::Path, library: &str) -> Option<std::path
     .find(|path| path.exists())
 }
 
-/// Where this driver set's marker lives, or would.
-fn marker_path() -> Option<std::path::PathBuf> {
-    marker_dir().map(|dir| {
-        dir.join(marker_name(
-            &pipeline_fingerprint(&pipeline_specs(true)),
-            &vulkan_drivers(),
-            std::env::var_os("MESA_SHADER_CACHE_DIR").as_deref(),
-        ))
-    })
+/// The marker name for this build and driver set.
+fn marker_fingerprint() -> String {
+    marker_name(
+        &pipeline_fingerprint(&pipeline_specs(true)),
+        &vulkan_drivers(),
+        std::env::var_os("MESA_SHADER_CACHE_DIR").as_deref(),
+    )
+}
+
+/// Where the marker for `fingerprint` lives, or would.
+fn marker_path(fingerprint: &str) -> Option<std::path::PathBuf> {
+    marker_path_in(&marker_dir()?, fingerprint)
+}
+
+/// `None` unless `fingerprint` has exactly [`marker_name`]'s form, 32 lowercase
+/// hex digits, so the result is always a direct child of `dir`.
+fn marker_path_in(dir: &std::path::Path, fingerprint: &str) -> Option<std::path::PathBuf> {
+    let valid = fingerprint.len() == 32
+        && fingerprint
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    valid.then(|| dir.join(fingerprint))
+}
+
+/// Create the empty marker. An existing file is left as it is, never truncated.
+fn write_marker(marker: &std::path::Path) {
+    if let Some(dir) = marker.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(marker);
 }
 
 fn marker_dir() -> Option<std::path::PathBuf> {
@@ -680,7 +720,10 @@ fn warm(forced: bool) -> serde_json::Value {
     if !forced && (info.vendor != INTEL || info.driver != ANV) {
         return skipped("not Intel ANV");
     }
-    let marker = std::env::var_os(MARKER_ENV).map(std::path::PathBuf::from);
+    // Without a valid fingerprint the pipelines still compile, unmarked.
+    let marker = std::env::var(FINGERPRINT_ENV)
+        .ok()
+        .and_then(|fingerprint| marker_path(&fingerprint));
     let built = match build(adapter) {
         Ok(built) => built,
         Err(error) => return serde_json::json!({ "outcome": "failed", "error": error }),
@@ -688,12 +731,7 @@ fn warm(forced: bool) -> serde_json::Value {
     // Every pipeline compiled and the device is gone. Markers of other
     // drivers or cache directories stay: another instance may use them.
     if let Some(marker) = marker {
-        if marker
-            .parent()
-            .is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
-        {
-            let _ = std::fs::write(&marker, b"");
-        }
+        write_marker(&marker);
     }
     serde_json::json!({
         "outcome": "built",
@@ -1906,7 +1944,7 @@ mod tests {
     #[test]
     fn only_default_warmup_filters_unrelated_drivers() {
         let filter = |setting: &str| {
-            let command = helper_command(|key| (key == setting).then(|| "1".into()), None);
+            let command = helper_command(|key| (key == setting).then(|| "1".into()), "");
             command
                 .get_envs()
                 .find(|(key, _)| *key == "VK_LOADER_DRIVERS_DISABLE")
@@ -2072,19 +2110,82 @@ mod tests {
         assert_eq!(details, skipped("prepared too late"));
     }
 
-    /// The helper writes the marker the parent looked for, never one inherited
-    /// from the user's environment.
+    /// The helper gets the fingerprint the parent looked for, as a bare name
+    /// it accepts, never one inherited from the user's environment.
     #[test]
-    fn helper_gets_the_parents_marker() {
-        let marker = |path: Option<&std::path::Path>| {
-            helper_command(|_| None, path)
-                .get_envs()
-                .find(|(key, _)| *key == MARKER_ENV)
-                .map(|(_, value)| value.map(std::ffi::OsStr::to_owned))
-        };
-        let path = std::path::Path::new("/cache/okilum/gpu-pipelines/ab");
-        assert_eq!(marker(Some(path)), Some(Some(path.into())));
-        assert_eq!(marker(None), Some(None));
+    fn helper_gets_the_parents_fingerprint() {
+        let fingerprint = marker_name("pipelines", "drivers", None);
+        let command = helper_command(|_| None, &fingerprint);
+        let (_, passed) = command
+            .get_envs()
+            .find(|(key, _)| *key == FINGERPRINT_ENV)
+            .unwrap();
+        assert_eq!(passed, Some(std::ffi::OsStr::new(&fingerprint)));
+        let dir = std::path::Path::new("/cache/okilum/gpu-pipelines");
+        assert_eq!(
+            marker_path_in(dir, &fingerprint),
+            Some(dir.join(&fingerprint))
+        );
+    }
+
+    #[test]
+    fn marker_path_accepts_only_fingerprints() {
+        let dir = std::path::Path::new("/cache/okilum/gpu-pipelines");
+        let valid = "0123456789abcdef0123456789abcdef";
+        assert_eq!(marker_path_in(dir, valid), Some(dir.join(valid)));
+        for invalid in [
+            "",
+            // Wrong length.
+            "0123456789abcdef0123456789abcde",
+            "0123456789abcdef0123456789abcdef0",
+            // Uppercase and non-hex, 32 bytes each.
+            "0123456789ABCDEF0123456789ABCDEF",
+            "0123456789abcdef0123456789abcdeg",
+            "0123456789abcdef0123456789abcde\n",
+            "0123456789abcdef0123456789abcd\u{e9}",
+            // Paths, the first three 32 bytes long.
+            "../../../../../../../home/u/note",
+            "/home/user/documents/important.m",
+            "0123456789abcdef/../../../../abc",
+            "../note.md",
+            "/etc/passwd",
+        ] {
+            assert_eq!(marker_path_in(dir, invalid), None, "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn writing_the_marker_never_truncates() {
+        let cache = tempfile::tempdir().unwrap();
+        let marker = cache.path().join("okilum/gpu-pipelines/marker");
+        write_marker(&marker);
+        assert_eq!(std::fs::read(&marker).unwrap(), b"");
+        std::fs::write(&marker, b"kept").unwrap();
+        write_marker(&marker);
+        assert_eq!(std::fs::read(&marker).unwrap(), b"kept");
+    }
+
+    /// No worker thread (thread limit, memory): startup neither panics nor
+    /// waits, and the failure is logged.
+    #[test]
+    fn worker_thread_failure_releases_wait_immediately() {
+        let _session = SuperviseSession::start();
+        let (trace, logged) = recorded();
+        // No address space holds this stack, so the OS refuses the thread.
+        let worker = std::thread::Builder::new().stack_size(1 << (usize::BITS - 2));
+        let started = Instant::now();
+        let pending = supervise_on(
+            worker,
+            || panic!("prepared without a worker thread"),
+            trace,
+            Duration::ZERO,
+        );
+        assert_eq!(finish(pending, Duration::from_secs(5)), "failed");
+        assert!(started.elapsed() < Duration::from_millis(500));
+        let (event, details) = logged.try_recv().unwrap();
+        assert_eq!(event, "gpu_pipeline_warmup");
+        assert_eq!(details["outcome"], "failed");
+        assert!(details["error"].is_string());
     }
 
     /// A helper whose `exec` finishes after the first-window limit is killed.
