@@ -31,21 +31,22 @@ steps:
   - id: press-on-footer
     click_word: {word: section}
     wait: 0.7
-    text: Next section
+    # The pointer now covers the pressed word.
+    text: Quick open
   - id: ctrl-press-on-footer
-    click_word: {word: section, hold: ctrl}
+    click_word: {word: Close, hold: ctrl}
     wait: 0.7
-    text: Next section
+    text: Quick open
   - id: close-panel
     keys: [Escape]
     wait: 0.7
     text: Harbor log
-    text_absent: Next section
+    text_absent: Quick open
   # The caret is still at the start: the word lands before the first line.
   - id: type-at-the-caret
     type: 'Quartz '
     text: Quartz Harbor log
-  # Control: without the panel the pixel pressed twice above moves the caret,
+  # Control: without the panel the pixel pressed last moves the caret,
   # so the next word does not follow the first one.
   - id: same-pixel-without-the-panel
     click_at_pointer: true
