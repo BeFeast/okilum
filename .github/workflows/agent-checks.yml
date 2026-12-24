@@ -287,6 +287,10 @@ jobs:
         run: |
           df -h .
           bash scripts/ci/pool-phase.sh --overall
+      # CONTROL BRANCH ONLY, never merge: fails after a full passing receipt.
+      - name: Control failure after the receipt
+        if: matrix.part == 'release'
+        run: exit 1
   # The required result. always(): GitHub counts a skipped required check as
   # satisfied, so it also runs, and fails, after a cancellation. It passes only
   # when the parts' job result is `success` and every part delivered a full
