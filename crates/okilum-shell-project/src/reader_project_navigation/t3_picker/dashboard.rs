@@ -24,6 +24,8 @@ mod ideas;
 mod life_today;
 #[cfg(test)]
 mod project_loading_tests;
+#[cfg(test)]
+mod read_state_tests;
 mod replies;
 pub(super) mod template;
 #[cfg(test)]
