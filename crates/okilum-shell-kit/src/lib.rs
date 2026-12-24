@@ -105,6 +105,8 @@ pub mod settings_row;
 pub mod settings_search;
 pub mod spellcheck_service;
 pub mod spelling_settings;
+// #4232: one notice for every state file a full or read-only disk refuses.
+pub mod storage_failure;
 pub mod theme_picker_card;
 pub mod ui_zoom;
 pub mod ui_zoom_diagnostics;

@@ -41,10 +41,8 @@ pub fn write_modes(directory: &Path, windows: &[Window], modes: &[bool]) -> anyh
             .collect(),
     };
     let temporary = directory.join(format!("{FILE}.{}.tmp", uuid::Uuid::new_v4()));
-    std::fs::write(&temporary, serde_json::to_vec_pretty(&saved)?)?;
-    std::fs::rename(&temporary, directory.join(FILE)).inspect_err(|_| {
-        let _ = std::fs::remove_file(&temporary);
-    })?;
+    let bytes = serde_json::to_vec_pretty(&saved)?;
+    crate::storage_failure::replace_file("windows", &temporary, &directory.join(FILE), &bytes)?;
     Ok(())
 }
 

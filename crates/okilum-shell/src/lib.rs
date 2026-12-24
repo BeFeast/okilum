@@ -394,13 +394,13 @@ fn save_appearance(vault: Option<&Path>, cx: &App) {
                 .ok_or_else(|| std::io::Error::other("missing settings directory"))?;
             std::fs::create_dir_all(parent)?;
             let temporary = parent.join(format!(".appearance-{}.json", uuid::Uuid::new_v4()));
-            std::fs::write(
+            let json = appearance_settings_json(value, brand::theme_id(cx)).to_string();
+            okilum_shell_kit::storage_failure::replace_file(
+                "appearance",
                 &temporary,
-                appearance_settings_json(value, brand::theme_id(cx)).to_string(),
-            )?;
-            std::fs::rename(&temporary, &path).inspect_err(|_| {
-                let _ = std::fs::remove_file(&temporary);
-            })
+                &path,
+                json.as_bytes(),
+            )
         })();
         if let Err(error) = saved {
             diagnostic_error!("Could not save appearance: {error}");
@@ -994,6 +994,7 @@ pub fn run() {
     }
     if let Err(error) = linux_sprint::initialize() {
         diagnostic_error!("Linux Sprint isolation: {error:#}");
+        okilum_shell_platform::startup_failure::show(&error);
         std::process::exit(1);
     }
     #[cfg(target_os = "linux")]
@@ -1173,6 +1174,7 @@ pub fn run() {
             Ok(reader_instance::Instance::Primary(lock, requests)) => (Some(lock), Some(requests)),
             Err(error) => {
                 diagnostic_error!("Cannot start Reader: {error:#}");
+                okilum_shell_platform::startup_failure::show(&error);
                 std::process::exit(1);
             }
         }
@@ -1383,6 +1385,7 @@ pub fn run() {
         // Before the toolkit's deferred font probes run (#3797).
         brand::name_fonts(cx);
         reader_toast::init(cx);
+        okilum_shell_platform::startup_failure::install_unsaved_notice(cx);
         okilum_shell_platform::shortcut_toast::install(reader_shortcuts::action_label, cx);
         okilum_shell_platform::hooks::install(
             env!("OKILUM_RELEASE_VERSION"),

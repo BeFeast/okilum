@@ -1,0 +1,335 @@
+//! What the user sees when Okilum cannot write its own files (#4232): one
+//! notice in an app that opened, or a window with the reason when a safety
+//! check (the instance lock, Sprint isolation) refused the start.
+use gpui::*;
+use gpui_component::{
+    button::Button, notification::Notification, v_flex, ActiveTheme as _, Root, Theme, TitleBar,
+    WindowExt as _,
+};
+use okilum_shell_kit::{
+    brand,
+    storage_failure::{self, Reason},
+};
+use std::time::Duration;
+
+/// Show each outage of Okilum's own storage once, in the front window, whenever
+/// it begins. It stays until the user closes it. Nothing is polled before that.
+pub fn install_unsaved_notice(cx: &mut App) {
+    let (send, failed) = async_channel::bounded(1);
+    storage_failure::listen(move |reason| {
+        let _ = send.try_send(reason);
+    });
+    cx.spawn(async move |cx| {
+        while let Ok(reason) = failed.recv().await {
+            // The endpoint and markers fail before any window exists.
+            while !cx.update(|cx| show_unsaved_notice(reason, cx)) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+            }
+        }
+    })
+    .detach();
+}
+
+/// A repeated notice replaces the one still open instead of stacking.
+struct Unsaved;
+
+fn show_unsaved_notice(reason: Reason, cx: &mut App) -> bool {
+    let windows = cx.active_window().into_iter().chain(cx.windows());
+    let Some(window) = windows.into_iter().find_map(|w| w.downcast::<Root>()) else {
+        return false;
+    };
+    window
+        .update(cx, |_, window, cx| {
+            // The root is on loan here, and the toast is pushed into it.
+            window.defer(cx, move |window, cx| {
+                let notice = Notification::new()
+                    .id::<Unsaved>()
+                    .message(reason.message())
+                    .placement(Anchor::BottomRight)
+                    .py_2()
+                    .autohide(false);
+                window.push_notification(notice, cx);
+            });
+        })
+        .is_ok()
+}
+
+fn refusal(error: &anyhow::Error) -> &'static str {
+    match storage_failure::reason(error) {
+        Some(Reason::Full) => {
+            "The disk is full. Okilum could not prepare its data folder, so it did not open. \
+             Free up some space, then start Okilum again."
+        }
+        _ => {
+            "Okilum could not open its data folder safely, so it did not start. If Okilum is \
+             already running, switch to its window. Otherwise check the folder’s disk and \
+             permissions, then start it again."
+        }
+    }
+}
+
+/// Run a minimal app with only this window, until it is closed. The caller
+/// holds no instance lock, so nothing here may read or write Okilum's state.
+pub fn show(error: &anyhow::Error) {
+    let view = Refused {
+        message: refusal(error),
+        details: format!("{error:#}"),
+    };
+    crate::platform::text_platform::application()
+        .with_assets(brand::Assets)
+        .run(move |cx| {
+            gpui_component::init(cx);
+            if let Err(error) = brand::load_fonts(cx) {
+                diagnostic_error!("Embedded typography unavailable: {error}");
+            }
+            Theme::sync_system_appearance(None, cx);
+            brand::apply_theme(cx);
+            let opened = open(view, cx);
+            cx.spawn(async move |cx| {
+                let opened = opened.await;
+                cx.update(|cx| match opened {
+                    Ok(_) => cx.activate(true),
+                    Err(error) => {
+                        diagnostic_error!("Cannot show why Okilum did not start: {error:#}");
+                        cx.quit();
+                    }
+                });
+            })
+            .detach();
+        });
+}
+
+fn open(view: Refused, cx: &mut App) -> Task<Result<WindowHandle<Root>>> {
+    cx.on_window_closed(|cx, _| {
+        if cx.windows().is_empty() {
+            cx.quit();
+        }
+    })
+    .detach();
+    let bounds = Bounds::centered(None, size(px(520.), px(260.)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        app_id: Some("okilum".into()),
+        ..TitleBar::window_options()
+    };
+    cx.open_window(options, move |window, cx| {
+        window.set_window_title("Okilum could not start");
+        let view = cx.new(|_| view);
+        cx.new(|cx| Root::new(view, window, cx))
+    })
+}
+
+struct Refused {
+    message: &'static str,
+    details: String,
+}
+
+impl Render for Refused {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .p_4()
+            .gap_3()
+            .child(TitleBar::new().child("Okilum could not start"))
+            .child(self.message)
+            .child(
+                div()
+                    .debug_selector(|| "startup-failure-details".into())
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(self.details.clone()),
+            )
+            .child(
+                Button::new("startup-failure-quit")
+                    .label("Quit")
+                    .on_click(|_, _, cx| cx.quit()),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+
+    #[gpui::test]
+    fn a_refused_start_opens_a_window_with_the_reason(cx: &mut TestAppContext) {
+        let error = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::StorageFull));
+        assert!(refusal(&error).starts_with("The disk is full."));
+        let view = Refused {
+            message: refusal(&error),
+            details: format!("{error:#}"),
+        };
+        let opened = cx.update(|cx| {
+            gpui_component::init(cx);
+            open(view, cx)
+        });
+        cx.run_until_parked();
+        let window = cx.update(|cx| cx.windows()[0]);
+        drop(opened);
+        let mut visual = VisualTestContext::from_window(window, cx);
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("startup-failure-details").is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn a_full_disk_starts_with_one_notice_keeps_state_and_saves_again(cx: &mut TestAppContext) {
+        use crate::full_disk::{in_child, snapshot, FullDisk};
+        use crate::launch_marker::Prepared;
+        use crate::reader_instance::{connect_reserved, Instance, LaunchIntent};
+        use okilum_shell_kit::reader_history::ReadingHistory;
+        use okilum_shell_kit::reader_open_windows::{load_recorded_windows, write_modes};
+        use okilum_shell_kit::reader_sidebar;
+        use okilum_shell_kit::reader_ui_state as ui;
+
+        if !in_child(
+            "startup_failure::tests::a_full_disk_starts_with_one_notice_keeps_state_and_saves_again",
+        ) {
+            return;
+        }
+        let intent = || LaunchIntent {
+            vault: None,
+            open_path: None,
+            note: None,
+            index_dir: None,
+            query: None,
+            use_html: false,
+            copy_source: false,
+            jump: false,
+            link: None,
+            single_file: false,
+            new_draft: false,
+        };
+        // State of an earlier, finished session.
+        let fixture = crate::full_disk::directory();
+        let state = fixture.path().join("state");
+        let vault = fixture.path().join("vault");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir(&vault).unwrap();
+        std::fs::write(vault.join("note.md"), "# Note\n").unwrap();
+        std::fs::write(state.join("reader-instance.json"), "{\"earlier\":1}").unwrap();
+        std::fs::write(
+            state.join("reader-ui.json"),
+            serde_json::json!({ "version": 1, "toolbar_labels": true }).to_string(),
+        )
+        .unwrap();
+        let windows = [(vault.clone(), Some("note.md".to_owned()))];
+        write_modes(&state, &windows, &[false]).unwrap();
+        ReadingHistory::record_usable_document(&state, &vault, "note.md").unwrap();
+        let sidebar_path = reader_sidebar::State::path(&state, &vault);
+        let mut sidebar = reader_sidebar::State::default();
+        sidebar.record_open("note.md", 1);
+        sidebar.save(&sidebar_path).unwrap();
+        for run in Prepared::begin(&state, None).runs {
+            run.clean().unwrap();
+        }
+        // Lock files exist after any earlier session.
+        drop(crate::reader_instance::open_lock(&state).unwrap());
+        // The endpoint of an earlier owner is no user state: it is withdrawn.
+        let endpoint = state.join("reader-instance.json");
+        let saved = || {
+            let mut files = snapshot(fixture.path());
+            files.remove(&endpoint);
+            files
+        };
+        let before = saved();
+        assert!(before.len() >= 5, "{:?}", before.keys());
+
+        let disk = FullDisk::fill();
+        let Ok(Instance::Primary(_lock, requests)) =
+            connect_reserved(state.clone(), intent(), None)
+        else {
+            panic!("a full disk stopped the start");
+        };
+        let markers = Prepared::begin(&state, None);
+        assert!(!markers.recovering, "a full disk is not a crash");
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            install_unsaved_notice(cx);
+            ui::install(&state, cx);
+            assert!(ui::toolbar_labels(cx), "saved settings are read");
+        });
+        let window = cx.add_window(|window, cx| {
+            let view = cx.new(|_| Refused {
+                message: "",
+                details: String::new(),
+            });
+            Root::new(view, window, cx)
+        });
+        let save_everything = |cx: &mut TestAppContext, sidebar: &mut reader_sidebar::State| {
+            cx.update(|cx| {
+                ui::set_shortcut_toast(true, cx);
+                ui::flush(cx);
+            });
+            sidebar.record_open("other.md", 2);
+            [
+                write_modes(&state, &[], &[]).is_ok(),
+                sidebar.save(&sidebar_path).is_ok(),
+                ReadingHistory::record_usable_document(&state, &vault, "other.md").is_ok(),
+            ]
+        };
+        for _ in 0..3 {
+            assert_eq!(save_everything(cx, &mut sidebar), [false; 3]);
+            cx.executor().advance_clock(Duration::from_secs(10));
+            cx.run_until_parked();
+        }
+        let notices = window
+            .update(cx, |_, window, cx| window.notifications(cx).len())
+            .unwrap();
+        assert_eq!(notices, 1, "one lasting notice for every refused file");
+        assert_eq!(
+            saved(),
+            before,
+            "saved files changed or partial files were left behind"
+        );
+
+        disk.free();
+        assert_eq!(save_everything(cx, &mut sidebar), [true; 3]);
+        cx.update(|cx| assert!(ui::flush_is_current(cx)));
+        assert!(load_recorded_windows(&state).is_empty());
+        let ui: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(state.join("reader-ui.json")).unwrap()).unwrap();
+        assert_eq!(ui["toolbar_labels"], true, "earlier settings are kept");
+        assert_eq!(ui["shortcut_toast"], true, "new settings are saved");
+        // The endpoint follows on its own, so later launches reach this one.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !endpoint.exists() {
+            assert!(std::time::Instant::now() < deadline, "endpoint not retried");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(matches!(
+            connect_reserved(state.clone(), intent(), None).unwrap(),
+            Instance::Forwarded
+        ));
+        requests.try_recv().unwrap();
+
+        // Dismissed, recovered, and full once more: that is news again.
+        let shown = |cx: &mut TestAppContext| {
+            cx.executor().advance_clock(Duration::from_secs(10));
+            cx.run_until_parked();
+            window
+                .update(cx, |_, window, cx| window.notifications(cx).len())
+                .unwrap()
+        };
+        window
+            .update(cx, |_, window, cx| crate::reader_toast::dismiss(window, cx))
+            .unwrap();
+        assert_eq!(shown(cx), 0, "control: dismissed");
+        let disk = FullDisk::fill();
+        for _ in 0..2 {
+            assert!(sidebar.save(&sidebar_path).is_err());
+            assert_eq!(shown(cx), 1, "the later outage is shown");
+        }
+        disk.free();
+    }
+
+    #[test]
+    fn a_lock_that_cannot_be_created_still_refuses_the_start() {
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        std::fs::write(&state, b"not a folder").unwrap();
+        assert!(crate::reader_instance::open_lock(&state).is_err());
+    }
+}
