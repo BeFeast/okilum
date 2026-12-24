@@ -175,7 +175,8 @@ pub(super) fn render(
     let Some(content) = cached.content.clone() else {
         if home {
             // The note stands in for the moment; a landing waits for the page.
-            reader.pane.query_navigation.pending.set(true);
+            let navigation = &reader.pane.query_navigation;
+            navigation.stands_in(&reader.pane.content, cx);
             return None;
         }
         return Some(loading(reader, cx));

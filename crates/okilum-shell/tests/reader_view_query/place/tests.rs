@@ -1,7 +1,7 @@
 //! Back, Forward and a relaunch return to the place on a topic page (#4192).
 use ::core::prelude::v1::test;
 use gpui::*;
-use okilum_shell::reader_open_fixture::reader_ui_state::{flush, install, layout};
+use okilum_shell::reader_open_fixture::reader_ui_state::{flush, install, layout, Position};
 use okilum_shell::reader_open_fixture::{test_init, OpenReader, Opts};
 use std::{path::Path, time::Duration};
 
@@ -157,4 +157,178 @@ fn a_relaunch_returns_to_the_place_on_a_topic_page(cx: &mut TestAppContext) {
             top(&reader, visual) == Some(place)
         });
     }
+}
+
+/// In the last paragraph: Find cannot bring this match to the top of the note,
+/// so the page waits for as long as Find is open.
+const LAST: &str = "Paragraph 79 of";
+
+/// Leave the topic page at `PLACES[1]` and go Back, with Find open on `term`.
+/// Returns as soon as the note stands in for the page.
+fn go_back<'a>(
+    temp: &Path,
+    term: Option<&str>,
+    cx: &'a mut TestAppContext,
+) -> (OpenReader, &'a mut VisualTestContext) {
+    vault(&temp.join("vault"));
+    cx.executor().allow_parking();
+    cx.update(test_init);
+    let (reader, visual) = open(temp, Some(TOPIC), "index", cx);
+    wait("the page", visual, |visual| top(&reader, visual).is_some());
+    scroll(&reader, PLACES[1].0, visual);
+    reader.update_visual(visual, |reader| reader.open_note(OTHER));
+    wait("the other note", visual, |visual| {
+        reader.read_with(visual, |reader, _| {
+            reader.current_rel() == OTHER && reader.topic_page().is_none()
+        })
+    });
+    if let Some(term) = term {
+        reader.update_visual(visual, |reader| reader.find_in_note(term));
+        visual.run_until_parked();
+    }
+    reader.update_visual(visual, |reader| reader.navigate_history(-1));
+    let stands_in = |visual: &mut VisualTestContext| {
+        reader.read_with(visual, |reader, cx| {
+            let note = reader.written_note();
+            let laid_out = note.read(cx).list_state().max_offset_for_scrollbar().y > px(0.);
+            reader.current_rel() == TOPIC && reader.note_stands_in() && laid_out
+        })
+    };
+    for _ in 0..100_000 {
+        if stands_in(visual) {
+            return (reader, visual);
+        }
+        if !visual.executor().tick() {
+            visual.executor().advance_clock(Duration::from_millis(1));
+        }
+    }
+    panic!("the note never stood in for its page");
+}
+
+/// Turn the wheel over the note that stands in; returns its new place.
+fn wheel(reader: &OpenReader, delta: f32, visual: &mut VisualTestContext) -> Position {
+    let note = reader.read_with(visual, |reader, _| reader.written_note());
+    let at = |visual: &VisualTestContext| {
+        note.read_with(visual, |note, _| note.list_state().logical_scroll_top())
+    };
+    let before = Position::from(at(visual));
+    let body = visual.debug_bounds("reader-document").unwrap();
+    visual.simulate_event(ScrollEvent {
+        position: point(body.center().x, body.top() + px(300.)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+        ..Default::default()
+    });
+    let place = Position::from(at(visual));
+    assert_ne!(place, before, "control: the note scrolled");
+    place
+}
+
+/// The place on the page once it is shown and no landing is left.
+fn settled(reader: &OpenReader, visual: &mut VisualTestContext) -> Position {
+    wait("the page", visual, |visual| {
+        let landing = reader.read_with(visual, |reader, _| reader.pending_landing());
+        top(reader, visual).is_some() && !landing
+    });
+    visual.executor().advance_clock(Duration::from_millis(500));
+    visual.run_until_parked();
+    reader.read_with(visual, |reader, _| reader.reading_place())
+}
+
+/// The page still waits for Find after a while.
+fn held(reader: &OpenReader, visual: &mut VisualTestContext) {
+    for _ in 0..20 {
+        visual.executor().advance_clock(Duration::from_millis(60));
+        visual.run_until_parked();
+    }
+    reader.read_with(visual, |reader, _| {
+        assert!(reader.note_stands_in(), "control: Find holds the page");
+    });
+}
+
+/// Another version of the note, read while it stands in for its page.
+fn refresh(temp: &Path, reader: &OpenReader, visual: &mut VisualTestContext) {
+    let path = temp.join("vault").join(TOPIC);
+    let text = std::fs::read_to_string(&path).unwrap() + "One more line.\n";
+    std::fs::write(path, text).unwrap();
+    let old = reader.read_with(visual, |reader, _| reader.written_note());
+    reader.update_visual(visual, |reader| reader.refresh_note());
+    wait("the refreshed note", visual, |visual| {
+        reader.read_with(visual, |reader, cx| {
+            let note = reader.written_note();
+            let text = note.read(cx).rendered_text();
+            note != old && text.as_str().contains("One more line.")
+        })
+    });
+}
+
+#[gpui::test]
+fn scrolling_before_the_page_is_ready_gives_up_the_place_of_back(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    let (reader, visual) = go_back(temp.path(), None, cx);
+    let place = wheel(&reader, -300., visual);
+    assert_eq!(settled(&reader, visual), place);
+}
+
+#[gpui::test]
+fn closing_find_after_scrolling_keeps_the_place_being_read(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    let (reader, visual) = go_back(temp.path(), Some(LAST), cx);
+    // Paragraphs are further apart in the note than on the page, so a place in
+    // the gap has no equal there. The second turn stops inside the text.
+    wheel(&reader, 900., visual);
+    let place = wheel(&reader, -12., visual);
+    held(&reader, visual);
+    reader.update_visual(visual, |reader| reader.close_note_find());
+    assert_eq!(settled(&reader, visual), place);
+}
+
+#[gpui::test]
+fn a_find_step_gives_up_the_place_of_back(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    // Matches paragraphs 7 and 70 to 79; the step goes back to the last one.
+    let (reader, visual) = go_back(temp.path(), Some("Paragraph 7"), cx);
+    reader.update_visual(visual, |reader| reader.step_note_find(-1));
+    held(&reader, visual);
+    let note = reader.read_with(visual, |reader, _| reader.written_note());
+    let place = note.read_with(visual, |note, _| {
+        assert_eq!(note.search_status(), (10, 11));
+        Position::from(note.list_state().logical_scroll_top())
+    });
+    reader.update_visual(visual, |reader| reader.close_note_find());
+    assert_eq!(settled(&reader, visual), place);
+}
+
+/// Find scrolls the note to its match by itself: that is not the user.
+#[gpui::test]
+fn find_alone_does_not_give_up_the_place_of_back(cx: &mut TestAppContext) {
+    for refreshed in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let (reader, visual) = go_back(temp.path(), Some(LAST), cx);
+        held(&reader, visual);
+        if refreshed {
+            refresh(temp.path(), &reader, visual);
+            held(&reader, visual);
+        }
+        let note = reader.read_with(visual, |reader, _| reader.written_note());
+        note.read_with(visual, |note, _| {
+            assert!(
+                note.list_state().logical_scroll_top().item_ix > 40,
+                "control"
+            );
+        });
+        reader.update_visual(visual, |reader| reader.close_note_find());
+        settled(&reader, visual);
+        assert_eq!(top(&reader, visual), Some(PLACES[1].0), "{refreshed}");
+    }
+}
+
+#[gpui::test]
+fn a_refresh_keeps_the_place_scrolled_to_before_the_page_is_ready(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    let (reader, visual) = go_back(temp.path(), Some(LAST), cx);
+    let place = wheel(&reader, 900., visual);
+    refresh(temp.path(), &reader, visual);
+    held(&reader, visual);
+    reader.update_visual(visual, |reader| reader.close_note_find());
+    assert_eq!(settled(&reader, visual), place);
 }

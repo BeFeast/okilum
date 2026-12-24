@@ -2320,11 +2320,16 @@ impl Reader {
     }
 
     /// A hidden document's list may have been reset by a derived replacement.
-    /// Its stored place, or a still-pending landing, remains authoritative.
+    /// Its stored place, or a still-pending landing that the user has not
+    /// scrolled away from, remains authoritative.
     pub(super) fn retained_document_position(&self, cx: &App) -> reader_ui_state::Position {
         self.pane
             .navigation
             .pending_landing
+            .filter(|_| {
+                let navigation = &self.pane.query_navigation;
+                !navigation.scrolled(&self.pane.content, cx)
+            })
             .or_else(|| {
                 self.project_navigation
                     .dashboard_visible

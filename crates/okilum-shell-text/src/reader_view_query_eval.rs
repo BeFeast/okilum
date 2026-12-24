@@ -13,6 +13,7 @@ use okilum_core::vault::Vault;
 use okilum_core::view;
 use okilum_shell_kit::reader_ui_state::{GeneratedPlace, Position};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::reader_view_query_index::Index;
@@ -26,6 +27,8 @@ pub struct Navigation {
     /// The page of this document while something else is drawn in its place.
     pub hidden: std::cell::RefCell<Option<Content>>,
     wish: std::cell::Cell<Option<Wish>>,
+    /// Where the last frame left the note that stands in for its page.
+    stand_in: Rc<std::cell::Cell<Option<Seen>>>,
 }
 
 /// A place that was asked for before the vault's index was ready. The page did
@@ -34,11 +37,24 @@ pub struct Navigation {
 #[derive(Clone, Copy)]
 struct Wish {
     place: Position,
+    seen: Seen,
+}
+
+/// The place that a view was at.
+#[derive(Clone, Copy)]
+struct Seen {
     view: EntityId,
     top: ListOffset,
 }
 
-impl Wish {
+impl Seen {
+    fn now(text: &Entity<TextViewState>, cx: &App) -> Self {
+        Self {
+            view: text.entity_id(),
+            top: text.read(cx).list_state().logical_scroll_top(),
+        }
+    }
+
     /// Nothing but the layout moved the view: it pulls a list back that would
     /// end above the bottom of the window.
     fn waits(&self, text: &Entity<TextViewState>, cx: &App) -> bool {
@@ -102,7 +118,7 @@ impl Navigation {
     ) -> Option<Wish> {
         self.wish
             .get()
-            .filter(|wish| page.is_none_or(|page| !page.indexed) && wish.waits(shown, cx))
+            .filter(|wish| page.is_none_or(|page| !page.indexed) && wish.seen.waits(shown, cx))
     }
 
     /// The place asked for in `shown`, if the next version should go there.
@@ -119,9 +135,38 @@ impl Navigation {
     pub fn landed(&self, place: Position, text: &Entity<TextViewState>, cx: &App) {
         self.wish.set(Some(Wish {
             place,
-            view: text.entity_id(),
-            top: text.read(cx).list_state().logical_scroll_top(),
+            seen: Seen::now(text, cx),
         }));
+    }
+
+    /// This frame draws `note` in place of its page, which is not ready.
+    ///
+    /// The place is taken once the frame is drawn. A frame moves the note by
+    /// itself (the layout, a search that goes to its match), so only what moves
+    /// it between two frames is the user.
+    pub fn stands_in(&self, note: &Entity<TextViewState>, cx: &mut App) {
+        self.pending.set(true);
+        if !self.scrolled(note, cx) {
+            let (stand_in, note) = (self.stand_in.clone(), note.clone());
+            cx.defer(move |cx| stand_in.set(Some(Seen::now(&note, cx))));
+        }
+    }
+
+    /// Whether the user scrolled `note` while it stood in for its page. It
+    /// stays so until [`Self::forget_stand_in`].
+    pub fn scrolled(&self, note: &Entity<TextViewState>, cx: &App) -> bool {
+        self.stand_in
+            .get()
+            .is_some_and(|seen| seen.view == note.entity_id() && !seen.waits(note, cx))
+    }
+
+    /// Whether a note is on screen in place of its page.
+    pub fn note_shown(&self) -> bool {
+        self.pending.get() && self.stand_in.get().is_some()
+    }
+
+    pub fn forget_stand_in(&self) {
+        self.stand_in.take();
     }
 }
 
