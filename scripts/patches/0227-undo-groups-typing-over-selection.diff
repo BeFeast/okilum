@@ -1,0 +1,357 @@
+diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
+index 36861de..96c6bac 100644
+--- a/crates/base/src/input/base/state.rs
++++ b/crates/base/src/input/base/state.rs
+@@ -1938,7 +1938,12 @@ impl<M: InputModeKind> InputBaseState<M> {
+         cx: &mut Context<Self>,
+     ) {
+         if group_typing {
+-            if !range.is_empty() {
++            // An IME that rewrites the character just typed continues it.
++            let old_text = self.text.slice(range.clone()).to_string();
++            let selection = *self.active_selection();
++            if !range.is_empty()
++                && !self.rewrites_typed_char(selection, &range, &old_text, replacement)
++            {
+                 self.undo_manager.break_transaction_coalescing();
+             }
+             self.undo_manager.set_pending_intent(EditIntent::Typing);
+@@ -1958,6 +1963,26 @@ impl<M: InputModeKind> InputBaseState<M> {
+         }
+     }
+ 
++    /// Replaces a UTF-8 byte range by composed text of an IME whose marked
++    /// range the host keeps. With `continues`, the range is the text this
++    /// composition wrote last, and the whole composition is one undo step.
++    pub fn replace_composed_text(
++        &mut self,
++        range: std::ops::Range<usize>,
++        text: &str,
++        continues: bool,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        if continues {
++            self.undo_manager.begin_composed_rewrite();
++        }
++        self.replace_text_grouped(range, text, false, window, cx);
++        if continues {
++            self.undo_manager.end_composed_rewrite();
++        }
++    }
++
+     /// True while a completion menu is open or an inline completion is
+     /// shown: Enter and Tab belong to it, not to editing (#1635).
+     pub fn completion_active(&self, cx: &App) -> bool {
+@@ -4765,11 +4790,12 @@ impl<M: InputModeKind> InputBaseState<M> {
+     }
+ 
+     /// The intent of a batch the caller did not label: inserting text at
+-    /// collapsed cursors is typing, anything else stands on its own.
++    /// collapsed cursors and typing a character over selections is typing,
++    /// anything else stands on its own.
+     fn typing_intent(&self, edits: &[(Range<usize>, String)], new_text: &str) -> EditIntent {
+         if !new_text.is_empty()
+             && !new_text.contains(['\n', '\r'])
+-            && edits.iter().all(|(range, _)| range.is_empty())
++            && (new_text.chars().count() == 1 || edits.iter().all(|(range, _)| range.is_empty()))
+         {
+             EditIntent::Typing
+         } else {
+@@ -4795,6 +4821,21 @@ impl<M: InputModeKind> InputBaseState<M> {
+         selection
+     }
+ 
++    /// Whether an edit types a character over the selection. The characters
++    /// typed after it belong to the same undo step (Okilum #4259).
++    fn types_over_selection(
++        &self,
++        selection: CursorSelection,
++        range: &Range<usize>,
++        new_text: &str,
++    ) -> bool {
++        !self.silent_replace_text
++            && !selection.is_collapsed()
++            && (selection.start..selection.end) == *range
++            && new_text.chars().count() == 1
++            && !new_text.contains(['\n', '\r'])
++    }
++
+     /// Whether an edit rewrites the character before a collapsed cursor, as the
+     /// macOS Korean IME does on each keystroke instead of marking text.
+     fn rewrites_typed_char(
+@@ -4833,8 +4874,15 @@ impl<M: InputModeKind> InputBaseState<M> {
+         let old_text = text.slice(range.clone()).to_string();
+         let new_range = range.start..range.start + new_text.len();
+ 
++        let open_transaction = self.undo_manager.has_open_transaction();
++        let over_selection = requested_intent.is_none()
++            && self.types_over_selection(selection_before, &range, new_text);
++        if over_selection && !open_transaction {
++            self.undo_manager.break_transaction_coalescing();
++        }
+         let intent = requested_intent.unwrap_or_else(|| {
+-            if range.is_empty()
++            if over_selection
++                || range.is_empty()
+                 && old_text.is_empty()
+                 && !new_text.is_empty()
+                 && !new_text.contains(['\n', '\r'])
+@@ -4850,7 +4898,6 @@ impl<M: InputModeKind> InputBaseState<M> {
+         let selection_after =
+             selection_after.unwrap_or_else(|| (new_range.end..new_range.end).into());
+ 
+-        let open_transaction = self.undo_manager.has_open_transaction();
+         let mut change = Change::new(range, &old_text, new_range, new_text);
+         change.token_delta = token_delta;
+         let recorded = self.undo_manager.record_transaction(change, intent);
+@@ -6914,6 +6961,11 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
+                 // into one undo just like single-cursor typing.
+                 let intent =
+                     requested_intent.unwrap_or_else(|| self.typing_intent(&edits, new_text));
++                if requested_intent.is_none()
++                    && edits.iter().any(|(range, _)| !range.is_empty())
++                {
++                    self.undo_manager.break_transaction_coalescing();
++                }
+                 self.undo_manager.begin_transaction_with(intent);
+                 self.undo_manager.set_pending_intent(intent);
+                 self.replace_text_in_ranges(&edits, window, cx);
+@@ -11607,7 +11659,7 @@ mod tests {
+     }
+ 
+     #[gpui::test]
+-    fn test_undo_manager_selected_replacement_is_atomic(cx: &mut TestAppContext) {
++    fn test_undo_manager_typing_over_a_selection_is_one_group(cx: &mut TestAppContext) {
+         let input_view = InputView::build(cx, |state| state);
+         let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+         let input = input_view.input;
+@@ -11620,16 +11672,149 @@ mod tests {
+                 state.replace_text_in_range(None, "z", window, cx);
+                 assert_eq!(state.value(), "aXzc");
+ 
+-                state.undo(&Undo, window, cx);
+-                assert_eq!(state.value(), "aXc");
+                 state.undo(&Undo, window, cx);
+                 assert_eq!(state.value(), "abc");
++                assert_eq!(state.selected_range(), 1..2);
+                 state.undo(&Undo, window, cx);
+                 assert_eq!(state.value(), "");
++                state.redo(&Redo, window, cx);
++                state.redo(&Redo, window, cx);
++                assert_eq!(state.value(), "aXzc");
++                assert_eq!(state.selected_range(), 3..3);
+             });
+         });
+     }
+ 
++    /// `edit` in an editor with `text`, where `selected` is selected backwards.
++    fn over_selection(
++        text: &str,
++        selected: Range<usize>,
++        interval: Option<Duration>,
++        cx: &mut TestAppContext,
++        edit: impl FnOnce(
++            &mut InputBaseState<TextareaMode>,
++            &mut Window,
++            &mut Context<InputBaseState<TextareaMode>>,
++        ),
++    ) {
++        let input_view = InputView::build_textarea(cx, move |state| match interval {
++            Some(interval) => state.undo_group_interval(interval),
++            None => state,
++        });
++        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
++        cx.update(|window, cx| {
++            input_view.input.update(cx, |state, cx| {
++                state.set_value(text, window, cx);
++                state.set_selected_range_with_direction(selected, true, cx);
++                edit(state, window, cx);
++            });
++        });
++    }
++
++    #[gpui::test]
++    fn test_undo_manager_typing_over_a_multibyte_selection(cx: &mut TestAppContext) {
++        let text = "один\nдва 🧠 три";
++        let selected = text.find("ин").unwrap()..text.find(" три").unwrap();
++        over_selection(text, selected.clone(), None, cx, |state, window, cx| {
++            for typed in ["ж", "é", "🦀"] {
++                state.replace_text_in_range(None, typed, window, cx);
++            }
++            assert_eq!(state.value(), "оджé🦀 три");
++            state.undo(&Undo, window, cx);
++            assert_eq!(state.value(), text);
++            assert_eq!(state.selected_range(), selected);
++            assert!(state.is_selection_reversed());
++            state.redo(&Redo, window, cx);
++            assert_eq!(state.value(), "оджé🦀 три");
++            assert!(state.undo_manager.redo().is_none(), "one step");
++        });
++    }
++
++    #[gpui::test]
++    fn test_undo_manager_a_pause_or_a_move_ends_a_replacement(cx: &mut TestAppContext) {
++        let pause = Some(Duration::ZERO);
++        over_selection("abc", 1..2, pause, cx, |state, window, cx| {
++            state.replace_text_in_range(None, "x", window, cx);
++            state.replace_text_in_range(None, "y", window, cx);
++            state.undo(&Undo, window, cx);
++            assert_eq!(state.value(), "axc");
++            state.undo(&Undo, window, cx);
++            assert_eq!(state.value(), "abc");
++        });
++        over_selection("abc", 1..2, None, cx, |state, window, cx| {
++            state.replace_text_in_range(None, "x", window, cx);
++            state.left(&MoveLeft, window, cx);
++            state.right(&MoveRight, window, cx);
++            state.replace_text_in_range(None, "y", window, cx);
++            state.undo(&Undo, window, cx);
++            assert_eq!(state.value(), "axc");
++            state.undo(&Undo, window, cx);
++            assert_eq!(state.value(), "abc");
++        });
++    }
++
++    #[gpui::test]
++    fn test_undo_manager_ime_rewrites_over_a_selection_are_one_group(cx: &mut TestAppContext) {
++        over_selection("a b c", 2..3, None, cx, |state, window, cx| {
++            state.replace_text_in_range(None, "ㅎ", window, cx);
++            state.replace_text_in_range(Some(2..3), "하", window, cx);
++            state.replace_text_in_range(Some(2..3), "한", window, cx);
++            state.replace_text_in_range(None, "ㄱ", window, cx);
++            state.replace_text_in_range(Some(3..4), "글", window, cx);
++            assert_eq!(state.value(), "a 한글 c");
++            state.undo(&Undo, window, cx);
++            assert_eq!(state.value(), "a b c");
++            assert_eq!(state.selected_range(), 2..3);
++            state.redo(&Redo, window, cx);
++            assert_eq!(state.value(), "a 한글 c");
++        });
++    }
++
++    #[gpui::test]
++    fn test_undo_manager_composed_text_of_a_host_is_one_group(cx: &mut TestAppContext) {
++        over_selection("a b c", 2..3, None, cx, |state, window, cx| {
++            state.replace_composed_text(2..3, "n", false, window, cx);
++            state.replace_composed_text(2..3, "ni", true, window, cx);
++            state.replace_composed_text(2..4, "你", true, window, cx);
++            // A commit of the same text changes nothing.
++            state.replace_composed_text(2..5, "你", true, window, cx);
++            state.replace_text_in_range(None, "x", window, cx);
++            assert_eq!(state.value(), "a 你x c");
++            state.undo(&Undo, window, cx);
++            assert_eq!(state.value(), "a 你 c");
++            state.undo(&Undo, window, cx);
++            assert_eq!(state.value(), "a b c");
++            assert_eq!(state.selected_range(), 2..3);
++            state.redo(&Redo, window, cx);
++            assert_eq!(state.value(), "a 你 c");
++            assert_eq!(state.selected_range(), 5..5);
++
++            // Another composition is another step, a canceled one is none.
++            state.replace_composed_text(5..5, "h", false, window, cx);
++            state.replace_composed_text(5..6, "好", true, window, cx);
++            state.replace_composed_text(8..8, "m", false, window, cx);
++            state.replace_composed_text(8..9, "", true, window, cx);
++            assert_eq!(state.value(), "a 你好 c");
++            state.undo(&Undo, window, cx);
++            assert_eq!(state.value(), "a 你 c");
++        });
++    }
++
++    #[gpui::test]
++    fn test_undo_manager_typing_over_several_selections_is_one_group(cx: &mut TestAppContext) {
++        over_selection("one two one", 0..3, None, cx, |state, window, cx| {
++            state.add_selection(8..11, cx);
++            state.replace_text_in_range(None, "s", window, cx);
++            state.replace_text_in_range(None, "ix", window, cx);
++            assert_eq!(state.value(), "six two six");
++            state.undo(&Undo, window, cx);
++            assert_eq!(state.value(), "one two one");
++            assert_eq!(state.selections.len(), 2);
++            state.redo(&Redo, window, cx);
++            assert_eq!(state.value(), "six two six");
++        });
++    }
++
+     #[gpui::test]
+     fn test_number_input_leading_dot_editable(cx: &mut TestAppContext) {
+         let input_view = InputView::build(cx, |state| {
+diff --git a/crates/base/src/input/base/undo_manager.rs b/crates/base/src/input/base/undo_manager.rs
+index 5db545b..20480ea 100644
+--- a/crates/base/src/input/base/undo_manager.rs
++++ b/crates/base/src/input/base/undo_manager.rs
+@@ -75,6 +75,8 @@ pub(crate) struct UndoManager {
+     pending: Option<PendingTransaction>,
+     pending_intent: Option<EditIntent>,
+     coalescing_boundary: bool,
++    /// The next change rewrites the composed text that the last one wrote.
++    composing: bool,
+     last_changed_at: Option<Instant>,
+     group_interval: Option<Duration>,
+ }
+@@ -90,6 +92,7 @@ impl UndoManager {
+             pending: None,
+             pending_intent: None,
+             coalescing_boundary: false,
++            composing: false,
+             last_changed_at: None,
+             group_interval: None,
+         }
+@@ -110,6 +113,21 @@ impl UndoManager {
+         self.pending_intent = Some(intent);
+     }
+ 
++    /// Until [`Self::end_composed_rewrite`], a change that rewrites exactly the
++    /// text that the last transaction wrote is one step with it.
++    pub(super) fn begin_composed_rewrite(&mut self) {
++        self.composing = true;
++    }
++
++    /// A composition that ended where it started leaves no step.
++    pub(super) fn end_composed_rewrite(&mut self) {
++        self.composing = false;
++        let last = self.undo_transactions.last();
++        if last.is_some_and(|last| is_noop_batch(&last.changes)) {
++            self.undo_transactions.pop();
++        }
++    }
++
+     pub(super) fn record_transaction(&mut self, change: Change, intent: EditIntent) -> bool {
+         if self.is_ignoring() {
+             return false;
+@@ -214,6 +232,20 @@ impl UndoManager {
+             });
+         self.last_changed_at = Some(Instant::now());
+ 
++        if self.composing
++            && let [change] = changes.as_slice()
++            && let Some(previous) = self.undo_transactions.last_mut()
++            && previous.changes.last().is_some_and(|last| {
++                last.new_range.start == change.old_range.start
++                    && last.new_range.end == change.old_range.end
++            })
++        {
++            previous.last_batch_len = 1;
++            previous.recorded_changes += 1;
++            previous.changes.extend(changes);
++            return;
++        }
++
+         if can_coalesce {
+             let previous = self
+                 .undo_transactions
+@@ -474,9 +506,9 @@ fn is_adjacent(intent: EditIntent, previous: &Change, current: &Change) -> bool
+         EditIntent::Typing => {
+             // Typing after a replaced selection continues its group, and an
+             // IME rewrite of the character just typed (macOS Korean) joins
+-            // it: one of the two changes is a plain insertion.
+-            (previous.old_range.is_empty() || current.old_range.is_empty())
+-                && !previous.new_text.contains(['\n', '\r'])
++            // it. Replacing a selection starts a group: `push_history` and
++            // `replace_text_grouped` set a boundary before it.
++            !previous.new_text.contains(['\n', '\r'])
+                 && !current.new_text.contains(['\n', '\r'])
+                 && previous.new_range.start <= current.old_range.start
+                 && previous.new_range.end == current.old_range.end

@@ -745,6 +745,23 @@ impl LivePreviewHost {
         cx.notify();
     }
 
+    /// Text of an input method. What it writes until it commits is one undo
+    /// step: `continues` says that this composition wrote before.
+    fn compose(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        continues: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.input.update(cx, |state, cx| {
+            state.replace_composed_text(range, text, continues, window, cx);
+        });
+        self.scroll_caret_into_view.set(true);
+        cx.notify();
+    }
+
     /// Resolve a drop only while the painted offsets belong to this revision.
     pub fn drop_target(&self, at: Point<Pixels>, cx: &App) -> Option<SourceHit> {
         if self.snapshot.as_ref()?.stamp != self.input.read(cx).source_stamp() {
@@ -1196,6 +1213,7 @@ impl EntityInputHandler for LivePreviewHost {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let composing = self.marked_range.is_some();
         let range = match range_utf16 {
             Some(r) => {
                 let rope = self.input.read(cx).text();
@@ -1206,7 +1224,11 @@ impl EntityInputHandler for LivePreviewHost {
                 .take()
                 .unwrap_or_else(|| self.input.read(cx).selected_range()),
         };
-        self.marked_range = None;
+        if composing {
+            self.marked_range = None;
+            self.compose(range, new_text, true, window, cx);
+            return;
+        }
         let is_single_typing = new_text.chars().count() == 1;
         self.apply_edit(range, new_text, is_single_typing, window, cx);
     }
@@ -1230,7 +1252,8 @@ impl EntityInputHandler for LivePreviewHost {
                 .unwrap_or_else(|| self.input.read(cx).selected_range()),
         };
         let mark_start = range.start;
-        self.apply_edit(range, new_text, false, window, cx);
+        let continues = self.marked_range.is_some();
+        self.compose(range, new_text, continues, window, cx);
         let mark_end = mark_start + new_text.len();
         self.marked_range = if new_text.is_empty() {
             None
