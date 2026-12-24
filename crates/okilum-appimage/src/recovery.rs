@@ -401,17 +401,11 @@ pub(crate) struct ApplyState {
     pub(crate) probe_start: u64,
 }
 
-/// A rollback's stage and the runtime selected under its lock.
-type RolledBack = (PathBuf, Option<(PathBuf, PathBuf)>);
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecoveryOutcome {
     Ready,
     RestoredPrevious {
         stage: PathBuf,
-        /// What to start, chosen under the update lock: the unpacked binary
-        /// and its tree, or `None` for the restored AppImage itself.
-        runtime: Option<(PathBuf, PathBuf)>,
     },
     ProbeStillRunning {
         stage: PathBuf,
@@ -583,25 +577,6 @@ acquire_install_lock() {{
         fi
     fi
 }}
-# What starts is chosen while the lock is still held.
-launch_check=
-launch_locked() {{
-    select_runtime_sh "$launch_check"
-    release_locks
-    selected_exec "$@"
-}}
-# The previous image is back at $target. Clear the state last, so a start after
-# any interruption repeats this.
-finish_restore() {{
-    launch_check=verified
-    restore_previous_build_record_sh "$stage" "$target"
-    if restore_previous_unpacked_active_sh "$stage" && sync -- "$target" "$parent"; then
-        rm -f -- "$state"
-        sync -- "$parent"
-    else
-        printf '%s\n' "Could not finish restoring the previous AppImage; the next start tries again" >&2 || :
-    fi
-}}
 open_lock() {{
     if test -L "$1" || test -d "$1"; then
         return 1
@@ -630,7 +605,8 @@ launch_unverified() {{
     if rm -f -- "$state"; then
         sync -- "$parent" || :
     fi
-    launch_locked "$@"
+    release_locks
+    runtime_exec "$@"
 }}
 verify_restore_files() {{
     verification_error="missing or unsafe AppImage file"
@@ -661,14 +637,16 @@ if test "$restore" = 1 || test -e "$state" || test -L "$state"; then
         # A healthy helper owns the transaction. Launch only if it is already
         # confirmed or the original image is still at the target.
         if ! test -e "$state" && ! test -L "$state"; then
-            launch_locked "$@"
+            release_locks
+            runtime_exec "$@"
         fi
         if read_apply_state_sh "$state"; then
             stage="$parent/$as_stage"
             if is_bound_stage "$stage" "$target_name" &&
                 {{ test -f "$stage/started" || test -f "$stage/completed" ||
                    {{ test ! -L "$stage/previous.AppImage" && test "$target" -ef "$stage/previous.AppImage"; }}; }}; then
-                launch_locked "$@"
+                release_locks
+                runtime_exec "$@"
             fi
         fi
         message="The AppImage update is still starting"
@@ -689,7 +667,8 @@ if test "$restore" = 1 || test -e "$state" || test -L "$state"; then
         fi
         if test -f "$stage/started" || test -f "$stage/completed"; then
             commit_confirmed "$stage"
-            launch_locked "$@"
+            release_locks
+            runtime_exec "$@"
         fi
         if test ! -L "$stage/previous.AppImage" && test -f "$stage/previous.AppImage" && test "$target" -ef "$stage/previous.AppImage"; then
             rm -f -- "$stage/previous.AppImage"
@@ -697,15 +676,18 @@ if test "$restore" = 1 || test -e "$state" || test -L "$state"; then
             clear_incoming_build_record_sh "$target"
             rm -f -- "$state"
             sync -- "$parent"
-            launch_locked "$@"
+            release_locks
+            runtime_exec "$@"
         fi
         if ! is_owned_regular_file "$target"; then
             launch_unverified "unsafe installed file" "$@"
         fi
         if test ! -e "$stage/previous.AppImage" && test ! -L "$stage/previous.AppImage" &&
             _cur_sha=$(sha256sum < "$target") && test "${{_cur_sha%% *}}" = "$as_old_sha"; then
-            finish_restore
-            launch_locked "$@"
+            rm -f -- "$state"
+            sync -- "$parent"
+            release_locks
+            runtime_exec "$@"
         fi
         if ! verify_restore_files; then
             launch_unverified "$verification_error" "$@"
@@ -720,7 +702,8 @@ if test "$restore" = 1 || test -e "$state" || test -L "$state"; then
             fi
             if test -f "$stage/started"; then
                 commit_confirmed "$stage"
-                launch_locked "$@"
+                release_locks
+                runtime_exec "$@"
             fi
             if child_alive "$as_pid" "$as_start"; then
                 release_locks
@@ -733,14 +716,20 @@ if test "$restore" = 1 || test -e "$state" || test -L "$state"; then
             fi
         fi
         mv -f -- "$stage/previous.AppImage" "$target"
-        finish_restore
+        sync -- "$target" "$parent"
+        restore_previous_build_record_sh "$stage" "$target"
+        restore_previous_unpacked_active_sh "$stage"
+        rm -f -- "$state"
+        sync -- "$parent"
         if test ! -L "$stage/apply.log" && test -w "$stage"; then
             printf '%s\n' 'Recovered interrupted AppImage update; restored previous AppImage' >> "$stage/apply.log" 2>/dev/null || :
         fi
-        {ROLLED_BACK_ENV}="$stage" launch_locked "$@"
+        release_locks
+        {ROLLED_BACK_ENV}="$stage" runtime_exec "$@"
     fi
     if test "$restore" = 0; then
-        launch_locked "$@"
+        release_locks
+        runtime_exec "$@"
     fi
 fi
 best_stage=""
@@ -808,13 +797,9 @@ if test "$target_name" = Okilum.AppImage && is_owned_regular_file "$parent/.appi
         fi
     fi
 fi
-# No apply state covers this: deselect first, so an interruption can only leave
-# the AppImage itself selected.
-if test "$target_name" = Okilum.AppImage; then
-    clear_unpacked_active_sh
-fi
 mv -f -- "$best_stage/previous.AppImage" "$target"
 sync -- "$target" "$parent"
+restore_previous_unpacked_active_sh "$best_stage"
 if test -n "$_prev_build"; then
     commit_incoming_build_record_sh "$target"
 elif test "$target_name" = Okilum.AppImage; then
@@ -823,12 +808,11 @@ elif test "$target_name" = Okilum.AppImage; then
         rm -f -- "$parent/.appimage-build" && sync -- "$parent" || :
     fi
 fi
-restore_previous_unpacked_active_sh "$best_stage" || :
 if test ! -L "$best_stage/apply.log" && test -w "$best_stage"; then
     printf '%s\n' 'Explicitly restored previous AppImage' >> "$best_stage/apply.log" 2>/dev/null || :
 fi
-launch_check=verified
-{ROLLED_BACK_ENV}="$best_stage" launch_locked "$@"
+release_locks
+{ROLLED_BACK_ENV}="$best_stage" runtime_exec "$@"
 "#
     )
 }
@@ -1167,7 +1151,19 @@ fn verify_restore(target: &Path, stage: &Path, state: &ApplyState) -> Result<()>
 fn restore_verified(target: &Path, parent: &Path, stage: &Path) -> Result<()> {
     let previous = stage.join("previous.AppImage");
     fs::rename(&previous, target)?;
-    finish_restore(target, parent, stage)?;
+    File::open(target)?.sync_all()?;
+    File::open(parent)?.sync_all()?;
+    if let Some(old_build) = read_previous_build_number(stage) {
+        let _ = crate::installation::restore_build_record(target, old_build);
+    } else {
+        let _ = crate::installation::promote_incoming_build(target);
+    }
+    if let Ok(state_path) = apply_state_path(target) {
+        if read_apply_state(&state_path)?.is_some() {
+            let _ = fs::remove_file(&state_path);
+            File::open(parent)?.sync_all()?;
+        }
+    }
     let log = stage.join("apply.log");
     if !fs::symlink_metadata(&log).is_ok_and(|m| m.file_type().is_symlink()) {
         if let Ok(mut file) = OpenOptions::new()
@@ -1181,33 +1177,6 @@ fn restore_verified(target: &Path, parent: &Path, stage: &Path) -> Result<()> {
                 "Recovered interrupted AppImage update; restored previous AppImage"
             );
         }
-    }
-    Ok(())
-}
-
-/// The previous image is back at `target`: restore its build record and unpacked
-/// selection, and only then clear the state, so that a start after any
-/// interruption repeats this (#4088).
-fn finish_restore(target: &Path, parent: &Path, stage: &Path) -> Result<()> {
-    if let Some(old_build) = read_previous_build_number(stage) {
-        let _ = crate::installation::restore_build_record(target, old_build);
-    } else {
-        let _ = crate::installation::promote_incoming_build(target);
-    }
-    reselect_unpacked(target, stage)?;
-    File::open(target)?.sync_all()?;
-    File::open(parent)?.sync_all()?;
-    remove_apply_state_for_stage(target, stage)
-}
-
-/// Select the restored image's own unpacked build, or none.
-fn reselect_unpacked(target: &Path, stage: &Path) -> Result<()> {
-    if target.file_name() != Some(std::ffi::OsStr::new("Okilum.AppImage")) {
-        return Ok(());
-    }
-    if let Err(error) = crate::unpacked::restore_unpacked_active_from_stage(target, stage) {
-        eprintln!("Previous unpacked build not selected: {error:#}");
-        crate::unpacked::remove_active(target)?;
     }
     Ok(())
 }
@@ -1320,7 +1289,7 @@ pub(crate) fn recover_internal(
         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         && crate::sha(target).is_ok_and(|sha| sha == state.old_sha256)
     {
-        finish_restore(target, parent, &stage)?;
+        remove_apply_state_for_stage(target, &stage)?;
         return Ok(RecoveryOutcome::Ready);
     }
     if let Err(error) = verify_restore(target, &stage, &state) {
@@ -1353,8 +1322,7 @@ pub(crate) fn recover_internal(
         });
     }
     restore_verified(target, parent, &stage)?;
-    let runtime = crate::unpacked::verified_runtime(target);
-    Ok(RecoveryOutcome::RestoredPrevious { stage, runtime })
+    Ok(RecoveryOutcome::RestoredPrevious { stage })
 }
 
 pub fn recover_startup(target: &Path) -> Result<RecoveryOutcome> {
@@ -1504,12 +1472,6 @@ fn restore_completed_previous(target: &Path, wait_for_lock: Duration) -> Result<
     if let Some(old_build) = old_build {
         crate::installation::note_incoming(target, &previous, old_build)?;
     }
-    // No apply state covers this: deselect first, so an interruption can only
-    // leave the AppImage itself selected.
-    if target.file_name() == Some(std::ffi::OsStr::new("Okilum.AppImage")) {
-        crate::unpacked::remove_active(target)?;
-        File::open(parent)?.sync_all()?;
-    }
     fs::rename(&previous, target)?;
     File::open(target)?.sync_all()?;
     File::open(parent)?.sync_all()?;
@@ -1518,7 +1480,6 @@ fn restore_completed_previous(target: &Path, wait_for_lock: Duration) -> Result<
     } else {
         crate::installation::clear_build_records(target);
     }
-    reselect_unpacked(target, &stage)?;
     let log = stage.join("apply.log");
     if !fs::symlink_metadata(&log).is_ok_and(|m| m.file_type().is_symlink()) {
         if let Ok(mut file) = OpenOptions::new()
@@ -1530,8 +1491,7 @@ fn restore_completed_previous(target: &Path, wait_for_lock: Duration) -> Result<
             let _ = writeln!(file, "Explicitly restored previous AppImage");
         }
     }
-    let runtime = crate::unpacked::verified_runtime(target);
-    Ok(RecoveryOutcome::RestoredPrevious { stage, runtime })
+    Ok(RecoveryOutcome::RestoredPrevious { stage })
 }
 
 pub fn restore_previous_update(target: &Path) -> Result<RecoveryOutcome> {
@@ -1707,9 +1667,9 @@ fn filtered_args_for_relaunch() -> Vec<OsString> {
 fn exec_image(
     target: &Path,
     args: &[OsString],
-    rolled_back: Option<&RolledBack>,
+    rolled_back_stage: Option<&Path>,
 ) -> std::io::Error {
-    image_command(target, args, rolled_back).exec()
+    image_command(target, args, rolled_back_stage).exec()
 }
 
 /// The command [`exec_image`] replaces this process with. An unpacked runtime
@@ -1717,16 +1677,8 @@ fn exec_image(
 /// the updater, startup recovery and managed-install handling key on it
 /// (#3910 F1). Recovery stays loop-free exactly as with the FUSE runtime,
 /// which also exported `APPIMAGE` to the relaunched build.
-///
-/// After a rollback exactly the runtime selected under the update lock is
-/// started; the active record is not read again (#4088).
-fn image_command(target: &Path, args: &[OsString], rolled_back: Option<&RolledBack>) -> Command {
-    let runtime = match rolled_back {
-        Some((_, runtime)) => runtime.clone(),
-        None => crate::unpacked::runtime_for_image(target).ok().flatten(),
-    };
-    let rolled_back_stage = rolled_back.map(|(stage, _)| stage);
-    if let Some((binary, appdir)) = runtime {
+fn image_command(target: &Path, args: &[OsString], rolled_back_stage: Option<&Path>) -> Command {
+    if let Ok(Some((binary, appdir))) = crate::unpacked::runtime_for_image(target) {
         let mut bundled = format!(
             "{}:{}",
             appdir.join("usr/lib").display(),
@@ -1836,8 +1788,8 @@ pub fn cli_restore_previous_update() -> Option<i32> {
     };
     let args = filtered_args_for_relaunch();
     match restore_previous_update(&target) {
-        Ok(RecoveryOutcome::RestoredPrevious { stage, runtime }) => {
-            let err = exec_image(&target, &args, Some(&(stage, runtime)));
+        Ok(RecoveryOutcome::RestoredPrevious { stage }) => {
+            let err = exec_image(&target, &args, Some(&stage));
             let _ = writeln!(
                 std::io::stderr(),
                 "Restored {}, but could not launch it: {err}",
@@ -1887,7 +1839,7 @@ pub fn enter_managed(home: &Path, source: &Path, build: u64) -> EnterManaged {
         .symlink_metadata()
         .is_ok_and(|meta| meta.is_file() && meta.uid() == unsafe { libc::geteuid() });
     let mut managed = None;
-    let mut rolled_back = None;
+    let mut rolled_back_stage = None;
     for target in [
         Some(source),
         installed.as_deref().filter(|path| *path != source),
@@ -1924,7 +1876,7 @@ pub fn enter_managed(home: &Path, source: &Path, build: u64) -> EnterManaged {
             }
             outcome => outcome,
         };
-        let restored = match outcome {
+        let stage = match outcome {
             Ok(RecoveryOutcome::Ready | RecoveryOutcome::HelperActive) => continue,
             Ok(RecoveryOutcome::HelperStarting) => {
                 let message = "The AppImage update is still starting";
@@ -1944,7 +1896,7 @@ pub fn enter_managed(home: &Path, source: &Path, build: u64) -> EnterManaged {
                     target.display()
                 )));
             }
-            Ok(RecoveryOutcome::RestoredPrevious { stage, runtime }) => (stage, runtime),
+            Ok(RecoveryOutcome::RestoredPrevious { stage }) => stage,
             Ok(RecoveryOutcome::ProbeStillRunning {
                 stage,
                 pid,
@@ -1963,12 +1915,12 @@ pub fn enter_managed(home: &Path, source: &Path, build: u64) -> EnterManaged {
             }
         };
         if !running_target {
-            rolled_back = Some(restored);
+            rolled_back_stage = Some(stage);
             break;
         }
         // Launch directly so the failed process cannot stamp its build on the
         // restored image before the previous version has started.
-        let error = exec_image(source, &args, Some(&restored));
+        let error = exec_image(source, &args, Some(&stage));
         if error.kind() == std::io::ErrorKind::PermissionDenied {
             return EnterManaged::Continue(Some(format!(
                 "Cannot execute restored AppImage {}: {error}; continuing the current image",
@@ -1980,7 +1932,7 @@ pub fn enter_managed(home: &Path, source: &Path, build: u64) -> EnterManaged {
             message: format!("Cannot launch restored AppImage: {error}"),
         };
     }
-    let managed_before = if rolled_back.is_some() {
+    let managed_before = if rolled_back_stage.is_some() {
         managed
             .and_then(|path| fs::symlink_metadata(path).ok())
             .map(|m| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
@@ -2000,11 +1952,11 @@ pub fn enter_managed(home: &Path, source: &Path, build: u64) -> EnterManaged {
             .ok()
             .map(|m| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec()));
         if Some(before) != after {
-            rolled_back = None;
+            rolled_back_stage = None;
         }
     }
     let refresh_caches = desktop_changed || crate::desktop::desktop_mime_cache_stale(home);
-    if target == source && rolled_back.is_none() {
+    if target == source && rolled_back_stage.is_none() {
         if refresh_caches {
             crate::desktop::refresh_caches_async(home);
         }
@@ -2015,7 +1967,7 @@ pub fn enter_managed(home: &Path, source: &Path, build: u64) -> EnterManaged {
     } else if refresh_caches {
         crate::desktop::refresh_caches_async(home);
     }
-    let error = exec_image(&target, &args, rolled_back.as_ref());
+    let error = exec_image(&target, &args, rolled_back_stage.as_deref());
     if error.kind() == std::io::ErrorKind::PermissionDenied {
         return EnterManaged::Continue(Some(format!(
             "Cannot execute installed AppImage {}: {error}; continuing the current image",
@@ -2782,194 +2734,6 @@ exit 0
         }
     }
 
-    /// Managed build 7547 (unpacked, records as `arm` leaves them) whose
-    /// rollback from 7548 stopped right after the previous image was renamed
-    /// back: 7548 is still selected and the state still present. Each unpacked
-    /// build appends its number to `ran`; the AppImage appends `image`.
-    struct InterruptedRollback {
-        home: tempfile::TempDir,
-        image: PathBuf,
-        stage: PathBuf,
-        state: PathBuf,
-        ran: PathBuf,
-    }
-
-    impl InterruptedRollback {
-        fn new() -> Self {
-            let home = tempfile::tempdir().unwrap();
-            let ran = home.path().join("ran");
-            let script = |name: &str| format!("#!/bin/sh\necho {name} >> '{}'\n", ran.display());
-            let download = home.path().join("download.AppImage");
-            executable(&download, script("image").as_bytes());
-            let image = crate::installation::install(home.path(), &download, 7547).unwrap();
-            for build in [7547, 7548] {
-                let tree = crate::unpacked::version_dir(&image, build).unwrap();
-                executable(
-                    &crate::unpacked::runtime_binary(&tree),
-                    script(&build.to_string()).as_bytes(),
-                );
-            }
-            crate::unpacked::write_active_record(&image, 7548).unwrap();
-            let stage = crate::stage_directory(&image).unwrap().keep();
-            crate::installation::write_build_record(
-                &stage.join("previous-build-record"),
-                7547,
-                &image,
-            )
-            .unwrap();
-            crate::atomic_receipt(&stage.join("previous-build"), b"7547").unwrap();
-            crate::unpacked::record_previous_unpacked_build(&stage, 7547).unwrap();
-            let old_sha = crate::sha(&image).unwrap();
-            let state = write_test_state(
-                &image,
-                &stage,
-                &"f".repeat(64),
-                &old_sha,
-                "probing",
-                999_999_991,
-                12345,
-            );
-            Self {
-                home,
-                image,
-                stage,
-                state,
-                ran,
-            }
-        }
-
-        /// Start through the installed launcher with fake tools in `bin`.
-        fn launch(&self) -> String {
-            fs::remove_file(&self.ran).ok();
-            let bin = self.home.path().join("bin");
-            let mut command = Command::new(launcher_path(&self.image));
-            command
-                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-                .env("OUT", self.home.path())
-                .env("DATA", self.image.parent().unwrap())
-                .env_remove("DISPLAY")
-                .env_remove("WAYLAND_DISPLAY")
-                .env_remove("APPIMAGE")
-                .env_remove("OKILUM_APPIMAGE_UPDATE_RECEIPT")
-                .env_remove(ROLLED_BACK_ENV);
-            let output = crate::tests::retry_text_busy(|| command.output()).unwrap();
-            fs::read_to_string(&self.ran).unwrap_or_else(|error| {
-                panic!("{error}: {}", String::from_utf8_lossy(&output.stderr))
-            })
-        }
-
-        fn active(&self) -> Option<u64> {
-            crate::unpacked::read_active_build(&self.image).unwrap()
-        }
-
-        /// Undo the restore rename: the failed image is installed again and
-        /// the previous one waits in the stage.
-        fn before_rename(&self) {
-            fs::rename(&self.image, self.stage.join("previous.AppImage")).unwrap();
-            executable(&self.image, b"#!/bin/sh\nexit 42\n");
-            let old_sha = crate::sha(&self.stage.join("previous.AppImage")).unwrap();
-            let new_sha = crate::sha(&self.image).unwrap();
-            fs::write(
-                self.stage.join("expected.json"),
-                serde_json::to_vec(&test_release(&new_sha)).unwrap(),
-            )
-            .unwrap();
-            crate::atomic_receipt(&self.stage.join("expected-sha256"), new_sha.as_bytes()).unwrap();
-            crate::atomic_receipt(&self.stage.join("previous-sha256"), old_sha.as_bytes()).unwrap();
-            write_test_state(
-                &self.image,
-                &self.stage,
-                &new_sha,
-                &old_sha,
-                "probing",
-                999_999_991,
-                12345,
-            );
-        }
-    }
-
-    #[test]
-    fn interrupted_restore_is_finished_by_the_launcher() {
-        let rollback = InterruptedRollback::new();
-        for _ in 0..2 {
-            assert_eq!(rollback.launch(), "7547\n", "never the failed build 7548");
-            assert_eq!(rollback.active(), Some(7547));
-            assert!(!rollback.state.exists());
-        }
-    }
-
-    #[test]
-    fn interrupted_restore_is_finished_by_rust_recovery() {
-        let rollback = InterruptedRollback::new();
-        for _ in 0..2 {
-            assert_eq!(
-                recover_startup(&rollback.image).unwrap(),
-                RecoveryOutcome::Ready
-            );
-            assert_eq!(rollback.active(), Some(7547));
-            assert!(!rollback.state.exists());
-        }
-        // An uninterrupted Rust rollback restores the selection as well.
-        let rollback = InterruptedRollback::new();
-        rollback.before_rename();
-        assert!(matches!(
-            recover_startup(&rollback.image).unwrap(),
-            RecoveryOutcome::RestoredPrevious { .. }
-        ));
-        assert_eq!(rollback.active(), Some(7547));
-        assert!(!rollback.state.exists());
-    }
-
-    #[test]
-    fn interrupted_restore_on_a_full_disk_never_starts_the_failed_build() {
-        let rollback = InterruptedRollback::new();
-        // The new selection cannot be written; then not even removed.
-        executable(
-            &rollback.home.path().join("bin/sync"),
-            b"#!/bin/sh\ncase $2 in *.unpacked-active.tmp) exit 1 ;; esac\nexec /usr/bin/sync \"$@\"\n",
-        );
-        let stuck_rm = rollback.home.path().join("bin/rm");
-        executable(
-            &stuck_rm,
-            b"#!/bin/sh\ncase $* in *.unpacked-active) exit 1 ;; esac\nexec /usr/bin/rm \"$@\"\n",
-        );
-        assert_eq!(rollback.launch(), "image\n");
-        assert!(rollback.state.exists(), "the next start must try again");
-        fs::remove_file(stuck_rm).unwrap();
-        assert_eq!(rollback.launch(), "image\n");
-        assert_eq!(rollback.active(), None);
-        assert!(!rollback.state.exists());
-    }
-
-    #[test]
-    fn explicit_restore_reselects_the_previous_unpacked_build() {
-        for shell in [false, true] {
-            let rollback = InterruptedRollback::new();
-            rollback.before_rename();
-            fs::remove_file(&rollback.state).unwrap();
-            crate::atomic_receipt(&rollback.stage.join("completed"), b"committed\n").unwrap();
-            if shell {
-                let launcher = launcher_path(&rollback.image);
-                let output = crate::tests::retry_text_busy(|| {
-                    Command::new(&launcher).arg(RESTORE_FLAG).output()
-                })
-                .unwrap();
-                assert!(
-                    output.status.success(),
-                    "{}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                assert_eq!(fs::read_to_string(&rollback.ran).unwrap(), "7547\n");
-            } else {
-                assert!(matches!(
-                    restore_completed_previous(&rollback.image, Duration::from_secs(5)).unwrap(),
-                    RecoveryOutcome::RestoredPrevious { .. }
-                ));
-            }
-            assert_eq!(rollback.active(), Some(7547), "shell={shell}");
-        }
-    }
-
     /// Another update rewrites the active record right after it was read. The
     /// choice stands, and it was made while the update lock was held.
     const RACING_HEAD: &[u8] = br#"#!/bin/sh
@@ -2977,39 +2741,6 @@ exit 0
 if flock -n "$DATA/.Okilum.AppImage.update-lock" true; then touch "$OUT/unlocked"; fi
 printf '%s\n' 456 > "$DATA/.unpacked-active"
 "#;
-
-    #[test]
-    fn launcher_starts_the_build_selected_under_the_lock() {
-        let rollback = InterruptedRollback::new();
-        rollback.before_rename();
-        let tree = crate::unpacked::version_dir(&rollback.image, 456).unwrap();
-        executable(
-            &crate::unpacked::runtime_binary(&tree),
-            format!("#!/bin/sh\necho 456 >> '{}'\n", rollback.ran.display()).as_bytes(),
-        );
-        executable(&rollback.home.path().join("bin/head"), RACING_HEAD);
-        assert_eq!(rollback.launch(), "7547\n");
-        assert_eq!(rollback.active(), Some(456), "control: the record changed");
-        assert!(!rollback.home.path().join("unlocked").exists());
-    }
-
-    #[test]
-    fn rust_starts_the_build_selected_under_the_lock() {
-        let rollback = InterruptedRollback::new();
-        rollback.before_rename();
-        let RecoveryOutcome::RestoredPrevious { stage, runtime } =
-            recover_startup(&rollback.image).unwrap()
-        else {
-            panic!("expected a rollback");
-        };
-        crate::unpacked::write_active_record(&rollback.image, 7548).unwrap();
-        let command = image_command(&rollback.image, &[], Some(&(stage, runtime)));
-        let tree = crate::unpacked::version_dir(&rollback.image, 7547).unwrap();
-        assert_eq!(
-            command.get_program(),
-            crate::unpacked::runtime_binary(&tree).as_os_str()
-        );
-    }
 
     /// Processes other than this one with a file under `root` open.
     fn holders_of(root: &Path) -> Vec<PathBuf> {
@@ -3078,13 +2809,8 @@ exit 23
     }
 
     /// Managed install of build 123 whose active unpacked build is `active`.
-    /// `rollback` swaps in a build that fails to start; otherwise the staged
-    /// file is refused. Returns what was launched.
-    fn relaunch_with_unpacked(active: u64, rollback: bool) -> String {
-        relaunch_with_unpacked_racing(active, rollback, false)
-    }
-
-    fn relaunch_with_unpacked_racing(active: u64, rollback: bool, racing: bool) -> String {
+    /// The staged file is refused. Returns what was launched.
+    fn refuse_with_unpacked(active: u64, racing: bool) -> String {
         use std::os::fd::AsRawFd;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -3098,41 +2824,12 @@ exit 23
             format!("#!/bin/sh\necho unpacked-{active} >> \"$OUT/ran\"\n").as_bytes(),
         );
         crate::unpacked::write_active_record(&target, active).unwrap();
-        // The stage as `arm` leaves it.
         let stage = crate::stage_directory(&target).unwrap().keep();
-        let previous = stage.join("previous.AppImage");
-        fs::hard_link(&target, &previous).unwrap();
-        crate::installation::write_build_record(
-            &stage.join("previous-build-record"),
-            123,
-            &previous,
-        )
-        .unwrap();
-        crate::unpacked::record_previous_unpacked_build(&stage, active).unwrap();
-        crate::atomic_receipt(&stage.join("expected-build"), b"789").unwrap();
+        fs::hard_link(&target, stage.join("previous.AppImage")).unwrap();
         let new = stage.join("new.AppImage");
-        executable(
-            &new,
-            br#"#!/bin/sh
-mkdir -p usr/bin
-printf '#!/bin/sh\nexit 42\n' > usr/bin/okilum
-chmod +x usr/bin/okilum
-"#,
-        );
+        executable(&new, b"#!/bin/sh\nexit 42\n");
         let new_sha = crate::sha(&new).unwrap();
-        if !rollback {
-            fs::write(&new, b"tampered").unwrap();
-        }
-        // Type-2 magic for the shell fixture.
-        executable(
-            &root.join("dd"),
-            br#"#!/bin/sh
-case "$*" in
-    *skip=8*) printf 'AI\002' ;;
-    *) printf '\177ELF' ;;
-esac
-"#,
-        );
+        fs::write(&new, b"tampered").unwrap();
         if racing {
             let tree = crate::unpacked::version_dir(&target, 456).unwrap();
             executable(
@@ -3159,6 +2856,11 @@ esac
         drop(lock);
         helper.wait().unwrap();
         assert!(!root.join("unlocked").exists(), "selected without the lock");
+        // The refusal reads the selection and never changes it.
+        assert_eq!(
+            crate::unpacked::read_active_build(&target).unwrap(),
+            Some(if racing { 456 } else { active })
+        );
         fs::read_to_string(root.join("ran")).unwrap_or_else(|error| {
             let log = fs::read_to_string(stage.join("apply.log")).unwrap();
             panic!("nothing launched: {error}: {log}")
@@ -3166,30 +2868,12 @@ esac
     }
 
     #[test]
-    fn apply_relaunch_runs_only_an_unpacked_build_of_the_verified_image() {
-        for rollback in [false, true] {
-            assert_eq!(
-                relaunch_with_unpacked(456, rollback),
-                "image\n",
-                "rollback={rollback}: 456 does not belong to verified build 123"
-            );
-            assert_eq!(
-                relaunch_with_unpacked(123, rollback),
-                "unpacked-123\n",
-                "rollback={rollback}: the matching unpacked build stays in use"
-            );
-        }
-    }
-
-    #[test]
-    fn apply_relaunch_starts_the_build_selected_under_the_lock() {
-        for rollback in [false, true] {
-            assert_eq!(
-                relaunch_with_unpacked_racing(123, rollback, true),
-                "unpacked-123\n",
-                "rollback={rollback}"
-            );
-        }
+    fn apply_pre_swap_refusal_runs_only_an_unpacked_build_of_the_verified_image() {
+        // 456 does not belong to the verified build 123.
+        assert_eq!(refuse_with_unpacked(456, false), "image\n");
+        assert_eq!(refuse_with_unpacked(123, false), "unpacked-123\n");
+        // Selected once, under the lock.
+        assert_eq!(refuse_with_unpacked(123, true), "unpacked-123\n");
     }
 
     /// Refusal, then a successful retry, then a real rollback, all armed by an
@@ -4147,8 +3831,7 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
         assert_eq!(
             restore_previous_update(&image).unwrap(),
             RecoveryOutcome::RestoredPrevious {
-                stage: stage.clone(),
-                runtime: None,
+                stage: stage.clone()
             }
         );
         assert_eq!(fs::read(&image).unwrap(), v1_bytes.as_bytes());
@@ -4683,16 +4366,6 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
 
     #[test]
     fn launcher_rollback_to_unpacked_previous_exports_managed_appimage_path() {
-        launcher_rollback_to_unpacked_previous(7547);
-    }
-
-    /// The restored AppImage is build 7546, so unpacked 7547 is not its own.
-    #[test]
-    fn launcher_rollback_skips_an_unpacked_build_of_another_image() {
-        launcher_rollback_to_unpacked_previous(7546);
-    }
-
-    fn launcher_rollback_to_unpacked_previous(previous_build: u64) {
         let home = tempfile::tempdir().unwrap();
         let receipt = home.path().join("unpacked-env.txt");
         let v1_script = b"#!/bin/sh\nexit 41\n";
@@ -4706,12 +4379,6 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
         // unpacked build recorded in the stage, durable state with a dead PID.
         let stage = crate::stage_directory(&image).unwrap().keep();
         executable(&stage.join("previous.AppImage"), v1_script);
-        crate::installation::write_build_record(
-            &stage.join("previous-build-record"),
-            previous_build,
-            &stage.join("previous.AppImage"),
-        )
-        .unwrap();
         crate::unpacked::record_previous_unpacked_build(&stage, 7547).unwrap();
         crate::unpacked::write_active_record(&image, 7548).unwrap();
         executable(&image, b"#!/bin/sh\nexit 42\n");
@@ -4739,12 +4406,6 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
             .args(["--vault", "v"])
             .output()
             .unwrap();
-        if previous_build != 7547 {
-            assert_eq!(output.status.code(), Some(41), "the AppImage itself ran");
-            assert!(!receipt.exists());
-            assert_eq!(fs::read(&image).unwrap(), v1_script);
-            return;
-        }
         assert!(
             output.status.success(),
             "launcher recovery failed: {}",
@@ -4770,11 +4431,6 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
             .map(|(_, value)| value.map(OsString::from))
     }
 
-    fn rolled_back_command(image: &Path, args: &[OsString], stage: &Path) -> Command {
-        let runtime = crate::unpacked::verified_runtime(image);
-        image_command(image, args, Some(&(stage.to_path_buf(), runtime)))
-    }
-
     #[test]
     fn rust_relaunch_of_unpacked_build_exports_managed_appimage_path() {
         let home = tempfile::tempdir().unwrap();
@@ -4782,19 +4438,7 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
         executable(&image, b"#!/bin/sh\nexit 42\n");
         let tree = unpacked_env_probe(&image, 9, &home.path().join("unused"));
         let stage = home.path().join("stage");
-        // Unproven after a rollback: only the AppImage itself was verified.
-        let command = rolled_back_command(&image, &[], &stage);
-        assert_eq!(command.get_program(), image.as_os_str());
-        assert_eq!(command_env(&command, ROLLED_BACK_ENV), {
-            Some(Some(stage.as_os_str().to_owned()))
-        });
-        crate::installation::write_build_record(
-            &image.with_file_name(".appimage-build"),
-            9,
-            &image,
-        )
-        .unwrap();
-        let command = rolled_back_command(&image, &["--x".into()], &stage);
+        let command = image_command(&image, &["--x".into()], Some(&stage));
         assert_eq!(
             command.get_program(),
             crate::unpacked::runtime_binary(&tree).as_os_str()

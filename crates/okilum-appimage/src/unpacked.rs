@@ -77,12 +77,6 @@ fn verify_tree(tree: &Path) -> Result<()> {
         "Unpacked tree is not an owned directory: {}",
         tree.display()
     );
-    for part in ["usr", "usr/bin"] {
-        ensure!(
-            fs::symlink_metadata(tree.join(part)).is_ok_and(|meta| meta.is_dir()),
-            "Unpacked {part} must be a directory, not a symlink"
-        );
-    }
     let lib = tree.join("usr/lib");
     if let Ok(lib_meta) = fs::symlink_metadata(&lib) {
         ensure!(
@@ -328,24 +322,9 @@ pub fn runtime_for_image(image: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
     let Some(build) = read_active_build(image)? else {
         return Ok(None);
     };
-    runtime_for_build(image, build).map(Some)
-}
-
-fn runtime_for_build(image: &Path, build: u64) -> Result<(PathBuf, PathBuf)> {
     let tree = version_dir(image, build)?;
     verify_tree(&tree)?;
-    Ok((runtime_binary(&tree), tree))
-}
-
-/// The active unpacked build of a just restored `image`, only if the build
-/// record bound to that file names it (#4088). Reads the active record once;
-/// the caller holds the update lock and starts exactly this result.
-pub(crate) fn verified_runtime(image: &Path) -> Option<(PathBuf, PathBuf)> {
-    let build = read_active_build(image).ok().flatten()?;
-    if crate::installation::recorded_build_for(image) != Some(build) {
-        return None;
-    }
-    runtime_for_build(image, build).ok()
+    Ok(Some((runtime_binary(&tree), tree)))
 }
 
 pub fn prune_versions(image: &Path, retain: &[u64]) -> Result<()> {
@@ -402,17 +381,9 @@ promote_squashfs_extract_sh() {
 }
 clear_unpacked_active_sh() {
     if is_owned_regular_0600 "$parent/.unpacked-active"; then
-        rm -f -- "$parent/.unpacked-active" && sync -- "$parent" || return 1
+        rm -f -- "$parent/.unpacked-active"
+        sync -- "$parent"
     fi
-}
-write_unpacked_active_sh() {
-    (
-        umask 077
-        printf '%s\n' "$1" > "$parent/.unpacked-active.tmp"
-    ) || return 1
-    sync -- "$parent/.unpacked-active.tmp" || return 1
-    mv -f -- "$parent/.unpacked-active.tmp" "$parent/.unpacked-active" || return 1
-    sync -- "$parent/.unpacked-active" "$parent"
 }
 read_active_build_sh() {
     active="$parent/.unpacked-active"
@@ -426,49 +397,27 @@ read_active_build_sh() {
     esac
     return 0
 }
-# Decide once what to start: selected_root is the active unpacked build, or
-# empty for $target itself. Whoever holds the update lock selects before
-# releasing it, so a concurrent update cannot change the choice (#4088).
-# "verified": only $target was checksummed, after a refusal or rollback, so its
-# build record (bound by size, mtime and inode) must name the active build.
-select_runtime_sh() {
-    selected_root=
-    test "$target_name" = Okilum.AppImage && read_active_build_sh || return 0
-    if test "${1:-}" = verified && ! build_bound_sh "$build"; then
-        return 0
-    fi
+runtime_payload_paths() {
+    run="$parent/unpacked/$build/usr/bin/okilum"
     root="$parent/unpacked/$build"
-    for _sr_dir in "$root" "$root/usr" "$root/usr/bin"; do
-        test ! -L "$_sr_dir" && test -d "$_sr_dir" || return 0
-    done
-    test ! -L "$root/usr/lib" || return 0
-    test ! -L "$root/usr/bin/okilum" && test -x "$root/usr/bin/okilum" || return 0
-    selected_root=$root
 }
-selected_exec() {
-    if test -n "$selected_root"; then
-        export APPDIR="$selected_root"
-        export LD_LIBRARY_PATH="$selected_root/usr/lib:$selected_root/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-        unset APPIMAGE APPIMAGE_EXTRACT_AND_RUN
-        # The AppImage runtime exports APPIMAGE; the updater, startup
-        # recovery and managed-install handling key on it (#3910 F1).
-        case $target in
-            /*) export APPIMAGE="$target" ;;
-        esac
-        exec "$selected_root/usr/bin/okilum" "$@"
+runtime_exec() {
+    if test "$target_name" = Okilum.AppImage && read_active_build_sh; then
+        runtime_payload_paths
+        if test ! -L "$run" && test -x "$run" && test -d "$root"; then
+            export APPDIR="$root"
+            export LD_LIBRARY_PATH="$root/usr/lib:$root/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            unset APPIMAGE APPIMAGE_EXTRACT_AND_RUN
+            # The AppImage runtime exports APPIMAGE; the updater, startup
+            # recovery and managed-install handling key on it (#3910 F1).
+            case $target in
+                /*) export APPIMAGE="$target" ;;
+            esac
+            exec "$run" "$@"
+        fi
     fi
     unset APPIMAGE APPDIR LD_LIBRARY_PATH APPIMAGE_EXTRACT_AND_RUN
     APPIMAGE_EXTRACT_AND_RUN=1 exec "$target" "$@"
-}
-runtime_exec() {
-    select_runtime_sh
-    selected_exec "$@"
-}
-build_bound_sh() {
-    is_owned_regular_0600 "$parent/.appimage-build" || return 1
-    _bb_identity=$(file_identity_sh "$target") || return 1
-    _bb_record=$(cat -- "$parent/.appimage-build") || return 1
-    test "$_bb_record" = "$1 $_bb_identity"
 }
 # APPLY tests these functions in an if condition, so set -e does not
 # propagate errors from individual commands inside them.
@@ -495,7 +444,13 @@ activate_unpacked_build_sh() {
         mv -- "$_aub_src" "$_aub_dest" || return 1
     fi
     sync -- "$_aub_dest" "$parent/unpacked" || return 1
-    write_unpacked_active_sh "$_aub_build"
+    (
+        umask 077
+        printf '%s\n' "$_aub_build" > "$parent/.unpacked-active.tmp"
+    ) || return 1
+    sync -- "$parent/.unpacked-active.tmp" || return 1
+    mv -f -- "$parent/.unpacked-active.tmp" "$parent/.unpacked-active" || return 1
+    sync -- "$parent/.unpacked-active" "$parent"
 }
 # `nice -n 19 ionice -c3` when available, like the Rust unpack (#4018).
 low_priority_sh() {
@@ -519,21 +474,34 @@ unpack_target_into_stage_sh() {
     ) || return 1
     test -x "$_uts_stage/unpacked-next/usr/bin/okilum"
 }
-# After the previous image and its build record are back: reselect its unpacked
-# build, or none if that is missing, not its own or cannot be written. Safe to
-# repeat; fails only while the rolled back build may still be selected.
 restore_previous_unpacked_active_sh() {
-    test "$target_name" = Okilum.AppImage || return 0
-    _rpus_build=
-    if is_owned_regular_0600 "$1/previous-unpacked-build"; then
-        _rpus_build=$(cat -- "$1/previous-unpacked-build" | tr -d '[:space:]') || _rpus_build=
-    fi
-    if test -n "$_rpus_build" && build_bound_sh "$_rpus_build" &&
-        test -x "$parent/unpacked/$_rpus_build/usr/bin/okilum" &&
-        write_unpacked_active_sh "$_rpus_build"; then
+    _rpus_stage=$1
+    if ! is_owned_regular_0600 "$_rpus_stage/previous-unpacked-build"; then
+        clear_unpacked_active_sh
         return 0
     fi
-    clear_unpacked_active_sh
+    _rpus_build=$(cat -- "$_rpus_stage/previous-unpacked-build" | tr -d '[:space:]')
+    case $_rpus_build in
+        *[!0-9]*)
+            clear_unpacked_active_sh
+            return 1
+            ;;
+        '')
+            clear_unpacked_active_sh
+            return 1
+            ;;
+    esac
+    if test ! -x "$parent/unpacked/$_rpus_build/usr/bin/okilum"; then
+        clear_unpacked_active_sh
+        return 1
+    fi
+    (
+        umask 077
+        printf '%s\n' "$_rpus_build" > "$parent/.unpacked-active.tmp"
+    )
+    sync -- "$parent/.unpacked-active.tmp"
+    mv -f -- "$parent/.unpacked-active.tmp" "$parent/.unpacked-active"
+    sync -- "$parent/.unpacked-active" "$parent"
 }
 prune_unpacked_builds_sh() {
   test "$target_name" = Okilum.AppImage || return 0
@@ -628,8 +596,7 @@ pub(crate) fn activate_from_stage(image: &Path, stage: &Path, build: u64) -> Res
     Ok(())
 }
 
-/// Reselect the unpacked build of the restored `image`. On error none is
-/// selected, unless the record could not be changed at all.
+#[allow(dead_code)] // Shell APPLY parity; exercised by unit tests.
 pub(crate) fn restore_unpacked_active_from_stage(image: &Path, stage: &Path) -> Result<()> {
     let record = stage.join(STAGE_PREVIOUS_BUILD_FILE);
     if record.symlink_metadata().is_err() {
@@ -658,10 +625,6 @@ pub(crate) fn restore_unpacked_active_from_stage(image: &Path, stage: &Path) -> 
     if verify_tree(&tree).is_err() {
         remove_active(image)?;
         anyhow::bail!("Previous unpacked build {build} is missing or not runnable");
-    }
-    if crate::installation::recorded_build_for(image) != Some(build) {
-        remove_active(image)?;
-        anyhow::bail!("Unpacked build {build} does not belong to the restored AppImage");
     }
     write_active_record(image, build)
 }
@@ -954,21 +917,6 @@ mod tests {
         fs::create_dir(&other).unwrap();
         std::os::unix::fs::symlink(&other, &lib).unwrap();
         assert!(verify_tree(&tree).is_err());
-    }
-
-    #[test]
-    fn verify_tree_rejects_symlinked_usr_and_bin() {
-        for part in ["usr", "usr/bin"] {
-            let home = tempfile::tempdir().unwrap();
-            let tree = home.path().join("tree");
-            let source = fixture_unpack_source(home.path());
-            copy_tree(&source.join("squashfs-root"), &tree).unwrap();
-            verify_tree(&tree).unwrap();
-            let moved = home.path().join("moved");
-            fs::rename(tree.join(part), &moved).unwrap();
-            std::os::unix::fs::symlink(&moved, tree.join(part)).unwrap();
-            assert!(verify_tree(&tree).is_err(), "{part}");
-        }
     }
 
     #[test]

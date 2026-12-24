@@ -131,14 +131,13 @@ After relaunching the previous version the helper watches it for 15 seconds,
 without the update lock and without signalling it. A non-zero exit in that time
 shows a dialog with the reason the update stopped; status 0 (the user quit) does
 not. If the installed file changed and cannot be verified, it is not started and
-the dialog asks for a new download (#4088). After a refusal or rollback the
+the dialog asks for a new download (#4088). After a refusal the
 active unpacked build runs only if the build record bound to the verified
 AppImage names it; otherwise the AppImage itself runs. That choice is made once,
-under the update lock, so another Okilum update cannot change it afterwards;
-files replaced by anything else after the lock is released are not detected.
-A rollback restores the build record and the unpacked selection before it clears
-the apply state, so the next start finishes an interrupted one. Session end
-(TERM, HUP, INT) before the swap stops the helper without a relaunch. Only a rollback sets
+under the update lock, and only reads the records. A manual restore at the same
+moment can still decide which version opens, but it is always a complete one, and
+the refusal changes no installed file. Session end (TERM, HUP, INT) before the
+swap stops the helper without a relaunch. Only a rollback sets
 `OKILUM_APPIMAGE_ROLLED_BACK`; a refusal leaves the installed file in place.
 A later session exit never rolls back a committed update. The recovery directory
 is printed in the diagnostic log; it contains `previous.AppImage` and `apply.log`.

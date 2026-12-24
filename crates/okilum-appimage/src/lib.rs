@@ -1290,10 +1290,9 @@ restore_verified_copy() {
     test "$prev_actual" = "$original" || return 1
     mv -f -- "$stage/previous.AppImage" "$target" || return 1
     restored_stage=$stage
-    # Clear the state last: until then every start repeats the rest.
-    restore_previous_build_record_sh "$stage" "$target"
-    restore_previous_unpacked_active_sh "$stage" || return 1
     sync -- "$target" "$parent" || return 1
+    restore_previous_build_record_sh "$stage" "$target"
+    restore_previous_unpacked_active_sh "$stage"
     remove_state
 }
 # The journal mirror's tee writes the log asynchronously; give it a second.
@@ -1357,15 +1356,17 @@ check_restart() {
     test "$rc" -eq 0 || restart_failed "$3 exited during restart (status $rc)."
 }
 relaunch_previous() {
-    select_runtime_sh verified
     exec 9>&-
     unset APPIMAGE APPDIR LD_LIBRARY_PATH APPIMAGE_EXTRACT_AND_RUN OKILUM_APPIMAGE_UPDATE_RECEIPT
     (
         trap - PIPE
         if test -n "$restored_stage"; then
             export OKILUM_APPIMAGE_ROLLED_BACK="$restored_stage"
+        else
+            # A refusal: start what was selected under the lock.
+            read_active_build_sh() { build=$verified_build; test -n "$build"; }
         fi
-        selected_exec "$@"
+        runtime_exec "$@"
     ) </dev/null 9>&- &
     restored=$!
     info=$(proc_stat_info "$restored") || info="gone 0"
@@ -1394,6 +1395,19 @@ cleanup_unapplied() {
         remove_state || :
     fi
 }
+# After a refusal only $target itself was checksummed. Use the active unpacked
+# build only if the build record bound to that file (size, mtime, inode) names
+# it, otherwise the AppImage. Reads once, under the update lock; changes nothing.
+select_verified_build() {
+    verified_build=
+    read_active_build_sh && is_owned_regular_0600 "$parent/.appimage-build" || return 0
+    identity=$(file_identity_sh "$target") || return 0
+    test "$(cat -- "$parent/.appimage-build")" = "$build $identity" || return 0
+    for dir in "$parent/unpacked/$build" "$parent/unpacked/$build/usr" "$parent/unpacked/$build/usr/bin"; do
+        test ! -L "$dir" || return 0
+    done
+    verified_build=$build
+}
 refuse_before_swap() {
     trap - EXIT
     reason=$1
@@ -1403,6 +1417,7 @@ refuse_before_swap() {
     if test ! -L "$target" && test -f "$target" && test -x "$target" &&
         actual=$(sha256sum < "$target" 2>/dev/null) &&
         test "${actual%% *}" = "$original"; then
+        select_verified_build
         relaunch_previous "$@"
         exit 1
     fi
@@ -1502,14 +1517,13 @@ unset APPIMAGE APPDIR LD_LIBRARY_PATH APPIMAGE_EXTRACT_AND_RUN
 helper_pid=$$
 helper_info=$(proc_stat_info "$helper_pid")
 helper_start=${helper_info#* }
-select_runtime_sh
 (
     while test ! -f "$stage/probe-go"; do
         child_alive "$helper_pid" "$helper_start" || exit 1
         sleep 0.02
     done
     trap - PIPE
-    OKILUM_APPIMAGE_UPDATE_RECEIPT="$stage" selected_exec "$@"
+    OKILUM_APPIMAGE_UPDATE_RECEIPT="$stage" runtime_exec "$@"
 ) 9>&- &
 child=$!
 child_info=$(proc_stat_info "$child")
@@ -2680,8 +2694,8 @@ trace_stage shell-start
                 "trace_stage post-rename-message\necho 'Applied;",
             ),
             (
-                "OKILUM_APPIMAGE_UPDATE_RECEIPT=\"$stage\" selected_exec",
-                "trace_stage child-spawn\nOKILUM_APPIMAGE_UPDATE_RECEIPT=\"$stage\" selected_exec",
+                "OKILUM_APPIMAGE_UPDATE_RECEIPT=\"$stage\" runtime_exec",
+                "trace_stage child-spawn\nOKILUM_APPIMAGE_UPDATE_RECEIPT=\"$stage\" runtime_exec",
             ),
             (
                 "if test -f \"$stage/started\"; then",
