@@ -67,3 +67,8 @@ class TestProcessNofile(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn('SHOULD_NOT_RUN', result.stdout)
         self.assertIn('Cannot raise test process soft nofile limit', result.stderr)
+
+
+class Q2412Control(unittest.TestCase):
+    def test_deliberately_broken(self):
+        self.assertEqual(1, 2)
