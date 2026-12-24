@@ -10,10 +10,7 @@ fn pending(ids: &[&str]) -> Fake {
 }
 
 fn offline() -> Fake {
-    Fake::new([(
-        "mcp:app",
-        Err(GatewayError::Unreachable("offline".into())),
-    )])
+    Fake::new([("mcp:app", Err(GatewayError::Unreachable("offline".into())))])
 }
 
 fn observe(ledger: &mut Ledger, fake: &Arc<Fake>, answers: &Answers, at: u64) -> View {
