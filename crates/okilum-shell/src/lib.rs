@@ -798,6 +798,8 @@ struct Reader {
     workbench_current: bool,
     /// The root and kind of rows `now_rows_drawn` was last recorded for.
     now_rows_traced: Option<(PathBuf, bool)>,
+    /// The opening that a row of Now started last.
+    now_row_opening: Option<reader_pane::Ticket>,
     workbench_pending: u64,
     workbench_clock_minute: u64,
     workbench_times: std::collections::BTreeMap<u64, String>,

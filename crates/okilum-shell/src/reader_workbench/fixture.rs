@@ -271,6 +271,21 @@ impl WorkbenchMut<'_, '_> {
             .refresh_inventory(Default::default(), window, self.cx);
     }
 
+    /// Activates a row; its opening waits until `hold` receives.
+    pub fn open_row(
+        &mut self,
+        path: &str,
+        hold: Option<async_channel::Receiver<()>>,
+        window: &mut Window,
+    ) {
+        self.reader.pane.preparation_hold = hold;
+        self.reader.open_now_row(path, window, self.cx);
+    }
+
+    pub fn retry(&mut self, window: &mut Window) {
+        self.reader.retry_loading(window, self.cx);
+    }
+
     pub fn bump_watcher_generation(&mut self) {
         self.reader.watcher_generation += 1;
     }

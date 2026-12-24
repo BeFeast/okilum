@@ -117,43 +117,8 @@ impl Reader {
         self.workbench_scroll.set_offset(offset);
     }
 
-    /// Open a row. Rows that are still being checked may name a note deleted
-    /// since: that stays on Now with a short message instead of an error.
-    pub(super) fn open_now_row(
-        &mut self,
-        path: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.workbench_current {
-            self.open_checked_now_row(&path, window, cx);
-            return;
-        }
-        let root = self.vault_root.clone();
-        let file = root.join(&path);
-        let gone = cx.background_executor().spawn(async move {
-            std::fs::symlink_metadata(file)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let gone = gone.await;
-            let _ = this.update_in_own_window(cx, |this, window, cx| {
-                if this.vault_root != root || !this.showing_now_feed() {
-                    return;
-                }
-                if gone {
-                    let title = this.vault.note_title(&path);
-                    let message = format!("«{title}» is no longer in the vault");
-                    reader_toast::transient(message, window, cx);
-                } else {
-                    this.open_checked_now_row(&path, window, cx);
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn open_checked_now_row(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// Open a row at once, as every other list does: the newest choice wins.
+    pub(super) fn open_now_row(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         let folder = self.vault.entries.iter().any(|entry| {
             entry.path == path && entry.kind == okilum_core::vault::EntryKind::Directory
         });
@@ -161,7 +126,33 @@ impl Reader {
             self.reveal_in_tree(path, window, cx);
         } else {
             self.open_note(path, None, window, cx);
+            self.now_row_opening = Some(self.pane.preparation_ticket());
         }
+    }
+
+    /// A row of Now may name a note deleted since. If its opening is still the
+    /// newest one, go back to Now with a short message instead of an error.
+    pub(crate) fn return_to_now(
+        &mut self,
+        rel: &str,
+        error: &anyhow::Error,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let missing = error.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        });
+        let ticket = Some(self.pane.preparation_ticket());
+        if !missing || self.now_row_opening.take() != ticket {
+            return false;
+        }
+        self.ui_state.now_page = true;
+        let message = format!("«{}» is no longer in the vault", self.vault.note_title(rel));
+        reader_toast::transient(message, window, cx);
+        cx.notify();
+        true
     }
 
     /// Record the first frame with early rows and the first with current ones.

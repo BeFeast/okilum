@@ -498,7 +498,7 @@ impl Reader {
                 on_open_project: std::rc::Rc::new(move |open, window, cx| {
                     let _ = open_reader.update(cx, |this, cx| {
                         if this.vault_root == open_root && this.watcher_generation == generation {
-                            this.open_now_row(open, window, cx);
+                            this.open_now_row(&open, window, cx);
                         }
                     });
                 }),
@@ -508,7 +508,7 @@ impl Reader {
                         {
                             return;
                         }
-                        this.open_now_row(path, window, cx);
+                        this.open_now_row(&path, window, cx);
                     });
                 }),
                 decorate: std::rc::Rc::new(move |row, path, title, is_folder| {

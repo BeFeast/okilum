@@ -225,6 +225,136 @@ fn a_refresh_keeps_rows_reading_place_and_selection(cx: &mut TestAppContext) {
     assert_eq!(selection.origin.y, selected.origin.y);
 }
 
+/// The rows of Now are not confirmed yet: the newest choice is opened, whatever
+/// order the files are read in.
+#[gpui::test]
+fn the_newest_of_two_rows_is_opened(cx: &mut TestAppContext) {
+    let start = Start::new();
+    let older = start.note("Older", 10);
+    let newer = start.note("Newer", 20);
+    start.previous_session();
+    let (reader, visual, _load) = start.restart(cx);
+    let (first, hold_first) = async_channel::bounded(1);
+    let (second, hold_second) = async_channel::bounded(1);
+    reader.update_in(visual, |r, window| {
+        r.open_row(&older, Some(hold_first), window);
+        r.open_row(&newer, Some(hold_second), window);
+    });
+    visual.run_until_parked();
+    let shown = |visual: &mut VisualTestContext| reader.update(visual, |r| r.current_rel());
+    first.try_send(()).unwrap();
+    visual.run_until_parked();
+    assert_eq!(shown(visual), "", "the older choice is not opened");
+    second.try_send(()).unwrap();
+    visual.run_until_parked();
+    assert_eq!(shown(visual), newer);
+    assert!(!reader.showing_now_feed(visual));
+}
+
+#[gpui::test]
+fn an_older_missing_row_does_not_return_to_now(cx: &mut TestAppContext) {
+    let start = Start::new();
+    let gone = start.note("Gone", 10);
+    let kept = start.note("Kept", 20);
+    start.previous_session();
+    std::fs::remove_file(start.root.join(&gone)).unwrap();
+    let (reader, visual, _load) = start.restart(cx);
+    let (first, hold_first) = async_channel::bounded(1);
+    reader.update_in(visual, |r, window| {
+        r.open_row(&gone, Some(hold_first), window);
+        r.open_row(&kept, None, window);
+    });
+    visual.run_until_parked();
+    first.try_send(()).unwrap();
+    visual.run_until_parked();
+    assert_eq!(reader.update(visual, |r| r.current_rel()), kept);
+    assert!(!reader.showing_now_feed(visual));
+}
+
+/// Retry starts another load; an opening from before it is not taken over.
+#[gpui::test]
+fn a_retry_drops_an_opening_from_before_it(cx: &mut TestAppContext) {
+    let start = Start::new();
+    let note = start.note("App", 10);
+    start.previous_session();
+    let (reader, visual, _load) = start.restart(cx);
+    let (opening, hold) = async_channel::bounded(1);
+    reader.update_in(visual, |r, window| {
+        r.open_row(&note, Some(hold), window);
+        r.retry(window);
+    });
+    visual.run_until_parked();
+    let _ = opening.try_send(());
+    visual.run_until_parked();
+    assert_eq!(reader.update(visual, |r| r.current_rel()), "");
+}
+
+/// Prints the memory of one early build and the time to keep a scrolled list
+/// in place, which runs on the UI thread.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "measurement"]
+fn now_early_cost() {
+    let resident = |key: &str| {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|line| line.starts_with(key)).unwrap();
+        let kib = line.split_whitespace().nth(1).unwrap();
+        kib.parse::<f64>().unwrap() / 1024.
+    };
+    let start = Start::new();
+    timing_vault(&start, 9400);
+    start.previous_session();
+    let bank = load_source_bank(&start.root, &start.opts()).unwrap();
+    for _ in 0..3 {
+        std::fs::write("/proc/self/clear_refs", "5").unwrap();
+        let before = resident("VmRSS");
+        let copy = bank.clone();
+        let copied = resident("VmRSS");
+        let early = ui::early(&copy, &start.root).unwrap();
+        let (peak, after) = (resident("VmHWM"), resident("VmRSS"));
+        println!(
+            "NOW memory MiB: before {before:.1}, copy +{:.1}, peak +{:.1}, kept +{:.1}",
+            copied - before,
+            peak - before,
+            after - before
+        );
+        drop((copy, early));
+    }
+    for projects in [200, 2000, 9400] {
+        let now = 40 * okilum_core::workbench::DAY;
+        let index = |shift: u64| {
+            let mut index = okilum_core::workbench::Index::default();
+            for n in 0..projects {
+                let path = format!("Dev/Projects/P{n:05}/note.md");
+                index.replace(&path, "", now - 60 * (1 + (n + shift * 7) % projects));
+            }
+            index.refresh(now, now - 1000, now - okilum_core::workbench::DAY);
+            index
+        };
+        let (previous, next) = (index(0), index(1));
+        let (activity, open) = (Default::default(), ["domain-Dev".to_owned()].into());
+        let list = |index| ui::Projects {
+            index,
+            t3_activity: &activity,
+            current_rel: "",
+            now_expanded: &open,
+        };
+        let mut times: Vec<f64> = (0..21)
+            .map(|_| {
+                let started = Instant::now();
+                let offset = projects as f32 * 13.;
+                std::hint::black_box(ui::anchored_shift(&list(&previous), &list(&next), offset));
+                started.elapsed().as_secs_f64() * 1000.
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        println!(
+            "NOW anchor {projects} expanded projects: median {:.3} ms, worst {:.3} ms",
+            times[10], times[20]
+        );
+    }
+}
+
 /// The first start has nothing saved: its rows come from the finished scan,
 /// not after the search data. An unchanged restart builds them only once.
 #[test]
@@ -252,22 +382,10 @@ fn early_rows_do_not_wait_for_search_data() {
 #[test]
 #[ignore = "measurement"]
 fn now_start_timing() {
-    let notes = std::env::var("OKILUM_NOW_NOTES").map_or(9400, |n| n.parse().unwrap());
+    let notes = std::env::var("OKILUM_NOW_NOTES").map_or(9400_usize, |n| n.parse().unwrap());
     let rounds = std::env::var("OKILUM_NOW_ROUNDS").map_or(5, |n| n.parse().unwrap());
     let start = Start::new();
-    for n in 0..notes {
-        let project = n % 200;
-        let text = format!(
-            "---\ntitle: Note {n}\ntype: note\nstatus: active\ntags: [a, b{}]\n---\n# Note {n}\n\n\
-             See [[note-{:05}]] and [[note-{:05}]].\n\n{}",
-            n % 17,
-            (n * 7 + 1) % notes,
-            (n * 13 + 5) % notes,
-            "Plain paragraph with several ordinary words in it.\n\n".repeat(20 + n % 30),
-        );
-        let path = format!("Dev/Projects/P{project:03}/s{}/note-{n:05}.md", n % 3);
-        write(&start.root.join(path), &text, (n as u64 * 397) % 3_000_000);
-    }
+    timing_vault(&start, notes);
     let mut table = std::collections::BTreeMap::<(String, String), Vec<f64>>::new();
     // Round 0 warms the file cache and is not counted.
     for round in 0..=rounds {
@@ -291,6 +409,22 @@ fn now_start_timing() {
         let (low, high) = (samples[0], samples[samples.len() - 1]);
         let median = samples[samples.len() / 2];
         println!("NOW {case:<19} {step:<32} {median:>8.1} ({low:.1}-{high:.1})");
+    }
+}
+
+fn timing_vault(start: &Start, notes: usize) {
+    for n in 0..notes {
+        let project = n % 200;
+        let text = format!(
+            "---\ntitle: Note {n}\ntype: note\nstatus: active\ntags: [a, b{}]\n---\n# Note {n}\n\n\
+             See [[note-{:05}]] and [[note-{:05}]].\n\n{}",
+            n % 17,
+            (n * 7 + 1) % notes,
+            (n * 13 + 5) % notes,
+            "Plain paragraph with several ordinary words in it.\n\n".repeat(20 + n % 30),
+        );
+        let path = format!("Dev/Projects/P{project:03}/s{}/note-{n:05}.md", n % 3);
+        write(&start.root.join(path), &text, (n as u64 * 397) % 3_000_000);
     }
 }
 

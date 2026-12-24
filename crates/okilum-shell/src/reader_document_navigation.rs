@@ -170,6 +170,9 @@ impl Reader {
             Ok(document) => document,
             Err(error) => {
                 diagnostic_error!("Document unavailable: {error:#}");
+                if self.return_to_now(&request.rel, &error, window, cx) {
+                    return;
+                }
                 #[cfg(target_os = "macos")]
                 if let Some(error) = error.downcast_ref::<reader_icloud::DownloadError>() {
                     self.link_notice = Some(error.to_string().into());
