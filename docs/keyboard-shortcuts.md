@@ -225,7 +225,8 @@ on macOS use Control+1…4 to avoid the Option text-input layer. A view the file
 does not offer is a no-op. Ctrl+Shift+[ / ] folds/unfolds the active view without
 switching views. Linux accepts both unshifted bracket+Shift and the reported
 shifted character; macOS accepts Control+{ / } as reported by its event layer.
-Ctrl+Shift+C copies a node in the code context; notes retain Copy as Markdown
+Ctrl+Shift+C copies a node in the read-only code context, not while the file is
+edited (#4338); notes retain Copy as Markdown
 on their existing platform shortcut. Alt/Option+PageUp and PageDown selects the
 previous/next text part. All commands are listed and rebindable; hints use the
 live keymap. macOS Mission Control priority requires installed-beta verification.
@@ -252,7 +253,7 @@ defaults use Ctrl+Shift there:
 
 | Action | macOS | Linux | Windows |
 |---|---|---|---|
-| Copy as Rich Text | ⌥⌘C | Ctrl+Alt+C | Ctrl+Shift+H |
+| Copy as Rich Text | ⇧⌘H | Ctrl+Alt+C | Ctrl+Shift+H |
 | Note width | ⌥⌘W | Ctrl+Alt+W | Ctrl+Shift+W |
 | Projects | ⌥⌘P | Ctrl+Alt+P | Ctrl+Shift+P |
 | Open code block externally | ⌥⌘E | Ctrl+Alt+E | Ctrl+Shift+D |
@@ -264,6 +265,9 @@ defaults use Ctrl+Shift there:
 The Windows column also avoids Ctrl+Shift+B and Ctrl+Shift+F, which
 Microsoft Pinyin takes for its emoji panel and its Simplified/Traditional
 switch.
+
+⌥⌘C on macOS is Copy vault path, as Finder's Copy as Pathname; Copy as Rich
+Text used it too and moved to ⇧⌘H (#4338).
 
 The Mac Copy node binding intentionally follows parent manager default 17
 (Ctrl+Shift+C), overriding #2810 Original item 14's Shift+Cmd+C wording. The
