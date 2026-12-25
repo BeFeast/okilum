@@ -140,7 +140,7 @@ suite daemon-access 120 cargo test --locked -p okilum-sync-controller --test dae
 # inherited AppImage/update-receipt variables would otherwise enable it.
 OKILUM_SPRINT_BUILD=1 OKILUM_RELEASE_VERSION='Sprint CI' \
     APPIMAGE=/nonexistent/OkilumSprint.AppImage OKILUM_APPIMAGE_UPDATE_RECEIPT=/nonexistent/receipt \
-    suite sprint-distribution 600 cargo test --locked -p okilum-shell --lib --features linux-sprint sprint_distribution --no-fail-fast -- --test-threads=1
+    suite sprint-distribution 600 cargo test --locked -p okilum-shell --lib --test cored_command --features linux-sprint sprint_distribution --no-fail-fast -- --test-threads=1
 suite shell-no-default-features 600 cargo check -p okilum-shell --no-default-features
 suite portable-reader 300 cargo test -p okilum-core --no-default-features --test portable_reader --no-fail-fast
 # Vendored gpui-kit tests when the patch stack changes (otherwise a skip line).

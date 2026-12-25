@@ -96,8 +96,8 @@ MCP never write.
 Both surfaces are read-only and share `view_api: 0` JSON output (see
 [PROTOCOL.md](PROTOCOL.md#declarative-views)):
 
-- **CLI:** `okilum-cored view <file> [--arg k=v]... [--as-of RFC3339] [--format json|md] [--all-fields]`
-  and `okilum-cored view --validate <file|dir> [--coverage]`. Exit codes: `0`
+- **CLI:** `okilum cored view <file> [--arg k=v]... [--as-of RFC3339] [--format json|md] [--all-fields]`
+  and `okilum cored view --validate <file|dir> [--coverage]`. Exit codes: `0`
   ok, `1` error findings, `2` usage or I/O error.
 - **MCP:** `run_view {path, args?, as_of?, all_fields?}` and
   `validate_view {path}`.
