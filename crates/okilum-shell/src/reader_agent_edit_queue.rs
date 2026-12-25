@@ -184,15 +184,12 @@ impl Reader {
             let input = cx.new(|cx| {
                 InputState::new(window, cx).placeholder("Short instruction for the agent…")
             });
-            let reader = cx.entity();
             let submit = cx.subscribe_in(
                 &input,
                 window,
-                move |_, _, event: &InputEvent, window, cx| {
+                |reader, _, event: &InputEvent, window, cx| {
                     if matches!(event, InputEvent::PressEnter { .. }) {
-                        reader.update(cx, |reader, cx| {
-                            reader.submit_queue_prompt(window, cx);
-                        });
+                        reader.submit_queue_prompt(window, cx);
                     }
                 },
             );
