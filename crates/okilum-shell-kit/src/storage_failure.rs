@@ -95,6 +95,9 @@ impl Notices {
         if self.current.is_some() && (self.failed.is_empty() || self.failed.contains(writer)) {
             self.failed.clear();
             self.current = None;
+            if let Some(listener) = &self.listener {
+                listener();
+            }
         }
     }
 
@@ -173,7 +176,8 @@ pub fn outage() -> Option<Outage> {
     notices().current
 }
 
-/// Call `listener` for each outage, at once if one has already begun.
+/// Call `listener` whenever an outage begins or ends, at once if one has already
+/// begun. [`outage`] says which it was.
 pub fn listen(listener: impl Fn() + Send + 'static) {
     notices().listen(Box::new(listener));
 }
@@ -281,7 +285,8 @@ mod tests {
         assert_eq!((count(), notices.current), (1, Some(first)));
         // Writing recovered; the next outage is news, also of the same kind.
         notices.saved("ui");
-        assert_eq!(notices.current, None);
+        assert_eq!((count(), notices.current), (2, None), "the end is told too");
+        *told.lock().unwrap() = 1;
         notices.fail(Some("history"), Reason::Full);
         let second = notices.current.unwrap();
         assert_eq!(count(), 2);
@@ -301,8 +306,9 @@ mod tests {
         // Over: a closing window brings nothing back.
         let third = notices.current.unwrap();
         notices.saved("history");
+        assert_eq!(count(), 5);
         assert!(!notices.tell_again(third, true));
-        assert_eq!(count(), 4);
+        assert_eq!(count(), 5);
         // Recovered before anything could be shown: nothing left to say.
         let mut early = Notices::new();
         early.fail(None, Reason::Full);

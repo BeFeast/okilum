@@ -702,3 +702,211 @@ fn issue2044_sibling_conflict_copies_mount_and_remove_the_note_banner(cx: &mut T
         "# Note\n\nbase line\n"
     );
 }
+
+/// Opens `rel` in Edit, types "mine " and lets another program write `theirs`.
+fn conflicted<'a>(
+    cx: &'a mut TestAppContext,
+    dir: &Path,
+    profile: u8,
+    rel: &str,
+    theirs: &str,
+) -> (OpenNoteSyncReader, &'a mut VisualTestContext) {
+    let (reader, visual) = open(cx, dir, profile);
+    if rel != "note.md" {
+        open_added(visual, &reader, dir, rel, "# Base\n");
+    }
+    visual.update(|window, cx| reader.toggle_source(window, cx));
+    visual.run_until_parked();
+    type_mine(visual, &reader);
+    outside(visual, &reader, dir, rel, theirs);
+    (reader, visual)
+}
+
+/// Adds a file and opens it once the vault lists it.
+fn open_added(
+    visual: &mut VisualTestContext,
+    reader: &OpenNoteSyncReader,
+    dir: &Path,
+    rel: &str,
+    text: &str,
+) {
+    std::fs::write(dir.join("vault").join(rel), text).unwrap();
+    let start = std::time::Instant::now();
+    while visual.read(|cx| reader.current_rel(cx)) != rel {
+        assert!(start.elapsed() < Duration::from_secs(10), "{rel} opens");
+        std::thread::sleep(Duration::from_millis(50));
+        visual.executor().advance_clock(Duration::from_millis(250));
+        visual.run_until_parked();
+        visual.update(|window, cx| reader.open_note(rel, window, cx));
+        visual.run_until_parked();
+    }
+}
+
+fn type_mine(visual: &mut VisualTestContext, reader: &OpenNoteSyncReader) -> String {
+    let editor = visual.read(|cx| reader.input(cx));
+    editor.update_in(visual, |i, window, cx| {
+        i.replace_text_in_range(Some(0..0), "mine ", window, cx)
+    });
+    editor.read_with(visual, |i, _| i.value().to_string())
+}
+
+/// Another program writes the file; returns once the background read saw it.
+fn outside(
+    visual: &mut VisualTestContext,
+    reader: &OpenNoteSyncReader,
+    dir: &Path,
+    rel: &str,
+    text: &str,
+) {
+    std::fs::write(dir.join("vault").join(rel), text).unwrap();
+    settle(visual, reader, "outside change is known", |r, cx| {
+        r.conflict_detected(cx) && r.compare(cx).3.as_deref() == Some(text)
+    });
+}
+
+/// Time to look at what Compare shows.
+fn look(visual: &mut VisualTestContext) {
+    visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_millis(600));
+    visual.run_until_parked();
+}
+
+fn keep_mine(visual: &mut VisualTestContext, reader: &OpenNoteSyncReader) {
+    visual.update(|window, cx| reader.resolve_source(false, window, cx));
+}
+
+fn compared(visual: &VisualTestContext, reader: &OpenNoteSyncReader) -> Option<String> {
+    visual.read(|cx| {
+        let (view, open, ..) = reader.compare(cx);
+        open.then(|| view.read(cx).value().to_string())
+    })
+}
+
+#[gpui::test]
+fn issue4377_keep_mine_replaces_only_the_version_compare_shows(cx: &mut TestAppContext) {
+    // Vault window, shared session, single folder; and an agent rules file.
+    for (profile, rel) in [
+        (0, "note.md"),
+        (1, "note.md"),
+        (2, "note.md"),
+        (0, "AGENTS.md"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("vault").join(rel);
+        let on_disk = || std::fs::read_to_string(&file).unwrap();
+        let (reader, visual) = conflicted(cx, dir.path(), profile, rel, "theirs B\n");
+        visual.update(|window, cx| reader.toggle_compare(window, cx));
+        look(visual);
+        assert_eq!(compared(visual, &reader).as_deref(), Some("theirs B\n"));
+        let view = visual.read(|cx| reader.compare(cx).0);
+        view.update(visual, |view, cx| view.set_selected_range(2..5, cx));
+
+        // A second change, while B is on screen.
+        outside(visual, &reader, dir.path(), rel, "theirs C\n");
+        let selection = view.read_with(visual, |view, _| view.selected_range());
+        let outdated = visual.read(|cx| reader.compare(cx).2);
+        let notice = visual.read(|cx| reader.link_notice(cx));
+        let still = compared(visual, &reader);
+        keep_mine(visual, &reader);
+        assert_eq!(
+            on_disk(),
+            "theirs C\n",
+            "C was never shown: {profile} {rel}"
+        );
+        assert_eq!(still.as_deref(), Some("theirs B\n"), "B stays while read");
+        assert_eq!(selection, 2..5, "the refresh keeps the selection");
+        assert!(outdated, "Compare says that the file changed again");
+        assert!(notice.unwrap().contains("changed again"));
+        assert_eq!(compared(visual, &reader).as_deref(), Some("theirs C\n"));
+
+        // A third change that no background read has seen yet, and more typing.
+        look(visual);
+        std::fs::write(&file, "theirs D\n").unwrap();
+        let mine = type_mine(visual, &reader);
+        keep_mine(visual, &reader);
+        assert_eq!(
+            on_disk(),
+            "theirs D\n",
+            "D was never shown: {profile} {rel}"
+        );
+        assert_eq!(compared(visual, &reader).as_deref(), Some("theirs D\n"));
+
+        // D was shown, so this choice is about D.
+        look(visual);
+        keep_mine(visual, &reader);
+        assert_eq!(on_disk(), mine);
+        visual.read(|cx| assert!(!reader.conflict_detected(cx)));
+        assert_eq!(compared(visual, &reader), None);
+        visual.update(|window, _| window.remove_window());
+        visual.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn issue4377_keep_mine_with_compare_closed_shows_the_file_first(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("vault/note.md");
+    let on_disk = || std::fs::read_to_string(&file).unwrap();
+    let (reader, visual) = conflicted(cx, dir.path(), 0, "note.md", "theirs B\n");
+    // Compare showed B once and was closed; C and D came later.
+    visual.update(|window, cx| reader.toggle_compare(window, cx));
+    look(visual);
+    visual.update(|window, cx| reader.toggle_compare(window, cx));
+    outside(visual, &reader, dir.path(), "note.md", "theirs C\n");
+    outside(visual, &reader, dir.path(), "note.md", "theirs D\n");
+    let mine = type_mine(visual, &reader);
+    keep_mine(visual, &reader);
+    assert_eq!(on_disk(), "theirs D\n", "D was never shown");
+    assert_eq!(compared(visual, &reader).as_deref(), Some("theirs D\n"));
+    keep_mine(visual, &reader);
+    assert_eq!(on_disk(), "theirs D\n", "a double-click is one choice");
+    look(visual);
+    keep_mine(visual, &reader);
+    assert_eq!(on_disk(), mine);
+}
+
+#[gpui::test]
+fn issue4377_keep_mine_after_a_deleted_note_returned_twice(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("vault/note.md");
+    let (reader, visual) = conflicted(cx, dir.path(), 0, "note.md", "theirs A\n");
+    std::fs::remove_file(&file).unwrap();
+    for _ in 0..12 {
+        std::thread::sleep(Duration::from_millis(50));
+        look(visual);
+    }
+    outside(visual, &reader, dir.path(), "note.md", "theirs B\n");
+    visual.update(|window, cx| reader.toggle_compare(window, cx));
+    look(visual);
+    assert_eq!(compared(visual, &reader).as_deref(), Some("theirs B\n"));
+    outside(visual, &reader, dir.path(), "note.md", "theirs C\n");
+    keep_mine(visual, &reader);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs C\n");
+    assert_eq!(compared(visual, &reader).as_deref(), Some("theirs C\n"));
+}
+
+/// Code files have the same choices in their status line. A Save that finds a
+/// newer version must not leave Compare claiming to show the file on disk.
+#[gpui::test]
+fn issue4377_code_file_compare_says_the_file_changed_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("vault/tool.py");
+    let (reader, visual) = open(cx, dir.path(), 0);
+    open_added(visual, &reader, dir.path(), "tool.py", "base = 1\n");
+    visual.update(|window, cx| reader.toggle_source(window, cx));
+    visual.run_until_parked();
+    let mine = type_mine(visual, &reader);
+    std::fs::write(&file, "theirs = 2\n").unwrap();
+    visual.update(|_, cx| assert!(!reader.save_source(cx)));
+    visual.update(|window, cx| reader.toggle_compare(window, cx));
+    look(visual);
+    std::fs::write(&file, "theirs = 3\n").unwrap();
+    visual.update(|_, cx| assert!(!reader.save_source(cx)));
+    visual.read(|cx| assert!(reader.compare(cx).2, "Compare says it changed again"));
+    keep_mine(visual, &reader);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs = 3\n");
+    assert_eq!(compared(visual, &reader).as_deref(), Some("theirs = 3\n"));
+    look(visual);
+    keep_mine(visual, &reader);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), mine);
+}

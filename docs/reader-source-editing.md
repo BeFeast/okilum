@@ -293,9 +293,12 @@ paste or drop does not wait for filesystem notifications to display its image.
 
 A byte comparison with the opened base guards every changed save. An external
 change blocks navigation and app-owned Quit until Reload or Keep mine resolves
-it. Compare shows the current disk source above the editable draft. Keep mine is
-explicit and checks the reviewed disk version again; a subsequent change remains
-a conflict. No conflict markers or automatic merge are written into notes.
+it. Compare opens with the current disk source above the editable draft. A later
+outside change does not move the text being read: the line above it says that the
+file changed again, and Compare versions then shows the new one. Keep mine can
+replace only the version Compare shows. If that version is no longer on disk, or
+Compare was closed, it opens the current one and asks again (#4377). No conflict
+markers or automatic merge are written into notes.
 
 Every native mutation, including undo/redo, queues a background recovery write.
 Obsolete writes cannot replace newer drafts or a completed save. The editor shows

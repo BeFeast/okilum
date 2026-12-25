@@ -126,6 +126,8 @@ use okilum_core::source_projection::revision::Text as DraftText;
 const RECOVERY_PAUSE: std::time::Duration = std::time::Duration::from_millis(300);
 #[cfg(any(test, feature = "reader-test-support"))]
 thread_local! { static LIVE_PREPARES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(all(feature = "reader-test-support", not(test)))]
+thread_local! { static UNCHANGED_REREADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 #[cfg(any(test, feature = "reader-test-support"))]
 thread_local! { static FAIL_AUTOSAVE_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 const AUTOSAVE_START_NOTICE: &str = "Automatic Save couldn’t start. Your edits are still here. Retry Save or keep this window open.";
@@ -225,10 +227,9 @@ pub(super) struct Editing {
     block_cache: block_context::WorkerCache,
     input: Entity<EditorState>,
     pub(crate) live_host: Entity<okilum_shell_editor::live_preview_host::LivePreviewHost>,
-    conflict: Option<String>,
+    conflict: okilum_shell_text::conflict_compare::ConflictCompare,
     conflict_detected: bool,
     conflict_copy: Option<(SourceStamp, String)>,
-    compare: bool,
     save_failed: bool,
     protecting: bool,
     recovery_epoch: u64,
@@ -250,7 +251,6 @@ pub(super) struct Editing {
     /// Saves made on the UI thread; an autosave result older than one is dropped.
     saves: u64,
     saved_at: Option<time::OffsetDateTime>,
-    current_input: Entity<EditorState>,
     /// Snapshot for the editor's context menu, which cannot read the editor.
     menu_facts: reader_reminder::MenuFacts,
     #[cfg(all(feature = "reader-test-support", not(test)))]
@@ -640,7 +640,6 @@ impl Editing {
             conflict,
             conflict_detected,
             conflict_copy,
-            compare,
             save_failed,
             protecting,
             recovery_epoch,
@@ -656,7 +655,6 @@ impl Editing {
             kept_preference,
             saves,
             saved_at,
-            current_input,
             menu_facts,
             #[cfg(all(feature = "reader-test-support", not(test)))]
             paste_outbox,
@@ -684,7 +682,6 @@ impl Editing {
             conflict,
             conflict_detected,
             conflict_copy,
-            compare,
             save_failed,
             protecting,
             recovery_epoch,
@@ -700,7 +697,6 @@ impl Editing {
             kept_preference,
             saves,
             saved_at,
-            current_input,
             menu_facts,
             #[cfg(all(feature = "reader-test-support", not(test)))]
             paste_outbox,
@@ -717,6 +713,15 @@ impl Editing {
     #[cfg(test)]
     fn status(&self) -> &'static str {
         self.status_with_dirty(self.store.has_pending_revision())
+    }
+
+    fn conflict_notice(&self) -> String {
+        let what = if self.conflict.is_outdated() {
+            "It changed again after you opened Compare."
+        } else {
+            "Reload, keep your version, or compare before saving."
+        };
+        format!("{CONFLICT_NOTICE} Your edits are still here. {what}")
     }
 
     fn status_with_dirty(&self, store_dirty: bool) -> &'static str {
@@ -1840,10 +1845,9 @@ impl Reader {
             block_cache,
             input: input.clone(),
             live_host,
-            conflict: None,
+            conflict: okilum_shell_text::conflict_compare::ConflictCompare::new(current_input),
             conflict_detected: false,
             conflict_copy: None,
-            compare: false,
             save_failed: false,
             protecting: false,
             recovery_epoch: 0,
@@ -1859,7 +1863,6 @@ impl Reader {
             kept_preference: None,
             saves: 0,
             saved_at: None,
-            current_input,
             menu_facts,
             #[cfg(all(feature = "reader-test-support", not(test)))]
             paste_outbox: test_paste_outbox,
@@ -2096,50 +2099,86 @@ impl Reader {
         cx.spawn_in(window, async move |this, cx| {
             let (observed, reviewed, refresh) = task.await;
             let _ = this.update_in_own_window(cx, |this, window, cx| {
-                if this.pane.navigation.reconciliation_generation != generation || this.vault_root != root || this.pane.current_rel != rel { return; }
-                let Some(editing) = this.pane.editing.as_mut().filter(|e| e.input.entity_id() == input_id) else { return; };
-                if editing.autosaving.is_some() { editing.refresh_deferred = true; return; }
-                if editing.saves != saves { this.refresh_source_in_background(window, cx); return; }
-                if editing.input.read(cx).source_stamp() != snapshot.stamp || editing.recovery_epoch != recovery {
-
-                    this.refresh_source_in_background(window, cx); return;
+                if this.pane.navigation.reconciliation_generation != generation
+                    || this.vault_root != root
+                    || this.pane.current_rel != rel
+                {
+                    return;
+                }
+                let Some(editing) = this
+                    .pane
+                    .editing
+                    .as_mut()
+                    .filter(|e| e.input.entity_id() == input_id)
+                else {
+                    return;
+                };
+                if editing.autosaving.is_some() {
+                    editing.refresh_deferred = true;
+                    return;
+                }
+                if editing.saves != saves {
+                    this.refresh_source_in_background(window, cx);
+                    return;
+                }
+                if editing.input.read(cx).source_stamp() != snapshot.stamp
+                    || editing.recovery_epoch != recovery
+                {
+                    this.refresh_source_in_background(window, cx);
+                    return;
                 }
                 let held = match observed {
                     Ok(raw) => this.track_deleted_observation(Some(raw), cx),
-                    Err(ref error) if missing_source(error) => this.track_deleted_observation(None, cx),
+                    Err(ref error) if missing_source(error) => {
+                        this.track_deleted_observation(None, cx)
+                    }
                     Err(_) => false,
                 };
                 let retained_cleared = this.deleted_current().is_none();
                 let editing = this.pane.editing.as_mut().unwrap();
                 if held {
-                    if this.pane.deleted_note.as_ref().is_some_and(|note| note.disk == reader_deleted_note::Disk::Different) {
+                    if this
+                        .pane
+                        .deleted_note
+                        .as_ref()
+                        .is_some_and(|note| note.disk == reader_deleted_note::Disk::Different)
+                    {
                         editing.conflict_detected = true;
-                        editing.conflict = reviewed;
+                        editing.conflict.found(reviewed, cx);
                     } else {
                         editing.save_failed = true;
                     }
-                    cx.notify(); return;
+                    cx.notify();
+                    return;
                 }
                 let was_conflict = editing.conflict_detected;
                 let was_save_failed = editing.save_failed;
-                let was_compare = editing.compare;
+                let was_compare = editing.conflict.is_open();
                 let had_notice = this.link_notice.clone();
                 let mut resume = None;
                 match refresh {
-                    Ok(Some(okilum_core::file_editor::PublicationRefresh { editor: store, outcome: result, conflict, replacement })) => {
+                    Ok(Some(okilum_core::file_editor::PublicationRefresh {
+                        editor: store,
+                        outcome: result,
+                        conflict,
+                        replacement,
+                    })) => {
                         editing.store = store;
                         editing.source_status.set(None);
-                        editing.conflict = conflict;
                         editing.conflict_detected = result == Save::Conflict;
                         let replaced = replacement.is_some();
                         let save_status = editing.save_status.clone();
                         if result != Save::Conflict {
                             editing.save_failed = false;
-                            editing.compare = false;
+                            editing.conflict.clear();
                             if was_conflict && editing.store.has_pending_revision() {
                                 resume = Some((editing.input.entity_id(), editing.recovery_epoch));
                             }
-                            if this.link_notice.as_deref().is_some_and(|n| n.starts_with(CONFLICT_NOTICE)) {
+                            if this
+                                .link_notice
+                                .as_deref()
+                                .is_some_and(|n| n.starts_with(CONFLICT_NOTICE))
+                            {
                                 this.link_notice = None;
                             }
                             if let Some(updated) = replacement {
@@ -2149,31 +2188,41 @@ impl Reader {
                         }
                         let state_changed = editing.conflict_detected != was_conflict
                             || editing.save_failed != was_save_failed
-                            || editing.compare != was_compare;
+                            || editing.conflict.is_open() != was_compare;
                         if result == Save::Conflict {
-                            this.link_notice = Some(format!("{CONFLICT_NOTICE} Your edits are still here. Reload, keep your version, or compare before saving.").into());
+                            editing.conflict.found(conflict, cx);
+                            this.link_notice = Some(editing.conflict_notice().into());
                             this.describe_source_conflict(cx);
                         }
-                        let chrome_changed =
-                            replaced || state_changed || this.link_notice != had_notice;
+                        // In a conflict, the disk may hold a newer version than before.
+                        let chrome_changed = replaced
+                            || state_changed
+                            || result == Save::Conflict
+                            || this.link_notice != had_notice;
                         if chrome_changed {
                             cx.notify();
                         } else {
+                            #[cfg(all(feature = "reader-test-support", not(test)))]
+                            UNCHANGED_REREADS.with(|count| count.set(count.get() + 1));
                             save_status.update(cx, |_, cx| cx.notify());
                         }
                     }
-                    Ok(None) if !retained || retained_cleared => this.refresh_source_in_background(window, cx),
-                    Ok(None) => {},
+                    Ok(None) if !retained || retained_cleared => {
+                        this.refresh_source_in_background(window, cx)
+                    }
+                    Ok(None) => {}
                     Err(error) => {
-
                         editing.save_failed = true;
                         this.link_notice = Some(file_access_notice(&error).into());
                         cx.notify();
                     }
                 }
-                if let Some((input_id, epoch)) = resume { this.schedule_autosave(input_id, epoch, cx); }
+                if let Some((input_id, epoch)) = resume {
+                    this.schedule_autosave(input_id, epoch, cx);
+                }
             });
-        }).detach();
+        })
+        .detach();
     }
 
     #[cfg_attr(not(test), allow(dead_code, reason = "exercised only by tests"))]
@@ -2230,7 +2279,7 @@ impl Reader {
                 .is_some_and(|deleted| deleted.disk == reader_deleted_note::Disk::Different)
             {
                 editing.conflict_detected = true;
-                editing.conflict = editing.store.current().ok();
+                editing.conflict.found(editing.store.current().ok(), cx);
             }
             cx.notify();
             return;
@@ -2245,19 +2294,16 @@ impl Reader {
             Ok(Save::Conflict) => {
                 outcome = "conflict";
                 editing.conflict_detected = true;
-                if editing.conflict.is_none() {
-                    editing.conflict = editing.store.current().ok();
-                }
-                self.link_notice = Some(format!("{CONFLICT_NOTICE} Your edits are still here. Reload, keep your version, or compare before saving.").into());
+                editing.conflict.found(editing.store.current().ok(), cx);
+                self.link_notice = Some(editing.conflict_notice().into());
             }
             Ok(Save::Saved) => {
                 if editing.conflict_detected && editing.store.text() == text {
                     // The disk holds the base or this text again: no conflict
                     // is left to resolve, so autosave may go on (#1376).
                     outcome = "conflict_cleared";
-                    editing.conflict = None;
+                    editing.conflict.clear();
                     editing.conflict_detected = false;
-                    editing.compare = false;
                     if self
                         .link_notice
                         .as_deref()
@@ -2272,7 +2318,7 @@ impl Reader {
                     outcome = "replaced";
                     let updated = editing.store.text().to_owned();
                     editing.replace_clean_source(updated, window, cx);
-                    editing.conflict = None;
+                    editing.conflict.clear();
                     editing.conflict_detected = false;
                     editing.save_failed = false;
                     editing.saved_at = None;
@@ -2360,9 +2406,8 @@ impl Reader {
             .and_then(|_| editing.store.saved_as(text));
         match acknowledged {
             Ok(()) => {
-                editing.conflict = None;
+                editing.conflict.clear();
                 editing.conflict_detected = false;
-                editing.compare = false;
                 editing.save_failed = false;
                 self.clear_moved_or_deleted_notice();
                 cx.notify();
@@ -2450,7 +2495,7 @@ impl Reader {
                 .pane
                 .editing
                 .as_ref()
-                .is_some_and(|e| e.conflict_detected && e.conflict.is_some())
+                .is_some_and(|e| e.conflict_detected && e.conflict.disk().is_some())
         {
             self.keep_both_source(cx);
         }
@@ -2530,7 +2575,7 @@ impl Reader {
                     time::OffsetDateTime::now_local()
                         .unwrap_or_else(|_| time::OffsetDateTime::now_utc()),
                 );
-                editing.conflict = None;
+                editing.conflict.clear();
                 editing.conflict_detected = false;
                 editing.save_failed = false;
                 editing.protecting = false;
@@ -2552,15 +2597,8 @@ impl Reader {
             Ok(Save::Conflict) => {
                 editing.save_failed = false;
                 editing.conflict_detected = true;
-                if editing.conflict.is_none() {
-                    editing.conflict = editing.store.current().ok();
-                }
-                self.link_notice = Some(
-                    format!(
-                        "{CONFLICT_NOTICE} Reload, keep your version, or compare before saving."
-                    )
-                    .into(),
-                );
+                editing.conflict.found(editing.store.current().ok(), cx);
+                self.link_notice = Some(editing.conflict_notice().into());
                 cx.notify();
                 false
             }
@@ -2828,10 +2866,8 @@ impl Reader {
             }
             Ok(Save::Conflict) => {
                 editing.conflict_detected = true;
-                if editing.conflict.is_none() {
-                    editing.conflict = conflict;
-                }
-                self.link_notice = Some(format!("{CONFLICT_NOTICE} Your edits are still here. Reload, keep your version, or compare before saving.").into());
+                editing.conflict.found(conflict, cx);
+                self.link_notice = Some(editing.conflict_notice().into());
             }
             Err(ref error) => {
                 editing.save_failed = true;
@@ -3168,10 +3204,10 @@ impl Reader {
             .flatten();
         let result = if reload {
             editing.store.reload().map(|_| Save::Saved)
-        } else if let Some(current) = &editing.conflict {
-            editing.store.keep_mine(current)
+        } else if let Some(shown) = editing.conflict.reviewed(cx) {
+            editing.store.keep_mine(&shown)
         } else {
-            Ok(Save::Conflict)
+            editing.store.current().map(|_| Save::Conflict)
         };
         let changed_rules_saved = matches!(&result, Ok(Save::Saved));
         match result {
@@ -3185,24 +3221,24 @@ impl Reader {
                         input.set_value(editing.store.text().to_owned(), window, cx)
                     });
                 }
-                editing.conflict = None;
+                editing.conflict.clear();
                 editing.conflict_detected = false;
-                editing.compare = false;
                 editing.save_failed = false;
                 editing.protecting = false;
                 self.link_notice = None;
             }
             Ok(Save::Conflict) => {
                 editing.conflict_detected = true;
-                editing.conflict = editing.store.current().ok();
-                if let Some(current) = &editing.conflict {
-                    editing
-                        .current_input
-                        .update(cx, |input, cx| input.set_value(current.clone(), window, cx));
-                    editing.compare = true;
-                }
+                editing.conflict.found(editing.store.current().ok(), cx);
+                let changed = editing.conflict.is_outdated();
+                editing.conflict.show(window, cx);
                 self.link_notice = Some(
-                    "The file changed again. Compare the current version before retrying.".into(),
+                    if changed {
+                        "The file changed again. Check the current version, then choose Keep my version again."
+                    } else {
+                        "Check the file on disk, then choose Keep my version again to replace it."
+                    }
+                    .into(),
                 );
             }
             Err(error) => {
@@ -3219,12 +3255,20 @@ impl Reader {
         }
         cx.notify();
     }
+    /// Compare versions always opens on what is on disk now.
+    pub(super) fn toggle_compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editing) = &mut self.pane.editing {
+            editing.conflict.found(editing.store.current().ok(), cx);
+            editing.conflict.toggle(window, cx);
+        }
+        cx.notify();
+    }
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn describe_source_conflict(&self, cx: &mut Context<Self>) {
         let Some(editing) = self.pane.editing.as_ref().filter(|e| e.conflict_detected) else {
             return;
         };
-        let Some(reviewed) = editing.conflict.clone() else {
+        let Some(reviewed) = editing.conflict.disk().map(str::to_owned) else {
             return;
         };
         let Some(controller) = reader_settings_sync::active_controller(cx) else {
@@ -3256,7 +3300,7 @@ impl Reader {
                 if reader.pane.editing.as_ref().is_some_and(|e| {
                     e.input.entity_id() == input
                         && e.conflict_detected
-                        && e.conflict.as_ref() == Some(&reviewed)
+                        && e.conflict.disk() == Some(reviewed.as_str())
                 }) {
                     if let Some(notice) = reader
                         .link_notice
@@ -3732,40 +3776,23 @@ impl Reader {
                                         cx,
                                     )
                                     .on_click(cx.listener(
-                                        |this, _, window, cx| {
-                                            if let Some(editing) = &mut this.pane.editing {
-                                                editing.compare = !editing.compare;
-                                                if let Some(current) = &editing.conflict {
-                                                    editing.current_input.update(
-                                                        cx,
-                                                        |input, cx| {
-                                                            input.set_value(
-                                                                current.clone(),
-                                                                window,
-                                                                cx,
-                                                            )
-                                                        },
-                                                    );
-                                                }
-                                            }
-                                            cx.notify();
-                                        },
+                                        |this, _, window, cx| this.toggle_compare(window, cx),
                                     )),
                                 )
                             }),
                     )
                 },
             )
-            .when(editing.compare, |column| {
+            .when(editing.conflict.is_open(), |column| {
                 column
                     .child(
                         div()
                             .px_4()
                             .text_color(palette.text_muted)
-                            .child("File on disk (above) · Your version (below)"),
+                            .child(editing.conflict.heading()),
                     )
                     .child(
-                        Editor::new(&editing.current_input)
+                        Editor::new(editing.conflict.view())
                             .appearance(false)
                             .readonly(true)
                             .context_menu(|menu, _, _| {
@@ -6449,7 +6476,7 @@ mod tests {
         reader.update_in(visual, |reader, _, _| {
             let editing = reader.pane.editing.as_mut().unwrap();
             // A file can disappear between conflict detection and snapshot read.
-            editing.conflict = None;
+            editing.conflict.clear();
             assert_eq!(editing.status(), "Conflict");
         });
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "external conflict");
@@ -7129,7 +7156,14 @@ mod tests {
         visual.run_until_parked();
         reader.update_in(visual, |reader, _, cx| {
             assert_eq!(reader.vault_root, first);
-            assert!(reader.pane.editing.as_ref().unwrap().conflict.is_some());
+            assert!(reader
+                .pane
+                .editing
+                .as_ref()
+                .unwrap()
+                .conflict
+                .disk()
+                .is_some());
             assert!(!reader.save_source(cx));
             assert_eq!(
                 std::fs::read_to_string(first.join("note.md")).unwrap(),
@@ -7258,27 +7292,35 @@ mod tests {
         reader.update_in(visual, |reader, window, cx| {
             reader.open_note("second.md", None, window, cx);
             assert_eq!(reader.pane.current_rel, "first.md");
-            assert!(reader.pane.editing.as_ref().unwrap().conflict.is_some());
+            assert!(reader
+                .pane
+                .editing
+                .as_ref()
+                .unwrap()
+                .conflict
+                .disk()
+                .is_some());
             assert!(!reader.save_source(cx));
             std::fs::write(root.join("first.md"), "external v2").unwrap();
             assert!(!reader.save_source(cx));
             assert_eq!(
-                reader.pane.editing.as_ref().unwrap().conflict.as_deref(),
-                Some("external")
+                reader.pane.editing.as_ref().unwrap().conflict.disk(),
+                Some("external v2")
             );
             reader.resolve_source(false, window, cx);
             assert_eq!(
                 std::fs::read_to_string(root.join("first.md")).unwrap(),
                 "external v2"
             );
-            assert!(reader.pane.editing.as_ref().unwrap().compare);
+            assert!(reader.pane.editing.as_ref().unwrap().conflict.is_open());
             assert_eq!(
                 reader
                     .pane
                     .editing
                     .as_ref()
                     .unwrap()
-                    .current_input
+                    .conflict
+                    .view()
                     .read(cx)
                     .value()
                     .as_ref(),

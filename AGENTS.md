@@ -160,6 +160,18 @@ Fixture vaults and file ages:
   (`chmod a-w`: files 0444, folders 0555) and records `vault_read_only` in `result.json`
   (`acceptance/vault-rename-read-only.yaml`).
 
+Full disk and refused folders (#4347, #4348):
+
+- `state_disk_mib: N` (4 to 64) puts the app's state folder on its own small tmpfs, mounted with
+  passwordless sudo and unmounted after the run. A step's `state_disk_full: true` fills it to the
+  last byte before the step's input, `false` frees it (`acceptance/disk-full-notice-recovers.yaml`).
+  Nothing else on the host is filled. Do not restart the app while the disk is full: the runner
+  reads the first frame from the diagnostic log there.
+- `state_chmod: {<state path>: '300'}` and `state_create: {path, source}` change the state folder
+  while the app runs, for example a folder opened with `open_state`.
+- `hold_panel_widths: true` keeps the app between showing a folder and listing it again, until a
+  step has `release_panel_widths: true` (`acceptance/quick-folder-retry.yaml`).
+
 Kibana sources (#3538):
 
 - `kibana: {scenario, source: {name, pattern, time_field, columns, from, to, sort}}` builds the

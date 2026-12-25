@@ -7,7 +7,7 @@ use gpui::{App, WeakEntity, Window};
 use std::path::{Path, PathBuf};
 
 pub(crate) use okilum_shell_sync::reader_sync_conflicts::{
-    append_history, show_startup_notice, StartupNotice,
+    append_history, show_startup_notice, NoteConflicts, StartupNotice,
 };
 
 #[cfg(test)]
@@ -55,13 +55,10 @@ impl crate::Reader {
     ) -> Option<gpui::AnyElement> {
         use gpui::*;
         use gpui_component::{button::Button, h_flex, Sizable};
-        let (root, rel, copies, complete) = self.sync_note_conflicts.as_ref()?;
-        if *root != self.vault_root
-            || *rel != self.pane.current_rel
-            || (copies.is_empty() && *complete)
-        {
-            return None;
-        }
+        let conflicts = self.sync_note_conflicts.as_ref().filter(|c| {
+            c.root == self.vault_root && c.rel == self.pane.current_rel && c.needs_review()
+        })?;
+        let (root, copies) = (&conflicts.root, &conflicts.copies);
         let label = if copies.is_empty() {
             "Conflict check unavailable. Review Sync conflicts.".into()
         } else {

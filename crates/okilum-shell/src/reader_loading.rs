@@ -13,6 +13,7 @@ const HISTORY_LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_sec
 use loading_ui::{warm_phase_needs_progress, warm_publish_needs_progress};
 use okilum_shell_kit::load_failure::{Action, LoadFailure, LOCATION_UNAVAILABLE};
 use okilum_shell_text::reader_loading_ui as loading_ui;
+use okilum_shell_viewers::reader_folder_listing::{preparation_warning, quick_vault};
 
 /// Fixture entry points of `tests/reader.rs` (`reader_loading`) (epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
@@ -1319,18 +1320,6 @@ fn prepare_rest_with_io_and_snapshot(
             path_moves: Default::default(),
             root_unavailable,
         });
-    }
-}
-
-fn preparation_warning(
-    path: &Path,
-    operation: &'static str,
-    error: &anyhow::Error,
-) -> okilum_core::vault::UnreadableEntry {
-    okilum_core::vault::UnreadableEntry {
-        path: path.to_path_buf(),
-        operation,
-        error: okilum_core::vault::display_error(&format!("{error:#}")),
     }
 }
 
@@ -3204,6 +3193,8 @@ impl Reader {
             })
             .collect();
         let preloaded = !refresh_worker && preload::ready(&opts);
+        // Folders open in a quick viewer's tree stay listed over a Retry.
+        let browsed = (refresh_worker && self.single_file).then(|| self.quick_folders.clone());
         let live_navigation = refresh_worker.then(|| self.navigation_paths());
         let archive_cutover = refresh
             .as_ref()
@@ -3311,11 +3302,14 @@ impl Reader {
                         .map_err(|_| anyhow::anyhow!("Reader closed"))?;
                     }
                     if opts.single_file {
-                        let folders: std::collections::BTreeSet<String> = opts.note.as_deref()
+                        let own: std::collections::BTreeSet<String> = opts.note.as_deref()
                             .and_then(|note| Path::new(note).parent())
                             .into_iter().flat_map(|parent| parent.ancestors())
                             .map(okilum_core::vault::note_path)
                             .chain(std::iter::once(String::new())).collect();
+                        let browsed = browsed.into_iter().flatten()
+                            .filter(|folder| std::fs::read_dir(root.join(folder)).is_ok());
+                        let folders: std::collections::BTreeSet<String> = own.iter().cloned().chain(browsed).collect();
                         let watcher = VaultWatcher::for_folders(&root).and_then(|mut watcher| {
                             watcher.watch_folders(&folders)?;
                             Ok(watcher)
@@ -3876,7 +3870,15 @@ impl Reader {
             return;
         }
         let mut opts = load.opts.clone();
-        if load.published {
+        if load.published && self.single_file && !load.active {
+            // List the folder and watch it again: the watcher starts only with
+            // a listing, so relisting alone would leave the error (#4348).
+            opts.vault = Some(self.vault_root.clone());
+            opts.open_path = None;
+            opts.note = Some(self.pane.current_rel.clone()).filter(|note| !note.is_empty());
+            opts.single_file = true;
+            self.start_preparation(opts, Some(okilum_core::Changes::default()), window, cx);
+        } else if load.published {
             self.refresh_inventory(okilum_core::Changes::default(), window, cx);
         } else {
             opts.retry = true;
@@ -4105,25 +4107,6 @@ fn list_folder(
         entries.push(VaultEntry { path, kind });
     }
     Ok((entries, warnings))
-}
-
-fn quick_vault(root: &Path, mut entries: Vec<okilum_core::vault::VaultEntry>) -> Vault {
-    use okilum_core::vault::EntryKind;
-    entries.retain(|entry| !okilum_core::vault::service_path(Path::new(&entry.path)));
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    let mut vault = Vault::from_note_paths(
-        entries
-            .iter()
-            .filter(|e| e.kind == EntryKind::Markdown)
-            .map(|e| e.path.clone()),
-    );
-    vault.root = root.to_owned();
-    vault.entries = entries;
-    // Complete within the explicitly browsed folders, never a vault-wide graph.
-    vault.inventory_complete = true;
-    vault.inventory_scanned = true;
-    vault.single_file = true;
-    vault
 }
 
 /// A shallow listing may finish after a newer refresh or after its parent was

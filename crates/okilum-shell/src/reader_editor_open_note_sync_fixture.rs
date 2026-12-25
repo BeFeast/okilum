@@ -116,7 +116,7 @@ impl OpenNoteSyncReader {
     }
 
     pub fn current_rel(&self, cx: &App) -> String {
-        self.entity.read(cx).pane.current_rel.clone()
+        self.entity.read(cx).selected_file().to_owned()
     }
 
     pub fn link_notice(&self, cx: &App) -> Option<String> {
@@ -175,6 +175,16 @@ impl OpenNoteSyncReader {
         self.entity.update(cx, |r, cx| {
             r.open_note_sync_resolve_source(reload, window, cx)
         });
+    }
+
+    pub fn toggle_compare(&self, window: &mut Window, cx: &mut App) {
+        self.entity.update(cx, |r, cx| r.toggle_compare(window, cx));
+    }
+
+    /// Compare's view, whether it is open and says the file changed again, and
+    /// the latest version read from disk.
+    pub fn compare(&self, cx: &App) -> (Entity<EditorState>, bool, bool, Option<String>) {
+        self.entity.read(cx).open_note_sync_compare()
     }
 
     pub fn clear_editing(&self, cx: &mut App) {
@@ -286,6 +296,6 @@ impl OpenNoteSyncReader {
             .read(cx)
             .sync_note_conflicts
             .as_ref()
-            .map(|(_, _, copies, _)| copies.len())
+            .map(|conflicts| conflicts.copies.len())
     }
 }

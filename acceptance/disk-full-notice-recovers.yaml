@@ -1,0 +1,45 @@
+# #4347: the notice about a full disk closes with the next successful save and
+# does not come back. The state folder is a small disk that is really full.
+# Control: free space alone does not close it, because nothing was saved yet.
+appearance: light
+state_disk_mib: 16
+preferences:
+  note_open_mode: read
+  vault_open: new
+note: |
+  # Harbor ledger
+
+  Lanterns hang along the quay.
+region: &all [0, 0, 1366, 768]
+ready_text: Lanterns hang along
+wait_for_vault: 20
+steps:
+  - id: disk-full
+    state_disk_full: true
+    # Note width: a setting that is saved at once.
+    keys: [w]
+    mods: [ctrl, alt]
+    wait: 1
+    text: The disk is full
+  - id: free-but-nothing-saved
+    state_disk_full: false
+    wait: 1
+    text: The disk is full
+  - id: saved-again
+    keys: [w]
+    mods: [ctrl, alt]
+    wait: 1
+    text: Lanterns hang along
+    text_absent: disk is full
+  - id: later-save
+    keys: [w]
+    mods: [ctrl, alt]
+    wait: 3
+    text: Lanterns hang along
+    text_absent: disk is full
+  - id: full-again-is-told
+    state_disk_full: true
+    keys: [w]
+    mods: [ctrl, alt]
+    wait: 1
+    text: The disk is full

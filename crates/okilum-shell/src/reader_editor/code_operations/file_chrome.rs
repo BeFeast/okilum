@@ -801,16 +801,7 @@ fn bottom(reader: &Reader, state: &FileChrome, cx: &App) -> AnyElement {
                     }
                     ui::ConflictAction::ReloadFromDisk => r.resolve_source(true, w, cx),
                     ui::ConflictAction::KeepMyVersion => r.resolve_source(false, w, cx),
-                    ui::ConflictAction::CompareVersions => {
-                        if let Some(e) = &mut r.pane.editing {
-                            e.compare = !e.compare;
-                            if let Some(text) = &e.conflict {
-                                e.current_input
-                                    .update(cx, |i, cx| i.set_value(text.clone(), w, cx));
-                            }
-                        }
-                        cx.notify();
-                    }
+                    ui::ConflictAction::CompareVersions => r.toggle_compare(w, cx),
                     ui::ConflictAction::CopyDraft => {
                         if let Some(input) = r.source_input() {
                             cx.write_to_clipboard(ClipboardItem::new_string(
