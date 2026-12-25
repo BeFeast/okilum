@@ -11,6 +11,11 @@ pub use missing_note::fixture as missing_note_fixture;
 pub mod fixture;
 pub(crate) use missing_note::resolve_explicit_path;
 
+pub(crate) use okilum_shell_platform::open_request::file_url_path;
+use okilum_shell_platform::open_request::{has_scheme, is_known_vault, open_error_text};
+pub(crate) use okilum_shell_platform::reader_cache::cache_base;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+use okilum_shell_platform::reader_cache::cache_base_with;
 pub(crate) use okilum_shell_viewers::reader_open_intent::OpenIntent;
 pub(super) use okilum_shell_viewers::reader_open_intent::{
     enclosing_link_vault, resolve_requested_path,
@@ -295,20 +300,6 @@ pub(crate) fn parse_args(
     Ok(Command::Launch(Box::new(opts)))
 }
 
-/// Where derived caches live. An isolated instance (an absolute `OKILUM_STATE_DIR`: QA, a
-/// portable copy) owns them under `<state>/cache`, exactly as it owns its config under
-/// `<state>/config`, for every window and the first-run folder picker. Without that, a second
-/// vault opened in such an instance went to the user's shared cache, and its retention (the three
-/// most recently opened vaults) evicted caches that belong to the user's own Reader (#1129).
-pub(crate) fn cache_base() -> Result<PathBuf> {
-    okilum_shell_platform::reader_cache::cache_base()
-}
-
-#[cfg(all(feature = "reader-test-support", not(test)))]
-fn cache_base_with(isolated_state: Option<PathBuf>) -> Result<PathBuf> {
-    okilum_shell_platform::reader_cache::cache_base_with(isolated_state)
-}
-
 /// Compute without touching the filesystem; preparation validates before writes.
 pub(crate) fn cache_candidate_path(root: &Path) -> Result<PathBuf> {
     Ok(OpenIntent {
@@ -335,39 +326,6 @@ pub(crate) fn cache_path_for(root: &Path, opts: &super::Opts) -> Result<PathBuf>
         .cache_path(base));
     }
     cache_candidate_path(root)
-}
-
-/// Compatibility seam for the session owner. Cache validation belongs to the
-/// background preparation job, never to creation of a Reader window.
-#[allow(dead_code)]
-pub(crate) fn apply_intent(opts: &mut super::Opts, intent: &OpenIntent) -> Result<()> {
-    opts.vault = Some(intent.root.clone());
-    opts.note = intent.note.clone();
-    Ok(())
-}
-
-/// `value` starts with `scheme` (case-insensitive) and has more after it.
-/// `get` keeps a multi-byte first character from panicking the slice.
-fn has_scheme(value: &str, scheme: &str) -> bool {
-    value.len() > scheme.len()
-        && value
-            .get(..scheme.len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
-}
-
-pub(crate) fn file_url_path(value: &str) -> Result<PathBuf> {
-    let url = url::Url::parse(value).context("Invalid file-open URL")?;
-    if url.scheme() != "file"
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || url
-            .host_str()
-            .is_some_and(|host| host != "localhost" && !host.is_empty())
-    {
-        bail!("Only local file URLs without query or fragment can be opened");
-    }
-    url.to_file_path()
-        .map_err(|_| anyhow::anyhow!("The file-open URL is not a local path"))
 }
 
 use gpui::*;
@@ -1077,18 +1035,6 @@ pub(crate) const VAULT_URL_PREFIX: &str = "okilum-open-as-vault+";
 /// Prefix the Finder Service puts on its file URL so the shared open queue
 /// can tell «Open in Okilum as Single File» from an ordinary file open (#3264).
 pub(crate) const SINGLE_FILE_URL_PREFIX: &str = "okilum-open-as-single-file+";
-
-/// Vaults the user already has: open vault windows and full vaults in the
-/// reading history (quick-viewer folders are not vaults). Opening one of these
-/// folders opens the vault again instead of a folder view (#3098).
-fn is_known_vault(folder: &Path, open_vaults: &[PathBuf], state: Option<&Path>) -> bool {
-    let same =
-        |root: &PathBuf| root == folder || root.canonicalize().ok().as_deref() == Some(folder);
-    open_vaults.iter().any(same)
-        || state
-            .and_then(|state| super::reader_history::ReadingHistory::known_vault_roots(state).ok())
-            .is_some_and(|roots| roots.iter().any(same))
-}
 
 #[derive(Default)]
 struct OpeningDrafts(Vec<PathBuf>);
@@ -2239,38 +2185,6 @@ fn answer_logs_link_offer(enable: bool, window: &mut Window, cx: &mut App) {
         super::reader_log::remote::show_link(root, link, crate::linux_sprint::app_id(), cx);
     }
     window.remove_window();
-}
-
-/// The open-failure text: plain words for the common OS errors, otherwise
-/// the outermost, human-written context. The full chain stays in stderr.
-fn open_error_text(error: &anyhow::Error) -> String {
-    if let Some(parent) = error.downcast_ref::<missing_note::MissingParent>() {
-        return parent.to_string();
-    }
-    use std::io::ErrorKind;
-    let io = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<std::io::Error>());
-    match io.map(std::io::Error::kind) {
-        Some(ErrorKind::PermissionDenied) => {
-            "Okilum doesn’t have permission to open this file or folder. Check its \
-             permissions, then try again."
-                .into()
-        }
-        Some(ErrorKind::NotFound) => "This file or folder no longer exists. It may have \
-                                      been moved, renamed or deleted."
-            .into(),
-        // `downcast_ref` looks through context, so inspect only the outermost layer.
-        Some(_)
-            if error
-                .chain()
-                .next()
-                .is_some_and(|e| e.downcast_ref::<std::io::Error>().is_some()) =>
-        {
-            "This file or folder couldn’t be opened.".into()
-        }
-        _ => error.to_string(),
-    }
 }
 
 pub(crate) fn show_error(error: anyhow::Error, cx: &mut App) {
