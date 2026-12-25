@@ -142,7 +142,7 @@ pub(super) struct Dashboard {
     vault_load: Option<Task<()>>,
     /// The last read did not reach the vault's folder.
     vault_lost: bool,
-    vault_retry: Option<Task<()>>,
+    vault_retry: Option<vault_retry::Retry>,
     rollup: Option<okilum_core::control_plane::RollupOutcome>,
     rollup_load: Option<Task<()>>,
     /// Launch's queue state (`launch-queue-state/v1`) for Grove's «В работе»;

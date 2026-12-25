@@ -78,6 +78,14 @@ pub(in crate::reader_project_navigation::t3_picker) fn retry_vault<H: Host>(
     read_vault(host, None, reread, cx);
 }
 
+/// Unread sources of the vault, until every one has been read.
+pub(super) struct Retry {
+    /// The pause before the next read; `None` while the dashboard is hidden.
+    timer: Option<Task<()>>,
+    /// Whatever shows or hides the dashboard notifies its host.
+    _shown: Subscription,
+}
+
 /// After every vault read: the first good one after a failure reads the rest,
 /// and a failed one is tried again after a pause that grows up to a minute.
 /// Nothing is read while the dashboard is closed or the same read still runs.
@@ -85,33 +93,60 @@ pub(super) fn after_read<H: Host>(host: &mut H, recovered: bool, cx: &mut Contex
     if recovered {
         read_vault(host, None, Reread::REST, cx);
     }
+    let shown = viewing_t3_dashboard(host);
     let dashboard = &mut host.navigation_mut().t3.dashboard;
     if dashboard.failed_reads() == Reread::NONE {
         dashboard.vault_retry = None;
-        return;
+    } else if dashboard.vault_retry.is_none() {
+        dashboard.vault_retry = Some(Retry {
+            timer: shown.then(|| start(cx)),
+            _shown: cx.observe_self(follow),
+        });
     }
-    if dashboard.vault_retry.is_some() {
+}
+
+/// A hidden dashboard has no timer (#4316). Shown again, it reads at once what
+/// is still unread, and the pauses begin anew.
+fn follow<H: Host>(host: &mut H, cx: &mut Context<H>) {
+    let shown = viewing_t3_dashboard(host);
+    let Some(retry) = &mut host.navigation_mut().t3.dashboard.vault_retry else {
         return;
+    };
+    if !shown {
+        retry.timer = None;
+    } else if retry.timer.is_none() {
+        retry.timer = Some(start(cx));
+        read_failed(host, cx);
     }
-    dashboard.vault_retry = Some(cx.spawn(async move |this, cx| {
+}
+
+fn read_failed<H: Host>(host: &mut H, cx: &mut Context<H>) {
+    let dashboard = &host.navigation().t3.dashboard;
+    let mut due = dashboard.failed_reads();
+    due.blocks &= dashboard.vault_load.is_none();
+    due.queue &= dashboard.launch_queue_load.is_none();
+    due.rollup &= dashboard.rollup_load.is_none();
+    read_vault(host, None, due, cx);
+}
+
+fn start<H: Host>(cx: &mut Context<H>) -> Task<()> {
+    cx.spawn(async move |this, cx| {
         let (mut pause, mut backoff) = next_pause(REFRESH_INTERVAL);
         loop {
             cx.background_executor().timer(pause).await;
-            let Ok(open) = this.update(cx, |host, cx| {
-                let open = viewing_t3_dashboard(host);
-                if open {
-                    let dashboard = &host.navigation().t3.dashboard;
-                    let mut due = dashboard.failed_reads();
-                    due.blocks &= dashboard.vault_load.is_none();
-                    due.queue &= dashboard.launch_queue_load.is_none();
-                    due.rollup &= dashboard.rollup_load.is_none();
-                    read_vault(host, None, due, cx);
+            let shown = this.update(cx, |host, cx| {
+                let shown = viewing_t3_dashboard(host);
+                if shown {
+                    read_failed(host, cx);
+                } else if let Some(retry) = &mut host.navigation_mut().t3.dashboard.vault_retry {
+                    retry.timer = None;
                 }
-                open
-            }) else {
+                shown
+            });
+            if !shown.unwrap_or(false) {
                 return;
-            };
-            (pause, backoff) = next_pause(if open { backoff } else { REFRESH_INTERVAL });
+            }
+            (pause, backoff) = next_pause(backoff);
         }
-    }));
+    })
 }

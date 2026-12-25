@@ -492,9 +492,55 @@ async fn vault4269_a_closed_dashboard_reads_nothing(cx: &mut TestAppContext) {
         wait(PAUSE, cx);
     }
     assert_eq!(grove_page::shown(&view, cx), FAILED);
-    view.update(cx, |host, _| host.navigation.dashboard_visible = true);
+    show(&view, true, cx);
     wait(PAUSE, cx);
     assert_eq!(grove_page::shown(&view, cx), READ);
+}
+
+/// Shows or hides the dashboard as the Reader does: it notifies.
+fn show(view: &Entity<TestHost>, visible: bool, cx: &mut VisualTestContext) {
+    view.update(cx, |host, cx| {
+        host.navigation.dashboard_visible = visible;
+        cx.notify();
+    });
+}
+
+/// Whether a timer is running, after those that were dropped have expired. The
+/// clock of the day plan is one more, so the test drops that one.
+fn has_timer(cx: &mut VisualTestContext) -> bool {
+    wait(Duration::from_secs(60), cx);
+    cx.dispatcher.advance_clock_to_next_timer()
+}
+
+#[gpui::test]
+async fn vault4316_a_hidden_dashboard_has_no_timer(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    let share = temp.path().join("share");
+    let (view, cx) = open_share(cx, &share);
+    view.update(cx, |host, _| {
+        host.navigation.t3.dashboard.life_today_clock = None
+    });
+    wait(Duration::from_secs(25 * 60 * 60), cx);
+    assert!(has_timer(cx), "control: a shown dashboard retries");
+    show(&view, false, cx);
+    assert!(!has_timer(cx), "hidden");
+    // A read that fails while the dashboard is hidden starts none either.
+    view.update(cx, |host, cx| {
+        sync_t3_dashboard_vault(host, Some(&changed(grove_page::LOG)), cx)
+    });
+    assert!(!has_timer(cx), "hidden, after another failed read");
+
+    // Shown again and still unread: at once, and then after a pause.
+    show(&view, true, cx);
+    assert!(has_timer(cx), "shown, still unread");
+    show(&view, false, cx);
+    write_items(&share);
+    assert!(!has_timer(cx), "hidden again");
+    assert_eq!(grove_page::shown(&view, cx), FAILED);
+    show(&view, true, cx);
+    cx.run_until_parked();
+    assert_eq!(grove_page::shown(&view, cx), READ, "no pause");
+    assert!(!has_timer(cx), "everything is read");
 }
 
 #[gpui::test]

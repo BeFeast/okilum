@@ -292,7 +292,8 @@ A refresh keeps the rows already read from the vault until the new read
 arrives, and a read that fails as a whole keeps them next to the error. While
 the Пульт is open, a failed read (item logs, questions, Launch's queue, the
 rollup) is tried again after 4, 8, 16 … 60 seconds, and Retry for T3 reads the
-vault again too (#4269). A closed Пульт reads nothing.
+vault again too (#4269). A closed Пульт reads nothing and has
+no timer; shown again, it reads at once what is still unread (#4316).
 
 Choices made here (the simplest that fits the PRD):
 
