@@ -923,13 +923,14 @@ class TestOpenFilesStepNamesItsCause(unittest.TestCase):
 
         def check():
             starts.append(now[0])
-            now[0] += 0.4
+            # A check that ends 0.1 s before the deadline: a full pause would pass it.
+            now[0] += 0.1
             return False, None
 
         with mock.patch.object(macos_smoke, "time", clock):
             self.assertEqual(macos_smoke.wait_until(check, 10.0), (False, None))
         self.assertLessEqual(starts[-1], 10.0 + 1e-6)
-        self.assertGreater(starts[-1], 9.3)
+        self.assertGreater(starts[-1], 9.9)
 
     def test_the_saved_choice_tells_a_handled_click_from_a_lost_one(self) -> None:
         profile, vault = Path(self.folder), Path("/vault")
