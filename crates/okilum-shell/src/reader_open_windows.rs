@@ -8,10 +8,10 @@
 use gpui::{App, Global};
 use std::path::PathBuf;
 
-pub(crate) use okilum_shell_kit::reader_open_windows::{
-    as_saved, load_session_windows, read_recorded_windows, Recorded, Unknown, Window,
-};
 use okilum_shell_kit::reader_open_windows::{keep_recorded_windows, write_modes, Unrestored};
+pub(crate) use okilum_shell_kit::reader_open_windows::{
+    load_session_windows, read_recorded_windows, Recorded, Unknown, Window,
+};
 
 /// The least time between two attempts to read a list that could not be read.
 const REREAD: std::time::Duration = std::time::Duration::from_secs(5);

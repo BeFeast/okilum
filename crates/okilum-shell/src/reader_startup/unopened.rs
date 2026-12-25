@@ -172,7 +172,8 @@ pub(super) fn close_if_asked(window: AnyWindowHandle, cx: &mut App) {
 impl crate::Reader {
     /// The user closes a window that did not open its saved folder. If it is the
     /// only one, it waits for the start screen, which says why; a second close
-    /// is not held back. A window that failed for another reason is given up.
+    /// is not held back. If the folder is there and something else is wrong, the
+    /// saved window is given up: it would fail like this at every start.
     pub(crate) fn close_waits_for_startup(&self, cx: &mut App) -> bool {
         let window = self.reader_window;
         let Some(saved) = list::standing(window, cx) else {
@@ -190,30 +191,45 @@ impl crate::Reader {
             return false;
         }
         let mut others = cx.windows().into_iter().filter(|other| *other != window);
-        if others.any(|other| !contains(other, cx)) {
-            return false;
-        }
+        let alone = others.all(|other| contains(other, cx));
         let closing = &mut cx.default_global::<Unopened>().closing;
         if closing.contains(&window) {
             return false;
         }
-        closing.push(window);
-        if !cx.try_global::<Startup>().is_some_and(Startup::launching) {
-            let base = Opts {
-                session_directory: self.session_directory.clone(),
-                cache_base_override: load.opts.cache_base_override.clone(),
-                restore_workspace: true,
-                ..Default::default()
-            };
-            cx.spawn(async move |cx| {
-                cx.update(|cx| {
+        if alone {
+            closing.push(window);
+        }
+        let base = Opts {
+            session_directory: self.session_directory.clone(),
+            cache_base_override: load.opts.cache_base_override.clone(),
+            restore_workspace: true,
+            ..Default::default()
+        };
+        let launching = cx.try_global::<Startup>().is_some_and(Startup::launching);
+        let ((root, note), _) = saved.clone();
+        let reading = cx.background_executor().spawn(async move {
+            let there = std::fs::read_dir(&root).is_ok();
+            let opens = note.is_some_and(|note| std::fs::File::open(root.join(note)).is_ok());
+            (there, opens)
+        });
+        cx.spawn(async move |cx| {
+            let (there, opens) = reading.await;
+            cx.update(|cx| {
+                if there && !opens {
+                    list::replace(&saved, None, cx);
+                }
+                if there {
+                    close_if_asked(window, cx);
+                } else if alone && !launching {
                     add(window, cx);
                     tell(vec![saved.0 .0], cx);
-                });
+                }
+            });
+            if !there && alone && !launching {
                 fall_back(base, cx).await;
-            })
-            .detach();
-        }
-        true
+            }
+        })
+        .detach();
+        alone
     }
 }

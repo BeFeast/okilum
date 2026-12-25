@@ -1460,14 +1460,14 @@ fn issue4346_a_write_during_the_restore_keeps_the_pending_window(cx: &mut TestAp
     assert_eq!(session.saved(), both, "each once");
 }
 
-/// The folder comes back at any moment while two windows of its vault are
-/// restored: opened or not, both stay saved.
+/// The folder comes back at any moment while three windows of its vault are
+/// restored: opened or not, all stay saved. The fallback may open one of them.
 #[gpui::test]
-fn issue4346_a_folder_that_comes_back_during_the_restore_keeps_both_windows(
+fn issue4346_a_folder_that_comes_back_during_the_restore_keeps_all_windows(
     cx: &mut TestAppContext,
 ) {
     for ticks in 0..40 {
-        let session = Issue4346::new(&[1, 1]);
+        let session = Issue4346::new(&[1, 1, 1]);
         let away = Issue4346::move_away(&session.two);
         let release = session.start_held(cx);
         release.try_send(()).unwrap();
@@ -1482,8 +1482,8 @@ fn issue4346_a_folder_that_comes_back_during_the_restore_keeps_both_windows(
         drop(release);
         issue4240_settle(cx);
         session.quit(cx);
-        let two = session.two.clone();
-        assert_eq!(session.saved(), [two.clone(), two], "after {ticks} ticks");
+        let all = vec![session.two.clone(); 3];
+        assert_eq!(session.saved(), all, "after {ticks} ticks");
     }
 }
 

@@ -175,6 +175,7 @@ pub(crate) fn launch_with_preloaded(
     let diagnostics = opts.diagnostics.clone();
     if cx.has_global::<Startup>() {
         cx.global_mut::<Startup>().launching = true;
+        cx.global_mut::<Startup>().fell_back = false;
     }
     let attempt = first_window::attempt();
     cx.spawn(async move |cx| {
