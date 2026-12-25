@@ -2,8 +2,9 @@
 """Small data-driven Linux acceptance runner, using the existing Wayland rig."""
 import argparse
 import base64
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
+import errno
 import hashlib
 import io
 import json
@@ -1480,6 +1481,78 @@ def chmod_vault_paths(vault, modes):
             require(not os.access(target, os.R_OK), f'Still readable by the rig user: {relative}')
 
 
+@contextmanager
+def small_state_disk(state, mib):
+    """`state_disk_mib: N`: the app's state folder is its own small tmpfs, so
+    `state_disk_full` can fill it for real (#4347). Mounting needs passwordless
+    sudo; nothing outside this folder is mounted or filled."""
+    require(type(mib) is int and 4 <= mib <= 64, 'state_disk_mib must be 4 to 64')
+    require(not any(state.iterdir()) and not os.path.ismount(state), 'State folder must be empty')
+    # The classic mount call: unprivileged containers may refuse the new one.
+    sudo = ('sudo', '-n', 'env', 'LIBMOUNT_FORCE_MOUNT2=always')
+
+    def stop(signum, _frame):
+        # A slot timeout must unwind, or the mount would outlive the run.
+        raise SystemExit(128 + signum)
+
+    previous = signal.signal(signal.SIGTERM, stop)
+    try:
+        command(*sudo, 'mount', '-t', 'tmpfs', '-o',
+                f'size={mib}m,mode=0700,uid={os.getuid()},gid={os.getgid()},nosuid,nodev',
+                'okilum-verify-state', str(state))
+        yield
+    finally:
+        for _ in range(20):
+            if not os.path.ismount(state):
+                break
+            if subprocess.run([*sudo, 'umount', str(state)]).returncode:
+                time.sleep(.5)
+        signal.signal(signal.SIGTERM, previous)
+        require(not os.path.ismount(state), f'Still mounted: {state}')
+
+
+def fill_state_disk(state, full):
+    """`state_disk_full: true` leaves no free byte on the small state disk,
+    `false` frees it again."""
+    filler = state / 'verify-filler'
+    if not full:
+        filler.unlink()
+        return
+    require(os.path.ismount(state) and shutil.disk_usage(state).total <= 64 << 20,
+            'state_disk_full needs state_disk_mib')
+    with filler.open('xb', buffering=0) as stream:
+        for size in (1 << 20, 4096, 1):
+            try:
+                while True:
+                    stream.write(bytes(size))
+            except OSError as error:
+                require(error.errno == errno.ENOSPC, f'Unexpected error: {error}')
+    require(shutil.disk_usage(state).free == 0, 'The state disk is not full')
+
+
+def panel_widths_file(state):
+    return state / 'config/okilum/reader-layout.json'
+
+
+def release_panel_widths(state):
+    """`hold_panel_widths: true` makes the saved panel widths a named pipe. The app
+    reads them after a folder is first shown and before it is listed again and
+    watched, so it waits there until the step `release_panel_widths: true` (#4348)."""
+    pipe, deadline = panel_widths_file(state), time.monotonic() + 15
+    while True:
+        try:
+            # Succeeds only while the app waits at the other end.
+            writer = os.open(pipe, os.O_WRONLY | os.O_NONBLOCK)
+            break
+        except OSError as error:
+            require(error.errno == errno.ENXIO and time.monotonic() < deadline,
+                    f'The app does not wait for the panel widths: {error}')
+            time.sleep(.05)
+    pipe.unlink()
+    os.write(writer, b'{}')
+    os.close(writer)
+
+
 def check_proposal_edits(vault, state, expected):
     """`proposal_edits: [{path, quote, nth, replacement}]`: every stored agent proposal,
     in any order, edits exactly the `nth` (from 1) place of `quote` in the note `path`."""
@@ -1557,6 +1630,14 @@ def step_text_visible(shot, step, default_region):
 def apply_step_before_input(step, ctx):
     """Open URLs, T3 fixture knobs, and window focus before keys/click or timed `act()`."""
     rig, scenario, result = ctx.rig, ctx.scenario, ctx.result
+    if 'state_disk_full' in step:
+        fill_state_disk(ctx.state, step['state_disk_full'])
+    if 'state_chmod' in step:
+        chmod_vault_paths(ctx.state, step['state_chmod'])
+    if step.get('release_panel_widths'):
+        release_panel_widths(ctx.state)
+    if 'state_create' in step:
+        create_vault_text(ctx.state, step['state_create'])
     if 'open_url' in step:
         url = step['open_url'].replace('{outside_file}', quote(str(ctx.outside_file)))
         if '{kibana_logs_url}' in url:
@@ -2010,7 +2091,7 @@ def run_app(args, scenario, output, result):
     for tool in ('sway', 'wtype', 'wlrctl', 'grim', 'dbus-launch', 'convert', 'tesseract'):
         if not shutil.which(tool):
             raise RuntimeError(f'Missing Linux acceptance dependency: {tool}')
-    with tempfile.TemporaryDirectory(prefix='okilum-verify-') as scratch:
+    with tempfile.TemporaryDirectory(prefix='okilum-verify-') as scratch, ExitStack() as cleanup:
         root = Path(scratch)
         vault = root / ('brain' if any('cutover' in step for step in scenario['steps']) else 'vault')
         if args.scratch_vault is None:
@@ -2104,6 +2185,8 @@ def run_app(args, scenario, output, result):
             write_fixtures(companion, spec.get('generate', ()))
         state = root / 'home/state/okilum'
         state.mkdir(parents=True)
+        if 'state_disk_mib' in scenario:
+            cleanup.enter_context(small_state_disk(state, scenario['state_disk_mib']))
         if 'known_vaults' in scenario:
             # Ordered most recently opened first. An entry without a note
             # represents a vault whose recorded folder is now unavailable.
@@ -2182,6 +2265,9 @@ def run_app(args, scenario, output, result):
             else:
                 target.write_text(spec['text'], encoding='utf-8')
         apply_mtimes(state, scenario.get('state_mtime', {}), result, 'state_mtimes')
+        if scenario.get('hold_panel_widths'):
+            panel_widths_file(state).parent.mkdir(parents=True, exist_ok=True)
+            os.mkfifo(panel_widths_file(state))
         rig_options = scenario.get('rig', {})
         require(set(rig_options) <= {'output_scale', 'floating', 'persistent_pointer', 'audio_sink', 'bare_floating'},
                 f'Unknown rig keys: {rig_options}')
@@ -2472,6 +2558,7 @@ def run_app(args, scenario, output, result):
                 step_ctx.scenario = scenario
                 step_ctx.result = result
                 step_ctx.vault = vault
+                step_ctx.state = state
                 step_ctx.root = root
                 step_ctx.companion = companion
                 step_ctx.outside_file = outside_file

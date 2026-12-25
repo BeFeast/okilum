@@ -1,0 +1,46 @@
+# #4347: a vault cannot be prepared and the reason is a long chain. The tooltip of
+# the status line wraps, so the end can be read in a window 600 px wide.
+# The disk with the state folder is really full.
+appearance: light
+state_disk_mib: 16
+rig:
+  floating: [600, 700]
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+  vault_open: current
+note: |
+  # Harbor ledger
+
+  Lanterns hang along the quay.
+companion_vault:
+  generate:
+    - path: meadow.md
+      kind: text
+      text: |
+        # Meadow gate
+
+        The meadow gate closes at dusk.
+region: &all [0, 0, 1366, 768]
+ready_text: Lanterns hang along
+wait_for_vault: 20
+steps:
+  - id: vault-refused
+    state_disk_full: true
+    open_args: ["--index-dir", "{scratch}/index", "--vault", "{companion}", "--note", "meadow.md"]
+    wait: 3
+    region: [383, 34, 580, 40]
+    text: prepare
+  - id: whole-reason
+    hover_word: prepare
+    hover_region: [383, 34, 580, 40]
+    wait: 1.5
+    region: [383, 40, 580, 300]
+    # The last file name of the chain ends the text.
+    text_order: [Prepare vault, Scan, inventory, Cannot, writer, scope, space, device, "28", local-writers, .tmp]
+  - id: retry-with-space
+    state_disk_full: false
+    click_word: {word: Retry, region: [383, 34, 580, 40]}
+    wait: 3
+    text: The meadow gate closes at dusk
+    text_absent: prepare
