@@ -162,6 +162,15 @@ impl PageMap {
             .filter(|(range, _)| range.start <= start)
     }
 
+    /// The ranges with an origin that `range` of the page touches, in page order.
+    pub fn origins_in(&self, range: &Range<usize>) -> &[(Range<usize>, Origin)] {
+        let first = self
+            .origins
+            .partition_point(|(at, _)| at.end <= range.start);
+        let last = self.origins.partition_point(|(at, _)| at.start < range.end);
+        self.origins.get(first..last).unwrap_or_default()
+    }
+
     fn blocks_of(&self, range: &Range<usize>) -> Range<usize> {
         let before = |offset| self.starts.partition_point(|start| *start < offset);
         before(range.start)..before(range.end)

@@ -479,6 +479,9 @@ mod reader_view_query {
     mod place {
         mod tests;
     }
+    mod queue_edit {
+        mod tests;
+    }
 }
 
 mod reader_viewer_chrome {

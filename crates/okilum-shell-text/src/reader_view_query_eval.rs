@@ -1,7 +1,8 @@
 //! Declarative view-query state, navigation landing, and background evaluation
 //! extracted from `reader_view_query/mod.rs` (epic #3241).
 use gpui::{px, App, Entity, EntityId, ListOffset, ScrollDelta, ScrollEvent, Task, TouchPhase};
-use gpui_component::text::TextViewState;
+use gpui_component::text::{SelectionFormat, TextViewState};
+use okilum_core::agent_edit_queue;
 use okilum_core::document_links::HeadingEntry;
 use okilum_core::records::{
     area_home,
@@ -13,6 +14,7 @@ use okilum_core::vault::Vault;
 use okilum_core::view;
 use okilum_shell_kit::reader_ui_state::{GeneratedPlace, Position};
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -243,6 +245,28 @@ impl Content {
         self.heading_labels
             .get(source)
             .map_or(source, String::as_str)
+    }
+
+    /// The bytes of the note `source` selected on this page, and their text.
+    pub fn selected_in_note(
+        &self,
+        source: &str,
+        cx: &App,
+    ) -> Result<(Range<usize>, String), &'static str> {
+        let text = self.text.read(cx);
+        let quote = text.selected_text_as(SelectionFormat::Source);
+        if quote.is_empty() {
+            return Err(agent_edit_queue::NO_SELECTION);
+        }
+        if self.home_links.is_none() {
+            // The results of a query view.
+            return Err(agent_edit_queue::GENERATED_SELECTION);
+        }
+        let map = self.map.as_deref();
+        let map = map.ok_or(agent_edit_queue::UNPLACED_SELECTION)?;
+        let selected = text.selected_source_range();
+        agent_edit_queue::locate_page_selection(&self.markdown, map, source, selected, &quote)
+            .map(|range| (range, quote))
     }
 
     /// The saved form of a place on this page: the place in the note as written,
