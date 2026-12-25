@@ -220,6 +220,7 @@ mod reader_external_changes {
 
 mod reader_feedback {
     mod recovery_mounted_tests;
+    mod report_id_tests;
     mod ui_tests;
 }
 
