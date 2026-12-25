@@ -12,6 +12,8 @@
 //! - `propose_edit` stores proposals durably outside the vault and outside the deletable search
 //!   index (under `<state_dir>/agent-writes/<vault_scope>/`), never touches the note, checks
 //!   `expected_revision`, and is idempotent by `operation_id`.
+//! - Accepting a proposal moves the pending ones of the same base revision to the new revision when
+//!   their byte ranges provably do not meet it (`rebase`, #4261). All others keep the conflict.
 
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
@@ -26,6 +28,8 @@ use uuid::Uuid;
 
 use crate::agent_source::bytes_revision;
 use crate::vault;
+
+mod rebase;
 
 pub const SETTINGS_SCHEMA: &str = "okilum-agent-write/v1";
 pub const PROPOSAL_SCHEMA: &str = "okilum-agent-proposal/v1";
@@ -42,6 +46,8 @@ pub enum AgentWriteErrorCode {
     InvalidRequest,
     IoError,
     Indeterminate,
+    /// The proposal is no longer the version that was shown. Nothing was written.
+    ProposalChanged,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +111,7 @@ impl AgentWriteError {
             AgentWriteErrorCode::InvalidRequest => "invalid_request",
             AgentWriteErrorCode::IoError => "io_error",
             AgentWriteErrorCode::Indeterminate => "indeterminate",
+            AgentWriteErrorCode::ProposalChanged => "proposal_changed",
         }
     }
 
@@ -287,9 +294,44 @@ pub struct AgentProposal {
     pub conflict_current_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_digest: Option<String>,
+    /// The edits behind `proposed_base64`, as ranges of the `expected_revision` bytes. Absent for
+    /// whole-content proposals and those stored before #4261; such a proposal is never moved to
+    /// another revision. `proposed_base64` always stays the complete note for `expected_revision`,
+    /// so a build that ignores this field still accepts or refuses the proposal correctly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edits: Option<Vec<ByteRangeEdit>>,
+}
+
+/// The version of a proposal that the user saw. Accept needs it, because a pending proposal can
+/// move to another revision while its diff is on screen. Only `AgentProposal::shown_on` makes one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShownProposal {
+    proposal_id: String,
+    expected_revision: Option<String>,
+    proposed_revision: String,
+}
+
+impl ShownProposal {
+    pub fn proposal_id(&self) -> &str {
+        &self.proposal_id
+    }
 }
 
 impl AgentProposal {
+    /// The version shown by a diff from exactly the bytes `note` (`None`: no such file). There is
+    /// none when the proposal is for other bytes: that diff is not what Accept would write.
+    pub fn shown_on(&self, note: Option<&[u8]>) -> Option<ShownProposal> {
+        (note.map(bytes_revision) == self.expected_revision).then(|| self.shown())
+    }
+
+    fn shown(&self) -> ShownProposal {
+        ShownProposal {
+            proposal_id: self.proposal_id.clone(),
+            expected_revision: self.expected_revision.clone(),
+            proposed_revision: self.proposed_revision.clone(),
+        }
+    }
+
     /// Decode proposed bytes as UTF-8 text when valid UTF-8.
     pub fn proposed_text(&self) -> Option<String> {
         let bytes = STANDARD.decode(&self.proposed_base64).ok()?;
@@ -356,6 +398,8 @@ pub struct AcceptProposalResult {
 #[allow(dead_code)]
 pub(crate) enum CommitPoint {
     AfterReplaceBeforeAck,
+    AckedBeforeRebase,
+    OneRebased,
 }
 
 /// Resolve the default durable application state directory (shared by `okilum-shell` and `okilum-cored`).
@@ -475,6 +519,22 @@ fn validate_id(id: &str, label: &str) -> Result<(), AgentWriteError> {
     Ok(())
 }
 
+fn replacement_bytes(edit: &ByteRangeEdit) -> Result<Vec<u8>, AgentWriteError> {
+    match (&edit.replacement, &edit.replacement_base64) {
+        (Some(text), None) => Ok(text.as_bytes().to_vec()),
+        (None, Some(b64)) => STANDARD.decode(b64).map_err(|err| {
+            AgentWriteError::new(
+                AgentWriteErrorCode::InvalidRequest,
+                format!("invalid replacement_base64: {err}"),
+            )
+        }),
+        _ => Err(AgentWriteError::new(
+            AgentWriteErrorCode::InvalidRequest,
+            "each edit must provide exactly one of `replacement` or `replacement_base64`",
+        )),
+    }
+}
+
 /// Apply either `content_base64` or non-overlapping `edits` to `current` bytes.
 pub fn resolve_proposed_bytes(
     current: Option<&[u8]>,
@@ -513,21 +573,7 @@ pub fn resolve_proposed_bytes(
                         ));
                     }
                 }
-                let replacement_bytes = match (&edit.replacement, &edit.replacement_base64) {
-                    (Some(text), None) => text.as_bytes().to_vec(),
-                    (None, Some(b64)) => STANDARD.decode(b64).map_err(|err| {
-                        AgentWriteError::new(
-                            AgentWriteErrorCode::InvalidRequest,
-                            format!("invalid replacement_base64: {err}"),
-                        )
-                    })?,
-                    _ => {
-                        return Err(AgentWriteError::new(
-                            AgentWriteErrorCode::InvalidRequest,
-                            "each edit must provide exactly one of `replacement` or `replacement_base64`",
-                        ));
-                    }
-                };
+                let replacement_bytes = replacement_bytes(edit)?;
                 normalized.push((start, end, replacement_bytes));
             }
             normalized.sort_by_key(|(start, end, _)| (*start, *end));
@@ -567,6 +613,21 @@ pub fn resolve_proposed_bytes(
             "either `content_base64` or `edits` is required",
         )),
     }
+}
+
+fn validate_write_request(request: &AgentWriteRequest) -> Result<(), AgentWriteError> {
+    validate_id(&request.operation_id, "operation_id")?;
+    validate_vault_relative_path(&request.path)?;
+    if let Some(rev) = &request.expected_revision {
+        validate_revision(rev)?;
+    }
+    if request.content_base64.is_some() == request.edits.is_some() {
+        return Err(AgentWriteError::new(
+            AgentWriteErrorCode::InvalidRequest,
+            "provide exactly one of `content_base64` or `edits`",
+        ));
+    }
+    Ok(())
 }
 
 struct VaultLock {
@@ -1005,21 +1066,21 @@ impl AgentWriteStore {
         &self,
         request: AgentWriteRequest,
         enforce_allowlist: bool,
+        hook: Option<&mut dyn FnMut(CommitPoint) -> Result<(), AgentWriteError>>,
+    ) -> Result<AgentWriteReceipt, AgentWriteError> {
+        validate_write_request(&request)?;
+        let _lock = self.lock()?;
+        self.write_source_locked(request, enforce_allowlist, hook)
+    }
+
+    /// The body of `write_source`. The caller holds this store's lock.
+    fn write_source_locked(
+        &self,
+        request: AgentWriteRequest,
+        enforce_allowlist: bool,
         mut hook: Option<&mut dyn FnMut(CommitPoint) -> Result<(), AgentWriteError>>,
     ) -> Result<AgentWriteReceipt, AgentWriteError> {
-        validate_id(&request.operation_id, "operation_id")?;
-        validate_vault_relative_path(&request.path)?;
-        if let Some(rev) = &request.expected_revision {
-            validate_revision(rev)?;
-        }
-        if request.content_base64.is_some() == request.edits.is_some() {
-            return Err(AgentWriteError::new(
-                AgentWriteErrorCode::InvalidRequest,
-                "provide exactly one of `content_base64` or `edits`",
-            ));
-        }
-
-        let _lock = self.lock()?;
+        validate_write_request(&request)?;
         let _authority = okilum_write_authority::operation(&self.vault_root).map_err(|err| {
             AgentWriteError::new(
                 AgentWriteErrorCode::Indeterminate,
@@ -1298,6 +1359,7 @@ impl AgentWriteStore {
         let req_digest = propose_request_digest(&request);
 
         let _lock = self.lock()?;
+        self.try_finish_interrupted_accepts(Some(&request.path));
 
         // Check idempotency against the stored request digest (independent of current disk bytes).
         let existing_proposals = self.load_all_proposals_unlocked()?;
@@ -1378,6 +1440,7 @@ impl AgentWriteStore {
             resulting_revision: None,
             conflict_current_revision: None,
             request_digest: Some(req_digest),
+            edits: request.edits,
         };
         self.save_proposal_unlocked(&proposal)?;
 
@@ -1453,6 +1516,7 @@ impl AgentWriteStore {
             validate_vault_relative_path(p)?;
         }
         let _lock = self.lock()?;
+        self.try_finish_interrupted_accepts(path_filter);
         let proposals = self.load_all_proposals_unlocked()?;
         Ok(proposals
             .iter()
@@ -1468,6 +1532,7 @@ impl AgentWriteStore {
     ) -> Result<Vec<AgentProposal>, AgentWriteError> {
         validate_vault_relative_path(rel_path)?;
         let _lock = self.lock()?;
+        self.try_finish_interrupted_accepts(Some(rel_path));
         let proposals = self.load_all_proposals_unlocked()?;
         Ok(proposals
             .into_iter()
@@ -1478,6 +1543,18 @@ impl AgentWriteStore {
     pub fn proposal_status(&self, proposal_id: &str) -> Result<AgentProposal, AgentWriteError> {
         validate_id(proposal_id, "proposal_id")?;
         let _lock = self.lock()?;
+        let proposal = self.existing_proposal_unlocked(proposal_id)?;
+        if proposal.status != ProposalStatus::Pending {
+            return Ok(proposal);
+        }
+        self.try_finish_interrupted_accepts(Some(&proposal.path));
+        self.existing_proposal_unlocked(proposal_id)
+    }
+
+    fn existing_proposal_unlocked(
+        &self,
+        proposal_id: &str,
+    ) -> Result<AgentProposal, AgentWriteError> {
         self.load_proposal_unlocked(proposal_id)?.ok_or_else(|| {
             AgentWriteError::new(
                 AgentWriteErrorCode::NotFound,
@@ -1489,12 +1566,12 @@ impl AgentWriteStore {
     pub fn reject_proposal(&self, proposal_id: &str) -> Result<AgentProposal, AgentWriteError> {
         validate_id(proposal_id, "proposal_id")?;
         let _lock = self.lock()?;
-        let mut proposal = self.load_proposal_unlocked(proposal_id)?.ok_or_else(|| {
-            AgentWriteError::new(
-                AgentWriteErrorCode::NotFound,
-                format!("proposal not found: {proposal_id}"),
-            )
-        })?;
+        let mut proposal = self.existing_proposal_unlocked(proposal_id)?;
+        if proposal.status == ProposalStatus::Pending {
+            // An Accept that already wrote the note cannot be rejected any more.
+            self.finish_interrupted_accepts(Some(&proposal.path))?;
+            proposal = self.existing_proposal_unlocked(proposal_id)?;
+        }
         match proposal.status {
             ProposalStatus::Rejected => Ok(proposal),
             ProposalStatus::Accepted => Err(AgentWriteError::new(
@@ -1510,56 +1587,34 @@ impl AgentWriteStore {
         }
     }
 
-    /// Record a conflict detected when accepting a proposal (e.g., from the UI).
-    pub fn mark_proposal_conflict(
-        &self,
-        proposal_id: &str,
-        current_revision: Option<String>,
-    ) -> Result<AgentProposal, AgentWriteError> {
-        validate_id(proposal_id, "proposal_id")?;
-        let _lock = self.lock()?;
-        let mut proposal = self.load_proposal_unlocked(proposal_id)?.ok_or_else(|| {
-            AgentWriteError::new(
-                AgentWriteErrorCode::NotFound,
-                format!("proposal not found: {proposal_id}"),
-            )
-        })?;
-        proposal.status = ProposalStatus::Conflict;
-        proposal.conflict_current_revision = current_revision;
-        proposal.resolved_at = Some(Utc::now().to_rfc3339());
-        self.save_proposal_unlocked(&proposal)?;
-        Ok(proposal)
-    }
-
-    /// Mark a proposal accepted after the desktop editor's normal save path committed it.
-    pub fn mark_proposal_accepted(
-        &self,
-        proposal_id: &str,
-        resulting_revision: String,
-    ) -> Result<AgentProposal, AgentWriteError> {
-        validate_id(proposal_id, "proposal_id")?;
-        let _lock = self.lock()?;
-        let mut proposal = self.load_proposal_unlocked(proposal_id)?.ok_or_else(|| {
-            AgentWriteError::new(
-                AgentWriteErrorCode::NotFound,
-                format!("proposal not found: {proposal_id}"),
-            )
-        })?;
-        proposal.status = ProposalStatus::Accepted;
-        proposal.resulting_revision = Some(resulting_revision);
-        proposal.resolved_at = Some(Utc::now().to_rfc3339());
-        self.save_proposal_unlocked(&proposal)?;
-        Ok(proposal)
-    }
-
     /// Accept a pending proposal using the revision-checked atomic write path.
-    /// If the note changed since `propose_edit`, returns `conflict` and never overwrites.
+    /// If the note changed since `propose_edit`, returns `conflict` and never overwrites. Pending
+    /// proposals of the same base revision then follow the note where that needs no guess.
+    /// If the proposal itself is no longer as `shown`, returns `proposal_changed`: nothing is
+    /// written and it stays pending.
     pub fn accept_proposal(
         &self,
-        proposal_id: &str,
+        shown: &ShownProposal,
     ) -> Result<AcceptProposalResult, AgentWriteError> {
+        self.accept_proposal_inner(shown, &mut |_| Ok(()))
+    }
+
+    /// One lock covers the note write and the other proposals. Order on disk: note, its receipt,
+    /// the moved proposals, and last this proposal's `Accepted`. Until that last step the pending
+    /// proposal with a committed operation tells `finish_interrupted_accepts` to resume.
+    fn accept_proposal_inner(
+        &self,
+        shown: &ShownProposal,
+        hook: &mut dyn FnMut(CommitPoint) -> Result<(), AgentWriteError>,
+    ) -> Result<AcceptProposalResult, AgentWriteError> {
+        let proposal_id = shown.proposal_id.as_str();
         validate_id(proposal_id, "proposal_id")?;
-        let proposal = self.proposal_status(proposal_id)?;
+        let _lock = self.lock()?;
+        let mut proposal = self.existing_proposal_unlocked(proposal_id)?;
+        if proposal.status == ProposalStatus::Pending {
+            self.finish_interrupted_accepts(Some(&proposal.path))?;
+            proposal = self.existing_proposal_unlocked(proposal_id)?;
+        }
         if proposal.status == ProposalStatus::Accepted {
             let rev = proposal
                 .resulting_revision
@@ -1581,18 +1636,31 @@ impl AgentWriteStore {
             ));
         }
 
-        let write_req = AgentWriteRequest {
-            path: proposal.path.clone(),
-            expected_revision: proposal.expected_revision.clone(),
-            content_base64: Some(proposal.proposed_base64.clone()),
-            edits: None,
-            operation_id: format!("accept-{proposal_id}"),
-        };
+        if proposal.shown() != *shown {
+            return Err(AgentWriteError::new(
+                AgentWriteErrorCode::ProposalChanged,
+                "the proposal changed after it was shown; nothing was written",
+            ));
+        }
+
+        let write_req = self.accept_request(&proposal)?;
+        let operation_id = write_req.operation_id.clone();
         // Explicit user Accept is allowed for any vault folder (bypasses direct-write allowlist),
         // while still enforcing the exact SourceWrite revision check and atomic replacement.
-        match self.write_source_inner(write_req, false, None) {
+        match self.write_source_locked(write_req, false, Some(&mut *hook)) {
             Ok(receipt) => {
-                let updated = self.mark_proposal_accepted(proposal_id, receipt.revision.clone())?;
+                hook(CommitPoint::AckedBeforeRebase)?;
+                let updated = self
+                    .finish_accept(proposal, &operation_id, &receipt, hook)
+                    .map_err(|err| {
+                        AgentWriteError::new(
+                            AgentWriteErrorCode::Indeterminate,
+                            format!(
+                                "the edit is in the note, but the proposals were not updated: {}",
+                                err.message
+                            ),
+                        )
+                    })?;
                 Ok(AcceptProposalResult {
                     proposal: updated,
                     previous_revision: receipt.previous_revision,
@@ -1600,11 +1668,13 @@ impl AgentWriteStore {
                 })
             }
             Err(err) if err.code == AgentWriteErrorCode::Conflict => {
-                let current_rev = err
+                proposal.status = ProposalStatus::Conflict;
+                proposal.conflict_current_revision = err
                     .conflict
                     .as_ref()
                     .and_then(|c| c.current_revision.clone());
-                let _ = self.mark_proposal_conflict(proposal_id, current_rev);
+                proposal.resolved_at = Some(Utc::now().to_rfc3339());
+                let _ = self.save_proposal_unlocked(&proposal);
                 Err(err)
             }
             Err(err) => Err(err),
@@ -1690,9 +1760,28 @@ pub enum DiffLine {
 }
 
 /// Compute a compact unified line diff between `current` and `proposed` for in-place UI review.
+/// Lines are compared with their endings. Changed lines name them where they differ in the texts.
 pub fn compute_line_diff(current: &str, proposed: &str) -> Vec<DiffLine> {
-    let old_lines: Vec<&str> = current.lines().collect();
-    let new_lines: Vec<&str> = proposed.lines().collect();
+    let old_lines: Vec<&str> = current.split_inclusive('\n').collect();
+    let new_lines: Vec<&str> = proposed.split_inclusive('\n').collect();
+    let every = || old_lines.iter().chain(&new_lines);
+    let mixed = every().any(|line| line.ends_with("\r\n"))
+        && every().any(|line| line.ends_with('\n') && !line.ends_with("\r\n"));
+    let end_differs = !current.is_empty()
+        && !proposed.is_empty()
+        && current.ends_with('\n') != proposed.ends_with('\n');
+    let text = |line: &str| {
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        line.strip_suffix('\r').unwrap_or(line).to_owned()
+    };
+    let changed = |line: &str| {
+        let ending = match line {
+            _ if !line.ends_with('\n') => end_differs.then_some(" [no line ending]"),
+            _ if line.ends_with("\r\n") => mixed.then_some(" [CRLF]"),
+            _ => mixed.then_some(" [LF]"),
+        };
+        text(line) + ending.unwrap_or_default()
+    };
 
     // Trim common prefix and suffix to keep the DP table small for large notes.
     let mut prefix = 0usize;
@@ -1717,7 +1806,7 @@ pub fn compute_line_diff(current: &str, proposed: &str) -> Vec<DiffLine> {
     // Up to 2 context lines before the change.
     let ctx_start = prefix.saturating_sub(2);
     for line in &old_lines[ctx_start..prefix] {
-        diff.push(DiffLine::Context((*line).to_owned()));
+        diff.push(DiffLine::Context(text(line)));
     }
 
     // Bound LCS DP to avoid quadratic blowup on huge diffs; fall back to removed+added block.
@@ -1737,31 +1826,31 @@ pub fn compute_line_diff(current: &str, proposed: &str) -> Vec<DiffLine> {
         let (mut i, mut j) = (0usize, 0usize);
         while i < m && j < n {
             if old_mid[i] == new_mid[j] {
-                diff.push(DiffLine::Context(old_mid[i].to_owned()));
+                diff.push(DiffLine::Context(text(old_mid[i])));
                 i += 1;
                 j += 1;
             } else if dp[i + 1][j] >= dp[i][j + 1] {
-                diff.push(DiffLine::Removed(old_mid[i].to_owned()));
+                diff.push(DiffLine::Removed(changed(old_mid[i])));
                 i += 1;
             } else {
-                diff.push(DiffLine::Added(new_mid[j].to_owned()));
+                diff.push(DiffLine::Added(changed(new_mid[j])));
                 j += 1;
             }
         }
         while i < m {
-            diff.push(DiffLine::Removed(old_mid[i].to_owned()));
+            diff.push(DiffLine::Removed(changed(old_mid[i])));
             i += 1;
         }
         while j < n {
-            diff.push(DiffLine::Added(new_mid[j].to_owned()));
+            diff.push(DiffLine::Added(changed(new_mid[j])));
             j += 1;
         }
     } else {
         for line in old_mid {
-            diff.push(DiffLine::Removed((*line).to_owned()));
+            diff.push(DiffLine::Removed(changed(line)));
         }
         for line in new_mid {
-            diff.push(DiffLine::Added((*line).to_owned()));
+            diff.push(DiffLine::Added(changed(line)));
         }
     }
 
@@ -1769,7 +1858,7 @@ pub fn compute_line_diff(current: &str, proposed: &str) -> Vec<DiffLine> {
     let tail_start = old_lines.len() - suffix;
     let tail_end = (tail_start + 2).min(old_lines.len());
     for line in &old_lines[tail_start..tail_end] {
-        diff.push(DiffLine::Context((*line).to_owned()));
+        diff.push(DiffLine::Context(text(line)));
     }
 
     diff
@@ -2072,6 +2161,13 @@ mod tests {
         (temp, vault, state, store)
     }
 
+    fn accept(
+        store: &AgentWriteStore,
+        proposal_id: &str,
+    ) -> Result<AcceptProposalResult, AgentWriteError> {
+        store.accept_proposal(&store.proposal_status(proposal_id)?.shown())
+    }
+
     #[test]
     fn default_allowed_folders_is_empty_and_write_source_is_forbidden() {
         let (_tmp, vault, _state, store) = test_env();
@@ -2213,6 +2309,7 @@ mod tests {
                     AgentWriteErrorCode::Indeterminate,
                     "simulated crash after replace before ack",
                 )),
+                _ => unreachable!("only an Accept gets here"),
             })
             .unwrap_err();
         assert_eq!(crash.code, AgentWriteErrorCode::Indeterminate);
@@ -2287,7 +2384,7 @@ mod tests {
         assert_eq!(prop_retry.proposal_id, prop.proposal_id);
 
         // 2. Accept proposal -> note updated to new revision.
-        let accepted = store.accept_proposal(&prop.proposal_id).unwrap();
+        let accepted = accept(&store, &prop.proposal_id).unwrap();
         assert_eq!(accepted.proposal.status, ProposalStatus::Accepted);
         assert_eq!(
             fs::read_to_string(vault.join("Notes/plan.md")).unwrap(),
@@ -2310,7 +2407,7 @@ mod tests {
             .unwrap();
         let user_bytes = b"# Plan\n\nUser intervened.\n";
         fs::write(vault.join("Notes/plan.md"), user_bytes).unwrap();
-        let err = store.accept_proposal(&prop2.proposal_id).unwrap_err();
+        let err = accept(&store, &prop2.proposal_id).unwrap_err();
         assert_eq!(err.code, AgentWriteErrorCode::Conflict);
         assert_eq!(fs::read(vault.join("Notes/plan.md")).unwrap(), user_bytes);
         assert_eq!(
@@ -2345,6 +2442,30 @@ mod tests {
     }
 
     #[test]
+    fn a_change_of_line_endings_alone_is_visible() {
+        use DiffLine::{Added, Context, Removed};
+        let diff = |old: &str, new: &str| compute_line_diff(old, new);
+        assert_eq!(
+            diff("a\r\nb\r\n", "a\r\nb\n"),
+            [
+                Context("a".into()),
+                Removed("b [CRLF]".into()),
+                Added("b [LF]".into())
+            ]
+        );
+        assert_eq!(
+            diff("a\n", "a"),
+            [Removed("a".into()), Added("a [no line ending]".into())]
+        );
+        // One kind of ending needs no label.
+        assert_eq!(
+            diff("a\r\n", "b\r\n"),
+            [Removed("a".into()), Added("b".into())]
+        );
+        assert_eq!(diff("a", "b"), [Removed("a".into()), Added("b".into())]);
+    }
+
+    #[test]
     fn probe_review_crash_then_user_edit_blocks_path_forever() {
         let (_tmp, vault, _state, store) = test_env();
         store.add_allowed_folder("Inbox").unwrap();
@@ -2367,6 +2488,7 @@ mod tests {
                     AgentWriteErrorCode::Indeterminate,
                     "simulated crash",
                 )),
+                _ => unreachable!("only an Accept gets here"),
             })
             .unwrap_err();
         assert_eq!(err.code, AgentWriteErrorCode::Indeterminate);
@@ -2411,7 +2533,7 @@ mod tests {
                 operation_id: Some("prop-after-reconcile".into()),
             })
             .unwrap();
-        let accepted = store.accept_proposal(&prop.proposal_id).unwrap();
+        let accepted = accept(&store, &prop.proposal_id).unwrap();
         assert_eq!(accepted.proposal.status, ProposalStatus::Accepted);
     }
 

@@ -3,23 +3,18 @@
 //! Reads pending proposals for the active note from `okilum_core::agent_write::AgentWriteStore`.
 //! - Accept checks the active editor/disk revision, saves through Okilum's safe atomic path
 //!   (`okilum-safe-write` + `okilum-write-authority`), reloads the note, and surfaces conflict UI
-//!   without overwriting when the note changed since the proposal was created.
+//!   without overwriting when the note changed since the proposal was created. It names the
+//!   version on screen: a proposal that moved meanwhile is shown again instead of written.
+//! - The diff and the right to accept it come from the same bytes of the note. While the note is not
+//!   the version the edit was made for, or cannot be shown, there is no Accept.
 //! - Reject marks the proposal rejected without touching the note.
 
 use super::*;
 use okilum_core::agent_write::{
-    compute_line_diff, editor_buffer_matches_revision, AgentProposal, AgentWriteErrorCode,
-    AgentWriteStore, DiffLine,
+    editor_buffer_matches_revision, AgentWriteErrorCode, AgentWriteStore, ShownProposal,
 };
-
-#[derive(Default)]
-pub(super) struct State {
-    fingerprint: Vec<(String, u64, u128)>,
-    note_rel: String,
-    pub(super) pending: Vec<AgentProposal>,
-    current_text: String,
-    notice: Option<String>,
-}
+use okilum_shell_project::reader_agent_proposals::Action;
+pub(super) use okilum_shell_project::reader_agent_proposals::State;
 
 impl Reader {
     fn agent_write_store(&self, cx: &App) -> Option<AgentWriteStore> {
@@ -46,34 +41,14 @@ impl Reader {
         let Some(store) = self.agent_write_store(cx) else {
             return;
         };
-        let fp = store.proposals_fingerprint();
-        if fp == self.agent_proposals.fingerprint && rel == self.agent_proposals.note_rel {
-            return;
+        if self.agent_proposals.refresh(&store, &rel) {
+            cx.notify();
         }
-        let pending = store.pending_proposals_for_path(&rel).unwrap_or_default();
-        let current_text = if pending.is_empty() {
-            String::new()
-        } else {
-            store
-                .read_exact_bytes_optional(&rel)
-                .ok()
-                .flatten()
-                .and_then(|b| String::from_utf8(b).ok())
-                .unwrap_or_default()
-        };
-        if rel != self.agent_proposals.note_rel {
-            self.agent_proposals.notice = None;
-        }
-        self.agent_proposals.fingerprint = fp;
-        self.agent_proposals.note_rel = rel;
-        self.agent_proposals.pending = pending;
-        self.agent_proposals.current_text = current_text;
-        cx.notify();
     }
 
     pub(super) fn accept_agent_proposal(
         &mut self,
-        proposal_id: String,
+        shown: ShownProposal,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -84,7 +59,7 @@ impl Reader {
             .agent_proposals
             .pending
             .iter()
-            .find(|p| p.proposal_id == proposal_id)
+            .find(|p| p.proposal_id == shown.proposal_id())
             .cloned()
         else {
             return;
@@ -117,10 +92,10 @@ impl Reader {
             }
         }
 
-        match store.accept_proposal(&proposal_id) {
+        match store.accept_proposal(&shown) {
             Ok(_result) => {
                 self.agent_proposals.notice = None;
-                self.agent_proposals.fingerprint.clear();
+                self.agent_proposals.invalidate();
                 let rel = proposal.path.clone();
                 self.refresh_agent_proposals(cx);
                 self.open_note(&rel, None, window, cx);
@@ -131,7 +106,15 @@ impl Reader {
                         .into(),
                 );
                 self.link_notice = self.agent_proposals.notice.clone().map(Into::into);
-                self.agent_proposals.fingerprint.clear();
+                self.agent_proposals.invalidate();
+                self.refresh_agent_proposals(cx);
+            }
+            Err(err) if err.code == AgentWriteErrorCode::ProposalChanged => {
+                self.agent_proposals.notice = Some(
+                    "The note changed, so this diff was updated. Check it, then accept again."
+                        .into(),
+                );
+                self.agent_proposals.invalidate();
                 self.refresh_agent_proposals(cx);
             }
             Err(err) => {
@@ -150,7 +133,7 @@ impl Reader {
         match store.reject_proposal(&proposal_id) {
             Ok(_) => {
                 self.agent_proposals.notice = None;
-                self.agent_proposals.fingerprint.clear();
+                self.agent_proposals.invalidate();
                 self.refresh_agent_proposals(cx);
             }
             Err(err) => {
@@ -161,163 +144,82 @@ impl Reader {
         }
     }
 
-    #[inline(never)]
     pub(super) fn render_agent_proposal_banner(
         &self,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let p = brand::palette(cx);
-        if self.agent_proposals.pending.is_empty() {
-            return self.agent_proposals.notice.as_ref().map(|notice| {
-                h_flex()
-                    .flex_none()
-                    .px_4()
-                    .py_2()
-                    .gap_2()
-                    .items_center()
-                    .justify_between()
-                    .bg(p.surface)
-                    .border_b_1()
-                    .border_color(p.border)
-                    .debug_selector(|| "agent-proposal-conflict-banner".into())
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().danger)
-                            .child(notice.clone()),
-                    )
-                    .child(
-                        Button::new("agent-proposal-dismiss-notice")
-                            .small()
-                            .ghost()
-                            .label("Dismiss")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.agent_proposals.notice = None;
-                                cx.notify();
-                            })),
-                    )
-                    .into_any_element()
+        let reader = cx.weak_entity();
+        let act = move |action, window: &mut Window, cx: &mut App| {
+            let _ = reader.update(cx, |this, cx| match action {
+                Action::Accept(shown) => this.accept_agent_proposal(shown, window, cx),
+                Action::Reject(id) => this.reject_agent_proposal(id, cx),
+                Action::CheckAgain => {
+                    this.agent_proposals.invalidate();
+                    this.refresh_agent_proposals(cx);
+                }
+                Action::Dismiss => {
+                    this.agent_proposals.notice = None;
+                    cx.notify();
+                }
             });
+        };
+        self.agent_proposals.banner(act, cx)
+    }
+}
+
+/// Entry points for `tests/reader.rs` (`reader_agent_proposals`).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    pub struct ProposalReader(Entity<Reader>);
+
+    impl ProposalReader {
+        /// Opens `note` of `vault`, with the state and the index in `scratch`.
+        pub fn open<'a>(
+            vault: PathBuf,
+            note: PathBuf,
+            scratch: &Path,
+            cx: &'a mut TestAppContext,
+        ) -> (Self, &'a mut VisualTestContext) {
+            cx.update(reader_features::test_init);
+            let opts = Opts {
+                vault: Some(vault),
+                open_path: Some(note),
+                index_dir: Some(scratch.join("index")),
+                session_directory: Some(scratch.join("state")),
+                ..Default::default()
+            };
+            let mut reader = None;
+            let (_, visual) = cx.add_window_view(|window, cx| {
+                let view = cx.new(|cx| Reader::new(opts, window, cx));
+                reader = Some(view.clone());
+                Root::new(view, window, cx)
+            });
+            visual.run_until_parked();
+            (Self(reader.expect("Reader view was created")), visual)
         }
 
-        let proposal = self.agent_proposals.pending.first()?;
-        let total = self.agent_proposals.pending.len();
-        let proposal_id_accept = proposal.proposal_id.clone();
-        let proposal_id_reject = proposal.proposal_id.clone();
-        let proposed_text = proposal
-            .proposed_text()
-            .unwrap_or_else(|| "<binary content>".to_owned());
-        let diff_lines = compute_line_diff(&self.agent_proposals.current_text, &proposed_text);
-        let max_preview_lines = 12usize;
-        let truncated = diff_lines.len() > max_preview_lines;
-        let title = if total > 1 {
-            format!("Proposed edit (1 of {total})")
-        } else {
-            "Proposed edit".to_owned()
-        };
-        let rationale = proposal.rationale.clone();
-        let sources_line = (!proposal.sources.is_empty())
-            .then(|| format!("Sources: {}", proposal.sources.join(", ")));
+        pub fn state<R>(&self, cx: &mut App, read: impl FnOnce(&State) -> R) -> R {
+            self.0.update(cx, |reader, cx| {
+                reader.refresh_agent_proposals(cx);
+                read(&reader.agent_proposals)
+            })
+        }
 
-        let header = h_flex()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .child(
-                v_flex()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    )
-                    .when(!rationale.is_empty(), |col| {
-                        col.child(div().text_sm().text_color(p.text_muted).child(rationale))
-                    })
-                    .when_some(sources_line, |col, sources| {
-                        col.child(div().text_xs().text_color(p.text_muted).child(sources))
-                    }),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        Button::new("agent-proposal-accept")
-                            .debug_selector(|| "agent-proposal-accept".into())
-                            .small()
-                            .outline()
-                            .label("Accept")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.accept_agent_proposal(proposal_id_accept.clone(), window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("agent-proposal-reject")
-                            .debug_selector(|| "agent-proposal-reject".into())
-                            .small()
-                            .outline()
-                            .label("Reject")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.reject_agent_proposal(proposal_id_reject.clone(), cx);
-                            })),
-                    ),
-            );
-
-        let diff_box = v_flex()
-            .w_full()
-            .p_2()
-            .gap_0p5()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(p.border)
-            .bg(p.canvas)
-            .font_family(cx.theme().mono_font_family.clone())
-            .text_sm()
-            .children(diff_lines.into_iter().take(max_preview_lines).map(|line| {
-                match line {
-                    DiffLine::Removed(text) => div()
-                        .px_1()
-                        .text_color(cx.theme().danger)
-                        .child(format!("- {text}")),
-                    DiffLine::Added(text) => div()
-                        .px_1()
-                        .text_color(cx.theme().success)
-                        .child(format!("+ {text}")),
-                    DiffLine::Context(text) => div()
-                        .px_1()
-                        .text_color(p.text_muted)
-                        .child(format!("  {text}")),
-                }
-            }))
-            .when(truncated, |col| {
-                col.child(
-                    div()
-                        .px_1()
-                        .text_color(p.text_muted)
-                        .child("… more diff lines omitted …"),
-                )
-            });
-
-        Some(
-            v_flex()
-                .flex_none()
-                .w_full()
-                .px_4()
-                .py_3()
-                .gap_2()
-                .bg(p.surface)
-                .border_b_1()
-                .border_color(p.border)
-                .debug_selector(|| "agent-proposal-banner".into())
-                .child(header)
-                .child(diff_box)
-                .when_some(self.agent_proposals.notice.clone(), |col, notice| {
-                    col.child(div().text_sm().text_color(cx.theme().danger).child(notice))
-                })
-                .into_any_element(),
-        )
+        /// Accepts `shown`, then reads the banner without asking for a refresh.
+        pub fn accept<R>(
+            &self,
+            shown: ShownProposal,
+            window: &mut Window,
+            cx: &mut App,
+            read: impl FnOnce(&State) -> R,
+        ) -> R {
+            self.0.update(cx, |reader, cx| {
+                reader.accept_agent_proposal(shown, window, cx);
+                read(&reader.agent_proposals)
+            })
+        }
     }
 }

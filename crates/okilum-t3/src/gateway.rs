@@ -55,6 +55,26 @@ pub enum GatewayError {
     Protocol(String),
 }
 
+impl GatewayError {
+    /// Failures that prove T3 did not run the command. A transport error, an
+    /// unreadable reply or any other T3 failure code proves nothing.
+    pub(crate) fn refused_before_dispatch(&self) -> bool {
+        match self {
+            GatewayError::NotConnected
+            | GatewayError::NotPaired { .. }
+            | GatewayError::Expired
+            | GatewayError::Revoked
+            | GatewayError::InvalidCredential
+            | GatewayError::Compatibility { .. }
+            | GatewayError::Unsupported { .. } => true,
+            GatewayError::Tool { code, .. } => {
+                matches!(code.as_str(), "capability_denied" | "forbidden")
+            }
+            GatewayError::Unreachable(_) | GatewayError::Protocol(_) => false,
+        }
+    }
+}
+
 impl std::fmt::Display for GatewayError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

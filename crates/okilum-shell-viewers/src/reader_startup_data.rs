@@ -58,10 +58,18 @@ pub struct Preloaded {
     pub fallback: Option<FallbackData>,
 }
 
+/// Test seam: how long the fallback takes, as with a vault on a dead share.
+#[cfg(any(test, feature = "test-support"))]
+pub static FALLBACK_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn load_fallback_data(
     directory: anyhow::Result<PathBuf>,
     read_sync_names: impl Fn(&Path) -> Vec<(PathBuf, String)>,
 ) -> FallbackData {
+    #[cfg(any(test, feature = "test-support"))]
+    std::thread::sleep(std::time::Duration::from_millis(
+        FALLBACK_DELAY_MS.load(std::sync::atomic::Ordering::SeqCst),
+    ));
     if let Ok(directory) = &directory {
         reader_recent_vaults::prune_user_history(directory);
     }

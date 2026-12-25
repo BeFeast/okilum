@@ -108,6 +108,7 @@ fn show_then(
     error: &anyhow::Error,
     then: impl FnOnce(WindowHandle<Root>, &mut App) + 'static,
 ) -> bool {
+    crate::first_window::refuse(refusal(error));
     let shown = Arc::new(AtomicBool::new(false));
     let opened = shown.clone();
     let view = Refused {

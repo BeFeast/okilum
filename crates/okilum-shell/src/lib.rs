@@ -984,6 +984,11 @@ pub fn run() {
     if let Some(code) = okilum_core::ssh_askpass::helper_entry() {
         std::process::exit(code);
     }
+    // The message of a launch that could not open its first window (#4009).
+    #[cfg(windows)]
+    if let Some(code) = okilum_shell_platform::first_window::message_entry() {
+        std::process::exit(code);
+    }
     // `okilum probe vault|search …` (#3771): read-only headless checks that exit
     // before any state, updater, single-instance or GPUI initialization.
     if let Some(code) = headless_probe::entry() {
@@ -1150,6 +1155,8 @@ pub fn run() {
             std::process::exit(2);
         }
     };
+    // A first window that cannot open ends this process with a message (#4009).
+    okilum_shell_platform::first_window::guard(Some(diagnostics.clone()));
 
     if opts.no_history {
         reader_history::disable_recording();
@@ -1895,6 +1902,9 @@ pub use project_terminal::fixture as project_terminal_fixture;
 /// Fixture entry points of `tests/reader.rs` (`quick_open`) (#4006, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use quick_open::fixture as quick_open_fixture;
+/// Fixture entry points of `tests/reader.rs` (`reader_agent_proposals`) (#4261).
+#[cfg(all(feature = "reader-test-support", not(test), any(unix, windows)))]
+pub use reader_agent_proposals::fixture as reader_agent_proposals_fixture;
 /// Fixture entry points of `tests/reader.rs` (`reader_capture`) (#3988, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_capture::fixture as reader_capture_fixture;
