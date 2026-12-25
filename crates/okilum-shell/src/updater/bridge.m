@@ -1029,7 +1029,10 @@ static TSTerminationDelegate *TSTermination;
         // Consume approval once, even if the original delegate refuses Quit.
         // Its own NSTerminateLater/reply contract remains its responsibility.
         self.verifiedQuit = NO;
-        return [self.original respondsToSelector:_cmd] ? [self.original applicationShouldTerminate:app] : NSTerminateNow;
+        if (![self.original respondsToSelector:_cmd]) return NSTerminateNow;
+        NSApplicationTerminateReply reply = [self.original applicationShouldTerminate:app];
+        if (reply == NSTerminateCancel) TSSend(16, nil);
+        return reply;
     }
     [TSDriver verifyQuit:^(BOOL current) {
         if (!current) { TSSend(16, nil); return; }
@@ -1282,6 +1285,7 @@ bool okilum_updater_finish_restart(void) {
         // applicationWillTerminate (the same ordering as GPUI's normal Quit).
         dispatch_async(dispatch_get_main_queue(), ^{
             if (TSDriver.generation == generation) quit(YES);
+            else TSSend(16, nil);
         });
         return true;
     }
