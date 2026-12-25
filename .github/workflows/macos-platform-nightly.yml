@@ -1,0 +1,61 @@
+# #4336: the complete okilum-shell-platform suite on a Mac, once a day on main.
+# Other macOS jobs run selected filters of this crate only. Off the merge path:
+# hosted Macs are scarce and GitHub drops a job that waits too long for one, so
+# a later tick tries again, and does nothing when main's commit already passed.
+name: macos-platform-nightly
+'on':
+  schedule:
+    - cron: '40 2 * * *'
+    - cron: '40 8 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: macos-platform-nightly-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  select:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      needed: ${{ steps.passed.outputs.needed }}
+    steps:
+      # The second tick is a retry. A run whose Mac job was skipped is green too,
+      # so look at the job, not at the run.
+      - id: passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          needed=true
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/macos-platform-nightly.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=20" --jq '.workflow_runs[].id')
+            for run in $runs; do
+              passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs" --jq '[.jobs[] | select(.name == "suite" and .conclusion == "success")] | length')
+              if [ "$passed" != 0 ]; then needed=false; fi
+            done
+          fi
+          echo "needed=$needed" >> "$GITHUB_OUTPUT"
+  suite:
+    name: suite
+    needs: select
+    if: needs.select.outputs.needed == 'true'
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run the complete platform suite
+        run: bash scripts/ci/macos-platform-suite.sh
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: macos-platform-suite
+          path: ${{ runner.temp }}/macos-platform-suite/suite.log
+          retention-days: 7
+          if-no-files-found: warn
