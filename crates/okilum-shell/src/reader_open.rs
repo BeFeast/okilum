@@ -1778,16 +1778,25 @@ fn new_window(cx: &mut App) {
     let open = cx.windows();
     // The front vault window. With a single-file window in front, New Window
     // opens another window of the vault that holds its file, else of the
-    // most recent vault window, instead of doing nothing.
+    // most recent vault window, else of the folder or file itself (#4302).
     let readers = readers(cx);
-    // Single-file Readers are not registered; read the front one's folder
-    // from its window.
-    let front_folder = active
-        .and_then(|window| window.downcast::<Root>())
-        .and_then(|root| root.read(cx).ok())
-        .and_then(|root| root.view().clone().downcast::<super::Reader>().ok())
+    // Not read through the window: a shortcut runs while it is borrowed.
+    let last = cx
+        .try_global::<LastReader>()
+        .and_then(|last| last.0.clone());
+    let folder = readers
+        .iter()
+        .filter(|reader| open.contains(&reader.read(cx).reader_window))
+        .filter(|reader| reader.read(cx).single_file)
+        .max_by_key(|reader| {
+            let front = Some(reader.read(cx).reader_window) == active;
+            (front, last.as_ref() == Some(&reader.downgrade()))
+        })
+        .cloned();
+    let front_folder = folder
+        .as_ref()
         .map(|reader| reader.read(cx))
-        .filter(|reader| reader.single_file)
+        .filter(|reader| Some(reader.reader_window) == active)
         .map(|reader| reader.vault_root.clone());
     let mut front = None;
     let mut holding = None;
@@ -1809,10 +1818,37 @@ fn new_window(cx: &mut App) {
         }
         recent.get_or_insert_with(|| entity.downgrade());
     }
-    let Some(source) = front.or(holding).or(recent) else {
-        return;
+    if let Some(source) = front.or(holding).or(recent) {
+        duplicate_window(source, None, cx).detach();
+    } else if let Some(source) = folder {
+        cx.defer(move |cx| duplicate_folder_window(&source, cx));
+    }
+}
+
+/// Another window of a folder view or a single file (#4302). It has no session
+/// to share: the new window reads the same folder and shows the same file.
+fn duplicate_folder_window(source: &Entity<super::Reader>, cx: &mut App) {
+    let reader = source.read(cx);
+    if reader.scratch_storage {
+        let message = "Save this draft as a file before opening it in another window.";
+        return show_error(anyhow::anyhow!(message), cx);
+    }
+    let opts = super::Opts {
+        vault: Some(reader.vault_root.clone()),
+        note: Some(reader.selected_file().to_owned()).filter(|note| !note.is_empty()),
+        single_file: true,
+        read_only: reader.read_only,
+        prefer_quick_viewer: true,
+        session_directory: reader.session_directory.clone(),
+        use_html: reader.pane.use_html,
+        ..Default::default()
     };
-    duplicate_window(source, None, cx).detach();
+    let options = reader.reader_window.update(cx, |_, window, cx| {
+        super::window_state::duplicate_options(window_options(cx), window, cx)
+    });
+    if let Err(error) = create_window(opts, None, options.ok(), cx) {
+        show_error(error, cx);
+    }
 }
 
 /// An open, full-vault Reader of this vault, if a window shows one.
