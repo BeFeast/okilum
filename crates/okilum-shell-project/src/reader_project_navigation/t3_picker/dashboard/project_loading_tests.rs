@@ -11,7 +11,7 @@ const WAITING_ROW: &str = "t3-topic-waiting-0";
 const DONE_ROW: &str = "t3-topic-done-0";
 
 /// The Пульт of `state/dev/demo`, before any of its reads has finished.
-fn open<'a>(
+pub(super) fn open<'a>(
     cx: &'a mut TestAppContext,
     root: &Path,
 ) -> (Entity<TestHost>, &'a mut VisualTestContext) {
@@ -38,7 +38,7 @@ fn open<'a>(
 
 /// What «Waiting for you», «Done today» and «Notes» say about their rows now,
 /// without letting a background read finish. Empty when they only list rows.
-fn shown(view: &Entity<TestHost>, cx: &mut VisualTestContext) -> [Vec<&'static str>; 3] {
+pub(super) fn shown(view: &Entity<TestHost>, cx: &mut VisualTestContext) -> [Vec<&'static str>; 3] {
     cx.update(|window, cx| {
         view.update(cx, |_, cx| cx.notify());
         window.refresh();

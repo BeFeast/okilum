@@ -272,11 +272,27 @@ reloads it when any `ops/items/` log changes.
 A card of the vault-root Пульт says that there is nothing only after its
 sources (item logs, T3 sessions, and Launch's queue for «В работе») were read
 without rows (#4233). Until then it shows «Загрузка…»; an unreadable source is
-named («Не удалось прочитать …»). A refresh or a T3 reconnect keeps the rows
-already read from the vault until the new read arrives, and a read that fails
-as a whole keeps them next to the error. The cards of a project's own Пульт
-follow the same rule in English, with `ops/oleg-questions.md` as one more source
-of «Waiting for you».
+named («Не удалось прочитать …»). The cards of a project's own Пульт follow the
+same rule in English, with `ops/oleg-questions.md` as one more source of
+«Waiting for you».
+
+T3 sessions have one rule for both (`t3_picker/reading.rs`, #4266–#4268):
+
+| State | When | Card |
+|---|---|---|
+| Loading | The current connection has not read a source yet: T3 itself, or a linked computer that is new or answers again | Known rows and «Загрузка…» |
+| Failed | T3, the discovery of linked computers, one computer or the threads of one project failed | Known rows and the failure; the vault names each project or computer |
+| Complete | Every source was read, or there is none: no T3 connection is chosen, T3 has no environment links | Rows, or that there is nothing |
+
+The vault counts every project and computer; a project counts its own computer
+and itself. A reconnect to the same server is a new read that keeps the known
+rows; another server drops them.
+
+A refresh keeps the rows already read from the vault until the new read
+arrives, and a read that fails as a whole keeps them next to the error. While
+the Пульт is open, a failed read (item logs, questions, Launch's queue, the
+rollup) is tried again after 4, 8, 16 … 60 seconds, and Retry for T3 reads the
+vault again too (#4269). A closed Пульт reads nothing.
 
 Choices made here (the simplest that fits the PRD):
 

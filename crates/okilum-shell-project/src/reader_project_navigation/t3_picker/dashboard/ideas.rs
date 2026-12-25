@@ -307,7 +307,7 @@ impl Render for IdeasCard {
 pub(super) fn sync<H: Host>(
     slot: &mut Option<Entity<IdeasCard>>,
     grove_root: Option<&Path>,
-    changes: Option<&okilum_core::Changes>,
+    changed: bool,
     cx: &mut Context<H>,
 ) {
     let Some(root) = grove_root else {
@@ -315,7 +315,7 @@ pub(super) fn sync<H: Host>(
         return;
     };
     if let Some(card) = slot.as_ref().filter(|card| card.read(cx).root() == root) {
-        if changes.is_some_and(core_ideas::changed) {
+        if changed {
             card.update(cx, |card, cx| card.reload(cx));
         }
         return;
