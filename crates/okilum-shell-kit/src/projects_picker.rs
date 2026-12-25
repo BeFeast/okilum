@@ -154,15 +154,6 @@ pub fn t3_status(activity: &okilum_t3::projects::catalog::Activity, cx: &App) ->
         .into_any_element()
 }
 
-/// The project's kind, where a project is listed without its avatar (⌘K).
-pub fn kind_icon(project: &Project) -> Icon {
-    Icon::default().path(match project.kind {
-        Kind::Code => CODE_ICON,
-        Kind::Knowledge => KNOWLEDGE_ICON,
-        Kind::Hybrid => HYBRID_ICON,
-    })
-}
-
 /// A fixed 16 px slot, so names line up whether or not a picture is there.
 pub fn icon_slot(icon: Option<Icon>) -> gpui::Div {
     avatar_slot(icon.map(|icon| icon.small()))
