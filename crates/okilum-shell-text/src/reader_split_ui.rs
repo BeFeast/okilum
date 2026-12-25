@@ -9,13 +9,10 @@ pub const SPLIT_DIVIDER_WIDTH: Pixels = px(9.);
 
 pub struct SplitDividerDrag(pub PaneId);
 
-pub struct InactivePane<'a, F> {
+pub struct InactivePane<F> {
     pub title: String,
     pub editing: bool,
-    pub content: &'a Entity<TextViewState>,
-    pub selection_format: SelectionFormat,
-    pub style: TextViewStyle,
-    pub gutter: Pixels,
+    pub document: AnyElement,
     /// The first click only focuses the pane.
     pub on_focus: F,
 }
@@ -23,17 +20,14 @@ pub struct InactivePane<'a, F> {
 /// The inactive pane: its note title and its rendered document, read-only.
 /// A layer above it takes the first click and only focuses the pane, so a
 /// click never acts on the active pane's state through this drawing.
-pub fn inactive_pane<F>(pane: InactivePane<'_, F>, cx: &App) -> AnyElement
+pub fn inactive_pane<F>(pane: InactivePane<F>, cx: &App) -> AnyElement
 where
     F: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 {
     let InactivePane {
         title,
         editing,
-        content,
-        selection_format,
-        style,
-        gutter,
+        document,
         on_focus,
     } = pane;
     let theme = cx.theme();
@@ -46,37 +40,27 @@ where
         .overflow_hidden()
         .relative()
         .child(
+            // As high as the header of the active pane, so that the document
+            // below stays where it is when the focus moves.
             h_flex()
+                .flex_none()
+                .h(px(48.))
                 .px_4()
-                .py_2()
                 .gap_2()
                 .text_sm()
                 .text_color(muted)
                 .child(div().truncate().child(title))
                 .when(editing, |row| row.child("· Editing")),
         )
-        .child(
-            div().flex_1().min_h_0().w_full().child(
-                TextView::new(content)
-                    .font_family(crate::reader_fonts::note(cx))
-                    .scrollable(true)
-                    .selectable(false)
-                    .selection_format(selection_format)
-                    .style(style)
-                    .text_size(px(reader_ui_state::font_size(cx)))
-                    .inline_code_style(crate::reader_text_zoom::inline_code_style(cx))
-                    .pl(gutter)
-                    .pr(px(READER_SIDE_PADDING))
-                    .w_full()
-                    .h_full(),
-            ),
-        )
+        .child(div().flex_1().min_h_0().w_full().child(document))
         .child(
             div()
                 .id("reader-inactive-pane-focus")
                 .debug_selector(|| "reader-inactive-pane-focus".into())
                 .absolute()
                 .inset_0()
+                // Links and rows below get neither hover nor clicks.
+                .block_mouse_except_scroll()
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, on_focus),
         )

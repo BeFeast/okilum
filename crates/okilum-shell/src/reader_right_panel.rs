@@ -176,20 +176,36 @@ impl Reader {
     }
 
     pub(super) fn has_properties(&self) -> bool {
+        Self::has_properties_in(&self.pane)
+    }
+
+    fn has_properties_in(surface: &reader_pane::Surface) -> bool {
         // A previewed file has no frontmatter; `properties` still holds the last note's.
-        if self.pane.file_preview.is_some() {
+        if surface.file_preview.is_some() {
             return false;
         }
-        match &self.pane.properties {
+        match &surface.properties {
             Ok(props) => !props.is_empty(),
             Err(_) => true,
         }
     }
 
     /// Right panel closed (or compact): one summary line above the document
-    /// that expands in place (#386).
-    pub(super) fn render_properties_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        ui::render_properties_strip(self, cx)
+    /// that expands in place (#386). Each pane of a split has its own.
+    pub(super) fn render_properties_strip(
+        &self,
+        surface: &reader_pane::Surface,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !Self::has_properties_in(surface) || !self.properties_strip_visible() {
+            return None;
+        }
+        let shown = ui::ShownProperties {
+            properties: &surface.properties,
+            open: surface.properties_open,
+            show_hidden: surface.show_hidden_properties,
+        };
+        Some(ui::render_properties_strip(self, shown, cx))
     }
 
     /// A property wikilink resolves like a body link from the open note;
