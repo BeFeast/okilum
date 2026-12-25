@@ -115,26 +115,3 @@ impl<S, E> Document<S, E> {
         self.recovery = Recovery::default();
     }
 }
-
-/// Prepared note plus the existing lossless editor. This is the non-visual
-/// ownership boundary; mounting a GPUI surface must move, rather than copy, its
-/// editor into `reader_editor::Editing`.
-#[cfg(any(unix, windows))]
-pub type Loaded =
-    Document<crate::prepared_links::PreparedDocument, okilum_core::file_editor::FileEditor>;
-
-#[cfg(any(unix, windows))]
-impl Loaded {
-    /// Use the same checked renderer as Reader. A failed read never takes an
-    /// accepted document or an editor from a pane. The caller publishes with its
-    /// LoadTicket only after this worker completes.
-    pub fn read(vault: &okilum_core::Vault, identity: Identity) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            vault.root == identity.root,
-            "Document preparation belongs to another vault"
-        );
-        checked_path(identity.root(), identity.relative())?;
-        let surface = okilum_core::render::reader_document(vault, identity.relative())?;
-        Ok(Self::new(identity, surface.into()))
-    }
-}
