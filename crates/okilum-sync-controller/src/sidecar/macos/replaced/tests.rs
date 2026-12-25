@@ -180,6 +180,7 @@ fn restart(os: &mut Fake, old: Process, waits: Waits) -> Result<Outcome> {
         UID,
         old,
         waits,
+        || true,
         || Ok(()),
         move |_| {
             stop.set(true);
@@ -262,6 +263,7 @@ fn prepare_runs_before_the_runtime_stop_and_feeds_it() -> Result<()> {
         UID,
         old,
         Waits::default(),
+        || true,
         || {
             order.borrow_mut().push("prepare");
             Ok(7)
@@ -308,6 +310,7 @@ fn stop_or_prepare_failure_sends_no_signal() {
         UID,
         old,
         Waits::default(),
+        || true,
         || Ok(()),
         |_| anyhow::bail!("REST shutdown refused"),
     )
@@ -320,6 +323,7 @@ fn stop_or_prepare_failure_sends_no_signal() {
         UID,
         old,
         Waits::default(),
+        || true,
         || -> Result<()> { anyhow::bail!("bundle verification failed") },
         |_| unreachable!(),
     )
@@ -345,6 +349,7 @@ fn an_unreplaced_gone_or_unproven_helper_is_never_touched() -> Result<()> {
             UID,
             old,
             Waits::default(),
+            || true,
             || -> Result<()> { anyhow::bail!("prepare must not run") },
             |_| unreachable!(),
         )?;
@@ -687,6 +692,65 @@ mod native_tests {
         Ok(())
     }
 
+    /// A hard link in another bundle maps the same file, so a snapshot can name
+    /// its helper. The start path tells them apart, and a deleted name does not
+    /// make the program itself deleted.
+    #[test]
+    fn a_hard_linked_helper_of_another_bundle_is_told_apart() -> Result<()> {
+        let mut ours = Helper::start()?;
+        let theirs = ours.root.path().join("other").join(HELPER_NAME);
+        fs::create_dir(theirs.parent().unwrap())?;
+        fs::hard_link(&ours.path, &theirs)?;
+        let mut linked = Helper {
+            root: tempfile::tempdir()?,
+            path: theirs.clone(),
+            child: Some(
+                Command::new(&theirs)
+                    .args(["-c", "read -r _"])
+                    .stdin(Stdio::piped())
+                    .spawn()?,
+            ),
+        };
+        // Past exec: the kernel then reports the new program's path.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while native::origin(linked.pid()).map(|origin| origin.path).ok() != Some(theirs.clone()) {
+            ensure!(Instant::now() < deadline, "linked helper did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let executable = ours.path.clone();
+        let target = start::Target {
+            state: Path::new("/nonexistent"),
+            executable: &executable,
+            uid: uid(),
+        };
+        let mut os = TestLaunchd {
+            pid: linked.pid(),
+            current: executable.clone(),
+        };
+        let theirs_process = native::process(linked.pid())?.context("helper not observed")?;
+        let ours_process = native::process(ours.pid())?.context("helper not observed")?;
+        ours.replace(None)?;
+        // One name of the file is left, so neither program counts as deleted.
+        let origin = native::origin(linked.pid())?;
+        assert_eq!((&origin.path, origin.exists), (&theirs, true));
+        let origin = native::origin(ours.pid())?;
+        assert_eq!((&origin.path, origin.exists), (&executable, true));
+        let reason = start::captured_elsewhere(&mut os, theirs_process, &target);
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("another app")),
+            "{reason:?}"
+        );
+        // Our own replaced helper passes although its old file still exists.
+        assert_eq!(
+            start::captured_elsewhere(&mut os, ours_process, &target),
+            None
+        );
+        assert!(ours.running()? && linked.running()?, "read-only");
+        Ok(())
+    }
+
     /// Two builds of one program signed by the same team, from the hosted
     /// runner's tool cache: Node.js. None where they are not installed.
     fn two_signed_builds() -> Result<Option<(PathBuf, PathBuf)>> {
@@ -803,6 +867,7 @@ mod native_tests {
             uid(),
             captured,
             Waits::default(),
+            || true,
             || Ok(()),
             |_| Ok(()),
         )?;
@@ -925,6 +990,7 @@ mod native_tests {
                 exit: EXIT_WAIT,
                 confirm: CONFIRM_WAIT,
             },
+            || true,
             || Ok(()),
             |_| SlowRuntime::request_stop(runtime),
         )?;
@@ -971,6 +1037,7 @@ mod native_tests {
                 exit: EXIT_WAIT,
                 confirm: CONFIRM_WAIT,
             },
+            || true,
             || Ok(()),
             |_| SlowRuntime::request_stop(runtime),
         )?;

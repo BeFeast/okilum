@@ -104,6 +104,9 @@ pub enum Kick {
     Failed(String),
     /// No answer in time; launchd still restarts the job by itself.
     TimedOut,
+    /// Not asked for: the permission was withdrawn during the restart. launchd
+    /// may still restart the job by itself.
+    Withheld,
 }
 
 /// What `restart_captured` did. `Gone`, `Current` and `Restarted` settle the
@@ -212,12 +215,14 @@ fn any_alive<O: HelperOs>(os: &mut O, processes: &[Process]) -> Result<bool> {
 /// bundle path, before any effect: the caller verifies the installed bundle and
 /// binding there. `stop_runtime` asks the helper's runtime to shut down
 /// gracefully; its exit is then awaited for `waits.runtime`. An error from
-/// either sends no signal.
+/// either sends no signal. `may_start` is asked right before launchd is asked to
+/// start the new helper.
 pub fn restart_captured<O: HelperOs, S>(
     os: &mut O,
     uid: u32,
     old: Process,
     waits: Waits,
+    may_start: impl Fn() -> bool,
     prepare: impl FnOnce() -> Result<S>,
     stop_runtime: impl FnOnce(&S) -> Result<()>,
 ) -> Result<Outcome> {
@@ -277,7 +282,11 @@ pub fn restart_captured<O: HelperOs, S>(
         }
         os.sleep(POLL);
     }
-    let kick = os.kickstart();
+    let kick = if may_start() {
+        os.kickstart()
+    } else {
+        Kick::Withheld
+    };
     Ok(Outcome::Restarted {
         old,
         signalled,

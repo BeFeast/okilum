@@ -22,6 +22,11 @@
 //! Uninstall keeps a second app instance out, so it can never stop the runtime of
 //! the restarted helper.
 //!
+//! A helper captured before an update is restarted as before, also while Sync is
+//! switched off in the app. It is passed over only when it was read to come from
+//! another path or signing team (`captured_elsewhere`). Without a snapshot, a
+//! helper is stopped or started only while Sync is switched on in the app.
+//!
 //! A marker is written before the first stopping step and removed only once the
 //! installed helper runs. If the restart did not get that far, the next start
 //! asks launchd to start the helper, once, while Sync is still enabled.
@@ -101,6 +106,44 @@ fn foreign(origin: &Origin, running: &Code, installed: &Code, executable: &Path)
         Some("its signature does not match this app".into())
     } else {
         None
+    }
+}
+
+/// Why the captured helper is known to belong to another copy: a hard link in
+/// another bundle maps the same file. Only a contradiction that was read counts,
+/// so an ordinary update is never held up: a failed read, a missing team, another
+/// spelling of this path or an old app kept elsewhere all say nothing.
+pub(super) fn captured_elsewhere<O: HelperOs>(
+    os: &mut O,
+    old: Process,
+    target: &Target,
+) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    if !matches!(os.process(old.pid), Ok(Some(process)) if process == old) {
+        return None;
+    }
+    if let Ok(origin) = os.origin(old.pid) {
+        let file = |path: &Path| std::fs::metadata(path).map(|file| (file.dev(), file.ino()));
+        let other = origin.path != target.executable
+            && match (file(&origin.path), file(target.executable)) {
+                (Ok(started), Ok(installed)) => started != installed,
+                (Err(error), Ok(_)) => error.kind() == ErrorKind::NotFound,
+                (_, Err(_)) => false,
+            };
+        if other {
+            return Some(format!(
+                "it was started from another app, {}",
+                origin.path.display()
+            ));
+        }
+    }
+    let running = os.running_code(old.pid).ok().and_then(|code| code.team);
+    let installed = os.installed_code().ok().and_then(|code| code.team);
+    match (running, installed) {
+        (Some(running), Some(installed)) if running != installed => {
+            Some(format!("it is signed by another team, {running}"))
+        }
+        _ => None,
     }
 }
 
@@ -194,6 +237,8 @@ pub enum Start {
     /// Another Okilum process is changing the helper right now.
     Busy,
     NotRunning,
+    /// Sync is switched off in the app, so what was needed was not done.
+    Off,
     /// Nothing to restart, or not established.
     Checked(Outcome),
     /// The one restart attempt of this start, and the helper seen after it.
@@ -214,13 +259,15 @@ impl Start {
     pub fn settled(&self) -> bool {
         match self {
             Self::NotOurs | Self::NotRunning | Self::Started { .. } => true,
-            Self::Busy => false,
+            Self::Busy | Self::Off => false,
             Self::Checked(outcome) | Self::Attempted { outcome, .. } => outcome.settled(),
         }
     }
     pub fn outcome(self) -> Option<Outcome> {
         match self {
-            Self::NotOurs | Self::Busy | Self::NotRunning | Self::Started { .. } => None,
+            Self::NotOurs | Self::Busy | Self::NotRunning | Self::Off | Self::Started { .. } => {
+                None
+            }
             Self::Checked(outcome) | Self::Attempted { outcome, .. } => Some(outcome),
         }
     }
@@ -254,7 +301,8 @@ pub fn notice(result: &Result<Start>, pending: bool) -> Option<Notice> {
         Ok(Start::Busy | Start::NotRunning) if pending => attention(format!(
             "A restart of the background Sync helper did not finish, and it has not been seen running since. {NEXT_START}"
         )),
-        Ok(Start::NotOurs | Start::Busy | Start::NotRunning) => None,
+        // Nothing is missing while Sync is off; the marker outlives it.
+        Ok(Start::NotOurs | Start::Busy | Start::NotRunning | Start::Off) => None,
         Ok(Start::Checked(Outcome::Unknown(reason))) => attention(format!(
             "Okilum could not check whether the background Sync helper is up to date: {reason}. Sync was left as it is. {NEXT_START}"
         )),
@@ -282,6 +330,10 @@ pub fn notice(result: &Result<Start>, pending: bool) -> Option<Notice> {
             Outcome::Unknown(reason) => failed(reason),
             Outcome::RuntimeRunning { .. } => failed("Sync did not finish stopping in time"),
             Outcome::LeftRunning { .. } => failed("it did not exit when asked"),
+            Outcome::Restarted {
+                kick: Kick::Withheld,
+                ..
+            } => None,
             Outcome::Restarted { kick, .. } => match (now, kick) {
                 (Some(Registered::Installed), _) => Some(Notice {
                     text: "The background Sync helper was from an earlier Okilum. It was restarted and is up to date.".into(),
@@ -422,7 +474,9 @@ pub fn settle<O: HelperOs>(os: &mut O, target: &Target) -> bool {
 
 /// One check, and at most one restart or start of the helper, per app start.
 /// `captured` is the helper this bundle recorded before an update, if any;
-/// `may_start` is false while the user has Sync switched off in the app;
+/// `may_start` is false while the user has Sync switched off in the app: without
+/// a snapshot nothing is then stopped or started. It is asked again after the
+/// slow signature checks and before each start;
 /// `prepare` and `stop_runtime` are those of `restart_captured`. Err: a restart
 /// or start was needed and failed; a failed observation is `Unknown` instead.
 pub fn at_start<O: HelperOs, S>(
@@ -453,9 +507,17 @@ pub fn at_start<O: HelperOs, S>(
     let unfinished = pending_here(target, journal_epoch);
     // `restart_captured` prepares only a proven outdated helper, before any effect.
     let proven = Cell::new(false);
-    let begin = || -> Result<S> {
+    let withdrawn = Cell::new(false);
+    let ask = |allowed: &dyn Fn() -> bool| -> Result<()> {
+        withdrawn.set(!allowed());
+        ensure!(!withdrawn.get(), "Sync is switched off");
+        Ok(())
+    };
+    let begin = |allowed: &dyn Fn() -> bool| -> Result<S> {
         proven.set(true);
+        ask(allowed)?;
         let prepared = prepare()?;
+        ask(allowed)?;
         let marker = Marker {
             executable: target
                 .executable
@@ -468,21 +530,35 @@ pub fn at_start<O: HelperOs, S>(
             .context("cannot record the restart")?;
         Ok(prepared)
     };
-    let restart = |os: &mut O, old| -> Result<Start> {
-        let outcome = match restart_captured(os, target.uid, old, waits, begin, &stop_runtime) {
+    let restart = |os: &mut O, old, allowed: &dyn Fn() -> bool| -> Result<Start> {
+        let outcome = match restart_captured(
+            os,
+            target.uid,
+            old,
+            waits,
+            allowed,
+            || begin(allowed),
+            &stop_runtime,
+        ) {
             Ok(outcome) => outcome,
+            Err(_) if withdrawn.get() => return Ok(Start::Off),
             Err(error) if !proven.get() => return Ok(unknown(error)),
             Err(error) => return Err(error),
         };
-        let now = matches!(outcome, Outcome::Restarted { .. })
+        let now = matches!(&outcome, Outcome::Restarted { kick, .. } if *kick != Kick::Withheld)
             .then(|| confirm(os, target, waits.confirm));
         if now == Some(Registered::Installed) {
             clear(state);
         }
         Ok(Start::Attempted { outcome, now })
     };
+    // Passed over, a captured helper still gets the stricter check below, which
+    // leaves it running and says why.
+    let captured = captured.filter(|old| captured_elsewhere(os, *old, target).is_none());
     if let Some(old) = captured {
-        match restart(os, old)? {
+        // An update restarts the helper whatever the app's own Sync switch says:
+        // the account's Sync is enabled and its old helper keeps running.
+        match restart(os, old, &|| true)? {
             // launchd may have started the old image again after the snapshot.
             Start::Attempted {
                 outcome: Outcome::Gone | Outcome::Current,
@@ -492,9 +568,15 @@ pub fn at_start<O: HelperOs, S>(
         }
     }
     Ok(match registered(os, target) {
-        Registered::NotRunning if unfinished && may_start() => {
+        Registered::NotRunning if unfinished => {
+            if !may_start() {
+                return Ok(Start::Off);
+            }
             // The same signed-bundle and enabled-journal checks as a restart.
             prepare()?;
+            if !may_start() {
+                return Ok(Start::Off);
+            }
             let kick = os.kickstart();
             let now = confirm(os, target, waits.confirm);
             if now == Registered::Installed {
@@ -508,6 +590,6 @@ pub fn at_start<O: HelperOs, S>(
             Start::Checked(Outcome::Current)
         }
         Registered::Unknown(reason) => Start::Checked(Outcome::Unknown(reason)),
-        Registered::Outdated(old) => restart(os, old)?,
+        Registered::Outdated(old) => restart(os, old, &may_start)?,
     })
 }

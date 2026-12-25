@@ -38,6 +38,7 @@ struct Machine {
     ignores_term: bool,
     code_unreadable: bool,
     process_unreadable: bool,
+    origin_unreadable: bool,
     launchd_failures: u32,
     reads: u32,
     events: Vec<String>,
@@ -59,6 +60,7 @@ impl Machine {
             ignores_term: false,
             code_unreadable: false,
             process_unreadable: false,
+            origin_unreadable: false,
             launchd_failures: 0,
             reads: 0,
             events: vec![],
@@ -113,6 +115,7 @@ impl HelperOs for Machine {
         Ok(self.job.as_ref().unwrap().2.clone())
     }
     fn origin(&mut self, _: u32) -> Result<Origin> {
+        ensure!(!self.origin_unreadable, "process start path unavailable");
         let (path, exists) = self
             .origin
             .clone()
@@ -167,6 +170,8 @@ fn account() -> Account {
     fs::create_dir(&state).unwrap();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
     let executable = root.join("Okilum.app/Contents/MacOS").join(HELPER_NAME);
+    fs::create_dir_all(executable.parent().unwrap()).unwrap();
+    fs::write(&executable, b"installed helper").unwrap();
     let store = UnixStore::open_existing(&state).unwrap();
     let first = Envelope::first_with_launch(Binding {
         installation: uuid::Uuid::new_v4(),
@@ -630,10 +635,14 @@ fn sync_switched_off_in_between_is_respected() {
         || -> Result<()> { unreachable!() },
         |_| unreachable!(),
     );
-    assert_eq!(result.as_ref().unwrap(), &Start::NotRunning);
+    assert_eq!(result.as_ref().unwrap(), &Start::Off);
     assert!(os.events.is_empty());
     assert!(pending(&account.state));
-    assert!(notice(&result, true).unwrap().attention);
+    assert_eq!(
+        notice(&result, true),
+        None,
+        "nothing is missing while Sync is off"
+    );
 }
 
 #[test]
@@ -684,4 +693,143 @@ fn a_failed_observation_is_not_a_failed_restart() {
     let (message, _) = text(&result);
     assert!(message.contains("could not check"), "{message}");
     assert!(os.events.is_empty() && !pending(&account.state));
+}
+
+/// `at_start` with the app's own Sync switch.
+fn start_if(
+    os: &mut Machine,
+    account: &Account,
+    captured: Option<Process>,
+    may_start: impl Fn() -> bool,
+    prepared: impl Fn(),
+    stopping: impl Fn(),
+) -> Result<Start> {
+    os.installed_at = account.executable.clone();
+    let stopped = os.runtime_stopped.clone();
+    at_start(
+        os,
+        &account.target(),
+        captured,
+        WAITS,
+        may_start,
+        || {
+            prepared();
+            Ok(())
+        },
+        |_: &()| {
+            stopping();
+            stopped.set(true);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn an_outdated_helper_is_left_alone_while_sync_is_off_in_the_app() {
+    let account = account();
+    let mut os = Machine::outdated();
+    let result = start_if(&mut os, &account, None, || false, || (), || ());
+    assert!(!os.runtime_stopped.get(), "no shutdown");
+    assert!(os.events.is_empty(), "no signal, no start");
+    assert_eq!(result.as_ref().unwrap(), &Start::Off);
+    assert!(!pending(&account.state));
+    assert_eq!(notice(&result, false), None);
+}
+
+#[test]
+fn an_update_restarts_its_captured_helper_while_sync_is_off_in_the_app() {
+    // Unchanged by the switch, as before the check without a snapshot existed.
+    let account = account();
+    let mut os = Machine::outdated();
+    let old = Some(helper(10, 5));
+    let result = start_if(&mut os, &account, old, || false, || (), || ()).unwrap();
+    assert_eq!(os.events, ["TERM 10", "kickstart"]);
+    assert!(result.settled());
+    assert!(!pending(&account.state));
+}
+
+#[test]
+fn a_permission_withdrawn_on_the_way_stops_the_next_step() {
+    let allowed = Cell::new(true);
+    // During the signature checks: nothing was stopped yet.
+    let account = account();
+    let mut os = Machine::outdated();
+    let withdraw = || allowed.set(false);
+    let result = start_if(&mut os, &account, None, || allowed.get(), withdraw, || ());
+    assert_eq!(result.as_ref().unwrap(), &Start::Off);
+    assert!(os.events.is_empty() && !os.runtime_stopped.get());
+    assert!(!pending(&account.state));
+    // While the runtime stops: the helper is not started, and it is remembered.
+    allowed.set(true);
+    let mut os = Machine::outdated();
+    os.next = None;
+    let result = start_if(&mut os, &account, None, || allowed.get(), || (), withdraw);
+    assert_eq!(os.events, ["TERM 10"], "no kickstart");
+    assert!(pending(&account.state));
+    assert_eq!(
+        notice(&result, true),
+        None,
+        "no warning about a wanted state"
+    );
+    // The recovery at the next start asks twice as well.
+    allowed.set(true);
+    let mut os = Machine::stopped();
+    let result = start_if(&mut os, &account, None, || allowed.get(), withdraw, || ());
+    assert_eq!(result.as_ref().unwrap(), &Start::Off);
+    assert!(os.events.is_empty() && pending(&account.state));
+    // Switched on again: finished.
+    let mut os = Machine::stopped();
+    start(&mut os, &account, None).unwrap();
+    assert_eq!(os.events, ["kickstart"]);
+    assert!(!pending(&account.state));
+}
+
+#[test]
+fn a_captured_helper_of_another_copy_is_not_stopped() {
+    let account = account();
+    let own = account.executable.clone();
+    let other = own.with_file_name("other-copy");
+    fs::write(&other, b"old helper").unwrap();
+    let absent = PathBuf::from("/nonexistent/Okilum Beta.app/Contents/MacOS").join(HELPER_NAME);
+    let mut stranger = code(HELPER, 1);
+    stranger.team = Some("ZZZZZ99999".into());
+    for (origin, running, reason) in [
+        // A hard link in another bundle maps the file the snapshot saw.
+        ((other, true), code(HELPER, 1), "another app"),
+        ((absent, true), code(HELPER, 1), "another app"),
+        ((own, false), stranger, "signature"),
+    ] {
+        let mut os = Machine::running(Image::Other, running);
+        os.origin = Some(origin);
+        let result = start(&mut os, &account, Some(helper(10, 5)));
+        assert!(!os.runtime_stopped.get(), "no shutdown: {reason}");
+        assert!(os.events.is_empty(), "no signal: {reason}");
+        assert!(text(&result).0.contains(reason), "{result:?}");
+    }
+}
+
+#[test]
+fn an_ordinary_update_is_never_held_up_by_the_ownership_checks() {
+    let account = account();
+    let own = account.executable.clone();
+    let alias = own.parent().unwrap().parent().unwrap().join("Linked");
+    std::os::unix::fs::symlink(own.parent().unwrap(), &alias).unwrap();
+    let mut no_team = code(HELPER, 1);
+    no_team.team = None;
+    for (origin, running, unreadable) in [
+        // The old app still lies somewhere, for example in the Trash.
+        ((own.clone(), true), code(HELPER, 1), false),
+        // launchd used another spelling of this path.
+        ((alias.join(HELPER_NAME), false), code(HELPER, 1), false),
+        // The kernel names no team, or nothing can be read.
+        ((own.clone(), false), no_team, false),
+        ((own, false), code(HELPER, 1), true),
+    ] {
+        let mut os = Machine::running(Image::Other, running);
+        os.origin = Some(origin.clone());
+        os.code_unreadable = unreadable;
+        os.origin_unreadable = unreadable;
+        let result = start(&mut os, &account, Some(helper(10, 5)));
+        assert_eq!(os.events, ["TERM 10", "kickstart"], "{origin:?} {result:?}");
+    }
 }
