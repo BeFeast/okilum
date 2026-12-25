@@ -1,7 +1,10 @@
 //! A report whose answer was lost keeps its ID when the user sends it again
 //! (#4135). The Feedback window runs against a loopback intake that behaves
 //! like the servers a build can meet.
-use super::recovery_mounted_tests::{click, draw, forget_closed_view, mount, open, Fixture};
+use super::{
+    recovery_mounted_tests::{click, draw, forget_closed_view, mount, open, Fixture},
+    ui_tests::reveal_form_control,
+};
 use ::core::prelude::v1::test;
 use gpui::*;
 use okilum_shell_feedback::model;
@@ -738,4 +741,37 @@ fn the_log_panel_names_what_it_shows(cx: &mut TestAppContext) {
     let (title, shown) = panel(&view, &feedback);
     assert!(shown.contains(REPLACED), "the panel has polled");
     assert_eq!(title, "Live Logs");
+}
+
+/// The hint says what a retry sends, so no part of it may be cut off, and the
+/// status below it stays within reach of scrolling the form.
+#[gpui::test]
+fn the_retry_hint_wraps_inside_the_form(cx: &mut TestAppContext) {
+    let (f, reader) = mount(cx);
+    let (view, mut feedback) = log_replaced_after_the_first_attempt(&f, reader);
+    let mut cut_off = Vec::new();
+    for title in ["Logs of the first attempt", "Live Logs"] {
+        if title == "Live Logs" {
+            feedback
+                .executor()
+                .advance_clock(std::time::Duration::from_millis(1100));
+        }
+        for width in [980., 600., 400.] {
+            feedback.simulate_resize(size(px(width), px(700.)));
+            draw(&mut feedback);
+            assert_eq!(panel(&view, &feedback).0, title);
+            let form = feedback.debug_bounds("feedback-form").unwrap();
+            let hint = feedback.debug_bounds("feedback-first-attempt").unwrap();
+            if hint.left() < form.left() || hint.right() > form.right() {
+                cut_off.push(format!("{title} at {width}: {hint:?} in {form:?}"));
+            }
+            let status = reveal_form_control(&mut feedback, "feedback-error");
+            let hint = feedback.debug_bounds("feedback-first-attempt").unwrap();
+            assert!(
+                status.top() >= hint.bottom(),
+                "the status is below the hint"
+            );
+        }
+    }
+    assert!(cut_off.is_empty(), "cut off: {cut_off:#?}");
 }

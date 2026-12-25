@@ -2160,16 +2160,23 @@ impl Render for FeedbackView {
             ));
         if self.submission.meta.is_some() && !busy {
             body = body.child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(div().text_sm().text_color(p.text_muted).child(
-                        if self.submission.log.is_some() && !first_log {
-                            "The log no longer has the lines of the first attempt. Review the current log."
-                        } else {
-                            "Retry repeats the first attempt with the system details and log lines shown here, so that the server can recognize it."
-                        },
-                    ))
+                // A column: in a wrapping row the text keeps its one-line width.
+                v_flex()
+                    .w_full()
+                    .items_start()
+                    .gap_1()
+                    .child(
+                        div()
+                            .debug_selector(|| "feedback-first-attempt".into())
+                            .w_full()
+                            .text_sm()
+                            .text_color(p.text_muted)
+                            .child(if self.submission.log.is_some() && !first_log {
+                                "The log no longer has the lines of the first attempt. Review the current log."
+                            } else {
+                                "Retry repeats the first attempt with the system details and log lines shown here, so that the server can recognize it."
+                            }),
+                    )
                     .child(
                         Button::new("feedback-use-current")
                             .debug_selector(|| "feedback-use-current".into())

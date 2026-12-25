@@ -308,7 +308,10 @@ fn png() -> Vec<u8> {
     bytes.into_inner()
 }
 
-fn reveal_form_control(visual: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> {
+pub(super) fn reveal_form_control(
+    visual: &mut VisualTestContext,
+    selector: &'static str,
+) -> Bounds<Pixels> {
     let form = visual.debug_bounds("feedback-form").unwrap();
     for _ in 0..4 {
         let bounds = visual.debug_bounds(selector).unwrap();
