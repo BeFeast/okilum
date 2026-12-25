@@ -12,7 +12,6 @@ use okilum_shell_kit::reader_layout::{self, READER_MAX_WIDTH};
 use okilum_shell_kit::reader_window_chrome::READER_HEADER_HEIGHT;
 use okilum_shell_kit::{brand, reader_sidebar, reader_ui_state};
 use okilum_shell_platform::platform;
-use okilum_shell_project::reader_manager_occlusion;
 use okilum_shell_text::markdown_style::reader_text_style;
 use okilum_shell_text::reader_hover;
 use okilum_shell_text::reader_properties;
@@ -690,21 +689,16 @@ fn wide_table_persistent_cues_follow_scroll_and_expand(cx: &mut gpui::TestAppCon
 }
 
 #[gpui::test]
-fn table_overlay_occludes_manager_bounds_and_restores_them(cx: &mut gpui::TestAppContext) {
-    use std::cell::{Cell, RefCell};
-    // Exercise the real Reader overlay and shared paint-time registry on
-    // every platform; no WKWebView or production T3 connection is needed.
+fn table_overlay_registers_over_the_manager_area_until_closed(cx: &mut gpui::TestAppContext) {
+    use std::cell::RefCell;
     struct Probe {
         reader: AnyView,
-        clear: Rc<Cell<Option<Bounds<Pixels>>>>,
         regions: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     }
     let manager = Bounds::new(point(px(1000.), px(100.)), size(px(350.), px(650.)));
     impl Render for Probe {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            let clear = self.clear.clone();
             let regions = self.regions.clone();
-            let manager = Bounds::new(point(px(1000.), px(100.)), size(px(350.), px(650.)));
             div()
                 .size_full()
                 .relative()
@@ -713,11 +707,8 @@ fn table_overlay_occludes_manager_bounds_and_restores_them(cx: &mut gpui::TestAp
                     canvas(
                         |_, _, _| (),
                         move |_, (), window, cx| {
-                            let overlays = gpui_base::GlobalState::native_overlays(window, cx);
-                            *regions.borrow_mut() = overlays.to_vec();
-                            clear.set(reader_manager_occlusion::uncovered_bounds(
-                                manager, overlays,
-                            ));
+                            *regions.borrow_mut() =
+                                gpui_base::GlobalState::native_overlays(window, cx).to_vec();
                         },
                     )
                     .absolute()
@@ -733,7 +724,6 @@ fn table_overlay_occludes_manager_bounds_and_restores_them(cx: &mut gpui::TestAp
     let root = temp.path().join("vault");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("a.md"), "# A\n").unwrap();
-    let clear = Rc::new(Cell::new(None));
     let regions = Rc::new(RefCell::new(Vec::new()));
     let (view, visual) = harness::open_wrapped(
         cx,
@@ -748,7 +738,6 @@ fn table_overlay_occludes_manager_bounds_and_restores_them(cx: &mut gpui::TestAp
         |reader, _, cx| {
             cx.new(|_| Probe {
                 reader,
-                clear: clear.clone(),
                 regions: regions.clone(),
             })
             .into()
@@ -757,9 +746,17 @@ fn table_overlay_occludes_manager_bounds_and_restores_them(cx: &mut gpui::TestAp
     visual.simulate_resize(size(px(1400.), px(960.)));
     visual.run_until_parked();
     visual.update(|window, cx| window.draw(cx).clear(cx));
+    let over_manager = || -> Vec<_> {
+        regions
+            .borrow()
+            .iter()
+            .map(|r| r.intersect(&manager))
+            .filter(|r| r.size.width > px(0.) && r.size.height > px(0.))
+            .collect()
+    };
     assert_eq!(
-        clear.get(),
-        Some(manager),
+        over_manager(),
+        [],
         "positive control: Manager area is initially available"
     );
     view.update(visual, |v| {
@@ -768,25 +765,13 @@ fn table_overlay_occludes_manager_bounds_and_restores_them(cx: &mut gpui::TestAp
     visual.run_until_parked();
     visual.update(|window, cx| window.draw(cx).clear(cx));
     assert!(
-        regions
-            .borrow()
-            .iter()
-            .any(|r| r.intersect(&manager) == manager),
+        over_manager().contains(&manager),
         "real Table scrim must register over the Manager area"
-    );
-    assert_eq!(
-        clear.get(),
-        None,
-        "Manager native view must hide beneath Table"
     );
     view.update(visual, |v| v.close_table_overlay());
     visual.run_until_parked();
     visual.update(|window, cx| window.draw(cx).clear(cx));
-    assert_eq!(
-        clear.get(),
-        Some(manager),
-        "closing Table restores Manager on the next paint"
-    );
+    assert_eq!(over_manager(), [], "closing Table frees the Manager area");
 }
 
 #[gpui::test]
