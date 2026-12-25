@@ -65,10 +65,10 @@ extern "C" fn report(kind: c_int, text: *const c_char) {
         3 => CheckStatus::Downloading(text.parse::<u8>().ok().map(|p| p.min(100))),
         4 => CheckStatus::Preparing,
         5 => CheckStatus::Ready,
-        6 => CheckStatus::Restarting,
         7 => CheckStatus::Note("Update cancelled. Nothing was installed.".into()),
         9 => CheckStatus::Checking,
         10 => CheckStatus::RestartRetry(text),
+        16 => return okilum_shell_platform::reader_instance::quit_cancelled(),
         _ => CheckStatus::Failed(text),
     });
 }
@@ -268,7 +268,7 @@ pub(crate) fn protect_verified_install(
             }
             Ok(())
         },
-        |_| commit(),
+        |_| commit().inspect(|()| okilum_shell_platform::reader_instance::stay_closed()),
         |_| {
             if let Ok(directory) = &directory {
                 crate::reader_update_restart::clear(directory);

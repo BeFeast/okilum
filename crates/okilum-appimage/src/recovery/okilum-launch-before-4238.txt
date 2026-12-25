@@ -1,0 +1,833 @@
+#!/bin/sh
+# Okilum managed AppImage launcher v2
+set -eu
+target=@TARGET@
+set -e
+case $target in
+    */*) parent=${target%/*}; [ -n "$parent" ] || parent=/; target_name=${target##*/} ;;
+    *) parent=.; target_name=$target ;;
+esac
+state="$parent/.$target_name.apply-state"
+lock="$parent/.$target_name.update-lock"
+
+proc_stat_info() {
+    _ps_raw=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    _ps_rest=${_ps_raw##*)}
+    (
+        set -- $_ps_rest
+        test "$#" -ge 20 || exit 1
+        _ps_state=$1
+        shift 19
+        printf '%s %s\n' "$_ps_state" "$1"
+    )
+}
+child_alive() {
+    test -n "$1" && test "$1" -gt 0 2>/dev/null || return 1
+    kill -0 "$1" 2>/dev/null || return 1
+    if _ca_info=$(proc_stat_info "$1"); then
+        _ca_state=${_ca_info%% *}
+        _ca_start=${_ca_info#* }
+        case $_ca_state in
+            Z|X) return 1 ;;
+        esac
+        if test "$2" != 0 && test "$_ca_start" != "$2"; then
+            return 1
+        fi
+    fi
+    return 0
+}
+descendants_of() {
+    (
+        _do_queue=$1
+        _do_found=""
+        while test -n "$_do_queue"; do
+            _do_next=""
+            for _do_p in $_do_queue; do
+                for _do_f in /proc/[0-9]*/stat; do
+                    test -r "$_do_f" || continue
+                    _do_raw=$(cat "$_do_f" 2>/dev/null) || continue
+                    _do_cpid=${_do_f#/proc/}; _do_cpid=${_do_cpid%/stat}
+                    _do_rest=${_do_raw##*)}
+                    set -- $_do_rest
+                    test "$#" -ge 20 || continue
+                    if test "$2" = "$_do_p" && test "$1" != Z && test "$1" != X; then
+                        _do_found="$_do_cpid:${20}
+$_do_found"
+                        _do_next="$_do_next $_do_cpid"
+                    fi
+                done
+            done
+            _do_queue=$_do_next
+        done
+        printf '%s' "$_do_found"
+    )
+}
+stop_probe_tree() {
+    _sp_pid=$1; _sp_start=$2
+    child_alive "$_sp_pid" "$_sp_start" || return 0
+    _sp_desc=$(descendants_of "$_sp_pid")
+    for _sp_entry in $_sp_desc; do
+        _sp_dp=${_sp_entry%%:*}; _sp_ds=${_sp_entry#*:}
+        if child_alive "$_sp_dp" "$_sp_ds"; then
+            kill -TERM "$_sp_dp" 2>/dev/null || :
+        fi
+    done
+    if child_alive "$_sp_pid" "$_sp_start"; then
+        kill -TERM "$_sp_pid" 2>/dev/null || :
+    fi
+    _sp_n=0
+    while child_alive "$_sp_pid" "$_sp_start" && test "$_sp_n" -lt 50; do
+        _sp_n=$((_sp_n + 1))
+        sleep 0.1
+    done
+    for _sp_entry in $_sp_desc; do
+        _sp_dp=${_sp_entry%%:*}; _sp_ds=${_sp_entry#*:}
+        if child_alive "$_sp_dp" "$_sp_ds"; then
+            kill -KILL "$_sp_dp" 2>/dev/null || :
+        fi
+    done
+    if child_alive "$_sp_pid" "$_sp_start"; then
+        kill -KILL "$_sp_pid" 2>/dev/null || :
+    fi
+    _sp_n=0
+    while child_alive "$_sp_pid" "$_sp_start" && test "$_sp_n" -lt 20; do
+        _sp_n=$((_sp_n + 1))
+        sleep 0.1
+    done
+}
+is_owned_regular_file() {
+    test ! -L "$1" && test -f "$1" || return 1
+    _ir_uid=$(id -u)
+    _ir_meta=$(stat -c '%u %h' "$1" 2>/dev/null) || return 1
+    test "$_ir_meta" = "$_ir_uid 1"
+}
+is_owned_regular_0600() {
+    test ! -L "$1" && test -f "$1" || return 1
+    _ir_uid=$(id -u)
+    _ir_meta=$(stat -c '%u %h %a' "$1" 2>/dev/null) || return 1
+    test "$_ir_meta" = "$_ir_uid 1 600"
+}
+is_owned_stage_dir() {
+    test ! -L "$1" && test -d "$1" || return 1
+    _is_name=${1##*/}
+    case $_is_name in
+        .okilum-update-*) ;;
+        *) return 1 ;;
+    esac
+    _is_uid=$(id -u)
+    _is_meta=$(stat -c '%u %a' "$1" 2>/dev/null) || return 1
+    test "$_is_meta" = "$_is_uid 700"
+}
+is_bound_stage() {
+    is_owned_stage_dir "$1" && is_owned_regular_0600 "$1/target.json" || return 1
+    _bs_sha=$(printf '%s' "$2" | sha256sum) || return 1
+    _bs_sha=${_bs_sha%% *}
+    case ${1##*/} in
+        ".okilum-update-$_bs_sha-"?*) ;;
+        *) return 1 ;;
+    esac
+    _bs_b64=$(printf '%s' "$2" | base64 -w0) || return 1
+    _bs_binding=$(cat -- "$1/target.json") || return 1
+    test "$_bs_binding" = "$(printf '{"schema":1,"name_b64":"%s","name_sha256":"%s"}' "$_bs_b64" "$_bs_sha")"
+}
+is_hex64() {
+    case $1 in
+        *[!0-9a-f]*) return 1 ;;
+        *) test "${#1}" -eq 64 ;;
+    esac
+}
+is_uint() {
+    case $1 in
+        ""|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+read_apply_state_sh() {
+    _ra_file=$1
+    is_owned_regular_0600 "$_ra_file" || return 1
+    as_version=""; as_stage=""; as_new_sha=""; as_old_sha=""
+    as_phase=""; as_pid=""; as_start=""
+    while IFS='=' read -r _ra_k _ra_v || test -n "$_ra_k"; do
+        case $_ra_k in
+            version) as_version=$_ra_v ;;
+            stage) as_stage=$_ra_v ;;
+            new_sha256) as_new_sha=$_ra_v ;;
+            old_sha256) as_old_sha=$_ra_v ;;
+            phase) as_phase=$_ra_v ;;
+            probe_pid) as_pid=$_ra_v ;;
+            probe_start) as_start=$_ra_v ;;
+        esac
+    done < "$_ra_file"
+    test "$as_version" = 1 || return 1
+    case $as_stage in
+        .okilum-update-*) ;;
+        *) return 1 ;;
+    esac
+    case $as_stage in
+        */*|..|.) return 1 ;;
+    esac
+    is_hex64 "$as_new_sha" && is_hex64 "$as_old_sha" || return 1
+    case $as_phase in
+        applying|probing|timed_out) ;;
+        *) return 1 ;;
+    esac
+    is_uint "$as_pid" && is_uint "$as_start" || return 1
+    return 0
+}
+recovery_notice_sh() {
+    test -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" || return 0
+    if command -v notify-send >/dev/null 2>&1 &&
+        notify-send "Okilum update recovery" "$1"; then
+        return 0
+    fi
+    if command -v zenity >/dev/null 2>&1; then
+        zenity --warning --title="Okilum update recovery" --text="$1"
+    elif command -v kdialog >/dev/null 2>&1; then
+        kdialog --title "Okilum update recovery" --sorry "$1"
+    fi
+}
+file_identity_sh() {
+    _fi_raw=$(stat -c '%s %Y %y %i' "$1" 2>/dev/null) || return 1
+    set -- $_fi_raw
+    test "$#" -eq 6 || return 1
+    _fi_ns=${4#*.}
+    while test "${#_fi_ns}" -gt 1; do
+        case $_fi_ns in
+            0*) _fi_ns=${_fi_ns#0} ;;
+            *) break ;;
+        esac
+    done
+    printf '%s %s %s %s\n' "$1" "$2" "$_fi_ns" "$6"
+}
+verify_expected_json_sh() {
+    command -v python3 >/dev/null 2>&1 || return 1
+    python3 - "$1" "$2" <<'PY'
+import json, sys
+def no_dups(pairs):
+    d = {}
+    for k, v in pairs:
+        if k in d:
+            raise ValueError("duplicate key")
+        d[k] = v
+    return d
+def no_const(_):
+    raise ValueError("non-json constant")
+try:
+    with open(sys.argv[1], "rb") as f:
+        data = json.load(f, object_pairs_hook=no_dups, parse_constant=no_const)
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+for k in ("platform", "channel", "version", "source", "filename", "sha256", "key", "fingerprint", "provenance_sha256"):
+    if not isinstance(data.get(k), str):
+        sys.exit(1)
+for k in ("schema", "build", "size"):
+    v = data.get(k)
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0 or v > (1 << 64) - 1:
+        sys.exit(1)
+if data["sha256"] != sys.argv[2]:
+    sys.exit(1)
+PY
+}
+clear_incoming_build_record_sh() {
+    test "${1##*/}" = Okilum.AppImage || return 0
+    _ci_parent=${1%/*}
+    if is_owned_regular_0600 "$_ci_parent/.appimage-build-incoming"; then
+        rm -f -- "$_ci_parent/.appimage-build-incoming" && sync -- "$_ci_parent" || :
+    fi
+}
+write_build_record_value_sh() {
+    _wv_val=$1; _wv_dst=$2
+    _wv_parent=${_wv_dst%/*}
+    _wv_tmp=$(umask 077; mktemp "$_wv_parent/.appimage-build.tmp.XXXXXX") || return 1
+    if printf '%s' "$_wv_val" > "$_wv_tmp" &&
+        sync -- "$_wv_tmp" &&
+        mv -fT -- "$_wv_tmp" "$_wv_dst" &&
+        sync -- "$_wv_parent"; then
+        return 0
+    fi
+    rm -f -- "$_wv_tmp" 2>/dev/null || :
+    return 1
+}
+write_build_record_copy_sh() {
+    _wb_src=$1; _wb_dst=$2
+    _wb_parent=${_wb_dst%/*}
+    is_owned_regular_0600 "$_wb_src" || return 1
+    _wb_tmp=$(umask 077; mktemp "$_wb_parent/.appimage-build.tmp.XXXXXX") || return 1
+    if cat -- "$_wb_src" > "$_wb_tmp" &&
+        sync -- "$_wb_tmp" &&
+        mv -fT -- "$_wb_tmp" "$_wb_dst" &&
+        sync -- "$_wb_parent"; then
+        return 0
+    fi
+    rm -f -- "$_wb_tmp" 2>/dev/null || :
+    return 1
+}
+commit_incoming_build_record_sh() {
+    test "${1##*/}" = Okilum.AppImage || return 0
+    _cb_parent=${1%/*}
+    is_owned_regular_0600 "$_cb_parent/.appimage-build-incoming" || return 0
+    _cb_cur=$(file_identity_sh "$1") || return 0
+    _cb_line=$(cat -- "$_cb_parent/.appimage-build-incoming" 2>/dev/null) || return 0
+    if (
+        set -- $_cb_line
+        test "$#" -eq 5 && test "$2 $3 $4 $5" = "$_cb_cur"
+    ); then
+        mv -fT -- "$_cb_parent/.appimage-build-incoming" "$_cb_parent/.appimage-build" &&
+            sync -- "$_cb_parent" ||
+            printf '%s\n' 'Could not commit the incoming AppImage build record' >&2
+    else
+        rm -f -- "$_cb_parent/.appimage-build-incoming" && sync -- "$_cb_parent" || :
+    fi
+}
+restore_previous_build_record_sh() {
+    test "${2##*/}" = Okilum.AppImage || return 0
+    _br_parent=${2%/*}
+    clear_incoming_build_record_sh "$2"
+    is_owned_regular_0600 "$1/previous-build-record" || return 0
+    # The verified backup is the original inode, so its saved identity is
+    # valid again as soon as the backup has been renamed to the target.
+    write_build_record_copy_sh "$1/previous-build-record" "$_br_parent/.appimage-build" ||
+        printf '%s\n' 'Could not restore the previous AppImage build record' >&2
+}
+offer_live_recovery_sh() {
+    _ol_target=$1; _ol_stage=$2; _ol_pid=$3
+    case $_ol_target in
+        */*) _ol_parent=${_ol_target%/*}; [ -n "$_ol_parent" ] || _ol_parent=/ ;;
+        *) _ol_parent=. ;;
+    esac
+    _ol_cli=$_ol_target
+    _ol_launcher="$_ol_parent/okilum-launch"
+    if test ! -L "$_ol_launcher" && test -f "$_ol_launcher" && test -x "$_ol_launcher"; then
+        _ol_cli=$_ol_launcher
+    fi
+    _ol_msg="Okilum update (PID $_ol_pid) has not opened a window yet.
+Previous version backup: $_ol_stage/previous.AppImage
+CLI recovery: $_ol_cli --restore-previous-update"
+    if test -t 0 && test -t 2; then
+        printf '%s\nStop it and restore the previous version now? [y/N] ' "$_ol_msg" >&2
+        _ol_reply=""
+        IFS= read -r _ol_reply || _ol_reply=""
+        case $_ol_reply in
+            y|Y|yes|YES) return 0 ;;
+            *) return 1 ;;
+        esac
+    fi
+    if test -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}"; then
+        if command -v zenity >/dev/null 2>&1; then
+            if zenity --question --title="Okilum update did not open" \
+                --ok-label="Restore previous version" \
+                --cancel-label="Keep waiting" \
+                --text="$_ol_msg" >/dev/null 2>&1; then
+                return 0
+            fi
+            return 1
+        fi
+        if command -v kdialog >/dev/null 2>&1; then
+            if kdialog --title "Okilum update did not open" \
+                --yes-label "Restore previous version" \
+                --no-label "Keep waiting" \
+                --yesno "$_ol_msg" >/dev/null 2>&1; then
+                return 0
+            fi
+            return 1
+        fi
+        if test -n "${DISPLAY:-}" && command -v xmessage >/dev/null 2>&1; then
+            _ol_rc=0
+            xmessage -center -title "Okilum update did not open" \
+                -buttons "Restore previous version:101,Keep waiting:102" \
+                -default "Keep waiting" "$_ol_msg" >/dev/null 2>&1 || _ol_rc=$?
+            test "$_ol_rc" = 101 && return 0
+            return 1
+        fi
+        if command -v notify-send >/dev/null 2>&1; then
+            notify-send -u critical "Okilum update did not open" "$_ol_msg" >/dev/null 2>&1 || :
+        fi
+    fi
+    printf '%s\n' "$_ol_msg" >&2
+    return 1
+}
+
+
+looks_like_type2_appimage_sh() {
+    _lat_target=$1
+    test ! -L "$_lat_target" && test -f "$_lat_target" || return 1
+    _lat_elf=$(dd if="$_lat_target" bs=1 count=4 2>/dev/null) || return 1
+    test "$_lat_elf" = "$(printf '\177ELF')" || return 1
+    _lat_magic=$(dd if="$_lat_target" bs=1 skip=8 count=3 2>/dev/null) || return 1
+    test "$_lat_magic" = "$(printf 'AI\002')"
+}
+promote_squashfs_extract_sh() {
+    _pse_root=$1
+    if test ! -d "$_pse_root/squashfs-root"; then
+        return 0
+    fi
+    test ! -L "$_pse_root/squashfs-root" || return 1
+    test -x "$_pse_root/squashfs-root/usr/bin/okilum" || return 1
+    _pse_dest=$(CDPATH= cd -- "$_pse_root" && pwd)
+    mv -- "$_pse_dest/squashfs-root" "$_pse_dest/.squashfs-promote" || return 1
+    (
+        cd "$_pse_dest/.squashfs-promote" || exit 1
+        for _pse_entry in * .[!.]* ..?*; do
+            case $_pse_entry in
+                .|..) continue ;;
+            esac
+            if test -e "$_pse_entry" || test -L "$_pse_entry"; then
+                mv -- "$_pse_entry" "$_pse_dest/" || exit 1
+            fi
+        done
+    ) || return 1
+    rmdir "$_pse_dest/.squashfs-promote" 2>/dev/null || rm -rf -- "$_pse_dest/.squashfs-promote"
+}
+clear_unpacked_active_sh() {
+    if is_owned_regular_0600 "$parent/.unpacked-active"; then
+        rm -f -- "$parent/.unpacked-active"
+        sync -- "$parent"
+    fi
+}
+read_active_build_sh() {
+    active="$parent/.unpacked-active"
+    if ! is_owned_regular_0600 "$active"; then
+        return 1
+    fi
+    build=$(head -n1 "$active" | tr -d '[:space:]') || return 1
+    case $build in
+        *[!0-9]*) return 1 ;;
+        '') return 1 ;;
+    esac
+    return 0
+}
+runtime_payload_paths() {
+    run="$parent/unpacked/$build/usr/bin/okilum"
+    root="$parent/unpacked/$build"
+}
+runtime_exec() {
+    if test "$target_name" = Okilum.AppImage && read_active_build_sh; then
+        runtime_payload_paths
+        if test ! -L "$run" && test -x "$run" && test -d "$root"; then
+            export APPDIR="$root"
+            export LD_LIBRARY_PATH="$root/usr/lib:$root/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            unset APPIMAGE APPIMAGE_EXTRACT_AND_RUN
+            # The AppImage runtime exports APPIMAGE; the updater, startup
+            # recovery and managed-install handling key on it (#3910 F1).
+            case $target in
+                /*) export APPIMAGE="$target" ;;
+            esac
+            exec "$run" "$@"
+        fi
+    fi
+    unset APPIMAGE APPDIR LD_LIBRARY_PATH APPIMAGE_EXTRACT_AND_RUN
+    APPIMAGE_EXTRACT_AND_RUN=1 exec "$target" "$@"
+}
+# APPLY tests these functions in an if condition, so set -e does not
+# propagate errors from individual commands inside them.
+activate_unpacked_build_sh() {
+    _aub_build=$1
+    _aub_stage=$2
+    case $_aub_build in
+        *[!0-9]*) return 1 ;;
+        '') return 1 ;;
+    esac
+    _aub_src="$_aub_stage/unpacked-next"
+    _aub_dest="$parent/unpacked/$_aub_build"
+    test ! -L "$_aub_src" && test -x "$_aub_src/usr/bin/okilum" || return 1
+    mkdir -p "$parent/unpacked" || return 1
+    if test -e "$_aub_dest"; then
+        _aub_retire="$_aub_dest.retiring.$$"
+        mv -- "$_aub_dest" "$_aub_retire" || return 1
+        if ! mv -- "$_aub_src" "$_aub_dest"; then
+            mv -- "$_aub_retire" "$_aub_dest" || return 1
+            return 1
+        fi
+        rm -rf -- "$_aub_retire"
+    else
+        mv -- "$_aub_src" "$_aub_dest" || return 1
+    fi
+    sync -- "$_aub_dest" "$parent/unpacked" || return 1
+    (
+        umask 077
+        printf '%s\n' "$_aub_build" > "$parent/.unpacked-active.tmp"
+    ) || return 1
+    sync -- "$parent/.unpacked-active.tmp" || return 1
+    mv -f -- "$parent/.unpacked-active.tmp" "$parent/.unpacked-active" || return 1
+    sync -- "$parent/.unpacked-active" "$parent"
+}
+# `nice -n 19 ionice -c3` when available, like the Rust unpack (#4018).
+low_priority_sh() {
+    if command -v ionice >/dev/null 2>&1 && ionice -c3 true >/dev/null 2>&1; then
+        set -- ionice -c3 "$@"
+    fi
+    if command -v nice >/dev/null 2>&1; then
+        set -- nice -n 19 "$@"
+    fi
+    "$@"
+}
+unpack_target_into_stage_sh() {
+    _uts_stage=$1
+    _uts_appimage=$2
+    rm -rf "$_uts_stage/unpacked-next" || return 1
+    mkdir -p "$_uts_stage/unpacked-next" || return 1
+    (
+        cd "$_uts_stage/unpacked-next" || exit 1
+        low_priority_sh "$_uts_appimage" --appimage-extract >/dev/null || exit 1
+        promote_squashfs_extract_sh .
+    ) || return 1
+    test -x "$_uts_stage/unpacked-next/usr/bin/okilum"
+}
+restore_previous_unpacked_active_sh() {
+    _rpus_stage=$1
+    if ! is_owned_regular_0600 "$_rpus_stage/previous-unpacked-build"; then
+        clear_unpacked_active_sh
+        return 0
+    fi
+    _rpus_build=$(cat -- "$_rpus_stage/previous-unpacked-build" | tr -d '[:space:]')
+    case $_rpus_build in
+        *[!0-9]*)
+            clear_unpacked_active_sh
+            return 1
+            ;;
+        '')
+            clear_unpacked_active_sh
+            return 1
+            ;;
+    esac
+    if test ! -x "$parent/unpacked/$_rpus_build/usr/bin/okilum"; then
+        clear_unpacked_active_sh
+        return 1
+    fi
+    (
+        umask 077
+        printf '%s\n' "$_rpus_build" > "$parent/.unpacked-active.tmp"
+    )
+    sync -- "$parent/.unpacked-active.tmp"
+    mv -f -- "$parent/.unpacked-active.tmp" "$parent/.unpacked-active"
+    sync -- "$parent/.unpacked-active" "$parent"
+}
+prune_unpacked_builds_sh() {
+  test "$target_name" = Okilum.AppImage || return 0
+  test -d "$parent/unpacked" || return 0
+  _pup_keep=""
+  if read_active_build_sh; then
+      _pup_keep=" $build "
+  fi
+  if is_owned_regular_0600 "$stage/previous-unpacked-build"; then
+      _pup_prev=$(cat -- "$stage/previous-unpacked-build" | tr -d '[:space:]')
+      case $_pup_prev in
+          ''|*[!0-9]*) ;;
+          *) _pup_keep="$_pup_keep$_pup_prev " ;;
+      esac
+  fi
+  for _pup_entry in "$parent/unpacked"/*; do
+      test -d "$_pup_entry" || continue
+      _pup_name=${_pup_entry##*/}
+      case $_pup_name in *[!0-9]*) continue ;; esac
+      case " $_pup_keep " in
+          *" $_pup_name "*) continue ;;
+      esac
+      rm -rf -- "$_pup_entry"
+  done
+  sync -- "$parent/unpacked" "$parent"
+}
+
+restore=0
+for arg do
+    case $arg in
+        --) break ;;
+        --restore-previous-update) restore=1; break ;;
+    esac
+done
+if [ "$restore" = 0 ] && [ ! -e "$state" ] && [ ! -L "$state" ]; then
+    runtime_exec "$@"
+fi
+if [ "$restore" = 1 ]; then
+    _kept=0
+    _dd=0
+    for arg do
+        if [ "$_kept" = 0 ]; then
+            set --
+            _kept=1
+        fi
+        if [ "$_dd" = 0 ] && [ "$arg" = "--" ]; then
+            _dd=1
+        elif [ "$_dd" = 0 ] && [ "$arg" = "--restore-previous-update" ]; then
+            continue
+        fi
+        set -- "$@" "$arg"
+    done
+fi
+if test -L "$target" || test ! -f "$target"; then
+    printf '%s\n' "AppImage target is missing or unsafe: $target" >&2
+    exit 1
+fi
+ilock_open=0
+ulock_open=0
+release_locks() {
+    if test "$ulock_open" = 1; then
+        exec 9>&-
+        ulock_open=0
+    fi
+    if test "$ilock_open" = 1; then
+        exec 8>&-
+        ilock_open=0
+    fi
+}
+acquire_install_lock() {
+    if test "$target_name" = Okilum.AppImage && is_owned_regular_file "$parent/.appimage-owner"; then
+        ilock="$parent/.install-lock"
+        if test -L "$ilock" || test -d "$ilock"; then
+            printf '%s\n' "Refusing unsafe AppImage install lock: $ilock" >&2
+            exit 1
+        fi
+        if test ! -e "$ilock"; then
+            (umask 077; set -C; : > "$ilock") 2>/dev/null || :
+        fi
+        if ! is_owned_regular_file "$ilock"; then
+            printf '%s\n' "Refusing unsafe AppImage install lock: $ilock" >&2
+            exit 1
+        fi
+        exec 8<"$ilock"
+        ilock_open=1
+        if ! flock -x -w 15 8; then
+            release_locks
+            printf '%s\n' "Another AppImage installation is active" >&2
+            exit 1
+        fi
+    fi
+}
+open_lock() {
+    if test -L "$1" || test -d "$1"; then
+        return 1
+    fi
+    if test ! -e "$1"; then
+        (umask 077; set -C; : > "$1") 2>/dev/null || :
+    fi
+    is_owned_regular_0600 "$1"
+}
+commit_confirmed() {
+    _cc_stage=$1
+    if test ! -f "$_cc_stage/completed"; then
+        (umask 077; printf 'committed\n' > "$_cc_stage/completed.tmp")
+        sync -- "$_cc_stage/completed.tmp"
+        mv -- "$_cc_stage/completed.tmp" "$_cc_stage/completed"
+    fi
+    commit_incoming_build_record_sh "$target"
+    rm -f -- "$state"
+    sync -- "$_cc_stage" "$parent"
+}
+launch_unverified() {
+    _uv_message="Okilum could not verify the interrupted update ($1). The installed AppImage and any backup were left in place. Starting the installed version."
+    shift
+    printf '%s\n' "$_uv_message" >&2
+    recovery_notice_sh "$_uv_message" </dev/null >/dev/null 2>&1 8>&- 9>&- &
+    if rm -f -- "$state"; then
+        sync -- "$parent" || :
+    fi
+    release_locks
+    runtime_exec "$@"
+}
+verify_restore_files() {
+    verification_error="missing or unsafe AppImage file"
+    is_owned_regular_file "$target" && is_owned_regular_file "$stage/previous.AppImage" || return 1
+    verification_error="installed AppImage changed outside the updater"
+    _cur_sha=$(sha256sum < "$target") && test "${_cur_sha%% *}" = "$as_new_sha" || return 1
+    verification_error="previous AppImage checksum mismatch"
+    _prev_sha=$(sha256sum < "$stage/previous.AppImage") && test "${_prev_sha%% *}" = "$as_old_sha"
+}
+if test "$restore" = 1; then
+    acquire_install_lock
+fi
+if test "$restore" = 1 || test -e "$state" || test -L "$state"; then
+    if ! open_lock "$lock"; then
+        release_locks
+        printf '%s\n' "Refusing unsafe AppImage update lock: $lock" >&2
+        exit 1
+    fi
+    exec 9<"$lock"
+    ulock_open=1
+    if test "$restore" = 1; then
+        if ! flock -x -w 15 9; then
+            release_locks
+            printf '%s\n' "Another AppImage update operation is active" >&2
+            exit 1
+        fi
+    elif ! flock -x -n 9; then
+        # A healthy helper owns the transaction. Launch only if it is already
+        # confirmed or the original image is still at the target.
+        if ! test -e "$state" && ! test -L "$state"; then
+            release_locks
+            runtime_exec "$@"
+        fi
+        if read_apply_state_sh "$state"; then
+            stage="$parent/$as_stage"
+            if is_bound_stage "$stage" "$target_name" &&
+                { test -f "$stage/started" || test -f "$stage/completed" ||
+                   { test ! -L "$stage/previous.AppImage" && test "$target" -ef "$stage/previous.AppImage"; }; }; then
+                release_locks
+                runtime_exec "$@"
+            fi
+        fi
+        message="The AppImage update is still starting"
+        printf '%s\n' "$message" >&2
+        recovery_notice_sh "$message" </dev/null >/dev/null 2>&1 9>&- &
+        release_locks
+        exit 1
+    fi
+    if test -e "$state" || test -L "$state"; then
+        if ! read_apply_state_sh "$state"; then
+            release_locks
+            printf '%s\n' "Refusing unsafe AppImage apply state: $state" >&2
+            exit 1
+        fi
+        stage="$parent/$as_stage"
+        if ! is_bound_stage "$stage" "$target_name"; then
+            launch_unverified "missing or unsafe update stage" "$@"
+        fi
+        if test -f "$stage/started" || test -f "$stage/completed"; then
+            commit_confirmed "$stage"
+            release_locks
+            runtime_exec "$@"
+        fi
+        if test ! -L "$stage/previous.AppImage" && test -f "$stage/previous.AppImage" && test "$target" -ef "$stage/previous.AppImage"; then
+            rm -f -- "$stage/previous.AppImage"
+            sync -- "$stage"
+            clear_incoming_build_record_sh "$target"
+            rm -f -- "$state"
+            sync -- "$parent"
+            release_locks
+            runtime_exec "$@"
+        fi
+        if ! is_owned_regular_file "$target"; then
+            launch_unverified "unsafe installed file" "$@"
+        fi
+        if test ! -e "$stage/previous.AppImage" && test ! -L "$stage/previous.AppImage" &&
+            _cur_sha=$(sha256sum < "$target") && test "${_cur_sha%% *}" = "$as_old_sha"; then
+            rm -f -- "$state"
+            sync -- "$parent"
+            release_locks
+            runtime_exec "$@"
+        fi
+        if ! verify_restore_files; then
+            launch_unverified "$verification_error" "$@"
+        fi
+        if test "$as_pid" != 0 && child_alive "$as_pid" "$as_start"; then
+            if test "$restore" = 0 && ! offer_live_recovery_sh "$target" "$stage" "$as_pid"; then
+                release_locks
+                exit 1
+            fi
+            if ! test -f "$stage/started"; then
+                stop_probe_tree "$as_pid" "$as_start"
+            fi
+            if test -f "$stage/started"; then
+                commit_confirmed "$stage"
+                release_locks
+                runtime_exec "$@"
+            fi
+            if child_alive "$as_pid" "$as_start"; then
+                release_locks
+                printf '%s\n' "Could not stop the pending AppImage update" >&2
+                exit 1
+            fi
+            # A user may have changed either file while the dialog was open.
+            if ! verify_restore_files; then
+                launch_unverified "$verification_error" "$@"
+            fi
+        fi
+        mv -f -- "$stage/previous.AppImage" "$target"
+        sync -- "$target" "$parent"
+        restore_previous_build_record_sh "$stage" "$target"
+        restore_previous_unpacked_active_sh "$stage"
+        rm -f -- "$state"
+        sync -- "$parent"
+        if test ! -L "$stage/apply.log" && test -w "$stage"; then
+            printf '%s\n' 'Recovered interrupted AppImage update; restored previous AppImage' >> "$stage/apply.log" 2>/dev/null || :
+        fi
+        release_locks
+        OKILUM_APPIMAGE_ROLLED_BACK="$stage" runtime_exec "$@"
+    fi
+    if test "$restore" = 0; then
+        release_locks
+        runtime_exec "$@"
+    fi
+fi
+best_stage=""
+for candidate in "$parent"/.okilum-update-*; do
+    is_bound_stage "$candidate" "$target_name" || continue
+    is_owned_regular_file "$candidate/completed" || continue
+    is_owned_regular_file "$candidate/previous.AppImage" || continue
+    test -x "$candidate/previous.AppImage" || continue
+    if test -z "$best_stage" || test "$candidate/completed" -nt "$best_stage/completed"; then
+        best_stage=$candidate
+    fi
+done
+if test -z "$best_stage"; then
+    release_locks
+    printf '%s\n' "No previous AppImage update found to restore." >&2
+    exit 1
+fi
+if ! is_owned_regular_file "$target"; then
+    release_locks
+    printf '%s\n' "AppImage target is missing or unsafe: $target" >&2
+    exit 1
+fi
+if ! is_owned_regular_0600 "$best_stage/expected-sha256" || ! is_owned_regular_0600 "$best_stage/previous-sha256"; then
+    release_locks
+    printf '%s\n' "Cannot verify completed update backup: missing or unsafe checksum receipt" >&2
+    exit 1
+fi
+_exp_sha=$(cat -- "$best_stage/expected-sha256")
+_cur_sha=$(sha256sum < "$target")
+if ! is_hex64 "$_exp_sha" || test "${_cur_sha%% *}" != "$_exp_sha"; then
+    release_locks
+    printf '%s\n' "Installed AppImage changed outside the updater; leaving it and the backup in place" >&2
+    exit 1
+fi
+if test -e "$best_stage/expected.json" || test -L "$best_stage/expected.json"; then
+    if ! is_owned_regular_file "$best_stage/expected.json" ||
+        ! verify_expected_json_sh "$best_stage/expected.json" "$_exp_sha"; then
+        release_locks
+        printf '%s\n' "Completed update metadata receipt is unsafe or conflicts with checksum receipt" >&2
+        exit 1
+    fi
+fi
+_prev_exp=$(cat -- "$best_stage/previous-sha256")
+_prev_sha=$(sha256sum < "$best_stage/previous.AppImage")
+if ! is_hex64 "$_prev_exp" || test "${_prev_sha%% *}" != "$_prev_exp"; then
+    release_locks
+    printf '%s\n' "Previous AppImage checksum mismatch" >&2
+    exit 1
+fi
+_prev_build=""
+if test "$target_name" = Okilum.AppImage && is_owned_regular_file "$parent/.appimage-owner"; then
+    if is_owned_regular_0600 "$best_stage/previous-build"; then
+        _prev_build=$(cat -- "$best_stage/previous-build" 2>/dev/null) || _prev_build=""
+    elif is_owned_regular_0600 "$best_stage/previous-build-record"; then
+        _pbr=$(cat -- "$best_stage/previous-build-record" 2>/dev/null) || _pbr=""
+        _prev_build=${_pbr%% *}
+    fi
+    if test -n "$_prev_build"; then
+        if ! is_uint "$_prev_build" ||
+            ! _prev_id=$(file_identity_sh "$best_stage/previous.AppImage") ||
+            ! write_build_record_value_sh "$_prev_build $_prev_id" "$parent/.appimage-build-incoming"; then
+            release_locks
+            printf '%s\n' "Could not stage previous AppImage build record before restore" >&2
+            exit 1
+        fi
+    fi
+fi
+mv -f -- "$best_stage/previous.AppImage" "$target"
+sync -- "$target" "$parent"
+restore_previous_unpacked_active_sh "$best_stage"
+if test -n "$_prev_build"; then
+    commit_incoming_build_record_sh "$target"
+elif test "$target_name" = Okilum.AppImage; then
+    clear_incoming_build_record_sh "$target"
+    if is_owned_regular_file "$parent/.appimage-build"; then
+        rm -f -- "$parent/.appimage-build" && sync -- "$parent" || :
+    fi
+fi
+if test ! -L "$best_stage/apply.log" && test -w "$best_stage"; then
+    printf '%s\n' 'Explicitly restored previous AppImage' >> "$best_stage/apply.log" 2>/dev/null || :
+fi
+release_locks
+OKILUM_APPIMAGE_ROLLED_BACK="$best_stage" runtime_exec "$@"

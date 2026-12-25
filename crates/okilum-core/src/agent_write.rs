@@ -82,10 +82,10 @@ impl AgentWriteError {
         Self {
             code: AgentWriteErrorCode::Forbidden,
             message: format!(
-                "direct agent write is not allowed for {path:?}: folder is not selected in Settings → Agents"
+                "direct agent write is not allowed for {path:?}: folder is not selected in Settings → Agents and T3"
             ),
             hint: Some(
-                "Use propose_edit to submit a reviewable proposal, or add the folder in Okilum Settings → Agents."
+                "Use propose_edit to submit a reviewable proposal, or add the folder in Okilum Settings → Agents and T3."
                     .to_owned(),
             ),
             conflict: None,
@@ -1114,7 +1114,7 @@ impl AgentWriteStore {
                     expected_revision: pending.request.expected_revision.clone(),
                     current_revision,
                     reason:
-                        "folder removed from Settings -> Agents before interrupted write completed"
+                        "folder removed from Settings -> Agents and T3 before interrupted write completed"
                             .to_owned(),
                 });
                 self.save_operation(&pending)?;

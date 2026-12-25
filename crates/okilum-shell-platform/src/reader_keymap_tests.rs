@@ -297,7 +297,7 @@ fn prepared_install_applies_overrides_immediately_and_builds_rows_lazily(cx: &mu
         assert_eq!(actions("f8", &[], cx), vec![Second::name_for_type()]);
         assert!(
             cx.global::<Keymap>().rows.is_empty(),
-            "UI rows stay empty until Settings → Keyboard requests them"
+            "UI rows stay empty until Settings → Shortcuts requests them"
         );
         ensure_rows(cx);
         assert!(

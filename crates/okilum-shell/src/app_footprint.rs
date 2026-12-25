@@ -61,7 +61,7 @@ pub(crate) fn roots() -> Vec<PathBuf> {
 /// An in-flight update must acknowledge its original target first; its next
 /// ordinary launch performs migration. CLI/QA routes never reach this function.
 #[cfg(target_os = "linux")]
-pub(crate) fn enter_managed_appimage() {
+pub(crate) fn enter_managed_appimage(refused: Option<okilum_appimage::Refusal>) {
     #[cfg(feature = "appimage-acceptance-harness")]
     if crate::appimage_acceptance::active() {
         return;
@@ -89,7 +89,7 @@ pub(crate) fn enter_managed_appimage() {
     };
     let build = env!("OKILUM_BUILD_VERSION").parse().unwrap_or(0);
     let source = PathBuf::from(source);
-    match okilum_appimage::enter_managed(Path::new(&home), &source, build) {
+    match okilum_appimage::enter_managed(Path::new(&home), &source, build, refused) {
         okilum_appimage::EnterManaged::Continue(message) => {
             if let Some(message) = message {
                 diagnostic_error!("{message}");

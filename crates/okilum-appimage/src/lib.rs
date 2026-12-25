@@ -22,10 +22,12 @@ pub mod channel;
 pub mod desktop;
 mod doh;
 pub mod installation;
+mod launch_notice;
 pub mod unpacked;
 #[macro_use]
 pub mod recovery;
 pub mod xdg;
+pub use launch_notice::{take_launch_notice, LaunchNotice, Refusal};
 pub use recovery::{
     cli_restore_previous_update, enter_managed, EnterManaged, RESTORE_FLAG, ROLLED_BACK_ENV,
 };
@@ -370,12 +372,27 @@ pub struct Target {
     hash: String,
 }
 impl Target {
+    /// The installed AppImage, to prepare an update of it.
     pub fn detect() -> Result<Self> {
-        Self::open(&PathBuf::from(
-            std::env::var_os("APPIMAGE").context("Not an AppImage launch")?,
-        ))
+        Self::open(&Self::launched()?)
+    }
+    fn launched() -> Result<PathBuf> {
+        let path = std::env::var_os("APPIMAGE").context("Not an AppImage launch")?;
+        Ok(path.into())
     }
     pub fn open(path: &Path) -> Result<Self> {
+        let target = Self::identify(path)?;
+        // Linux forbids write-opening a running executable (ETXTBSY), while
+        // replacing its directory entry is supported. Never write-open it.
+        // An actual create in the parent is necessary: access bits alone do not
+        // establish whether rename is permitted (read-only mounts, ACLs).
+        let probe = tempfile::NamedTempFile::new_in(path.parent().context("Missing parent")?)?;
+        drop(probe);
+        Ok(target)
+    }
+    /// Which file this is. Writes nothing, so it also answers on a disk where no
+    /// file can be created (#4253).
+    fn identify(path: &Path) -> Result<Self> {
         ensure!(path.is_absolute(), "APPIMAGE path must be absolute");
         let m = fs::symlink_metadata(path)?;
         ensure!(
@@ -386,12 +403,6 @@ impl Target {
             m.permissions().mode() & 0o111 != 0 && m.permissions().mode() & 0o222 != 0,
             "AppImage is not writable/executable"
         );
-        // Linux forbids write-opening a running executable (ETXTBSY), while
-        // replacing its directory entry is supported. Never write-open it.
-        // An actual create in the parent is necessary: access bits alone do not
-        // establish whether rename is permitted (read-only mounts, ACLs).
-        let probe = tempfile::NamedTempFile::new_in(path.parent().context("Missing parent")?)?;
-        drop(probe);
         Ok(Self {
             path: path.to_owned(),
             dev: m.dev(),
@@ -817,18 +828,48 @@ impl Staged {
     /// replacing the file. No user command/path is interpolated into shell code.
     #[allow(clippy::zombie_processes)] // Helper deliberately outlives the quitting GUI.
     pub fn arm(self, args: &[std::ffi::OsString]) -> Result<PathBuf> {
+        let log = self.record_transaction()?;
+        let dir = self.directory.path();
+        let mut note = log.try_clone()?;
+        // Keep the flock across shutdown until the helper has finished.
+        use std::os::fd::AsRawFd;
+        let mut command = helper_command(apply_script());
+        command
+            .arg(recovery::process_identity(std::process::id()))
+            .arg(&self.target.path)
+            .arg(dir)
+            .arg(&self.release.sha256)
+            .arg(&self.target.hash)
+            .args(args)
+            .stdout(log.try_clone()?)
+            .stderr(log);
+        let (_helper, outcome) = start_helper(command, self._lock.as_raw_fd(), true)?;
+        if let Some(outcome) = outcome {
+            use std::io::Write;
+            let _ = writeln!(note, "{outcome}");
+            eprintln!("AppImage updater: {outcome}");
+        }
+        let path = self.directory.keep();
+        Ok(path)
+    }
+
+    /// Everything the helper, and any start after it, needs on disk before the
+    /// swap. An error leaves the installed file and its records as they are.
+    fn record_transaction(&self) -> Result<File> {
         self.target.unchanged()?;
         recovery::validate_apply_state_target(&self.target.path)?;
+        installation::require_current_launcher(&self.target.path)
+            .context("Could not refresh the Okilum launcher")?;
         let previous_build = installation::recorded_build_for(&self.target.path);
         // An older external launcher copy must not replace these bytes between
-        // apply and the new process's startup confirmation (#2455).
-        if let Err(error) = installation::note_incoming(
+        // apply and the new process's startup confirmation (#2455). Starts of
+        // the confirmed build rely on this record as well (#4238).
+        installation::note_incoming(
             &self.target.path,
             &self.directory.path().join("new.AppImage"),
             self.release.build,
-        ) {
-            eprintln!("AppImage installation record: {error:#}");
-        }
+        )
+        .context("AppImage installation record")?;
         let dir = self.directory.path();
         ensure!(
             sha(&dir.join("new.AppImage"))? == self.release.sha256,
@@ -854,8 +895,8 @@ impl Staged {
             &dir.join("expected-build"),
             self.release.build.to_string().as_bytes(),
         )?;
-        if let Ok(Some(active)) = unpacked::read_active_build(&self.target.path) {
-            unpacked::record_previous_unpacked_build(dir, active)?;
+        if let Some(build) = unpacked::runnable_build(&self.target.path) {
+            unpacked::record_previous_unpacked_build(dir, build)?;
         }
         File::open(dir)?.sync_all()?;
         File::open(self.target.path.parent().unwrap())?.sync_all()?;
@@ -864,27 +905,7 @@ impl Staged {
             .create_new(true)
             .mode(0o600)
             .open(dir.join("apply.log"))?;
-        let mut note = log.try_clone()?;
-        // Keep the flock across shutdown until the helper has finished.
-        use std::os::fd::AsRawFd;
-        let mut command = helper_command(apply_script());
-        command
-            .arg(std::process::id().to_string())
-            .arg(&self.target.path)
-            .arg(dir)
-            .arg(&self.release.sha256)
-            .arg(&self.target.hash)
-            .args(args)
-            .stdout(log.try_clone()?)
-            .stderr(log);
-        let (_helper, outcome) = start_helper(command, self._lock.as_raw_fd(), true)?;
-        if let Some(outcome) = outcome {
-            use std::io::Write;
-            let _ = writeln!(note, "{outcome}");
-            eprintln!("AppImage updater: {outcome}");
-        }
-        let path = self.directory.keep();
-        Ok(path)
+        Ok(log)
     }
 }
 
@@ -902,7 +923,8 @@ fn helper_command(script: &str) -> Command {
         .env_remove("APPDIR")
         .env_remove("LD_LIBRARY_PATH")
         // An earlier rollback's notice must not follow this update (#4088).
-        .env_remove(recovery::ROLLED_BACK_ENV);
+        .env_remove(recovery::ROLLED_BACK_ENV)
+        .env_remove(launch_notice::UPDATE_REFUSED_ENV);
     // Synthetic probes exit immediately, including under a real user manager.
     // Only tests with a fake dialog provider should reach a desktop.
     #[cfg(test)]
@@ -1246,6 +1268,18 @@ restored_stage=
 # several seconds in, for example on a full disk (#4088): watch it for 15 s.
 restored_polls=30
 updated_polls=4
+# HANDED_OVER_EXIT
+handed_over=75
+# REFUSAL_SHOWN_EXIT
+refusal_shown=76
+# quit_watchdog::FORCED_EXIT
+forced_exit=124
+# Rounds of about a second for the old process to close: then the update is
+# refused, and later this helper gives up. Approximate, as each round also takes
+# the time of its look. /proc/uptime, the only clock without another tool, goes
+# on during suspend: a lid closed meanwhile would use up both limits.
+close_limit=120
+close_give_up=3600
 write_state() {
     (
         umask 077
@@ -1289,11 +1323,9 @@ restore_verified_copy() {
     prev_actual=$(sha256sum < "$stage/previous.AppImage") || return 1; prev_actual=${prev_actual%% *}
     test "$prev_actual" = "$original" || return 1
     mv -f -- "$stage/previous.AppImage" "$target" || return 1
+    # That rename is the whole rollback (#4238).
     restored_stage=$stage
-    sync -- "$target" "$parent" || return 1
-    restore_previous_build_record_sh "$stage" "$target"
-    restore_previous_unpacked_active_sh "$stage"
-    remove_state
+    finish_restore_sh "$stage"
 }
 # The journal mirror's tee writes the log asynchronously; give it a second.
 apply_log_has() {
@@ -1353,20 +1385,37 @@ check_restart() {
     else
         wait "$1" && rc=0 || rc=$?
     fi
+    if test "$rc" -eq "$refusal_shown"; then
+        # Its own window has told the user why, and the user closed it.
+        echo "$3 could not start and said so in its window (status $rc)" >&2 || :
+        return 0
+    fi
+    if test "$rc" -eq "$forced_exit"; then
+        # The user quit, and the quit limit ended a teardown that hung after
+        # every save was done (#4257).
+        echo "$3 was closed; its quit limit ended it (status $rc)" >&2 || :
+        return 0
+    fi
     test "$rc" -eq 0 || restart_failed "$3 exited during restart (status $rc)."
 }
 relaunch_previous() {
+    # Chosen once, while this helper still holds the update lock. After a
+    # refusal only $target itself was checksummed: use an unpacked build only
+    # if the record bound to that file names it, otherwise the AppImage.
+    if test -n "$restored_stage"; then
+        select_build_sh
+    else
+        bound_build_sh || build=
+        require_ready_sh
+    fi
     exec 9>&-
     unset APPIMAGE APPDIR LD_LIBRARY_PATH APPIMAGE_EXTRACT_AND_RUN OKILUM_APPIMAGE_UPDATE_RECEIPT
     (
         trap - PIPE
         if test -n "$restored_stage"; then
             export OKILUM_APPIMAGE_ROLLED_BACK="$restored_stage"
-        else
-            # A refusal: start what was selected under the lock.
-            read_active_build_sh() { build=$verified_build; test -n "$build"; }
         fi
-        runtime_exec "$@"
+        exec_build_sh "$@"
     ) </dev/null 9>&- &
     restored=$!
     info=$(proc_stat_info "$restored") || info="gone 0"
@@ -1375,6 +1424,9 @@ relaunch_previous() {
     check_restart "$restored" "${info#* }" "$relaunched" "$restored_polls"
 }
 commit_transaction() {
+    # The new window is open. Only now is there time to sync the unpacked files.
+    seal_unpacked_build_sh "$stage" || echo 'Could not seal the unpacked build' >&2 || :
+    commit_active_sh "$stage"
     printf 'committed\n' > "$stage/completed.tmp"
     sync -- "$stage/completed.tmp"
     mv -- "$stage/completed.tmp" "$stage/completed"
@@ -1397,35 +1449,48 @@ cleanup_unapplied() {
         remove_state || :
     fi
 }
-# After a refusal only $target itself was checksummed. Use the active unpacked
-# build only if the build record bound to that file (size, mtime, inode) names
-# it, otherwise the AppImage. Reads once, under the update lock; changes nothing.
-select_verified_build() {
-    verified_build=
-    read_active_build_sh && is_owned_regular_0600 "$parent/.appimage-build" || return 0
-    identity=$(file_identity_sh "$target") || return 0
-    test "$(cat -- "$parent/.appimage-build")" = "$build $identity" || return 0
-    for dir in "$parent/unpacked/$build" "$parent/unpacked/$build/usr" "$parent/unpacked/$build/usr/bin"; do
-        test ! -L "$dir" || return 0
-    done
-    verified_build=$build
-}
 refuse_before_swap() {
     trap - EXIT
-    reason=$1
-    shift
+    # Why, as a launch_notice.rs code for the relaunched app, then for the log.
+    export OKILUM_APPIMAGE_UPDATE_REFUSED="$1"
+    reason=$2
+    shift 2
     printf '%s\n' "$reason" >&2 || :
     cleanup_unapplied || :
     if test ! -L "$target" && test -f "$target" && test -x "$target" &&
         actual=$(sha256sum < "$target" 2>/dev/null) &&
         test "${actual%% *}" = "$original"; then
-        select_verified_build
         relaunch_previous "$@"
         exit 1
     fi
     target_changed=1
     restart_failed 'The installed Okilum file changed or could not be verified, so it was not started.'
     exit 1
+}
+# Asked only after a failed write. The shell reports just "I/O error"; these
+# tools name a full disk or an exhausted quota (#4235). mktemp creates a new file
+# exclusively, so nothing already in the stage is opened, followed or removed.
+# (noclobber would not do: the shell still opens an existing FIFO and hangs.)
+no_space_left() {
+    test ! -L "$stage" && test -d "$stage" || return 1
+    if _ns_file=$(LC_ALL=C mktemp "$stage/space-check.XXXXXX" 2>&1); then
+        _ns_error=$(LC_ALL=C dd if=/dev/zero of="$_ns_file" bs=4096 count=1 conv=fsync 2>&1) && _ns_error=
+        rm -f -- "$_ns_file"
+    else
+        _ns_error=$_ns_file
+    fi
+    case $_ns_error in
+        *': No space left on device'*|*': Disk quota exceeded'*) return 0 ;;
+    esac
+    return 1
+}
+refuse_failed_write() {
+    write_error=$1
+    shift
+    if no_space_left; then
+        refuse_before_swap disk-full "No free disk space. $write_error" "$@"
+    fi
+    refuse_before_swap write-failed "$write_error" "$@"
 }
 trap cleanup_unapplied EXIT
 # Session end before the swap: the installed file is untouched, so tidy up and
@@ -1437,11 +1502,31 @@ if test -e /dev/fd/8; then
     read -r _ <&8 || :
     exec 8<&-
 fi
+# A pending save can take longer than the limit and is never interrupted. The
+# update is refused then, but the user still asked for a restart: start the
+# installed version once the old process has gone (#4258). That process gave its
+# own start time, so another one that got its PID, even before the first look,
+# never holds this helper. Without a start time nothing tells them apart: wait
+# only for the first limit then, and start nothing.
+old_start=
+case $pid in *:*) old_start=${pid#*:}; pid=${pid%%:*} ;; esac
+test -n "$old_start" || close_give_up=$close_limit
+old_alive() {
+    kill -0 "$pid" 2>/dev/null || return 1
+    test -n "$old_start" || return 0
+    old_info=$(proc_stat_info "$pid") || return 1
+    case $old_info in Z*|X*) return 1 ;; esac
+    test "${old_info#* }" = "$old_start"
+}
 n=0
-while kill -0 "$pid" 2>/dev/null; do
-    n=$((n+1)); test "$n" -le 120 || { echo 'Shutdown timed out; original retained'; exit 1; }
+while old_alive; do
+    n=$((n+1))
+    test "$n" -ne $((close_limit+1)) || echo 'Shutdown timed out; original retained' || :
+    test "$n" -le "$close_give_up" || { echo 'Okilum is still closing; nothing was started'; exit 1; }
     sleep 1
 done
+slow_close=
+test "$n" -le "$close_limit" || slow_close=1
 # Revalidate both the original inode and the staged bytes immediately before rename.
 # Only after the service gate and shutdown wait. Keep the original log
 # descriptor as tee's stdout. GNU tee -p continues writing there if journald
@@ -1466,28 +1551,30 @@ fi
 # Even without that reader a lost output is an ordinary write error, not a
 # signal. Launched applications get the default disposition back.
 trap '' PIPE
-trap 'refuse_before_swap "Okilum could not apply the update before replacement." "$@"' EXIT
-test ! -L "$target" && test ! -L "$stage" && test ! -L "$stage/previous.AppImage" && test ! -L "$stage/new.AppImage" || refuse_before_swap 'Unsafe link; refusing apply' "$@"
-test "$target" -ef "$stage/previous.AppImage" || refuse_before_swap 'Original changed; refusing apply' "$@"
+trap 'refuse_before_swap unexpected "Okilum could not apply the update before replacement." "$@"' EXIT
+test -z "$slow_close" || refuse_before_swap slow-close "Okilum took more than $close_limit seconds to close; refusing apply" "$@"
+test ! -L "$target" && test ! -L "$stage" && test ! -L "$stage/previous.AppImage" && test ! -L "$stage/new.AppImage" || refuse_before_swap unsafe-files 'Unsafe link; refusing apply' "$@"
+test "$target" -ef "$stage/previous.AppImage" || refuse_before_swap installed-unverified 'Original changed; refusing apply' "$@"
 if test -e "$state" || test -L "$state"; then
-    is_owned_regular_0600 "$state" || refuse_before_swap 'Unsafe apply state; refusing apply' "$@"
+    is_owned_regular_0600 "$state" || refuse_before_swap unsafe-files 'Unsafe apply state; refusing apply' "$@"
 fi
 # Hash stdin so checksum output never contains an escaped user pathname or a
 # newline-delimited checksum record built from one. Keep read/hash failures fatal.
-actual=$(sha256sum < "$stage/previous.AppImage") || refuse_before_swap 'Could not verify original AppImage; refusing apply' "$@"
+actual=$(sha256sum < "$stage/previous.AppImage") || refuse_before_swap installed-unverified 'Could not verify original AppImage; refusing apply' "$@"
 actual=${actual%% *}
-test "$actual" = "$original" || refuse_before_swap 'Original AppImage checksum mismatch; refusing apply' "$@"
-test -f "$stage/new.AppImage" || refuse_before_swap 'Staged AppImage missing; refusing apply' "$@"
-actual=$(sha256sum < "$stage/new.AppImage") || refuse_before_swap 'Could not verify staged AppImage; refusing apply' "$@"
+test "$actual" = "$original" || refuse_before_swap installed-unverified 'Original AppImage checksum mismatch; refusing apply' "$@"
+test -f "$stage/new.AppImage" || refuse_before_swap download-damaged 'Staged AppImage missing; refusing apply' "$@"
+actual=$(sha256sum < "$stage/new.AppImage") || refuse_before_swap download-damaged 'Could not verify staged AppImage; refusing apply' "$@"
 actual=${actual%% *}
-test "$actual" = "$digest" || refuse_before_swap 'Staged AppImage checksum mismatch; refusing apply' "$@"
-write_state applying 0 0 || refuse_before_swap 'Could not write apply state; refusing apply' "$@"
+test "$actual" = "$digest" || refuse_before_swap download-damaged 'Staged AppImage checksum mismatch; refusing apply' "$@"
+write_state applying 0 0 || refuse_failed_write 'Could not write apply state; refusing apply' "$@"
 # With explicit operands and no -f, coreutils sync uses fsync per file,
 # never syncfs of the entire busy filesystem. Persist the rename directory too.
-mv -f -- "$stage/new.AppImage" "$target" || refuse_before_swap 'Could not replace AppImage; refusing apply' "$@"
+mv -f -- "$stage/new.AppImage" "$target" || refuse_failed_write 'Could not replace AppImage; refusing apply' "$@"
 trap 'restart_failed "Okilum could not finish the update or restart."' EXIT
 trap 'exit 1' HUP INT TERM
 sync -- "$target" "$(dirname -- "$target")"
+new_build=
 if test "$target_name" = Okilum.AppImage && is_owned_regular_0600 "$stage/expected-build"; then
     if looks_like_type2_appimage_sh "$target"; then
         expected_build=$(cat -- "$stage/expected-build" | tr -d '[:space:]')
@@ -1501,13 +1588,14 @@ if test "$target_name" = Okilum.AppImage && is_owned_regular_0600 "$stage/expect
                 ;;
         esac
         if ! unpack_target_into_stage_sh "$stage" "$target" ||
-            ! activate_unpacked_build_sh "$expected_build" "$stage"; then
+            ! publish_unpacked_build_sh "$expected_build" "$stage"; then
             reason='Unpacked activation failed'
             printf '%s\n' "$reason; restoring previous AppImage" >&2 || :
             restore_previous_copy || exit 1
             relaunch_previous "$@"
             exit 0
         fi
+        new_build=$expected_build
     fi
 fi
 echo 'Applied; previous.AppImage is the manual rollback copy' || :
@@ -1525,7 +1613,9 @@ helper_start=${helper_info#* }
         sleep 0.02
     done
     trap - PIPE
-    OKILUM_APPIMAGE_UPDATE_RECEIPT="$stage" runtime_exec "$@"
+    # The unconfirmed build is started by number; no record selects it yet.
+    build=$new_build
+    OKILUM_APPIMAGE_UPDATE_RECEIPT="$stage" exec_build_sh "$@"
 ) 9>&- &
 child=$!
 child_info=$(proc_stat_info "$child")
@@ -1576,6 +1666,19 @@ if test -f "$stage/started"; then
     commit_transaction
     exit 0
 fi
+if test "$child_status" = "$handed_over"; then
+    # An installed version that the user opened meanwhile owns the instance lock
+    # (#4252). The new build never got to a window, so nothing shows that it
+    # works: take it back, but say why. Its arguments are open in the running
+    # version, so there is nothing to start.
+    reason='Okilum was opened while the update was being installed, so the update was not installed. The Okilum that is open keeps working. Check for updates to try again.'
+    printf '%s\n' "$reason" >&2 || :
+    restore_previous_copy || exit 1
+    trap - EXIT
+    exec 9>&-
+    recovery_notice_sh "$reason" </dev/null >/dev/null 2>&1 || :
+    exit 0
+fi
 reason="Updated application exited before startup confirmation ($child_status)"
 printf '%s\n' "$reason; restoring previous AppImage" >&2 || :
 # Do not clobber another install/update made while the child was starting.
@@ -1596,15 +1699,101 @@ pub(crate) fn apply_script() -> &'static str {
     })
 }
 
+/// The first start of an update ends with this status when another Okilum owns
+/// the instance lock and has taken over its request (#4252). That says nothing
+/// about the update, so APPLY must not take it for a user's quit or a crash.
+pub const HANDED_OVER_EXIT: i32 = 75;
+
+/// The start was refused, a window said why, and the user closed it. Whoever
+/// started this process has nothing to add. A window that did not open, or a
+/// crash while it is open, ends with another status.
+pub const REFUSAL_SHOWN_EXIT: i32 = 76;
+
+/// Whether APPLY started this process as the first start of an update.
+pub fn is_update_start() -> bool {
+    std::env::var_os("OKILUM_APPIMAGE_UPDATE_RECEIPT").is_some()
+}
+
+const RECEIPT_RETRY: Duration = Duration::from_secs(2);
+
 /// Acknowledge a replacement only after the new GUI has a window. This receipt
 /// never supplies trust/feeds; it can only confirm this executable's identity.
-pub fn confirm_startup(build: &str, source: &str) -> Result<bool> {
+///
+/// Without the receipt the next start restores the previous version. So a
+/// failed write is repeated while this process runs, also when the helper has
+/// given up (#4253); `delayed` hears of the first failure. Call it on a thread
+/// of its own. An identity that does not match is an error at once.
+pub fn confirm_startup(
+    build: &str,
+    source: &str,
+    delayed: impl FnOnce(&anyhow::Error),
+) -> Result<bool> {
     let Some(directory) = std::env::var_os("OKILUM_APPIMAGE_UPDATE_RECEIPT") else {
         return Ok(false);
     };
     let directory = PathBuf::from(directory);
-    let target = Target::detect()?;
-    let metadata = fs::symlink_metadata(&directory)?;
+    let mut delayed = Some(delayed);
+    let mut verified = None;
+    let (target, build) = loop {
+        let written = (|| {
+            if verified.is_none() {
+                verified = Some(verify_receipt(&directory, build, source)?);
+            }
+            let (target, _) = verified.as_ref().unwrap();
+            let current = fs::symlink_metadata(&target.path)?;
+            ensure!(
+                (current.dev(), current.ino()) == (target.dev, target.ino),
+                "The updated AppImage was replaced"
+            );
+            write_started(&directory)
+        })();
+        let Err(error) = written else {
+            break verified.unwrap();
+        };
+        // Only the disk can change its mind; a removed stage does not return.
+        let temporary = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .is_some_and(|cause| cause.kind() != std::io::ErrorKind::NotFound);
+        if !temporary {
+            return Err(error);
+        }
+        if let Some(delayed) = delayed.take() {
+            delayed(&error);
+        }
+        std::thread::sleep(RECEIPT_RETRY);
+    };
+    if let Ok(install_lock) = installation::lock_install_if_managed(&target.path) {
+        // A receipt start skips enter_managed; refresh the launcher here or an
+        // older one stays (#3910 F5). The install lock is enough: the helper,
+        // which may still hold the update lock, never writes it (#4238).
+        if install_lock.is_some() {
+            if let Err(error) = installation::refresh_managed_launcher_locked(&target.path) {
+                eprintln!("AppImage launcher refresh: {error:#}");
+            }
+        }
+        if let Ok(_lock) = update_lock(&target.path) {
+            if target.unchanged().is_ok() {
+                let _ = installation::commit_build_for_identity(
+                    &target.path,
+                    build,
+                    target.dev,
+                    target.ino,
+                );
+                if let Some(parent) = target.path.parent() {
+                    let _ = recovery::commit_and_clear_state(&directory, &target.path, parent);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The installed AppImage and its build, if the receipt directory expects
+/// exactly this executable.
+fn verify_receipt(directory: &Path, build: &str, source: &str) -> Result<(Target, u64)> {
+    let target = Target::identify(&Target::launched()?)?;
+    let metadata = fs::symlink_metadata(directory)?;
     ensure!(
         metadata.is_dir()
             && metadata.uid() == unsafe { libc::geteuid() }
@@ -1620,7 +1809,7 @@ pub fn confirm_startup(build: &str, source: &str) -> Result<bool> {
     );
     ensure!(
         matches!(
-            classify_stage_binding(&directory, &target.path),
+            classify_stage_binding(directory, &target.path),
             StageBinding::Owned | StageBinding::Unproven
         ),
         "Update receipt is bound to a different AppImage"
@@ -1633,28 +1822,29 @@ pub fn confirm_startup(build: &str, source: &str) -> Result<bool> {
         "Restarted AppImage identity mismatch"
     );
     installation::note_verified_running(&target.path, expected.build, target.dev, target.ino);
-    atomic_receipt(&directory.join("started"), b"startup confirmed\n")?;
-    if let Ok(install_lock) = installation::lock_install_if_managed(&target.path) {
-        if let Ok(_lock) = update_lock(&target.path) {
-            if target.unchanged().is_ok() {
-                let _ = installation::commit_build_for_identity(
-                    &target.path,
-                    expected.build,
-                    target.dev,
-                    target.ino,
-                );
-                if let Some(parent) = target.path.parent() {
-                    let _ = recovery::commit_and_clear_state(&directory, &target.path, parent);
-                }
-                // A receipt start skips enter_managed; refresh the launcher
-                // here or an older one keeps unsetting APPIMAGE (#3910 F5).
-                if install_lock.is_some() {
-                    let _ = installation::refresh_managed_launcher_locked(&target.path);
-                }
-            }
+    Ok((target, expected.build))
+}
+
+/// Only the existence of `started` counts. On a full disk the signature of the
+/// download, which nothing reads after arming, becomes it: a rename needs no
+/// space, and the user may quit before there is any (#4253). A failed sync is an
+/// error: the next call finds `started` and only repeats the sync.
+fn write_started(directory: &Path) -> Result<()> {
+    let started = directory.join("started");
+    let Err(error) = atomic_receipt(&started, b"startup confirmed\n") else {
+        return Ok(());
+    };
+    if !fs::symlink_metadata(&started).is_ok_and(|m| m.is_file()) {
+        let spent = directory.join("payload.sig");
+        if !fs::symlink_metadata(&spent).is_ok_and(|m| m.is_file())
+            || fs::rename(&spent, &started).is_err()
+        {
+            return Err(error);
         }
     }
-    Ok(true)
+    recovery::checkpoint("receipt-sync")?;
+    File::open(directory)?.sync_all()?;
+    Ok(())
 }
 
 /// Publish a complete receipt only after its contents are durable.
@@ -1811,7 +2001,7 @@ pub fn acceptance_entry(build: &str, source: &str) -> Option<Result<()>> {
             )?;
             drop(probe);
             ensure!(
-                confirm_startup(build, source)?,
+                confirm_startup(build, source, |_| ())?,
                 "Missing startup transaction"
             );
             atomic_receipt(&destination, &serde_json::to_vec(&receipt)?)?;
@@ -1886,7 +2076,15 @@ mod tests {
             "partial stage removed"
         );
         assert_eq!(fs::read(&original).unwrap(), b"original executable");
-        drop(update_lock(&original).expect("cancel releases the installation lock"));
+        // Another test's fork can hold the lock for a moment after its release.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while update_lock(&original).is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "cancel releases the installation lock"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         token.store(false, Ordering::Release);
         let mut output = Vec::new();
         copy_download(
@@ -2255,7 +2453,13 @@ mod tests {
 
     #[test]
     fn shutdown_timeout_and_term_remove_only_the_unapplied_backup_link() {
-        for signal in [false, true] {
+        let own = std::process::id();
+        // An older caller passes only the PID.
+        for (signal, old) in [
+            (false, recovery::process_identity(own)),
+            (false, own.to_string()),
+            (true, recovery::process_identity(own)),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let target = dir.path().join("Okilum.AppImage");
             executable(&target, b"original");
@@ -2267,14 +2471,18 @@ mod tests {
             let mut body =
                 script.replace(ready, &format!("{ready}printf ready > \"$stage/ready\"\n"));
             if !signal {
-                assert!(body.contains("test \"$n\" -le 120"));
-                body = body
-                    .replace("-le 120", "-le 2")
-                    .replace("sleep 1", "sleep 0.01");
+                for (limit, short) in [
+                    ("close_limit=120", "close_limit=1"),
+                    ("close_give_up=3600", "close_give_up=3"),
+                ] {
+                    assert!(body.contains(limit));
+                    body = body.replace(limit, short);
+                }
+                body = body.replace("sleep 1", "sleep 0.01");
             }
             let log = File::create(stage.path().join("apply.log")).unwrap();
             let mut child = Command::new("/bin/sh")
-                .args(["-c", &body, "test", &std::process::id().to_string()])
+                .args(["-c", &body, "test", &old])
                 .arg(&target)
                 .arg(stage.path())
                 .args(["unused", "unused"])
@@ -2297,6 +2505,7 @@ mod tests {
             let log = fs::read_to_string(stage.path().join("apply.log")).unwrap();
             if !signal {
                 assert!(log.contains("Shutdown timed out"));
+                assert!(log.contains("nothing was started"));
             }
             assert_eq!(fs::read(&target).unwrap(), b"original");
             assert_eq!(fs::metadata(&target).unwrap().nlink(), 1);
@@ -2544,7 +2753,7 @@ sync() {
         let source = "a".repeat(40);
         match std::env::var(MODE).as_deref() {
             Ok("confirm") => {
-                assert!(confirm_startup("5010", &source).unwrap());
+                assert!(confirm_startup("5010", &source, |_| ()).unwrap());
                 return;
             }
             Ok("produce") => {}
@@ -2668,8 +2877,8 @@ trace_stage shell-start
         let mut body = apply_script().to_string();
         for (before, after) in [
             (
-                "n=0\nwhile kill",
-                "trace_stage shutdown-wait\nn=0\nwhile kill",
+                "n=0\nwhile old_alive",
+                "trace_stage shutdown-wait\nn=0\nwhile old_alive",
             ),
             (
                 "# Revalidate both",
@@ -2696,8 +2905,8 @@ trace_stage shell-start
                 "trace_stage post-rename-message\necho 'Applied;",
             ),
             (
-                "OKILUM_APPIMAGE_UPDATE_RECEIPT=\"$stage\" runtime_exec",
-                "trace_stage child-spawn\nOKILUM_APPIMAGE_UPDATE_RECEIPT=\"$stage\" runtime_exec",
+                "OKILUM_APPIMAGE_UPDATE_RECEIPT=\"$stage\" exec_build_sh",
+                "trace_stage child-spawn\nOKILUM_APPIMAGE_UPDATE_RECEIPT=\"$stage\" exec_build_sh",
             ),
             (
                 "if test -f \"$stage/started\"; then",
@@ -3559,7 +3768,7 @@ trace_stage shell-start
             "tests::confirm_startup_enforces_stage_binding_and_accepts_legacy_unproven_receipt";
         let source = "a".repeat(40);
         if std::env::var_os(MODE).is_some() {
-            match confirm_startup("5010", &source) {
+            match confirm_startup("5010", &source, |_| ()) {
                 Ok(true) => return,
                 Ok(false) => std::process::exit(3),
                 Err(_) => std::process::exit(2),
