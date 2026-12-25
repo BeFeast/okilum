@@ -131,7 +131,8 @@ After relaunching the previous version the helper watches it for 15 seconds,
 without the update lock and without signalling it. A non-zero exit in that time
 shows a dialog with the reason the update stopped; status 0 (the user quit) does
 not, and neither does 124, the quit limit's status for a teardown that hung after
-every save (#4257): that is only logged. If the installed file changed and cannot be verified, it is not started and
+every save (#4257), nor 76: the version could not start, its own window said why and
+the user closed it (`REFUSAL_SHOWN_EXIT`). Those are only logged. If the installed file changed and cannot be verified, it is not started and
 the dialog asks for a new download (#4088). After a refusal the
 active unpacked build runs only if the build record bound to the verified
 AppImage names it; otherwise the AppImage itself runs. That choice is made once,

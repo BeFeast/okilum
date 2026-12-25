@@ -10,7 +10,13 @@ use okilum_shell_kit::{
     brand,
     storage_failure::{self, Reason},
 };
-use std::time::Duration;
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 /// Show each outage of Okilum's own storage once, in the front window, whenever
 /// it begins. It stays until the user closes it. Nothing is polled before that.
@@ -93,7 +99,10 @@ fn refusal(error: &anyhow::Error) -> &'static str {
 
 /// Run a minimal app with only this window, until it is closed. The caller
 /// holds no instance lock, so nothing here may read or write Okilum's state.
-pub fn show(error: &anyhow::Error) {
+/// Returns whether the window was there to be read.
+pub fn show(error: &anyhow::Error) -> bool {
+    let shown = Arc::new(AtomicBool::new(false));
+    let opened = shown.clone();
     let view = Refused {
         message: refusal(error),
         details: format!("{error:#}"),
@@ -107,11 +116,14 @@ pub fn show(error: &anyhow::Error) {
             }
             Theme::sync_system_appearance(None, cx);
             brand::apply_theme(cx);
-            let opened = open(view, cx);
+            let window = open(view, cx);
             cx.spawn(async move |cx| {
-                let opened = opened.await;
-                cx.update(|cx| match opened {
-                    Ok(_) => cx.activate(true),
+                let window = window.await;
+                cx.update(|cx| match window {
+                    Ok(_) => {
+                        opened.store(true, Ordering::SeqCst);
+                        cx.activate(true)
+                    }
                     Err(error) => {
                         diagnostic_error!("Cannot show why Okilum did not start: {error:#}");
                         cx.quit();
@@ -120,6 +132,7 @@ pub fn show(error: &anyhow::Error) {
             })
             .detach();
         });
+    shown.load(Ordering::SeqCst)
 }
 
 fn open(view: Refused, cx: &mut App) -> Task<Result<WindowHandle<Root>>> {

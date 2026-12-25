@@ -1190,7 +1190,11 @@ pub fn run() {
                 if okilum_appimage::is_update_start() {
                     std::process::exit(1);
                 }
-                okilum_shell_platform::startup_failure::show(&error);
+                let _shown = okilum_shell_platform::startup_failure::show(&error);
+                #[cfg(target_os = "linux")]
+                if _shown {
+                    std::process::exit(okilum_appimage::REFUSAL_SHOWN_EXIT);
+                }
                 std::process::exit(1);
             }
         }

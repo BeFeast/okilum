@@ -100,7 +100,7 @@ fn template() -> &'static Path {
                  while [ -n \"${HOLD:-}\" ] && [ ! -e \"$OUT/go\" ]; do /usr/bin/sleep 0.02; done\n\
                  [ -n \"${CONFIRM:-}\" ] || exit 42\n\
                  : > \"$OKILUM_APPIMAGE_UPDATE_RECEIPT/started\"\nfi\n";
-            for (build, rest) in [(OLD, ""), (NEW, confirm)] {
+            for (build, rest) in [(OLD, "[ -z \"${OLD_STATUS:-}\" ] || exit \"$OLD_STATUS\"\n"), (NEW, confirm)] {
                 let runtime = tree(build, &(instance(build) + rest));
                 let tree = root.join(format!("tree-{build}"));
                 script(tree.join("usr/bin/okilum"), runtime.clone());
@@ -1957,4 +1957,34 @@ fn a_receipt_that_cannot_be_written_at_first_does_not_undo_the_update() {
             assert!(!install.state().exists());
         },
     );
+}
+
+/// The restored version cannot start either. If its own window has said why and
+/// the user closed it, a second dialog adds nothing. A crash is still reported,
+/// and so is a refusal whose window did not open.
+#[test]
+fn a_restored_version_that_explained_its_refusal_is_no_failed_restore() {
+    assert!(crate::apply_script()
+        .contains(&format!("\nrefusal_shown={}\n", crate::REFUSAL_SHOWN_EXIT)));
+    for status in [crate::REFUSAL_SHOWN_EXIT, 1, 134] {
+        let install = Install::new(RECORDED);
+        let mut fault = Fault::default();
+        fault.env.extend([
+            ("DISPLAY", ":test".into()),
+            ("OLD_STATUS", status.to_string()),
+        ]);
+        let (stage, _) = install.update(false, &fault);
+        assert_eq!(install.ran(), ["unpacked-123", "unpacked-124"]);
+        assert_eq!(install.installed(), OLD);
+        let notice = fs::read_to_string(install.dir.path().join("notice")).unwrap_or_default();
+        let log = fs::read_to_string(stage.join("apply.log")).unwrap();
+        if status == crate::REFUSAL_SHOWN_EXIT {
+            assert_eq!(notice, "", "a second message");
+            assert!(log.contains("said so in its window (status 76)"), "{log}");
+        } else {
+            let failed =
+                format!("The restored version of Okilum exited during restart (status {status})");
+            assert!(notice.contains(&failed), "{status}: {notice}");
+        }
+    }
 }

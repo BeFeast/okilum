@@ -1270,6 +1270,8 @@ restored_polls=30
 updated_polls=4
 # HANDED_OVER_EXIT
 handed_over=75
+# REFUSAL_SHOWN_EXIT
+refusal_shown=76
 # quit_watchdog::FORCED_EXIT
 forced_exit=124
 # Rounds of about a second for the old process to close: then the update is
@@ -1382,6 +1384,11 @@ check_restart() {
         rc=$child_status
     else
         wait "$1" && rc=0 || rc=$?
+    fi
+    if test "$rc" -eq "$refusal_shown"; then
+        # Its own window has told the user why, and the user closed it.
+        echo "$3 could not start and said so in its window (status $rc)" >&2 || :
+        return 0
     fi
     if test "$rc" -eq "$forced_exit"; then
         # The user quit, and the quit limit ended a teardown that hung after
@@ -1696,6 +1703,11 @@ pub(crate) fn apply_script() -> &'static str {
 /// the instance lock and has taken over its request (#4252). That says nothing
 /// about the update, so APPLY must not take it for a user's quit or a crash.
 pub const HANDED_OVER_EXIT: i32 = 75;
+
+/// The start was refused, a window said why, and the user closed it. Whoever
+/// started this process has nothing to add. A window that did not open, or a
+/// crash while it is open, ends with another status.
+pub const REFUSAL_SHOWN_EXIT: i32 = 76;
 
 /// Whether APPLY started this process as the first start of an update.
 pub fn is_update_start() -> bool {
