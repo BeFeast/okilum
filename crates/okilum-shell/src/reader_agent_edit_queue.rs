@@ -101,7 +101,7 @@ impl Reader {
             .unwrap_or(&pane.note_source)
     }
 
-    fn selection_for_queue(
+    pub(super) fn selection_for_queue(
         &self,
         cx: &App,
     ) -> Result<(std::ops::Range<usize>, String), &'static str> {
@@ -116,6 +116,9 @@ impl Reader {
         }
         if self.pane.editing.is_some() {
             return Err(NO_SELECTION);
+        }
+        if let Some(page) = self.pane.query_navigation.active.borrow().as_ref() {
+            return page.selected_in_note(self.read_source(), cx);
         }
         let content = self.pane.content.read(cx);
         let selected = content.selected_text_as(SelectionFormat::Source);

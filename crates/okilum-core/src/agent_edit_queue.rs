@@ -11,13 +11,18 @@ use crate::agent_source::bytes_revision;
 use crate::agent_write::{
     AgentWriteStore, ByteRangeEdit, ProposalStatus, ProposeEditRequest, ProposeEditResult,
 };
-use crate::render::without_frontmatter;
+use crate::records::origin::{Origin, PageMap};
+use crate::render::{without_frontmatter, EMBED_LANG};
 
 pub const BATCH_SCHEMA: &str = "okilum-agent-edit-batch/v1";
 pub const MAX_ITEMS: usize = 10;
 pub const NO_SELECTION: &str = "Select text to queue an agent edit";
 pub const UNPLACED_SELECTION: &str =
     "This selection has no exact place in the note source. Select it in Edit mode";
+pub const GENERATED_SELECTION: &str =
+    "This selection has text that Okilum added to the page. Select only text of the note";
+pub const EMBEDDED_SELECTION: &str =
+    "This selection has text of another note. Open that note to queue an edit there";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentEditAnchor {
@@ -495,6 +500,18 @@ pub fn locate_read_selection(
     selected: Option<Range<usize>>,
     quote: &str,
 ) -> Option<Range<usize>> {
+    let body = without_frontmatter(source);
+    let offset = source.len() - body.len();
+    locate_in_body(shown, body, selected, quote).map(|at| offset + at.start..offset + at.end)
+}
+
+/// [`locate_read_selection`] in a `body` without properties, or a part of it.
+fn locate_in_body(
+    shown: &str,
+    body: &str,
+    selected: Option<Range<usize>>,
+    quote: &str,
+) -> Option<Range<usize>> {
     let at = match &selected {
         Some(selected) => only(
             occurrences(shown, quote)
@@ -507,18 +524,70 @@ pub fn locate_read_selection(
         None => only_occurrence(shown, quote),
     };
     match at {
-        Some(at) => shown_range_in_source(shown, source, at),
+        Some(at) => shown_range_in_body(shown, body, at),
         // Select all copies the authored text, which `shown` need not contain.
-        None if selected == Some(0..shown.len()) => only_occurrence(source, quote),
+        None if selected == Some(0..shown.len()) => only_occurrence(body, quote),
         None => None,
     }
 }
 
-/// Where the text at `at` in the rendered `shown` is in `source`.
-fn shown_range_in_source(shown: &str, source: &str, at: Range<usize>) -> Option<Range<usize>> {
-    let quote = &shown[at.clone()];
+/// The bytes of the note `source` selected as `quote` on its area or topic
+/// page, or why they cannot be queued. `page` is the Markdown of that page,
+/// `map` says where its blocks come from, `selected` is the range in `page`.
+///
+/// The place is looked for only in the blocks of the note that the selection
+/// touches, so the same text elsewhere, generated or written, is never taken.
+pub fn locate_page_selection(
+    page: &str,
+    map: &PageMap,
+    source: &str,
+    selected: Option<Range<usize>>,
+    quote: &str,
+) -> Result<Range<usize>, &'static str> {
+    // Without a range only a quote that the page has once tells the blocks.
+    let selected = selected
+        .or_else(|| only_occurrence(page, quote))
+        .ok_or(UNPLACED_SELECTION)?;
+    let blocks = map.origins_in(&selected);
+    let mut written = Vec::with_capacity(blocks.len());
+    for (_, origin) in blocks {
+        match origin {
+            Origin::Authored { source } => written.push(source),
+            Origin::Generated { .. } => return Err(GENERATED_SELECTION),
+        }
+    }
+    let embedded = map.block_ranges().any(|block| {
+        let fence = page[block.clone()].trim_start_matches('~');
+        block.start < selected.end
+            && selected.start < block.end
+            && fence.len() < block.len()
+            && fence.split_whitespace().next() == Some(EMBED_LANG)
+    });
+    if embedded {
+        return Err(EMBEDDED_SELECTION);
+    }
+    let in_order = written.windows(2).all(|two| two[0].end <= two[1].start);
+    let (Some((first, _)), Some((last, _)), true) = (blocks.first(), blocks.last(), in_order)
+    else {
+        return Err(UNPLACED_SELECTION);
+    };
+    let shown = first.start..last.end;
     let body = without_frontmatter(source);
-    let body_offset = source.len() - body.len();
+    let from = written[0].start;
+    let written = body
+        .get(from..written[written.len() - 1].end)
+        .ok_or(UNPLACED_SELECTION)?;
+    let within = |at: usize| at.clamp(shown.start, shown.end) - shown.start;
+    let selected = within(selected.start)..within(selected.end);
+    let at = locate_in_body(&page[shown.clone()], written, Some(selected), quote)
+        .ok_or(UNPLACED_SELECTION)?;
+    let offset = source.len() - body.len() + from;
+    Ok(offset + at.start..offset + at.end)
+}
+
+/// Where the text at `at` in the rendered `shown` is in `body`.
+fn shown_range_in_body(shown: &str, body: &str, at: Range<usize>) -> Option<Range<usize>> {
+    let quote = &shown[at.clone()];
     // Text before the first rewrite, or after the last one, keeps its distance
     // from that end of the note.
     let same = |(a, b): &(u8, u8)| a == b;
@@ -549,7 +618,7 @@ fn shown_range_in_source(shown: &str, source: &str, at: Range<usize>) -> Option<
             found.start
         }
     };
-    Some(body_offset + start..body_offset + start + quote.len())
+    Some(start..start + quote.len())
 }
 
 fn same_line_context(a: &str, at_a: &Range<usize>, b: &str, at_b: &Range<usize>) -> bool {
@@ -967,6 +1036,83 @@ mod tests {
         let source = format!("---\na: 1\n---\n{body}");
         let range = locate_read_selection(shown, &source, Some(0..shown.len()), body).unwrap();
         assert_eq!(&source[range], body);
+    }
+
+    /// Markdown of a page, its map, and the note body it is made of: `None`
+    /// marks a generated block, `Some` the text that the note has for it.
+    fn page_of(blocks: &[(&str, Option<&str>)]) -> (String, PageMap, String) {
+        use crate::records::origin::{Part, Section};
+        let (mut page, mut body, mut origins) = (String::new(), String::new(), Vec::new());
+        for (index, (shown, written)) in blocks.iter().enumerate() {
+            let origin = match written {
+                Some(written) => {
+                    body.push_str(written);
+                    Origin::Authored {
+                        source: body.len() - written.len()..body.len(),
+                    }
+                }
+                None => Origin::Generated {
+                    section: Section::AllNotes,
+                    part: Part::Block(index),
+                },
+            };
+            page.push_str(shown);
+            origins.push((page.len() - shown.len()..page.len(), origin));
+            page.push_str("\n\n");
+            body.push_str(if written.is_some() { "\n\n" } else { "" });
+        }
+        let map = PageMap::new(&page, origins);
+        (page, map, body)
+    }
+
+    #[test]
+    fn a_page_selection_is_placed_in_its_own_block_of_the_note() {
+        let (page, map, body) = page_of(&[
+            ("red", None),
+            ("one red", Some("one red")),
+            ("see [A](okilum://A)", Some("see [[A]]")),
+            ("---", Some("---")),
+            ("red and red", Some("red and red")),
+            ("~~~~embed A\nred\n~~~~", Some("![[A]]")),
+            ("red", None),
+        ]);
+        let source = format!("---\ntag: red\n---\n{body}");
+        let select = |nth: usize| {
+            let at = occurrences(&page, "red").nth(nth);
+            locate_page_selection(&page, &map, &source, at, "red")
+        };
+        let red = |nth: usize| occurrences(&source, "red").nth(nth).ok_or("");
+        assert_eq!(select(0), Err(GENERATED_SELECTION));
+        assert_eq!(select(1), red(1));
+        assert_eq!(select(2), red(2));
+        assert_eq!(select(3), red(3));
+        assert_eq!(select(4), Err(EMBEDDED_SELECTION));
+        assert_eq!(select(5), Err(GENERATED_SELECTION));
+        let all = Some(0..page.len());
+        let all = locate_page_selection(&page, &map, &source, all, &body);
+        assert_eq!(all, Err(GENERATED_SELECTION));
+        // Without a range only a quote that is there once has a place.
+        let quote = |quote| locate_page_selection(&page, &map, &source, None, quote);
+        assert_eq!(quote("red"), Err(UNPLACED_SELECTION));
+        assert_eq!(
+            quote("one"),
+            Ok(source.find("one").map(|at| at..at + 3).unwrap())
+        );
+    }
+
+    #[test]
+    fn a_page_in_another_order_than_the_note_has_no_place_across_blocks() {
+        let page = "b\n\na\n";
+        let at = |range: Range<usize>, source| (range, Origin::Authored { source });
+        let map = PageMap::new(page, vec![at(0..1, 3..4), at(3..4, 0..1)]);
+        let locate = |range, quote| locate_page_selection(page, &map, "a\n\nb\n", range, quote);
+        assert_eq!(locate(Some(0..4), "b\n\na"), Err(UNPLACED_SELECTION));
+        assert_eq!(locate(Some(0..1), "b"), Ok(3..4));
+        // The note changed under the page.
+        assert_eq!(
+            locate_page_selection(page, &map, "a", Some(0..1), "b"),
+            Err(UNPLACED_SELECTION)
+        );
     }
 
     #[test]

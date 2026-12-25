@@ -59,6 +59,13 @@ impl ReaderView<'_> {
     pub fn written_note(&self) -> gpui::Entity<gpui_component::text::TextViewState> {
         self.reader.pane.content.clone()
     }
+    pub fn agent_queue(&self) -> &okilum_core::agent_edit_queue::DocumentQueue {
+        &self.reader.pane.agent_edit_queue
+    }
+    /// What Agent: Queue edit takes now, or the reason that it shows.
+    pub fn queue_selection(&self) -> Result<(std::ops::Range<usize>, String), &'static str> {
+        self.reader.selection_for_queue(self.cx)
+    }
     pub fn note_stands_in(&self) -> bool {
         self.reader.pane.query_navigation.note_shown()
     }
