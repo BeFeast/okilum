@@ -220,6 +220,7 @@ if [[ ${OKILUM_POOL_BENCHMARK:-} == 1 ]]; then
     fi
 elif has desktop; then
     pool_phase "Verify additive vault regression controls" python3 scripts/ci/at-vault-regression-control.py
+    pool_phase "Verify sidebar keyboard controls" python3 scripts/ci/sidebar-keyboard-check.py
 fi
 if [[ -n ${OKILUM_PUBLICATION_BASELINE:-} ]] && has desktop; then
     pool_phase "Compare editor publication with pinned main on this host" bash -c '

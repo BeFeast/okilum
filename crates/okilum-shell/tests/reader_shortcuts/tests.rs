@@ -209,14 +209,20 @@ fn listed_actions_are_bound_and_unique(cx: &mut TestAppContext) {
     }
 }
 
+/// Keys that type nothing with AltGr on any layout. Only these are exempt from
+/// the Windows Ctrl+Alt rule (2026-12-25, #4357): a key missing here, named
+/// or not, stays refused.
+const ARROWS: [&str; 4] = ["left", "right", "up", "down"];
+
 /// The chord a default may not use, spelled out, or `None` when it is
-/// allowed. On Windows (Oleg, 2026-11-14) Ctrl+Alt is AltGr, which types
-/// characters with any key and with or without Shift, and Alt+Shift
-/// switches the input language. Elsewhere only Ctrl+Alt+letter is refused
-/// (#2813). `windows` is a parameter so both rules are tested on every OS.
+/// allowed. On Windows Ctrl+Alt is AltGr, which types characters with
+/// letters, digits, punctuation and Space, with or without Shift; the arrows
+/// type none and are allowed by name. Alt+Shift switches the input language
+/// there. Elsewhere only Ctrl+Alt+letter is refused (#2813). `windows` is a
+/// parameter so both rules are tested on every OS.
 fn altgr_conflict(windows: bool, m: &gpui::Modifiers, key: &str) -> Option<String> {
     if windows {
-        let ctrl_alt = m.control && m.alt;
+        let ctrl_alt = m.control && m.alt && !ARROWS.contains(&key);
         let alt_shift = m.alt && m.shift && !m.control && !m.platform;
         return (ctrl_alt || alt_shift).then(|| {
             let parts = [
@@ -252,8 +258,12 @@ fn altgr2813_windows_rule_refuses_every_altgr_and_language_switch_chord() {
         "ctrl-alt-\\",
         "ctrl-alt-shift-k",
         "ctrl-alt-shift-0",
+        "ctrl-alt-space",
+        // Not an arrow: no general exception for keys with a name.
+        "ctrl-alt-enter",
         "alt-shift-f",
         "alt-shift-1",
+        "alt-shift-left",
     ] {
         assert!(refused(true, chord), "Windows must refuse {chord}");
     }
@@ -268,6 +278,9 @@ fn altgr2813_windows_rule_refuses_every_altgr_and_language_switch_chord() {
         "ctrl-shift-enter",
         "ctrl-shift-\\",
         "ctrl-\\",
+        // The pane focus defaults (#3519).
+        "ctrl-alt-left",
+        "ctrl-alt-right",
         "alt-1",
         "shift-f10",
     ] {
@@ -291,8 +304,8 @@ fn altgr2813_no_default_uses_ctrl_alt_letter(cx: &mut TestAppContext) {
     // AltGr arrives as Ctrl+Alt on Windows layouts that type characters
     // with it (with or without Shift, on letters, digits and punctuation),
     // and Alt+Shift switches the input language there. So on Windows no
-    // default may contain Ctrl+Alt, nor be Alt+Shift+key (Oleg,
-    // 2026-11-14). macOS (⌥⌘) and Linux keep these six Ctrl+Alt+letter
+    // default may be Ctrl+Alt with a key other than an arrow, nor
+    // Alt+Shift+key. macOS (⌥⌘) and Linux keep these six Ctrl+Alt+letter
     // chords, which predate the toolbar series (#2813 asks for no *new* ones).
     const EXISTING: [&str; 6] = [
         "reader_read_menu::CopyWithFormatting ctrl-alt-c",

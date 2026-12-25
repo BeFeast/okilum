@@ -77,6 +77,8 @@ pub mod platform;
 pub mod reader_cache;
 pub mod reader_capture;
 pub mod reader_confirm;
+// The source edit to painted frame timings in the diagnostic log.
+pub mod reader_editor_latency;
 pub mod reader_feedback;
 #[cfg(any(target_os = "macos", test, feature = "test-support"))]
 pub mod reader_icloud;

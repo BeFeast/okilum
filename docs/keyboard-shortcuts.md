@@ -248,9 +248,12 @@ Reset table sort, Open in DuckDB, Load more rows and Go to table error. Copy
 selected table cells keeps Ctrl+C (Cmd+C on Mac) inside the grid. YAML, TOML and
 XML use the same Alt+1…4 / Control+1…4 view keys and Tree keys (#2813). No new
 default uses Ctrl+Alt+letter, which AltGr layouts produce for printable keys.
-On Windows no default contains Ctrl+Alt (AltGr there, which types characters
-with or without Shift) or is Alt+Shift+key (the input-language switch). Those
-defaults use Ctrl+Shift there:
+On Windows no default is Ctrl+Alt with a key that can type a character
+(letters, digits, punctuation, Space): Ctrl+Alt is AltGr there, with or without
+Shift. The arrow keys type nothing with AltGr, so Ctrl+Alt+Left/Right (Focus
+left/right pane) stay. No Windows default is Alt+Shift+key either (the
+input-language switch). The defaults that would break these rules use
+Ctrl+Shift there:
 
 | Action | macOS | Linux | Windows |
 |---|---|---|---|

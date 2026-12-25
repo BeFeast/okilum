@@ -163,6 +163,14 @@ pub(super) fn entry() -> bool {
                     if p.structure.folded(paths) {p.structure.toggle(paths,p.document.as_ref().unwrap());}
                     cx.notify();
                 });
+                // The Find query, its counter and any row it revealed are painted
+                // here, not in the first scroll sample: a slow debug window may
+                // not have drawn since the search ended (#4357).
+                let warm_up=platform::text_diagnostics::Probe::start();
+                let frame=window.update(cx,|_,w,cx|{w.refresh();w.draw(cx).clear(cx);drawn(w)}).unwrap();
+                submit_frame(frame,cx).await;
+                diagnostic_println!("CODE2810_WARM_UP marks={marked} glyph_bitmaps={}",warm_up.report()["work"]["glyph_bitmap"]["calls"]);
+                drop(warm_up);
                 let mut scroll_rasterizations=0;
                 for sample in 0..48 {
                     cx.background_executor().timer(Duration::from_millis(20)).await;
