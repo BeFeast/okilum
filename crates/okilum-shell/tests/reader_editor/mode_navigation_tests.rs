@@ -825,6 +825,7 @@ fn issue4359_unchanged_reread_in_a_typing_pause_does_not_notify_reader(cx: &mut 
     let notifies = Rc::new(std::cell::Cell::new(0usize));
     let counter = notifies.clone();
     let _watch = reader.observe(visual, move || counter.set(counter.get() + 1));
+    let rereads = harness::unchanged_rereads();
     input.update_in(visual, |input, window, cx| {
         // In the paragraph: an edited heading changes the outline.
         input.replace_text_in_range(Some(11..11), "x", window, cx);
@@ -836,6 +837,11 @@ fn issue4359_unchanged_reread_in_a_typing_pause_does_not_notify_reader(cx: &mut 
         visual.run_until_parked();
         visual.update(|window, cx| window.draw(cx).clear(cx));
     }
+    assert_eq!(
+        harness::unchanged_rereads() - rereads,
+        1,
+        "the reread must have finished before its notifications are counted"
+    );
     assert_eq!(
         notifies.get(),
         0,

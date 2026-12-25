@@ -42,7 +42,7 @@ struct Watch {
     last: Option<std::time::Instant>,
 }
 impl Watch {
-    fn new(selection: Selection, now: std::time::Instant) -> anyhow::Result<Self> {
+    fn new(selection: Selection, clock: &BackgroundExecutor) -> anyhow::Result<Self> {
         use notify::Watcher;
         let path = Path::new(&selection.rel);
         anyhow::ensure!(
@@ -67,7 +67,9 @@ impl Watch {
                 }
             })?;
         watcher.watch(parent, notify::RecursiveMode::NonRecursive)?;
-        // Registration precedes the first reread, closing the selection/watch gap.
+        // Registration precedes the quiet window and the first reread, closing
+        // the selection/watch gap.
+        let now = clock.now();
         Ok(Self {
             selection,
             _watcher: watcher,
@@ -152,13 +154,13 @@ impl Reader {
                 #[cfg(target_os = "linux")]
                 let (root, rel) = (selection.root.clone(), selection.rel.clone());
                 // The executor's clock, so tests control when a reread is due.
-                let now = cx.background_executor().now();
+                let clock = cx.background_executor().clone();
                 let (next, changed, error, conflicts) = cx
                     .background_executor()
                     .spawn(async move {
                         let mut error = None;
                         if watch.as_ref().is_none_or(|w| w.selection != target) {
-                            watch = match Watch::new(target, now) {
+                            watch = match Watch::new(target, &clock) {
                                 Ok(watch) => Some(watch),
                                 Err(cause) => {
                                     error = Some(format!(
@@ -168,7 +170,7 @@ impl Reader {
                                 }
                             };
                         }
-                        let changed = watch.as_mut().is_some_and(|w| w.changed(now));
+                        let changed = watch.as_mut().is_some_and(|w| w.changed(clock.now()));
                         #[cfg(target_os = "linux")]
                         let conflicts = changed
                             .then(|| reader_sync_conflicts::NoteConflicts::inspect(root, rel));

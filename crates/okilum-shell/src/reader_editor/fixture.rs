@@ -70,6 +70,11 @@ pub fn live_prepares() -> usize {
     LIVE_PREPARES.with(|n| n.get())
 }
 
+/// Finished rereads of an open note on this thread that changed nothing.
+pub fn unchanged_rereads() -> usize {
+    UNCHANGED_REREADS.with(|n| n.get())
+}
+
 /// The next autosave fails to copy its text and so never starts.
 pub fn fail_next_autosave_copy() {
     FAIL_AUTOSAVE_COPY.with(|fail| fail.set(true));
