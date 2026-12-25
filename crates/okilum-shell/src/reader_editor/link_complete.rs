@@ -104,28 +104,28 @@ pub(super) struct State {
 #[cfg(any(test, feature = "reader-test-support"))]
 thread_local! {
     static REFRESH_TIMES: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
+    // Once per thread: on Windows the clock calibrates with a 100 ms spin,
+    // which every drawn frame of a test paid (#4357).
+    static REFRESH_CLOCK: okilum_shell_platform::running_clock::RunningClock =
+        okilum_shell_platform::running_clock::RunningClock::thread();
 }
 #[cfg(any(test, feature = "reader-test-support"))]
 struct RefreshTiming {
-    clock: okilum_shell_platform::running_clock::RunningClock,
     start_ms: f64,
 }
 #[cfg(any(test, feature = "reader-test-support"))]
 impl RefreshTiming {
     fn start() -> Self {
-        let clock = okilum_shell_platform::running_clock::RunningClock::thread();
-        let start_ms = clock.now_ms();
-        Self { clock, start_ms }
+        Self {
+            start_ms: REFRESH_CLOCK.with(|clock| clock.now_ms()),
+        }
     }
 }
 #[cfg(any(test, feature = "reader-test-support"))]
 impl Drop for RefreshTiming {
     fn drop(&mut self) {
-        REFRESH_TIMES.with(|samples| {
-            samples
-                .borrow_mut()
-                .push(self.clock.now_ms() - self.start_ms)
-        });
+        let elapsed = REFRESH_CLOCK.with(|clock| clock.now_ms()) - self.start_ms;
+        REFRESH_TIMES.with(|samples| samples.borrow_mut().push(elapsed));
     }
 }
 
