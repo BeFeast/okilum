@@ -501,6 +501,89 @@ mod tests {
                 }))
     }
 
+    /// The first difference a reader could see, or `None`. CoreText may give a
+    /// space another glyph (`space.1` for `space` in Cascadia Code) when it
+    /// shapes a piece of a line instead of the whole line (#4357). That passes
+    /// only for a space, in the same place, when the shaper reports both glyphs
+    /// empty and equally wide; everything else stays exact.
+    fn visible_difference(
+        text: &str,
+        a: &LineLayout,
+        b: &LineLayout,
+        shaper: &dyn PlatformTextSystem,
+    ) -> Option<String> {
+        if same_native_geometry(a, b) {
+            return None;
+        }
+        let glyphs = |layout: &LineLayout| -> Vec<(FontId, ShapedGlyph)> {
+            let runs = layout.runs.iter();
+            runs.flat_map(|run| run.glyphs.iter().map(move |glyph| (run.font_id, *glyph)))
+                .collect()
+        };
+        let blank = |font: FontId, glyph: GlyphId| {
+            let size = shaper.typographic_bounds(font, glyph).unwrap().size;
+            size.width == 0. && size.height == 0.
+        };
+        let (left, mut right) = (glyphs(a), glyphs(b));
+        for ((font, x), (other, y)) in left.iter().zip(&mut right) {
+            if x.id != y.id
+                && font == other
+                && text.as_bytes()[x.index] == b' '
+                && blank(*font, x.id)
+                && blank(*font, y.id)
+                && shaper.advance(*font, x.id).unwrap() == shaper.advance(*font, y.id).unwrap()
+            {
+                y.id = x.id;
+            }
+        }
+        let key =
+            |(font, g): &(FontId, ShapedGlyph)| (*font, g.id, g.index, g.position, g.is_emoji);
+        let at = left.iter().zip(&right).position(|(x, y)| key(x) != key(y));
+        let same_line = (a.font_size, a.width, a.ascent, a.descent, a.len, left.len())
+            == (
+                b.font_size,
+                b.width,
+                b.ascent,
+                b.descent,
+                b.len,
+                right.len(),
+            );
+        (at.is_some() || !same_line).then(|| match at {
+            Some(at) => format!("glyph {at}: {:?} != {:?}", key(&left[at]), key(&right[at])),
+            None => "line metrics differ".into(),
+        })
+    }
+
+    #[test]
+    fn edit4357_only_an_empty_space_glyph_may_differ() {
+        let shaper = platform_shaper();
+        let mono = shaper.font_id(&gpui::font("Cascadia Code")).unwrap();
+        let text = "a b";
+        let line = shaper.layout_line(
+            text,
+            px(16.),
+            &[FontRun {
+                len: text.len(),
+                font_id: mono,
+            }],
+        );
+        let with = |at: usize, id: Option<GlyphId>, shift: f32| {
+            let mut changed = copy_layout(&line);
+            let mut glyphs = std::mem::take(&mut changed.runs[0].glyphs).into_vec();
+            glyphs[at].id = id.unwrap_or(glyphs[at].id);
+            glyphs[at].position.x += px(shift);
+            changed.runs[0].glyphs = gpui::ShapedGlyphs::from_vec(glyphs);
+            visible_difference(text, &line, &changed, shaper.as_ref())
+        };
+        let visible = shaper.glyph_for_char(mono, 'c').unwrap();
+        assert_eq!(with(0, None, 0.), None, "positive control: the same line");
+        assert!(with(2, Some(visible), 0.).is_some(), "another letter");
+        assert!(with(1, Some(visible), 0.).is_some(), "ink in a space");
+        assert!(with(1, None, 1.).is_some(), "a moved space");
+        let space = shaper.glyph_for_char(mono, ' ').unwrap();
+        assert!(with(2, Some(space), 0.).is_some(), "a letter gone blank");
+    }
+
     fn native_geometry_batches() -> (LineLayout, LineLayout) {
         let glyphs = (0..14)
             .map(|i| ShapedGlyph {
@@ -920,10 +1003,18 @@ mod tests {
                 text.insert(at, 'x');
                 let actual = cache.layout_line(&text, px(16.), &runs(&text));
                 let direct = shaper.layout_line(&text, px(16.), &runs(&text));
-                assert!(
-                    same_native_geometry(&actual, &direct),
-                    "all native coordinates, widths, glyphs and indices must match exactly"
-                );
+                if cfg!(target_os = "macos") {
+                    let seen = visible_difference(&text, &actual, &direct, shaper.as_ref());
+                    assert_eq!(
+                        seen, None,
+                        "native coordinates and visible glyphs must match"
+                    );
+                } else {
+                    assert!(
+                        same_native_geometry(&actual, &direct),
+                        "all native coordinates, widths, glyphs and indices must match exactly"
+                    );
+                }
                 if cfg!(target_os = "linux") && bounded_context {
                     assert_eq!(
                         cache.full_large_shapes.load(Ordering::Relaxed),
