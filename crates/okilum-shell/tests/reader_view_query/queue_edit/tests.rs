@@ -201,3 +201,63 @@ fn generated_text_and_text_of_other_notes_are_refused(cx: &mut TestAppContext) {
         assert!(reader.agent_queue().items.is_empty());
     });
 }
+
+/// Escape in the open prompt closes it and queues nothing (#4339).
+fn escape_closes_the_prompt(reader: &OpenReader, visual: &mut VisualTestContext) {
+    visual.simulate_input("Shorter");
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(visual.debug_bounds("agent-edit-queue-prompt").is_none());
+    reader.read_with(visual, |reader, _| {
+        assert!(reader.agent_queue().items.is_empty());
+    });
+}
+
+#[gpui::test]
+fn issue4339_escape_closes_the_prompt_in_read_mode(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    let (reader, visual) = open(temp.path(), cx);
+    drag(&reader, ("them", 0), ("them", 0), visual);
+    assert!(asks_for_instruction(&reader, visual));
+    escape_closes_the_prompt(&reader, visual);
+    // The page has the focus and keeps its selection.
+    let page = reader.read_with(visual, |reader, _| reader.topic_page().unwrap());
+    visual.update(|window, cx| {
+        assert!(page.read(cx).focus_handle().is_focused(window));
+    });
+    assert_eq!(queued(&reader, visual), Ok((nth("them", 0), "them".into())));
+}
+
+#[gpui::test]
+fn issue4339_escape_closes_the_prompt_in_edit_mode(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    let (reader, visual) = open(temp.path(), cx);
+    reader.update_visual(visual, |reader| reader.toggle_source());
+    let mut input = None;
+    for _ in 0..200 {
+        visual.executor().advance_clock(Duration::from_millis(60));
+        visual.run_until_parked();
+        input = reader.read_with(visual, |reader, _| reader.editing_input());
+        if input.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let input = input.expect("the note is edited");
+    let start = nth("them", 0);
+    visual.update(|window, cx| {
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.set_selected_range(start..start + "them".len(), cx);
+        });
+    });
+    assert!(asks_for_instruction(&reader, visual));
+    escape_closes_the_prompt(&reader, visual);
+    // Still in Edit mode, and typing replaces the selection in the note.
+    assert!(reader.read_with(visual, |reader, _| reader.editing_input().is_some()));
+    visual.simulate_input("us");
+    visual.run_until_parked();
+    let text = visual.update(|_, cx| input.read(cx).value().to_string());
+    assert_eq!(text, NOTE.replacen("Between them", "Between us", 1));
+}

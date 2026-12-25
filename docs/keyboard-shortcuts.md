@@ -100,7 +100,8 @@ project's terminal (docs/project-terminal.md).
 Windows adds the selected text to the note's agent edit queue (docs/agents.md),
 in Read mode and in the editor. Ctrl+Shift+A is Open in default code editor
 there. The action is `reader_agent_edit_queue::QueueAgentEdit` and can be
-rebound here; the palette («Agent: Queue edit…») shows the live key.
+rebound here; the palette («Agent: Queue edit…») shows the live key. Escape
+closes the prompt, queues nothing and returns the focus to the note (#4339).
 
 ## New scratch draft
 

@@ -708,6 +708,11 @@ impl Reader {
             }
             return;
         }
+        #[cfg(any(unix, windows))]
+        if self.queue_prompt_open() {
+            self.cancel_queue_prompt(window, cx);
+            return;
+        }
         #[cfg(unix)]
         if self.dismiss_trash_toast(window, cx) {
             return;

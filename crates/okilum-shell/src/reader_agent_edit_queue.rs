@@ -221,13 +221,25 @@ impl Reader {
         cx.notify();
     }
 
-    pub(super) fn cancel_queue_prompt(&mut self, cx: &mut Context<Self>) {
+    /// Closes the prompt and queues nothing. The focus leaves the field that is
+    /// no longer drawn for the note, unless it is already elsewhere (#4339).
+    pub(super) fn cancel_queue_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.agent_queue_prompt.open {
+            let input = self.agent_queue_prompt.input.as_ref();
+            if window.focused(cx).is_none()
+                || input.is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window))
+            {
+                self.focus_document(window, cx);
+            }
             self.agent_queue_prompt.open = false;
             self.agent_queue_prompt.pending.clear();
             self.agent_queue_prompt.error = None;
             cx.notify();
         }
+    }
+
+    pub(super) fn queue_prompt_open(&self) -> bool {
+        self.agent_queue_prompt.open
     }
 
     pub(super) fn submit_queue_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -250,7 +262,7 @@ impl Reader {
         match self.pane.agent_edit_queue.adopt(pending, &instruction) {
             Ok(()) => {
                 self.pane.agent_edit_queue_open = true;
-                self.cancel_queue_prompt(cx);
+                self.cancel_queue_prompt(window, cx);
                 reader_toast::transient("Queued for agent", window, cx);
             }
             Err(QueueAddError::CapReached) => {
@@ -261,7 +273,7 @@ impl Reader {
                 cx.notify();
             }
             Err(QueueAddError::EmptySelection) => {
-                self.cancel_queue_prompt(cx);
+                self.cancel_queue_prompt(window, cx);
             }
             Err(QueueAddError::InvalidRange) => {
                 self.agent_queue_prompt.error = Some("Invalid selection range".into());
@@ -484,8 +496,8 @@ impl Reader {
                                 .small()
                                 .ghost()
                                 .label("Cancel")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.cancel_queue_prompt(cx);
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.cancel_queue_prompt(window, cx);
                                 })),
                         ),
                 )
