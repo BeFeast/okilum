@@ -28,6 +28,13 @@ impl<'a> ReaderView<'a> {
             message: h.message.as_deref(),
         }
     }
+    /// A link card is shown or waits for its hover delay.
+    pub fn link_card_active(&self) -> bool {
+        self.reader.pane.link_card.is_active()
+    }
+    pub fn note_find_open(&self) -> bool {
+        self.reader.pane.find_open
+    }
     pub fn prepared_links(&self) -> &'a prepared_links::States {
         &self.reader.pane.prepared_links
     }

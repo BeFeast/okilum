@@ -428,7 +428,7 @@ Workers validate the exact committed HEAD with
 `H=github scripts/agent/gh-check.sh`, wait for green, then squash-merge through
 Forgejo. The larger additive envelopes here apply to nightly runs, manual dispatches
 and source-pinned certification. Newer #2583 also removes heavy main push runs,
-gives certification dispatches unique concurrency groups so they always report,
+gives each certified source its own concurrency group so it always reports,
 and lets ordinary manual retries supersede only other ordinary manual runs on
 the same ref. Its feedback-ci and worker-owned GitHub gate are retained. No PR
 or push workloads are restored. The Sync owner closed #2576 as superseded by

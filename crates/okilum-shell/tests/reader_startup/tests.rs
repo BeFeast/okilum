@@ -1171,7 +1171,11 @@ fn issue4240_a_failed_first_read_does_not_lose_the_saved_windows(cx: &mut TestAp
     std::fs::rename(&list, &kept).unwrap();
     std::fs::create_dir(&list).unwrap();
     issue4240_start(&state, cx);
-    assert_eq!(issue4240_shown(cx), [two.clone()], "only the last vault");
+    assert_eq!(
+        issue4240_shown(cx),
+        std::slice::from_ref(&two),
+        "only the last vault"
+    );
     let notices = issue4240_notices(cx);
     assert!(list.is_dir());
 
@@ -1524,7 +1528,11 @@ fn issue4240_first_opening(ending: Issue4240Opening, cx: &mut TestAppContext) {
     std::fs::remove_file(&list).unwrap();
     std::fs::create_dir(&list).unwrap();
     issue4240_start(&state, cx);
-    assert_eq!(issue4240_shown(cx), [two.clone()], "control: the fallback");
+    assert_eq!(
+        issue4240_shown(cx),
+        std::slice::from_ref(&two),
+        "control: the fallback"
+    );
     let request = |note: &str, hold, cx: &mut TestAppContext| {
         let opts = open::Opts {
             vault: Some(one.clone()),

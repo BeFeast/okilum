@@ -472,9 +472,9 @@ impl Render for Column {
     }
 }
 
-struct InColumn<'a> {
+pub(super) struct InColumn<'a> {
     column: Entity<Column>,
-    visual: &'a mut VisualTestContext,
+    pub visual: &'a mut VisualTestContext,
     text: String,
 }
 
@@ -482,7 +482,7 @@ const WIDE: f32 = 900.;
 const LINES_IN_COLUMN: usize = 120;
 
 /// 120 paragraphs that wrap, more in a narrower column, drawn at [`WIDE`].
-fn in_column(cx: &mut TestAppContext) -> InColumn<'_> {
+pub(super) fn in_column(cx: &mut TestAppContext) -> InColumn<'_> {
     cx.update(harness::test_init);
     let words = "words that wrap in a column of any width, more in a narrow one, ".repeat(4);
     let text: String = (0..LINES_IN_COLUMN)
@@ -519,14 +519,14 @@ impl InColumn<'_> {
             window.draw(cx).clear(cx);
         });
     }
-    fn settle(&mut self) {
+    pub fn settle(&mut self) {
         for _ in 0..3 {
             self.visual
                 .update(|window, cx| window.simulate_next_frame(cx));
             self.draw();
         }
     }
-    fn host<R>(
+    pub fn host<R>(
         &mut self,
         f: impl FnOnce(&mut LivePreviewHost, &mut Context<LivePreviewHost>) -> R,
     ) -> R {
@@ -535,10 +535,10 @@ impl InColumn<'_> {
             .read_with(self.visual, |column, _| column.host.clone());
         host.update(self.visual, f)
     }
-    fn bounds(&mut self, at: usize) -> Option<Bounds<Pixels>> {
+    pub fn bounds(&mut self, at: usize) -> Option<Bounds<Pixels>> {
         self.host(|host, _| host.range_to_bounds(&(at..at)))
     }
-    fn start_of(&self, line: usize) -> usize {
+    pub fn start_of(&self, line: usize) -> usize {
         self.text.match_indices('\n').nth(line - 1).unwrap().0 + 1
     }
     fn view(&mut self) -> Vec<(usize, Bounds<Pixels>)> {
@@ -589,6 +589,32 @@ fn the_first_frame_of_a_new_width_draws_every_row_at_its_height(cx: &mut TestApp
         assert_eq!(first, note.view(), "{width}");
     }
     assert_eq!(wide, note.view());
+}
+
+/// The host lays the flow out twice in the first frame of a new width; a
+/// press in that very frame still reaches the rows it painted (#4260).
+#[gpui::test]
+fn the_first_frame_of_a_new_width_takes_a_press(cx: &mut TestAppContext) {
+    let mut note = in_column(cx);
+    let input = note.host(|host, _| host.input().clone());
+    for width in [300., WIDE] {
+        // Before the frame: a caret move after it would draw another one.
+        input.update(note.visual, |input, cx| input.set_selected_range(0..0, cx));
+        note.settle();
+        note.column
+            .update(note.visual, |column, _| column.width = px(width));
+        note.draw();
+        let view = note.view();
+        let (at, bounds) = view[view.len() / 2];
+        assert!(at > 0);
+        let press = point(bounds.left() + px(1.), bounds.center().y);
+        note.visual.simulate_click(press, Modifiers::default());
+        let caret = input.read_with(note.visual, |input, _| input.selected_range());
+        assert!(
+            caret.is_empty() && caret.start.abs_diff(at) <= 1,
+            "{width}: a press at {at} put the caret at {caret:?}"
+        );
+    }
 }
 
 /// A side panel opened and closed twice: the paragraph at the top of the

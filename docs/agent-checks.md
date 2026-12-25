@@ -4,15 +4,41 @@
 
 `pre-merge` runs on GitHub-hosted `ubuntu-24.04` (#3218). `hosted-pre-merge.py`
 executes the existing `pool-pre-merge.sh` phase script directly on that runner;
-it never dispatches a build-slot job. The workflow/job names, exact SHA binding,
-every phase command and the 1800-second execution ceiling are retained. The
-wrapper refuses execution outside a GitHub-hosted runner. Only a complete
-phase receipt and matching final exit produce a verdict; missing/truncated
-receipts, timeout or cancellation are infrastructure (helper exit 75). The
-unchanged per-phase reporters and `Verify every pre-merge phase passed` reject
-failed/skipped phases; no skipped Rust/Python check can be hidden by a completed
-wrapper. The execution receipt names `github-hosted` and the exact SHA; it is
-not a build-slot/OOM receipt. Branch runs restore main's cache and save none.
+it never dispatches a build-slot job. The exact SHA binding, every phase command
+and the 1800-second execution ceiling are retained. The wrapper refuses
+execution outside a GitHub-hosted runner. Only a complete phase receipt and
+matching final exit produce a verdict; missing/truncated receipts, timeout or
+cancellation are infrastructure (helper exit 75).
+
+The phases run as three parallel `pre-merge-part` jobs (`OKILUM_PRE_MERGE_PART`):
+
+| Part | Phases |
+|---|---|
+| `checks` | vendor regeneration control, formatting, helper controls, Python suites, Sync Help and brand, line budget |
+| `lint` | workspace clippy, feature combinations that check test targets |
+| `release` | release binaries, feature combinations that check binaries only |
+
+Each part verifies its own toolchain, vendor tree and locked dependencies. The
+job `pre-merge` stays the only required result: it starts even when a part
+failed or the run was cancelled, collects the three receipts from the job outputs,
+passes only when the parts' job result is also `success`, and runs the same
+named reporters and `Verify every pre-merge phase passed` as before.
+`hosted-pre-merge.py` lists the phases each part must record; a missing part,
+phase or a receipt of another commit gives no verdict.
+
+`pre-merge-cache.yml` runs on every push to `main` and saves one dependency
+cache for `lint` and one for `release` when the toolchain, lock, dependency or
+feature tables, vendor inputs, phase scripts or native environment (runner image,
+C compiler, installed package versions, build settings) changed
+(`pre-merge-cache-key.py`); otherwise it exits after a lookup. The entry holds
+compiled registry and vendored crates and `vendor/` itself (Cargo compares its
+file times), never a workspace crate (`prune-workspace-artifacts.py`), so a PR
+always compiles all of Okilum's own code. Only an exact key is restored; any
+other dependency set builds cold. Over the 100 merges before 24.12 that key would
+have hit for an estimated 81 to 83 PR heads with a weekly runner image change. Branch runs save none. Remaining trust: an entry is not
+signed, so a part trusts whatever a workflow run on `main` or on the same
+`agent-checks-fast/**` ref saved under that key, and only our own sessions can
+push to those refs.
 
 The full verdict stays on the hosted Ubuntu `linux` job (`ubuntu-24.04`, the
 job as it was before #3186) until a pool run is green in ≤ 20 minutes
@@ -152,10 +178,11 @@ and open its PR there as usual. The merge gate (`devctl gate`, merged by the
 PR's author at the exact head) is in `AGENTS.md`.
 Forgejo CI does not run on PRs; main has no required status checks. Forgejo
 suites run nightly and on workflow_dispatch; pre-Stable certification remains
-source-pinned and on demand. Main pushes only mirror source and build the beta of
+source-pinned, dispatched at night or by hand. Main pushes only mirror source and build the beta of
 that exact commit for every OS.
 Ordinary fast manual retries on one ref supersede older manual runs; each
-certification dispatch has its own concurrency group and is never cancelled.
+certified source has its own concurrency group and is never cancelled, so the
+certifications of two Stable candidates run at the same time.
 
 The standard public `ubuntu-24.04` runner has 4 vCPUs. This worker lane omits
 dev/test debug symbols to keep the complete desktop and test targets within the

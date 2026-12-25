@@ -15,11 +15,11 @@ use crate::projection::{
 use gpui::{
     div, fill, hsla, point, px, quad, size, AnyElement, App, BorderStyle, Bounds, ClipboardItem,
     Context, Edges, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler,
-    EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla, InspectorElementId,
-    InteractiveElement as _, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement as _, PathBuilder, Pixels, Point, Render, ScrollEvent,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    UTF16Selection, Window,
+    EventEmitter, FocusHandle, Focusable, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
+    InspectorElementId, InteractiveElement as _, IntoElement, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, PathBuilder, Pixels, Point,
+    Render, ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, UTF16Selection, Window,
 };
 use gpui_base::actions::{
     SelectDown, SelectLeft, SelectPageDown, SelectPageUp, SelectRight, SelectUp,
@@ -158,6 +158,8 @@ pub struct LivePreviewHost {
     focus: FocusHandle,
     scroll: ScrollHandle,
     scroll_caret_into_view: Rc<Cell<bool>>,
+    /// The scroll the last frame settled at after its rows were placed.
+    settling: Rc<Cell<Option<Pixels>>>,
     pending_top_line: Rc<Cell<Option<usize>>>,
     /// The first visible row of the last frame, held in place by the next
     /// frame of the same source revision (#4007).
@@ -223,6 +225,7 @@ impl LivePreviewHost {
             focus,
             scroll: ScrollHandle::new(),
             scroll_caret_into_view: Rc::new(Cell::new(false)),
+            settling: Rc::default(),
             pending_top_line: Rc::new(Cell::new(None)),
             view_anchor: Rc::new(Cell::new(None)),
             geometry: Geometries::default(),
@@ -1295,9 +1298,9 @@ struct Typewriter {
     hold: bool,
     /// The source revision and caret the last prepaint followed.
     last: Option<(SourceStamp, usize)>,
-    /// The caret's offset below the top of its row in the last prepaint, by
-    /// leaf key and caret index: the estimate for a caret inside a wrapped
-    /// paragraph before this frame's text is laid out.
+    /// The middle of the caret's line below the top of its row in the last
+    /// prepaint, by leaf key and caret index: the estimate for a caret inside a
+    /// wrapped paragraph before this frame's text is laid out.
     caret_dy: Option<(u64, usize, Pixels)>,
 }
 
@@ -1425,6 +1428,8 @@ struct HostCanvas {
     focus: FocusHandle,
     scroll: ScrollHandle,
     scroll_caret_into_view: Rc<Cell<bool>>,
+    /// The scroll the last frame settled at after its rows were placed.
+    settling: Rc<Cell<Option<Pixels>>>,
     pending_top_line: Rc<Cell<Option<usize>>>,
     view_anchor: Rc<Cell<Option<ViewAnchor>>>,
     anchor_row: Option<AnchorRow>,
@@ -1472,28 +1477,37 @@ impl HostCanvas {
             return (px(0.), None);
         };
         let row_top = window.layout_bounds(layout).top();
-        let dy = match (row.leaf, self.typewriter.borrow().caret_dy) {
-            (Some((key, index)), Some((dy_key, dy_index, dy)))
+        // Below the row's top: the middle of the caret's line. A line of code
+        // is lower than its row, so the row's own middle would never agree
+        // with the drawn caret.
+        let middle = match (row.leaf, self.typewriter.borrow().caret_dy) {
+            (Some((key, index)), Some((dy_key, dy_index, middle)))
                 if (key, index) == (dy_key, dy_index) =>
             {
-                dy
+                middle
             }
-            (Some((key, index)), _) => self.geometry.borrow().get(&key).map_or(px(0.), |leaf| {
-                leaf.position_for_caret(Caret {
-                    index,
-                    affinity: CaretAffinity::Downstream,
-                })
-                .y - leaf.bounds().top()
-            }),
-            (None, _) => px(0.),
+            (Some((key, index)), _) => {
+                self.geometry
+                    .borrow()
+                    .get(&key)
+                    .map_or(row.line_height / 2., |leaf| {
+                        leaf.position_for_caret(Caret {
+                            index,
+                            affinity: CaretAffinity::Downstream,
+                        })
+                        .y - leaf.bounds().top()
+                            + leaf.line_height() / 2.
+                    })
+            }
+            (None, _) => row.line_height / 2.,
         };
-        let delta = self.scroll.bounds().center().y - (row_top + dy + row.line_height / 2.);
+        let delta = self.scroll.bounds().center().y - (row_top + middle);
         (self.scroll_by(delta), Some(row_top))
     }
 
     /// Correct the estimate with the prepainted caret; a remaining error
     /// (a rewrap moved the caret inside its paragraph) is fixed next frame.
-    fn settle_typewriter(&self, row: &CaretRow, row_top: Pixels, window: &mut Window) {
+    fn settle_typewriter(&self, row: &CaretRow, row_top: Pixels) {
         let caret = match row.leaf {
             Some((key, index)) => {
                 let geom = self.geometry.borrow();
@@ -1506,14 +1520,13 @@ impl HostCanvas {
                         affinity: CaretAffinity::Downstream,
                     })
                     .y;
-                self.typewriter.borrow_mut().caret_dy = Some((key, index, top - row_top));
-                top + leaf.line_height() / 2.
+                let middle = top + leaf.line_height() / 2.;
+                self.typewriter.borrow_mut().caret_dy = Some((key, index, middle - row_top));
+                middle
             }
             None => row_top + row.line_height / 2.,
         };
-        if self.scroll_by(self.scroll.bounds().center().y - caret) != px(0.) {
-            window.refresh();
-        }
+        self.scroll_by(self.scroll.bounds().center().y - caret);
     }
 
     /// Hold the last frame's first visible row: scroll so its row starts
@@ -1655,15 +1668,13 @@ impl HostCanvas {
         *self.geometry.borrow_mut() = collected;
         let drawn_at = self.scroll.offset().y;
         if let (Some(row), Some(row_top)) = (&follow, row_top) {
-            self.settle_typewriter(row, row_top + extra, window);
+            self.settle_typewriter(row, row_top + extra);
         }
         if let Some((anchor, _)) = held {
             // Correct the estimate with the prepainted row: the byte may
             // start a row of a longer leaf this frame.
             if let Some(top) = self.drawn_top(anchor.source, cx) {
-                if self.scroll_by(anchor.top - top) != px(0.) {
-                    window.refresh();
-                }
+                self.scroll_by(anchor.top - top);
             }
         }
         if let Some(row) = &self.caret_row {
@@ -1695,11 +1706,6 @@ impl HostCanvas {
                 };
                 if (new_y - offset.y).abs() > px(0.5) {
                     self.scroll.set_offset(point(offset.x, new_y));
-                    // These rows were placed at the old offset. A refresh is
-                    // ignored while the window draws, so ask for the frame
-                    // that shows the jump once this one is done (#4250).
-                    let host = self.entity.entity_id();
-                    cx.defer(move |cx| cx.notify(host));
                 }
             }
         }
@@ -1726,7 +1732,6 @@ impl HostCanvas {
                             let new_y = (offset.y + delta_y).min(px(0.)).max(-max_y);
                             if (new_y - offset.y).abs() > px(0.5) {
                                 self.scroll.set_offset(point(offset.x, new_y));
-                                window.refresh();
                             }
                         }
                     }
@@ -1734,6 +1739,21 @@ impl HostCanvas {
             }
         }
         drop(geom);
+        let settled = self.scroll.offset().y;
+        let moved = (settled - drawn_at).abs() > px(0.5);
+        // A frame asked for this very place and still drawn beside it would ask
+        // without end.
+        let asked = self
+            .settling
+            .replace(moved.then_some(settled))
+            .is_some_and(|asked| (asked - settled).abs() <= px(1.));
+        if moved && !asked {
+            // The rows were placed before the scroll moved. A refresh is
+            // ignored while the window draws, so ask for the frame that shows
+            // the new place once this one is done (#4250, #4276).
+            let host = self.entity.entity_id();
+            cx.defer(move |cx| cx.notify(host));
+        }
         self.view_anchor.set(self.first_visible(drawn_at, cx));
         true
     }
@@ -1742,7 +1762,8 @@ impl HostCanvas {
 impl Element for HostCanvas {
     /// Times the layout between this element's request and its prepaint.
     type RequestLayoutState = Option<Phase>;
-    type PrepaintState = ();
+    /// Where a press starts in this editor, under anything drawn over it.
+    type PrepaintState = Hitbox;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -1773,11 +1794,14 @@ impl Element for HostCanvas {
         layout_time: &mut Option<Phase>,
         window: &mut Window,
         cx: &mut App,
-    ) {
+    ) -> Hitbox {
         drop(layout_time.take());
         let _time = phase("live_prepaint");
+        // Before the rows, so that they lie over it, and outside
+        // `prepaint_flow`: a discarded attempt takes its hitboxes with it.
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         if !rows::width_changed(&self.flow, bounds.size.width) && self.prepaint_flow(window, cx) {
-            return;
+            return hitbox;
         }
         // The rows were given heights of another width (a side panel opened)
         // or font: lay all of them out again before anything is painted. The
@@ -1799,6 +1823,7 @@ impl Element for HostCanvas {
         window.on_next_frame(move |_, cx| {
             _ = host.update(cx, |_, cx| cx.notify());
         });
+        hitbox
     }
 
     fn paint(
@@ -1807,7 +1832,7 @@ impl Element for HostCanvas {
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _: &mut Option<Phase>,
-        _: &mut (),
+        hitbox: &mut Hitbox,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -1820,8 +1845,11 @@ impl Element for HostCanvas {
 
         let down_entity = self.entity.clone();
         let hitboxes_for_click = self.task_hitboxes.clone();
+        let hitbox = hitbox.clone();
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-            if phase != gpui::DispatchPhase::Bubble || !bounds.contains(&event.position) {
+            // A press on a panel over the note is the panel's (#4260). The
+            // move and release below take a drag that began here anywhere.
+            if phase != gpui::DispatchPhase::Bubble || !hitbox.is_hovered(window) {
                 return;
             }
             if event.button != MouseButton::Left {
@@ -2298,6 +2326,7 @@ impl Render for LivePreviewHost {
             focus: self.focus.clone(),
             scroll: self.scroll.clone(),
             scroll_caret_into_view: self.scroll_caret_into_view.clone(),
+            settling: self.settling.clone(),
             pending_top_line: self.pending_top_line.clone(),
             view_anchor: self.view_anchor.clone(),
             anchor_row: content.anchor_row,
