@@ -40,7 +40,7 @@ Output is **JSON on stdout** (`{"ok": true, …}` or `{"ok": false, "error": …
 | Code | When |
 |------|------|
 | 10 | `not_found` |
-| 11 | `forbidden` — direct `write` outside **Settings → Agents** allowed folders |
+| 11 | `forbidden` — direct `write` outside **Settings → Agents and T3** allowed folders |
 | 12 | `conflict` — stale `expected_revision` |
 
 ## Revision workflow
@@ -73,4 +73,4 @@ Run `okilum cored skill install` to copy the repository skill to:
 - Codex / other: `~/.agents/skills/okilum/SKILL.md`
 - Claude Code: `~/.claude/skills/okilum/SKILL.md` (copy manually or use `--dest`)
 
-The desktop **Settings → Agents** screen lists the same destination paths for allowed-folder direct writes.
+The desktop **Settings → Agents and T3** screen lists the same destination paths for allowed-folder direct writes.

@@ -5,7 +5,7 @@
 Open a [bug report](https://github.com/BeFeast/okilum/issues/new?template=bug_report.yml).
 The form asks for what makes a bug reproducible:
 
-- **Version info.** In Okilum open Settings → About and click **Copy** next to the
+- **Version info.** In Okilum open Settings → Updates and About and click **Copy** next to the
   version line, then paste it into the form. On Windows and Linux the ⋯ menu has
   **Copy version info**; on macOS it is Help → Copy Version Info. The line names the
   version, build, update channel, OS, architecture and how Okilum was installed.
@@ -20,9 +20,9 @@ Ideas and questions are welcome as ordinary [issues](https://github.com/BeFeast/
 
 ## Which channel you are on
 
-Settings → About shows the channel after the version, for example
+Settings → Updates and About shows the channel after the version, for example
 «Stable channel». Stable is the default on every OS. Beta gets every change first
-and is chosen explicitly. On Linux, Settings → About says which pacman repository
+and is chosen explicitly. On Linux, Settings → Updates and About says which pacman repository
 (`okilum-stable` or `okilum-beta`) updates come from.
 
 The current release is at <https://okilum.app/download>.

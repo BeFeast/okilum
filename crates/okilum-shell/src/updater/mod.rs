@@ -156,6 +156,17 @@ pub(super) fn note_explicit_update_action() {
     AUTO_CHECK_HOLD.lock().unwrap().on_user_action();
 }
 
+/// Linux: a refused update is offered again only when the user asks, or at the
+/// next start (#4235).
+#[cfg(target_os = "linux")]
+fn hold_automatic_checks() {
+    AUTO_CHECK_HOLD.lock().unwrap().failure_held = true;
+}
+#[cfg(all(test, target_os = "linux", not(feature = "linux-sprint")))]
+fn automatic_checks_held() -> bool {
+    AUTO_CHECK_HOLD.lock().unwrap().failure_held
+}
+
 fn run_check(trigger: Trigger) {
     let (mut sched, mut hold) = (schedule().lock().unwrap(), AUTO_CHECK_HOLD.lock().unwrap());
     let policy = (available(), automatic_policy_enabled());

@@ -156,6 +156,7 @@ fn restart_verified(cx: &mut gpui::App) {
                     })?
                 }
                 RestartStep::Quit => {
+                    okilum_shell_platform::reader_instance::stay_closed();
                     super::restart_feedback::record(
                         "accepted",
                         "Velopack armed after editor protection and state persistence",

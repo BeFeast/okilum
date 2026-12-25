@@ -256,7 +256,7 @@ fn tools() -> Value {
         {
             "name": "write_source",
             "description": "Revision-checked direct source write into a folder explicitly selected by the \
-                            user in Okilum Settings -> Agents (default: none). Outside selected folders \
+                            user in Okilum Settings -> Agents and T3 (default: none). Outside selected folders \
                             returns `forbidden` with a hint to use `propose_edit`. Stale revisions always \
                             return `conflict` with a durable `conflict_id` and never overwrite.",
             "inputSchema": {
@@ -389,7 +389,7 @@ fn handle(
             "instructions": "Local stdio MCP access to a plain-Markdown vault: lossless reads, \
                              proposals (propose_edit/list_proposals/proposal_status), and \
                              revision-checked write_source into folders the user selected in \
-                             Settings -> Agents."
+                             Settings -> Agents and T3."
         }),
         "ping" => json!({}),
         "tools/list" => json!({"tools": tools()}),
