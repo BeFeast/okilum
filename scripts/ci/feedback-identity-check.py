@@ -34,13 +34,13 @@ def fast_reporting_controls():
     reporter = original.index(b'            .child(div().debug_selector(|| "feedback-reporter"')
     metadata = original.index(b'            .child(\n                div()\n                    .debug_selector(|| "feedback-metadata"', reporter)
     name_first = original[:description] + original[reporter:metadata] + original[description:reporter] + original[metadata:]
-    keyboard = b"if action.secondary || action.shift {"
+    keyboard = b"if action.secondary {"
     composition = b"if this.text.read(cx).ime_settling(cx) {"
     assert original.count(keyboard) == original.count(composition) == 1
     cases = [
         ("name-first", "description_precedes_name_and_keeps_initial_focus", name_first, "description precedes name"),
         ("reversed-keys", "description_keys_send_once_and_name_enter_does_not_send",
-         original.replace(keyboard, b"if !action.secondary || action.shift {"), "newline must not send"),
+         original.replace(keyboard, b"if !action.secondary {"), "newline must not send"),
         ("unguarded-ime", "composition_settle_and_busy_guards",
          original.replace(composition, b"if false {"), "composition cannot send"),
     ]
