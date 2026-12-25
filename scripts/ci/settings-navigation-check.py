@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE = ROOT / 'crates/okilum-shell/src/reader_settings.rs'
+SOURCE = ROOT / 'crates/okilum-shell-kit/src/reader_settings_ui.rs'
 TEST = ('reader_settings::tests::'
         'issue2798_settings_navigation_fits_every_label_at_default_and_minimum_width')
 

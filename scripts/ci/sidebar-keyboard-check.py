@@ -40,9 +40,9 @@ def negative(source, broken, case):
 
 def main():
     run(PREFIX, 2)
-    source = Path("crates/okilum-shell/src/reader_actions.rs")
+    source = Path("crates/okilum-shell-kit/src/reader_actions.rs")
     original = source.read_bytes()
-    binding = b'KeyBinding::new("enter", TreeReturn, Some("ReaderTree && !Input"))'
+    binding = b'gpui::key_binding("enter", TreeReturn, Some("ReaderTree && !Input"))'
     assert original.count(binding) == 1
     negative(source, original.replace(binding, binding.replace(b"TreeReturn", b"RenameTreeNote")), RETURN)
 
