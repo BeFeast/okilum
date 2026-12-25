@@ -6337,6 +6337,7 @@ dependencies = [
  "signal-hook-registry",
  "similar",
  "smallvec",
+ "syn 2.0.119",
  "sysinfo",
  "tar",
  "tempfile",

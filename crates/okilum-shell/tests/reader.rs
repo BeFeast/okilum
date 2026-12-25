@@ -386,6 +386,10 @@ mod reader_settings_sync {
 }
 
 mod reader_shortcuts {
+    // Reads the repository's sources, which a Windows runner of a
+    // cross-compiled test binary does not have; the result is the same anywhere.
+    #[cfg(unix)]
+    mod platforms;
     mod tests;
 }
 

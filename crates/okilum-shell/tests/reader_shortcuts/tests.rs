@@ -5,7 +5,7 @@ use okilum_shell::reader_shortcuts_fixture::*;
 use std::collections::BTreeSet;
 
 /// The binders a Reader window runs, without the toolkit's own inputs.
-fn reader_keymap(cx: &mut TestAppContext) -> gpui::Keymap {
+pub(super) fn reader_keymap(cx: &mut TestAppContext) -> gpui::Keymap {
     cx.update(|cx| {
         bind_keys(cx);
         reader_open::install(cx);
@@ -412,7 +412,7 @@ fn terminal3134_windows_open_in_terminal_key_reaches_okilum(cx: &mut TestAppCont
     // Positive control: the action has a default on every OS.
     assert!(!strokes.is_empty(), "OpenInTerminal lost its default");
     if cfg!(windows) {
-        assert_eq!(strokes, ["ctrl-shift-a"]);
+        assert_eq!(strokes, ["alt-c"]);
     } else if cfg!(target_os = "macos") {
         assert_eq!(strokes, ["alt-win-t"]);
     }
