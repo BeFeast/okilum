@@ -59,16 +59,19 @@ steps:
   - id: click-left-pane-with-control-held
     click: [420, 560]
     text_absent: Recent in this window
-  # The active pane's toolbar puts its text lower, so OCR reads the inactive
-  # right pane first: this order also proves the left pane became active.
   - id: release-keeps-both-notes
     finish_key_sequence: true
     wait: 1
-    text_order: [Meadow river crossing, Cedar forest trail]
+    text_order: [Cedar forest trail, Meadow river crossing]
     text_absent: Harbor
+  # Contents belongs to the active pane.
+  - id: left-pane-is-active
+    wait: 0
+    region: [1090, 85, 240, 60]
+    text: Cedar notebook
   - id: new-gesture-opens-harbor-on-the-left
     keys: [Tab, Tab]
     mods: [ctrl]
     wait: 1
-    text_order: [Meadow river crossing, Harbor crane schedule]
+    text_order: [Harbor crane schedule, Meadow river crossing]
     text_absent: Cedar forest trail

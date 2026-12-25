@@ -527,18 +527,92 @@ impl Reader {
         self.render_note_column(window, cx)
     }
 
+    /// The rendered document of either pane of a split: a note, the `page` of an
+    /// area or topic, or the `page` of a query view. The panes share it, so that
+    /// moving the focus between them moves no text (#4350).
+    #[inline(never)]
+    pub(super) fn document_view(
+        &self,
+        text: &Entity<TextViewState>,
+        page: Option<&reader_view_query::Content>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> TextView {
+        use okilum_shell_kit::reading_density::ReadingDensity;
+        use okilum_shell_text::markdown_style::{with_density, with_reading_density};
+        let style = reader_text_zoom::document_style(cx);
+        // A note stands in for its area or topic page, so their blocks are equally high.
+        let mut style = if page.is_some_and(|page| page.home_links.is_none()) {
+            with_density(style, ReadingDensity::Compact)
+        } else {
+            with_reading_density(style, cx)
+        };
+        style.heading_base_font_size = px(reader_ui_state::font_size(cx));
+        style.top_padding = px(44.);
+        style.bottom_padding = reader_toast::bottom_space(window, cx);
+        TextView::new(text)
+            .style(style)
+            .font_family(reader_fonts::note(cx))
+            .text_size(px(reader_ui_state::font_size(cx)))
+            .inline_code_style(reader_text_zoom::inline_code_style(cx))
+            .scrollable(true)
+            // The element pushes its flags into the state every frame
+            // (same trap as `scrollable`): the state-side
+            // selection_format is clobbered unless set here too.
+            .selection_format(self.sel_format)
+            .pl(note_gutter(window))
+            .pr(px(READER_SIDE_PADDING))
+            .w_full()
+    }
+
+    /// The note of `surface` as written. A pane without the focus needs the same
+    /// plugins: they decide how the note is parsed.
+    #[inline(never)]
+    pub(super) fn note_view(
+        &self,
+        surface: &reader_pane::Surface,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> TextView {
+        let entity = cx.entity().downgrade();
+        reader_plugins(
+            self.vault_root.clone(),
+            self.document_view(&surface.content, None, window, cx),
+            entity.clone(),
+            self.sel_format,
+            surface.link_presentations.clone(),
+            &surface.link_identities,
+            self.agent_document_in(surface, cx),
+        )
+        .table_actions(move |data, _, _| {
+            // #368: only a table wider than the column offers it.
+            let entity = entity.clone();
+            let markdown = data.markdown.clone();
+            h_flex().justify_end().when(data.overflows, move |d| {
+                d.child(
+                    Button::new("expand-table")
+                        .small()
+                        .icon(IconName::Maximize)
+                        .label(format!("{} columns", data.headers.len()))
+                        .ghost()
+                        .debug_selector(|| "expand-table-badge".into())
+                        .tooltip("Show the whole table")
+                        .on_click(move |_, window, cx| {
+                            let markdown = markdown.clone();
+                            let _ = entity.update(cx, |this, cx| {
+                                this.open_table_overlay(&markdown, window, cx)
+                            });
+                        }),
+                )
+            })
+        })
+    }
+
     /// The rendered note's builder temporaries stay out of the dispatch frame
     /// that every nested file/source draw passes through (#2825).
     #[inline(never)]
     fn render_note_column(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let entity = cx.entity().downgrade();
-        let mut style = okilum_shell_text::markdown_style::with_reading_density(
-            reader_text_zoom::document_style(cx),
-            cx,
-        );
-        style.heading_base_font_size = px(reader_ui_state::font_size(cx));
-        style.top_padding = px(44.);
-        style.bottom_padding = reader_toast::bottom_space(window, cx);
         let column_bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::default()));
         let measured_column = column_bounds.clone();
         h_flex()
@@ -583,9 +657,10 @@ impl Reader {
                     .h_full()
                     .w_full()
                     .max_w(px(reader_ui_state::note_column_width(cx)))
-                    .when_some(self.render_properties_strip(cx), |column, strip| {
-                        column.child(strip)
-                    })
+                    .when_some(
+                        self.render_properties_strip(&self.pane, cx),
+                        |column, strip| column.child(strip),
+                    )
                     .child({
                         let menu_entity = entity.clone();
                         // The vendored TextView has no selection menu of its own, so
@@ -627,59 +702,10 @@ impl Reader {
                             })
                             .children(self.render_landing_flash(cx))
                             .child(
-                                reader_plugins(
-                                    self.vault_root.clone(),
-                                    TextView::new(&self.pane.content)
-                                        .font_family(reader_fonts::note(cx))
-                                        .scrollable(true)
-                                        .selectable(true)
-                                        // The element pushes its flags into the state every frame
-                                        // (same trap as `scrollable`): the state-side
-                                        // selection_format is clobbered unless set here too.
-                                        .selection_format(self.sel_format)
-                                        .style(style)
-                                        .text_size(px(reader_ui_state::font_size(cx)))
-                                        .inline_code_style(reader_text_zoom::inline_code_style(cx))
-                                        .pl(note_gutter(window))
-                                        .pr(px(READER_SIDE_PADDING))
-                                        .w_full()
-                                        .flex_1()
-                                        .min_h_0(),
-                                    entity.clone(),
-                                    self.sel_format,
-                                    self.pane.link_presentations.clone(),
-                                    &self.pane.link_identities,
-                                    self.agent_document_enabled(cx),
-                                )
-                                .table_actions(
-                                    move |data, _, _| {
-                                        // #368: only a table wider than the column offers it.
-                                        let entity = entity.clone();
-                                        let markdown = data.markdown.clone();
-                                        h_flex().justify_end().when(data.overflows, move |d| {
-                                            d.child(
-                                                Button::new("expand-table")
-                                                    .small()
-                                                    .icon(IconName::Maximize)
-                                                    .label(format!(
-                                                        "{} columns",
-                                                        data.headers.len()
-                                                    ))
-                                                    .ghost()
-                                                    .debug_selector(|| "expand-table-badge".into())
-                                                    .tooltip("Show the whole table")
-                                                    .on_click(move |_, window, cx| {
-                                                        let markdown = markdown.clone();
-                                                        let _ = entity.update(cx, |this, cx| {
-                                                            this.open_table_overlay(
-                                                                &markdown, window, cx,
-                                                            )
-                                                        });
-                                                    }),
-                                            )
-                                        })
-                                    },
-                                ),
+                                self.note_view(&self.pane, window, cx)
+                                    .selectable(true)
+                                    .flex_1()
+                                    .min_h_0(),
                             )
                     }),
             )

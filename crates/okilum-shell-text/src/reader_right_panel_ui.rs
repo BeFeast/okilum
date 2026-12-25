@@ -518,29 +518,43 @@ pub fn render_properties_section<H: RightPanelHost>(
                         .overflow_y_scroll()
                         .px_4()
                         .pb_2()
-                        .child(render_properties_grid(host, cx)),
+                        .child(render_properties_grid(
+                            host,
+                            ShownProperties {
+                                properties: host.properties(),
+                                open: true,
+                                show_hidden: host.show_hidden_properties(),
+                            },
+                            cx,
+                        )),
                 )
             })
             .into_any_element(),
     )
 }
 
+/// The properties of one document, and how much of them is shown.
+#[derive(Clone, Copy)]
+pub struct ShownProperties<'a> {
+    pub properties: &'a Result<Vec<Property>, String>,
+    pub open: bool,
+    pub show_hidden: bool,
+}
+
 /// Right panel closed (or compact): one summary line above the document
 /// that expands in place (#386).
 pub fn render_properties_strip<H: RightPanelHost>(
     host: &H,
+    shown: ShownProperties<'_>,
     cx: &mut Context<H>,
-) -> Option<AnyElement> {
-    if !host.has_properties() || !host.properties_strip_visible() {
-        return None;
-    }
+) -> AnyElement {
     let p = brand::palette(cx);
     let tokens = brand::reader_palette(cx);
-    let summary = match host.properties() {
+    let summary = match shown.properties {
         Ok(props) => reader_properties::summary(props),
         Err(_) => "Properties could not be read".into(),
     };
-    let open = host.properties_open();
+    let open = shown.open;
     let header = h_flex()
         .id("properties-strip")
         .gap_2()
@@ -576,33 +590,35 @@ pub fn render_properties_strip<H: RightPanelHost>(
                 .child(summary)
         })
         .on_click(cx.listener(|this, _, _, cx| this.toggle_properties_open(cx)));
-    Some(
-        v_flex()
-            .id("properties-inline")
-            .flex_none()
-            .mx(px(READER_SIDE_PADDING - 10.))
-            .mt(px(16.))
-            .max_h(relative(0.45))
-            .when(open, |d| d.rounded(px(10.)).p_1())
-            .child(header)
-            .when(open, |d| {
-                d.child(
-                    div()
-                        .id("properties-inline-body")
-                        .overflow_y_scroll()
-                        .px_2p5()
-                        .pb_2()
-                        .text_size(px(brand::READER_CHROME_FONT_SIZE))
-                        .child(render_properties_grid(host, cx)),
-                )
-            })
-            .into_any_element(),
-    )
+    v_flex()
+        .id("properties-inline")
+        .flex_none()
+        .mx(px(READER_SIDE_PADDING - 10.))
+        .mt(px(16.))
+        .max_h(relative(0.45))
+        .when(open, |d| d.rounded(px(10.)).p_1())
+        .child(header)
+        .when(open, |d| {
+            d.child(
+                div()
+                    .id("properties-inline-body")
+                    .overflow_y_scroll()
+                    .px_2p5()
+                    .pb_2()
+                    .text_size(px(brand::READER_CHROME_FONT_SIZE))
+                    .child(render_properties_grid(host, shown, cx)),
+            )
+        })
+        .into_any_element()
 }
 
-fn render_properties_grid<H: RightPanelHost>(host: &H, cx: &mut Context<H>) -> AnyElement {
+fn render_properties_grid<H: RightPanelHost>(
+    host: &H,
+    shown: ShownProperties<'_>,
+    cx: &mut Context<H>,
+) -> AnyElement {
     let tokens = brand::reader_palette(cx);
-    let props = match host.properties() {
+    let props = match shown.properties {
         Ok(props) => props,
         Err(error) => {
             let detail = format!("Frontmatter is not valid YAML: {error}");
@@ -623,7 +639,7 @@ fn render_properties_grid<H: RightPanelHost>(host: &H, cx: &mut Context<H>) -> A
         }
     };
     let hidden = props.iter().filter(|p| p.hidden()).count();
-    let show_hidden = host.show_hidden_properties();
+    let show_hidden = shown.show_hidden;
     let today = reader_properties::today();
     let rows = props
         .iter()

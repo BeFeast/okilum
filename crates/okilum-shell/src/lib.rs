@@ -243,8 +243,8 @@ use reader_sidebar_view::{
 #[cfg(test)]
 use reader_window_view::reader_more_menu;
 use reader_window_view::{
-    note_gutter, preserve_reader_selection, reader_icon_button, reader_titlebar_options,
-    READER_HEADER_HEIGHT, READER_SIDE_PADDING,
+    preserve_reader_selection, reader_icon_button, reader_titlebar_options, READER_HEADER_HEIGHT,
+    READER_SIDE_PADDING,
 };
 use std::path::{Path, PathBuf};
 use std::rc::Rc;

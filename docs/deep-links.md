@@ -148,7 +148,18 @@ the quitting process starts Okilum again as its very last act, with
   SIGTERM, a logout, Quit from the macOS Dock and an update restart start
   nothing, and neither does a quit while an update helper waits for this process
   to end (AppImage, Velopack, Sparkle), nor the first start of an AppImage update
-  that has not confirmed yet. A link that arrives then is lost.
+  that has not confirmed yet.
+- From the moment of a SIGTERM, or once an update helper waits for the end, no
+  link is answered "OK", also while Okilum still saves. On macOS the latter, a
+  logout and Quit from the Dock count only when the quit handler of the queue
+  runs. After a SIGTERM or a logout the start of that link opens it if the lock
+  becomes free while it still asks, about a second. In an update restart it hands
+  the link to the new version if that is up by then. Otherwise its window says
+  that Okilum is closing or restarting. If the updater cancels the quit, links
+  are answered again.
+- These are still lost: a link that was answered before that moment and not
+  opened yet, and one that reaches the first start of an AppImage update that is
+  closed before it has confirmed.
 - The new process gets the options of the old one (`--no-history`,
   `--index-dir`) and opens the requests in its own profile only.
 - One start carries at most 28,000 bytes, counted with the quoting of a Windows
@@ -156,6 +167,16 @@ the quitting process starts Okilum again as its very last act, with
   more was queued before the quit, the rest is dropped and its number is logged.
   A very long executable path, `--index-dir` or environment is not counted: if
   the start fails for it, the requests are lost and their number is logged.
+- A second start that finds the lock held, but whose request is not taken because
+  Okilum has quit meanwhile, takes the lock itself and opens the request (#4342).
+  "OK" is sent for every request that was taken, before the lock is released, so a
+  request without an "OK" is still the sender's and nothing opens twice. The first
+  start of an update never takes over, and nobody takes over from an Okilum that
+  closes for an update: it removes its endpoint file first.
+- A start that is turned away at once asks for about a second. If Okilum holds the
+  connection but does not answer, the start gives up after 10 s in all. Its window
+  then says that Okilum does not answer, or that it is closing or restarting, and
+  that nothing was opened. An owner that wakes up later drops such a request.
 - If another launch takes the lock first, the new process hands its requests to
   it. With `--no-history` it drops them instead: that owner may record them.
 

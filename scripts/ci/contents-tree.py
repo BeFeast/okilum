@@ -73,7 +73,7 @@ CONTROLS = [
  ('no-path-open', 'contents2814_a_caret_move_opens_the_path_and_scrolling_never_opens'),
  ('scroll-wins', 'contents2814_a_caret_move_opens_the_path_and_scrolling_never_opens'),
  ('tree-selection-ignored', 'contents2814_find_hits_and_tree_selection_become_where_you_are'),
- ('scroll-before-landed', 'contents2814_a_newer_parse_costs_viewport_samples_no_child_walk'),
+ ('scroll-before-landed', 'contents2814_a_scroll_that_lands_after_a_sample_belongs_to_the_caret_move'),
  ('caret-sticks', 'contents2814_scrolling_right_after_a_caret_move_follows_the_top'),
  ('jump-gen-ignored', 'contents2814_a_repeated_jump_after_scrolling_away_marks_the_node_again'),
  ('local-caret', 'contents2814_find_hits_at_the_same_local_offset_on_adjacent_pages'),
@@ -151,6 +151,9 @@ pub mod hooks;''', crate='okilum-shell-viewers')
     edit_view(ed, '        let edit = self.snapshot.edit.as_ref()?;\n        let (built, stamp) = edit.built.as_ref()?;', '        let edit = self.snapshot.edit.as_ref()?;\n        if crate::contents2814_control("edit-no-whereabouts") {\n            return None;\n        }\n        let (built, stamp) = edit.built.as_ref()?;')
     edit_view(ed, '        if current {', '        if current || crate::contents2814_control("edit-unmapped-jump") {')
     edit_view(ed, '        retire(edit.built.replace((doc.clone(), stamp)), cx);', '        retire(edit.built.replace((doc.clone(), stamp)), cx);\n        if crate::contents2814_control("edit-forget-open") {\n            *self.expansion() = Default::default();\n        }')
+    # A reload is reported twice: Contents observes the buffer, and the reader
+    # announces a silent `set_value` as a Change. The control removes both.
+    edit('reader_editor.rs', '            if this.silent_revision(&input, cx) {\n                let input = input.clone();\n', '            if this.silent_revision(&input, cx) && !crate::contents2814_control("reload-change-only") {\n                let input = input.clone();\n')
     edit_view(ed, '            None => cx.observe(&input, |this, _, cx| {', '            None if crate::contents2814_control("reload-change-only") => {\n                cx.subscribe(&input, |this, _, event: &gpui_component::input::InputEvent, cx| {\n                    if matches!(event, gpui_component::input::InputEvent::Change) {\n                        this.schedule_edit_parse(true, cx);\n                    }\n                })\n            }\n            None => cx.observe(&input, |this, _, cx| {')
     edit_view(view, "fn retire<T: Send + 'static>(value: T, cx: &App) {\n", "fn retire<T: Send + 'static>(value: T, cx: &App) {\n    if crate::contents2814_control(\"drop-on-ui\") {\n        drop(value);\n        return;\n    }\n")
     edit_view(ed, '                if let Some(error) = &doc.invalid {', '                if let Some(error) = doc.invalid.as_ref().filter(|_| !crate::contents2814_control("yaml-no-verdict")) {')

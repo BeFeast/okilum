@@ -133,12 +133,15 @@ pub(super) fn install(view: TextView, reader: WeakEntity<Reader>) -> TextView {
             };
             let (content, root) = {
                 let this = entity.read(cx);
-                let content = this.pane.query_navigation.active.borrow().clone();
+                let content = this.surfaces().find_map(|surface| {
+                    let page = surface.query_navigation.active.borrow();
+                    page.as_ref()
+                        .filter(|page| page.actions.matches_nonce(&reference.nonce))
+                        .cloned()
+                });
                 (content, this.vault_root.clone())
             };
-            let Some(content) =
-                content.filter(|content| content.actions.matches_nonce(&reference.nonce))
-            else {
+            let Some(content) = content else {
                 return div().child(reference.raw.clone()).into_any_element();
             };
             let Some(block) = content.actions.get(reference.index) else {
