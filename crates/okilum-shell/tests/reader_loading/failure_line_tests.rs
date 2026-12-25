@@ -222,7 +222,7 @@ fn issue4244_an_unchanged_failure_is_logged_once_across_retries(cx: &mut TestApp
     assert_eq!(logged(), 1);
 }
 
-/// #4348: the folder was shown, and a later listing failed. Retry lists it
+/// #4348: the folder was shown, and its listing failed after that. Retry lists it
 /// again, with the folders open in the tree, and the error goes away.
 #[cfg(unix)]
 #[gpui::test]
@@ -237,9 +237,12 @@ fn issue4348_retry_lists_a_quick_view_folder_that_failed_later(cx: &mut TestAppC
     std::fs::create_dir_all(folder.join("sub/deep")).unwrap();
     std::fs::write(folder.join("one.md"), "# One\n").unwrap();
     std::fs::write(folder.join("sub/deep/nested.md"), "# Nested\n").unwrap();
+    let (release, hold) = async_channel::bounded(1);
     let (reader, visual) = open_reader(
         cx,
         Opts {
+            // The folder is published, but not yet listed and watched.
+            panel_preferences_hold: Some(hold),
             open_path: Some(folder.clone()),
             single_file: true,
             session_directory: Some(temp.path().join("state")),
@@ -253,7 +256,7 @@ fn issue4348_retry_lists_a_quick_view_folder_that_failed_later(cx: &mut TestAppC
             entries.map(|entry| entry.path.clone()).collect::<Vec<_>>()
         })
     };
-    for browsed in ["sub", "sub/deep"] {
+    for browsed in ["", "sub", "sub/deep"] {
         reader.update_in(visual, |reader, _, cx| {
             reader.load_quick_folder(browsed.into(), cx)
         });
@@ -274,13 +277,10 @@ fn issue4348_retry_lists_a_quick_view_folder_that_failed_later(cx: &mut TestAppC
     };
     // The listing after the first publication is refused.
     mode(0o000);
-    let error = std::fs::read_dir(&folder).expect_err("control: not run as root");
-    reader.update_in(visual, |reader, window, cx| {
-        let action = Action::OpenFolder(&folder);
-        let failure = LoadFailure::new(action, &error.into());
-        let generation = *reader.loading().generation();
-        reader.apply_preparation_event(generation, Event::Failed(failure, None), window, cx);
-    });
+    std::fs::read_dir(&folder).expect_err("control: not run as root");
+    release.send_blocking(()).unwrap();
+    drop(release);
+    visual.run_until_parked();
     let line = |reader: &Reader, visual: &mut VisualTestContext| {
         reader.read_with(visual, |reader, _| reader.loading_line().map(|line| line.0))
     };
