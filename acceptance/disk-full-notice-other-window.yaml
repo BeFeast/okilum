@@ -1,0 +1,47 @@
+# #4347: the notice about a full disk is in one window and the next successful
+# save comes from another: the notice closes there too.
+appearance: light
+state_disk_mib: 16
+preferences:
+  note_open_mode: read
+  vault_open: new
+note: |
+  # Harbor ledger
+
+  Lanterns hang along the quay.
+region: &all [0, 0, 1366, 768]
+ready_text: Lanterns hang along
+wait_for_vault: 20
+steps:
+  - id: second-window
+    mark_window: first
+    keys: [n]
+    mods: [ctrl, shift]
+    wait: 3
+    text_order: [Lanterns hang along, Lanterns hang along]
+  - id: told-in-the-second-window
+    state_disk_full: true
+    keys: [w]
+    mods: [ctrl, alt]
+    wait: 1
+    region: [683, 0, 683, 768]
+    text: The disk is full
+  - id: not-in-the-first-window
+    focus_window: first
+    region: [0, 0, 683, 768]
+    text: Lanterns hang along
+    text_absent: disk is full
+  - id: first-window-saves
+    state_disk_full: false
+    keys: [w]
+    mods: [ctrl, alt]
+    wait: 1
+    region: *all
+    text_order: [Lanterns hang along, Lanterns hang along]
+    text_absent: disk is full
+  - id: later-save
+    keys: [w]
+    mods: [ctrl, alt]
+    wait: 3
+    region: *all
+    text_absent: disk is full
