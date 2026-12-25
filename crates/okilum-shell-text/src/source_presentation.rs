@@ -40,10 +40,6 @@ pub mod code_languages;
 #[path = "source_presentation/navigation_inventory.rs"]
 pub mod navigation_inventory;
 
-#[allow(dead_code)] // Explicitly unselected until the consumer activation contract is proven.
-#[path = "source_presentation/publication_adapter.rs"]
-pub mod publication_adapter;
-
 pub const BODY_FONT: &str = "Noto Sans";
 pub const CODE_FONT: &str = "Cascadia Code";
 
@@ -1027,18 +1023,6 @@ impl CachedProvider {
 
 /// Rendered blocks: every table or image not touched by the caret, selection,
 /// composition or replacement (edges included), by whole projected lines.
-fn table_blocks(
-    text: &str,
-    tables: Vec<Range<usize>>,
-    active: impl Iterator<Item = Range<usize>> + Clone,
-) -> Vec<ProjectionBlock> {
-    table_blocks_indexed(text, tables, active, |at| {
-        text.as_bytes()[..at]
-            .iter()
-            .filter(|&&b| b == b'\n')
-            .count()
-    })
-}
 fn table_blocks_indexed(
     text: &str,
     tables: Vec<Range<usize>>,
@@ -1200,14 +1184,6 @@ impl<T: PresentationMap> PresentationMap for Arc<T> {
     }
     fn map_source(&self, offset: usize) -> Option<usize> {
         self.as_ref().map_source(offset)
-    }
-}
-impl PresentationMap for okilum_core::source_classifier::presentation::View<'_> {
-    fn display_text(&self) -> &str {
-        self.display()
-    }
-    fn map_source(&self, offset: usize) -> Option<usize> {
-        self.source_to_display(offset).ok()
     }
 }
 
@@ -1396,22 +1372,6 @@ fn projection_decorations(
             Vec::new()
         },
     })
-}
-
-/// One entry per projected line that starts with container syntax or
-/// indentation: its soft-wrapped rows hang under the text after it, so the
-/// bullet, number, task box or `>` forms a gutter (#1641). Container syntax
-/// is never concealed, so caret reveal leaves the prefix and the rows alone.
-/// Only each line's first bytes are read; the newline scan is a byte search.
-pub fn container_line_indents(display: &str) -> Vec<LineIndent> {
-    display
-        .split('\n')
-        .enumerate()
-        .filter_map(|(line, text)| {
-            let prefix = container_prefix(text.strip_suffix('\r').unwrap_or(text));
-            (prefix > 0).then_some(LineIndent { line, prefix })
-        })
-        .collect()
 }
 
 /// Bytes of `line` before its text: indentation, `>` delimiters, list
@@ -3650,10 +3610,13 @@ This paragraph remains ordinary Markdown.
         ] {
             assert_eq!(container_prefix(line), prefix, "{line:?}");
         }
-        let indents = container_line_indents("# Title\r\n- item\r\ntext\n> quote\n");
+        let source = source("# Title\r\n- item\r\ntext\n> quote\n");
+        let projection = CachedProvider::classify(source.clone())
+            .compose(&source, &inactive(&source))
+            .unwrap();
         assert_eq!(
-            indents,
-            vec![
+            projection.line_indents(),
+            [
                 LineIndent { line: 1, prefix: 2 },
                 LineIndent { line: 3, prefix: 2 }
             ]
