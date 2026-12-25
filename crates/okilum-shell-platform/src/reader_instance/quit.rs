@@ -51,9 +51,22 @@ thread_local! {
     static BY_USER: Cell<bool> = const { Cell::new(false) };
 }
 
-/// The updater cancelled the quit: Okilum stays open.
+/// The updater cancelled the quit: Okilum stays open, and a later quit is not
+/// one for that update.
 pub fn quit_cancelled() {
     BY_USER.set(false);
+    STAY_CLOSED.store(false, Ordering::SeqCst);
+}
+
+/// No quit of this process starts Okilum again. Any thread may ask.
+pub(super) fn ends_for_good() -> bool {
+    closing_for_update() || SESSION_ENDED.load(Ordering::SeqCst)
+}
+
+/// Whether the end of this quit opens what is left. Only then may a request be
+/// answered "OK" during it. On the UI thread.
+fn starts_again() -> bool {
+    BY_USER.get() && !ends_for_good()
 }
 
 struct Serving(Rc<Queue>);
@@ -124,7 +137,7 @@ impl Queue {
     }
 
     /// The quit has begun: from now on the listener answers "OK" only to what
-    /// the next start can still carry.
+    /// the next start can still carry, and to nothing if there is none.
     fn begin(&self) {
         let lock = self.lock.borrow();
         let Some(lock) = lock.as_ref() else {
@@ -135,6 +148,10 @@ impl Queue {
         }
         let mut room = lock.room();
         if room.is_some() {
+            return;
+        }
+        if !starts_again() {
+            *room = Some(0);
             return;
         }
         let (mut free, mut lost) = (LIMIT, 0);
@@ -215,13 +232,9 @@ impl Queue {
         let Some(lock) = self.lock.take() else {
             return;
         };
-        if closing_for_update() {
-            lock.withdraw();
-        }
         let index_dir = lock.index_dir.clone();
         drop(lock);
-        let ended = closing_for_update() || SESSION_ENDED.load(Ordering::SeqCst);
-        if left.is_empty() || !BY_USER.get() || ended {
+        if left.is_empty() || !starts_again() {
             return;
         }
         // The options of this process; each request carries its own.

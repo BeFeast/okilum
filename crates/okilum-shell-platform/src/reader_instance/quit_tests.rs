@@ -542,3 +542,165 @@ fn a_successor_without_history_hands_nothing_to_another_owner() {
         assert!(!log.contains("private"), "{log}");
     }
 }
+
+/// What a start does that read the endpoint before the quit withdrew it.
+/// Returns whether the owner answered "OK".
+#[cfg(target_os = "linux")]
+fn answered(state: &Path, endpoint: &Endpoint, link: &str) -> bool {
+    let mut intent = intent();
+    intent.link = Some(link.into());
+    let mut request = intent.request(state).unwrap();
+    request.nonce = endpoint.nonce.clone();
+    let address = (std::net::Ipv4Addr::LOCALHOST, endpoint.port);
+    let mut stream = TcpStream::connect(address).unwrap();
+    let line = serde_json::to_string(&request).unwrap() + "\n";
+    stream.write_all(line.as_bytes()).unwrap();
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    answer == b"OK\n"
+}
+
+#[cfg(target_os = "linux")]
+fn endpoint(state: &Path) -> Endpoint {
+    serde_json::from_slice(&std::fs::read(state.join(DESCRIPTOR)).unwrap()).unwrap()
+}
+
+/// A quit without the user's Quit; `during` runs while its saves block.
+#[cfg(target_os = "linux")]
+fn end_with_blocked_save(cx: &mut TestAppContext, during: impl FnOnce() + 'static) {
+    let mut during = Some(during);
+    cx.update(|cx: &mut App| {
+        cx.on_app_quit(move |_| {
+            during.take().unwrap()();
+            async {}
+        })
+        .detach();
+    });
+    cx.quit();
+}
+
+/// Its sender keeps the link, and opens it when the lock is free.
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn a_quit_after_sigterm_answers_no_request(cx: &mut TestAppContext) {
+    if !crate::full_disk::in_child(
+        "reader_instance::quit_tests::a_quit_after_sigterm_answers_no_request",
+    ) {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let state = fixture.path().to_owned();
+    let owner = owner(&state, cx);
+    let (known, sender) = (endpoint(&state), state.clone());
+    assert!(answered(&state, &known, A), "control: before the quit");
+    cx.run_until_parked();
+    session_ended();
+    end_with_blocked_save(cx, move || {
+        assert!(!answered(&sender, &known, B), "answered and dropped");
+    });
+    assert!(owner.reopened().is_empty());
+    assert_eq!(*owner.opened.borrow(), [Some(A.to_owned())]);
+    assert!(state.join(DESCRIPTOR).exists(), "a start may take over");
+    assert_eq!(restarted(&state, Vec::new()), []);
+}
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn an_update_quit_answers_no_request(cx: &mut TestAppContext) {
+    if !crate::full_disk::in_child("reader_instance::quit_tests::an_update_quit_answers_no_request")
+    {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let state = fixture.path().to_owned();
+    let owner = owner(&state, cx);
+    let (known, sender) = (endpoint(&state), state.clone());
+    assert!(answered(&state, &known, A), "control: before the quit");
+    cx.run_until_parked();
+    stay_closed();
+    end_with_blocked_save(cx, move || {
+        assert!(!answered(&sender, &known, B), "answered and dropped");
+        let Err(error) = connect_reserved(sender, intent(), None) else {
+            panic!("took the lock from the new version");
+        };
+        assert_eq!(error.downcast_ref(), Some(&NotHandedOver::Closing));
+    });
+    assert!(owner.reopened().is_empty());
+    assert!(!state.join(DESCRIPTOR).exists());
+}
+
+/// The user quits, and SIGTERM arrives during the saves of that quit.
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn sigterm_during_a_users_quit_ends_the_answers(cx: &mut TestAppContext) {
+    if !crate::full_disk::in_child(
+        "reader_instance::quit_tests::sigterm_during_a_users_quit_ends_the_answers",
+    ) {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let state = fixture.path().to_owned();
+    let owner = owner(&state, cx);
+    let (known, sender) = (endpoint(&state), state.clone());
+    quit_with_blocked_save(cx, move || {
+        assert!(answered(&sender, &known, A), "control: it starts again");
+        session_ended();
+        assert!(!answered(&sender, &known, B), "answered and dropped");
+    });
+    assert!(owner.reopened().is_empty());
+}
+
+/// macOS: the later quit is the user's own, not one for the cancelled update.
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn a_cancelled_update_quit_leaves_an_ordinary_quit(cx: &mut TestAppContext) {
+    if !crate::full_disk::in_child(
+        "reader_instance::quit_tests::a_cancelled_update_quit_leaves_an_ordinary_quit",
+    ) {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let state = fixture.path().to_owned();
+    let owner = owner_with(&state, true, cx);
+    stay_closed();
+    quit_cancelled();
+    let sender = state.clone();
+    quit_with_blocked_save(cx, move || launch(&sender, Some(A)));
+    assert_eq!(links(&owner.reopened()), [Some(A.into())]);
+    assert!(state.join(DESCRIPTOR).exists(), "withdrawn for no update");
+}
+
+/// The retry was past its check when the quit withdrew the endpoint.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_endpoint_published_during_an_update_quit_is_gone_before_the_lock_is_free() {
+    if !crate::full_disk::in_child(
+        "reader_instance::quit_tests::an_endpoint_published_during_an_update_quit_is_gone_before_the_lock_is_free",
+    ) {
+        return;
+    }
+    for for_update in [false, true] {
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().to_owned();
+        let Ok(Instance::Primary(mut owner, _requests)) =
+            connect_reserved(state.clone(), intent(), None)
+        else {
+            panic!("primary expected");
+        };
+        let (running, ended) = mpsc::channel::<()>();
+        let directory = state.clone();
+        let retry = std::thread::spawn(move || {
+            // Until the owner ends it, so after its withdrawal.
+            let _ = ended.recv();
+            publish(&directory, b"{}").unwrap();
+        });
+        owner.retry = Some((running, retry));
+        if for_update {
+            stay_closed();
+        }
+        owner.withdraw();
+        drop(owner);
+        let left = state.join(DESCRIPTOR).exists();
+        assert_eq!(left, !for_update, "control: the retry did publish");
+    }
+}

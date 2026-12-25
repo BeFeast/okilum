@@ -152,6 +152,10 @@ impl Drop for Ownership {
             drop(running);
             let _ = retry.join();
         }
+        // The retry may have published after the quit withdrew the endpoint.
+        if quit::closing_for_update() {
+            self.withdraw();
+        }
         // A request that was just taken is answered before the lock is free, or
         // its sender would open it as well. Nothing is taken after that.
         *self.room() = Some(0);
@@ -303,6 +307,10 @@ pub fn connect_reopening(
                                 continue;
                             }
                             if let Some(free) = room.as_mut() {
+                                // SIGTERM can follow the user's quit.
+                                if quit::ends_for_good() {
+                                    continue;
+                                }
                                 let Some(left) = free.checked_sub(quit::cost(&request)) else {
                                     continue;
                                 };
@@ -339,7 +347,7 @@ pub fn connect_reopening(
                             == Err(mpsc::RecvTimeoutError::Timeout)
                         {
                             if quit::closing_for_update() {
-                                break;
+                                continue; // the updater can still cancel (macOS)
                             }
                             if publish(&directory, &descriptor).is_ok() {
                                 okilum_shell_kit::storage_failure::saved(ENDPOINT);
@@ -531,7 +539,10 @@ fn hung_up(stream: &TcpStream) -> bool {
     }
     let gone = match stream.peek(&mut [0]) {
         Ok(read) => read == 0,
-        Err(error) => error.kind() != std::io::ErrorKind::WouldBlock,
+        Err(error) => !matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+        ),
     };
     gone || stream.set_nonblocking(false).is_err()
 }
