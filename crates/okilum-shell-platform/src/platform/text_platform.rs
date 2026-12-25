@@ -61,7 +61,11 @@ impl Platform for TextPlatform {
         self.text.clone()
     }
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
-        self.inner.run(on_finish_launching)
+        let executor = self.inner.foreground_executor();
+        self.inner.run(Box::new(move || {
+            crate::first_window::watch(&executor);
+            on_finish_launching()
+        }))
     }
     fn quit(&self) {
         self.inner.quit()

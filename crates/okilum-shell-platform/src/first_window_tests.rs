@@ -153,10 +153,8 @@ mod launches {
         }
     }
 
-    /// The part of the app's `run` that opens windows: like the start screen
-    /// after a saved window, each next one is tried once `between` has passed.
-    fn start(state: PathBuf, windows: usize, between: Duration) {
-        let intent = LaunchIntent {
+    fn intent() -> LaunchIntent {
+        LaunchIntent {
             vault: None,
             open_path: None,
             note: None,
@@ -168,9 +166,14 @@ mod launches {
             link: None,
             single_file: false,
             new_draft: false,
-        };
-        let Ok(Instance::Primary(_lock, _requests)) = connect_reserved(state.clone(), intent, None)
-        else {
+        }
+    }
+
+    /// The part of the app's `run` that opens windows: like the start screen
+    /// after a saved window, each next one is tried once `between` has passed.
+    fn start(state: PathBuf, windows: usize, between: Duration) {
+        let owner = connect_reserved(state.clone(), intent(), None);
+        let Ok(Instance::Primary(_lock, _requests)) = owner else {
             panic!("control: this launch owns the state");
         };
         leak_lock();
@@ -290,6 +293,92 @@ mod launches {
         );
         launched.assert_told("the graphics system of this computer", "DirectX devices");
         assert_eq!(launched.log().matches("window_open_failed").count(), 2);
+    }
+
+    /// A second start is answered while the main thread still handles the only
+    /// failed window. The request waits in the queue; its window can open.
+    #[test]
+    fn a_request_queued_before_the_last_attempt_ends_is_opened() {
+        const TEST: &str = "a_request_queued_before_the_last_attempt_ends_is_opened";
+        if let Some(state) = child() {
+            let owner = connect_reserved(state.clone(), intent(), None);
+            let Ok(Instance::Primary(_lock, requests)) = owner else {
+                panic!("control: this launch owns the state");
+            };
+            let trace = Trace::new(Some(state.clone()), None);
+            guard(Some(trace.clone()));
+            fail_next_windows(1);
+            return crate::platform::text_platform::application().run(move |cx| {
+                let queue = requests.clone();
+                // Like the app's own loop over this queue.
+                cx.spawn(async move |cx| {
+                    while queue.recv().await.is_ok() {
+                        let opening = cx.update(|cx| {
+                            let opening =
+                                cx.open_window(Default::default(), |_, cx| cx.new(|_| Empty));
+                            (attempt(), opening)
+                        });
+                        let trace = trace.clone();
+                        cx.spawn(async move |cx| {
+                            let (_attempt, opening) = opening;
+                            opening.await.unwrap();
+                            // It stays: nothing ends the launch any more.
+                            cx.background_executor()
+                                .timer(Duration::from_millis(500))
+                                .await;
+                            trace.flush();
+                            std::process::exit(0);
+                        })
+                        .detach();
+                    }
+                })
+                .detach();
+                let last = attempt();
+                let opening = cx.open_window(Default::default(), |_, cx| cx.new(|_| Empty));
+                cx.spawn(async move |_| {
+                    let _last = last;
+                    assert!(opening.await.is_err(), "control: it fails");
+                    std::thread::spawn(move || {
+                        let second = connect_reserved(state, intent(), None);
+                        assert!(matches!(second, Ok(Instance::Forwarded)), "control");
+                    });
+                    while requests.is_empty() {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                })
+                .detach();
+            });
+        }
+        let launched = run(TEST, &[("GPUI_HEADLESS", "1")]);
+        let output = String::from_utf8_lossy(&launched.output.stderr).into_owned();
+        assert_eq!(launched.output.status.code(), Some(0), "{output}");
+        assert!(launched.log().contains("window_open_failed"), "control");
+        launched.assert_nothing_told();
+    }
+
+    /// Descriptors far above the usual limits are swept too, where the system
+    /// allows them.
+    #[test]
+    fn the_sweep_reaches_the_highest_open_descriptor() {
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let mut limits = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+        limits.current = limits.maximum;
+        rustix::process::setrlimit(rustix::process::Resource::Nofile, limits).unwrap();
+        let wanted = match limits.maximum {
+            Some(maximum) if maximum <= 70_000 => maximum as i32 - 100,
+            _ => 70_000,
+        };
+        let source = std::os::fd::AsRawFd::as_raw_fd(&file);
+        // SAFETY: plain calls on descriptors of this test.
+        let high = unsafe { libc::fcntl(source, libc::F_DUPFD, wanted) };
+        assert!(
+            high >= wanted,
+            "control: {}",
+            std::io::Error::last_os_error()
+        );
+        assert!(descriptor_limit() > high);
+        // SAFETY: as above.
+        unsafe { libc::close(high) };
     }
 
     /// An attempt that never ends does not keep a hidden process for ever.

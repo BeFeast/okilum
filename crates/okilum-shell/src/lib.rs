@@ -952,11 +952,6 @@ fn set_startup_menus(cx: &mut App) {
 /// Entry point of the shipped `okilum` binary (`src/main.rs`).
 #[doc(hidden)]
 pub fn run() {
-    // The message of a launch that could not open its first window (#4009).
-    #[cfg(windows)]
-    if let Some(code) = okilum_shell_platform::first_window::message_entry() {
-        std::process::exit(code);
-    }
     // The GPU pipeline warm-up helper (#3563): compile, report, exit.
     #[cfg(target_os = "linux")]
     if let Some(code) = gpu_warmup::child_entry() {
@@ -966,6 +961,11 @@ pub fn run() {
     // (#1610): forward the prompt to the running app and exit before any
     // app, updater or GUI initialization.
     if let Some(code) = okilum_core::ssh_askpass::helper_entry() {
+        std::process::exit(code);
+    }
+    // The message of a launch that could not open its first window (#4009).
+    #[cfg(windows)]
+    if let Some(code) = okilum_shell_platform::first_window::message_entry() {
         std::process::exit(code);
     }
     // `okilum probe vault|search …` (#3771): read-only headless checks that exit
@@ -1076,8 +1076,6 @@ pub fn run() {
         process_start,
         reader_diagnostics::start_details(),
     );
-    // A first window that cannot open ends this process with a message (#4009).
-    okilum_shell_platform::first_window::guard(Some(diagnostics.clone()));
     // A QA binary built with GPUI test-support behaves differently (#1043).
     diagnostics.event(
         "build_info",
@@ -1136,6 +1134,8 @@ pub fn run() {
             std::process::exit(2);
         }
     };
+    // A first window that cannot open ends this process with a message (#4009).
+    okilum_shell_platform::first_window::guard(Some(diagnostics.clone()));
 
     if opts.no_history {
         reader_history::disable_recording();

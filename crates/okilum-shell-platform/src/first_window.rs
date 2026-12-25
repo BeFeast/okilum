@@ -45,6 +45,8 @@ struct Launch {
     failure: Option<String>,
     /// Set when the only window of this process says why it did not start.
     refusal: Option<&'static str>,
+    /// Tells [`watch`] that no attempt is left.
+    over: Option<async_channel::Sender<()>>,
 }
 
 /// The launch, until its first window is created.
@@ -63,6 +65,7 @@ pub fn guard(trace: Option<Trace>) {
         main: std::thread::current().id(),
         failure: None,
         refusal: None,
+        over: None,
     });
     static HOOK: Once = Once::new();
     HOOK.call_once(|| {
@@ -111,10 +114,47 @@ pub fn attempt() -> Attempt {
 
 impl Drop for Attempt {
     fn drop(&mut self) {
-        if ATTEMPTS.fetch_sub(1, Ordering::SeqCst) == 1 {
-            give_up();
+        if ATTEMPTS.fetch_sub(1, Ordering::SeqCst) != 1 {
+            return;
+        }
+        let over = launch().as_ref().and_then(|launch| launch.over.clone());
+        match over.map(|over| over.try_send(())) {
+            Some(Ok(()) | Err(async_channel::TrySendError::Full(()))) => {}
+            // No app runs that could still open a window.
+            None | Some(Err(async_channel::TrySendError::Closed(()))) => give_up(),
         }
     }
+}
+
+/// Decide the end of the launch one turn of the main thread after its last
+/// attempt. A second start that was answered may still wait in the queue of
+/// `reader_instance`: its request woke the loop there earlier, so it is taken
+/// before this and has its own attempt. The same holds for files and links from
+/// the system. What arrives after this turn, while the process ends, is lost.
+pub(crate) fn watch(executor: &gpui::ForegroundExecutor) {
+    let (over, ended) = async_channel::bounded(1);
+    match launch().as_mut() {
+        Some(launch) => launch.over = Some(over),
+        None => return,
+    }
+    // The first window drops the sender with the launch, which ends this.
+    let deciding = async move {
+        while ended.recv().await.is_ok() {
+            let mut turned = false;
+            std::future::poll_fn(|cx| {
+                if std::mem::replace(&mut turned, true) {
+                    return std::task::Poll::Ready(());
+                }
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            })
+            .await;
+            if ATTEMPTS.load(Ordering::SeqCst) == 0 {
+                give_up();
+            }
+        }
+    };
+    executor.spawn(deciding).detach();
 }
 
 /// End a launch that has no window left to wait for. One where no window
@@ -284,8 +324,7 @@ fn show(text: &str) -> std::io::Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
-    // SAFETY: `sysconf` has no preconditions.
-    let limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }.clamp(1024, 1 << 16) as i32;
+    let limit = descriptor_limit();
     // SAFETY: only async-signal-safe system calls between fork and exec.
     unsafe {
         command.pre_exec(move || {
@@ -296,12 +335,25 @@ fn show(text: &str) -> std::io::Result<()> {
     command.spawn().map(drop)
 }
 
+/// One more than the highest open descriptor. Reading the table allocates, which
+/// is not safe between fork and exec, so it is read just before. That leaves out
+/// one that another thread opens in between, above all others and without
+/// close-on-exec; the instance lock is open long before.
+#[cfg(unix)]
+fn descriptor_limit() -> i32 {
+    let open = std::fs::read_dir("/dev/fd").into_iter().flatten().flatten();
+    let highest = open.filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok());
+    // Without the table: more than a desktop app has open.
+    highest.max().map_or(1 << 16, |highest| highest + 1)
+}
+
 /// The message outlives this process, so it must not keep the instance lock or
 /// anything else open. Rust opens files that way, a graphics driver may not.
 #[cfg(unix)]
 fn close_on_exec(limit: i32) {
     #[cfg(target_os = "linux")]
-    // SAFETY: only marks descriptors; an older kernel refuses the call.
+    // All of them at once.
+    // SAFETY: only marks descriptors; a kernel before 5.11 refuses the call.
     if unsafe {
         libc::syscall(libc::SYS_close_range, 3, u32::MAX, 4 /* CLOEXEC */)
     } == 0
