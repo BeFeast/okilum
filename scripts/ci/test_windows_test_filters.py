@@ -27,8 +27,8 @@ from test_macos_test_filters import ROOT, target_tests, unmatched
 
 WORKFLOWS = ROOT / '.github/workflows'
 POWERSHELL = ('forgejo-native-core.yml', 'forgejo-native-shell.yml')
-BASH = ('embeds-native.yml', 'manager-panels-native.yml', 'manifests-native.yml',
-        'math-native.yml', 'rules-native.yml', 'updater-native.yml')
+BASH = ('embeds-native.yml', 'manager-cleanup-native.yml', 'manager-panels-native.yml',
+        'manifests-native.yml', 'math-native.yml', 'rules-native.yml', 'updater-native.yml')
 
 
 def script(name):

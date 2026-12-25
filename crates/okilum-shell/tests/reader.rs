@@ -70,7 +70,14 @@ mod prepared_links {
 }
 
 mod project {
+    mod agent_rules {
+        mod tests;
+    }
     mod agent_skills {
+        mod tests;
+    }
+    #[cfg(native_manager)]
+    mod links {
         mod tests;
     }
     #[cfg(native_manager)]
@@ -119,6 +126,10 @@ mod reader_code_file {
     mod view_tests;
 }
 
+mod reader_confirm {
+    mod tests;
+}
+
 mod reader_context_menu {
     mod tests;
 }
@@ -147,6 +158,10 @@ mod reader_deleted_note {
 
 mod reader_delimited {
     mod toolbar_tests;
+}
+
+mod reader_diagnostics {
+    mod tests;
 }
 
 mod reader_document_menu {
