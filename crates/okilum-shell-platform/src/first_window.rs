@@ -5,28 +5,36 @@
 //! and the process stayed behind hidden: it held the instance lock and answered
 //! every later start itself.
 //!
-//! Until a first window is there, a failure is written to the diagnostic log
-//! and told in a native message, and the process ends with [`EXIT`]. The
-//! message is another process that needs neither GPUI nor the GPU. The launch
-//! ends at once and does not wait for it, so the lock is free while it is read.
+//! Until a first window is there, a failure is written to the diagnostic log.
+//! Once every [`attempt`] of the launch is over and none has opened a window,
+//! the cause is told in a native message and the process ends with [`EXIT`].
+//! The message is another process that needs neither GPUI nor the GPU. The
+//! launch does not wait for it, so the lock is free while it is read.
+//!
+//! The first window that is created ends all of this, also the one that
+//! explains a refused start: from then on failures and panics are ordinary.
 //!
 //! Nothing is active before [`guard`]: helpers, harnesses and tests that open
 //! windows through the same platform keep GPUI's behaviour.
-use crate::diagnostic_trace::Trace;
-use gpui::App;
+use crate::diagnostic_trace::{Trace, LOG_FILE};
+#[cfg(unix)]
+use std::process::Command;
 use std::{
-    path::Path,
-    process::{Command, Stdio},
-    sync::{Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex, MutexGuard, Once,
+    },
     thread::ThreadId,
     time::Duration,
 };
 
 /// The status of a launch that could not open its first window.
 pub const EXIT: i32 = 1;
-/// A launch may try more windows after one that failed: the start screen after
-/// a saved window. None of these waits for anything slow.
-const GRACE: Duration = Duration::from_secs(1);
+/// Normally the attempts themselves say when a launch is over. This is only for
+/// one that gives no sign after a window failed: a folder on a dead share can
+/// block a check, or a window is opened outside any attempt. Such a check can
+/// take minutes and still succeed, so this is far longer.
+const LAST_RESORT: Duration = Duration::from_secs(10 * 60);
 const TITLE: &str = "Okilum could not start";
 
 struct Launch {
@@ -35,15 +43,13 @@ struct Launch {
     main: ThreadId,
     /// The first window that failed names the cause best.
     failure: Option<String>,
-    created: bool,
-    /// A window was created and GPUI came back from opening it.
-    opened: bool,
     /// Set when the only window of this process says why it did not start.
     refusal: Option<&'static str>,
-    wake: Option<async_channel::Sender<()>>,
 }
 
+/// The launch, until its first window is created.
 static LAUNCH: Mutex<Option<Launch>> = Mutex::new(None);
+static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
 
 fn launch() -> MutexGuard<'static, Option<Launch>> {
     LAUNCH.lock().unwrap_or_else(|poison| poison.into_inner())
@@ -52,35 +58,32 @@ fn launch() -> MutexGuard<'static, Option<Launch>> {
 /// Watch this process. Call on the main thread, before GPUI connects to the
 /// display and the GPU; `trace` is `None` where nothing may be written.
 pub fn guard(trace: Option<Trace>) {
-    let previous = launch().replace(Launch {
+    *launch() = Some(Launch {
         trace,
         main: std::thread::current().id(),
         failure: None,
-        created: false,
-        opened: false,
         refusal: None,
-        wake: None,
     });
-    if previous.is_some() {
-        return;
-    }
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        hook(info);
-        // Never wait here: the panic may have come from under this lock.
-        let Ok(launch) = LAUNCH.try_lock() else {
-            return;
-        };
-        let here = std::thread::current().id();
-        let Some(launch) = launch.as_ref().filter(|l| l.main == here && !l.opened) else {
-            return;
-        };
-        let payload = info.payload();
-        let message = (payload.downcast_ref::<String>().map(String::as_str))
-            .or_else(|| payload.downcast_ref::<&str>().copied())
-            .unwrap_or("panic");
-        end(launch, message);
-    }));
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            hook(info);
+            // Never wait here: the panic may have come from under this lock.
+            let Ok(launch) = LAUNCH.try_lock() else {
+                return;
+            };
+            let here = std::thread::current().id();
+            let Some(launch) = launch.as_ref().filter(|launch| launch.main == here) else {
+                return;
+            };
+            let payload = info.payload();
+            let message = (payload.downcast_ref::<String>().map(String::as_str))
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("panic");
+            end(launch, launch.failure.as_deref().unwrap_or(message));
+        }));
+    });
 }
 
 /// The start was refused with `message`, and a window is about to say so. If
@@ -94,68 +97,97 @@ pub fn refuse(message: &'static str) {
     }
 }
 
-/// Watch the windows of the launch from inside the app.
-pub fn watch(cx: &mut App) {
-    let (wake, attempts) = async_channel::unbounded();
-    match launch().as_mut() {
-        Some(launch) => launch.wake = Some(wake),
-        None => return,
-    }
-    cx.spawn(async move |cx| {
-        while attempts.recv().await.is_ok() {
-            if settled() {
-                return;
-            }
-            cx.background_executor().timer(GRACE).await;
-            if settled() {
-                return;
-            }
-            if let Some(launch) = launch().as_ref() {
-                end(launch, launch.failure.as_deref().unwrap_or("no window"));
-            }
-        }
-    })
-    .detach();
+/// Something that may still open the first window; see [`attempt`].
+#[must_use]
+pub struct Attempt(());
+
+/// Hold this from the decision to open a window until the window is there or
+/// its failure is handled, across everything loaded in between. A fallback
+/// takes its own before the attempt it replaces is over.
+pub fn attempt() -> Attempt {
+    ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+    Attempt(())
 }
 
-/// Whether a window is there. The task that asks runs after GPUI has built and
-/// drawn it, so from now on a panic is no longer a failed launch.
-fn settled() -> bool {
-    launch().as_mut().is_none_or(|launch| {
-        launch.opened |= launch.created;
-        launch.opened
-    })
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        if ATTEMPTS.fetch_sub(1, Ordering::SeqCst) == 1 {
+            give_up();
+        }
+    }
+}
+
+/// End a launch that has no window left to wait for. One where no window
+/// failed goes on: it was asked for none, or for one that is still to come.
+fn give_up() {
+    if let Some(launch) = launch().as_ref() {
+        if let Some(cause) = &launch.failure {
+            end(launch, cause);
+        }
+    }
+}
+
+/// See [`LAST_RESORT`]. A thread of its own, because the main one may hang.
+fn give_up_after(wait: Duration) {
+    let waiting = std::thread::Builder::new()
+        .name("first-window".into())
+        .spawn(move || {
+            std::thread::sleep(wait);
+            give_up();
+        });
+    if let Err(error) = waiting {
+        diagnostic_error!("Cannot limit the wait for a first window: {error}");
+    }
 }
 
 /// Every window the platform creates, or fails to create, comes through here.
-pub(crate) fn attempted<T>(window: anyhow::Result<T>) -> anyhow::Result<T> {
-    let mut launch = launch();
-    let Some(launch) = launch.as_mut().filter(|launch| !launch.opened) else {
-        return window;
-    };
-    let window = match hidden() {
-        true => window.and(Err(anyhow::anyhow!(
+pub(crate) fn attempted<T>(open: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    if launch().is_none() {
+        return open();
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    let fails = FAILING.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+    #[cfg(not(any(test, feature = "test-support")))]
+    let fails: Result<usize, usize> = Err(0);
+    // GPUI may panic in there, so the lock is not held.
+    let window = if fails.is_ok() {
+        Err(anyhow::anyhow!("Creating DirectX devices: test"))
+    } else if hidden() {
+        Err(anyhow::anyhow!(
             "no display server: neither WAYLAND_DISPLAY nor DISPLAY is set"
-        ))),
-        false => window,
+        ))
+    } else {
+        open()
     };
+    let mut watched = launch();
     match &window {
-        Ok(_) => launch.created = true,
+        Ok(_) => *watched = None,
         Err(error) => {
-            let cause = format!("{error:#}");
-            if let Some(trace) = &launch.trace {
-                trace.event("window_open_failed", serde_json::json!({ "error": cause }));
-            }
-            launch.failure.get_or_insert(cause);
-            if launch.refusal.is_some() {
-                end(launch, launch.failure.as_deref().unwrap_or_default());
+            if let Some(launch) = watched.as_mut() {
+                let cause = format!("{error:#}");
+                if let Some(trace) = &launch.trace {
+                    trace.event("window_open_failed", serde_json::json!({ "error": cause }));
+                }
+                if launch.refusal.is_some() {
+                    end(launch, &cause);
+                }
+                if launch.failure.is_none() {
+                    launch.failure = Some(cause);
+                    give_up_after(LAST_RESORT);
+                }
             }
         }
     }
-    if let Some(wake) = &launch.wake {
-        let _ = wake.try_send(());
-    }
     window
+}
+
+#[cfg(any(test, feature = "test-support"))]
+static FAILING: AtomicUsize = AtomicUsize::new(0);
+
+/// Test seam: the next `count` windows of a guarded launch cannot be created.
+#[cfg(any(test, feature = "test-support"))]
+pub fn fail_next_windows(count: usize) {
+    FAILING.store(count, Ordering::SeqCst);
 }
 
 /// Without a display server GPUI opens windows on Linux that nobody can see.
@@ -171,7 +203,6 @@ fn hidden() -> bool {
 /// Log the cause, start the message and end this process. No quit handler
 /// runs: they would save the empty set of windows over the user's.
 fn end(launch: &Launch, cause: &str) -> ! {
-    let log = launch.trace.as_ref().and_then(Trace::log_file);
     if let Some(trace) = &launch.trace {
         trace.exit_now(
             "first_window_failed",
@@ -181,7 +212,7 @@ fn end(launch: &Launch, cause: &str) -> ! {
     diagnostic_error!("Cannot open the first window: {cause}");
     let text = match launch.refusal {
         Some(refusal) => refusal.to_owned(),
-        None => message(cause, log.as_deref()),
+        None => message(cause, launch.trace.is_some()),
     };
     if let Err(error) = show(&text) {
         diagnostic_error!("{TITLE}. {text}\nCannot show this message: {error}");
@@ -200,7 +231,7 @@ fn leave() -> ! {
     std::process::exit(EXIT)
 }
 
-fn message(cause: &str, log: Option<&Path>) -> String {
+fn message(cause: &str, logged: bool) -> String {
     let cause = cause.to_lowercase();
     let names = |words: &[&str]| words.iter().any(|word| cause.contains(word));
     let (reason, advice) = if names(&["wayland", "x11", "display server", "headless"]) {
@@ -234,33 +265,59 @@ fn message(cause: &str, log: Option<&Path>) -> String {
              Okilum, install the version you had before.",
         )
     };
-    let mut text = format!(
-        "Okilum could not open its window: {reason}. Your notes and settings are \
-         unchanged.\n\n{advice}"
-    );
-    if let Some(log) = log {
-        text.push_str(&format!("\n\nTechnical details: {}", log.display()));
+    let mut text = format!("Okilum could not open its window: {reason}.\n\n{advice}");
+    if logged {
+        text.push_str(&format!(
+            "\n\nTechnical details are in the file {LOG_FILE} in Okilum’s data folder."
+        ));
     }
     text
 }
 
 /// Start the native message in a process of its own.
+#[cfg(unix)]
 fn show(text: &str) -> std::io::Result<()> {
-    let mut command = native(text)?;
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    use std::{os::unix::process::CommandExt as _, process::Stdio};
+    let mut command = native(text);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .map(drop)
+        .process_group(0);
+    // SAFETY: `sysconf` has no preconditions.
+    let limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }.clamp(1024, 1 << 16) as i32;
+    // SAFETY: only async-signal-safe system calls between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            close_on_exec(limit);
+            Ok(())
+        });
+    }
+    command.spawn().map(drop)
+}
+
+/// The message outlives this process, so it must not keep the instance lock or
+/// anything else open. Rust opens files that way, a graphics driver may not.
+#[cfg(unix)]
+fn close_on_exec(limit: i32) {
+    #[cfg(target_os = "linux")]
+    // SAFETY: only marks descriptors; an older kernel refuses the call.
+    if unsafe {
+        libc::syscall(libc::SYS_close_range, 3, u32::MAX, 4 /* CLOEXEC */)
+    } == 0
+    {
+        return;
+    }
+    for descriptor in 3..limit {
+        // SAFETY: a number that is not open is refused.
+        unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
 }
 
 /// Linux has no message box of its own: use the first tool that is there and
 /// works. One that ends with an error at once has shown nothing.
 #[cfg(not(any(windows, target_os = "macos")))]
-fn native(text: &str) -> std::io::Result<Command> {
+fn native(text: &str) -> Command {
     const SCRIPT: &str = r#"
 try() {
     command -v "$1" >/dev/null || return 1
@@ -281,11 +338,11 @@ $2"
         .args(["-c", SCRIPT, "okilum", TITLE, text])
         // These tools belong to the system, not to our AppImage.
         .env_remove("LD_LIBRARY_PATH");
-    Ok(command)
+    command
 }
 
 #[cfg(target_os = "macos")]
-fn native(text: &str) -> std::io::Result<Command> {
+fn native(text: &str) -> Command {
     let mut command = Command::new("/usr/bin/osascript");
     for line in [
         "on run argv",
@@ -296,22 +353,58 @@ fn native(text: &str) -> std::io::Result<Command> {
         command.args(["-e", line]);
     }
     command.args([TITLE, text]);
-    Ok(command)
+    command
 }
 
 #[cfg(windows)]
 const MESSAGE_FLAG: &str = "--first-window-message";
 
 /// Windows shows a message box from any process: this executable, which then
-/// does nothing else (see [`message_entry`]).
+/// does nothing else (see [`message_entry`]). `Command` lets the child inherit
+/// every inheritable handle, so this one is created with none.
 #[cfg(windows)]
-fn native(text: &str) -> std::io::Result<Command> {
-    let mut command = Command::new(std::env::current_exe()?);
-    command.args([MESSAGE_FLAG, text]);
-    Ok(command)
+fn show(text: &str) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW},
+    };
+    let program = std::env::current_exe()?;
+    let program: Vec<u16> = program.as_os_str().encode_wide().chain(Some(0)).collect();
+    // Every text is ours and has no quote; one would end the argument.
+    let text = text.replace('"', "'");
+    let line = format!("okilum {MESSAGE_FLAG} \"{text}\"");
+    let mut line: Vec<u16> = line.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: plain data, for which all zeroes means that nothing is set.
+    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    startup.cb = size_of::<STARTUPINFOW>() as u32;
+    // SAFETY: as above.
+    let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the NUL-terminated buffers outlive the call, and the handles it
+    // returns are closed once.
+    unsafe {
+        if CreateProcessW(
+            program.as_ptr(),
+            line.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            &startup,
+            &mut process,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
+    Ok(())
 }
 
-/// The process that [`native`] starts on Windows: show the message and return
+/// The process that [`show`] starts on Windows: show the message and return
 /// the exit code. Call before the updater, the instance lock and GPUI.
 #[cfg(windows)]
 pub fn message_entry() -> Option<i32> {

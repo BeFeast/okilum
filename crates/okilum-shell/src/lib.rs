@@ -1316,7 +1316,6 @@ pub fn run() {
             conflict_startup_messages,
         ));
         diagnostics.event("app_run_callback", serde_json::json!({}));
-        okilum_shell_platform::first_window::watch(cx);
         // GPUI must create its NSApplication subclass before Services uses it.
         #[cfg(target_os = "macos")]
         folder_service::install(service_open_tx);

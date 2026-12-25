@@ -99,7 +99,9 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
     base.single_file = false;
     base.reusable_roots.clear();
     base.restore_workspace = true;
+    let attempt = okilum_shell_platform::first_window::attempt();
     cx.spawn(async move |cx| {
+        let _attempt = attempt;
         let mut opened = false;
         let state = base
             .session_directory

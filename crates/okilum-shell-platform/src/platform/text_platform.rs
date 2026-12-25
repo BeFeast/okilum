@@ -106,7 +106,7 @@ impl Platform for TextPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
-        crate::first_window::attempted(self.inner.open_window(handle, options))
+        crate::first_window::attempted(|| self.inner.open_window(handle, options))
     }
     fn window_appearance(&self) -> WindowAppearance {
         self.inner.window_appearance()
