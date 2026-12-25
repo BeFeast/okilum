@@ -1,0 +1,41 @@
+# #4302: a folder window is the only window and shows a note.
+# "Open in new window" in the note's menu opens a second window with the same
+# folder and note, and the first one stays. Before the fix nothing happened.
+appearance: light
+open_state: reference
+state_files:
+  - path: reference/cedar.md
+    text: |
+      # Cedar trail
+
+      Lanterns hang along the cedar path.
+  - path: reference/meadow.md
+    text: |
+      # Meadow gate
+
+      The meadow gate closes at dusk.
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+region: [0, 0, 1366, 768]
+ready_text: meadow
+steps:
+  - id: show-note
+    click_word: meadow
+    click_region: [0, 90, 279, 640]
+    wait: 1
+    region: [280, 90, 1086, 640]
+    text: The meadow gate closes at dusk
+  - id: note-menu
+    click: [1058, 69]
+    wait: 0.8
+    text: Open in new window
+  - id: second-window-shows-the-note
+    click_word: {word: window, region: [740, 92, 626, 670]}
+    wait: 3
+    region: [683, 0, 683, 768]
+    text: The meadow gate closes at dusk
+  - id: first-window-remains
+    region: [0, 0, 683, 768]
+    text: The meadow gate closes at dusk
