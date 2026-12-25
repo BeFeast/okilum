@@ -34,10 +34,11 @@ gpui::actions!(
 /// Open in terminal (#2837). Not Win+Alt+T on Windows: the Xbox Game Bar
 /// shows or hides its recording timer there and the key never reaches Okilum
 /// (#3134). Not Ctrl+Shift+U, which is Reveal (#3133), nor Ctrl+Shift+T,
-/// which is Paragraph. A is the last Ctrl+Shift letter free in every Okilum
-/// context (gpui-component binds it only on macOS; B is the Pinyin emoji
-/// panel and I the debug inspector).
-pub const OPEN_IN_TERMINAL_KEY_WINDOWS: &str = "ctrl-shift-a";
+/// which is Paragraph, nor Ctrl+Shift+A, which is Open in default editor and
+/// took the key from this command (#4333). No Ctrl+Shift letter is left (B is
+/// the Pinyin emoji panel and I the debug inspector), and Alt+T is New draft of
+/// type: C is for console.
+pub const OPEN_IN_TERMINAL_KEY_WINDOWS: &str = "alt-c";
 pub const OPEN_IN_TERMINAL_KEY: &str = if cfg!(windows) {
     OPEN_IN_TERMINAL_KEY_WINDOWS
 } else {

@@ -1,5 +1,5 @@
 //! Okilum's authored draft fields and recovery of a selected video and images.
-use super::{Video, MAX_IMAGE};
+use super::{Submission, Video, MAX_IMAGE};
 use anyhow::{ensure, Context, Result};
 use oklabs_feedback_client::{Draft, Outbox};
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,13 @@ pub struct Contents {
     pub text: String,
     pub feature: bool,
     pub include_log: bool,
+    /// `None` only in drafts of older builds; `load` fills it in.
+    #[serde(
+        default,
+        deserialize_with = "super::submission::optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub submission: Option<Submission>,
     pub video: Option<Video>,
     /// Content-addressed `<sha256>.png` filenames for multi-image drafts (#3801).
     /// Empty for legacy v1 single-screenshot drafts (which fall back to `Draft::screenshot`).
@@ -122,6 +129,10 @@ fn restore_video(saved: &mut Saved) -> Result<()> {
 pub fn load(directory: PathBuf) -> Result<(Store, Saved)> {
     let (store, mut saved) = Store::load(directory)?;
     restore_video(&mut saved)?;
+    saved
+        .contents
+        .submission
+        .get_or_insert_with(|| Submission::of_older_draft(&store.directory));
     Ok((store, saved))
 }
 
@@ -140,6 +151,7 @@ mod tests {
                 text: "Authored Ελληνικά draft".into(),
                 feature: true,
                 include_log: true,
+                submission: None,
                 video: None,
                 images: Vec::new(),
             },
@@ -147,6 +159,72 @@ mod tests {
             status: "Sending: delivery may have happened. Check before retrying.".into(),
             sent: false,
             delivery: Default::default(),
+        }
+    }
+    #[test]
+    fn restart_keeps_the_id_and_what_the_first_attempt_sent() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("87a84a24-6a4a-48c8-b5ba-34352eea1ea8");
+        let log = root.path().join("source.log");
+        fs::write(&log, "original entry\n").unwrap();
+        let read = |limit, pin: Option<&_>| super::super::read_log_selection(&log, limit, pin);
+        let (text, pin) = read(64, None).unwrap();
+        let mut draft = saved();
+        let mut submission = Submission::new();
+        submission.meta = Some(super::super::tests::meta());
+        submission.log = Some(pin);
+        let id = submission.report_id().unwrap();
+        draft.contents.submission = Some(submission);
+        Store::new(path.clone()).begin_send(draft, None).unwrap();
+        assert!(!fs::read_to_string(path.join("1.json"))
+            .unwrap()
+            .contains("original entry"));
+        fs::write(&log, "original entry\nadded after sending\n").unwrap();
+        let recovered = load(path).unwrap().1.contents.submission.unwrap();
+        assert!(recovered.report_id().unwrap() == id);
+        assert_eq!(
+            serde_json::to_string(&recovered.meta).unwrap(),
+            serde_json::to_string(&Some(super::super::tests::meta())).unwrap()
+        );
+        let pin = recovered.log.as_ref();
+        assert_eq!(read(64, pin).unwrap().0, text);
+        // A new limit, a replaced or a truncated log: the current tail.
+        assert_eq!(read(30, pin).unwrap().0, "added after sending");
+        for current in ["other contents here", "short"] {
+            fs::write(&log, current).unwrap();
+            assert_eq!(read(64, pin).unwrap().0, current);
+        }
+    }
+    #[test]
+    fn a_draft_of_another_build_keeps_its_text_and_one_id() {
+        let root = tempfile::tempdir().unwrap();
+        let name = "87a84a24-6a4a-48c8-b5ba-34352eea1ea8";
+        let path = root.path().join(name);
+        Store::new(path.clone()).begin_send(saved(), None).unwrap();
+        let file = path.join("1.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert!(
+            json.get("submission").is_none(),
+            "as an older build saves it"
+        );
+        let id = |path: &Path| {
+            let saved = load(path.to_owned()).unwrap().1;
+            assert_eq!(saved.contents.text, super::tests::saved().contents.text);
+            saved.contents.submission.unwrap().report_id().unwrap()
+        };
+        let folder = oklabs_feedback_client::ReportId::parse(name).unwrap();
+        assert!(id(&path) == folder);
+        let own = "0f4cf1a5-8a5e-4c0e-9d0a-5f0a4a6c2f11";
+        json["submission"] = serde_json::json!({"id": own, "log": 7, "meta": {"later": true}});
+        fs::write(&file, json.to_string()).unwrap();
+        assert!(id(&path) == oklabs_feedback_client::ReportId::parse(own).unwrap());
+        // A UUID that is not random (version 1) could never be sent.
+        let version_1 = "0f4cf1a5-8a5e-1c0e-9d0a-5f0a4a6c2f11";
+        for unreadable in ["unreadable".into(), serde_json::json!({"id": version_1})] {
+            json["submission"] = unreadable;
+            fs::write(&file, json.to_string()).unwrap();
+            assert!(id(&path) == folder);
         }
     }
     #[test]

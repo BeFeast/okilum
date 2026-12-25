@@ -34,16 +34,16 @@ steps:
     wait: 1.0
     text: ALPHA and BETA
   - id: queue-item-1
-    keys: [a]
-    mods: [ctrl, shift]
+    keys: [q]
+    mods: [alt]
     wait: 0.6
   - id: queue-item-2
-    keys: [a]
-    mods: [ctrl, shift]
+    keys: [q]
+    mods: [alt]
     wait: 0.6
   - id: queue-item-3
-    keys: [a]
-    mods: [ctrl, shift]
+    keys: [q]
+    mods: [alt]
     wait: 0.8
   - id: see-queue-panel
     wait: 0.6

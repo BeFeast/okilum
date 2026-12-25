@@ -116,6 +116,7 @@ base_cargo_args=("${cargo_args[@]}")
 cargo_args+=(--features okilum-shell/reader-test-support)
 run_tests okilum-shell --test=reader reader_settings::tests::issue2755_
 run_tests okilum-shell --test=reader issue2770_
+run_tests okilum-shell --test=reader issue4333_
 run_tests okilum-shell --test=reader reader_settings::tests::window_chrome_settings_about_
 run_tests okilum-shell --test=reader reader_settings::tests::about_keeps_each_reader_owner_and_reuses_only_its_own_window
 run_tests okilum-shell --test=reader reader_settings::tests::owned_settings_center_reuse_escape_and_close_with_owner

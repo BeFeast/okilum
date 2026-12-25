@@ -34,7 +34,7 @@ impl Reader {
 
     pub(super) fn apply_startup_moves(&mut self, plan: &Plan, cx: &mut Context<Self>) {
         self.recent_switcher.remap(&self.vault_root, plan);
-        self.load_sidebar_state();
+        self.load_sidebar_state(cx);
         let imported = plan
             .import
             .as_deref()

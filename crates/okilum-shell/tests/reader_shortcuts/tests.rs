@@ -412,7 +412,7 @@ fn terminal3134_windows_open_in_terminal_key_reaches_okilum(cx: &mut TestAppCont
     // Positive control: the action has a default on every OS.
     assert!(!strokes.is_empty(), "OpenInTerminal lost its default");
     if cfg!(windows) {
-        assert_eq!(strokes, ["ctrl-shift-a"]);
+        assert_eq!(strokes, ["alt-c"]);
     } else if cfg!(target_os = "macos") {
         assert_eq!(strokes, ["alt-win-t"]);
     }

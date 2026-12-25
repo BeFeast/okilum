@@ -850,15 +850,6 @@ fn merge_initial_typed(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code, reason = "exercised only by tests"))]
-fn merge_initial(initial: Option<ChatDraft>, saved: ChatDraft) -> Result<ChatDraft, String> {
-    match initial.filter(|initial| *initial != ChatDraft::default()) {
-        None => Ok(saved),
-        Some(initial) if saved == ChatDraft::default() || saved == initial => Ok(initial),
-        Some(_) => Err("Current text differs from the saved draft; neither was overwritten. Keep this window open and copy your text before closing".into()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -924,20 +915,21 @@ mod tests {
 
     #[test]
     fn first_connection_preserves_early_input_without_overwriting_a_different_saved_draft() {
-        let local = ChatDraft {
-            text: "Typed before connection".into(),
-            attachments: vec![],
+        let draft = |text: &str| LocalDraft {
+            draft: ChatDraft {
+                text: text.into(),
+                attachments: vec![],
+            },
+            ..LocalDraft::default()
         };
-        let saved = ChatDraft {
-            text: "Retained on disk".into(),
-            attachments: vec![],
-        };
+        let local = draft("Typed before connection");
+        let saved = draft("Retained on disk");
         assert_eq!(
-            merge_initial(Some(local.clone()), ChatDraft::default()).unwrap(),
+            merge_initial_typed(Some(local.clone()), LocalDraft::default()).unwrap(),
             local
         );
-        assert_eq!(merge_initial(None, saved.clone()).unwrap(), saved);
-        assert!(merge_initial(Some(local), saved).is_err());
+        assert_eq!(merge_initial_typed(None, saved.clone()).unwrap(), saved);
+        assert!(merge_initial_typed(Some(local), saved).is_err());
     }
 
     #[test]

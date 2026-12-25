@@ -1,6 +1,9 @@
 //! AppImage uses the same Settings/About and protected restart flow as Windows.
 use super::status::{self, CheckStatus};
-use okilum_appimage::channel::{self, Channel};
+use okilum_appimage::{
+    channel::{self, Channel},
+    LaunchNotice,
+};
 use std::{
     path::PathBuf,
     sync::{
@@ -16,6 +19,7 @@ const METADATA_TIMEOUT: Duration = Duration::from_secs(10);
 static BUSY: AtomicBool = AtomicBool::new(false);
 static STARTUP_CONFIRMED: AtomicBool = AtomicBool::new(false);
 static CHANNEL: Mutex<Option<Channel>> = Mutex::new(None);
+static LAUNCH_NOTICE: Mutex<Option<LaunchNotice>> = Mutex::new(None);
 static PENDING: Mutex<Option<okilum_appimage::Staged>> = Mutex::new(None);
 static RESTART: super::restart_intent::RestartIntent = super::restart_intent::RestartIntent::new();
 
@@ -86,14 +90,37 @@ fn start_rolled_back() {
     super::restart_feedback::offer(message);
 }
 
+/// The helper refused the update before the swap: the installed version simply
+/// started again (#4235). The hold keeps an automatic check from downloading
+/// the same update and replacing this notice with "Update ready".
+fn start_refused(refusal: okilum_appimage::Refusal) {
+    super::hold_automatic_checks();
+    super::restart_feedback::record("refused_before_swap", refusal.code());
+    status::set(CheckStatus::Note(refusal.message().into()));
+    super::restart_feedback::refused_at_launch(refusal.message());
+}
+
+/// Take the helper's one-launch notice out of the environment; only as the first
+/// statement of `run`. Returns the refusal the managed handoff passes on.
+pub(crate) fn take_launch_notice() -> Option<okilum_appimage::Refusal> {
+    let notice = okilum_appimage::take_launch_notice();
+    *LAUNCH_NOTICE.lock().unwrap() = notice;
+    match notice {
+        Some(LaunchNotice::Refused(refusal)) => Some(refusal),
+        _ => None,
+    }
+}
+
 pub(super) fn start() {
     #[cfg(feature = "appimage-acceptance-harness")]
     if crate::appimage_acceptance::active() {
         return;
     }
-    if std::env::var_os(okilum_appimage::ROLLED_BACK_ENV).is_some() {
-        start_rolled_back();
-        return;
+    let notice = LAUNCH_NOTICE.lock().unwrap().take();
+    match notice {
+        Some(LaunchNotice::RolledBack) => return start_rolled_back(),
+        Some(LaunchNotice::Refused(refusal)) => return start_refused(refusal),
+        None => {}
     }
     if packaged() && std::env::var_os("OKILUM_APPIMAGE_UPDATE_RECEIPT").is_none() {
         super::startup_check();
@@ -384,6 +411,7 @@ fn restart_verified(cx: &mut gpui::App) {
             .take()
             .ok_or_else(|| anyhow::anyhow!("Check for updates again"))?;
         let recovery = staged.arm(&args)?;
+        okilum_shell_platform::reader_instance::stay_closed();
         diagnostic_error!("AppImage update recovery directory: {}", recovery.display());
         super::restart_feedback::record(
             "accepted",
@@ -406,6 +434,13 @@ fn restart_verified(cx: &mut gpui::App) {
     BUSY.store(false, Ordering::SeqCst);
 }
 
+/// The first start of an update that has not confirmed yet. The update helper and
+/// `okilum-launch` watch this very process, so it must end when it quits: were it
+/// to start Okilum again in its place, that start would wait for itself (#4255).
+pub(crate) fn unconfirmed_start() -> bool {
+    okilum_appimage::is_update_start() && !STARTUP_CONFIRMED.load(Ordering::SeqCst)
+}
+
 /// Called after GPUI has a window, without requiring focus, outside rendering.
 pub(super) fn confirm_startup() {
     if !crate::linux_sprint::allows_updates() {
@@ -418,10 +453,20 @@ pub(super) fn confirm_startup() {
         return;
     }
     std::thread::spawn(|| {
-        if let Err(error) = okilum_appimage::confirm_startup(
+        let mut delayed = false;
+        let confirmed = okilum_appimage::confirm_startup(
             env!("OKILUM_BUILD_VERSION"),
             env!("OKILUM_SOURCE_COMMIT"),
-        ) {
+            |error| {
+                delayed = true;
+                let message = format!(
+                    "Okilum could not record that this update works: {error:#}. It keeps trying. If you quit before that, the previous version may come back."
+                );
+                status::set(CheckStatus::Failed(message.clone()));
+                super::restart_feedback::refused(message);
+            },
+        );
+        if let Err(error) = confirmed {
             let message = format!(
                 "Update startup confirmation failed: {error}. Run with {} or restore previous.AppImage beside this file.",
                 okilum_appimage::RESTORE_FLAG
@@ -429,6 +474,10 @@ pub(super) fn confirm_startup() {
             status::set(CheckStatus::Failed(message.clone()));
             super::restart_feedback::refused(message);
             return;
+        }
+        if delayed {
+            super::restart_feedback::clear_pending();
+            status::set(CheckStatus::Idle);
         }
         // The managed install now holds this build: an older launcher copy
         // must not replace it on the next ordinary launch (#2455).
@@ -475,6 +524,40 @@ mod restart_tests {
         assert!(!ready());
     }
 
+    /// In its own process: the receipt is an environment variable.
+    #[test]
+    fn only_an_unconfirmed_first_start_never_starts_okilum_again() {
+        const NAME: &str = "updater::appimage::restart_tests::only_an_unconfirmed_first_start_never_starts_okilum_again";
+        const CHILD: &str = "OKILUM_TEST_UNCONFIRMED_START";
+        if let Some(update) = std::env::var_os(CHILD) {
+            assert_eq!(unconfirmed_start(), update == "1");
+            STARTUP_CONFIRMED.store(true, Ordering::SeqCst);
+            assert!(!unconfirmed_start());
+            return;
+        }
+        for update in ["0", "1"] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([NAME, "--exact"])
+                .env(CHILD, update)
+                .env_remove("OKILUM_APPIMAGE_UPDATE_RECEIPT");
+            if update == "1" {
+                child.env("OKILUM_APPIMAGE_UPDATE_RECEIPT", "/stage");
+            }
+            let output = child.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed"),
+                "{update}: {stdout}"
+            );
+        }
+        let run = include_str!("../lib.rs");
+        let (_, end) = run
+            .split_once("if updater::appimage::unconfirmed_start() {")
+            .unwrap();
+        assert!(end.trim_start().starts_with("return;") && end.contains("queue.restart();"));
+    }
+
     #[test]
     fn rolled_back_launch_publishes_restore_notice_and_note_status() {
         let _guard = super::super::restart_feedback::TEST_LOCK.lock().unwrap();
@@ -483,6 +566,62 @@ mod restart_tests {
         assert!(super::super::restart_feedback::pending_message()
             .is_some_and(|msg| msg.contains("restored")));
         super::super::restart_feedback::clear_pending();
+        status::set(CheckStatus::Idle);
+    }
+
+    /// The environment may change only while the process has a single thread.
+    #[test]
+    fn the_launch_notice_leaves_the_environment_before_anything_else_runs() {
+        fn first_statement<'a>(source: &'a str, entry: &str) -> &'a str {
+            let (_, body) = source.split_once(entry).unwrap();
+            body.lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty() && !line.starts_with("//") && !line.starts_with("#["))
+                .unwrap()
+        }
+        let main = include_str!("../main.rs");
+        assert_eq!(first_statement(main, "fn main() {"), "okilum_shell::run();");
+        let run = include_str!("../lib.rs");
+        assert_eq!(
+            first_statement(run, "pub fn run() {"),
+            "let refused_update = updater::appimage::take_launch_notice();"
+        );
+        assert_eq!(run.matches("take_launch_notice").count(), 1);
+    }
+
+    #[test]
+    fn each_launch_notice_is_published_once_and_an_ordinary_start_has_none() {
+        use super::super::restart_feedback::{clear_pending, pending_message, TEST_LOCK};
+        let _guard = TEST_LOCK.lock().unwrap();
+        let publish = |notice| {
+            clear_pending();
+            status::set(CheckStatus::Idle);
+            *LAUNCH_NOTICE.lock().unwrap() = notice;
+            start();
+            pending_message()
+        };
+        assert_eq!(publish(None), None);
+        for refusal in okilum_appimage::Refusal::ALL {
+            let message = publish(Some(LaunchNotice::Refused(refusal)));
+            assert_eq!(message.as_deref(), Some(refusal.message()));
+            assert_eq!(
+                status::get(),
+                CheckStatus::Note(refusal.message().to_owned())
+            );
+            assert!(super::super::automatic_checks_held());
+            super::super::AUTO_CHECK_HOLD
+                .lock()
+                .unwrap()
+                .on_user_action();
+            // Taken: nothing is left for a second start in this process.
+            clear_pending();
+            start();
+            assert_eq!(pending_message(), None);
+        }
+        assert!(publish(Some(LaunchNotice::RolledBack))
+            .is_some_and(|message| message.contains("restored the previous version")));
+        assert!(!super::super::automatic_checks_held());
+        clear_pending();
         status::set(CheckStatus::Idle);
     }
 }

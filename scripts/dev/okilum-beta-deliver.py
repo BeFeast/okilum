@@ -921,7 +921,7 @@ def read_active_unpacked_build(image):
 
 
 def activate_unpacked_from_stage(image, build, stage):
-    """Mirror APPLY's activate_unpacked_build_sh for beta-deliver."""
+    """APPLY's publish_unpacked_build_sh, but selecting the build at once."""
     src = stage / 'unpacked-next'
     runtime = src / 'usr' / 'bin' / 'okilum'
     if not runtime.is_file() or not os.access(runtime, os.X_OK):

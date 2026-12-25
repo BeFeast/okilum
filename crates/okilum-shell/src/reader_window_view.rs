@@ -1696,6 +1696,7 @@ impl Reader {
             }))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .child(reader_view_query::watch_scrolling(cx))
             .map(|view| {
                 let header = window_header;
                 let view = if self.embedded_in_workspace {

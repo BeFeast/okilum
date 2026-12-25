@@ -6,7 +6,10 @@ use std::path::PathBuf;
 use okilum_core::control_plane::{self, Kind, Status};
 use serde_json::json;
 
-const USAGE: &str = "\
+use crate::program::{print_and_exit_with, Usage};
+
+const USAGE: Usage = Usage::new(
+    "\
 okilum-cored control-plane - fold control-plane-items/v1 logs for checks
 
 USAGE:
@@ -18,9 +21,10 @@ USAGE:
     listed under `problems` with file and line; they do not fail the command.
     --project keeps one project (the item's `project` key).
     --vault may also be given as OKILUM_VAULT. Exit 0 on success, 2 on usage.
-";
+",
+);
 
-pub fn run_cli(args: &[String]) -> u8 {
+pub fn run_cli(args: &[String]) -> i32 {
     let mut vault = std::env::var_os("OKILUM_VAULT").map(PathBuf::from);
     let mut project = None;
     let mut rest = args.iter();
@@ -43,8 +47,7 @@ pub fn run_cli(args: &[String]) -> u8 {
                 _ => return usage("--format supports only json"),
             },
             "-h" | "--help" => {
-                print!("{USAGE}");
-                return 0;
+                return print_and_exit_with(USAGE, 0);
             }
             other => return usage(&format!("unknown argument: {other}")),
         }
@@ -87,10 +90,7 @@ pub fn run_cli(args: &[String]) -> u8 {
         "rollup": plane.rollup,
     });
     match serde_json::to_string_pretty(&out) {
-        Ok(text) => {
-            println!("{text}");
-            0
-        }
+        Ok(text) => print_and_exit_with(format_args!("{text}\n"), 0),
         Err(error) => {
             eprintln!("{error}");
             1
@@ -98,7 +98,7 @@ pub fn run_cli(args: &[String]) -> u8 {
     }
 }
 
-fn usage(message: &str) -> u8 {
+fn usage(message: &str) -> i32 {
     eprintln!("{message}\n{USAGE}");
     2
 }

@@ -12,12 +12,15 @@ use super::{
 use anyhow::{ensure, Context, Result};
 use core_foundation_sys::{
     base::{kCFAllocatorDefault, CFGetTypeID, CFIndex, CFRelease, CFTypeRef},
-    data::CFDataCreate,
+    data::{CFDataCreate, CFDataGetBytePtr, CFDataGetLength, CFDataGetTypeID},
     dictionary::{
         kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, CFDictionaryCreate,
         CFDictionaryGetValue, CFDictionaryRef,
     },
-    string::{kCFStringEncodingUTF8, CFStringCreateWithBytes, CFStringRef},
+    string::{
+        kCFStringEncodingUTF8, CFStringCreateWithBytes, CFStringGetCString, CFStringGetTypeID,
+        CFStringRef,
+    },
     url::{
         CFURLCreateFromFileSystemRepresentation, CFURLGetFileSystemRepresentation, CFURLGetTypeID,
         CFURLRef,
@@ -40,6 +43,9 @@ type SecRequirementRef = *const c_void;
 extern "C" {
     static kSecGuestAttributeAudit: CFStringRef;
     static kSecCodeInfoMainExecutable: CFStringRef;
+    static kSecCodeInfoIdentifier: CFStringRef;
+    static kSecCodeInfoTeamIdentifier: CFStringRef;
+    static kSecCodeInfoUnique: CFStringRef;
     fn SecCodeCopyGuestWithAttributes(
         host: SecCodeRef,
         attributes: CFDictionaryRef,
@@ -73,6 +79,7 @@ const SOL_LOCAL: libc::c_int = 0;
 /// `LOCAL_PEERTOKEN` (sys/un.h): the peer's `audit_token_t`.
 const LOCAL_PEERTOKEN: libc::c_int = 6;
 const DEFAULT_FLAGS: u32 = 0; // kSecCSDefaultFlags
+const SIGNING_INFORMATION: u32 = 1 << 1; // kSecCSSigningInformation
 /// Error texts the tests assert on, so wording changes cannot silently decouple them.
 pub(crate) const NOT_SATISFIED: &str = "peer does not satisfy the code requirement";
 pub(crate) const DIFFERENT_EXECUTABLE: &str = "socket peer runs a different executable";
@@ -179,8 +186,18 @@ fn check_requirement(code: &Owned, requirement: &CodeRequirement) -> Result<()> 
 /// The caller revalidates layout/ownership before every native effect; this is
 /// not an atomic lease over a path another process can replace.
 pub fn verify_static_code(path: &Path, requirement: &CodeRequirement) -> Result<()> {
-    ensure!(path.is_absolute(), "absolute code path required");
     let compiled = compiled_requirement(requirement)?;
+    let code = static_code(path)?;
+    unsafe {
+        status(
+            "SecStaticCodeCheckValidity",
+            SecStaticCodeCheckValidity(code.0, DEFAULT_FLAGS, compiled.0),
+        )
+        .context("static code does not satisfy the signature requirement")
+    }
+}
+fn static_code(path: &Path) -> Result<Owned> {
+    ensure!(path.is_absolute(), "absolute code path required");
     unsafe {
         let bytes = path.as_os_str().as_bytes();
         let url = Owned(
@@ -198,13 +215,58 @@ pub fn verify_static_code(path: &Path, requirement: &CodeRequirement) -> Result<
             "SecStaticCodeCreateWithPath",
             SecStaticCodeCreateWithPath(url.0.cast(), DEFAULT_FLAGS, &mut code),
         )?;
-        let code = Owned(code);
-        status(
-            "SecStaticCodeCheckValidity",
-            SecStaticCodeCheckValidity(code.0, DEFAULT_FLAGS, compiled.0),
-        )
-        .context("static code does not satisfy the signature requirement")
+        Ok(Owned(code))
     }
+}
+/// Signing identifier, team (none for ad hoc code) and code directory hash the
+/// file at `path` declares. Read-only and not a validity check: callers verify the
+/// code before acting on it.
+pub fn static_code_identity(path: &Path) -> Result<(String, Option<String>, Vec<u8>)> {
+    let code = static_code(path)?;
+    unsafe {
+        let mut information: CFDictionaryRef = std::ptr::null();
+        status(
+            "SecCodeCopySigningInformation",
+            SecCodeCopySigningInformation(code.0, SIGNING_INFORMATION, &mut information),
+        )?;
+        let information = Owned(information.cast());
+        ensure!(!information.0.is_null(), "signing information missing");
+        let identifier = dictionary_text(&information, kSecCodeInfoIdentifier)?
+            .context("the code is not signed")?;
+        let team = dictionary_text(&information, kSecCodeInfoTeamIdentifier)?;
+        let unique = CFDictionaryGetValue(information.0.cast(), kSecCodeInfoUnique.cast());
+        ensure!(
+            !unique.is_null() && CFGetTypeID(unique) == CFDataGetTypeID(),
+            "the code is not signed"
+        );
+        let length = usize::try_from(CFDataGetLength(unique.cast()))?;
+        ensure!(length > 0, "the code has no directory hash");
+        let hash = std::slice::from_raw_parts(CFDataGetBytePtr(unique.cast()), length).to_vec();
+        Ok((identifier, team, hash))
+    }
+}
+/// A string value of a signing information dictionary; None when absent.
+unsafe fn dictionary_text(information: &Owned, key: CFStringRef) -> Result<Option<String>> {
+    let value = CFDictionaryGetValue(information.0.cast(), key.cast());
+    if value.is_null() {
+        return Ok(None);
+    }
+    let mut buffer = [0u8; 1024];
+    ensure!(
+        CFGetTypeID(value) == CFStringGetTypeID()
+            && CFStringGetCString(
+                value.cast(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len() as CFIndex,
+                kCFStringEncodingUTF8,
+            ) != 0,
+        "cannot read the signing information"
+    );
+    Ok(Some(
+        std::ffi::CStr::from_bytes_until_nul(&buffer)?
+            .to_str()?
+            .to_owned(),
+    ))
 }
 fn code_path(code: &Owned) -> Result<PathBuf> {
     unsafe {

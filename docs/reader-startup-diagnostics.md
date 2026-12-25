@@ -28,6 +28,13 @@ does not measure LaunchServices before `main`, or final GPU presentation.
   and its renderer, which on macOS builds the Metal library from source
   (`runtime_shaders`); the second is the Reader and Root construction; the third is
   the first frame `open_window` draws before it returns (#1008).
+- `window_open_failed`, `first_window_failed` (#4009): the platform could not create
+  a window, with its error. The second one ends a launch once every attempt
+  to open its first window is over and has failed: a native message gives a plain
+  reason and the process exits with 1, which frees the instance lock. A second
+  start whose request was already queued is opened first; one that arrives while the
+  process ends is lost. `refused` marks a start that was refused for another reason, whose
+  explaining window failed.
 - `deferred_menus_install`, `deferred_startup_done`: menus, paired Sync serving, editor
   icons and temporary search cleanup. On Linux (#3563) and macOS (#4107) they follow the
   first frame, so they come after `ui_scale` with reason `first_frame`; on macOS the

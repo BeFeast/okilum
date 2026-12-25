@@ -13,12 +13,6 @@ pub fn label(text: &str) -> Option<String> {
     text.lines().find_map(|line| label_from_line(line.chars()))
 }
 
-/// Extract a readable title from `text`, or fall back to `fallback` (the file
-/// name without extension, such as `Untitled`).
-pub fn label_or_fallback(text: &str, fallback: &str) -> String {
-    label(text).unwrap_or_else(|| fallback.to_owned())
-}
-
 /// Extract a readable title from a single line, bounded in memory for long lines.
 pub fn label_from_line(line: impl Iterator<Item = char>) -> Option<String> {
     let mut chars = line.skip_while(|c| c.is_whitespace());
@@ -169,11 +163,6 @@ mod tests {
             "**",
         ] {
             assert_eq!(label(raw), None, "expected None for {raw:?}");
-            assert_eq!(
-                label_or_fallback(raw, "Untitled"),
-                "Untitled",
-                "expected fallback for {raw:?}"
-            );
         }
     }
 

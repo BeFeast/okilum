@@ -41,7 +41,14 @@ impl Reason {
     }
 }
 
-type Listener = Box<dyn Fn(Reason) + Send>;
+/// One outage. A later one of the same kind is another outage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Outage {
+    pub reason: Reason,
+    id: u64,
+}
+
+type Listener = Box<dyn Fn() + Send>;
 
 /// One outage lasts from the first failure until a writer that failed in it
 /// saves again. A small file that still fits while a larger one does not never
@@ -50,9 +57,9 @@ struct Notices {
     failed: BTreeSet<&'static str>,
     /// Writers whose own last write was refused, whatever the others did since.
     refused: BTreeSet<&'static str>,
-    told: bool,
-    /// Failed before the app could show anything (endpoint, markers).
-    early: Option<Reason>,
+    /// The outage that was told and is not over.
+    current: Option<Outage>,
+    last_id: u64,
     listener: Option<Listener>,
 }
 
@@ -61,8 +68,8 @@ impl Notices {
         Self {
             failed: BTreeSet::new(),
             refused: BTreeSet::new(),
-            told: false,
-            early: None,
+            current: None,
+            last_id: 0,
             listener: None,
         }
     }
@@ -70,33 +77,49 @@ impl Notices {
     fn fail(&mut self, writer: Option<&'static str>, reason: Reason) {
         self.failed.extend(writer);
         self.refused.extend(writer);
-        if std::mem::replace(&mut self.told, true) {
+        if self.current.is_some() {
             return;
         }
-        match &self.listener {
-            Some(listener) => listener(reason),
-            None => self.early = Some(reason),
+        self.last_id += 1;
+        self.current = Some(Outage {
+            reason,
+            id: self.last_id,
+        });
+        if let Some(listener) = &self.listener {
+            listener();
         }
     }
 
     fn saved(&mut self, writer: &'static str) {
         self.refused.remove(writer);
-        if self.told && (self.failed.is_empty() || self.failed.contains(writer)) {
+        if self.current.is_some() && (self.failed.is_empty() || self.failed.contains(writer)) {
             self.failed.clear();
-            self.told = false;
-            self.early = None;
+            self.current = None;
         }
     }
 
     /// The disk refused a write that has not succeeded since. The next one may
     /// be accepted into the cache only.
     fn unsettled(&self) -> bool {
-        self.told || !self.refused.is_empty()
+        self.current.is_some() || !self.refused.is_empty()
+    }
+
+    fn tell_again(&mut self, outage: Outage, now: bool) -> bool {
+        if self.current != Some(outage) {
+            return false;
+        }
+        if !now {
+            self.current = None;
+        } else if let Some(listener) = &self.listener {
+            listener();
+        }
+        now
     }
 
     fn listen(&mut self, listener: Listener) {
-        if let Some(reason) = self.early.take() {
-            listener(reason);
+        // Failed before the app could show anything (endpoint, markers).
+        if self.current.is_some() {
+            listener();
         }
         self.listener = Some(listener);
     }
@@ -144,14 +167,22 @@ pub fn saved(writer: &'static str) {
     notices().saved(writer);
 }
 
-/// Whether an outage was told and nothing has recovered since.
-pub fn outage() -> bool {
-    notices().told
+/// The outage that lasts now. Ask right before showing it: it may have ended
+/// since the listener was called.
+pub fn outage() -> Option<Outage> {
+    notices().current
 }
 
 /// Call `listener` for each outage, at once if one has already begun.
-pub fn listen(listener: impl Fn(Reason) + Send + 'static) {
+pub fn listen(listener: impl Fn() + Send + 'static) {
     notices().listen(Box::new(listener));
+}
+
+/// The window with the notice closed before the user dismissed it. Unless the
+/// outage is over, tell it again: at once, or without another window to show
+/// it (`now` is false) at the next refused write. Returns whether it was told.
+pub fn tell_again(outage: Outage, now: bool) -> bool {
+    notices().tell_again(outage, now)
 }
 
 /// Write `bytes` to the new file `temporary` and rename it over `destination`.
@@ -233,27 +264,50 @@ mod tests {
 
     #[test]
     fn each_outage_is_told_once_and_a_later_one_again() {
-        let told = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::new(Mutex::new(0));
+        let count = || *told.lock().unwrap();
         let mut notices = Notices::new();
         notices.fail(Some("endpoint"), Reason::Full);
         notices.fail(None, Reason::Full);
         let seen = told.clone();
-        notices.listen(Box::new(move |reason| seen.lock().unwrap().push(reason)));
-        assert_eq!(*told.lock().unwrap(), [Reason::Full], "an early failure");
+        notices.listen(Box::new(move || *seen.lock().unwrap() += 1));
+        assert_eq!(count(), 1, "an early failure");
+        let first = notices.current.unwrap();
+        assert_eq!(first.reason, Reason::Full);
         // The same outage: other writers fail, a file that never failed fits.
         notices.fail(Some("ui"), Reason::Full);
         notices.saved("history");
         notices.fail(Some("ui"), Reason::Full);
-        assert_eq!(told.lock().unwrap().len(), 1);
-        // Writing recovered; the next outage is news.
+        assert_eq!((count(), notices.current), (1, Some(first)));
+        // Writing recovered; the next outage is news, also of the same kind.
         notices.saved("ui");
+        assert_eq!(notices.current, None);
+        notices.fail(Some("history"), Reason::Full);
+        let second = notices.current.unwrap();
+        assert_eq!(count(), 2);
+        assert_ne!(first, second);
+        // The window with the notice closed: at once, or at the next failure.
+        assert!(
+            !notices.tell_again(first, true),
+            "an earlier outage is over"
+        );
+        assert_eq!(count(), 2);
+        assert!(notices.tell_again(second, true));
+        assert_eq!(count(), 3);
+        assert!(!notices.tell_again(second, false));
+        assert_eq!(count(), 3);
         notices.fail(Some("history"), Reason::Refused);
-        assert_eq!(*told.lock().unwrap(), [Reason::Full, Reason::Refused]);
+        assert_eq!(count(), 4);
+        // Over: a closing window brings nothing back.
+        let third = notices.current.unwrap();
+        notices.saved("history");
+        assert!(!notices.tell_again(third, true));
+        assert_eq!(count(), 4);
         // Recovered before anything could be shown: nothing left to say.
         let mut early = Notices::new();
         early.fail(None, Reason::Full);
         early.saved("ui");
-        early.listen(Box::new(|_| panic!("the outage was over")));
+        early.listen(Box::new(|| panic!("the outage was over")));
     }
 
     #[test]

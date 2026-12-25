@@ -139,13 +139,12 @@ must agree on owner, scope, adapter generation, daemon startup and hub counters.
 Paused/disconnected/unknown state, missing counters, pending downloads, local
 receive-only changes or mismatched totals fail the predicate.
 
-`FolderController::first_receive_ready` obtains receipts through the saved
-Enrollment credentials, scans the authenticated client between them, rechecks
-folder ownership/configuration and ignores, and evaluates the interval. This is
-an observational API, not automatic promotion. Reused folders cannot enter this
-path. A concurrent external write after the last scan remains outside this
-interval evidence. The explicit promotion operation below journals its transition;
-the desktop does not invoke it yet.
+`FolderController::promote` first obtains receipts from its readiness source,
+scans the authenticated client between them, rechecks folder
+ownership/configuration and ignores, and evaluates the interval. Reused folders
+cannot enter this path. A concurrent external write after the last scan remains
+outside this interval evidence. The promotion itself, described below, journals its
+transition.
 
 Unit regressions cover scope, expiration, revocation state, replay of one receipt,
 monotonic expiration, changed owner/generation/startup, partial index/content and

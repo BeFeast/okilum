@@ -4,8 +4,12 @@
 use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
+
+#[path = "reader_instance/quit.rs"]
+mod quit;
+pub use quit::{parse_reopen, quit, quit_cancelled, stay_closed, Queue};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Endpoint {
@@ -14,7 +18,7 @@ pub struct Endpoint {
     pub nonce: String,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Request {
     pub nonce: String,
     pub vault: Option<PathBuf>,
@@ -111,11 +115,23 @@ const DESCRIPTOR: &str = "reader-instance.json";
 const ENDPOINT: &str = "endpoint";
 const ENDPOINT_RETRY: Duration = Duration::from_secs(2);
 
+type Room = Arc<Mutex<Option<usize>>>;
+
 /// Holds the instance lock. A retry of a refused endpoint has ended before the
 /// lock is released, so it cannot overwrite a successor's.
 pub struct Ownership {
     retry: Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
+    /// `--index-dir` of this process.
+    index_dir: Option<PathBuf>,
+    /// Set once a quit has begun: what its restart can still carry.
+    room: Room,
     _lock: std::fs::File,
+}
+
+impl Ownership {
+    fn room(&self) -> MutexGuard<'_, Option<usize>> {
+        self.room.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl Drop for Ownership {
@@ -124,6 +140,9 @@ impl Drop for Ownership {
             drop(running);
             let _ = retry.join();
         }
+        // Closing the file is not enough while a child that was just forked
+        // still has a copy of it.
+        let _ = self._lock.unlock();
     }
 }
 
@@ -160,6 +179,17 @@ pub fn connect_reserved(
     intent: LaunchIntent,
     reservation: Option<StartupReservation>,
 ) -> anyhow::Result<Instance> {
+    connect_reopening(directory, intent, reservation, Vec::new())
+}
+
+/// `reopen` are the requests a quitting Okilum started this process with
+/// (#4255). They take the place of `intent`, whoever is the owner by now.
+pub fn connect_reopening(
+    directory: PathBuf,
+    intent: LaunchIntent,
+    reservation: Option<StartupReservation>,
+    mut reopen: Vec<Request>,
+) -> anyhow::Result<Instance> {
     let reserved = match reservation {
         Some(reservation) => {
             anyhow::ensure!(
@@ -174,11 +204,38 @@ pub fn connect_reserved(
         Some(lock) => (lock, true),
         None => (open_lock(&directory)?, false),
     };
-    let ownership = if already_held {
+    let mut ownership = if already_held {
         Ok(())
     } else {
         lock.try_lock()
     };
+    let index_dir = absolute(
+        &intent.index_dir,
+        &std::env::current_dir().unwrap_or_default(),
+    );
+    // An ordinary launch asks the owner once. Reopened requests were answered
+    // "OK" before, so they outlive an owner that quits while it takes them.
+    let mut tries = if reopen.is_empty() { 1 } else { 3 };
+    if matches!(ownership, Err(std::fs::TryLockError::WouldBlock)) {
+        if reopen.is_empty() {
+            reopen.push(intent.request(&directory)?);
+        } else if okilum_shell_kit::reader_history::recording_disabled() {
+            // That owner may record what this process must not (#3208).
+            let lost = reopen.len();
+            diagnostic_error!("Another Okilum started first: {lost} requests not reopened");
+            return Ok(Instance::Forwarded);
+        }
+    }
+    while matches!(ownership, Err(std::fs::TryLockError::WouldBlock)) {
+        let Err(error) = forward_all(&directory, &mut reopen) else {
+            return Ok(Instance::Forwarded);
+        };
+        tries -= 1;
+        if tries == 0 {
+            return Err(error);
+        }
+        ownership = lock.try_lock();
+    }
     match ownership {
         Ok(()) => {
             let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
@@ -190,10 +247,20 @@ pub fn connect_reserved(
             let descriptor = serde_json::to_vec(&endpoint)?;
             let unpublished = publish_or_withdraw(&directory, &descriptor)?;
             let (send, receive) = async_channel::unbounded();
+            // Their senders may ask again too, if the answer was lost.
+            let mut delivered_drafts: std::collections::VecDeque<_> = reopen
+                .iter()
+                .filter_map(|request| request.new_draft)
+                .collect();
+            for mut request in reopen {
+                request.session_directory = Some(directory.clone());
+                let _ = send.try_send(request);
+            }
+            let room = Room::default();
+            let (admitted, profile) = (room.clone(), directory.clone());
             std::thread::Builder::new()
                 .name("reader-open-intents".into())
                 .spawn(move || {
-                    let mut delivered_drafts = std::collections::VecDeque::new();
                     for connection in listener.incoming() {
                         let Ok(mut stream) = connection else {
                             break;
@@ -207,21 +274,29 @@ pub fn connect_reserved(
                         {
                             continue;
                         }
-                        let Ok(request) = serde_json::from_str::<Request>(&line) else {
+                        let Ok(mut request) = serde_json::from_str::<Request>(&line) else {
                             continue;
                         };
                         if request.nonce != endpoint.nonce {
                             continue;
                         }
+                        request.session_directory = Some(profile.clone());
                         let draft = request.new_draft;
                         // If the first acknowledgement was lost, retrying this
                         // request must not allocate a second scratch draft.
                         if !draft.is_some_and(|id| delivered_drafts.contains(&id)) {
+                            let mut room = admitted.lock().unwrap_or_else(PoisonError::into_inner);
+                            if let Some(free) = room.as_mut() {
+                                let Some(left) = free.checked_sub(quit::cost(&request)) else {
+                                    continue;
+                                };
+                                *free = left;
+                            }
                             if send.try_send(request).is_err() {
                                 break;
                             }
                             if let Some(id) = draft {
-                                if delivered_drafts.len() == 128 {
+                                if delivered_drafts.len() >= 128 {
                                     delivered_drafts.pop_front();
                                 }
                                 delivered_drafts.push_back(id);
@@ -232,6 +307,8 @@ pub fn connect_reserved(
                 })?;
             let mut owner = Ownership {
                 retry: None,
+                index_dir,
+                room,
                 _lock: lock,
             };
             if unpublished {
@@ -252,73 +329,89 @@ pub fn connect_reserved(
             }
             Ok(Instance::Primary(owner, receive))
         }
-        Err(std::fs::TryLockError::WouldBlock) => {
-            let cwd = std::env::current_dir()?;
-            // The owner may still be writing its endpoint immediately after
-            // winning the lock. Retry only that handoff; never start a duplicate.
-            let mut last = anyhow::anyhow!("The existing Reader is not responding");
-            let new_draft = intent.new_draft.then(uuid::Uuid::new_v4);
-            for _ in 0..20 {
-                let result = (|| -> anyhow::Result<()> {
-                    let endpoint: Endpoint =
-                        serde_json::from_slice(&std::fs::read(directory.join(DESCRIPTOR))?)?;
-                    #[cfg(windows)]
-                    unsafe {
-                        windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
-                            endpoint.pid,
-                        );
-                    }
-                    let mut stream = TcpStream::connect_timeout(
-                        &std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, endpoint.port)),
-                        Duration::from_millis(250),
-                    )?;
-                    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-                    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-                    let request = Request {
-                        nonce: endpoint.nonce,
-                        vault: absolute(&intent.vault, &cwd),
-                        path: absolute(&intent.open_path, &cwd),
-                        note: intent.note.clone(),
-                        index_dir: absolute(&intent.index_dir, &cwd),
-                        session_directory: Some(directory.clone()),
-                        query: intent.query.clone(),
-                        use_html: intent.use_html,
-                        copy_source: intent.copy_source,
-                        jump: intent.jump,
-                        link: intent.link.clone(),
-                        single_file: intent.single_file,
-                        new_draft,
-                        draft_activation_token: intent
-                            .new_draft
-                            .then(|| std::env::var("XDG_ACTIVATION_TOKEN").ok())
-                            .flatten(),
-                    };
-                    serde_json::to_writer(&mut stream, &request)?;
-                    stream.write_all(b"\n")?;
-                    let mut ack = [0; 3];
-                    stream.read_exact(&mut ack)?;
-                    anyhow::ensure!(&ack == b"OK\n", "Reader rejected the open request");
-                    Ok(())
-                })();
-                match result {
-                    Ok(()) => return Ok(Instance::Forwarded),
-                    Err(error) => last = error,
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(last.context("Cannot contact the already running Reader"))
-        }
-        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+        Err(error) => Err(std::io::Error::from(error).into()),
     }
 }
+
+impl LaunchIntent {
+    fn request(self, directory: &Path) -> anyhow::Result<Request> {
+        let cwd = std::env::current_dir()?;
+        Ok(Request {
+            nonce: String::new(),
+            vault: absolute(&self.vault, &cwd),
+            path: absolute(&self.open_path, &cwd),
+            note: self.note,
+            index_dir: absolute(&self.index_dir, &cwd),
+            session_directory: Some(directory.to_owned()),
+            query: self.query,
+            use_html: self.use_html,
+            copy_source: self.copy_source,
+            jump: self.jump,
+            link: self.link,
+            single_file: self.single_file,
+            new_draft: self.new_draft.then(uuid::Uuid::new_v4),
+            draft_activation_token: self
+                .new_draft
+                .then(|| std::env::var("XDG_ACTIVATION_TOKEN").ok())
+                .flatten(),
+        })
+    }
+}
+
+/// Removes each request that the owner has acknowledged.
+fn forward_all(directory: &Path, requests: &mut Vec<Request>) -> anyhow::Result<()> {
+    while let Some(request) = requests.first_mut() {
+        forward(directory, request)?;
+        requests.remove(0);
+    }
+    Ok(())
+}
+
+fn forward(directory: &Path, request: &mut Request) -> anyhow::Result<()> {
+    // The owner may still be writing its endpoint immediately after
+    // winning the lock. Retry only that handoff; never start a duplicate.
+    let mut last = anyhow::anyhow!("The existing Reader is not responding");
+    for _ in 0..20 {
+        let result = (|| -> anyhow::Result<()> {
+            let endpoint: Endpoint =
+                serde_json::from_slice(&std::fs::read(directory.join(DESCRIPTOR))?)?;
+            #[cfg(windows)]
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(endpoint.pid);
+            }
+            let mut stream = TcpStream::connect_timeout(
+                &std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, endpoint.port)),
+                Duration::from_millis(250),
+            )?;
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+            request.nonce = endpoint.nonce;
+            serde_json::to_writer(&mut stream, request)?;
+            stream.write_all(b"\n")?;
+            let mut ack = [0; 3];
+            stream.read_exact(&mut ack)?;
+            anyhow::ensure!(&ack == b"OK\n", "Reader rejected the open request");
+            Ok(())
+        })();
+        match result {
+            Ok(()) => return Ok(()),
+            Err(error) => last = error,
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err(last.context("Cannot contact the already running Reader"))
+}
+
+#[cfg(test)]
+#[path = "reader_instance/quit_tests.rs"]
+mod quit_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
-    fn intent() -> LaunchIntent {
+    pub(super) fn intent() -> LaunchIntent {
         LaunchIntent {
             vault: Some("private vault".into()),
             open_path: None,

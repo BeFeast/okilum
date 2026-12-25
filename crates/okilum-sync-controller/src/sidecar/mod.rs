@@ -126,10 +126,6 @@ impl<A: Authority, P: Platform> Controller<A, P> {
             budget: DEFAULT_BUDGET,
         }
     }
-    pub fn with_budget(mut self, budget: Duration) -> Self {
-        self.budget = budget;
-        self
-    }
     /// Read-only: a legacy journal stays legacy and nothing is created.
     pub fn snapshot(&mut self) -> Result<Stored> {
         let deadline = Instant::now() + self.budget;

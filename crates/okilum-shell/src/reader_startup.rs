@@ -6,6 +6,7 @@ use super::{
 };
 use gpui::*;
 use gpui_component::Root;
+use okilum_shell_platform::first_window;
 pub(crate) use okilum_shell_viewers::reader_startup_data::{
     entry_min_size, recorded_slots, restore_order, EntryState, Notice, Preloaded,
 };
@@ -166,7 +167,9 @@ pub(crate) fn launch_with_preloaded(
     if cx.has_global::<Startup>() {
         cx.global_mut::<Startup>().launching = true;
     }
+    let attempt = first_window::attempt();
     cx.spawn(async move |cx| {
+        let _attempt = attempt;
         launch_task(opts, preloaded, directory, diagnostics, cx).await;
         cx.update(|cx| {
             if cx.has_global::<Startup>() {
@@ -615,24 +618,28 @@ fn show_entry(roots: Vec<PathBuf>, state: EntryState, cx: &mut App) {
         super::window_state::track(&root, frame_key, window, cx);
         root
     });
-    cx.spawn(async move |cx| match open_task.await {
-        Ok(window) => {
-            cx.update(|cx| {
-                let window = AnyWindowHandle::from(window);
-                super::window_state::reveal(window, cx);
-                cx.global_mut::<Startup>().entry = Some(window);
-                if super::reader_untitled::archive::changed(cx) {
-                    if let Some(entry) = entry_entity(cx) {
-                        entry.update(cx, |entry, cx| entry.refresh_drafts(None, cx));
+    let attempt = first_window::attempt();
+    cx.spawn(async move |cx| {
+        let _attempt = attempt;
+        match open_task.await {
+            Ok(window) => {
+                cx.update(|cx| {
+                    let window = AnyWindowHandle::from(window);
+                    super::window_state::reveal(window, cx);
+                    cx.global_mut::<Startup>().entry = Some(window);
+                    if super::reader_untitled::archive::changed(cx) {
+                        if let Some(entry) = entry_entity(cx) {
+                            entry.update(cx, |entry, cx| entry.refresh_drafts(None, cx));
+                        }
                     }
-                }
-                #[cfg(target_os = "linux")]
-                let _ = window.update(cx, |_, window, cx| {
-                    super::reader_sync_conflicts::show_startup_notice(window, cx);
+                    #[cfg(target_os = "linux")]
+                    let _ = window.update(cx, |_, window, cx| {
+                        super::reader_sync_conflicts::show_startup_notice(window, cx);
+                    });
                 });
-            });
+            }
+            Err(error) => diagnostic_error!("Cannot open Reader entry: {error:#}"),
         }
-        Err(error) => diagnostic_error!("Cannot open Reader entry: {error:#}"),
     })
     .detach();
 }
@@ -688,7 +695,9 @@ pub(crate) fn open_new_draft(mut opts: Opts, cx: &mut App) {
         let session = session.clone();
         async move { super::reader_untitled::create(&session, None) }
     });
+    let attempt = first_window::attempt();
     cx.spawn(async move |cx| {
+        let _attempt = attempt;
         let created = creating.await;
         cx.update(|cx| match created {
             Ok(file) => {

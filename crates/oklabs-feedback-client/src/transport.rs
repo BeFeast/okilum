@@ -1,11 +1,11 @@
 use crate::{DeliveryState, RetryAfter};
 use anyhow::{ensure, Context, Result};
 use futures_util::TryStreamExt;
+use oklabs_feedback_wire::{Field, Kind, Receipt, ReportId, Target, MAX_VIDEO};
 use reqwest::{
     multipart::{Form, Part},
     Client, StatusCode,
 };
-use serde::Deserialize;
 use serde_json::Value;
 use std::{
     fs::File,
@@ -15,60 +15,6 @@ use std::{
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
-pub const MAX_IMAGE: usize = 8 * 1024 * 1024;
-pub const MAX_LOG: usize = 256 * 1024;
-pub const MAX_VIDEO: u64 = 90_000_000;
-const MAX_META: usize = 16 * 1024;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Kind {
-    #[default]
-    Bug,
-    Feature,
-}
-impl Kind {
-    pub fn wire(self) -> &'static str {
-        match self {
-            Self::Bug => "bug",
-            Self::Feature => "fr",
-        }
-    }
-}
-
-/// An application-owned mapping from the pomoi slug to its Forgejo repository.
-#[derive(Clone, Copy)]
-pub struct Target<'a> {
-    pub app: &'a str,
-    /// Case-sensitive `owner/repository` on git.oklabs.uk.
-    pub repository: &'a str,
-}
-impl Target<'_> {
-    pub fn endpoint(self) -> Result<String> {
-        ensure!(
-            !self.app.is_empty()
-                && self
-                    .app
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
-            "Invalid feedback app slug."
-        );
-        let (owner, repo) = self
-            .repository
-            .split_once('/')
-            .context("Missing feedback repository owner.")?;
-        ensure!(
-            [owner, repo].into_iter().all(|part| !part.is_empty()
-                && part != "."
-                && part != ".."
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))),
-            "Invalid feedback repository."
-        );
-        Ok(format!("https://pomoi.co/api/feedback/{}", self.app))
-    }
-}
-
 /// A file positioned at the start. The app supplies a frozen, approved recording.
 pub struct Video<'a> {
     pub file: File,
@@ -77,6 +23,7 @@ pub struct Video<'a> {
 }
 
 pub struct Report<'a> {
+    pub report_id: Option<ReportId>,
     pub target: Target<'a>,
     pub text: &'a str,
     pub title: Option<&'a str>,
@@ -101,85 +48,43 @@ impl Report<'_> {
     /// Encode using the intake's field order and attachment headers. reqwest
     /// supplies the boundary. The video part requires a Tokio runtime.
     pub fn multipart(self) -> Result<Form> {
-        self.encode(Arc::default())
+        Ok(self.encode(Arc::default())?.0)
     }
 
-    fn encode(self, attachment_error: Arc<Mutex<Option<String>>>) -> Result<Form> {
-        self.target.endpoint()?;
-        ensure!(
-            self.text.chars().count() <= 10_000 && !self.text.contains('\0'),
-            "Feedback must contain at most 10,000 characters and no NUL characters."
-        );
-        ensure!(
-            self.title.is_none_or(|s| s.chars().count() <= 256),
-            "Feedback title must be at most 256 characters."
-        );
-        ensure!(
-            self.meta.is_object(),
-            "Feedback metadata must be a JSON object."
-        );
-        ensure!(
-            !self.meta.as_object().is_some_and(|meta| meta
-                .keys()
-                .any(|key| key.eq_ignore_ascii_case("install_id")
-                    || key.eq_ignore_ascii_case("reporter_name"))),
-            "Feedback identity belongs in private multipart fields."
-        );
-        let meta = serde_json::to_string(&self.meta)?;
-        ensure!(
-            meta.len() <= MAX_META,
-            "Feedback metadata must be at most 16 KiB."
-        );
-        ensure!(
-            self.screenshot.is_none_or(|b| b.len() <= MAX_IMAGE),
-            "Screenshot must be at most 8 MB."
-        );
-        ensure!(
-            self.log.is_none_or(|s| s.len() <= MAX_LOG),
-            "Log must be at most 256 KB."
-        );
-        ensure!(
-            self.install_id.is_none_or(
-                |id| id.get_version_num() == 4 && id.get_variant() == uuid::Variant::RFC4122
-            ),
-            "Feedback installation ID must be a UUID v4."
-        );
-        ensure!(
-            self.reporter_name
-                .is_none_or(|s| s.chars().count() <= 128 && !s.chars().any(char::is_control)),
-            "Name or GitHub must contain at most 128 characters without line breaks."
-        );
-        let mut form = Form::new()
-            .text("text", self.text.to_owned())
-            .text("kind", self.kind.wire());
-        if let Some(id) = self.install_id {
-            form = form.text("install_id", id.to_string());
+    /// The form and the private ID in it, which must not enter error texts.
+    fn encode(
+        self,
+        attachment_error: Arc<Mutex<Option<String>>>,
+    ) -> Result<(Form, Option<String>)> {
+        let fields = oklabs_feedback_wire::Report {
+            report_id: self.report_id,
+            target: self.target,
+            text: self.text,
+            title: self.title,
+            kind: self.kind,
+            meta: self.meta,
+            screenshot: self.screenshot,
+            log: self.log,
+            install_id: self.install_id,
+            reporter_name: self.reporter_name,
         }
-        form = form.text("meta", meta);
-        if let Some(name) = self.reporter_name.filter(|name| !name.is_empty()) {
-            ensure!(
-                self.install_id.is_some(),
-                "A reporter name requires a feedback installation ID."
-            );
-            form = form.text("reporter_name", name.to_owned());
-        }
-        if let Some(title) = self.title {
-            form = form.text("title", title.to_owned());
-        }
-        if let Some(bytes) = self.screenshot {
-            ensure!(
-                bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
-                "Screenshot must be PNG."
-            );
-            form = form.part(
-                "screenshot",
-                Part::bytes(bytes.to_vec())
-                    .file_name("screenshot.png")
-                    .mime_str("image/png")?,
-            );
-        }
-        if let Some(log) = self.log {
-            form = form.text("log", log.to_owned());
+        .fields()?;
+        let private_id = fields.iter().find_map(|field| match field {
+            Field::Text("report_id", id) => Some(id.clone()),
+            _ => None,
+        });
+        let mut form = Form::new();
+        for field in fields {
+            form = match field {
+                Field::Text(name, text) => form.text(name, text),
+                Field::Screenshot(bytes) => form.part(
+                    "screenshot",
+                    Part::bytes(bytes.to_vec())
+                        .file_name("screenshot.png")
+                        .mime_str("image/png")?,
+                ),
+                Field::Log(log) => form.text("log", log.to_owned()),
+            };
         }
         if let Some(video) = self.video {
             let metadata = video.file.metadata()?;
@@ -202,7 +107,7 @@ impl Report<'_> {
                     .mime_str(video.mime)?,
             );
         }
-        Ok(form)
+        Ok((form, private_id))
     }
 
     /// Send once to pomoi. Provide a client with redirects disabled, no
@@ -216,7 +121,7 @@ impl Report<'_> {
     pub async fn send_to(self, client: &Client, endpoint: &str) -> Result<Receipt> {
         let target = self.target;
         let attachment_error = Arc::new(Mutex::new(None));
-        let form = self.encode(attachment_error.clone())?;
+        let (form, private_id) = self.encode(attachment_error.clone())?;
         let response = client
             .post(endpoint)
             .multipart(form)
@@ -248,36 +153,66 @@ impl Report<'_> {
             .and_then(RetryAfter::parse);
         let body = bounded_response(response).await;
         if status != StatusCode::CREATED {
-            let failure = AttemptFailure::Http {
-                status,
-                retry_after,
-            };
-            let bytes = body
-                .with_context(|| format!("Feedback returned HTTP {status} with an unreadable body"))
-                .map_err(|error| error.context(failure))?;
-            let message = serde_json::from_slice::<Value>(&bytes)
+            let server_message = body
+                .as_ref()
                 .ok()
-                .and_then(|v| {
-                    v.get("error")
-                        .and_then(Value::as_str)
-                        .map(|s| s.chars().take(512).collect::<String>())
-                })
-                .unwrap_or_else(|| match status.as_u16() {
-                    413 => "Attachments exceed the server's size limit. Your draft is kept.".into(),
-                    415 => {
-                        "The server doesn't accept this attachment type. Your draft is kept.".into()
-                    }
-                    _ => "Feedback couldn't be sent. Your draft is kept.".into(),
+                .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+                .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned));
+            // Only a complete answer in the intake's own words says something
+            // about the ID; a proxy can send any of these status codes.
+            let failure = private_id
+                .as_ref()
+                .and(server_message.as_deref())
+                .and_then(|message| AttemptFailure::about_report_id(status, retry_after, message))
+                .unwrap_or(AttemptFailure::Http {
+                    status,
+                    retry_after,
                 });
+            body.with_context(|| {
+                format!("Feedback returned HTTP {status} with an unreadable body")
+            })
+            .map_err(|error| error.context(failure))?;
+            let message = server_message.map(|message| {
+                without_id(&message, private_id.as_deref())
+                    .chars()
+                    .take(512)
+                    .collect()
+            });
+            let message: String = message.unwrap_or_else(|| match status.as_u16() {
+                413 => "Attachments exceed the server's size limit. Your draft is kept.".into(),
+                415 => "The server doesn't accept this attachment type. Your draft is kept.".into(),
+                _ => "Feedback couldn't be sent. Your draft is kept.".into(),
+            });
             return Err(anyhow::anyhow!("{message} (HTTP {})", status.as_u16()).context(failure));
         }
         let mut receipt = body
             .context("The server accepted your feedback, but its issue link could not be confirmed. Your draft is kept.")
             .and_then(|body| Receipt::parse(&body, target))
-            .map_err(|error| error.context(AttemptFailure::Receipt))?;
+            .map_err(|error| {
+                // A parse error can quote the unexpected value.
+                let text = format!("{error:#}");
+                let clean = without_id(&text, private_id.as_deref());
+                let error = if clean == text { error } else { anyhow::anyhow!(clean) };
+                error.context(AttemptFailure::Receipt)
+            })?;
         receipt.delivery_endpoint = Some(endpoint.to_owned());
         Ok(receipt)
     }
+}
+
+/// Error texts reach the diagnostic log, which later reports attach.
+fn without_id(text: &str, private_id: Option<&str>) -> String {
+    let mut text = text.to_owned();
+    let Some(id) = private_id else { return text };
+    for id in [
+        id.to_ascii_lowercase(),
+        id.replace('-', "").to_ascii_lowercase(),
+    ] {
+        while let Some(start) = text.to_ascii_lowercase().find(&id) {
+            text.replace_range(start..start + id.len(), "[report ID]");
+        }
+    }
+    text
 }
 
 /// Machine-readable context attached to an unsuccessful request.
@@ -291,12 +226,45 @@ pub enum AttemptFailure {
         retry_after: Option<RetryAfter>,
     },
     Receipt,
+    /// The server refuses the `report_id` field and stored nothing. The same
+    /// report without the ID can be sent at once.
+    ReportIdUnsupported,
+    /// The server holds this ID with other contents; these were not stored.
+    ReportIdConflict,
+    /// The server holds this report, but its issue is not confirmed yet. The
+    /// time is shown, not enforced: an early retry only gets this answer again.
+    ReportIdPending(Option<RetryAfter>),
+    /// The server gave up on this ID without a confirmed issue.
+    ReportIdSpent,
 }
 impl AttemptFailure {
+    /// Answers about the ID, as pomoi's feedback intake gives them
+    /// (docs/feedback-identity.md). Anything else is an ordinary HTTP failure.
+    fn about_report_id(
+        status: StatusCode,
+        retry_after: Option<RetryAfter>,
+        message: &str,
+    ) -> Option<Self> {
+        match (status.as_u16(), message) {
+            (400, "unknown field") | (503, "reliable feedback is unavailable") => {
+                Some(Self::ReportIdUnsupported)
+            }
+            (409, "report id already used with different content") => Some(Self::ReportIdConflict),
+            (503, "feedback receipt pending") => Some(Self::ReportIdPending(retry_after)),
+            (500, "feedback was not recorded") => Some(Self::ReportIdSpent),
+            _ => None,
+        }
+    }
+    /// The ID can never bring this draft a receipt; the next send needs a new one.
+    pub fn retires_report_id(self) -> bool {
+        matches!(self, Self::ReportIdConflict | Self::ReportIdSpent)
+    }
     pub fn delivery_state(self) -> DeliveryState {
         match self {
             Self::Network(state) => state,
-            Self::Receipt | Self::Cancelled => DeliveryState::Uncertain,
+            Self::Receipt | Self::Cancelled | Self::ReportIdPending(_) | Self::ReportIdSpent => {
+                DeliveryState::Uncertain
+            }
             Self::Http {
                 status: StatusCode::TOO_MANY_REQUESTS,
                 retry_after,
@@ -322,34 +290,17 @@ impl std::fmt::Display for AttemptFailure {
                 Ok(())
             }
             Self::Receipt => f.write_str("The server accepted your feedback, but its issue link could not be confirmed. Check the tracker before retrying. Your draft is kept."),
+            Self::ReportIdUnsupported => f.write_str("The Feedback server doesn't accept report IDs. Your draft is kept."),
+            Self::ReportIdConflict => f.write_str("The server already has an earlier version of this report, so this version was not sent. Your draft is kept. Check the tracker first: Retry sends this version as a separate report."),
+            Self::ReportIdPending(retry_after) => {
+                f.write_str("The server received this report but can't confirm its issue yet. Your draft is kept. Retry without changing it ")?;
+                match retry_after {
+                    Some(time) => write!(f, "after {time}."),
+                    None => f.write_str("in a few minutes."),
+                }
+            }
+            Self::ReportIdSpent => f.write_str("The server couldn't confirm an issue for this report. Your draft is kept. Check the tracker first: Retry sends it as a new report."),
         }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct Receipt {
-    pub issue_number: u64,
-    pub issue_url: String,
-    /// Set locally, never taken from the response.
-    #[serde(skip)]
-    pub delivery_endpoint: Option<String>,
-}
-impl Receipt {
-    /// Validate the response body from HTTP 201 against the app's tracker.
-    pub fn parse(body: &[u8], target: Target<'_>) -> Result<Self> {
-        target.endpoint()?;
-        let receipt: Self = serde_json::from_slice(body)
-            .context("Couldn't confirm the created issue. Your draft is kept.")?;
-        ensure!(
-            receipt.issue_number > 0
-                && receipt.issue_url
-                    == format!(
-                        "https://git.oklabs.uk/{}/issues/{}",
-                        target.repository, receipt.issue_number
-                    ),
-            "Unexpected feedback issue link. Your draft is kept."
-        );
-        Ok(receipt)
     }
 }
 

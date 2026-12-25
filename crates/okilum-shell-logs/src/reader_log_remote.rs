@@ -170,7 +170,10 @@ fn show_inner(
         });
         cx.new(|cx| Root::new(panel, window, cx))
     });
+    // A link can start the app with this as its only window (#4009).
+    let attempt = okilum_shell_platform::first_window::attempt();
     cx.spawn(async move |cx| {
+        let _attempt = attempt;
         if let Ok(handle) = open_task.await {
             cx.update(|cx| {
                 cx.global_mut::<Windows>().0.insert(key, handle);

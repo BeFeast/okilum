@@ -31,6 +31,8 @@ impl Reader {
         let Some(folder) = self.project_folder() else {
             return;
         };
+        self.sidebar
+            .chose(reader_sidebar::recovery::Choice::NavVault, &folder);
         let all = &mut self.sidebar.nav_all_vault;
         let changed = match scope {
             Scope::Vault => all.insert(folder),
