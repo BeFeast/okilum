@@ -153,6 +153,10 @@ the quitting process starts Okilum again as its very last act, with
 - One start carries at most 28,000 bytes, counted with the quoting of a Windows
   command line. During the quit a request beyond that is not answered "OK". If
   more was queued before the quit, the rest is dropped and its number is logged.
+  A very long executable path, `--index-dir` or environment is not counted: if
+  the start fails for it, the requests are lost and their number is logged.
+- If another launch takes the lock first, the new process hands its requests to
+  it. With `--no-history` it drops them instead: that owner may record them.
 
 ## Web form
 

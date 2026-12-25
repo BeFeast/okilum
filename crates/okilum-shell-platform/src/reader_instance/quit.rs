@@ -27,11 +27,22 @@ pub struct Queue {
     requests: async_channel::Receiver<Request>,
     /// Taken from the queue when the quit could not be stopped any more.
     late: RefCell<Vec<Request>>,
-    /// The user quit Okilum. Any other end (SIGTERM, logout, an update restart)
-    /// starts nothing: the session is over, or the helper starts the new version.
-    by_user: Cell<bool>,
+    /// The updater can still cancel a quit that the user asked for (macOS).
+    cancellable: bool,
     /// Starts Okilum again with these arguments.
     restart: Box<dyn Fn(Vec<OsString>) -> anyhow::Result<()>>,
+}
+
+thread_local! {
+    /// The user quit Okilum; known on the UI thread. Any other end (SIGTERM,
+    /// logout, an update restart) starts nothing: the session is over, or the
+    /// helper starts the new version.
+    static BY_USER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The updater cancelled the quit: Okilum stays open.
+pub fn quit_cancelled() {
+    BY_USER.set(false);
 }
 
 struct Serving(Rc<Queue>);
@@ -83,19 +94,20 @@ pub fn parse_reopen(value: &OsStr) -> anyhow::Result<Vec<Request>> {
 
 impl Queue {
     pub fn new(lock: Ownership, requests: async_channel::Receiver<Request>) -> Rc<Self> {
-        Self::restarting(lock, requests, start)
+        Self::restarting(lock, requests, cfg!(target_os = "macos"), start)
     }
 
     pub(super) fn restarting(
         lock: Ownership,
         requests: async_channel::Receiver<Request>,
+        cancellable: bool,
         restart: impl Fn(Vec<OsString>) -> anyhow::Result<()> + 'static,
     ) -> Rc<Self> {
         Rc::new(Self {
             lock: RefCell::new(Some(lock)),
             requests,
             late: RefCell::default(),
-            by_user: Cell::new(false),
+            cancellable,
             restart: Box::new(restart),
         })
     }
@@ -127,7 +139,7 @@ impl Queue {
 
     #[cfg(all(test, target_os = "linux"))]
     pub(super) fn quit_with(&self, late: Vec<Request>) {
-        self.by_user.set(true);
+        BY_USER.set(true);
         self.late.replace(late);
     }
 
@@ -144,7 +156,7 @@ impl Queue {
         let (queue, closed) = (self.clone(), last_closed.clone());
         cx.on_app_quit(move |cx| {
             if closed.get() && cx.windows().is_empty() {
-                queue.by_user.set(true);
+                BY_USER.set(true);
             }
             queue.begin();
             #[cfg(target_os = "macos")]
@@ -161,13 +173,12 @@ impl Queue {
             while let Ok(request) = self.requests.recv().await {
                 cx.update(|cx| {
                     // Work already queued on this thread still runs after a quit
-                    // was requested. On macOS the updater can cancel that quit.
-                    let quitting = !cfg!(target_os = "macos")
-                        && (self.by_user.get() || last_closed.get() && cx.windows().is_empty());
+                    // was requested.
+                    let quitting = !self.cancellable
+                        && (BY_USER.get() || last_closed.get() && cx.windows().is_empty());
                     if quitting {
                         self.late.borrow_mut().push(request);
                     } else {
-                        self.by_user.set(false);
                         open(request, cx);
                     }
                 });
@@ -191,7 +202,7 @@ impl Queue {
         };
         let index_dir = lock.index_dir.clone();
         drop(lock);
-        if left.is_empty() || !self.by_user.get() || STAY_CLOSED.load(Ordering::SeqCst) {
+        if left.is_empty() || !BY_USER.get() || STAY_CLOSED.load(Ordering::SeqCst) {
             return;
         }
         // The options of this process; each request carries its own.
@@ -209,7 +220,8 @@ impl Queue {
                 (self.restart)(arguments)
             });
         if let Err(error) = started {
-            diagnostic_error!("Cannot reopen what arrived during the quit: {error:#}");
+            let lost = left.len();
+            diagnostic_error!("Cannot reopen {lost} requests of the quit: {error:#}");
         }
     }
 }
@@ -217,9 +229,8 @@ impl Queue {
 /// Quit because the user asked for it.
 pub fn quit(cx: &mut App) {
     if let Some(serving) = cx.try_global::<Serving>() {
-        serving.0.by_user.set(true);
-        // On macOS the updater can still cancel this quit.
-        if !cfg!(target_os = "macos") {
+        BY_USER.set(true);
+        if !serving.0.cancellable {
             serving.0.begin();
         }
     }

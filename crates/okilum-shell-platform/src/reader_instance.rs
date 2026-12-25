@@ -9,7 +9,7 @@ use std::time::Duration;
 
 #[path = "reader_instance/quit.rs"]
 mod quit;
-pub use quit::{parse_reopen, quit, stay_closed, Queue};
+pub use quit::{parse_reopen, quit, quit_cancelled, stay_closed, Queue};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Endpoint {
@@ -216,8 +216,15 @@ pub fn connect_reopening(
     // An ordinary launch asks the owner once. Reopened requests were answered
     // "OK" before, so they outlive an owner that quits while it takes them.
     let mut tries = if reopen.is_empty() { 1 } else { 3 };
-    if reopen.is_empty() && matches!(ownership, Err(std::fs::TryLockError::WouldBlock)) {
-        reopen.push(intent.request(&directory)?);
+    if matches!(ownership, Err(std::fs::TryLockError::WouldBlock)) {
+        if reopen.is_empty() {
+            reopen.push(intent.request(&directory)?);
+        } else if okilum_shell_kit::reader_history::recording_disabled() {
+            // That owner may record what this process must not (#3208).
+            let lost = reopen.len();
+            diagnostic_error!("Another Okilum started first: {lost} requests not reopened");
+            return Ok(Instance::Forwarded);
+        }
     }
     while matches!(ownership, Err(std::fs::TryLockError::WouldBlock)) {
         let Err(error) = forward_all(&directory, &mut reopen) else {

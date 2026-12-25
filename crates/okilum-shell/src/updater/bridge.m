@@ -36,8 +36,8 @@ static TSAutomaticAdmission TSAdmitAutomatic;
 static void TSSend(int kind, NSString *text) {
     // A queued Retry starts only after the abandoned Sparkle cycle finishes.
     // Until then none of that cycle's late callbacks belongs to the new check,
-    // except focus re-checks (12) and the stuck-retry notice (15).
-    if (TSPreparingAbandoned && kind != 12 && kind != 15) return;
+    // except focus re-checks (12), the stuck-retry notice (15) and a cancelled Quit (16).
+    if (TSPreparingAbandoned && kind != 12 && kind != 15 && kind != 16) return;
     if (TSReporter) TSReporter(kind, (text ?: @"").UTF8String);
 }
 
@@ -1032,7 +1032,7 @@ static TSTerminationDelegate *TSTermination;
         return [self.original respondsToSelector:_cmd] ? [self.original applicationShouldTerminate:app] : NSTerminateNow;
     }
     [TSDriver verifyQuit:^(BOOL current) {
-        if (!current) return;
+        if (!current) { TSSend(16, nil); return; }
         // The final Rust editor guard queues this callback outside its GPUI
         // borrow. Reissue ordinary Quit; never request Sparkle's relaunch path.
         self.verifiedQuit = YES;
@@ -1202,6 +1202,7 @@ static void TSAbandonPreparing(void) {
     // Extraction offers no cancellation callback. If Ready was already
     // presented, Skip now; otherwise drop any pending Quit waiter so Cmd+Q
     // is not deadlocked if the stuck cycle never finishes (#3708).
+    if (!TSDriver.restartReply && TSQuitAfterCycle) TSSend(16, nil);
     if (TSDriver.restartReply) [TSDriver cancel];
     else TSQuitAfterCycle = nil;
 }

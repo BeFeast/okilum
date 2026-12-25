@@ -39,6 +39,12 @@ impl Owner {
 
 /// An owner that serves requests, as the app does after its launch.
 fn owner(state: &Path, cx: &mut TestAppContext) -> Owner {
+    owner_with(state, cfg!(target_os = "macos"), cx)
+}
+
+fn owner_with(state: &Path, cancellable: bool, cx: &mut TestAppContext) -> Owner {
+    // The decision of an earlier test on this thread.
+    quit_cancelled();
     cx.executor().allow_parking();
     let Ok(Instance::Primary(lock, requests)) = connect_reserved(state.into(), intent(), None)
     else {
@@ -46,7 +52,7 @@ fn owner(state: &Path, cx: &mut TestAppContext) -> Owner {
     };
     let started = Rc::<RefCell<Vec<_>>>::default();
     let log = started.clone();
-    let queue = Queue::restarting(lock, requests, move |arguments| {
+    let queue = Queue::restarting(lock, requests, cancellable, move |arguments| {
         log.borrow_mut().push(arguments);
         Ok(())
     });
@@ -459,5 +465,71 @@ fn an_armed_update_or_session_end_lets_the_process_end() {
         assert!(child.status().unwrap().success());
         let started = fixture.path().join("started").exists();
         assert_eq!(started, !armed, "control: without the helper it starts");
+    }
+}
+
+/// macOS: the app still opens requests while the updater decides on the quit.
+#[gpui::test]
+fn a_request_opened_before_the_final_shutdown_keeps_the_quit(cx: &mut TestAppContext) {
+    for cancelled in [false, true] {
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().to_owned();
+        let owner = owner_with(&state, true, cx);
+        cx.update(quit);
+        launch(&state, Some(A));
+        cx.run_until_parked();
+        assert_eq!(*owner.opened.borrow(), [Some(A.to_owned())]);
+        if cancelled {
+            quit_cancelled();
+        }
+        // A logout or the Dock ends the app later, without the user's Quit.
+        launch(&state, Some(B));
+        let left = links(&owner.reopened());
+        let kept = [Some(B.to_owned())];
+        assert_eq!(left, if cancelled { &[][..] } else { &kept });
+    }
+}
+
+/// Runs only as a subprocess: history is switched off for a whole process.
+#[test]
+fn successor_child() {
+    let Some(state) = std::env::var_os("OKILUM_SUCCESSOR_TEST") else {
+        return;
+    };
+    if std::env::var_os("OKILUM_SUCCESSOR_NO_HISTORY").is_some() {
+        okilum_shell_kit::reader_history::disable_recording();
+    }
+    let mut document = intent();
+    document.note = Some("private.md".into());
+    let request = document.request(Path::new(&state)).unwrap();
+    let left = vec![request.clone(), request];
+    let connected = connect_reopening(state.into(), intent(), None, left);
+    assert!(matches!(connected.unwrap(), Instance::Forwarded));
+}
+
+/// The owner that took the lock first records history; this process must not.
+#[test]
+fn a_successor_without_history_hands_nothing_to_another_owner() {
+    for (no_history, received) in [(false, 2), (true, 0)] {
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path();
+        let Ok(Instance::Primary(_lock, requests)) = connect_reserved(state.into(), intent(), None)
+        else {
+            panic!("primary expected");
+        };
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["reader_instance::quit_tests::successor_child", "--exact"])
+            .arg("--nocapture")
+            .env("OKILUM_SUCCESSOR_TEST", state);
+        if no_history {
+            child.env("OKILUM_SUCCESSOR_NO_HISTORY", "1");
+        }
+        let output = child.output().unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{log}");
+        assert_eq!(requests.len(), received, "control: history on");
+        assert_eq!(log.contains("2 requests not reopened"), no_history, "{log}");
+        assert!(!log.contains("private"), "{log}");
     }
 }
