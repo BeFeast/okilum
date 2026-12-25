@@ -1464,6 +1464,38 @@ def remove_vault_file(vault, relative):
     target.unlink()
 
 
+def chmod_vault_paths(vault, modes):
+    """`vault_chmod: {path: '000'}`: octal modes of existing fixture entries (#4316)."""
+    for relative, mode in modes.items():
+        target = (vault / relative).resolve()
+        require(target.is_relative_to(vault) and target.exists(),
+                f'Expected an existing path inside the vault: {relative}')
+        require(isinstance(mode, str) and re.fullmatch('[0-7]{3}', mode),
+                f'Mode must be three octal digits in quotes: {mode!r}')
+        target.chmod(int(mode, 8))
+        if not int(mode, 8) & 0o400:
+            require(not os.access(target, os.R_OK), f'Still readable by the rig user: {relative}')
+
+
+def check_proposal_edits(vault, state, expected):
+    """`proposal_edits: [{path, quote, nth, replacement}]`: every stored agent proposal,
+    in any order, edits exactly the `nth` (from 1) place of `quote` in the note `path`."""
+    observed = sorted(
+        [proposal['path'], *edit['byte_range'], edit['replacement']]
+        for file in state.glob('agent-writes/*/proposals/*.json')
+        for proposal in [json.loads(file.read_text(encoding='utf-8'))]
+        for edit in proposal['edits'])
+    wanted = []
+    for rule in expected:
+        source, quote = (vault / rule['path']).read_bytes(), rule['quote'].encode('utf-8')
+        places = [match.start() for match in re.finditer(re.escape(quote), source)]
+        require(len(places) >= rule['nth'], {'quote': rule['quote'], 'places': places})
+        start = places[rule['nth'] - 1]
+        wanted.append([rule['path'], start, start + len(quote), rule['replacement']])
+    require(observed == sorted(wanted), {'proposal_edits': observed, 'expected': sorted(wanted)})
+    return observed
+
+
 def check_declared_tree_roots(vault, visible, check):
     """Check physical root rows against the copied vault's layout descriptor."""
     descriptor = json.loads((vault / '.okilum/vault.json').read_text())
@@ -2625,6 +2657,8 @@ def run_app(args, scenario, output, result):
                                 remove_vault_file(vault, step['vault_remove'])
                             if 'vault_move' in step:
                                 move_vault_fixture(vault, step['vault_move'])
+                            if 'vault_chmod' in step:
+                                chmod_vault_paths(vault, step['vault_chmod'])
                             if 'cutover' in step:
                                 vault = cutover_fixture(vault, step['cutover'])
                             if step.get('restart') or 'reopen' in step:
@@ -2827,8 +2861,9 @@ def run_app(args, scenario, output, result):
                                 'Reader performance probe recorded no open layout work')
                         if 'layout' in step:
                             found = words(shot, step.get('region', scenario['region']))
-                            check_layout(found, step['layout'], check, layout_words)
+                            # Kept first: later steps can compare with a gated step that fails.
                             layout_words[name] = found
+                            check_layout(found, step['layout'], check, layout_words)
                         if 'word_pixels' in step:
                             found = words(shot, step.get('region', scenario['region']))
                             check_word_pixels(shot, found, step['word_pixels'], check)
@@ -2870,6 +2905,9 @@ def run_app(args, scenario, output, result):
                                     break
                                 time.sleep(.1)
                             require(matched, {**check, 'expected_state_json': step['state_json']})
+                        if 'proposal_edits' in step:
+                            check['proposal_edits'] = check_proposal_edits(
+                                vault, state, step['proposal_edits'])
                         if 'state_text_absent' in step:
                             # {state-relative file: [strings that must not be in it]}.
                             check['state_text_absent'] = {}
