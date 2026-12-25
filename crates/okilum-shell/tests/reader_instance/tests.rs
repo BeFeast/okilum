@@ -258,6 +258,9 @@ fn okilum(home: &std::path::Path, update: bool) -> std::process::Command {
     command
         .env("HOME", home)
         .env("XDG_STATE_HOME", home.join("state"))
+        // It comes before XDG_STATE_HOME, and other tests of this binary set it
+        // for the whole process (`reader_outline_fixture::init`).
+        .env_remove("OKILUM_STATE_DIR")
         .env_remove("APPIMAGE")
         .env_remove("APPDIR")
         .env_remove("DISPLAY")
@@ -359,6 +362,28 @@ fn the_first_start_of_an_update_reports_that_it_handed_over() {
     }
 }
 
+/// Which tests ran before in this process must not matter: with the state folder
+/// that some of them set, the started Okilum finds no owner and becomes one.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_started_okilum_ignores_the_state_folder_of_other_tests() {
+    let elsewhere = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "reader_instance::tests::the_first_start_of_an_update_reports_that_it_handed_over",
+            "--exact",
+        ])
+        .env("OKILUM_STATE_DIR", elsewhere.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// The owner quits after the lock check (#4342). An ordinary start becomes the
 /// owner. The first start of an update must not: it ends with its status 1.
 #[cfg(target_os = "linux")]
@@ -378,7 +403,6 @@ fn only_an_ordinary_start_takes_over_from_an_owner_that_quit() {
         std::fs::write(&descriptor, endpoint.to_string()).unwrap();
         let mut child = okilum(home.path(), update)
             .env_remove("GPUI_HEADLESS")
-            .env_remove("OKILUM_STATE_DIR")
             .env("PATH", "/nonexistent")
             .stderr(std::process::Stdio::null())
             .spawn()
