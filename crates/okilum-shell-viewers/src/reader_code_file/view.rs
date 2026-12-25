@@ -466,6 +466,14 @@ pub fn bind_keys(cx: &mut App) {
         gpui::key_binding("right", TreeRight, Some("ReaderCode > ReaderStructure")),
         gpui::key_binding("enter", ShowNodeRaw, Some("ReaderCode > ReaderStructure")),
     ]);
+    // Not while the file is edited: Copy node has no node there, and the note
+    // editor's Copy as Markdown is on the same key off macOS (#4338).
+    for context in [
+        "ReaderCode && !ReaderFileEdit",
+        "ReaderCode && !ReaderFileEdit > Input",
+    ] {
+        cx.bind_keys([gpui::key_binding("ctrl-shift-c", CopyNode, Some(context))]);
+    }
     for context in ["ReaderCode", "ReaderCode > Input"] {
         let [k1, k2, k3, k4] = if cfg!(target_os = "macos") {
             ["ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4"]
@@ -477,7 +485,6 @@ pub fn bind_keys(cx: &mut App) {
             gpui::key_binding(k2, ShowTree, Some(context)),
             gpui::key_binding(k3, ShowFormatted, Some(context)),
             gpui::key_binding(k4, ShowRaw, Some(context)),
-            gpui::key_binding("ctrl-shift-c", CopyNode, Some(context)),
             gpui::key_binding("alt-pageup", PreviousPart, Some(context)),
             gpui::key_binding("alt-pagedown", NextPart, Some(context)),
         ]);

@@ -128,7 +128,14 @@ pub const fn windows_key(elsewhere: &'static str, windows: &'static str) -> &'st
     }
 }
 
-pub const COPY_WITH_FORMATTING_KEY: &str = windows_key("secondary-alt-c", "ctrl-shift-h");
+/// Copy as Rich Text. Not Option+Command+C on macOS: that is Copy vault path,
+/// as Finder's Copy as Pathname (#4338). H as on Windows; the system takes
+/// only Cmd+H and Option+Cmd+H.
+pub const COPY_WITH_FORMATTING_KEY: &str = if cfg!(target_os = "macos") {
+    "cmd-shift-h"
+} else {
+    windows_key("ctrl-alt-c", "ctrl-shift-h")
+};
 /// Copy as Jira (#3292): Ctrl+Shift+J / ⇧⌘J (Alt+J on Windows, where
 /// Ctrl+Shift+J validates code files in ReaderFileEdit and Ctrl+Alt /
 /// Alt+Shift are reserved).
