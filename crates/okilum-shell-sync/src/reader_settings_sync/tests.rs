@@ -3035,3 +3035,34 @@ fn issue3328_foreign_bundle_owner_surfaces_path_and_reason() {
         );
     }
 }
+
+#[gpui::test]
+fn sync_settings_show_the_result_of_the_background_helper_check(cx: &mut TestAppContext) {
+    cx.update(sync_fixture_init);
+    let (root, visual) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| fixture(window, cx));
+        Root::new(view, window, cx)
+    });
+    let view = root.read_with(visual, |root, _| {
+        root.view().clone().downcast::<SyncSettings>().unwrap()
+    });
+    view.update(visual, |view, cx| {
+        view.presentation.wizard = None;
+        cx.notify();
+    });
+    visual.run_until_parked();
+    draw_sync_fixture(visual);
+    assert!(visual.debug_bounds("sync-helper-notice").is_none());
+    view.update(visual, |view, cx| {
+        view.presentation.helper_notice = Some(super::presentation::HelperNotice {
+            text: "The background Sync helper is from an earlier Okilum and was not restarted."
+                .into(),
+            attention: true,
+            pending: true,
+        });
+        cx.notify();
+    });
+    visual.run_until_parked();
+    draw_sync_fixture(visual);
+    assert_visible(visual, "sync-helper-notice");
+}
