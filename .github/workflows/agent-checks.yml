@@ -527,6 +527,12 @@ jobs:
       - name: Verify additive vault regression controls
         if: ${{ !startsWith(github.ref, 'refs/heads/agent-checks-benchmark/') }}
         run: python3 scripts/ci/at-vault-regression-control.py
+      # #2988: no workflow called this, so its source moved unnoticed (#4357).
+      # Bounded: this job already uses up to 82 of its 100 minutes.
+      - name: Verify sidebar keyboard controls
+        timeout-minutes: 15
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && !startsWith(github.ref, 'refs/heads/agent-checks-benchmark/') }}
+        run: python3 scripts/ci/sidebar-keyboard-check.py
       - name: Warm complete okilum-core suite offline
         if: ${{ !cancelled() && steps.warm-build.outcome == 'success' }}
         env:
@@ -647,6 +653,9 @@ jobs:
       - name: Verify additive vault regression controls
         if: ${{ steps.pool.outputs.kind == 'verdict' && !startsWith(github.ref, 'refs/heads/agent-checks-benchmark/') }}
         run: bash scripts/ci/pool-phase.sh "Verify additive vault regression controls"
+      - name: Verify sidebar keyboard controls
+        if: ${{ steps.pool.outputs.kind == 'verdict' && !startsWith(github.ref, 'refs/heads/agent-checks-benchmark/') }}
+        run: bash scripts/ci/pool-phase.sh "Verify sidebar keyboard controls"
       - name: Warm build Linux desktop offline
         if: ${{ steps.pool.outputs.kind == 'verdict' && startsWith(github.ref, 'refs/heads/agent-checks-benchmark/') }}
         run: bash scripts/ci/pool-phase.sh "Warm build Linux desktop offline"
