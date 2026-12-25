@@ -307,6 +307,41 @@ fn a_refused_first_start_of_an_update_ends_without_a_window() {
     }
 }
 
+/// The native message of a launch without a first window (#4009) must not come
+/// from the first start of an update either: the helper speaks to the user.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_first_start_of_an_update_shows_no_native_message() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = tempfile::tempdir().unwrap();
+    let state = home.path().join("state/okilum");
+    std::fs::create_dir_all(&state).unwrap();
+    let lock = std::fs::File::create(state.join("reader-instance.lock")).unwrap();
+    lock.lock().unwrap();
+    let message = home.path().join("message");
+    let zenity = home.path().join("zenity");
+    std::fs::write(&zenity, "#!/bin/sh\necho \"$*\" > \"$HOME/message\"\n").unwrap();
+    std::fs::set_permissions(&zenity, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for update in [true, false] {
+        let ended = okilum(home.path(), update)
+            .env("PATH", format!("{}:/usr/bin:/bin", home.path().display()))
+            .env_remove("GPUI_HEADLESS")
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(ended.code(), Some(1), "update {update}");
+        // It is a process of its own. The ordinary start, which finds no
+        // display for its window, is the control.
+        for _ in 0..if update { 20 } else { 100 } {
+            if message.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(message.exists(), !update, "update {update}");
+    }
+}
+
 /// The update helper must tell this from a user's quit (#4252).
 #[cfg(target_os = "linux")]
 #[test]
