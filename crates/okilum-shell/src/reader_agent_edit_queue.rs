@@ -32,6 +32,8 @@ pub const QUEUE_AGENT_EDIT_KEY: &str = if cfg!(target_os = "macos") {
 #[derive(Default)]
 pub(super) struct Prompt {
     pub open: bool,
+    /// Holds the field and the buttons, which Tab reaches as well.
+    focus: Option<FocusHandle>,
     input: Option<Entity<InputState>>,
     /// The selection with its note and source; the pane may move on meanwhile.
     pending: DocumentQueue,
@@ -204,6 +206,9 @@ impl Reader {
             self.agent_queue_prompt.input = Some(input);
             self.agent_queue_prompt._submit = Some(submit);
         }
+        self.agent_queue_prompt
+            .focus
+            .get_or_insert_with(|| cx.focus_handle());
         self.agent_queue_prompt.pending = pending;
         self.agent_queue_prompt.error = None;
         self.agent_queue_prompt.open = true;
@@ -221,13 +226,13 @@ impl Reader {
         cx.notify();
     }
 
-    /// Closes the prompt and queues nothing. The focus leaves the field that is
-    /// no longer drawn for the note, unless it is already elsewhere (#4339).
+    /// Closes the prompt and queues nothing. The focus goes from the field or a
+    /// button, no longer drawn, to the note, unless it is elsewhere (#4339).
     pub(super) fn cancel_queue_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.agent_queue_prompt.open {
-            let input = self.agent_queue_prompt.input.as_ref();
+            let prompt = self.agent_queue_prompt.focus.as_ref();
             if window.focused(cx).is_none()
-                || input.is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window))
+                || prompt.is_some_and(|prompt| prompt.contains_focused(window, cx))
             {
                 self.focus_document(window, cx);
             }
@@ -450,6 +455,7 @@ impl Reader {
         }
         let p = brand::palette(cx);
         let input = self.agent_queue_prompt.input.clone()?;
+        let focus = self.agent_queue_prompt.focus.clone()?;
         let error = self.agent_queue_prompt.error.clone();
         let pending = &self.agent_queue_prompt.pending;
         Some(
@@ -463,6 +469,7 @@ impl Reader {
                 .border_b_1()
                 .border_color(p.border)
                 .debug_selector(|| "agent-edit-queue-prompt".into())
+                .track_focus(&focus)
                 .child(
                     div()
                         .text_sm()

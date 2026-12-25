@@ -261,3 +261,74 @@ fn issue4339_escape_closes_the_prompt_in_edit_mode(cx: &mut TestAppContext) {
     let text = visual.update(|_, cx| input.read(cx).value().to_string());
     assert_eq!(text, NOTE.replacen("Between them", "Between us", 1));
 }
+
+/// Presses and releases `key`; a button acts on the release.
+fn press(key: &'static str, visual: &mut VisualTestContext) {
+    let keystroke = Keystroke::parse(key).unwrap();
+    visual.simulate_event(KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    visual.simulate_event(KeyUpEvent { keystroke });
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+}
+
+/// The buttons leave with the prompt, so the focus may not stay on them.
+#[gpui::test]
+fn issue4339_a_focused_button_gives_the_focus_back(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    let (reader, visual) = open(temp.path(), cx);
+    drag(&reader, ("them", 0), ("them", 0), visual);
+    let page = reader.read_with(visual, |reader, _| reader.topic_page().unwrap());
+    // One Tab is Queue and two are Cancel, as what they do shows.
+    for (tabs, key, queued) in [
+        (1, "escape", 0),
+        (2, "escape", 0),
+        (2, "enter", 0),
+        (1, "enter", 1),
+    ] {
+        let step = format!("{tabs} x Tab, {key}");
+        assert!(asks_for_instruction(&reader, visual), "{step}");
+        visual.simulate_input("Shorter");
+        let mut last = visual.update(|window, cx| window.focused(cx));
+        for _ in 0..tabs {
+            press("tab", visual);
+            let next = visual.update(|window, cx| window.focused(cx));
+            assert!(next.is_some() && next != last, "{step}: Tab moves on");
+            last = next;
+        }
+        press(key, visual);
+        assert!(
+            visual.debug_bounds("agent-edit-queue-prompt").is_none(),
+            "{step}: closed"
+        );
+        let items = reader.read_with(visual, |reader, _| reader.agent_queue().items.len());
+        assert_eq!(items, queued, "{step}: queued");
+        visual.update(|window, cx| {
+            assert!(
+                page.read(cx).focus_handle().is_focused(window),
+                "{step}: the note has the focus"
+            );
+        });
+    }
+}
+
+#[gpui::test]
+fn issue4339_focus_outside_the_prompt_stays_there(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    let (reader, visual) = open(temp.path(), cx);
+    drag(&reader, ("them", 0), ("them", 0), visual);
+    assert!(asks_for_instruction(&reader, visual));
+    let field = visual.update(|window, cx| window.focused(cx));
+    // Reveal in Tree puts the focus in the sidebar.
+    visual.simulate_keystrokes("secondary-shift-l");
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    let tree = visual.update(|window, cx| window.focused(cx));
+    assert!(tree.is_some() && tree != field, "control: the tree");
+    press("escape", visual);
+    assert!(visual.debug_bounds("agent-edit-queue-prompt").is_none());
+    assert_eq!(visual.update(|window, cx| window.focused(cx)), tree);
+}
