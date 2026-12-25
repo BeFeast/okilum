@@ -261,6 +261,15 @@ impl Reader {
         self.pane.editing.as_ref().unwrap().conflict_detected
     }
 
+    pub(crate) fn open_note_sync_compare(
+        &self,
+    ) -> (Entity<EditorState>, bool, bool, Option<String>) {
+        let conflict = &self.pane.editing.as_ref().unwrap().conflict;
+        let disk = conflict.disk().map(str::to_owned);
+        let view = conflict.view().clone();
+        (view, conflict.is_open(), conflict.is_outdated(), disk)
+    }
+
     pub(crate) fn open_note_sync_conflict_copy(
         &self,
     ) -> Option<(okilum_shell_editor::projection::SourceStamp, String)> {
