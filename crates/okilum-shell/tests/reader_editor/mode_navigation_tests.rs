@@ -557,10 +557,10 @@ fn issue3564_typing_does_not_synchronously_rerender_reader(cx: &mut TestAppConte
     cx.update(|cx| {
         harness::test_init(cx);
     });
-    let directory = std::env::temp_dir().join(format!(
-        "okilum-issue3564-typing-render-{}",
-        uuid::Uuid::new_v4()
-    ));
+    // Removed on drop where the OS allows it: Windows refuses to delete files
+    // that the Reader still holds open at the end of the test (#4357).
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().to_path_buf();
     let vault = directory.join("vault");
     let state = directory.join("state");
     std::fs::create_dir_all(&vault).unwrap();
@@ -660,8 +660,6 @@ fn issue3564_typing_does_not_synchronously_rerender_reader(cx: &mut TestAppConte
         before_unrelated,
         "unrelated Reader notify must not notify OpenDraftsView"
     );
-
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[gpui::test]
@@ -678,10 +676,10 @@ fn issue3564_continuous_typing_throttles_open_drafts_row(cx: &mut TestAppContext
     cx.update(|cx| {
         harness::test_init(cx);
     });
-    let directory = std::env::temp_dir().join(format!(
-        "okilum-issue3564-continuous-throttle-{}",
-        uuid::Uuid::new_v4()
-    ));
+    // Removed on drop where the OS allows it: Windows refuses to delete files
+    // that the Reader still holds open at the end of the test (#4357).
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().to_path_buf();
     let vault = directory.join("vault");
     let state = directory.join("state");
     std::fs::create_dir_all(&vault).unwrap();
@@ -806,8 +804,6 @@ fn issue3564_continuous_typing_throttles_open_drafts_row(cx: &mut TestAppContext
         }],
         "trailing flush on pause must render the final Open drafts title"
     );
-
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// The open-note watch rereads the note about 300 ms after Edit opens it. The
