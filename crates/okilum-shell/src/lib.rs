@@ -1862,6 +1862,9 @@ pub use project_terminal::fixture as project_terminal_fixture;
 /// Fixture entry points of `tests/reader.rs` (`quick_open`) (#4006, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use quick_open::fixture as quick_open_fixture;
+/// Fixture entry points of `tests/reader.rs` (`reader_agent_proposals`) (#4261).
+#[cfg(all(feature = "reader-test-support", not(test), any(unix, windows)))]
+pub use reader_agent_proposals::fixture as reader_agent_proposals_fixture;
 /// Fixture entry points of `tests/reader.rs` (`reader_capture`) (#3988, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_capture::fixture as reader_capture_fixture;

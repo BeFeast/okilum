@@ -132,6 +132,10 @@ mod reader_deep_link {
     mod tests;
 }
 
+mod reader_agent_proposals {
+    mod tests;
+}
+
 mod reader_deleted_note {
     mod close_tests;
     mod tests;
