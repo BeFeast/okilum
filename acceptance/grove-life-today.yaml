@@ -53,7 +53,9 @@ steps:
     wait: 2
     text: Draw display stands
   - id: item-source-note
-    click: [739, 162]
+    # «Источник →» ends the first item's row; OCR cannot read the Cyrillic link,
+    # so it is found from the item's title.
+    click_word: {word: Draft, region: [0, 38, 790, 710], offset: [1177, 0]}
     wait: 2
     region: [0, 38, 1366, 710]
     text: Label reference sheet
