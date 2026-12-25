@@ -1,5 +1,6 @@
 //! Sparse, content-free observation after the frame that follows a mutation.
-use super::*;
+use crate::diagnostic_trace::Trace;
+use okilum_shell_editor::projection::SourceStamp;
 
 #[derive(Default)]
 struct Samples {
@@ -13,8 +14,8 @@ struct Samples {
     last_slow: Option<std::time::Instant>,
 }
 
-pub(super) fn record(
-    trace: &reader_diagnostics::Trace,
+pub fn record(
+    trace: &Trace,
     stamp: SourceStamp,
     bytes: usize,
     elapsed: std::time::Duration,
