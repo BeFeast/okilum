@@ -182,6 +182,7 @@ mod reader_editor {
         mod gutter_tests;
         mod heading_jump_tests;
         mod panel_click_tests;
+        mod scroll_frame_tests;
         mod tests;
         mod typing_cost_tests;
     }

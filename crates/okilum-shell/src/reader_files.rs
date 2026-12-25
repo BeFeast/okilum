@@ -334,12 +334,25 @@ impl Reader {
                 }),
             )
         });
-        cx.subscribe(&popup, |this, _, _: &DismissEvent, cx| {
-            this.file_menu = None;
-            cx.notify();
-        })
+        cx.subscribe_in(
+            &popup,
+            window,
+            |this, popup, _: &DismissEvent, window, cx| {
+                this.file_menu = None;
+                // The closed menu must not keep the focus: Find and Search would
+                // stop answering their keys (#4296).
+                if popup.focus_handle(cx).contains_focused(window, cx)
+                    || window.focused(cx).is_none()
+                {
+                    this.restore_document_focus(window, cx);
+                }
+                cx.notify();
+            },
+        )
         .detach();
         popup.focus_handle(cx).focus(window, cx);
+        // Also stops a card still waiting for its hover delay (#4296).
+        self.clear_hover(cx);
         self.file_menu = Some((popup, window.mouse_position()));
         cx.notify();
     }
@@ -428,12 +441,25 @@ impl Reader {
                 None => m,
             }
         });
-        cx.subscribe(&popup, |this, _, _: &DismissEvent, cx| {
-            this.file_menu = None;
-            cx.notify();
-        })
+        cx.subscribe_in(
+            &popup,
+            window,
+            |this, popup, _: &DismissEvent, window, cx| {
+                this.file_menu = None;
+                // The closed menu must not keep the focus: Find and Search would
+                // stop answering their keys (#4296).
+                if popup.focus_handle(cx).contains_focused(window, cx)
+                    || window.focused(cx).is_none()
+                {
+                    this.restore_document_focus(window, cx);
+                }
+                cx.notify();
+            },
+        )
         .detach();
         popup.focus_handle(cx).focus(window, cx);
+        // Also stops a card still waiting for its hover delay (#4296).
+        self.clear_hover(cx);
         self.file_menu = Some((popup, position));
         cx.notify();
     }

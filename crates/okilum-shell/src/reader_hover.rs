@@ -126,6 +126,10 @@ impl Reader {
         window: &Window,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
+        // A menu opened from the link owns this spot (#4296).
+        if self.file_menu.is_some() {
+            return None;
+        }
         self.pane.link_card.overlay(
             &self.pane.prepared_links,
             &self.vault_root,
@@ -393,7 +397,7 @@ impl Reader {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let h = &self.pane.hover_preview;
-        if !h.visible {
+        if !h.visible || self.file_menu.is_some() {
             return None;
         }
         let target = h.target.clone()?;
