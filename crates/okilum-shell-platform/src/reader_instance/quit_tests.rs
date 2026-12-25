@@ -704,3 +704,50 @@ fn an_endpoint_published_during_an_update_quit_is_gone_before_the_lock_is_free()
         assert_eq!(left, !for_update, "control: the retry did publish");
     }
 }
+
+/// The app is marked, but no quit observer has run yet: one that saves comes
+/// first and can take long.
+#[cfg(target_os = "linux")]
+fn refused_before_the_quit_begins(mark: fn(), cx: &mut TestAppContext) {
+    let fixture = tempfile::tempdir().unwrap();
+    let state = fixture.path().to_owned();
+    let owner = owner(&state, cx);
+    let known = endpoint(&state);
+    assert!(answered(&state, &known, A), "control: before the mark");
+    mark();
+    assert!(!answered(&state, &known, B), "answered and dropped");
+    // The whole start, while the lock stays held.
+    let Err(error) = connect_reserved(state.clone(), intent(), None) else {
+        panic!("a second owner, or nobody opens this request");
+    };
+    assert_eq!(error.downcast_ref(), Some(&NotHandedOver::Closing));
+    quit_cancelled();
+    assert!(answered(&state, &known, B), "Okilum stays open");
+    cx.run_until_parked();
+    let both = [Some(A.to_owned()), Some(B.to_owned())];
+    assert_eq!(*owner.opened.borrow(), both);
+}
+
+/// `restart_verified` marks the app, then asks GPUI to quit.
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn a_request_before_an_update_quit_begins_is_not_answered(cx: &mut TestAppContext) {
+    if !crate::full_disk::in_child(
+        "reader_instance::quit_tests::a_request_before_an_update_quit_begins_is_not_answered",
+    ) {
+        return;
+    }
+    refused_before_the_quit_begins(stay_closed, cx);
+}
+
+/// The signal handler marks the app; the quit follows up to 100 ms later.
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn a_request_before_a_sigterm_quit_begins_is_not_answered(cx: &mut TestAppContext) {
+    if !crate::full_disk::in_child(
+        "reader_instance::quit_tests::a_request_before_a_sigterm_quit_begins_is_not_answered",
+    ) {
+        return;
+    }
+    refused_before_the_quit_begins(session_ended, cx);
+}

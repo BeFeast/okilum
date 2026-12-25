@@ -306,11 +306,10 @@ pub fn connect_reopening(
                             if hung_up(&stream) {
                                 continue;
                             }
+                            if quit::takes_nothing(room.is_some()) {
+                                continue;
+                            }
                             if let Some(free) = room.as_mut() {
-                                // SIGTERM can follow the user's quit.
-                                if quit::ends_for_good() {
-                                    continue;
-                                }
                                 let Some(left) = free.checked_sub(quit::cost(&request)) else {
                                     continue;
                                 };

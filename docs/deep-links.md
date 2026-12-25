@@ -148,11 +148,18 @@ the quitting process starts Okilum again as its very last act, with
   SIGTERM, a logout, Quit from the macOS Dock and an update restart start
   nothing, and neither does a quit while an update helper waits for this process
   to end (AppImage, Velopack, Sparkle), nor the first start of an AppImage update
-  that has not confirmed yet. Except for that first start, a link that arrives
-  during such a quit is not answered "OK": its own start opens it if the lock
-  becomes free while it still asks, and else says that Okilum is closing. During
-  an update restart it always says so. A link that was answered before the quit
-  began, but not opened yet, is lost, and so is one that reaches that first start.
+  that has not confirmed yet.
+- From the moment of a SIGTERM, or once an update helper waits for the end, no
+  link is answered "OK", also while Okilum still saves. On macOS the latter, a
+  logout and Quit from the Dock count only when the quit handler of the queue
+  runs. After a SIGTERM or a logout the start of that link opens it if the lock
+  becomes free while it still asks, about a second. In an update restart it hands
+  the link to the new version if that is up by then. Otherwise its window says
+  that Okilum is closing or restarting. If the updater cancels the quit, links
+  are answered again.
+- These are still lost: a link that was answered before that moment and not
+  opened yet, and one that reaches the first start of an AppImage update that is
+  closed before it has confirmed.
 - The new process gets the options of the old one (`--no-history`,
   `--index-dir`) and opens the requests in its own profile only.
 - One start carries at most 28,000 bytes, counted with the quoting of a Windows

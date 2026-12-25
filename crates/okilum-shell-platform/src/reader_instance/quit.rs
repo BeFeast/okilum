@@ -51,16 +51,26 @@ thread_local! {
     static BY_USER: Cell<bool> = const { Cell::new(false) };
 }
 
-/// The updater cancelled the quit: Okilum stays open, and a later quit is not
-/// one for that update.
+/// The updater cancelled the quit, whoever asked for it: Okilum stays open and
+/// takes requests again, and a later quit is not one for that update.
 pub fn quit_cancelled() {
     BY_USER.set(false);
     STAY_CLOSED.store(false, Ordering::SeqCst);
+    SESSION_ENDED.store(false, Ordering::SeqCst);
 }
 
-/// No quit of this process starts Okilum again. Any thread may ask.
-pub(super) fn ends_for_good() -> bool {
+/// No quit of this process starts Okilum again.
+fn ends_for_good() -> bool {
     closing_for_update() || SESSION_ENDED.load(Ordering::SeqCst)
+}
+
+/// Whether the listener may take nothing more. The flags are set before the quit
+/// observers run, and one that saves can hold up [`Queue::begin`] for long. On
+/// macOS an installation that fails leaves Okilum open with the mark of the
+/// update, so there that mark counts only once the quit has `begun`.
+pub(super) fn takes_nothing(begun: bool) -> bool {
+    SESSION_ENDED.load(Ordering::SeqCst)
+        || closing_for_update() && (begun || !cfg!(target_os = "macos"))
 }
 
 /// Whether the end of this quit opens what is left. Only then may a request be
