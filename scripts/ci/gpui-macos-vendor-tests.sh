@@ -36,7 +36,7 @@ for test in data_drags_are_told_by_type_and_only_accepted_flavors_are_read \
         || { echo "gpui-macos-vendor-tests: $test did not run" >&2; exit 1; }
 done
 for test in keyboard::tests::keyboard_layout_and_mapper_share_lazy_input_source \
-            platform::tests::system_wake_observer_is_scheduled_once_after_launch; do
+            platform::tests::system_power_observers_wait_for_the_launch_and_register_once; do
     grep -q "$test \.\.\. ok" "$log" \
         || { echo "gpui-macos-vendor-tests: $test did not run" >&2; exit 1; }
 done

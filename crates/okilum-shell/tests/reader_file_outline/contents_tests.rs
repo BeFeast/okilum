@@ -763,6 +763,51 @@ fn contents2814_a_caret_move_opens_the_path_and_scrolling_never_opens(cx: &mut T
     );
 }
 
+/// Rows from the worker can be sampled between a caret move and the layout
+/// that lands its scroll: the later change of the top line is part of the move.
+#[gpui::test]
+fn contents2814_a_scroll_that_lands_after_a_sample_belongs_to_the_caret_move(
+    cx: &mut TestAppContext,
+) {
+    let text = caret_fixture();
+    let (reader, visual, _root) = reader_with(cx, &[("landed.json", text.as_str())], "landed.json");
+    let view = outline(&reader, visual);
+    let code = code(&reader, visual);
+    paint(visual);
+    let sample = |visual: &VisualTestContext| {
+        code.read_with(visual, |p, cx| p.contents_whereabouts(cx).unwrap())
+    };
+    let before = sample(visual);
+    assert!(before.settled, "positive control: nothing waits for layout");
+    let c05 = node_start(&view, visual, "c05");
+    let input = code.read_with(visual, |p, _| p.input().unwrap());
+    // One update, so no layout runs between the move and the sample.
+    visual.update(|_, cx| {
+        input.update(cx, |input, cx| {
+            input.set_selected_range(c05..c05, cx);
+            input.scroll_line_to_top(90, cx);
+        });
+        view.update(cx, |v, cx| v.sync_for_test(cx));
+        let moved = code.read(cx).contents_whereabouts(cx).unwrap();
+        assert!(
+            !moved.settled,
+            "positive control: the scroll has not landed"
+        );
+        assert_eq!(moved.top, before.top, "positive control: the old top line");
+    });
+    paint(visual);
+    assert_ne!(
+        sample(visual).top,
+        before.top,
+        "positive control: it landed"
+    );
+    assert_eq!(
+        marked_key(&view, visual),
+        "c05",
+        "the landed scroll does not take the mark from the caret"
+    );
+}
+
 #[gpui::test]
 fn contents2814_find_hits_and_tree_selection_become_where_you_are(cx: &mut TestAppContext) {
     let text = caret_fixture();

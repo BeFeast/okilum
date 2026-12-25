@@ -145,6 +145,9 @@ fn show_unsaved_notice(message: &'static str, outage: Option<Outage>, cx: &mut A
 }
 
 fn refusal(error: &anyhow::Error) -> &'static str {
+    if let Some(reason) = error.downcast_ref::<crate::reader_instance::NotHandedOver>() {
+        return reason.message();
+    }
     match storage_failure::reason(error) {
         Some(Reason::Full) => {
             "The disk is full. Okilum could not prepare its data folder, so it did not open. \
@@ -155,6 +158,15 @@ fn refusal(error: &anyhow::Error) -> &'static str {
              already running, switch to its window. Otherwise check the folder’s disk and \
              permissions, then start it again."
         }
+    }
+}
+
+/// Okilum runs, or did a moment ago, if the start could not hand over.
+fn title(error: &anyhow::Error) -> &'static str {
+    if error.is::<crate::reader_instance::NotHandedOver>() {
+        "Nothing was opened"
+    } else {
+        "Okilum could not start"
     }
 }
 
@@ -173,6 +185,7 @@ fn show_then(
     let shown = Arc::new(AtomicBool::new(false));
     let opened = shown.clone();
     let view = Refused {
+        title: title(error),
         message: refusal(error),
         details: format!("{error:#}"),
     };
@@ -219,13 +232,14 @@ fn open(view: Refused, cx: &mut App) -> Task<Result<WindowHandle<Root>>> {
         ..TitleBar::window_options()
     };
     cx.open_window(options, move |window, cx| {
-        window.set_window_title("Okilum could not start");
+        window.set_window_title(view.title);
         let view = cx.new(|_| view);
         cx.new(|cx| Root::new(view, window, cx))
     })
 }
 
 struct Refused {
+    title: &'static str,
     message: &'static str,
     details: String,
 }
@@ -235,7 +249,7 @@ impl Render for Refused {
         v_flex()
             .p_4()
             .gap_3()
-            .child(TitleBar::new().child("Okilum could not start"))
+            .child(TitleBar::new().child(self.title))
             .child(self.message)
             .child(
                 div()
@@ -261,7 +275,9 @@ mod tests {
     fn a_refused_start_opens_a_window_with_the_reason(cx: &mut TestAppContext) {
         let error = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::StorageFull));
         assert!(refusal(&error).starts_with("The disk is full."));
+        assert_eq!(title(&error), "Okilum could not start");
         let view = Refused {
+            title: title(&error),
             message: refusal(&error),
             details: format!("{error:#}"),
         };
@@ -275,6 +291,16 @@ mod tests {
         let mut visual = VisualTestContext::from_window(window, cx);
         visual.run_until_parked();
         assert!(visual.debug_bounds("startup-failure-details").is_some());
+    }
+
+    #[test]
+    fn a_start_that_could_not_hand_over_does_not_say_that_okilum_did_not_start() {
+        use crate::reader_instance::NotHandedOver::{Closing, Silent};
+        for reason in [Closing, Silent] {
+            let error = anyhow::anyhow!("refused").context(reason);
+            assert_eq!(title(&error), "Nothing was opened");
+            assert_eq!(refusal(&error), reason.message());
+        }
     }
 
     /// A process of its own on the real platform, without a display: only the
@@ -392,6 +418,7 @@ mod tests {
         });
         let window = cx.add_window(|window, cx| {
             let view = cx.new(|_| Refused {
+                title: "",
                 message: "",
                 details: String::new(),
             });
@@ -468,6 +495,7 @@ mod tests {
     fn open_window(cx: &mut TestAppContext) -> WindowHandle<Root> {
         let window = cx.add_window(|window, cx| {
             let view = cx.new(|_| Refused {
+                title: "",
                 message: "",
                 details: String::new(),
             });
