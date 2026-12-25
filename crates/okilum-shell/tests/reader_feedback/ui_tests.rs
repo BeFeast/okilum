@@ -313,13 +313,15 @@ pub(super) fn reveal_form_control(
     selector: &'static str,
 ) -> Bounds<Pixels> {
     let form = visual.debug_bounds("feedback-form").unwrap();
-    for _ in 0..4 {
+    // Half a form at a time: a longer step jumps past a control in a low window.
+    let half = (form.size.height / 2.).as_f32().min(300.);
+    for _ in 0..24 {
         let bounds = visual.debug_bounds(selector).unwrap();
         if bounds.top() >= form.top() && bounds.bottom() <= form.bottom() {
             break;
         }
         let above = bounds.top() < form.top();
-        let step = if above { 300. } else { -300. };
+        let step = if above { half } else { -half };
         visual.simulate_event(ScrollEvent {
             position: point(form.center().x, form.top() + px(4.)),
             delta: ScrollDelta::Pixels(point(px(0.), px(step))),
@@ -336,6 +338,10 @@ pub(super) fn reveal_form_control(
     assert!(
         bounds.top() >= form.top() && bounds.bottom() <= form.bottom(),
         "{selector} must be visible in the form"
+    );
+    assert!(
+        bounds.left() >= form.left() && bounds.right() <= form.right(),
+        "{selector} must not be cut off at the side of the form: {bounds:?} in {form:?}"
     );
     assert!(bounds.top() >= px(0.) && bounds.bottom() <= viewport.height);
     bounds
@@ -391,6 +397,37 @@ fn feedback_window_pastes_text_and_image_and_remove_omits_the_attachment(cx: &mu
         view.read_with(visual, |view, cx| {
             assert!(view.report(cx).unwrap().screenshot.is_none())
         });
+    });
+}
+
+#[gpui::test]
+fn feedback4356_remove_is_reachable_in_the_default_and_the_minimum_window(cx: &mut TestAppContext) {
+    with_reader(cx, |reader| {
+        let (view, mut feedback) = open_from_button(reader);
+        let default = feedback.update(|window, _| window.viewport_size());
+        for window_size in [default, size(px(400.), px(360.))] {
+            feedback.simulate_resize(window_size);
+            view.update(&mut feedback, |view, cx| {
+                view.image_input(ImageInput::Clipboard(png()), cx)
+            });
+            feedback.run_until_parked();
+            feedback.update(|window, cx| window.draw(cx).clear(cx));
+            view.read_with(&feedback, |view, cx| {
+                assert!(
+                    view.report(cx).unwrap().screenshot.is_some(),
+                    "positive control: the screenshot would be sent"
+                );
+            });
+            let remove = reveal_form_control(&mut feedback, "feedback-remove");
+            feedback.simulate_click(remove.center(), Modifiers::default());
+            feedback.run_until_parked();
+            view.read_with(&feedback, |view, cx| {
+                assert!(
+                    view.report(cx).unwrap().screenshot.is_none(),
+                    "Remove takes the screenshot out of the report at {window_size:?}"
+                );
+            });
+        }
     });
 }
 
