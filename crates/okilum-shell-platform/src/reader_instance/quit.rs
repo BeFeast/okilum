@@ -14,11 +14,22 @@ pub(super) const LIMIT: usize = 28_000;
 
 static STAY_CLOSED: AtomicBool = AtomicBool::new(false);
 
-/// This process ends for good: the session ends (SIGTERM), or an update helper
-/// waits for its end. An `exec` would keep the process that it waits for alive.
-/// Only an atomic store, so a signal handler may call it.
+static SESSION_ENDED: AtomicBool = AtomicBool::new(false);
+
+/// This process ends for good: an update helper waits for its end. An `exec`
+/// would keep the process that it waits for alive.
 pub fn stay_closed() {
     STAY_CLOSED.store(true, Ordering::SeqCst);
+}
+
+/// This process ends for good: the session ends, or somebody ended Okilum
+/// (SIGTERM). Only an atomic store, so a signal handler may call it.
+pub fn session_ended() {
+    SESSION_ENDED.store(true, Ordering::SeqCst);
+}
+
+pub(super) fn closing_for_update() -> bool {
+    STAY_CLOSED.load(Ordering::SeqCst)
 }
 
 /// The owner's lock and the requests it has not opened yet.
@@ -40,9 +51,32 @@ thread_local! {
     static BY_USER: Cell<bool> = const { Cell::new(false) };
 }
 
-/// The updater cancelled the quit: Okilum stays open.
+/// The updater cancelled the quit, whoever asked for it: Okilum stays open and
+/// takes requests again, and a later quit is not one for that update.
 pub fn quit_cancelled() {
     BY_USER.set(false);
+    STAY_CLOSED.store(false, Ordering::SeqCst);
+    SESSION_ENDED.store(false, Ordering::SeqCst);
+}
+
+/// No quit of this process starts Okilum again.
+fn ends_for_good() -> bool {
+    closing_for_update() || SESSION_ENDED.load(Ordering::SeqCst)
+}
+
+/// Whether the listener may take nothing more. The flags are set before the quit
+/// observers run, and one that saves can hold up [`Queue::begin`] for long. On
+/// macOS an installation that fails leaves Okilum open with the mark of the
+/// update, so there that mark counts only once the quit has `begun`.
+pub(super) fn takes_nothing(begun: bool) -> bool {
+    SESSION_ENDED.load(Ordering::SeqCst)
+        || closing_for_update() && (begun || !cfg!(target_os = "macos"))
+}
+
+/// Whether the end of this quit opens what is left. Only then may a request be
+/// answered "OK" during it. On the UI thread.
+fn starts_again() -> bool {
+    BY_USER.get() && !ends_for_good()
 }
 
 struct Serving(Rc<Queue>);
@@ -113,13 +147,21 @@ impl Queue {
     }
 
     /// The quit has begun: from now on the listener answers "OK" only to what
-    /// the next start can still carry.
+    /// the next start can still carry, and to nothing if there is none.
     fn begin(&self) {
         let lock = self.lock.borrow();
-        let Some(mut room) = lock.as_ref().map(Ownership::room) else {
+        let Some(lock) = lock.as_ref() else {
             return;
         };
+        if closing_for_update() {
+            lock.withdraw();
+        }
+        let mut room = lock.room();
         if room.is_some() {
+            return;
+        }
+        if !starts_again() {
+            *room = Some(0);
             return;
         }
         let (mut free, mut lost) = (LIMIT, 0);
@@ -202,7 +244,7 @@ impl Queue {
         };
         let index_dir = lock.index_dir.clone();
         drop(lock);
-        if left.is_empty() || !BY_USER.get() || STAY_CLOSED.load(Ordering::SeqCst) {
+        if left.is_empty() || !starts_again() {
             return;
         }
         // The options of this process; each request carries its own.
