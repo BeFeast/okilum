@@ -13,6 +13,7 @@ mod diagnostic_io;
 pub mod block_context;
 pub mod block_entry;
 pub mod code_comforts;
+pub mod conflict_compare;
 pub mod encoding_notice;
 pub mod external_edit;
 pub mod extra_blank_line_hints;

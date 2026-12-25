@@ -303,7 +303,7 @@ impl EditorRef<'_> {
     }
 
     pub fn conflict(&self) -> Option<String> {
-        self.editing().conflict.clone()
+        self.editing().conflict.disk().map(str::to_owned)
     }
 
     pub fn save_failed(&self) -> bool {
