@@ -1964,8 +1964,9 @@ fn a_receipt_that_cannot_be_written_at_first_does_not_undo_the_update() {
 /// and so is a refusal whose window did not open.
 #[test]
 fn a_restored_version_that_explained_its_refusal_is_no_failed_restore() {
-    assert!(crate::apply_script()
-        .contains(&format!("\nrefusal_shown={}\n", crate::REFUSAL_SHOWN_EXIT)));
+    assert!(
+        crate::apply_script().contains(&format!("\nrefusal_shown={}\n", crate::REFUSAL_SHOWN_EXIT))
+    );
     for status in [crate::REFUSAL_SHOWN_EXIT, 1, 134] {
         let install = Install::new(RECORDED);
         let mut fault = Fault::default();

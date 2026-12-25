@@ -552,7 +552,9 @@ mod restart_tests {
             );
         }
         let run = include_str!("../lib.rs");
-        let (_, end) = run.split_once("if updater::appimage::unconfirmed_start() {").unwrap();
+        let (_, end) = run
+            .split_once("if updater::appimage::unconfirmed_start() {")
+            .unwrap();
         assert!(end.trim_start().starts_with("return;") && end.contains("queue.restart();"));
     }
 
