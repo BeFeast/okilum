@@ -914,6 +914,7 @@ USAGE:
     okilum --new-draft
     okilum sync <COMMAND>   Pair computers without a window (Linux, macOS; see okilum sync --help)
     okilum probe vault|search <PATH> …  Check a vault or a search hit without a window (see okilum probe --help)
+    okilum cored <COMMAND>  Read notes and propose edits without a window, for agents (see okilum cored --help)
 
 OPTIONS:
     --managed-workspace       Open the saved Brain/workspace chooser explicitly.
@@ -955,6 +956,11 @@ fn set_startup_menus(cx: &mut App) {
 /// Entry point of the shipped `okilum` binary (`src/main.rs`).
 #[doc(hidden)]
 pub fn run() {
+    // `okilum cored …` (#4282), the agent commands and MCP server, comes first:
+    // steps below can ask or refuse in a window, and nobody may be there.
+    if let Some(call) = okilum_cored::app_call() {
+        std::process::exit(call.run(linux_sprint::enabled(), linux_sprint::initialize));
+    }
     // The GPU pipeline warm-up helper (#3563): compile, report, exit.
     #[cfg(target_os = "linux")]
     if let Some(code) = gpu_warmup::child_entry() {
