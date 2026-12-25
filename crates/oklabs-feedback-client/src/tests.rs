@@ -14,6 +14,7 @@ const CREATED: &str =
 
 fn report() -> Report<'static> {
     Report {
+        report_id: None,
         target: TARGET,
         text: "a report",
         title: None,
@@ -94,6 +95,7 @@ fn multipart_preserves_field_order_and_attachment_bytes() {
         || {},
     );
     let report = Report {
+        report_id: Some(ReportId::parse("87a84a24-6a4a-48c8-b5ba-34352eea1ea8").unwrap()),
         title: Some("feature title"),
         screenshot: Some(png),
         log: Some("log text"),
@@ -122,6 +124,10 @@ fn multipart_preserves_field_order_and_attachment_bytes() {
     for (headers, body) in [
         ("name=\"text\"", b"a report".as_slice()),
         ("name=\"kind\"", b"fr"),
+        (
+            "name=\"report_id\"",
+            b"87a84a24-6a4a-48c8-b5ba-34352eea1ea8",
+        ),
         (
             "name=\"install_id\"",
             b"71973b67-77e5-4fde-9097-9e7301c4bc04",
@@ -445,6 +451,10 @@ fn receipt_rejects_malformed_bodies() {
 }
 
 fn reply(status: &str, body: &str) -> AttemptFailure {
+    reply_to(report(), status, body)
+}
+
+fn reply_to(report: Report<'static>, status: &str, body: &str) -> AttemptFailure {
     let (endpoint, worker) = mock(
         Some(format!(
             "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -453,7 +463,7 @@ fn reply(status: &str, body: &str) -> AttemptFailure {
         || {},
     );
     let error =
-        runtime().block_on(async { report().send_to(&client(), &endpoint).await.unwrap_err() });
+        runtime().block_on(async { report.send_to(&client(), &endpoint).await.unwrap_err() });
     worker.join().unwrap();
     *error.downcast_ref::<AttemptFailure>().unwrap()
 }
@@ -625,4 +635,198 @@ fn corrupt_sent_screenshot_prevents_retirement() {
     let (_, errors) = discover::<serde_json::Value>(dir.path(), |_| Ok(())).unwrap();
     assert_eq!(errors.len(), 1);
     assert!(dir.path().join("sent-00/1.json").exists());
+}
+
+#[test]
+fn report_id_is_canonical_private_and_never_metadata() {
+    let name = "87a84a24-6a4a-48c8-b5ba-34352eea1ea8";
+    let key = ReportId::parse(name).unwrap();
+    assert!(!format!("{key:?}").contains(name));
+    for invalid in [
+        "bad",
+        "87a84a24-6a4a-18c8-b5ba-34352eea1ea8",
+        &name.to_uppercase(),
+    ] {
+        assert!(ReportId::parse(invalid).is_err());
+    }
+    assert!(Report {
+        report_id: Some(key),
+        install_id: Some(name.parse().unwrap()),
+        ..report()
+    }
+    .multipart()
+    .is_err());
+    assert!(Report {
+        meta: serde_json::json!({"REPORT_ID": name}),
+        ..report()
+    }
+    .multipart()
+    .is_err());
+}
+
+#[test]
+fn answers_about_the_report_id_are_told_from_ordinary_failures() {
+    use AttemptFailure::*;
+    let identified = || Report {
+        report_id: Some(ReportId::parse("87a84a24-6a4a-48c8-b5ba-34352eea1ea8").unwrap()),
+        ..report()
+    };
+    type Expected = fn(&AttemptFailure) -> bool;
+    // (status line and headers, body, expected with an ID, retires the ID, uncertain)
+    let cases: [(&str, &str, Expected, bool, bool); 12] = [
+        (
+            "400 Bad Request",
+            r#"{"error":"unknown field"}"#,
+            |f| matches!(f, ReportIdUnsupported),
+            false,
+            false,
+        ),
+        (
+            "503 Service Unavailable",
+            r#"{"error":"reliable feedback is unavailable"}"#,
+            |f| matches!(f, ReportIdUnsupported),
+            false,
+            false,
+        ),
+        (
+            "409 Conflict",
+            r#"{"error":"report id already used with different content"}"#,
+            |f| matches!(f, ReportIdConflict),
+            true,
+            false,
+        ),
+        (
+            "503 Service Unavailable\r\nRetry-After: 10",
+            r#"{"error":"feedback receipt pending"}"#,
+            |f| matches!(f, ReportIdPending(Some(_))) && f.to_string().contains("after 20"),
+            false,
+            true,
+        ),
+        (
+            "500 Internal Server Error",
+            r#"{"error":"feedback was not recorded"}"#,
+            |f| matches!(f, ReportIdSpent),
+            true,
+            true,
+        ),
+        // Other answers with the same status codes say nothing about the ID.
+        (
+            "409 Conflict",
+            "<html>conflict</html>",
+            |f| matches!(f, Http { .. }),
+            false,
+            false,
+        ),
+        (
+            "409 Conflict",
+            r#"{"error":"upstream conflict"}"#,
+            |f| matches!(f, Http { .. }),
+            false,
+            false,
+        ),
+        (
+            "503 Service Unavailable\r\nRetry-After: 10",
+            r#"{"error":"maintenance"}"#,
+            |f| matches!(f, Http { .. }),
+            false,
+            false,
+        ),
+        (
+            "400 Bad Request",
+            r#"{"error":"invalid feedback"}"#,
+            |f| matches!(f, Http { .. }),
+            false,
+            false,
+        ),
+        (
+            "503 Service Unavailable",
+            r#"{"error":"feedback is unavailable"}"#,
+            |f| matches!(f, Http { .. }),
+            false,
+            false,
+        ),
+        (
+            "503 Service Unavailable\r\nRetry-After: 10",
+            "<html>maintenance</html>",
+            |f| matches!(f, Http { .. }),
+            false,
+            false,
+        ),
+        (
+            "500 Internal Server Error",
+            "",
+            |f| matches!(f, Http { .. }),
+            false,
+            false,
+        ),
+    ];
+    for (status, body, expected, retires, uncertain) in cases {
+        let failure = reply_to(identified(), status, body);
+        assert!(expected(&failure), "{status} {body}: {failure:?}");
+        assert_eq!(failure.retires_report_id(), retires, "{failure:?}");
+        assert_eq!(
+            failure.delivery_state() == DeliveryState::Uncertain,
+            uncertain,
+            "{failure:?}"
+        );
+        // Without an ID in the request the same answers are ordinary failures.
+        assert!(matches!(reply(status, body), Http { .. }), "{status}");
+    }
+}
+
+#[test]
+fn an_echoed_report_id_does_not_reach_the_error_text() {
+    let id = "87a84a24-6a4a-48c8-b5ba-34352eea1ea8";
+    let bare = id.replace('-', "");
+    for (status, body) in [
+        (
+            "400 Bad Request",
+            format!(
+                r#"{{"error":"bad {id}, {} and {bare}"}}"#,
+                id.to_uppercase()
+            ),
+        ),
+        // The ID starts before the length limit and ends after it.
+        (
+            "400 Bad Request",
+            format!(r#"{{"error":"{}{id}"}}"#, "x".repeat(490)),
+        ),
+        ("201 Created", format!(r#"{{"issue_number":"{id}"}}"#)),
+    ] {
+        let (endpoint, worker) = mock(
+            Some(format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )),
+            || {},
+        );
+        let report = Report {
+            report_id: Some(ReportId::parse(id).unwrap()),
+            ..report()
+        };
+        let error =
+            runtime().block_on(async { report.send_to(&client(), &endpoint).await.unwrap_err() });
+        worker.join().unwrap();
+        let text = format!("{error:#} {error:?}").to_lowercase();
+        assert!(text.contains("[report id]"), "{text}");
+        assert!(
+            !text.contains("87a84a24") && !text.contains(&bare),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_renamed_draft_keeps_its_files_and_refuses_the_old_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Outbox::new(root.path().join("old"));
+    store.save(draft(), Some(b"screenshot")).unwrap();
+    let mut stale = store.clone();
+    store.rename("new").unwrap();
+    assert!(stale.save(draft(), None).is_err());
+    store.save(draft(), Some(b"screenshot")).unwrap();
+    let (loaded, saved) = Outbox::load::<serde_json::Value>(root.path().join("new")).unwrap();
+    assert_eq!(loaded.screenshot(&saved).unwrap().unwrap(), b"screenshot");
+    assert!(Outbox::load::<serde_json::Value>(root.path().join("old")).is_err());
+    assert!(store.rename("new").is_err());
 }
