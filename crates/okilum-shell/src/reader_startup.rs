@@ -13,11 +13,11 @@ pub(crate) use okilum_shell_viewers::reader_startup_data::{
 /// Entry points for the startup integration harness (#4047, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod fixture;
+pub(crate) mod unopened;
+use okilum_shell_viewers::reader_startup_data::FallbackData;
 use std::path::{Path, PathBuf};
 
-fn load_fallback_data(
-    directory: anyhow::Result<PathBuf>,
-) -> okilum_shell_viewers::reader_startup_data::FallbackData {
+fn load_fallback_data(directory: anyhow::Result<PathBuf>) -> FallbackData {
     okilum_shell_viewers::reader_startup_data::load_fallback_data(
         directory,
         super::vault_name::read_sync_names,
@@ -38,6 +38,8 @@ fn load_startup_data(
 #[derive(Default)]
 pub(crate) struct Startup {
     superseded: bool,
+    /// By a request of the user, whose window may not be up yet.
+    requested: bool,
     entry: Option<AnyWindowHandle>,
     /// A launch is reading history and opening its windows (#4148).
     launching: bool,
@@ -66,12 +68,16 @@ impl Startup {
 /// for a vault window (#4148): what the user asked for last wins.
 pub(crate) fn supersede(cx: &mut App) {
     reader_open::clear_pending_dashboard_link(cx);
+    if cx.has_global::<Startup>() {
+        cx.global_mut::<Startup>().requested = true;
+    }
     retire(cx);
 }
 
 /// [`supersede`] for a window that has just come up, whatever opened it.
 /// A launch's own vault window still takes a pending dashboard link.
 pub(crate) fn retire(cx: &mut App) {
+    unopened::replace(cx);
     if cx.try_global::<Startup>().is_none() {
         return;
     }
@@ -260,96 +266,124 @@ async fn launch_task(
             // No saved window could be opened: try the default, then the
             // existing last-used fallback when no default is configured.
         }
-        let fb = match preloaded.fallback {
+        let fallback = match preloaded.fallback {
             Some(data) => data,
             None => {
                 let dir = preloaded
                     .directory
-                    .or_else(|| opts.session_directory.clone())
-                    .map(Ok)
-                    .unwrap_or_else(reader_history::state_directory);
-                cx.background_executor()
-                    .spawn(async move { load_fallback_data(dir) })
-                    .await
+                    .or_else(|| opts.session_directory.clone());
+                read_fallback(dir, cx).await
             }
         };
-        let (history, status, listing) = (fb.history, fb.status, fb.listing);
-        cx.update(|cx| {
-            super::vault_name::remember(fb.names, cx);
-            super::vault_name::remember_sync(fb.sync_names, cx);
-            if cx.global::<Startup>().superseded {
-                return;
-            }
-            // The details go to the log; the start screen says it in plain words (#1368).
-            let (roots, restore, notice) = match history {
-                Ok((directory, roots, restore)) => {
-                    opts.session_directory = Some(directory);
-                    match restore {
-                        Some((_, Ok(intent))) => (roots, Some(intent), None),
-                        Some((last, Err(error))) => {
-                            diagnostic_error!("Cannot restore {}: {error:#}", last.display());
-                            // A listed vault shows why on its own row (#3208);
-                            // a window off the list is named above it.
-                            let notice = (!roots.contains(&last)).then(|| {
-                                let reason = status
-                                    .iter()
-                                    .find(|(root, _)| root == &last)
-                                    .and_then(|(_, status)| status.reason());
-                                Notice::unopened(&last, reason, cx)
-                            });
-                            (roots, None, notice)
-                        }
-                        None => (roots, None, None),
-                    }
-                }
-                Err(error) => {
-                    diagnostic_error!("Cannot read the Reader session: {error:#}");
-                    let notice = Notice {
-                        text:
-                            "Your last session couldn’t be restored. Choose a folder to continue."
-                                .into(),
-                        root: None,
-                    };
-                    (Vec::new(), None, Some(notice))
-                }
-            };
-            let entry = EntryState {
-                directory: opts.session_directory.clone(),
-                status: status.into_iter().collect(),
-                notice,
-                listing,
-            };
-            if let Some(intent) = restore {
-                let last = intent.root.clone();
-                // Folder intent revalidates the last document and falls back if it disappeared.
-                if intent.single_file {
-                    // A folder view comes back as a folder view (#3098), and a
-                    // quick viewer on the folder it was opened with, not on the
-                    // folder of its last document (#3124).
-                    opts.vault = Some(intent.root);
-                    opts.note = intent.note;
-                    opts.single_file = true;
-                } else {
-                    opts.vault = Some(intent.root);
-                    opts.note = intent.note;
-                }
-                if let Err(error) = reader_open::open_window(opts, cx) {
-                    diagnostic_error!("Cannot open {}: {error:#}", last.display());
-                    let notice = Notice::unopened(&last, None, cx);
-                    show_entry(
-                        roots,
-                        EntryState {
-                            notice: Some(notice),
-                            ..entry
-                        },
-                        cx,
-                    );
-                }
-            } else {
-                show_entry(roots, entry, cx);
-            }
-        });
+        open_fallback(opts, fallback, cx);
     }
+}
+
+async fn read_fallback(directory: Option<PathBuf>, cx: &mut AsyncApp) -> FallbackData {
+    let directory = directory
+        .map(Ok)
+        .unwrap_or_else(reader_history::state_directory);
+    cx.background_executor()
+        .spawn(async move { load_fallback_data(directory) })
+        .await
+}
+
+/// Startup without the saved windows: the default or last vault, or the start
+/// screen.
+pub(crate) async fn fall_back(opts: Opts, cx: &mut AsyncApp) {
+    let fallback = read_fallback(opts.session_directory.clone(), cx).await;
+    open_fallback(opts, fallback, cx);
+}
+
+fn open_fallback(mut opts: Opts, fb: FallbackData, cx: &mut AsyncApp) {
+    let (history, status, listing) = (fb.history, fb.status, fb.listing);
+    cx.update(|cx| {
+        super::vault_name::remember(fb.names, cx);
+        super::vault_name::remember_sync(fb.sync_names, cx);
+        // A saved window that did not open supersedes nothing (#4346).
+        let &mut Startup {
+            requested,
+            superseded,
+            ..
+        } = cx.default_global::<Startup>();
+        if requested || (superseded && !unopened::nothing_else(cx)) {
+            return;
+        }
+        // The details go to the log; the start screen says it in plain words (#1368).
+        let (roots, restore, notice) = match history {
+            Ok((directory, roots, restore)) => {
+                opts.session_directory = Some(directory);
+                match restore {
+                    Some((_, Ok(intent))) => (roots, Some(intent), None),
+                    Some((last, Err(error))) => {
+                        diagnostic_error!("Cannot restore {}: {error:#}", last.display());
+                        // A listed vault shows why on its own row (#3208);
+                        // a window off the list is named above it.
+                        let notice = (!roots.contains(&last)).then(|| {
+                            let reason = status
+                                .iter()
+                                .find(|(root, _)| root == &last)
+                                .and_then(|(_, status)| status.reason());
+                            Notice::unopened(&last, reason, cx)
+                        });
+                        (roots, None, notice)
+                    }
+                    None => (roots, None, None),
+                }
+            }
+            Err(error) => {
+                diagnostic_error!("Cannot read the Reader session: {error:#}");
+                let notice = Notice {
+                    text: "Your last session couldn’t be restored. Choose a folder to continue."
+                        .into(),
+                    root: None,
+                };
+                (Vec::new(), None, Some(notice))
+            }
+        };
+        let untold = unopened::untold(cx)
+            .iter()
+            .find(|root| !roots.contains(root));
+        let notice = notice.or_else(|| {
+            let reason = "the folder is missing or can’t be read";
+            Some(Notice::unopened(untold?, Some(reason.into()), cx))
+        });
+        let entry = EntryState {
+            directory: opts.session_directory.clone(),
+            status: status.into_iter().collect(),
+            notice,
+            listing,
+        };
+        if let Some(intent) = restore {
+            let last = intent.root.clone();
+            // Folder intent revalidates the last document and falls back if it disappeared.
+            if intent.single_file {
+                // A folder view comes back as a folder view (#3098), and a
+                // quick viewer on the folder it was opened with, not on the
+                // folder of its last document (#3124).
+                opts.vault = Some(intent.root);
+                opts.note = intent.note;
+                opts.single_file = true;
+            } else {
+                opts.vault = Some(intent.root);
+                opts.note = intent.note;
+            }
+            if let Err(error) = reader_open::open_window(opts, cx) {
+                diagnostic_error!("Cannot open {}: {error:#}", last.display());
+                let notice = Notice::unopened(&last, None, cx);
+                show_entry(
+                    roots,
+                    EntryState {
+                        notice: Some(notice),
+                        ..entry
+                    },
+                    cx,
+                );
+            }
+        } else {
+            show_entry(roots, entry, cx);
+        }
+    });
 }
 
 /// Reopen every recorded vault window, each on the note it showed (#1375),
@@ -377,6 +411,8 @@ fn restore_session_windows(
     cx.spawn(async move |cx| {
         let mut opened = 0;
         let mut skipped = Vec::new();
+        // Vaults whose first window did not open.
+        let mut away: Vec<PathBuf> = Vec::new();
         // The front window opens first and alone: its note is on screen as
         // early as a lone window's, and nothing opened later takes the front
         // or the keyboard from it. The others open behind it once its note
@@ -392,6 +428,13 @@ fn restore_session_windows(
         for (((root, note), single_file), slot) in
             restore_order(windows).into_iter().zip(restore_order(slots))
         {
+            let recorded = ((root.clone(), note.clone()), single_file);
+            let directory = base.session_directory.clone();
+            cx.update(|cx| super::reader_open_windows::restoring(&recorded, cx));
+            if !single_file && away.contains(&root) {
+                unopened::keep_if_away(directory, recorded, cx).await;
+                continue;
+            }
             // A single-file window without a file is a folder view (#3098);
             // `resolve` refuses a folder that is gone, and it is skipped below.
             // A second window of a vault already back: New Window's path,
@@ -411,7 +454,7 @@ fn restore_session_windows(
                     )
                 });
                 if front.is_some() {
-                    sharing.push(duplicating);
+                    sharing.push((duplicating, recorded));
                     continue;
                 }
                 // Only an update restart into an already open vault gets
@@ -449,6 +492,7 @@ fn restore_session_windows(
                     Err(error) => {
                         diagnostic_error!("Cannot reopen {}: {error:#}", root.display());
                         skipped.push(root);
+                        unopened::keep_if_away(directory, recorded, cx).await;
                         continue;
                     }
                 }
@@ -465,6 +509,7 @@ fn restore_session_windows(
                     Err(error) => {
                         diagnostic_error!("Cannot reopen {}: {error:#}", root.display());
                         skipped.push(root);
+                        unopened::keep_if_away(directory, recorded, cx).await;
                         continue;
                     }
                 };
@@ -475,37 +520,23 @@ fn restore_session_windows(
                     Err(error) => {
                         diagnostic_error!("Cannot reopen {}: {error:#}", root.display());
                         skipped.push(root);
+                        unopened::keep_if_away(directory, recorded, cx).await;
                         continue;
                     }
                 }
             };
-            if is_front {
-                let validating =
+            let validating = is_front.then(|| {
+                let checking =
                     cx.update(|cx| reader_open::resolve_saved_startup_target(open_opts, cx));
-                let root_for_fail = root.clone();
-                cx.spawn(async move |cx| {
-                    if let Err(error) = validating.await {
-                        cx.update(|cx| {
-                            diagnostic_error!(
-                                "Cannot reopen {}: {error:#}",
-                                root_for_fail.display()
-                            );
-                            reader_open::show_error(error, cx);
-                            if cx.windows().contains(&handle) {
-                                let _ = handle.update(cx, |_, window, cx| {
-                                    super::reader_diagnostics::window_close_requested(
-                                        window,
-                                        cx,
-                                        "saved target validation failed",
-                                    );
-                                    window.remove_window();
-                                });
-                            }
-                        });
+                let root = root.clone();
+                cx.background_executor().spawn(async move {
+                    let failed = checking.await.err();
+                    if let Some(error) = &failed {
+                        diagnostic_error!("Cannot reopen {}: {error:#}", root.display());
                     }
+                    failed.is_some()
                 })
-                .detach();
-            }
+            });
             opened += 1;
             // One window at a time: the next opens once this one has its
             // note, so restored windows never prepare at once. The front
@@ -523,6 +554,28 @@ fn restore_session_windows(
                     .timer(std::time::Duration::from_millis(50))
                     .await;
             }
+            let Some(validating) = validating else {
+                continue;
+            };
+            if !cx.update(|cx| unopened::ended_empty(handle, cx)) {
+                let base = base.clone();
+                cx.spawn(async move |cx| {
+                    if validating.await {
+                        unopened::failed_late(handle, recorded, base, cx).await;
+                    }
+                })
+                .detach();
+            } else if validating.await {
+                // The next saved window opens in front instead.
+                unopened::keep_if_away(directory, recorded, cx).await;
+                cx.update(|cx| unopened::add(handle, root.clone(), cx));
+                if !single_file {
+                    away.push(root.clone());
+                }
+                skipped.push(root);
+                front = None;
+                opened -= 1;
+            }
         }
         // Wayland and X11 compositors focus each new window: hand the
         // keyboard back to the front window only when the window restore
@@ -539,16 +592,21 @@ fn restore_session_windows(
                 }
             });
         }
-        for duplicating in sharing {
+        for (duplicating, recorded) in sharing {
             let patience = cx.background_executor().timer(RESTORE_PATIENCE);
             match futures::future::select(duplicating, patience).await {
                 futures::future::Either::Left((true, _)) => opened += 1,
-                futures::future::Either::Left((false, _)) => {}
+                futures::future::Either::Left((false, _)) => {
+                    unopened::keep_if_away(base.session_directory.clone(), recorded, cx).await;
+                }
                 futures::future::Either::Right((_, duplicating)) => duplicating.detach(),
             }
         }
-        if opened > 0 && !skipped.is_empty() {
-            cx.update(|cx| skipped_notice(&skipped, cx));
+        if !skipped.is_empty() {
+            cx.update(|cx| {
+                unopened::tell(skipped, cx);
+                unopened::replace(cx);
+            });
         }
         opened > 0
     })
@@ -584,22 +642,6 @@ fn settled(handle: AnyWindowHandle, painted: bool, cx: &App) -> bool {
     }
 }
 
-/// A quiet notice in the front window naming the vaults that did not reopen.
-fn skipped_notice(skipped: &[PathBuf], cx: &mut App) {
-    let names = skipped
-        .iter()
-        .map(|root| super::vault_name::shown(root, cx))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let message = format!("Couldn’t reopen {names}: the folder is missing or can’t be read.");
-    let Some(window) = cx.active_window().or_else(|| cx.windows().last().copied()) else {
-        return;
-    };
-    let _ = window.update(cx, |_, window, cx| {
-        super::reader_toast::transient(message, window, cx)
-    });
-}
-
 fn show_entry(roots: Vec<PathBuf>, state: EntryState, cx: &mut App) {
     let (mut options, frame_key) =
         super::window_state::prepare(reader_open::window_options(cx), "entry", cx);
@@ -627,6 +669,7 @@ fn show_entry(roots: Vec<PathBuf>, state: EntryState, cx: &mut App) {
                     let window = AnyWindowHandle::from(window);
                     super::window_state::reveal(window, cx);
                     cx.global_mut::<Startup>().entry = Some(window);
+                    unopened::replace(cx);
                     if super::reader_untitled::archive::changed(cx) {
                         if let Some(entry) = entry_entity(cx) {
                             entry.update(cx, |entry, cx| entry.refresh_drafts(None, cx));
@@ -963,6 +1006,7 @@ impl Entry {
                         entry.roots[index] = chosen.clone();
                     }
                     entry.state.status.remove(&old);
+                    super::reader_open_windows::forget(&old, cx);
                     entry.forget_in_history(old.clone(), cx);
                 }
                 entry.open(chosen, cx);
@@ -1010,6 +1054,7 @@ impl Entry {
                             entry.view.removed(root.clone(), index, cx);
                         }
                         entry.state.status.remove(&root);
+                        super::reader_open_windows::forget(&root, cx);
                         if entry
                             .state
                             .notice

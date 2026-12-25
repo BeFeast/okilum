@@ -1312,6 +1312,7 @@ fn finish_open_from(
                 && !opts.single_file
                 && opts.vault.as_ref() != Some(&state.vault_root)
                 && cx.windows().contains(&state.reader_window)
+                && !super::reader_startup::unopened::contains(state.reader_window, cx)
         })
     });
     if let Some(source) = source {

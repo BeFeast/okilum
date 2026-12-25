@@ -365,6 +365,15 @@ impl Notice {
     }
 }
 
+/// A quiet notice in the front window naming the vaults that did not reopen.
+pub fn skipped_message(skipped: &[PathBuf], cx: &App) -> String {
+    let names: Vec<_> = (skipped.iter())
+        .map(|root| vault_name::shown(root, cx))
+        .collect();
+    let names = names.join(", ");
+    format!("Couldn’t reopen {names}: the folder is missing or can’t be read.")
+}
+
 /// What the start screen lists besides the vault roots, read off the UI
 /// thread with the history (#3208).
 #[derive(Clone, Debug, Default)]

@@ -147,6 +147,34 @@ fn opened(window: gpui::AnyWindowHandle, recorded: Option<Recorded>, cx: &mut Ap
     record_soon(cx);
 }
 
+/// This saved window is about to open; it is kept again if it does not.
+pub(crate) fn restoring(window: &Recorded, cx: &mut App) {
+    if cx.has_global::<State>() {
+        cx.global_mut::<State>().claim(window);
+    }
+}
+
+/// The folder of this saved window is away: the window stays in the list for
+/// the next start (#4346). An unread list has it anyway.
+pub(crate) fn keep(window: Recorded, cx: &mut App) {
+    if cx.has_global::<State>() {
+        let state = cx.global_mut::<State>();
+        if !state.unread {
+            state.unrestored.push(window);
+            record_soon(cx);
+        }
+    }
+}
+
+/// The user took this folder off the vault list or replaced it.
+pub(crate) fn forget(folder: &std::path::Path, cx: &mut App) {
+    if cx.has_global::<State>() {
+        let unrestored = &mut cx.global_mut::<State>().unrestored;
+        unrestored.retain(|((root, _), _)| root != folder);
+        record_soon(cx);
+    }
+}
+
 /// The folders and notes of the saved windows that were not restored; `None`
 /// while the list is unread.
 pub(crate) fn unrestored_paths(cx: &App) -> Option<Vec<PathBuf>> {

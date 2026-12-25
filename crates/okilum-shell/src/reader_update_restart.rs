@@ -169,11 +169,16 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
         }
         // If every saved vault disappeared, use the normal start screen /
         // missing-folder notice instead of leaving an invisible application.
-        cx.update(|cx| {
+        let unopened = cx.update(|cx| {
             if cx.windows().is_empty() {
-                reader_startup::launch(base, cx);
+                reader_startup::launch(base.clone(), cx);
+                return false;
             }
+            reader_startup::unopened::nothing_else(cx)
         });
+        if unopened {
+            reader_startup::fall_back(base, cx).await;
+        }
         opened
     })
 }

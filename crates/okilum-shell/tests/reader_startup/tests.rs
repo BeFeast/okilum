@@ -1203,6 +1203,186 @@ fn issue4240_a_failed_first_read_does_not_lose_the_saved_windows(cx: &mut TestAp
     }
 }
 
+/// Two saved vaults, the second in front, as [`issue4240_session`] leaves them.
+struct Issue4346 {
+    _fixture: tempfile::TempDir,
+    state: PathBuf,
+    one: PathBuf,
+    two: PathBuf,
+}
+
+impl Issue4346 {
+    fn new(saved: &[usize]) -> Self {
+        let fixture = tempfile::tempdir().unwrap();
+        let (state, [one, two, _]) = issue4240_session(&fixture.path().canonicalize().unwrap());
+        let roots: Vec<_> = saved.iter().map(|index| [&one, &two][*index]).collect();
+        std::fs::write(
+            state.join("open-windows.json"),
+            serde_json::json!({"version": 1, "roots": roots,
+                "notes": vec!["note.md"; saved.len()], "single_file": vec![false; saved.len()]})
+            .to_string(),
+        )
+        .unwrap();
+        Self {
+            _fixture: fixture,
+            state,
+            one,
+            two,
+        }
+    }
+
+    fn saved(&self) -> Vec<PathBuf> {
+        let list = std::fs::read(self.state.join("open-windows.json")).unwrap();
+        let list: serde_json::Value = serde_json::from_slice(&list).unwrap();
+        let mut roots: Vec<PathBuf> = serde_json::from_value(list["roots"].clone()).unwrap();
+        roots.sort();
+        roots
+    }
+
+    /// Start the app. No window may close as the last one: that ends it.
+    fn start(&self, cx: &mut TestAppContext) {
+        let ended = std::rc::Rc::new(std::cell::Cell::new(false));
+        let last = ended.clone();
+        let closed = cx.update(|cx| {
+            cx.on_window_closed(move |cx, _| last.set(last.get() || cx.windows().is_empty()))
+        });
+        issue4240_start(&self.state, cx);
+        assert!(!ended.get(), "the only window closed, so the app ended");
+        drop(closed);
+    }
+
+    /// Quit, with the list as the quit wrote it.
+    fn quit(&self, cx: &mut TestAppContext) {
+        cx.update(harness::quit_open_windows);
+        cx.update(|cx| {
+            for window in cx.windows() {
+                let _ = window.update(cx, |_, window, _| window.remove_window());
+            }
+        });
+        issue4240_settle(cx);
+    }
+
+    fn move_away(root: &std::path::Path) -> PathBuf {
+        let away = root.with_extension("away");
+        std::fs::rename(root, &away).unwrap();
+        away
+    }
+
+    /// Only the start screen is up, and it says why `root` did not open.
+    fn only_start_screen(root: &std::path::Path, reason: &str, cx: &mut TestAppContext) {
+        assert_eq!(cx.windows().len(), 1, "the unopened window is replaced");
+        let entry = StartupEntry::current(cx);
+        assert!(entry.roots(cx).contains(&root.to_owned()));
+        assert_eq!(entry.status_reason(root, cx).as_deref(), Some(reason));
+    }
+}
+
+/// #4346: the only saved vault is gone. The start screen says so, the saved
+/// window stays, and it opens again once the folder is back.
+#[gpui::test]
+fn issue4346_a_missing_last_vault_leaves_the_start_screen(cx: &mut TestAppContext) {
+    let session = Issue4346::new(&[1]);
+    let away = Issue4346::move_away(&session.two);
+    for start in 1..=2 {
+        session.start(cx);
+        Issue4346::only_start_screen(&session.two, "Folder was moved or deleted", cx);
+        session.quit(cx);
+        let saved = session.saved();
+        assert_eq!(saved, std::slice::from_ref(&session.two), "start {start}");
+    }
+    std::fs::rename(away, &session.two).unwrap();
+    session.start(cx);
+    assert_eq!(issue4240_shown(cx), std::slice::from_ref(&session.two));
+    session.quit(cx);
+    assert_eq!(session.saved(), std::slice::from_ref(&session.two), "once");
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn issue4346_an_unreadable_last_vault_leaves_the_start_screen(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let session = Issue4346::new(&[1]);
+    let mode = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&session.two, mode).unwrap();
+    };
+    mode(0o000);
+    assert!(
+        std::fs::read_dir(&session.two).is_err(),
+        "control: not root"
+    );
+    session.start(cx);
+    Issue4346::only_start_screen(&session.two, "Okilum isn’t allowed to read this folder", cx);
+    session.quit(cx);
+    mode(0o755);
+    assert_eq!(session.saved(), std::slice::from_ref(&session.two));
+}
+
+/// One of two saved vaults is gone, in front or behind: the other opens and
+/// names it, and both come back once the folder does.
+#[gpui::test]
+fn issue4346_one_missing_vault_of_two_stays_saved(cx: &mut TestAppContext) {
+    for front in [true, false] {
+        let session = Issue4346::new(&[0, 1]);
+        let (missing, other) = match front {
+            true => (&session.two, &session.one),
+            false => (&session.one, &session.two),
+        };
+        let away = Issue4346::move_away(missing);
+        session.start(cx);
+        assert_eq!(issue4240_shown(cx), std::slice::from_ref(other), "{front}");
+        assert_eq!(cx.windows().len(), 1, "no window without a vault: {front}");
+        session.quit(cx);
+        let mut both = vec![session.one.clone(), session.two.clone()];
+        both.sort();
+        assert_eq!(session.saved(), both, "missing in front: {front}");
+        std::fs::rename(away, missing).unwrap();
+        session.start(cx);
+        assert_eq!(issue4240_shown(cx).len(), 2, "both are back: {front}");
+        session.quit(cx);
+        assert_eq!(session.saved(), both, "nothing multiplied: {front}");
+    }
+}
+
+/// Two windows of one missing vault: one start screen, both windows kept.
+#[gpui::test]
+fn issue4346_two_windows_of_a_missing_vault_stay_saved(cx: &mut TestAppContext) {
+    let session = Issue4346::new(&[1, 1]);
+    Issue4346::move_away(&session.two);
+    session.start(cx);
+    Issue4346::only_start_screen(&session.two, "Folder was moved or deleted", cx);
+    session.quit(cx);
+    assert_eq!(session.saved(), [session.two.clone(), session.two.clone()]);
+}
+
+/// Removed from the vault list, the missing vault is not tried again.
+#[gpui::test]
+fn issue4346_removing_a_missing_vault_forgets_its_window(cx: &mut TestAppContext) {
+    let session = Issue4346::new(&[1]);
+    Issue4346::move_away(&session.two);
+    session.start(cx);
+    StartupEntry::current(cx).remove(session.two.clone(), cx);
+    issue4240_settle(cx);
+    session.quit(cx);
+    assert!(session.saved().is_empty());
+}
+
+/// The check fails only after the window showed its note.
+#[gpui::test]
+fn issue4346_a_late_failure_leaves_the_start_screen(cx: &mut TestAppContext) {
+    let session = Issue4346::new(&[1]);
+    session.start(cx);
+    assert_eq!(issue4240_shown(cx).len(), 1, "control: it opened");
+    Issue4346::move_away(&session.two);
+    cx.update(|cx| {
+        harness::fail_saved_window_late(session.two.clone(), "note.md", session.state.clone(), cx)
+    });
+    issue4240_settle(cx);
+    Issue4346::only_start_screen(&session.two, "Folder was moved or deleted", cx);
+    session.quit(cx);
+    assert_eq!(session.saved(), std::slice::from_ref(&session.two));
+}
+
 /// Saved windows of one folder, and the one that the fallback opens.
 struct Issue4240 {
     _fixture: tempfile::TempDir,

@@ -167,6 +167,17 @@ pub fn show_empty_entry(cx: &mut App) {
     );
 }
 
+/// The check of the first window ends with a failure after it showed `note`.
+pub fn fail_saved_window_late(root: PathBuf, note: &str, state: PathBuf, cx: &mut App) {
+    let (handle, note) = (cx.windows()[0], Some(note.to_owned()));
+    let base = Opts {
+        session_directory: Some(state),
+        ..Default::default()
+    };
+    cx.spawn(async move |cx| unopened::failed_late(handle, ((root, note), false), base, cx).await)
+        .detach();
+}
+
 pub fn install_launch_trace(state: PathBuf, cx: &mut App) {
     let trace = crate::reader_diagnostics::Trace::new(Some(state), None);
     cx.set_global(crate::reader_diagnostics::LaunchTrace(trace.clone()));
