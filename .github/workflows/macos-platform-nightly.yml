@@ -40,7 +40,8 @@ jobs:
     name: suite
     needs: select
     if: needs.select.outputs.needed == 'true'
-    runs-on: macos-15
+    # The newest hosted macOS: its icon format broke first here, not on 15.
+    runs-on: macos-26
     timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: '0'
