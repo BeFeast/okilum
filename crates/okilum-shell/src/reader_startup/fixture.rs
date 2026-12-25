@@ -174,7 +174,13 @@ pub fn fail_saved_window_late(root: PathBuf, note: &str, state: PathBuf, cx: &mu
         session_directory: Some(state),
         ..Default::default()
     };
-    cx.spawn(async move |cx| unopened::failed_late(handle, ((root, note), false), base, cx).await)
+    let opts = Opts {
+        saved: Some(((root.clone(), note.clone()), false)),
+        vault: Some(root),
+        note,
+        ..base.clone()
+    };
+    cx.spawn(async move |cx| unopened::failed_late(handle, opts, base, cx).await)
         .detach();
 }
 

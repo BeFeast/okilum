@@ -14,6 +14,7 @@ pub(crate) use okilum_shell_viewers::reader_startup_data::{
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod fixture;
 pub(crate) mod unopened;
+use okilum_shell_kit::reader_open_windows::as_saved;
 use okilum_shell_viewers::reader_startup_data::FallbackData;
 use std::path::{Path, PathBuf};
 
@@ -43,6 +44,8 @@ pub(crate) struct Startup {
     entry: Option<AnyWindowHandle>,
     /// A launch is reading history and opening its windows (#4148).
     launching: bool,
+    /// The default or last vault, or the start screen, was asked for.
+    fell_back: bool,
 }
 impl Global for Startup {}
 impl Startup {
@@ -305,11 +308,13 @@ fn open_fallback(mut opts: Opts, fb: FallbackData, cx: &mut AsyncApp) {
         let &mut Startup {
             requested,
             superseded,
+            fell_back,
             ..
         } = cx.default_global::<Startup>();
-        if requested || (superseded && !unopened::nothing_else(cx)) {
+        if requested || fell_back || (superseded && !unopened::nothing_else(cx)) {
             return;
         }
+        cx.global_mut::<Startup>().fell_back = true;
         // The details go to the log; the start screen says it in plain words (#1368).
         let (roots, restore, notice) = match history {
             Ok((directory, roots, restore)) => {
@@ -429,12 +434,11 @@ fn restore_session_windows(
         for (((root, note), single_file), slot) in
             restore_order(windows).into_iter().zip(restore_order(slots))
         {
-            let recorded = ((root.clone(), note.clone()), single_file);
-            let directory = base.session_directory.clone();
+            // It stays saved, also when the folder is back by now.
             if !single_file && away.contains(&root) {
-                unopened::keep_if_away(directory, recorded, cx).await;
                 continue;
             }
+            let saved = as_saved(&((root.clone(), note.clone()), single_file));
             // A single-file window without a file is a folder view (#3098);
             // `resolve` refuses a folder that is gone, and it is skipped below.
             // A second window of a vault already back: New Window's path,
@@ -449,12 +453,12 @@ fn restore_session_windows(
                         source,
                         note.clone(),
                         front,
-                        Some(slot),
+                        Some((slot, saved)),
                         cx,
                     )
                 });
                 if front.is_some() {
-                    sharing.push((duplicating, recorded));
+                    sharing.push(duplicating);
                     continue;
                 }
                 // Only an update restart into an already open vault gets
@@ -476,6 +480,7 @@ fn restore_session_windows(
                 single_file,
                 restore_workspace: true,
                 frame_slot: Some(slot),
+                saved: Some(saved),
                 ..base.clone()
             };
             let is_front = front.is_none();
@@ -492,7 +497,6 @@ fn restore_session_windows(
                     Err(error) => {
                         diagnostic_error!("Cannot reopen {}: {error:#}", root.display());
                         skipped.push(root);
-                        unopened::keep_if_away(directory, recorded, cx).await;
                         continue;
                     }
                 }
@@ -509,7 +513,7 @@ fn restore_session_windows(
                     Err(error) => {
                         diagnostic_error!("Cannot reopen {}: {error:#}", root.display());
                         skipped.push(root);
-                        unopened::keep_if_away(directory, recorded, cx).await;
+                        unopened::check(open_opts, cx).await;
                         continue;
                     }
                 };
@@ -520,14 +524,14 @@ fn restore_session_windows(
                     Err(error) => {
                         diagnostic_error!("Cannot reopen {}: {error:#}", root.display());
                         skipped.push(root);
-                        unopened::keep_if_away(directory, recorded, cx).await;
                         continue;
                     }
                 }
             };
             let validating = is_front.then(|| {
-                let checking =
-                    cx.update(|cx| reader_open::resolve_saved_startup_target(open_opts, cx));
+                let checking = cx.update(|cx| {
+                    reader_open::resolve_saved_startup_target(open_opts.clone(), cx)
+                });
                 let root = root.clone();
                 cx.background_executor().spawn(async move {
                     let failed = checking.await.err();
@@ -557,18 +561,38 @@ fn restore_session_windows(
             let Some(validating) = validating else {
                 continue;
             };
-            if !cx.update(|cx| unopened::ended_empty(handle, cx)) {
-                let base = base.clone();
-                cx.spawn(async move |cx| {
-                    if validating.await {
-                        unopened::failed_late(handle, recorded, base, cx).await;
-                    }
-                })
-                .detach();
-            } else if validating.await {
+            let ended = cx.update(|cx| unopened::ended_empty(handle, cx));
+            // A check held up by a dead disk does not hold up the other windows.
+            let checked = if ended {
+                let patience = cx.background_executor().timer(RESTORE_PATIENCE);
+                match futures::future::select(validating, patience).await {
+                    futures::future::Either::Left((failed, _)) => Ok(failed),
+                    futures::future::Either::Right((_, validating)) => Err(validating),
+                }
+            } else {
+                Err(validating)
+            };
+            let failed = match checked {
+                Ok(failed) => failed && !cx.update(|cx| unopened::moved_on(handle, cx)),
+                Err(validating) => {
+                    let base = base.clone();
+                    cx.spawn(async move |cx| {
+                        if validating.await {
+                            unopened::failed_late(handle, open_opts, base, cx).await;
+                        } else {
+                            cx.update(|cx| unopened::close_if_asked(handle, cx));
+                        }
+                    })
+                    .detach();
+                    continue;
+                }
+            };
+            if !failed {
+                cx.update(|cx| unopened::close_if_asked(handle, cx));
+            } else {
                 // The next saved window opens in front instead.
-                unopened::keep_if_away(directory, recorded, cx).await;
-                cx.update(|cx| unopened::add(handle, root.clone(), cx));
+                unopened::check(open_opts, cx).await;
+                cx.update(|cx| unopened::add(handle, cx));
                 if !single_file {
                     away.push(root.clone());
                 }
@@ -592,13 +616,10 @@ fn restore_session_windows(
                 }
             });
         }
-        for (duplicating, recorded) in sharing {
+        for duplicating in sharing {
             let patience = cx.background_executor().timer(RESTORE_PATIENCE);
             match futures::future::select(duplicating, patience).await {
-                futures::future::Either::Left((true, _)) => opened += 1,
-                futures::future::Either::Left((false, _)) => {
-                    unopened::keep_if_away(base.session_directory.clone(), recorded, cx).await;
-                }
+                futures::future::Either::Left((up, _)) => opened += usize::from(up),
                 futures::future::Either::Right((_, duplicating)) => duplicating.detach(),
             }
         }
@@ -1172,7 +1193,9 @@ impl Entry {
             let _ = entry.update(cx, |entry, cx| {
                 match result {
                     Ok(()) => {
-                        entry.roots.clear();
+                        for root in std::mem::take(&mut entry.roots) {
+                            super::reader_open_windows::forget(&root, cx);
+                        }
                         entry.state.status.clear();
                         entry.state.notice = None;
                         entry.view.cleared();

@@ -2,19 +2,20 @@
 //! its folder is checked, and closing the last window ends the app on Linux and
 //! Windows: it closes only once another window can say what is missing.
 use super::*;
+use crate::reader_open_windows as list;
+use okilum_shell_kit::load_failure::Cause;
 
 #[derive(Default)]
 struct Unopened {
-    /// The window, its folder, and whether it showed a note when it failed.
-    windows: Vec<(AnyWindowHandle, PathBuf, bool)>,
+    windows: Vec<AnyWindowHandle>,
     /// Folders the next window has to name.
     untold: Vec<PathBuf>,
+    /// Windows that loaded again, by Retry or for another request.
+    again: Vec<AnyWindowHandle>,
+    /// Windows the user has closed; they go when another one is up.
+    closing: Vec<AnyWindowHandle>,
 }
 impl Global for Unopened {}
-
-fn shows_note(window: AnyWindowHandle, cx: &App) -> bool {
-    reader_in(window, cx).is_some_and(|reader| reader.read(cx).document_ready())
-}
 
 /// The window's preparation ended without a note.
 pub(super) fn ended_empty(window: AnyWindowHandle, cx: &App) -> bool {
@@ -24,10 +25,24 @@ pub(super) fn ended_empty(window: AnyWindowHandle, cx: &App) -> bool {
     })
 }
 
-pub(super) fn add(window: AnyWindowHandle, root: PathBuf, cx: &mut App) {
-    let shown = shows_note(window, cx);
-    let state = cx.default_global::<Unopened>();
-    state.windows.push((window, root, shown));
+pub(crate) fn loads_again(window: AnyWindowHandle, cx: &mut App) {
+    let again = &mut cx.default_global::<Unopened>().again;
+    if !again.contains(&window) {
+        again.push(window);
+    }
+}
+
+/// What the check found is about an earlier load: this window shows a note
+/// since, or is loading one.
+pub(super) fn moved_on(window: AnyWindowHandle, cx: &App) -> bool {
+    cx.try_global::<Unopened>()
+        .is_some_and(|state| state.again.contains(&window))
+        && reader_in(window, cx).is_some()
+        && !ended_empty(window, cx)
+}
+
+pub(super) fn add(window: AnyWindowHandle, cx: &mut App) {
+    cx.default_global::<Unopened>().windows.push(window);
 }
 
 pub(super) fn tell(roots: Vec<PathBuf>, cx: &mut App) {
@@ -41,7 +56,8 @@ pub(super) fn untold(cx: &App) -> &[PathBuf] {
 
 pub(crate) fn contains(window: AnyWindowHandle, cx: &App) -> bool {
     cx.try_global::<Unopened>()
-        .is_some_and(|state| state.windows.iter().any(|(other, ..)| *other == window))
+        .is_some_and(|state| state.windows.contains(&window))
+        && !moved_on(window, cx)
 }
 
 /// No window is up besides those that did not open.
@@ -50,7 +66,7 @@ pub(crate) fn nothing_else(cx: &App) -> bool {
 }
 
 /// Another window may be up now: close these and let it name their folders.
-pub(super) fn replace(cx: &mut App) {
+pub(crate) fn replace(cx: &mut App) {
     if cx.has_global::<Unopened>() {
         cx.defer(replace_now);
     }
@@ -61,14 +77,15 @@ fn replace_now(cx: &mut App) {
     let Some(window) = windows.into_iter().find(|window| !contains(*window, cx)) else {
         return;
     };
-    let state = std::mem::take(cx.default_global::<Unopened>());
-    for (unopened, root, shown) in state.windows {
-        // Retry or another vault opened in it meanwhile keeps it.
-        if shows_note(unopened, cx) != shown
-            || reader_in(unopened, cx).is_none_or(|reader| reader.read(cx).vault_root != root)
-        {
+    let state = cx.default_global::<Unopened>();
+    let mut untold = std::mem::take(&mut state.untold);
+    for unopened in std::mem::take(&mut state.windows) {
+        if moved_on(unopened, cx) {
+            let root = reader_in(unopened, cx).map(|reader| reader.read(cx).vault_root.clone());
+            untold.retain(|other| Some(other) != root.as_ref());
             continue;
         }
+        list::keep(unopened, cx);
         let _ = unopened.update(cx, |_, window, cx| {
             crate::reader_diagnostics::window_close_requested(
                 window,
@@ -80,54 +97,123 @@ fn replace_now(cx: &mut App) {
     }
     // The start screen says it on the vault's row or above the list.
     let entry = cx.try_global::<Startup>().and_then(Startup::entry_window);
-    if !state.untold.is_empty() && entry != Some(window) {
-        let message = okilum_shell_viewers::reader_startup_data::skipped_message(&state.untold, cx);
+    if !untold.is_empty() && entry != Some(window) {
+        let message = okilum_shell_viewers::reader_startup_data::skipped_message(&untold, cx);
         let _ = window.update(cx, |_, window, cx| {
             crate::reader_toast::transient(message, window, cx)
         });
     }
 }
 
-/// A saved window whose folder cannot be read stays in the saved list: the
-/// folder may come back. One the user took off the vault list does not.
-pub(super) async fn keep_if_away(
-    directory: Option<PathBuf>,
-    window: ((PathBuf, Option<String>), bool),
-    cx: &mut AsyncApp,
-) {
-    let ((root, _), single_file) = window.clone();
-    let away = cx.background_executor().spawn(async move {
-        let removed = !single_file
-            && directory.is_some_and(|directory| {
-                reader_history::ReadingHistory::is_hidden(&directory, &root)
-            });
-        !removed && std::fs::read_dir(&root).is_err()
+/// This saved window did not open. It stays saved, unless its vault is off the
+/// list, for the folder may come back. A target that stays wrong in a folder
+/// that can be read would fail at every start with no window to close: it is
+/// kept without its note, or given up if it has none.
+pub(crate) async fn check(opts: Opts, cx: &mut AsyncApp) {
+    let Some(saved) = opts.saved.clone() else {
+        return;
+    };
+    let ((root, note), single_file) = saved.clone();
+    let checking = cx.background_executor().spawn(async move {
+        let directory = opts.session_directory.clone();
+        let hidden = !single_file
+            && directory
+                .as_deref()
+                .is_some_and(|dir| reader_history::ReadingHistory::is_hidden(dir, &root));
+        if hidden {
+            return Some(None);
+        }
+        let stays =
+            reader_open::resolve_sync(opts, directory).is_ok() || std::fs::read_dir(&root).is_err();
+        (!stays).then(|| note.map(|_| ((root, None), single_file)))
     });
-    if away.await {
-        cx.update(|cx| crate::reader_open_windows::keep(window, cx));
+    if let Some(other) = checking.await {
+        cx.update(|cx| list::replace(&saved, other, cx));
     }
 }
 
 /// The check ended after the window had shown something or had been waited for
-/// long enough. If it is the only one, startup goes on to its fallback.
+/// long enough. If it is the only one, startup goes on to its fallback, also
+/// when the user has closed it meanwhile without having seen a note.
 pub(super) async fn failed_late(
-    handle: AnyWindowHandle,
-    window: ((PathBuf, Option<String>), bool),
+    window: AnyWindowHandle,
+    opts: Opts,
     base: Opts,
     cx: &mut AsyncApp,
 ) {
-    let root = window.0 .0.clone();
-    keep_if_away(base.session_directory.clone(), window, cx).await;
+    let up = cx.update(|cx| cx.windows().contains(&window));
+    let kept = |cx: &mut App| opts.saved.as_ref().is_some_and(|s| list::is_kept(s, cx));
+    if !up && !cx.update(kept) {
+        return;
+    }
+    let root = opts.vault.clone();
+    check(opts, cx).await;
     let alone = cx.update(|cx| {
-        if !cx.windows().contains(&handle) {
-            return false;
+        if up {
+            add(window, cx);
         }
-        add(handle, root.clone(), cx);
-        tell(vec![root], cx);
+        tell(root.into_iter().collect(), cx);
         replace(cx);
         nothing_else(cx)
     });
     if alone {
         fall_back(base, cx).await;
+    }
+}
+
+/// The user closed this window while its check was still running.
+pub(super) fn close_if_asked(window: AnyWindowHandle, cx: &mut App) {
+    let state = cx.try_global::<Unopened>();
+    if state.is_some_and(|state| state.closing.contains(&window)) {
+        let _ = window.update(cx, |_, window, _| window.remove_window());
+    }
+}
+
+impl crate::Reader {
+    /// The user closes a window that did not open its saved folder. If it is the
+    /// only one, it waits for the start screen, which says why; a second close
+    /// is not held back. A window that failed for another reason is given up.
+    pub(crate) fn close_waits_for_startup(&self, cx: &mut App) -> bool {
+        let window = self.reader_window;
+        let Some(saved) = list::standing(window, cx) else {
+            return false;
+        };
+        let Some(load) = self.loading.as_ref().filter(|load| !load.active) else {
+            return false;
+        };
+        let cause = load.failure.as_ref().and_then(|failure| failure.cause);
+        if !matches!(
+            cause,
+            Some(Cause::Missing | Cause::NoPermission | Cause::NetworkAway)
+        ) {
+            list::replace(&saved, None, cx);
+            return false;
+        }
+        let mut others = cx.windows().into_iter().filter(|other| *other != window);
+        if others.any(|other| !contains(other, cx)) {
+            return false;
+        }
+        let closing = &mut cx.default_global::<Unopened>().closing;
+        if closing.contains(&window) {
+            return false;
+        }
+        closing.push(window);
+        if !cx.try_global::<Startup>().is_some_and(Startup::launching) {
+            let base = Opts {
+                session_directory: self.session_directory.clone(),
+                cache_base_override: load.opts.cache_base_override.clone(),
+                restore_workspace: true,
+                ..Default::default()
+            };
+            cx.spawn(async move |cx| {
+                cx.update(|cx| {
+                    add(window, cx);
+                    tell(vec![saved.0 .0], cx);
+                });
+                fall_back(base, cx).await;
+            })
+            .detach();
+        }
+        true
     }
 }

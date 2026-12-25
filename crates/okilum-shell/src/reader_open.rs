@@ -35,7 +35,9 @@ pub(crate) fn request_reader_close(
     super::reader_diagnostics::window_close_requested(window, cx, origin);
     super::window_state::record_window(window, cx);
     reader
-        .update(cx, |reader, cx| reader.prepare_window_close(window, cx))
+        .update(cx, |reader, cx| {
+            reader.prepare_window_close(window, cx) && !reader.close_waits_for_startup(cx)
+        })
         .unwrap_or(true)
 }
 
@@ -1643,6 +1645,9 @@ pub(crate) fn open_reader_window(
         let explicit_selection = opts.explicit_duplicate_selection;
         let root_path = opts.vault.clone();
         let full_vault = !opts.single_file;
+        if let Some(saved) = opts.saved.clone() {
+            super::reader_open_windows::stands_for(window.window_handle(), saved, cx);
+        }
         let reader = cx.new(|cx| super::Reader::new(opts, window, cx));
         if full_vault {
             if let Some(root) = root_path {
@@ -1815,19 +1820,20 @@ pub(crate) fn duplicate_window_behind(
     source: WeakEntity<super::Reader>,
     note: Option<String>,
     behind: Option<AnyWindowHandle>,
-    frame_slot: Option<usize>,
+    restored: Option<(usize, super::reader_open_windows::Recorded)>,
     cx: &mut App,
 ) -> Task<bool> {
-    duplicate_window_with_selection(source, (note, None), behind, frame_slot, cx)
+    duplicate_window_with_selection(source, (note, None), behind, restored, cx)
 }
 
 fn duplicate_window_with_selection(
     source: WeakEntity<super::Reader>,
     (note, selected_root): (Option<String>, Option<PathBuf>),
     behind: Option<AnyWindowHandle>,
-    frame_slot: Option<usize>,
+    restored: Option<(usize, super::reader_open_windows::Recorded)>,
     cx: &mut App,
 ) -> Task<bool> {
+    let (frame_slot, saved) = restored.unzip();
     cx.spawn(async move |cx| loop {
         let outcome = source.update(cx, |reader, cx| {
             if selected_root
@@ -1848,6 +1854,7 @@ fn duplicate_window_with_selection(
                 defer_loading: true,
                 explicit_duplicate_selection: selected_root.is_some(),
                 frame_slot,
+                saved: saved.clone(),
                 ..Default::default()
             };
             let session = reader.share_session();
@@ -2209,7 +2216,10 @@ pub(crate) fn show_error_window(error: anyhow::Error, cx: &mut App) -> Task<()> 
         let _attempt = attempt;
         match result.await {
             Ok(handle) => {
-                cx.update(|cx| super::window_state::reveal(handle.into(), cx));
+                cx.update(|cx| {
+                    super::window_state::reveal(handle.into(), cx);
+                    super::reader_startup::unopened::replace(cx);
+                });
             }
             Err(error) => diagnostic_error!("Cannot show open failure: {error:#}"),
         }

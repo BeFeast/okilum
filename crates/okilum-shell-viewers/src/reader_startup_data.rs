@@ -298,7 +298,8 @@ pub fn restorable_windows(
                     if let Some(target) = plans.get(&root).and_then(|plan| plan.target(&note)) {
                         return Some(target.to_owned());
                     }
-                    if root.join(&note).is_file() {
+                    // Unless the whole folder is away: it may come back (#4346).
+                    if root.join(&note).is_file() || std::fs::read_dir(&root).is_err() {
                         Some(note)
                     } else {
                         // Keep the window in its original mode with no selected file.

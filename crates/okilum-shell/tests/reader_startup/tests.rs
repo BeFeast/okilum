@@ -1383,6 +1383,248 @@ fn issue4346_a_late_failure_leaves_the_start_screen(cx: &mut TestAppContext) {
     assert_eq!(session.saved(), std::slice::from_ref(&session.two));
 }
 
+impl Issue4346 {
+    /// Save these windows instead: folder, note, and whether it is a vault.
+    fn save(&self, windows: &[(&PathBuf, &str, bool)]) {
+        let list = serde_json::json!({"version": 1,
+            "roots": windows.iter().map(|w| w.0).collect::<Vec<_>>(),
+            "notes": windows.iter().map(|w| w.1).collect::<Vec<_>>(),
+            "single_file": windows.iter().map(|w| !w.2).collect::<Vec<_>>()});
+        std::fs::write(self.state.join("open-windows.json"), list.to_string()).unwrap();
+    }
+
+    fn saved_notes(&self) -> Vec<String> {
+        let list = std::fs::read(self.state.join("open-windows.json")).unwrap();
+        let list: serde_json::Value = serde_json::from_slice(&list).unwrap();
+        let mut notes: Vec<String> = serde_json::from_value(list["notes"].clone()).unwrap();
+        notes.sort();
+        notes
+    }
+
+    /// Start with every load of a window held back until a release.
+    fn start_held(&self, cx: &mut TestAppContext) -> async_channel::Sender<()> {
+        use okilum_shell::reader_open_fixture as open;
+        let (release, hold) = async_channel::bounded(1);
+        cx.update(|cx| {
+            harness::test_init(cx);
+            harness::install_open(cx);
+            harness::install_ui_state(&self.state, cx);
+            harness::install_open_windows(self.state.clone(), cx);
+            harness::set_test_session_directory(self.state.clone(), cx);
+            let opts = open::Opts {
+                session_directory: Some(self.state.clone()),
+                cache_base_override: Some(self.state.join("cache")),
+                validation_hold: Some(hold),
+                ..Default::default()
+            };
+            open::reader_startup::launch(opts, cx);
+        });
+        cx.run_until_parked();
+        release
+    }
+
+    /// The user closes the window; whether it went at once.
+    fn close(window: AnyWindowHandle, cx: &mut TestAppContext) -> bool {
+        let closes = VisualTestContext::from_window(window, cx).simulate_close();
+        if closes {
+            cx.update(|cx| window.update(cx, |_, window, _| window.remove_window()))
+                .unwrap();
+        }
+        closes
+    }
+
+    fn load_ended(cx: &mut TestAppContext) -> bool {
+        let readers = cx.update(|cx| harness::reader_snapshots(cx));
+        readers.iter().any(|reader| reader.load_phase.is_some())
+    }
+}
+
+/// Something saves the list while the first window still loads: the window that
+/// is not open yet is in it, and each is there once in the end.
+#[gpui::test]
+fn issue4346_a_write_during_the_restore_keeps_the_pending_window(cx: &mut TestAppContext) {
+    let session = Issue4346::new(&[0, 1]);
+    let both = session.saved();
+    let release = session.start_held(cx);
+    assert_eq!(cx.windows().len(), 1, "control: the second is pending");
+    cx.update(harness::record_open_windows);
+    cx.run_until_parked();
+    assert_eq!(session.saved(), both, "a crash now loses none");
+    assert_eq!(session.saved_notes(), ["note.md", "note.md"]);
+    for _ in 0..2 {
+        release.try_send(()).unwrap();
+        issue4240_settle(cx);
+    }
+    assert_eq!(issue4240_shown(cx).len(), 2, "control: both opened");
+    session.quit(cx);
+    assert_eq!(session.saved(), both, "each once");
+}
+
+/// The folder comes back at any moment while two windows of its vault are
+/// restored: opened or not, both stay saved.
+#[gpui::test]
+fn issue4346_a_folder_that_comes_back_during_the_restore_keeps_both_windows(
+    cx: &mut TestAppContext,
+) {
+    for ticks in 0..40 {
+        let session = Issue4346::new(&[1, 1]);
+        let away = Issue4346::move_away(&session.two);
+        let release = session.start_held(cx);
+        release.try_send(()).unwrap();
+        cx.run_until_parked();
+        assert!(Issue4346::load_ended(cx), "control: the first load failed");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+        for _ in 0..ticks {
+            cx.executor().tick();
+        }
+        std::fs::rename(away, &session.two).unwrap();
+        drop(release);
+        issue4240_settle(cx);
+        session.quit(cx);
+        let two = session.two.clone();
+        assert_eq!(session.saved(), [two.clone(), two], "after {ticks} ticks");
+    }
+}
+
+/// Two windows of a missing vault keep their own notes.
+#[gpui::test]
+fn issue4346_windows_of_a_missing_vault_keep_their_notes(cx: &mut TestAppContext) {
+    let session = Issue4346::new(&[1]);
+    std::fs::write(session.two.join("other.md"), "# Other\n").unwrap();
+    let two = &session.two;
+    session.save(&[(two, "note.md", true), (two, "other.md", true)]);
+    let away = Issue4346::move_away(two);
+    session.start(cx);
+    session.quit(cx);
+    assert_eq!(session.saved_notes(), ["note.md", "other.md"]);
+    std::fs::rename(away, two).unwrap();
+    session.start(cx);
+    session.quit(cx);
+    assert_eq!(session.saved_notes(), ["note.md", "other.md"], "once each");
+}
+
+/// Removing a vault, or clearing the list, leaves a folder view of its folder.
+#[gpui::test]
+fn issue4346_removing_a_vault_keeps_the_folder_view_of_its_folder(cx: &mut TestAppContext) {
+    for clear in [false, true] {
+        let session = Issue4346::new(&[1]);
+        let two = &session.two;
+        session.save(&[(two, "note.md", false), (two, "note.md", true)]);
+        Issue4346::move_away(two);
+        session.start(cx);
+        let entry = StartupEntry::current(cx);
+        match clear {
+            true => entry.clear(cx),
+            false => entry.remove(two.clone(), cx),
+        }
+        issue4240_settle(cx);
+        session.quit(cx);
+        let list = std::fs::read(session.state.join("open-windows.json")).unwrap();
+        let list: serde_json::Value = serde_json::from_slice(&list).unwrap();
+        assert_eq!(list["roots"], serde_json::json!([two]), "cleared: {clear}");
+        assert_eq!(list["single_file"], serde_json::json!([true]));
+    }
+}
+
+/// The user closes the failed window by hand before the start screen is up,
+/// while startup still checks its folder and after that.
+#[gpui::test]
+fn issue4346_closing_the_failed_window_leads_to_the_start_screen(cx: &mut TestAppContext) {
+    for launching in [true, false] {
+        let session = Issue4346::new(&[1]);
+        if launching {
+            Issue4346::move_away(&session.two);
+        }
+        let release = session.start_held(cx);
+        if !launching {
+            Issue4346::move_away(&session.two);
+        }
+        release.try_send(()).unwrap();
+        cx.run_until_parked();
+        if !launching {
+            issue4240_settle(cx);
+        }
+        assert!(Issue4346::load_ended(cx), "control: the load failed");
+        let window = cx.update(|cx| cx.windows()[0]);
+        let closed = Issue4346::close(window, cx);
+        assert!(!closed, "the only window closed, so the app ended");
+        let again = VisualTestContext::from_window(window, cx).simulate_close();
+        assert!(again, "a second close is not held back");
+        issue4240_settle(cx);
+        Issue4346::only_start_screen(&session.two, "Folder was moved or deleted", cx);
+        session.quit(cx);
+        assert_eq!(session.saved(), std::slice::from_ref(&session.two));
+    }
+}
+
+/// The user pressed Retry before the failed check closes the window: it stays,
+/// loading or recovered, and is saved once.
+#[gpui::test]
+fn issue4346_retry_keeps_the_window_and_one_entry(cx: &mut TestAppContext) {
+    for recovered in [false, true] {
+        let session = Issue4346::new(&[1]);
+        let release = session.start_held(cx);
+        let away = Issue4346::move_away(&session.two);
+        release.try_send(()).unwrap();
+        issue4240_settle(cx);
+        assert!(Issue4346::load_ended(cx), "control: the first load failed");
+        let window = cx.update(|cx| cx.windows()[0]);
+        let ready = |cx: &mut TestAppContext| {
+            let readers = cx.update(|cx| harness::reader_snapshots(cx));
+            readers.iter().any(|reader| reader.document_ready)
+        };
+        let fail = |cx: &mut App| {
+            let (root, state) = (session.two.clone(), session.state.clone());
+            harness::fail_saved_window_late(root, "note.md", state, cx);
+        };
+        if recovered {
+            std::fs::rename(&away, &session.two).unwrap();
+        }
+        cx.update(|cx| harness::retry_loading(&session.two, cx));
+        if recovered {
+            release.try_send(()).unwrap();
+            issue4240_settle(cx);
+            assert!(ready(cx), "control: Retry recovered it");
+        }
+        cx.update(fail);
+        issue4240_settle(cx);
+        assert_eq!(cx.windows(), [window], "recovered: {recovered}");
+        if !recovered {
+            std::fs::rename(&away, &session.two).unwrap();
+            release.try_send(()).unwrap();
+            issue4240_settle(cx);
+            assert!(ready(cx), "Retry ends in the same window");
+        }
+        session.quit(cx);
+        let two = std::slice::from_ref(&session.two);
+        assert_eq!(session.saved(), two, "recovered: {recovered}");
+    }
+}
+
+/// The folder is there, but the saved note can never be read: the user closes
+/// what opened, and it does not come back for ever.
+#[cfg(unix)]
+#[gpui::test]
+fn issue4346_a_window_whose_note_stays_unreadable_can_be_closed_for_good(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    for vault in [true, false] {
+        let session = Issue4346::new(&[1]);
+        let note = session.two.join("note.md");
+        session.save(&[(&session.two, "note.md", vault)]);
+        std::fs::set_permissions(&note, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(std::fs::read(&note).is_err(), "control: not root");
+        for _ in 0..2 {
+            issue4240_start(&session.state, cx);
+            for window in cx.windows() {
+                Issue4346::close(window, cx);
+            }
+            issue4240_settle(cx);
+        }
+        assert!(session.saved().is_empty(), "vault: {vault}");
+    }
+}
+
 /// Saved windows of one folder, and the one that the fallback opens.
 struct Issue4240 {
     _fixture: tempfile::TempDir,
