@@ -256,7 +256,9 @@ mod tests {
     #[test]
     fn archives_empty_and_stale_drafts_and_restores_entire_folders() {
         let temp = tempfile::tempdir().unwrap();
-        let session = temp.path().join("state");
+        // The list names real paths; macOS reaches its temporary directory
+        // through a symlink. The next test covers a symlinked state folder.
+        let session = temp.path().canonicalize().unwrap().join("state");
         let vault = temp.path().join("Vault.md");
         fs::write(&vault, "Vault control").unwrap();
         let empty = create(&session, None).unwrap();
@@ -305,6 +307,54 @@ mod tests {
         assert_eq!(fs::read(&attachment).unwrap(), b"Draft attachment");
         assert_eq!(default_label(empty.parent().unwrap()), "Untitled");
         assert_eq!(fs::read(&vault).unwrap(), b"Vault control");
+    }
+
+    /// #4336: a state folder reached through a symlink, as macOS reaches /var.
+    /// The list names the real path, and either spelling of a draft works.
+    #[cfg(unix)]
+    #[test]
+    fn a_state_folder_behind_a_symlink_archives_lists_and_restores() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().canonicalize().unwrap().join("real");
+        fs::create_dir(&real).unwrap();
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let session = alias.join("state");
+        let real_session = real.join("state");
+        let draft = create(&session, None).unwrap();
+        assert!(draft.starts_with(&alias), "positive control: an alias path");
+        fs::write(&draft, "Kept through the link").unwrap();
+        let attachment = draft.parent().unwrap().join("attachment.txt");
+        fs::write(&attachment, "Attachment").unwrap();
+        age(&draft, 31);
+        age(&attachment, 31);
+        let now = reader_sidebar::now();
+
+        // An editor that opened the real path holds the draft for the alias.
+        let real_draft = draft.canonicalize().unwrap();
+        let editor = FileEditor::open(&real_draft, &recovery_directory(&real_session)).unwrap();
+        assert!(!archive_one(&session, &draft, now, 30).unwrap());
+        drop(editor);
+
+        for spelling in [&session, &real_session] {
+            assert!(archive_one(&session, &draft, now, 30).unwrap());
+            assert!(!draft.exists());
+            let listed = list_archived(&session);
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].file, archived(&real_session, &real_draft));
+            assert_eq!(listed[0].label, "Kept through the link");
+            let file = archived(
+                spelling,
+                &drafts_directory(spelling)
+                    .join(draft.strip_prefix(drafts_directory(&session)).unwrap()),
+            );
+            restore(&session, &file).unwrap();
+            assert!(list_archived(&session).is_empty());
+            assert_eq!(fs::read(&draft).unwrap(), b"Kept through the link");
+            assert_eq!(fs::read(&attachment).unwrap(), b"Attachment");
+            // A restored draft stays for a day; archive it again now.
+            fs::remove_file(draft.parent().unwrap().join(RESTORED)).unwrap();
+        }
     }
 
     #[test]
