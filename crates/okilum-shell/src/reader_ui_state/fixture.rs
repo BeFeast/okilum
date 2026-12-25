@@ -99,6 +99,10 @@ impl ReaderMut<'_, '_> {
         input.update(self.cx, |input, cx| input.set_value(term, self.window, cx));
         self.reader.open_find(self.window, self.cx);
     }
+    /// Agent: Queue edit, as the palette runs it.
+    pub fn queue_agent_edit(&mut self) {
+        self.reader.begin_queue_agent_edit(self.window, self.cx);
+    }
     pub fn step_note_find(&mut self, delta: isize) {
         self.reader.find_step(delta, self.cx);
     }
