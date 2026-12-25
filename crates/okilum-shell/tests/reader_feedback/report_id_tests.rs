@@ -2,7 +2,9 @@
 //! (#4135). The Feedback window runs against a loopback intake that behaves
 //! like the servers a build can meet.
 use super::{
-    recovery_mounted_tests::{click, draw, forget_closed_view, mount, open, Fixture},
+    recovery_mounted_tests::{
+        click, click_in_form, draw, forget_closed_view, mount, open, Fixture,
+    },
     ui_tests::reveal_form_control,
 };
 use ::core::prelude::v1::test;
@@ -249,7 +251,7 @@ fn restart_between_the_attempts_keeps_the_report(cx: &mut TestAppContext) {
         connect(&view, &mut feedback, &server.endpoint);
         // Another window size is another system detail.
         view.update(&mut feedback, |view, _| view.meta.window_width += 10.);
-        click(&mut feedback, "feedback-reopen-draft-0");
+        click_in_form(&mut feedback, "feedback-reopen-draft-0");
         assert_eq!(server.requests().len(), 1, "recovery never sends");
         click(&mut feedback, "feedback-send");
         assert_eq!(issue(&view, &feedback), 1, "report {number}");
@@ -327,7 +329,7 @@ fn edited_draft_is_the_same_report_until_the_server_has_the_earlier_text(cx: &mu
     restart(reader, feedback, view);
     let (view, mut feedback) = open(reader);
     connect(&view, &mut feedback, &server.endpoint);
-    click(&mut feedback, "feedback-reopen-draft-0");
+    click_in_form(&mut feedback, "feedback-reopen-draft-0");
     click(&mut feedback, "feedback-send");
     assert_eq!(issue(&view, &feedback), 2);
     let issues = server.issues();
@@ -374,7 +376,7 @@ fn two_drafts_and_the_report_after_a_confirmed_one_have_their_own_ids(cx: &mut T
     for _ in 0..2 {
         let (view, mut feedback) = open(reader);
         connect(&view, &mut feedback, &server.endpoint);
-        click(&mut feedback, "feedback-reopen-draft-0");
+        click_in_form(&mut feedback, "feedback-reopen-draft-0");
         click(&mut feedback, "feedback-send");
         confirmed.push(issue(&view, &feedback));
         restart(reader, feedback, view);
@@ -401,7 +403,7 @@ fn draft_of_an_older_build_gets_one_id_for_all_later_attempts(cx: &mut TestAppCo
     let server = Server::start(Knows::Id, 1);
     let (view, mut feedback) = open(reader);
     connect(&view, &mut feedback, &server.endpoint);
-    click(&mut feedback, "feedback-reopen-draft-0");
+    click_in_form(&mut feedback, "feedback-reopen-draft-0");
     let reopened = failure(&view, &feedback);
     assert!(reopened.contains("check whether an issue was created"));
     click(&mut feedback, "feedback-send");
@@ -409,7 +411,7 @@ fn draft_of_an_older_build_gets_one_id_for_all_later_attempts(cx: &mut TestAppCo
     restart(reader, feedback, view);
     let (view, mut feedback) = open(reader);
     connect(&view, &mut feedback, &server.endpoint);
-    click(&mut feedback, "feedback-reopen-draft-0");
+    click_in_form(&mut feedback, "feedback-reopen-draft-0");
     click(&mut feedback, "feedback-send");
     assert_eq!(issue(&view, &feedback), 1);
     let requests = server.requests();
@@ -462,7 +464,7 @@ fn sentinel_left_the_tail(
     feedback.simulate_resize(size(px(600.), px(1600.)));
     connect(&view, &mut feedback, &server.endpoint);
     view.update(&mut feedback, |view, _| view.meta.window_width = 2222.);
-    click(&mut feedback, "feedback-reopen-draft-0");
+    click_in_form(&mut feedback, "feedback-reopen-draft-0");
     (view, feedback)
 }
 
@@ -492,7 +494,7 @@ fn a_dropped_first_selection_is_not_sent(cx: &mut TestAppContext) {
         let server = Server::start(Knows::Id, 1);
         let (view, mut feedback) = sentinel_left_the_tail(&f, &server, reader);
         for selector in clicks {
-            click(&mut feedback, selector);
+            click_in_form(&mut feedback, selector);
         }
         let shown = shown_log(&view, &mut feedback);
         assert!(!shown.contains(SENTINEL) && shown.contains("later line 259"));
@@ -580,7 +582,7 @@ fn a_draft_rewritten_by_an_older_build_keeps_its_id(cx: &mut TestAppContext) {
     older_build_rewrites(&f);
     let (view, mut feedback) = open(reader);
     connect(&view, &mut feedback, &server.endpoint);
-    click(&mut feedback, "feedback-reopen-draft-0");
+    click_in_form(&mut feedback, "feedback-reopen-draft-0");
     log(&f, "written since");
     click(&mut feedback, "feedback-send");
     // The older build also dropped the first selection: recognized by its ID,
@@ -625,7 +627,7 @@ fn an_older_build_does_not_bring_a_retired_id_back(cx: &mut TestAppContext) {
     older_build_rewrites(&f);
     let (view, mut feedback) = open(reader);
     connect(&view, &mut feedback, &server.endpoint);
-    click(&mut feedback, "feedback-reopen-draft-0");
+    click_in_form(&mut feedback, "feedback-reopen-draft-0");
     click(&mut feedback, "feedback-send");
     assert_eq!(issue(&view, &feedback), 2, "no second conflict");
     assert_ne!(id(&server.requests()[2]), retired);

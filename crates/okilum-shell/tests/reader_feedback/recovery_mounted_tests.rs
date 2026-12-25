@@ -54,7 +54,7 @@ pub(super) fn click(visual: &mut VisualTestContext, selector: &'static str) {
 /// The system details above the attachments wrap to a height that depends on
 /// the host, so a control of the scrolling form can lie outside its viewport,
 /// where a click at its debug bounds reaches nothing.
-fn click_in_form(visual: &mut VisualTestContext, selector: &'static str) {
+pub(super) fn click_in_form(visual: &mut VisualTestContext, selector: &'static str) {
     let bounds = super::ui_tests::reveal_form_control(visual, selector);
     visual.simulate_click(bounds.center(), Modifiers::default());
     draw(visual);
