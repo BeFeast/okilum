@@ -579,7 +579,7 @@ struct Reader {
     viewer_find_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     viewer_find_min_x: std::rc::Rc<std::cell::Cell<Pixels>>,
     #[cfg(target_os = "linux")]
-    sync_note_conflicts: Option<(PathBuf, String, Vec<PathBuf>, bool)>,
+    sync_note_conflicts: Option<reader_sync_conflicts::NoteConflicts>,
     /// Undo history and selection of the editor last left for the Reader, by
     /// file: Edit resumes it when the file's text is unchanged (#1095).
     retained_edit: Option<(String, gpui_component::input::EditHistory)>,

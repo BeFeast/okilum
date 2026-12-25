@@ -126,6 +126,8 @@ use okilum_core::source_projection::revision::Text as DraftText;
 const RECOVERY_PAUSE: std::time::Duration = std::time::Duration::from_millis(300);
 #[cfg(any(test, feature = "reader-test-support"))]
 thread_local! { static LIVE_PREPARES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(all(feature = "reader-test-support", not(test)))]
+thread_local! { static UNCHANGED_REREADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 #[cfg(any(test, feature = "reader-test-support"))]
 thread_local! { static FAIL_AUTOSAVE_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 const AUTOSAVE_START_NOTICE: &str = "Automatic Save couldn’t start. Your edits are still here. Retry Save or keep this window open.";
@@ -2192,11 +2194,16 @@ impl Reader {
                             this.link_notice = Some(editing.conflict_notice().into());
                             this.describe_source_conflict(cx);
                         }
-                        let chrome_changed =
-                            replaced || state_changed || this.link_notice != had_notice;
+                        // In a conflict, the disk may hold a newer version than before.
+                        let chrome_changed = replaced
+                            || state_changed
+                            || result == Save::Conflict
+                            || this.link_notice != had_notice;
                         if chrome_changed {
                             cx.notify();
                         } else {
+                            #[cfg(all(feature = "reader-test-support", not(test)))]
+                            UNCHANGED_REREADS.with(|count| count.set(count.get() + 1));
                             save_status.update(cx, |_, cx| cx.notify());
                         }
                     }
