@@ -69,9 +69,6 @@ const KNOWN: &[(&str, &str, &str, &str, &str)] = &[
     ("cmd-shift-f", "Reader", "FullTextSearch", "Replace", "macOS: Okilum's own search"),
     ("ctrl-k", "Reader", "QuickOpen", "DeleteToEndOfLine", "macOS: alias of Command+K"),
     ("cmd-down", "ReaderEntry", "EntryOpen", "MoveToEnd", "macOS: opens the selected row"),
-    // Real collisions, still to be fixed.
-    ("alt-cmd-c", "ReaderRead", "CopyVaultPath", "CopyWithFormatting", "#4338, macOS"),
-    ("ctrl-shift-c", "ReaderFileEdit", "CopyAsMarkdown", "CopyNode", "#4338, Linux and Windows"),
 ];
 
 /// How deep in `path` a binding applies; GPUI ranks a global one deepest.

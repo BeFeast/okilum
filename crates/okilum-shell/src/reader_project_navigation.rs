@@ -494,7 +494,14 @@ impl Reader {
         if self.viewing_t3_dashboard() {
             t3_picker::render_t3_dashboard(self, window, cx)
         } else if self.showing_now_feed() {
-            self.render_workbench(window, cx)
+            let now = self.render_workbench(window, cx);
+            // The feed draws the handle itself, with its keys. Every other
+            // state of Now draws it here, so it is never focused undrawn (#4317).
+            if self.can_focus_now_feed() {
+                return now;
+            }
+            let pane = div().size_full().track_focus(&self.now_feed_focus);
+            pane.child(now).into_any_element()
         } else {
             self.render_document_surface(window, cx)
         }

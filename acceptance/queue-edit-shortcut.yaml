@@ -31,9 +31,21 @@ steps:
     mods: [alt]
     wait: 0.6
     text: ["Queue edit", "instruction for the agent"]
+  # #4339: Escape closes the prompt and the note keeps its selection.
   - id: close-prompt
     keys: [Escape]
     wait: 0.5
+    text: Pears
+    text_absent: ["Queue edit", "instruction for the agent"]
+  - id: reopen-from-the-note
+    keys: [q]
+    mods: [alt]
+    wait: 0.6
+    text: ["Queue edit", "instruction for the agent"]
+  - id: close-again
+    keys: [Escape]
+    wait: 0.5
+    text_absent: ["Queue edit", "instruction for the agent"]
   - id: open-palette
     keys: [k]
     mods: [ctrl]

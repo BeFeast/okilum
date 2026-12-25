@@ -2015,7 +2015,10 @@ impl Render for FeedbackView {
                     .child(self.effective_meta().summary()),
             )
             .child(
+                // Wraps, or the form clips the last button, Remove: Windows
+                // adds a button to this row, and any window can be narrow.
                 h_flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         Button::new("feedback-attach")

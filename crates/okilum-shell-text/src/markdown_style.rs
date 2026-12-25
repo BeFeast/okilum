@@ -2,19 +2,25 @@
 //! footnotes, math, Mermaid, code actions/languages) and base plugin wiring
 //! (#3235, epic #3241).
 use crate::prelude::*;
+use okilum_shell_kit::reading_density::ReadingDensity;
 
-pub fn with_reading_density(mut style: TextViewStyle, cx: &App) -> TextViewStyle {
-    use okilum_shell_kit::reading_density::ReadingDensity::*;
+#[cfg(test)]
+mod density_tests;
 
-    let (line_height, paragraph_gap, above_heading, below_heading) =
-        match reader_ui_state::reading_density(cx) {
-            Compact => return style,
-            Comfortable => (1.65, 0.90, 0.65, 0.50),
-            Spacious => (1.80, 1.10, 0.90, 0.65),
-        };
+pub fn with_reading_density(style: TextViewStyle, cx: &App) -> TextViewStyle {
+    with_density(style, reader_ui_state::reading_density(cx))
+}
+
+/// Every value is explicit: without them GPUI Kit computes its own gaps around headings.
+pub fn with_density(mut style: TextViewStyle, density: ReadingDensity) -> TextViewStyle {
+    let (line_height, paragraph_gap, above_heading, below_heading) = match density {
+        ReadingDensity::Compact => (std::f32::consts::GOLDEN_RATIO, 0.75, 0., 0.30),
+        ReadingDensity::Comfortable => (1.65, 0.90, 0.65, 0.50),
+        ReadingDensity::Spacious => (1.80, 1.10, 0.90, 0.65),
+    };
     style.prose_line_height = Some(line_height);
     style.paragraph_gap = rems(paragraph_gap);
-    style.heading_spacing = (rems(above_heading), rems(below_heading));
+    style.heading_spacing = Some((rems(above_heading), rems(below_heading)));
     style
 }
 

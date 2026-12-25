@@ -195,8 +195,8 @@ reader.pane.editing.as_ref().map(|e| if crate::file2811_control("source-header")
          crate='okilum-shell-viewers')
     edit(ui, 'use gpui::{Action as _, *};', 'use gpui::{prelude::FluentBuilder as _, Action as _, *};',
          crate='okilum-shell-viewers')
-    edit(ui, '.debug_selector(|| "file-repair-sheet".into())\n        .absolute()',
-         '.debug_selector(|| "file-repair-sheet".into())\n        .map(|s| if crate::file2811_control("flowing-sheet") {s.relative()} else {s.absolute()})',
+    edit(ui, '.block_mouse_except_scroll()\n        .absolute()',
+         '.block_mouse_except_scroll()\n        .map(|s| if crate::file2811_control("flowing-sheet") {s.relative()} else {s.absolute()})',
          crate='okilum-shell-viewers')
     edit(base, 'e.operations.preview = None;\n                    e.operations.notice = None;',
          '''e.operations.preview = None;

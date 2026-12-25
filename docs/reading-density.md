@@ -42,10 +42,11 @@ stack applied.
   `phi()` ([1.618034](https://docs.rs/crate/gpui-pre/0.3.3/source/src/geometry.rs#3710)).
 - [Markdown style](../crates/okilum-shell-text/src/markdown_style.rs#L35)
   overrides the generic paragraph gap to 0.75 rem. In the generated
-  `vendor/gpui-component/crates/base/src/text/node.rs:3139` and `:3168`,
-  nonfinal paragraphs outside tight lists get this bottom padding. At
-  `:3217` the heading gets 0.30 rem bottom padding and zero explicit top
-  padding. The previous block may contribute its own spacing.
+  `vendor/gpui-component/crates/base/src/text/node.rs`, nonfinal paragraphs
+  outside tight lists get this bottom padding. At this baseline a heading had
+  0.30 rem bottom padding and no top padding, which are the Compact values.
+  GPUI Kit 1.0 computes both from the heading size and its neighbors instead,
+  unless the style sets `heading_spacing`.
 - [Appearance](../crates/okilum-shell/src/reader_settings.rs#L1615) uses
   `setting_row`, with [reading controls](../crates/okilum-shell/src/reader_settings.rs#L1679)
   in a shared group. That group has
@@ -64,6 +65,8 @@ density. Reuse scheduled save and window refresh from the reading controls.
 The main Reader applies the preset to its document style, for a note and for its
 area or topic page alike. The note stands in until that page is ready, so a
 difference would move the text. The results of a query view keep Compact spacing.
+Every preset, Compact included, sets all of its values. A document style without
+a preset has `heading_spacing: None` and keeps the gaps of GPUI Kit.
 GPUI-kit receives the prose line-height and heading padding through its
 TextViewStyle compatibility adapter, alongside the existing paragraph gap.
 Prose leading applies to paragraphs, including wrapped list text. Headings keep
