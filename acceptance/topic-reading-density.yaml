@@ -1,0 +1,208 @@
+# #4295: the reading density applies to a topic page as it does to a note.
+# State: a topic note of 25 paragraphs in a vault of 4,000 notes. Actions: Compact,
+# Comfortable and Spacious in Settings; then scroll, open another note and go Back.
+# Visible: the paragraphs move apart from mode to mode; after Back the words are where
+# they were, in the first frame with the text and five seconds later. The page can be
+# ready before that first frame, so «back» also passes without the fix; «density» fails.
+vault: tests/fixtures/lifecycle-vault
+open: state/health/sleep/@index.md
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+  settings_section: editor
+  font_size: 15.5
+  reading_width: 740
+region: [280, 90, 806, 670]
+ready_text: Sleep routine
+generate:
+  - path: state/health/sleep/@index.md
+    kind: text
+    text: |
+      # Sleep routine
+
+      Anchor opens a paragraph that is long enough to wrap onto a second line of the page, because
+      its words go on past the right edge of the reading column.
+
+      Basket opens a paragraph that is long enough to wrap onto a second line of the page, because
+      its words go on past the right edge of the reading column.
+
+      Candle opens a paragraph that is long enough to wrap onto a second line of the page, because
+      its words go on past the right edge of the reading column.
+
+      Dolphin opens a paragraph that is long enough to wrap onto a second line of the page, because
+      its words go on past the right edge of the reading column.
+
+      Engine opens a paragraph that is long enough to wrap onto a second line of the page, because
+      its words go on past the right edge of the reading column.
+
+      Feather opens a paragraph that is long enough to wrap onto a second line of the page, because
+      its words go on past the right edge of the reading column.
+
+      Garden opens a paragraph that is long enough to wrap onto a second line of the page, because
+      its words go on past the right edge of the reading column.
+
+      Hammer opens a paragraph that is long enough to wrap onto a second line of the page, because
+      its words go on past the right edge of the reading column.
+
+      Island opens a paragraph that is long enough to wrap onto a second line of the page, because
+      its words go on past the right edge of the reading column.
+
+      Jacket opens a paragraph that is long enough to wrap onto a second line of the page, because
+      its words go on past the right edge of the reading column.
+
+      Kettle opens a paragraph that is long enough to wrap onto a second line of the page, because
+      its words go on past the right edge of the reading column.
+
+      Ladder opens a paragraph that is long enough to wrap onto a second line of the page, because
+      its words go on past the right edge of the reading column.
+
+      Marble opens a paragraph that is long enough to wrap onto a second line of the page, because
+      its words go on past the right edge of the reading column.
+
+      Needle opens a paragraph that is long enough to wrap onto a second line of the page, because
+      its words go on past the right edge of the reading column.
+
+      Orange opens a paragraph that is long enough to wrap onto a second line of the page, because
+      its words go on past the right edge of the reading column.
+
+      Pepper opens a paragraph that is long enough to wrap onto a second line of the page, because
+      its words go on past the right edge of the reading column.
+
+      Quartz opens a paragraph that is long enough to wrap onto a second line of the page, because
+      its words go on past the right edge of the reading column.
+
+      Ribbon opens a paragraph that is long enough to wrap onto a second line of the page, because
+      its words go on past the right edge of the reading column.
+
+      Saddle opens a paragraph that is long enough to wrap onto a second line of the page, because
+      its words go on past the right edge of the reading column.
+
+      Timber opens a paragraph that is long enough to wrap onto a second line of the page, because
+      its words go on past the right edge of the reading column.
+
+      Umbrella opens a paragraph that is long enough to wrap onto a second line of the page, because
+      its words go on past the right edge of the reading column.
+
+      Velvet opens a paragraph that is long enough to wrap onto a second line of the page, because
+      its words go on past the right edge of the reading column.
+
+      Walnut opens a paragraph that is long enough to wrap onto a second line of the page, because
+      its words go on past the right edge of the reading column.
+
+      Yellow opens a paragraph that is long enough to wrap onto a second line of the page, because
+      its words go on past the right edge of the reading column.
+
+      Zephyr opens a paragraph that is long enough to wrap onto a second line of the page, because
+      its words go on past the right edge of the reading column.
+
+  - path: state/health/exercise/@index.md
+    kind: text
+    text: |
+      # Exercise routine
+
+      Original exercise notes.
+generate_numbered:
+  - path: 'Archive/Entry-{i:04}.md'
+    count: 4000
+    text: |
+      # Archive entry {i}
+
+      [[missing-00]] [[missing-01]] [[missing-02]] [[missing-03]]
+steps:
+  - id: spacious-default
+    wait_for_text: 90
+    text_order: [Sleep routine, Changed in 7 days, Anchor, Basket, Candle]
+    layout: &gaps
+      - {a: Anchor, b: Basket}
+      - {a: Basket, b: Candle}
+  - id: settings
+    keys: [comma]
+    mods: [ctrl]
+    wait: 1
+    region: &row [480, 295, 310, 60]
+    text: Reading density
+  - id: choose-compact
+    click: [855, 325]
+  - id: compact
+    gate: density
+    keys: [Escape]
+    wait: 1
+    text: Basket
+    layout:
+      - {a: Anchor, b: Basket, less_than: {step: spacious-default, a: Anchor, b: Basket, by: -6}}
+      - {a: Basket, b: Candle, less_than: {step: spacious-default, a: Basket, b: Candle, by: -6}}
+  - id: settings-again
+    keys: [comma]
+    mods: [ctrl]
+    wait: 1
+    region: *row
+    text: Reading density
+  - id: choose-comfortable
+    click: [935, 325]
+  - id: comfortable
+    gate: density
+    keys: [Escape]
+    wait: 1
+    text: Basket
+    layout:
+      - {a: Anchor, b: Basket, more_than: {step: compact, a: Anchor, b: Basket, by: 3}, less_than: {step: spacious-default, a: Anchor, b: Basket, by: -2}}
+      - {a: Basket, b: Candle, more_than: {step: compact, a: Basket, b: Candle, by: 3}, less_than: {step: spacious-default, a: Basket, b: Candle, by: -2}}
+  - id: settings-last
+    keys: [comma]
+    mods: [ctrl]
+    wait: 1
+    region: *row
+    text: Reading density
+  - id: choose-spacious
+    click: [1016, 325]
+  - id: spacious
+    gate: density
+    keys: [Escape]
+    wait: 1
+    text: Basket
+    layout:
+      - {a: Anchor, b: Basket, more_than: {step: comfortable, a: Anchor, b: Basket, by: 2}}
+      - {a: Basket, b: Candle, more_than: {step: comfortable, a: Basket, b: Candle, by: 2}}
+  # «health» is in the path above the note and never moves: the distance to it is the
+  # place of a word on screen, the other distances are the spacing.
+  - id: read-lower
+    scroll: [680, 400, 360]
+    wait: 2
+    region: &page [280, 50, 806, 700]
+    text: Orange
+    text_absent: [Anchor, Changed in 7 days]
+    layout:
+      - {a: health, b: Orange}
+      - {a: Orange, b: Pepper}
+      - {a: health, b: Saddle}
+  - id: find-other
+    keys: [k]
+    mods: [ctrl]
+  - id: type-other
+    type: Exercise routine
+    type_delay_ms: 60
+    wait: 1
+  - id: other-note
+    keys: [Return]
+    wait: 2
+    text: Original exercise notes
+    text_absent: Orange
+  - id: back-first-frame
+    gate: back
+    keys: [Left]
+    mods: [alt]
+    max_ms: 3000
+    region: *page
+    text: [Orange, Saddle]
+    layout: &same_place
+      - {a: health, b: Orange, more_than: {step: read-lower, a: health, b: Orange, by: -2}, less_than: {step: read-lower, a: health, b: Orange, by: 3}}
+      - {a: Orange, b: Pepper, more_than: {step: read-lower, a: Orange, b: Pepper, by: -2}, less_than: {step: read-lower, a: Orange, b: Pepper, by: 3}}
+      - {a: health, b: Saddle, more_than: {step: read-lower, a: health, b: Saddle, by: -2}, less_than: {step: read-lower, a: health, b: Saddle, by: 3}}
+  - id: back-settled
+    gate: back
+    wait: 5
+    region: *page
+    text: [Orange, Saddle]
+    layout: *same_place
