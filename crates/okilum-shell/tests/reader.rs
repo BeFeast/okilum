@@ -278,6 +278,7 @@ mod reader_layout {
 }
 
 mod reader_loading {
+    mod failure_line_tests;
     mod quick_view_tests;
     mod tests;
 }

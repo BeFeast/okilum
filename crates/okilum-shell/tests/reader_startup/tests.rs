@@ -1989,7 +1989,15 @@ fn full_disk_start(test: &str, known_vault: bool, cx: &mut TestAppContext) {
             assert_eq!(phase, "Ready");
             assert!(readers[0].inventory_scanned, "the whole vault is listed");
         } else {
-            assert!(phase.contains("local writer scope"), "{phase}");
+            // Without OKILUM_FULL_DISK_VOLUME the refusal is a file size limit.
+            assert!(
+                [
+                    "Can’t prepare this vault: the disk is full",
+                    "Can’t prepare this vault: unexpected error"
+                ]
+                .contains(&phase),
+                "{phase}"
+            );
         }
         let window = cx.windows()[0].downcast::<Root>().unwrap();
         let notices = window.update(cx, |_, window, cx| window.notifications(cx).len());

@@ -50,6 +50,20 @@ impl WindowInfo {
     }
 }
 
+/// A refusal worded for the reader of the log: it can be shown as it is.
+#[derive(Clone, Copy, Debug)]
+pub struct UnsupportedLogEncoding(&'static str);
+impl std::fmt::Display for UnsupportedLogEncoding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} log encoding is not supported. Open a UTF-8 copy; the original file is unchanged.",
+            self.0
+        )
+    }
+}
+impl std::error::Error for UnsupportedLogEncoding {}
+
 /// Log indexing uses byte-oriented line boundaries and UTF-8 display. Check
 /// the source head (not a bounded tail) before either can turn a Unicode BOM
 /// into apparently normal RAW rows. UTF-8 and existing lossy inputs are kept.
@@ -66,7 +80,7 @@ fn ensure_supported_encoding(head: &[u8]) -> Result<()> {
         None
     };
     if let Some(encoding) = encoding {
-        anyhow::bail!("{encoding} log encoding is not supported. Open a UTF-8 copy; the original file is unchanged.");
+        anyhow::bail!(UnsupportedLogEncoding(encoding));
     }
     Ok(())
 }
