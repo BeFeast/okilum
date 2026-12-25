@@ -93,7 +93,24 @@ pub fn prepare_rest_with_snapshot(
     send: &async_channel::Sender<Event>,
     previous: Option<okilum_core::vault::warm::Snapshot>,
 ) -> Result<Event> {
-    super::prepare_rest_with_snapshot(root, &self::opts(opts), cancel, send, previous)
+    prepare_rest_with_early_now(root, opts, cancel, send, previous, &|_| {})
+}
+
+/// `prepare_rest_with_snapshot`, giving `early_now` each snapshot that Now's
+/// early rows are built from.
+pub fn prepare_rest_with_early_now(
+    root: &Path,
+    opts: &Opts,
+    cancel: &Cancellation,
+    send: &async_channel::Sender<Event>,
+    previous: Option<okilum_core::vault::warm::Snapshot>,
+    early_now: &dyn Fn(&okilum_core::vault::warm::Snapshot),
+) -> Result<Event> {
+    super::prepare_rest_with_snapshot(root, &self::opts(opts), cancel, send, previous, early_now)
+}
+
+pub fn load_source_bank(root: &Path, opts: &Opts) -> Option<okilum_core::vault::warm::Snapshot> {
+    super::load_source_bank(root, &self::opts(opts))
 }
 
 #[allow(clippy::too_many_arguments)] // Mirrors the worker's own signature.
@@ -134,13 +151,7 @@ pub fn open_completed_generation(destination: &Path) -> Option<Searcher> {
     super::open_completed_generation(destination)
 }
 
-pub fn warm_publish_needs_progress(warm: bool, has_cached_search: bool) -> bool {
-    super::warm_publish_needs_progress(warm, has_cached_search)
-}
-
-pub fn warm_phase_needs_progress(phase: &str) -> bool {
-    super::warm_phase_needs_progress(phase)
-}
+pub use super::loading_ui::{warm_phase_needs_progress, warm_publish_needs_progress};
 
 /// The quick viewer's shallow listing of `folder` (`quick_folder`).
 pub fn quick_folder(
@@ -452,6 +463,11 @@ macro_rules! reader_fields {
         }
         pub fn loading_opt(&self) -> Option<LoadingRef<'_>> {
             self.0.loading.as_ref().map(LoadingRef)
+        }
+        /// The status line and its tooltip, as rendered.
+        pub fn loading_line(&self) -> Option<(String, String)> {
+            let phase = self.0.loading_phase()?;
+            Some((phase.line().to_owned(), phase.tooltip().to_owned()))
         }
         pub fn document_ready(&self) -> bool {
             self.0.document_ready()

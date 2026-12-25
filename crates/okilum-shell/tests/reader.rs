@@ -132,6 +132,10 @@ mod reader_deep_link {
     mod tests;
 }
 
+mod reader_agent_proposals {
+    mod tests;
+}
+
 mod reader_deleted_note {
     mod close_tests;
     mod tests;
@@ -220,6 +224,7 @@ mod reader_external_changes {
 
 mod reader_feedback {
     mod recovery_mounted_tests;
+    mod report_id_tests;
     mod ui_tests;
 }
 
@@ -273,6 +278,7 @@ mod reader_layout {
 }
 
 mod reader_loading {
+    mod failure_line_tests;
     mod quick_view_tests;
     mod tests;
 }
@@ -381,6 +387,7 @@ mod reader_settings_sync {
 }
 
 mod reader_shortcuts {
+    mod collisions;
     mod tests;
 }
 
@@ -474,6 +481,9 @@ mod reader_view_query {
     mod place {
         mod tests;
     }
+    mod queue_edit {
+        mod tests;
+    }
 }
 
 mod reader_viewer_chrome {
@@ -484,6 +494,7 @@ mod reader_viewer_chrome {
 mod reader_viewer_tests;
 
 mod reader_workbench {
+    mod start_tests;
     mod tests;
 }
 

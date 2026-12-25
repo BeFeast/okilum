@@ -60,7 +60,8 @@ steps:
     wait: 1
     region: [0, 0, 1366, 40]
     text: Dashboard
-    text_absent: [Пульт, Pult, Myner]
+    # OCR is English-only and reads «Пульт» as Nynbt, Mynbt, Nynbr or Nynst.
+    text_absent: [yn, Pult]
   - id: pult-title-button
     click_word: {word: Dashboard, region: [0, 0, 1366, 40]}
     wait: 3

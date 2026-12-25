@@ -9,7 +9,8 @@ preferences:
 sidebar_state:
   left_mode: tree
   now_enabled: false
-region: [0, 38, 1366, 710]
+# The dashboard column: read with the Manager pane, OCR mixes their lines.
+region: [0, 38, 795, 710]
 ready_text: Workspace entry
 rig:
   persistent_pointer: true
@@ -149,8 +150,7 @@ steps:
     text_order: [Finish recording transport, Linux 623, Confirm playback, Build pending, Approval needed, Review transport proposal, Playback plan, All project notes]
     text_absent: Unready draft
   - id: all-notes-opens-files
-    click_word: Files
-    click_region: [380, 480, 400, 120]
+    click_word: {word: Files}
     wait: 1
     region: [0, 110, 245, 620]
     text_order: [toroid, ops]

@@ -377,6 +377,8 @@ impl Reader {
                 let unplaced_line = document.is_ok().then_some(unplaced_line).flatten();
                 let _phase = reader_diagnostics::phase(cx, "note_open_accept");
                 let navigation = this.pane.navigation.generation;
+                let now = cx.background_executor().now();
+                this.pane.navigation.scrolling.arrive(now);
                 this.accept_prepared_document(request, document, window, cx);
                 this.pane.navigation.flash_pending = flash_block;
                 if let Some(line) = landing_line {

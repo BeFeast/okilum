@@ -1,4 +1,5 @@
 //! Durable AppImage apply state, external launcher recovery, and interrupted-update rollback (#3309).
+use crate::launch_notice::{Refusal, UPDATE_REFUSED_ENV};
 use anyhow::{bail, ensure, Context, Result};
 use std::{
     ffi::OsString,
@@ -118,9 +119,9 @@ stop_probe_tree() {
 }
 is_owned_regular_file() {
     test ! -L "$1" && test -f "$1" || return 1
-    _ir_uid=$(id -u)
-    _ir_meta=$(stat -c '%u %h' "$1" 2>/dev/null) || return 1
-    test "$_ir_meta" = "$_ir_uid 1"
+    test -O "$1" || return 1
+    _ir_meta=$(stat -c '%h' "$1" 2>/dev/null) || return 1
+    test "$_ir_meta" = 1
 }
 is_owned_regular_0600() {
     test ! -L "$1" && test -f "$1" || return 1
@@ -163,6 +164,33 @@ is_uint() {
         *) return 0 ;;
     esac
 }
+# A build number as every writer prints it, so equal text means equal builds.
+is_build_sh() {
+    case $1 in
+        0) return 0 ;;
+        0*) return 1 ;;
+    esac
+    is_uint "$1" && test "${#1}" -le 19
+}
+# Prints the build that receipt $2 of stage $1 names: one number, or in
+# previous-build-record a build and the four numbers of a file identity.
+# Anything else is malformed and counts as absent, and so does a file that is
+# not ours alone. The Rust twin is `receipt_build`.
+receipt_build_sh() (
+    case $2 in
+        # okilum-beta-deliver writes this one without mode 0600.
+        expected-build) is_owned_regular_file "$1/$2" || exit 1 ;;
+        *) is_owned_regular_0600 "$1/$2" || exit 1 ;;
+    esac
+    _rb_name=$2
+    _rb_text=$(cat -- "$1/$2" 2>/dev/null) || exit 1
+    set -f
+    set -- $_rb_text
+    test "$_rb_name" = previous-build-record || set -- "$@" 0 0 0 0
+    test "$#" -eq 5 && is_build_sh "$1" && test "$1" != 0 &&
+        is_uint "$2" && is_uint "${3#-}" && is_uint "$4" && is_uint "$5" || exit 1
+    printf '%s\n' "$1"
+)
 read_apply_state_sh() {
     _ra_file=$1
     is_owned_regular_0600 "$_ra_file" || return 1
@@ -222,7 +250,7 @@ file_identity_sh() {
 }
 verify_expected_json_sh() {
     command -v python3 >/dev/null 2>&1 || return 1
-    python3 - "$1" "$2" <<'PY'
+    python3 - "$1" "$2" "${3:-}" <<'PY'
 import json, sys
 def no_dups(pairs):
     d = {}
@@ -249,6 +277,8 @@ for k in ("schema", "build", "size"):
         sys.exit(1)
 if data["sha256"] != sys.argv[2]:
     sys.exit(1)
+if sys.argv[3] and str(data["build"]) != sys.argv[3]:
+    sys.exit(3)
 PY
 }
 clear_incoming_build_record_sh() {
@@ -586,16 +616,23 @@ open_lock() {{
     fi
     is_owned_regular_0600 "$1"
 }}
+# Choose under the update lock, then start exactly that without it.
+start_selected() {{
+    select_build_sh
+    release_locks
+    exec_build_sh "$@"
+}}
+# $stage/started is durable, so an unfinished commit is repeated by the next start.
 commit_confirmed() {{
     _cc_stage=$1
-    if test ! -f "$_cc_stage/completed"; then
-        (umask 077; printf 'committed\n' > "$_cc_stage/completed.tmp")
-        sync -- "$_cc_stage/completed.tmp"
-        mv -- "$_cc_stage/completed.tmp" "$_cc_stage/completed"
+    commit_active_sh "$_cc_stage"
+    if test -f "$_cc_stage/completed" || {{
+        (umask 077; printf 'committed\n' > "$_cc_stage/completed.tmp") &&
+        sync -- "$_cc_stage/completed.tmp" &&
+        mv -- "$_cc_stage/completed.tmp" "$_cc_stage/completed"; }}; then
+        commit_incoming_build_record_sh "$target"
+        rm -f -- "$state" && sync -- "$_cc_stage" "$parent" || :
     fi
-    commit_incoming_build_record_sh "$target"
-    rm -f -- "$state"
-    sync -- "$_cc_stage" "$parent"
 }}
 launch_unverified() {{
     _uv_message="Okilum could not verify the interrupted update ($1). The installed AppImage and any backup were left in place. Starting the installed version."
@@ -605,8 +642,7 @@ launch_unverified() {{
     if rm -f -- "$state"; then
         sync -- "$parent" || :
     fi
-    release_locks
-    runtime_exec "$@"
+    start_selected "$@"
 }}
 verify_restore_files() {{
     verification_error="missing or unsafe AppImage file"
@@ -667,27 +703,22 @@ if test "$restore" = 1 || test -e "$state" || test -L "$state"; then
         fi
         if test -f "$stage/started" || test -f "$stage/completed"; then
             commit_confirmed "$stage"
-            release_locks
-            runtime_exec "$@"
+            start_selected "$@"
         fi
         if test ! -L "$stage/previous.AppImage" && test -f "$stage/previous.AppImage" && test "$target" -ef "$stage/previous.AppImage"; then
-            rm -f -- "$stage/previous.AppImage"
-            sync -- "$stage"
-            clear_incoming_build_record_sh "$target"
-            rm -f -- "$state"
-            sync -- "$parent"
-            release_locks
-            runtime_exec "$@"
+            if rm -f -- "$stage/previous.AppImage" && sync -- "$stage"; then
+                clear_incoming_build_record_sh "$target"
+                rm -f -- "$state" && sync -- "$parent" || :
+            fi
+            start_selected "$@"
         fi
         if ! is_owned_regular_file "$target"; then
             launch_unverified "unsafe installed file" "$@"
         fi
         if test ! -e "$stage/previous.AppImage" && test ! -L "$stage/previous.AppImage" &&
             _cur_sha=$(sha256sum < "$target") && test "${{_cur_sha%% *}}" = "$as_old_sha"; then
-            rm -f -- "$state"
-            sync -- "$parent"
-            release_locks
-            runtime_exec "$@"
+            finish_restore_sh "$stage"
+            start_selected "$@"
         fi
         if ! verify_restore_files; then
             launch_unverified "$verification_error" "$@"
@@ -702,8 +733,7 @@ if test "$restore" = 1 || test -e "$state" || test -L "$state"; then
             fi
             if test -f "$stage/started"; then
                 commit_confirmed "$stage"
-                release_locks
-                runtime_exec "$@"
+                start_selected "$@"
             fi
             if child_alive "$as_pid" "$as_start"; then
                 release_locks
@@ -716,20 +746,14 @@ if test "$restore" = 1 || test -e "$state" || test -L "$state"; then
             fi
         fi
         mv -f -- "$stage/previous.AppImage" "$target"
-        sync -- "$target" "$parent"
-        restore_previous_build_record_sh "$stage" "$target"
-        restore_previous_unpacked_active_sh "$stage"
-        rm -f -- "$state"
-        sync -- "$parent"
+        finish_restore_sh "$stage"
         if test ! -L "$stage/apply.log" && test -w "$stage"; then
             printf '%s\n' 'Recovered interrupted AppImage update; restored previous AppImage' >> "$stage/apply.log" 2>/dev/null || :
         fi
-        release_locks
-        {ROLLED_BACK_ENV}="$stage" runtime_exec "$@"
+        {ROLLED_BACK_ENV}="$stage" start_selected "$@"
     fi
     if test "$restore" = 0; then
-        release_locks
-        runtime_exec "$@"
+        start_selected "$@"
     fi
 fi
 best_stage=""
@@ -764,13 +788,31 @@ if ! is_hex64 "$_exp_sha" || test "${{_cur_sha%% *}}" != "$_exp_sha"; then
     printf '%s\n' "Installed AppImage changed outside the updater; leaving it and the backup in place" >&2
     exit 1
 fi
+refuse_restore() {{
+    release_locks
+    printf '%s\n' "$1" >&2
+    exit 1
+}}
+# Everything that names a build has to agree before anything is written: a wrong
+# number bound to a file would decide every later start (#4238).
+read_stage_build_sh "$best_stage"
+_known_build=$stage_build
+_cur_id=$(file_identity_sh "$target") || refuse_restore "Could not read the installed AppImage"
+for _record in "$parent/.appimage-build-incoming" "$parent/.appimage-build"; do
+    test "$target_name" = Okilum.AppImage && record_build_sh "$_record" "$_cur_id" || continue
+    test -n "$_known_build" || _known_build=$build
+    test "$build" = "$_known_build" ||
+        refuse_restore "Build receipts of the installed AppImage disagree; nothing was changed"
+done
 if test -e "$best_stage/expected.json" || test -L "$best_stage/expected.json"; then
-    if ! is_owned_regular_file "$best_stage/expected.json" ||
-        ! verify_expected_json_sh "$best_stage/expected.json" "$_exp_sha"; then
-        release_locks
-        printf '%s\n' "Completed update metadata receipt is unsafe or conflicts with checksum receipt" >&2
-        exit 1
-    fi
+    _json_rc=0
+    is_owned_regular_file "$best_stage/expected.json" &&
+        verify_expected_json_sh "$best_stage/expected.json" "$_exp_sha" "$_known_build" || _json_rc=$?
+    case $_json_rc in
+        0) ;;
+        3) refuse_restore "Build receipts of the installed AppImage disagree; nothing was changed" ;;
+        *) refuse_restore "Completed update metadata receipt is unsafe or conflicts with checksum receipt" ;;
+    esac
 fi
 _prev_exp=$(cat -- "$best_stage/previous-sha256")
 _prev_sha=$(sha256sum < "$best_stage/previous.AppImage")
@@ -779,27 +821,45 @@ if ! is_hex64 "$_prev_exp" || test "${{_prev_sha%% *}}" != "$_prev_exp"; then
     printf '%s\n' "Previous AppImage checksum mismatch" >&2
     exit 1
 fi
+# The rename below is the whole restore. Before it both files get a bound build
+# record, the installed one too: a copy from a backup has lost its own (#4238).
+# Then no start reads the selection, and it changes only after the rename.
+_cur_bound=""
 _prev_build=""
 if test "$target_name" = Okilum.AppImage && is_owned_regular_file "$parent/.appimage-owner"; then
-    if is_owned_regular_0600 "$best_stage/previous-build"; then
-        _prev_build=$(cat -- "$best_stage/previous-build" 2>/dev/null) || _prev_build=""
-    elif is_owned_regular_0600 "$best_stage/previous-build-record"; then
-        _pbr=$(cat -- "$best_stage/previous-build-record" 2>/dev/null) || _pbr=""
-        _prev_build=${{_pbr%% *}}
+    _pbr=$(receipt_build_sh "$best_stage" previous-build-record) || _pbr=""
+    _prev_build=$(receipt_build_sh "$best_stage" previous-build) || _prev_build=""
+    test -n "$_prev_build" || _prev_build=$_pbr
+    test -z "$_pbr" || test "$_pbr" = "$_prev_build" ||
+        refuse_restore "Build receipts of the previous AppImage disagree; nothing was changed"
+    if test -n "$stage_build"; then
+        test "$(cat -- "$parent/.appimage-build" 2>/dev/null)" = "$stage_build $_cur_id" ||
+            write_build_record_value_sh "$stage_build $_cur_id" "$parent/.appimage-build" ||
+            refuse_restore "Could not record the installed build before restore"
+        _cur_bound=1
+    else
+        commit_incoming_build_record_sh "$target"
+        if bound_build_sh; then _cur_bound=1; fi
+    fi
+    if test -z "$_prev_build"; then
+        _prev_build=$(receipt_build_sh "$best_stage" previous-unpacked-build) || _prev_build=""
     fi
     if test -n "$_prev_build"; then
-        if ! is_uint "$_prev_build" ||
-            ! _prev_id=$(file_identity_sh "$best_stage/previous.AppImage") ||
+        if ! _prev_id=$(file_identity_sh "$best_stage/previous.AppImage") ||
             ! write_build_record_value_sh "$_prev_build $_prev_id" "$parent/.appimage-build-incoming"; then
-            release_locks
-            printf '%s\n' "Could not stage previous AppImage build record before restore" >&2
-            exit 1
+            refuse_restore "Could not stage previous AppImage build record before restore"
         fi
     fi
 fi
+# Without both records the selection could decide for the wrong file. Without
+# a selection the AppImage itself runs, which is right on either side.
+if test "$target_name" = Okilum.AppImage &&
+    {{ test -z "$_cur_bound" || test -z "$_prev_build"; }}; then
+    drop_active_sh ||
+        refuse_restore "Could not deselect the installed build before restore"
+fi
 mv -f -- "$best_stage/previous.AppImage" "$target"
-sync -- "$target" "$parent"
-restore_previous_unpacked_active_sh "$best_stage"
+sync -- "$target" "$parent" || :
 if test -n "$_prev_build"; then
     commit_incoming_build_record_sh "$target"
 elif test "$target_name" = Okilum.AppImage; then
@@ -808,11 +868,12 @@ elif test "$target_name" = Okilum.AppImage; then
         rm -f -- "$parent/.appimage-build" && sync -- "$parent" || :
     fi
 fi
+# The restored build may be older and bring a launcher that reads only this.
+restore_active_sh "$best_stage" || drop_active_sh || :
 if test ! -L "$best_stage/apply.log" && test -w "$best_stage"; then
     printf '%s\n' 'Explicitly restored previous AppImage' >> "$best_stage/apply.log" 2>/dev/null || :
 fi
-release_locks
-{ROLLED_BACK_ENV}="$best_stage" runtime_exec "$@"
+{ROLLED_BACK_ENV}="$best_stage" start_selected "$@"
 "#
     )
 }
@@ -953,6 +1014,15 @@ fn proc_stat_info_in(proc_root: &Path, pid: u32) -> Option<(char, u32, u64)> {
     Some((state, ppid, starttime))
 }
 
+/// `<pid>:<start time>`: how APPLY recognises this process, and no other one that
+/// gets the same PID later. Only the PID if /proc cannot tell.
+pub(crate) fn process_identity(pid: u32) -> String {
+    match proc_stat_info_in(Path::new("/proc"), pid) {
+        Some((_, _, start)) => format!("{pid}:{start}"),
+        None => pid.to_string(),
+    }
+}
+
 pub(crate) fn process_alive_in(proc_root: &Path, pid: u32, expected_start: u64) -> bool {
     if pid == 0 {
         return false;
@@ -1066,6 +1136,7 @@ fn is_confirmed(stage: &Path) -> bool {
 }
 
 pub(crate) fn commit_and_clear_state(stage: &Path, target: &Path, parent: &Path) -> Result<()> {
+    crate::unpacked::commit_active_from_stage(target, stage);
     if !fs::symlink_metadata(stage.join("completed")).is_ok_and(|m| m.is_file()) {
         crate::atomic_receipt(&stage.join("completed"), b"committed\n")?;
     }
@@ -1074,6 +1145,13 @@ pub(crate) fn commit_and_clear_state(stage: &Path, target: &Path, parent: &Path)
     File::open(stage)?.sync_all()?;
     File::open(parent)?.sync_all()?;
     Ok(())
+}
+
+/// `started` is durable, so an unfinished commit is repeated by the next start.
+fn finish_commit(stage: &Path, target: &Path, parent: &Path) {
+    if let Err(error) = commit_and_clear_state(stage, target, parent) {
+        eprintln!("The next start finishes the AppImage update records: {error:#}");
+    }
 }
 
 pub(crate) fn remove_apply_state_for_stage(target: &Path, stage: &Path) -> Result<()> {
@@ -1099,7 +1177,7 @@ pub(crate) fn referenced_stage(target: &Path) -> Result<Option<PathBuf>> {
         .transpose()
 }
 
-fn acquire_lock_wait(target: &Path, timeout: Duration) -> Result<Option<File>> {
+pub(crate) fn acquire_lock_wait(target: &Path, timeout: Duration) -> Result<Option<File>> {
     let deadline = Instant::now() + timeout;
     loop {
         match crate::update_lock(target) {
@@ -1148,22 +1226,53 @@ fn verify_restore(target: &Path, stage: &Path, state: &ApplyState) -> Result<()>
     Ok(())
 }
 
-fn restore_verified(target: &Path, parent: &Path, stage: &Path) -> Result<()> {
-    let previous = stage.join("previous.AppImage");
-    fs::rename(&previous, target)?;
+/// Where tests interrupt a restore, or make one of its steps fail.
+#[cfg(not(test))]
+pub(crate) fn checkpoint(_step: &str) -> std::io::Result<()> {
+    Ok(())
+}
+#[cfg(test)]
+pub(crate) use rollback_tests::checkpoint;
+
+fn sync_restored(target: &Path, parent: &Path) -> std::io::Result<()> {
+    checkpoint("sync")?;
     File::open(target)?.sync_all()?;
-    File::open(parent)?.sync_all()?;
-    if let Some(old_build) = read_previous_build_number(stage) {
-        let _ = crate::installation::restore_build_record(target, old_build);
-    } else {
-        let _ = crate::installation::promote_incoming_build(target);
-    }
-    if let Ok(state_path) = apply_state_path(target) {
-        if read_apply_state(&state_path)?.is_some() {
-            let _ = fs::remove_file(&state_path);
-            File::open(parent)?.sync_all()?;
+    File::open(parent)?.sync_all()
+}
+
+/// Tidy up once the previous image is back at `target`. Which build starts
+/// does not depend on it, so nothing here is an error to the caller: a failure
+/// keeps the apply state, and the next start repeats all of this (#4238).
+/// The shell twin is `finish_restore_sh`.
+fn finish_restore(target: &Path, parent: &Path, stage: &Path) {
+    let tidied = (|| -> Result<()> {
+        let synced = sync_restored(target, parent);
+        checkpoint("record")?;
+        if let Some(old_build) = restored_build(target, stage) {
+            let _ = crate::installation::restore_build_record(target, old_build);
+        } else {
+            let _ = crate::installation::promote_incoming_build(target);
         }
+        checkpoint("active")?;
+        if receipts_disagree(stage) && crate::installation::recorded_build_for(target).is_none() {
+            // The build is unknown, so no selection may name one.
+            crate::unpacked::remove_active(target)?;
+        } else {
+            crate::unpacked::restore_unpacked_active_from_stage(target, stage)?;
+        }
+        synced?;
+        checkpoint("state")?;
+        remove_apply_state_for_stage(target, stage)
+    })();
+    if let Err(error) = tidied {
+        eprintln!("The previous AppImage is back; the next start finishes the clean-up: {error:#}");
     }
+}
+
+fn restore_verified(target: &Path, parent: &Path, stage: &Path) -> Result<()> {
+    // This rename is the whole rollback.
+    fs::rename(stage.join("previous.AppImage"), target)?;
+    finish_restore(target, parent, stage);
     let log = stage.join("apply.log");
     if !fs::symlink_metadata(&log).is_ok_and(|m| m.file_type().is_symlink()) {
         if let Ok(mut file) = OpenOptions::new()
@@ -1279,7 +1388,7 @@ pub(crate) fn recover_internal(
         Err(error) => return Ok(discard_unverified(target, &state_path, error)),
     };
     if is_confirmed(&stage) {
-        commit_and_clear_state(&stage, target, parent)?;
+        finish_commit(&stage, target, parent);
         return Ok(RecoveryOutcome::Ready);
     }
     if recover_pre_rename_link(target, parent, &stage)? {
@@ -1289,7 +1398,7 @@ pub(crate) fn recover_internal(
         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         && crate::sha(target).is_ok_and(|sha| sha == state.old_sha256)
     {
-        remove_apply_state_for_stage(target, &stage)?;
+        finish_restore(target, parent, &stage);
         return Ok(RecoveryOutcome::Ready);
     }
     if let Err(error) = verify_restore(target, &stage, &state) {
@@ -1310,7 +1419,7 @@ pub(crate) fn recover_internal(
         }
     }
     if is_confirmed(&stage) {
-        commit_and_clear_state(&stage, target, parent)?;
+        finish_commit(&stage, target, parent);
         return Ok(RecoveryOutcome::Ready);
     }
     if state.probe_pid != 0 && process_alive(state.probe_pid, state.probe_start) {
@@ -1348,14 +1457,49 @@ pub(crate) fn recover_interrupted_at_path(target: &Path) -> Result<()> {
     }
 }
 
-fn read_previous_build_number(stage: &Path) -> Option<u64> {
-    if let Ok(build_text) = fs::read_to_string(stage.join("previous-build")) {
-        if let Ok(build) = build_text.trim().parse::<u64>() {
-            return Some(build);
-        }
+/// The build of the restored `target`. If the receipts of `stage` name
+/// different builds, only a record bound to that very file counts.
+fn restored_build(target: &Path, stage: &Path) -> Option<u64> {
+    if receipts_disagree(stage) {
+        return crate::installation::bound_build(&stage.join("previous-build-record"), target);
     }
-    let record_text = fs::read_to_string(stage.join("previous-build-record")).ok()?;
-    record_text.trim().split_once(' ')?.0.parse::<u64>().ok()
+    let [number, record] = previous_builds(stage, false);
+    number.or(record)
+}
+
+/// Both receipts of the previous build are well-formed and name different builds.
+pub(crate) fn receipts_disagree(stage: &Path) -> bool {
+    matches!(previous_builds(stage, false), [Some(number), Some(record)] if number != record)
+}
+
+fn previous_builds(stage: &Path, private: bool) -> [Option<u64>; 2] {
+    ["previous-build", "previous-build-record"].map(|name| receipt_build(stage, name, private))
+}
+
+/// The build that a receipt of `stage` names: one number, or in
+/// `previous-build-record` a build and the four numbers of a file identity.
+/// Anything else is malformed and counts as absent, and so does a file that is
+/// not ours alone; `private` also asks for mode 0600. The shell twin is
+/// `receipt_build_sh`.
+pub(crate) fn receipt_build(stage: &Path, name: &str, private: bool) -> Option<u64> {
+    let path = stage.join(name);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    let own = meta.is_file() && meta.nlink() == 1 && meta.uid() == unsafe { libc::geteuid() };
+    (own && (!private || meta.mode() & 0o7777 == 0o600)).then_some(())?;
+    let text = fs::read_to_string(path).ok()?;
+    let mut fields: Vec<&str> = text.split([' ', '\t', '\n']).collect();
+    fields.retain(|field| !field.is_empty());
+    if name != "previous-build-record" {
+        fields.extend(["0"; 4]);
+    }
+    let [build, size, mtime, nsec, inode] = fields[..] else {
+        return None;
+    };
+    let mtime = mtime.strip_prefix('-').unwrap_or(mtime);
+    let numbers = [size, mtime, nsec, inode]
+        .iter()
+        .all(|field| !field.is_empty() && field.bytes().all(|b| b.is_ascii_digit()));
+    numbers.then(|| crate::installation::parse_build(build).filter(|build| *build > 0))?
 }
 
 fn read_sha256_file(path: &Path) -> Result<Option<String>> {
@@ -1442,6 +1586,7 @@ fn restore_completed_previous(target: &Path, wait_for_lock: Duration) -> Result<
     let previous_sha = read_sha256_file(&stage.join("previous-sha256"))?
         .context("Cannot verify completed update backup: missing previous-sha256 receipt")?;
     let expected_json = stage.join("expected.json");
+    let mut release_build = None;
     match fs::symlink_metadata(&expected_json) {
         Ok(meta) => {
             ensure!(
@@ -1454,6 +1599,7 @@ fn restore_completed_previous(target: &Path, wait_for_lock: Duration) -> Result<
                 expected.sha256 == expected_sha,
                 "completed update checksum receipt mismatch"
             );
+            release_build = Some(expected.build);
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
@@ -1466,19 +1612,63 @@ fn restore_completed_previous(target: &Path, wait_for_lock: Duration) -> Result<
         crate::sha(&previous)? == previous_sha,
         "previous AppImage checksum mismatch"
     );
-    let old_build = read_previous_build_number(&stage);
-    // Stage the restored build metadata bound to previous.AppImage's inode BEFORE
-    // rename so a crash between rename and commit never leaves the build unknown.
+    // Everything that names a build has to agree before anything is written: a
+    // wrong number bound to a file would decide every later start (#4238).
+    let stage_build = crate::unpacked::stage_build(&stage);
+    let agree = |builds: &[Option<u64>]| {
+        let mut known = builds.iter().flatten();
+        known
+            .next()
+            .is_none_or(|first| known.all(|build| build == first))
+    };
+    ensure!(
+        agree(&[
+            stage_build,
+            release_build,
+            crate::installation::recorded_build_for(target),
+            crate::installation::committed_build(target),
+        ]),
+        "Build receipts of the installed AppImage disagree; nothing was changed"
+    );
+    let [number, record] = previous_builds(&stage, true);
+    ensure!(
+        _install_lock.is_none() || agree(&[number, record]),
+        "Build receipts of the previous AppImage disagree; nothing was changed"
+    );
+    // The rename below is the whole restore. Before it both files get a bound
+    // build record, the installed one too: a copy from a backup has lost its own
+    // (#4238). Then no start reads the selection, and it changes only after the
+    // rename. A crash in between never leaves the build unknown.
+    let bound = crate::installation::bind_installed(target, stage_build)
+        .context("Could not record the installed build before restore")?;
+    checkpoint("bound")?;
+    let old_build = number
+        .or(record)
+        .or_else(|| crate::unpacked::read_previous_unpacked_build(&stage));
     if let Some(old_build) = old_build {
         crate::installation::note_incoming(target, &previous, old_build)?;
     }
+    let managed_name = target.file_name() == Some(std::ffi::OsStr::new("Okilum.AppImage"));
+    if managed_name && !(bound && old_build.is_some()) {
+        // Without both records the selection could decide for the wrong file.
+        // Without a selection the AppImage itself runs, right on either side.
+        crate::unpacked::remove_active(target)
+            .context("Could not deselect the installed build before restore")?;
+    }
+    checkpoint("restore")?;
     fs::rename(&previous, target)?;
-    File::open(target)?.sync_all()?;
-    File::open(parent)?.sync_all()?;
+    if let Err(error) = sync_restored(target, parent) {
+        eprintln!("Restored the previous AppImage, but could not sync it: {error}");
+    }
+    let _ = checkpoint("record");
     if let Some(old_build) = old_build {
-        crate::installation::restore_build_record(target, old_build)?;
+        let _ = crate::installation::restore_build_record(target, old_build);
     } else {
         crate::installation::clear_build_records(target);
+    }
+    // The restored build may be older and bring a launcher that reads only this.
+    if crate::unpacked::restore_unpacked_active_from_stage(target, &stage).is_err() {
+        let _ = crate::unpacked::remove_active(target);
     }
     let log = stage.join("apply.log");
     if !fs::symlink_metadata(&log).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -1668,8 +1858,25 @@ fn exec_image(
     target: &Path,
     args: &[OsString],
     rolled_back_stage: Option<&Path>,
+    refused: Option<Refusal>,
 ) -> std::io::Error {
-    image_command(target, args, rolled_back_stage).exec()
+    handoff_command(target, args, rolled_back_stage, refused).exec()
+}
+
+/// [`image_command`] plus the refusal this process took out of its own
+/// environment (#4235). A restoration is the stronger fact and replaces it.
+fn handoff_command(
+    target: &Path,
+    args: &[OsString],
+    rolled_back_stage: Option<&Path>,
+    refused: Option<Refusal>,
+) -> Command {
+    let mut command = image_command(target, args, rolled_back_stage);
+    match refused.filter(|_| rolled_back_stage.is_none()) {
+        Some(refusal) => command.env(UPDATE_REFUSED_ENV, refusal.code()),
+        None => command.env_remove(UPDATE_REFUSED_ENV),
+    };
+    command
 }
 
 /// The command [`exec_image`] replaces this process with. An unpacked runtime
@@ -1678,7 +1885,9 @@ fn exec_image(
 /// (#3910 F1). Recovery stays loop-free exactly as with the FUSE runtime,
 /// which also exported `APPIMAGE` to the relaunched build.
 fn image_command(target: &Path, args: &[OsString], rolled_back_stage: Option<&Path>) -> Command {
-    if let Ok(Some((binary, appdir))) = crate::unpacked::runtime_for_image(target) {
+    if let Ok(Some((binary, appdir))) =
+        crate::unpacked::runtime_after_restore(target, rolled_back_stage)
+    {
         let mut bundled = format!(
             "{}:{}",
             appdir.join("usr/lib").display(),
@@ -1789,7 +1998,7 @@ pub fn cli_restore_previous_update() -> Option<i32> {
     let args = filtered_args_for_relaunch();
     match restore_previous_update(&target) {
         Ok(RecoveryOutcome::RestoredPrevious { stage }) => {
-            let err = exec_image(&target, &args, Some(&stage));
+            let err = exec_image(&target, &args, Some(&stage), None);
             let _ = writeln!(
                 std::io::stderr(),
                 "Restored {}, but could not launch it: {err}",
@@ -1798,7 +2007,7 @@ pub fn cli_restore_previous_update() -> Option<i32> {
             Some(1)
         }
         Ok(RecoveryOutcome::Unverified) => {
-            let error = exec_image(&target, &args, None);
+            let error = exec_image(&target, &args, None, None);
             eprintln!("Cannot launch installed AppImage: {error}");
             Some(1)
         }
@@ -1830,9 +2039,36 @@ pub fn cli_restore_previous_update() -> Option<i32> {
     }
 }
 
+/// `exe` runs from `unpacked/<build>` beside `image`, but the installed file is
+/// another build: the one that [`exec_image`] selects, so the build started
+/// instead never comes here again. The committed record has to say the same. An
+/// unconfirmed update has only an incoming one, and records that disagree prove
+/// nothing.
+fn is_replaced_runtime(image: &Path, exe: &Path) -> bool {
+    let running = crate::unpacked::unpacked_root(image)
+        .and_then(|root| Ok(fs::canonicalize(root)?))
+        .ok()
+        .and_then(|root| {
+            let build = exe.strip_prefix(root).ok()?.iter().next()?.to_str()?;
+            build.parse::<u64>().ok()
+        });
+    running
+        .zip(crate::unpacked::selected_build(image, None))
+        .is_some_and(|(running, selected)| {
+            running != selected && crate::installation::committed_build(image) == Some(selected)
+        })
+}
+
 /// Managed AppImage startup entry point: recover interrupted updates, install or
 /// hand off to the per-user AppImage, and handle `EACCES` cleanly (#3308, #3309).
-pub fn enter_managed(home: &Path, source: &Path, build: u64) -> EnterManaged {
+/// `refused` is the notice this process took from its environment; a re-executed
+/// image gets it again (#4235).
+pub fn enter_managed(
+    home: &Path,
+    source: &Path,
+    build: u64,
+    refused: Option<Refusal>,
+) -> EnterManaged {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let installed = crate::installation::paths(home).ok().map(|(path, _)| path);
     let source_owned = source
@@ -1890,7 +2126,7 @@ pub fn enter_managed(home: &Path, source: &Path, build: u64) -> EnterManaged {
                 if running_target {
                     return EnterManaged::Continue(None);
                 }
-                let error = exec_image(target, &args, None);
+                let error = exec_image(target, &args, None, refused);
                 return EnterManaged::Continue(Some(format!(
                     "Cannot execute installed AppImage {}: {error}; continuing the current image",
                     target.display()
@@ -1919,17 +2155,23 @@ pub fn enter_managed(home: &Path, source: &Path, build: u64) -> EnterManaged {
             break;
         }
         // Launch directly so the failed process cannot stamp its build on the
-        // restored image before the previous version has started.
-        let error = exec_image(source, &args, Some(&stage));
-        if error.kind() == std::io::ErrorKind::PermissionDenied {
-            return EnterManaged::Continue(Some(format!(
-                "Cannot execute restored AppImage {}: {error}; continuing the current image",
-                source.display()
-            )));
-        }
+        // restored image before the previous version has started. If that is
+        // impossible, stop: this process is the build that was replaced (#4238).
+        let error = exec_image(source, &args, Some(&stage), refused);
         return EnterManaged::Exit {
             code: 1,
             message: format!("Cannot launch restored AppImage: {error}"),
+        };
+    }
+    // A launcher of an older build can still start the failed unpacked build
+    // after an interrupted rollback. Hand over to the installed one (#4238).
+    if installed.as_deref() == Some(source)
+        && std::env::current_exe().is_ok_and(|exe| is_replaced_runtime(source, &exe))
+    {
+        let error = exec_image(source, &args, None, refused);
+        return EnterManaged::Exit {
+            code: 1,
+            message: format!("Cannot launch the installed AppImage: {error}"),
         };
     }
     let managed_before = if rolled_back_stage.is_some() {
@@ -1967,7 +2209,7 @@ pub fn enter_managed(home: &Path, source: &Path, build: u64) -> EnterManaged {
     } else if refresh_caches {
         crate::desktop::refresh_caches_async(home);
     }
-    let error = exec_image(&target, &args, rolled_back_stage.as_deref());
+    let error = exec_image(&target, &args, rolled_back_stage.as_deref(), refused);
     if error.kind() == std::io::ErrorKind::PermissionDenied {
         return EnterManaged::Continue(Some(format!(
             "Cannot execute installed AppImage {}: {error}; continuing the current image",
@@ -1979,6 +2221,9 @@ pub fn enter_managed(home: &Path, source: &Path, build: u64) -> EnterManaged {
         message: format!("Cannot launch installed AppImage: {error}"),
     }
 }
+
+#[cfg(test)]
+mod rollback_tests;
 
 #[cfg(test)]
 pub(crate) static RECOVERY_SHELL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -2185,7 +2430,7 @@ touch "$OUT/drained"
             br#"#!/bin/sh
 case "$FAULT:$2" in
     "sync:$OUT/Okilum.AppImage") exit 1 ;;
-    "activation:$OUT/.unpacked-active.tmp") touch "$OUT/activation-failed"; exit 1 ;;
+    "activation:$OUT/unpacked/42") touch "$OUT/activation-failed"; exit 1 ;;
 esac
 exec /usr/bin/sync "$@"
 "#,
@@ -2311,6 +2556,8 @@ chmod +x usr/bin/okilum
             }
         }
     }
+
+    mod refusal_tests;
 
     // Exercise pre-swap refusal paths (#4088) through the real APPLY script,
     // gate, lock, and journal mirror.
@@ -2738,10 +2985,10 @@ exit 0
         }
     }
 
-    /// Another update rewrites the active record right after it was read. The
+    /// Another update rewrites the active record while the build is chosen. The
     /// choice stands, and it was made while the update lock was held.
-    const RACING_HEAD: &[u8] = br#"#!/bin/sh
-/usr/bin/head "$@"
+    const RACING_STAT: &[u8] = br#"#!/bin/sh
+/usr/bin/stat "$@"
 if flock -n "$DATA/.Okilum.AppImage.update-lock" true; then touch "$OUT/unlocked"; fi
 printf '%s\n' 456 > "$DATA/.unpacked-active"
 "#;
@@ -2835,12 +3082,14 @@ exit 23
         let new_sha = crate::sha(&new).unwrap();
         fs::write(&new, b"tampered").unwrap();
         if racing {
+            // Its own proof: the selection is about to name another build.
+            crate::unpacked::seal_tree(&tree, active).unwrap();
             let tree = crate::unpacked::version_dir(&target, 456).unwrap();
             executable(
                 &crate::unpacked::runtime_binary(&tree),
                 b"#!/bin/sh\necho unpacked-456 >> \"$OUT/ran\"\n",
             );
-            executable(&root.join("head"), RACING_HEAD);
+            executable(&root.join("stat"), RACING_STAT);
         }
         let lock = crate::update_lock(&target).unwrap();
         let log = File::create(stage.join("apply.log")).unwrap();
@@ -3285,7 +3534,7 @@ exit 23
         const NAME: &str =
             "recovery::tests::confirmed_update_never_rolls_back_and_late_confirm_clears_state";
         if std::env::var_os("OKILUM_TEST_LATE_CONFIRM").is_some() {
-            assert!(crate::confirm_startup("5011", &"a".repeat(40)).unwrap());
+            assert!(crate::confirm_startup("5011", &"a".repeat(40), |_| ()).unwrap());
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -3386,7 +3635,7 @@ exit 23
         // Prevent this fixture from installing or executing the system binary.
         fs::write(&home, "").unwrap();
         assert!(matches!(
-            enter_managed(&home, &source, 1),
+            enter_managed(&home, &source, 1, None),
             EnterManaged::Continue(_)
         ));
     }
@@ -3441,7 +3690,7 @@ exit 23
                 } else {
                     assert!(
                         matches!(
-                            enter_managed(home.path(), &target, 2),
+                            enter_managed(home.path(), &target, 2, None),
                             EnterManaged::Continue(_)
                         ),
                         "{case}"
@@ -3460,7 +3709,7 @@ exit 23
             "recovery::tests::fresh_download_hands_off_to_installed_image_when_recovery_is_unverifiable";
         if let Some(home) = std::env::var_os("OKILUM_TEST_RECOVERY_HOME") {
             let home = Path::new(&home);
-            let outcome = enter_managed(home, &home.join("Download.AppImage"), 3);
+            let outcome = enter_managed(home, &home.join("Download.AppImage"), 3, None);
             panic!(
                 "expected the installed AppImage to be executed, got continue={}",
                 matches!(outcome, EnterManaged::Continue(_))
@@ -3791,7 +4040,8 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
         executable(&staged_v2, v2_bytes);
         let v2_sha = crate::sha(&staged_v2).unwrap();
         let v1_sha = crate::sha(&previous).unwrap();
-        let expected = test_release(&v2_sha);
+        let mut expected = test_release(&v2_sha);
+        expected.build = 7700;
         fs::write(
             stage.join("expected.json"),
             serde_json::to_vec(&expected).unwrap(),
@@ -4175,7 +4425,7 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
             let home = PathBuf::from(std::env::var_os("HOME").unwrap());
             let (target, _) = crate::installation::paths(&home).unwrap();
             let started = Instant::now();
-            let outcome = enter_managed(&home, &target, 2);
+            let outcome = enter_managed(&home, &target, 2, None);
             let elapsed = started.elapsed();
             assert!(
                 matches!(outcome, EnterManaged::Continue(None)),
@@ -4483,7 +4733,7 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
         let receipt = home.path().join("unpacked-env.txt");
         unpacked_env_probe(&image, 7547, &receipt);
         for _ in 0..2 {
-            let outcome = enter_managed(home.path(), &image, 7547);
+            let outcome = enter_managed(home.path(), &image, 7547, None);
             assert!(
                 matches!(outcome, EnterManaged::Continue(None)),
                 "unexpected outcome"
@@ -4570,7 +4820,7 @@ mod f5_launcher_refresh_tests {
         const NAME: &str =
             "recovery::f5_launcher_refresh_tests::receipt_confirmation_refreshes_pre_f1_unpacked_launcher";
         if std::env::var_os(MODE).is_some() {
-            match crate::confirm_startup("5011", &"a".repeat(40)) {
+            match crate::confirm_startup("5011", &"a".repeat(40), |_| ()) {
                 Ok(true) => return,
                 Ok(false) => std::process::exit(3),
                 Err(error) => {
@@ -4583,7 +4833,7 @@ mod f5_launcher_refresh_tests {
         let receipt = home.path().join("appimage-seen.txt");
         let download = home.path().join("download.AppImage");
         executable(&download, b"#!/bin/sh\nexit 42\n");
-        let image = crate::installation::install(home.path(), &download, 5010).unwrap();
+        let image = crate::installation::install(home.path(), &download, 5011).unwrap();
         appimage_probe(&image, 5011, &receipt);
         let (_, command) = crate::installation::paths(home.path()).unwrap();
         let launcher = seed_pre_f1_launcher(&image);

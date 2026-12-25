@@ -331,10 +331,89 @@ mod tests {
         );
     }
 
-    /// The page was renamed from Features to Modules (#4178): no text may send
-    /// the user to a page that does not exist. Comments are not texts.
+    /// The Settings pages that the texts of a Rust source name and that do not
+    /// exist (#4178, #4270). Comments are not texts, a page filled in by
+    /// `format!` comes from its label, and the settings of an operating system
+    /// or a desktop have pages of their own.
+    fn wrong_pages(source: &str) -> Vec<String> {
+        let mut text = String::new();
+        for line in source.lines().map(str::trim_start) {
+            if line.starts_with("//") {
+                continue;
+            }
+            match line.strip_suffix('\\') {
+                // A string literal that goes on in the next line.
+                Some(line) => text.push_str(line),
+                None => text.extend([line, "\n"]),
+            }
+        }
+        let text = (text.replace("\\u{2192}", "→")).replace("\\u{203a}", "›");
+        let mut wrong = Vec::new();
+        for (at, word) in text.match_indices("Settings") {
+            let rest = &text[at + word.len()..];
+            let page = ["→", "›", "->", ">"].iter().find_map(|arrow| {
+                let page = rest.strip_prefix(' ')?.strip_prefix(arrow)?;
+                page.strip_prefix(' ')
+            });
+            let Some(page) = page.filter(|page| !page.starts_with('{')) else {
+                continue;
+            };
+            let before = &text[..at];
+            let others = ["System ", "Windows ", "GNOME "];
+            if before.ends_with(char::is_alphanumeric)
+                || others.iter().any(|system| before.ends_with(system))
+            {
+                continue;
+            }
+            let known = crate::reader_settings::Section::all().any(|section| {
+                page.strip_prefix(section.label())
+                    .is_some_and(|after| !after.starts_with(char::is_alphanumeric))
+            });
+            if !known {
+                wrong.push(page.chars().take_while(|c| *c != '\n').take(40).collect());
+            }
+        }
+        wrong
+    }
+
     #[test]
-    fn no_text_names_the_old_features_page() {
+    fn a_wrong_settings_page_is_found_and_other_settings_are_not() {
+        let arrow = "→";
+        for page in [
+            "Features",
+            "Updates",
+            "Agents.",
+            "Syncing",
+            "Uninstall Okilum…",
+        ] {
+            let source = format!("text(\"Open Settings {arrow} {page}\")");
+            assert_eq!(wrong_pages(&source).len(), 1, "{source}");
+        }
+        for source in [
+            format!("\"in Settings \\\n     {arrow} Agents\""),
+            format!("\"in \\\n     Settings {arrow} Agents\""),
+            "\"Settings \\u{2192} Agents\"".into(),
+            "\"Settings -> Agents\"".into(),
+            "\"Settings > Agents\"".into(),
+        ] {
+            assert_eq!(wrong_pages(&source).len(), 1, "{source}");
+        }
+        for source in [
+            "Settings → Agents and T3.",
+            "Settings › Sync → Add computer",
+            "Settings → {}",
+            "System Settings → General",
+            "OkilumSettings > Input",
+            "Vec<Settings> {}",
+            "  // Settings → Agents",
+        ] {
+            assert!(wrong_pages(source).is_empty(), "{source}");
+        }
+    }
+
+    /// No text may send the user to a Settings page that does not exist.
+    #[test]
+    fn texts_name_only_settings_pages_that_exist() {
         fn scan(folder: &Path, files: &mut usize, found: &mut Vec<String>) {
             for entry in std::fs::read_dir(folder).unwrap() {
                 let path = entry.unwrap().path();
@@ -342,17 +421,18 @@ mod tests {
                     scan(&path, files, found);
                 } else if path.extension().is_some_and(|extension| extension == "rs") {
                     *files += 1;
+                    // The examples of a wrong page are in this file.
                     let source = std::fs::read_to_string(&path).unwrap();
-                    for (index, line) in source.lines().enumerate() {
-                        let line = line.trim_start().replace("\\u{2192}", "→");
-                        if !line.starts_with("//") && line.contains(OLD) {
-                            found.push(format!("{}:{}", path.display(), index + 1));
-                        }
+                    let source = match path.ends_with("okilum-shell-kit/src/reader_features.rs") {
+                        true => source.split("#[cfg(test)]").next().unwrap(),
+                        false => source.as_str(),
+                    };
+                    for page in wrong_pages(source) {
+                        found.push(format!("{}: {page}", path.display()));
                     }
                 }
             }
         }
-        const OLD: &str = concat!("Settings → ", "Features");
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let (mut files, mut found) = (0, Vec::new());
         for entry in std::fs::read_dir(crates).unwrap() {

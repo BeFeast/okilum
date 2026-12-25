@@ -38,16 +38,6 @@ impl std::fmt::Display for UnlockError {
 
 impl std::error::Error for UnlockError {}
 
-/// Return unlocked PDF bytes. The input must be encrypted and the credential
-/// nonempty. If the PDF opens with no password, the owner password is required.
-pub fn remove_security(
-    bytes: &[u8],
-    password: Option<&SecretString>,
-) -> Result<Vec<u8>, UnlockError> {
-    let source = open_for_unlock(bytes, password)?;
-    unlocked_bytes(&source)
-}
-
 /// Publish a verified `<stem> (unlocked).pdf` through the safe output writer.
 /// `bytes` is the encrypted source snapshot associated with `source_path`.
 pub fn save_unlocked_copy(

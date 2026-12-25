@@ -3,7 +3,7 @@
 //! open intents. Canonical path selection remains in reader_open.
 use super::*;
 pub(crate) use okilum_shell_platform::reader_instance::{
-    Instance, LaunchIntent, Request, StartupReservation,
+    parse_reopen, Instance, LaunchIntent, Queue, Request, StartupReservation,
 };
 
 /// Parse only to choose the same IPC profile as the later normal launch. Fast
@@ -48,7 +48,7 @@ pub(crate) fn connect_reserved(
         .clone()
         .map(Ok)
         .unwrap_or_else(reader_history::state_directory)?;
-    okilum_shell_platform::reader_instance::connect_reserved(
+    okilum_shell_platform::reader_instance::connect_reopening(
         directory,
         LaunchIntent {
             vault: opts.vault.clone(),
@@ -64,56 +64,41 @@ pub(crate) fn connect_reserved(
             new_draft: opts.new_draft,
         },
         reservation,
+        opts.reopen.clone(),
     )
 }
 
-pub(crate) fn receive(receiver: async_channel::Receiver<Request>, cx: &mut App) {
-    cx.spawn(async move |cx| {
-        while let Ok(request) = receiver.recv().await {
-            cx.update(|cx| {
-                if request.new_draft.is_some() {
-                    reader_startup::open_new_draft(
-                        Opts {
-                            session_directory: request.session_directory,
-                            draft_activation_token: request.draft_activation_token,
-                            ..Default::default()
-                        },
-                        cx,
-                    );
-                } else if let Some(link) = &request.link {
-                    reader_open::open_deep_link(link, cx);
-                } else if request.vault.is_some() || request.path.is_some() {
-                    if let Err(error) = reader_open::open_window(
-                        Opts {
-                            vault: request.vault,
-                            open_path: request.path,
-                            note: request.note,
-                            index_dir: request.index_dir,
-                            session_directory: request.session_directory,
-                            query: request.query,
-                            use_html: request.use_html,
-                            copy_source: request.copy_source,
-                            jump: request.jump,
-                            single_file: request.single_file,
-                            prefer_quick_viewer: request.single_file,
-                            ..Default::default()
-                        },
-                        cx,
-                    ) {
-                        diagnostic_error!("Cannot open requested document: {error:#}");
-                    }
-                } else {
-                    cx.activate(true);
-                    if let Some(window) =
-                        cx.active_window().or_else(|| cx.windows().first().copied())
-                    {
-                        let _ = window.update(cx, |_, window, _| window.activate_window());
-                    }
-                }
-            });
+pub(crate) fn open(request: Request, cx: &mut App) {
+    if let Some(link) = &request.link {
+        return reader_open::open_deep_link(link, cx);
+    }
+    let opts = Opts {
+        vault: request.vault,
+        open_path: request.path,
+        note: request.note,
+        index_dir: request.index_dir,
+        session_directory: request.session_directory,
+        query: request.query,
+        use_html: request.use_html,
+        copy_source: request.copy_source,
+        jump: request.jump,
+        single_file: request.single_file,
+        prefer_quick_viewer: request.single_file,
+        draft_activation_token: request.draft_activation_token,
+        ..Default::default()
+    };
+    if request.new_draft.is_some() {
+        reader_startup::open_new_draft(opts, cx);
+    } else if opts.vault.is_some() || opts.open_path.is_some() {
+        if let Err(error) = reader_open::open_window(opts, cx) {
+            diagnostic_error!("Cannot open requested document: {error:#}");
         }
-    })
-    .detach();
+    } else {
+        cx.activate(true);
+        if let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied()) {
+            let _ = window.update(cx, |_, window, _| window.activate_window());
+        }
+    }
 }
 
 #[cfg(all(feature = "reader-test-support", not(test)))]

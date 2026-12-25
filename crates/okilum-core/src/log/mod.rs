@@ -60,7 +60,7 @@ pub use level::Level;
 pub use merge::{FileId, MergeUpdate, MergedLog, MergedRow};
 pub use query::{Query, QueryError};
 pub use record::{Field, Record, Role, ValueKind};
-pub use snapshot::{LogSnapshot, WindowInfo};
+pub use snapshot::{LogSnapshot, UnsupportedLogEncoding, WindowInfo};
 pub use tail::LogTail;
 
 /// File extensions the log viewer opens.

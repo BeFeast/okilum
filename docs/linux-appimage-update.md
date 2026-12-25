@@ -130,7 +130,9 @@ fd 0–2 cannot be replaced by the child's stdio.
 After relaunching the previous version the helper watches it for 15 seconds,
 without the update lock and without signalling it. A non-zero exit in that time
 shows a dialog with the reason the update stopped; status 0 (the user quit) does
-not. If the installed file changed and cannot be verified, it is not started and
+not, and neither does 124, the quit limit's status for a teardown that hung after
+every save (#4257), nor 76: the version could not start, its own window said why and
+the user closed it (`REFUSAL_SHOWN_EXIT`). Those are only logged. If the installed file changed and cannot be verified, it is not started and
 the dialog asks for a new download (#4088). After a refusal the
 active unpacked build runs only if the build record bound to the verified
 AppImage names it; otherwise the AppImage itself runs. That choice is made once,
@@ -141,6 +143,17 @@ and only removes its own transaction's leftovers; the relaunched app then starts
 normally, including its usual maintenance. Session end (TERM, HUP, INT) before the
 swap stops the helper without a relaunch. Only a rollback sets
 `OKILUM_APPIMAGE_ROLLED_BACK`; a refusal leaves the installed file in place.
+A refusal sets `OKILUM_APPIMAGE_UPDATE_REFUSED` to a stable reason code for that
+one launch (#4235), so the reason needs no file and survives a full disk and the
+removal of the update folder. `launch_notice.rs` maps the code to the text the app
+shows once: `disk-full`, `write-failed`, `download-damaged`, `installed-unverified`,
+`unsafe-files`, `slow-close` or `unexpected` (also for an unknown code). The app removes both
+variables from its environment in the first statement of `run`, before any thread
+exists; the managed-install handoff passes a refusal on explicitly, and the helper is
+started without them. The notice appears in one window. After a refusal, automatic update checks wait until
+the user checks for updates or starts Okilum again. When a write fails the helper
+tries one small write to a new file made by `mktemp` in the update folder, so the log says "No free disk space" for a full
+disk or an exhausted quota.
 A later session exit never rolls back a committed update. The recovery directory
 is printed in the diagnostic log; it contains `previous.AppImage` and `apply.log`.
 A successful replacement retains the previous file for explicit rollback: run
@@ -154,8 +167,143 @@ rather than invoking an older pre-#3326 `previous.AppImage` directly. A retained
 completed stage missing either required checksum receipt (`expected-sha256` or
 `previous-sha256`) — including stages created before those receipts existed — is
 refused fail-closed, leaving both the installed AppImage and the backup untouched. A crash before arming leaves
-the installed file intact; a shutdown timeout refuses the replacement. Crash
+the installed file intact. If the old process needs more than 120 seconds to close,
+for example for a slow save, the update is refused (`slow-close`), but the helper
+goes on waiting, for about an hour at most, and starts the installed version once
+that process has gone (#4258). It holds the update lock meanwhile. Okilum passes its
+PID with its start time, so another process that gets the PID is never waited for.
+Crash
 recovery does not silently install an unconfirmed/stale staged download.
+
+## Which build starts, and why a rollback needs no repair (#4238)
+
+A start decides from what is on disk and writes nothing for it:
+
+1. The build is the one named by the build record **bound to the installed
+   file** (size, mtime, inode): `.appimage-build-incoming` or `.appimage-build`.
+   `.unpacked-active` is not consulted, so a selection of another build is ignored.
+   A record is read whatever its mode and link count, if it is an own regular file:
+   size, mtime and inode already bind it to the installed file.
+2. Only when no record is bound (a home restored from a backup, an install
+   without records) does `.unpacked-active` decide, as it always did.
+3. That build runs from `unpacked/<build>` if the tree is **proven complete**;
+   otherwise the AppImage itself runs, and the background unpack after the first
+   frame replaces the tree.
+
+The proof is `.okilum-tree` inside the tree, written last, after the files are on
+disk: the build, then number and total size of the files, once for `usr/bin` and
+`usr/lib` and once for everything. An ordinary shell start compares only the file
+count and total size of those start-up folders, so it does not notice a file
+replaced by another of the same size; Rust also compares the whole tree. Trees of older builds have no such file; there the proof
+is a `.unpacked-active` that names the build, as it was for them, or, during a
+restore, the stage that recorded the build as usable.
+
+Syncing the files takes seconds (2.5 to 4.5 s for 333 MB on a virtual ext4 disk),
+so no start waits for it: the helper does it after the new window has confirmed,
+the background unpack on its own thread. If that is interrupted, the next start
+runs the AppImage and the tree is unpacked again.
+
+The launcher, the APPLY helper and Rust use this one rule (`select_build_sh`,
+`unpacked::selected_build`) without reading a payload file. An update does not
+touch `.appimage-build` or `.unpacked-active` before the new build confirms its
+start. The helper starts the new build by number. A rollback is therefore one
+rename: the moment `previous.AppImage` is back, its record is bound again, and
+everything after that is tidying up.
+
+| On disk | Written by, in this order |
+|---|---|
+| stage: `previous.AppImage` (hard link), checksums, `previous-build-record`, `previous-unpacked-build`, `expected-build` | app, when arming; before that it brings `okilum-launch` up to date |
+| `.appimage-build-incoming` (new build, new file) | app, when arming |
+| `.Okilum.AppImage.apply-state` | helper before the swap; updated for the probe |
+| `Okilum.AppImage` | helper (swap); helper, launcher or Rust (restore), always one rename |
+| `unpacked/<new>`, its proof still in the stage | helper after the swap |
+| stage `started` | new app |
+| `.okilum-tree` in `unpacked/<new>`, after a sync of its files | helper |
+| stage `completed` | whoever commits |
+| `.unpacked-active`, then `.appimage-build` | whoever commits, after `started` |
+
+| Interrupted | Next start sees | It does |
+|---|---|---|
+| while the old process still closes, or before the swap | installed file and `previous.AppImage` are one file | drops the link, starts the previous build |
+| after the swap, before `started` | new file, valid backup | verifies both, renames the backup back, starts the previous build |
+| after the new build handed over (status 75), before the restoring rename | the same | the same; the previous version then hands over to the open one |
+| new build open, `started` not written yet | the same, and its process | offers to restore while that process runs; `started` ends this. If it quit first: as above |
+| after the restoring rename, at any later step | previous file, no backup, apply state | starts the previous build; tidies up again |
+| after the apply state is gone | previous file and its record | ordinary start of the previous build |
+| after `started`, before `.okilum-tree` | new file, incoming record bound to it, unproven tree | starts the new AppImage; commits, unpacks again |
+| after `.okilum-tree`, during the commit | the same with a proven tree | starts the new build; commits again |
+| manual restore before its rename | new file, now with a committed record of its own | starts the new build |
+| manual restore after its rename | previous file, incoming record bound to it | starts the previous build |
+| background unpack | no tree, or an unproven one | starts the AppImage; unpacks again |
+
+Tidying up (sync, records, apply state) never prevents the start. The apply state
+goes last and only after a successful sync, so an unfinished clean-up is repeated.
+Without a bound record that clean-up matters, because a helper from before #4238 has
+already selected the failed build. The start then takes the previous build from the
+stage and never runs the replaced one. The clean-up puts `.unpacked-active` right:
+a selection that is already right is left alone, a failed write changes nothing, and
+without a usable previous build only a selection of the replaced build is removed.
+If the two receipts of the previous build name different builds, only a record bound
+to the restored file counts; without one no build is known and the AppImage runs.
+
+A manual restore is also one rename. Before it, both files get a bound build
+record: the installed one too, because a copy from a backup has lost its own, and
+its checksum has just been verified. If the receipts or a bound record name
+different builds, the restore is refused before anything changes. `.unpacked-active` changes only after the
+rename. If a file cannot get a record (an install without the owner marker, or no
+known build), the selection is removed first; the AppImage itself is then right on
+either side of the rename.
+
+### Okilum opened during the update (#4252)
+
+If the installed version is opened after the old process has gone, it can own the
+instance lock before the new build. The new build then hands its request over and
+has no window of its own, so nothing shows whether it works. It ends with status 75
+(`HANDED_OVER_EXIT`), but only as the first start of an update. The helper puts the
+previous file back, starts nothing, because that version is open, and says in a
+notification and in `apply.log` why the update was not installed. The lock is not
+checked before the swap: a start may have been made by then without having reached
+the lock, so the outcome of the new build is the only answer that is always right.
+
+| Okilum is opened | Owner of the instance lock | Result |
+|---|---|---|
+| while the old process quits | the old process | not a second owner; see `docs/deep-links.md` for the request |
+| before or during the helper's checks, or before the swap | the installed version | update taken back, the user is told |
+| before the swap, but at the lock only after the new build | the new build | update stays; the late start hands over |
+| after the swap, before `started` | the new build | `okilum-launch` says that the update is starting |
+| after `started` | the new build | update stays; the start hands over |
+| twice before the swap | the first of the two | as for one |
+
+A new build that is refused the start (its data folder or the instance connection
+fails) ends with status 1 and without the window that explains it (#4254). So the
+rollback follows at once, and the start of the previous version shows the reason.
+
+A helper of a build before this change does not know status 75 and rolls back as
+for a crash, without the explanation.
+
+### A receipt that cannot be written (#4253)
+
+The new build repeats a failed write of `started` every two seconds for as long as
+it runs, also after the helper has given up; then it commits the update itself. A
+full disk does not have to wait for that: `payload.sig` of the stage, which nothing
+reads after arming, is renamed to `started`. That works without a free inode too: to
+check which AppImage runs, the new build creates no file. A failed sync of the folder
+is repeated like the write. Only the existence of `started` counts.
+A wrong identity, a replaced AppImage or a removed stage ends the attempts.
+
+A concurrent manual restore: the helper and the recovering launcher choose under
+the update lock and then start exactly that build, or the installed AppImage,
+which only a verified rename replaces. Proving the
+tree is part of the choice. An ordinary start takes no lock. It reads
+the incoming record first, and a commit writes in the opposite order, so it finds
+either the old or the new build, never a mix.
+
+An older launcher would not know the rule. Confirming a start therefore refreshes
+`okilum-launch` even while the old helper still holds the update lock, and arming
+an update refuses if the launcher cannot be refreshed. If an older launcher does
+start an unpacked build that is not the installed one, that build hands over to
+the build a start would choose. Both records have to agree on it, so two builds
+never hand over to each other.
 
 ## Hosted and native acceptance
 

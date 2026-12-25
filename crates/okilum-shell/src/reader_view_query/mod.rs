@@ -1,6 +1,7 @@
 //! Declarative query views presented through the Reader's Markdown typography,
 //! with explicit revision-bound task actions and T3 navigation controls.
 use super::*;
+use okilum_shell_kit::reading_density::ReadingDensity;
 pub(super) use okilum_shell_text::reader_view_query_eval::Navigation;
 use okilum_shell_text::reader_view_query_eval::{evaluate, Request};
 use okilum_shell_text::reader_view_query_refresh::{publish, show_next};
@@ -49,6 +50,32 @@ impl Reader {
             .map(|content| content.text.clone())
             .unwrap_or_else(|| self.pane.content.clone())
     }
+}
+
+/// Follows each scroll gesture, to know which note it began on. Must be the
+/// first child of the window: a scroll area takes the events it scrolls by, and
+/// what is drawn after it does not see them.
+pub(super) fn watch_scrolling(cx: &mut Context<Reader>) -> impl IntoElement {
+    let reader = cx.weak_entity();
+    canvas(
+        |_, _, _| (),
+        move |_, _, window, _| {
+            window.on_mouse_event(move |event: &ScrollEvent, phase, _, cx| {
+                if !phase.capture() {
+                    return;
+                }
+                let _ = reader.update(cx, |reader, cx| {
+                    let now = cx.background_executor().now();
+                    let pane = &mut reader.pane;
+                    let left_over = pane.navigation.scrolling.left_over(event, now);
+                    if left_over && pane.query_navigation.note_shown() {
+                        pane.query_navigation.excuse(&pane.content, cx);
+                    }
+                });
+            });
+        },
+    )
+    .absolute()
 }
 
 pub(super) fn render(
@@ -175,7 +202,8 @@ pub(super) fn render(
     let Some(content) = cached.content.clone() else {
         if home {
             // The note stands in for the moment; a landing waits for the page.
-            reader.pane.query_navigation.pending.set(true);
+            let navigation = &reader.pane.query_navigation;
+            navigation.stands_in(&reader.pane.content, cx);
             return None;
         }
         return Some(loading(reader, cx));
@@ -191,7 +219,13 @@ pub(super) fn render(
         window.focus(&focus, cx);
     }
     *reader.pane.query_navigation.active.borrow_mut() = Some(content.clone());
-    let mut style = reader_text_zoom::document_style(cx);
+    let style = reader_text_zoom::document_style(cx);
+    let mut style = if home {
+        // The note stands in for its page, so their blocks are equally high.
+        okilum_shell_text::markdown_style::with_reading_density(style, cx)
+    } else {
+        okilum_shell_text::markdown_style::with_density(style, ReadingDensity::Compact)
+    };
     style.heading_base_font_size = px(reader_ui_state::font_size(cx));
     style.top_padding = px(44.);
     style.bottom_padding = reader_toast::bottom_space(window, cx);

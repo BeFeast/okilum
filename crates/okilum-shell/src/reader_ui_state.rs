@@ -153,7 +153,7 @@ impl Reader {
             return;
         };
         if !self.single_file {
-            self.load_sidebar_state();
+            self.load_sidebar_state(cx);
             if let Some(tab) = saved
                 .workspace_view
                 .as_ref()
@@ -173,9 +173,7 @@ impl Reader {
         self.project_navigation.layout = saved.project_layout.clone();
         // Reject legacy asynchronous width publication after this newer restore.
         self.panel_widths_revision = self.panel_widths_revision.wrapping_add(1);
-        self.sidebar.collapsed = saved.collapsed.clone();
-        self.sidebar.properties_collapsed = saved.properties_collapsed;
-        self.sidebar.show_hidden = saved.show_hidden;
+        self.sidebar.restore_layout(&saved);
         self.recent_expanded = saved.recent_expanded;
         self.pane.properties_open = saved.properties_open;
         self.pane.show_hidden_properties = saved.hidden_properties;

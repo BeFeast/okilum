@@ -15,6 +15,11 @@ exits. The index is derived data — deleting it is always safe.
 `okilum-cored brain …` serves the separate `ai-brain/v1` transport (see the end
 of this document).
 
+An installed Okilum has these commands as `okilum cored …`
+([agents](agents.md#where-the-command-is)), except `brain` and this
+JSON-lines protocol: `okilum cored` always needs a command. The separate
+`okilum-cored` executable exists only in a source build.
+
 These are invocation details, not part of the frozen wire contract below. The
 spike named them `OKILUM_CORPUS`/`OKILUM_INDEX` and defaulted to a path inside
 the sandbox.
@@ -125,7 +130,7 @@ use the same reader functions. The view tools use the same functions as the
 | `propose_edit` | Stores a reviewable edit proposal without touching the note; checks `expected_revision` and returns `conflict` when stale (MCP-only; CLI `propose`, see [agents](agents.md)) |
 | `list_proposals` | Stored proposals for this vault, optionally filtered by `path` or `status` (MCP-only; CLI `proposals`) |
 | `proposal_status` | The full durable state of one proposal by `proposal_id` (MCP-only) |
-| `write_source` | Revision-checked direct write, only into folders selected in Settings → Agents; elsewhere `forbidden`, stale revisions `conflict` with a durable `conflict_id` (MCP-only; CLI `write`) |
+| `write_source` | Revision-checked direct write, only into folders selected in Settings → Agents and T3; elsewhere `forbidden`, stale revisions `conflict` with a durable `conflict_id` (MCP-only; CLI `write`) |
 
 Only `initialize`, `ping`, `tools/list`, `tools/call` and the
 `notifications/initialized` no-op are implemented. Other methods return

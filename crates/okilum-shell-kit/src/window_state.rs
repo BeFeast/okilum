@@ -53,6 +53,8 @@ struct Saved {
 struct State {
     path: PathBuf,
     saved: Saved,
+    /// The file exists but was not read (#4245): this session leaves it alone.
+    unread: bool,
     next: BTreeMap<String, usize>,
     pending: Option<gpui::Task<()>>,
     dirty: bool,
@@ -65,16 +67,25 @@ impl Global for State {}
 pub struct Prepared {
     path: PathBuf,
     saved: Saved,
+    unread: bool,
 }
 
 impl Prepared {
     pub fn load(directory: PathBuf) -> Self {
         let path = directory.join("window-frames.json");
-        let saved = std::fs::read(&path)
+        let read = std::fs::read(&path);
+        let unread = read
+            .as_ref()
+            .is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound);
+        let saved = read
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        Self { path, saved }
+        Self {
+            path,
+            saved,
+            unread,
+        }
     }
 }
 
@@ -82,6 +93,7 @@ pub fn install_prepared(prepared: Prepared, cx: &mut App) {
     cx.set_global(State {
         path: prepared.path,
         saved: prepared.saved,
+        unread: prepared.unread,
         next: BTreeMap::new(),
         pending: None,
         dirty: false,
@@ -344,7 +356,7 @@ fn flush(cx: &mut App) {
     let Some(state) = cx.try_global::<State>() else {
         return;
     };
-    if !state.dirty {
+    if !state.dirty || state.unread {
         return;
     }
     let state = cx.global_mut::<State>();
@@ -542,6 +554,35 @@ mod tests {
         assert_eq!(wrapped.size, source.size);
         assert_eq!(wrapped.origin, visible.origin);
         assert_eq!(cascade_bounds(visible, visible), visible);
+    }
+
+    /// #4245: frames that could not be read at the start are not replaced.
+    #[gpui::test]
+    fn unread_frames_are_not_overwritten(cx: &mut gpui::TestAppContext) {
+        for unread in [true, false] {
+            let fixture = tempfile::tempdir().unwrap();
+            let file = fixture.path().join("window-frames.json");
+            if unread {
+                std::fs::create_dir(&file).unwrap();
+            }
+            cx.update(|cx| install(fixture.path().to_owned(), cx));
+            if unread {
+                std::fs::remove_dir(&file).unwrap();
+            }
+            std::fs::write(&file, r#"{"frames":{}}"#).unwrap();
+            cx.update(|cx| {
+                let frame = serde_json::from_value(serde_json::json!({
+                    "x": 1.0, "y": 1.0, "width": 700.0, "height": 500.0,
+                    "display": null, "fullscreen": false, "maximized": false
+                }));
+                let state = cx.global_mut::<State>();
+                state.saved.frames.insert("a#0".into(), frame.unwrap());
+                state.dirty = true;
+                flush(cx);
+            });
+            let saved = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(saved == r#"{"frames":{}}"#, unread, "{saved}");
+        }
     }
 
     #[gpui::test]

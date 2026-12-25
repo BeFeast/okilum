@@ -10,12 +10,10 @@
 //! `tools/list`, `tools/call`, `ping`, and the `notifications/initialized`
 //! no-op. Everything else returns method-not-found rather than pretending.
 
-use std::{
-    io::{BufRead, Write},
-    path::Path,
-};
+use std::{io::BufRead, path::Path};
 
 use crate::agent_ops::{call_agent_op, AgentOpResult, SearchIndex};
+use crate::program;
 
 use okilum_core::Vault;
 use serde_json::{json, Value};
@@ -258,7 +256,7 @@ fn tools() -> Value {
         {
             "name": "write_source",
             "description": "Revision-checked direct source write into a folder explicitly selected by the \
-                            user in Okilum Settings -> Agents (default: none). Outside selected folders \
+                            user in Okilum Settings -> Agents and T3 (default: none). Outside selected folders \
                             returns `forbidden` with a hint to use `propose_edit`. Stale revisions always \
                             return `conflict` with a durable `conflict_id` and never overwrite.",
             "inputSchema": {
@@ -391,7 +389,7 @@ fn handle(
             "instructions": "Local stdio MCP access to a plain-Markdown vault: lossless reads, \
                              proposals (propose_edit/list_proposals/proposal_status), and \
                              revision-checked write_source into folders the user selected in \
-                             Settings -> Agents."
+                             Settings -> Agents and T3."
         }),
         "ping" => json!({}),
         "tools/list" => json!({"tools": tools()}),
@@ -412,16 +410,18 @@ fn handle(
 pub fn serve(vault: &Vault, index_dir: &Path, state_dir: Option<&Path>) -> anyhow::Result<()> {
     let mut search = SearchIndex::new(index_dir);
     let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
     for line in stdin.lock().lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
         if let Some(resp) = handle(vault, &mut search, state_dir, &line) {
-            writeln!(out, "{resp}")?;
-            out.flush()?;
+            let sent = program::write(format_args!("{resp}\n"));
+            if sent.is_err() {
+                // Nobody reads the answers any more, so the server ends.
+                program::unless_closed(sent)?;
+                return Ok(());
+            }
         }
     }
     Ok(())

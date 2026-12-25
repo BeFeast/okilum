@@ -123,7 +123,7 @@ fn finish(token: u64, cx: &mut App) {
     let state = cx.global_mut::<Coordinator>();
     state.pending = None;
     state.quit_issued = true;
-    cx.quit();
+    okilum_shell_platform::reader_instance::quit(cx);
 }
 
 pub(super) fn queue_cancel(token: u64, cx: &mut App) {

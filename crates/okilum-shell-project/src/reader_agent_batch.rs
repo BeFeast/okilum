@@ -2,39 +2,46 @@
 //! `okilum_t3::edit_batch`. The app crate only shows the outcome.
 use crate::prelude::*;
 use crate::reader_project_navigation::t3_picker::{picker_gateway, picker_origin};
-use anyhow::Context as _;
 use okilum_core::agent_edit_queue::BatchPacket;
-use okilum_t3::edit_batch::{self, BatchRecord};
+use okilum_t3::edit_batch::{self, BatchRecord, SendError};
 use okilum_t3::{Environment, NetworkAccess};
 
 /// Sends `packet` to a new session in the vault's T3 project. `Ok` carries
-/// T3's receipt; `Err` is the text to show, and nothing was confirmed.
+/// T3's receipt; `Err` says whether T3 may have the edits. `beside` lists the
+/// sessions the user chose to leave behind, from [`SendError::NeedsChoice`].
 pub fn send(
     vault: PathBuf,
     state: Option<PathBuf>,
     packet: BatchPacket,
+    beside: Vec<String>,
     cx: &App,
-) -> Task<Result<BatchRecord, String>> {
+) -> Task<Result<BatchRecord, SendError>> {
     let access = reader_features::access(reader_features::Feature::Agents, cx);
     cx.spawn(async move |cx| {
-        deliver(vault, state, packet, access, cx)
-            .await
-            .map_err(|error| edit_batch::explain(&error))
+        let Some(state) = state else {
+            return Err(anyhow::anyhow!("Okilum has no state folder to keep the batch in").into());
+        };
+        let (kept, batch) = (state.clone(), packet.clone());
+        match deliver(vault, state, packet, beside, access, cx).await {
+            Ok(sent) => sent,
+            Err(error) => Err(SendError::before_sending(&kept, &batch, &error)),
+        }
     })
 }
 
+/// The outer error is a failure on the way to the T3 project of the vault.
 async fn deliver(
     vault: PathBuf,
-    state: Option<PathBuf>,
+    state: PathBuf,
     packet: BatchPacket,
+    beside: Vec<String>,
     access: NetworkAccess,
     cx: &mut AsyncApp,
-) -> anyhow::Result<BatchRecord> {
+) -> anyhow::Result<Result<BatchRecord, SendError>> {
     anyhow::ensure!(
         access.allowed(),
         "Agents is off. Turn it on in Settings to send to T3"
     );
-    let state = state.context("Okilum has no state folder to keep the batch in")?;
     let (root, note, connections) = (vault.clone(), packet.path.clone(), state.clone());
     let (environment, bound) = cx
         .background_executor()
@@ -48,7 +55,10 @@ async fn deliver(
         .spawn(async move {
             let projects = gateway.list_projects()?;
             let project = edit_batch::vault_project(&projects, &vault, bound.as_deref())?;
-            edit_batch::dispatch(&state, &origin, &project.id, &packet, &*gateway)
+            let project = &project.id;
+            Ok(edit_batch::dispatch(
+                &state, &origin, project, &packet, &beside, &*gateway,
+            ))
         })
         .await
 }
@@ -123,7 +133,7 @@ mod tests {
         let gateway = fake(&vault);
         connect(&gateway, &state, cx);
         let sent = cx
-            .update(|cx| send(vault, Some(state), packet(), cx))
+            .update(|cx| send(vault, Some(state), packet(), vec![], cx))
             .await
             .unwrap();
         assert_eq!(sent.receipt.unwrap().message_id, "message-sent");
@@ -154,27 +164,58 @@ mod tests {
         let (_, bound) = connection(&vault, "n.md", &state).unwrap();
         assert_eq!(bound.as_deref(), Some("brain"));
         let error = cx
-            .update(|cx| send(vault, Some(state), packet(), cx))
+            .update(|cx| send(vault, Some(state), packet(), vec![], cx))
             .await
             .unwrap_err();
-        assert!(error.contains("no project for the vault"), "{error}");
+        assert!(
+            matches!(&error, SendError::NotSent(text) if text.contains("no project for the vault"))
+        );
         assert_eq!(*gateway.batch_sessions.lock().unwrap(), Some(Vec::new()));
         assert!(gateway.sends.lock().unwrap().is_empty());
     }
 
     #[gpui::test]
-    async fn a_refused_send_is_an_error_and_a_repeat_keeps_the_session(cx: &mut TestAppContext) {
+    async fn a_lost_reply_is_unconfirmed_and_a_repeat_keeps_the_session(cx: &mut TestAppContext) {
         let (_temp, vault, state) = vault();
         let mut gateway = fake(&vault);
         Arc::get_mut(&mut gateway).unwrap().fail_first = true;
         connect(&gateway, &state, cx);
         let packet = packet();
         let error = cx
-            .update(|cx| send(vault.clone(), Some(state.clone()), packet.clone(), cx))
+            .update(|cx| {
+                send(
+                    vault.clone(),
+                    Some(state.clone()),
+                    packet.clone(),
+                    vec![],
+                    cx,
+                )
+            })
             .await
             .unwrap_err();
-        assert!(error.contains("did not confirm"), "{error}");
-        cx.update(|cx| send(vault, Some(state), packet, cx))
+        let named = |error: &SendError| match error {
+            SendError::Unconfirmed { sessions, .. } => sessions[0].thread_id.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(named(&error), "mcp:fixture-batch");
+        assert!(error.to_string().contains("mcp:fixture-batch"), "{error}");
+        // T3 goes away before the repeat: the edits are still not «not sent».
+        cx.update(|cx| reader_features::set_enabled(reader_features::Feature::Agents, false, cx));
+        let error = cx
+            .update(|cx| {
+                send(
+                    vault.clone(),
+                    Some(state.clone()),
+                    packet.clone(),
+                    vec![],
+                    cx,
+                )
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(named(&error), "mcp:fixture-batch");
+        cx.update(|cx| reader_features::set_enabled(reader_features::Feature::Agents, true, cx));
+        cx.update(|cx| send(vault, Some(state), packet, vec![], cx))
             .await
             .unwrap();
         let sessions = gateway.batch_sessions.lock().unwrap();
@@ -186,15 +227,15 @@ mod tests {
         let (_temp, vault, state) = vault();
         cx.update(crate::test_init);
         let error = cx
-            .update(|cx| send(vault.clone(), Some(state.clone()), packet(), cx))
+            .update(|cx| send(vault.clone(), Some(state.clone()), packet(), vec![], cx))
             .await
             .unwrap_err();
-        assert!(error.contains("Settings"), "{error}");
+        assert!(error.to_string().contains("Settings"), "{error}");
         cx.update(|cx| reader_features::set_enabled(reader_features::Feature::Agents, false, cx));
         let error = cx
-            .update(|cx| send(vault, Some(state), packet(), cx))
+            .update(|cx| send(vault, Some(state), packet(), vec![], cx))
             .await
             .unwrap_err();
-        assert!(error.contains("Agents is off"), "{error}");
+        assert!(error.to_string().contains("Agents is off"), "{error}");
     }
 }

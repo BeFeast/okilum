@@ -82,16 +82,25 @@ and can be rebound here.
 ## Open in terminal
 
 **Open in terminal (#2837, #3134):** Option+Command+T on macOS, Alt+Super+T on
-Linux (next to Reveal, Option+Command+R) and Ctrl+Shift+A on Windows opens the
+Linux (next to Reveal, Option+Command+R) and Alt+C on Windows opens the
 system terminal in the folder of the open file, or of the sidebar item under the
 tree cursor; a folder opens itself. Windows does not get Win+Alt+T: the Xbox
 Game Bar shows or hides its recording timer on it and the key never reaches
-Okilum, and Ctrl+Shift+U is Reveal. The same item is in the sidebar row menu, the
+Okilum, Ctrl+Shift+U is Reveal and Ctrl+Shift+A is Open in default code editor
+(#4333). The same item is in the sidebar row menu, the
 file header's Open with menu, note Document actions and the palette
 (type «terminal»); menus show the live key. The action is
 `project_terminal::OpenInTerminal` in the Reader context and can be rebound
 here. It is unrelated to Open terminal (Ctrl+J / Cmd+J), which opens the active
 project's terminal (docs/project-terminal.md).
+
+## Agent: Queue edit
+
+**Queue edit (#3970, #4333):** Shift+Command+A on macOS and Alt+Q on Linux and
+Windows adds the selected text to the note's agent edit queue (docs/agents.md),
+in Read mode and in the editor. Ctrl+Shift+A is Open in default code editor
+there. The action is `reader_agent_edit_queue::QueueAgentEdit` and can be
+rebound here; the palette («Agent: Queue edit…») shows the live key.
 
 ## New scratch draft
 

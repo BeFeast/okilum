@@ -72,6 +72,25 @@ pub fn bind_keys(cx: &mut App) {
     crate::bind_keys(cx);
 }
 
+/// Every binder of the app, in startup order, then those a view installs when
+/// it first opens (#4333).
+pub fn install_every_binder(cx: &mut App) {
+    crate::bind_keys(cx);
+    crate::reader_open::install(cx);
+    crate::reader_settings::install(cx);
+    crate::reader_feedback::install(cx);
+    #[cfg(all(unix, feature = "brain"))]
+    {
+        crate::brain::bind_keys(cx);
+        crate::brain::app_quit::install_without_menus(cx);
+    }
+    #[cfg(not(all(unix, feature = "brain")))]
+    crate::reader_app_menu::install_without_menus(cx);
+    crate::reader_editor::fixture::bind_editor_keys(cx);
+    okilum_shell_kit::projects_picker::init(cx);
+    okilum_shell_kit::command_menu::bind_keys(cx);
+}
+
 pub fn set_test_session_directory(dir: PathBuf, cx: &mut App) {
     cx.set_global(reader_history::TestSessionDirectory(dir));
 }

@@ -95,8 +95,9 @@ steps:
     text: OK Player
     text_absent: [Create manager thread, No manager thread, ACKTOKEN]
   - id: open-ok-player
-    # The ПРОЕКТЫ row: «OK Player» also heads its items in «Нужно от меня».
-    click_word: {word: Player, region: [688, 530, 657, 60]}
+    # The ПРОЕКТЫ row: «OK Player» also heads its items in the cards above, the
+    # last of which ends with «Fix resume crash · … Pick the codec».
+    click_word: {word: Player, below: codec, region: [688, 38, 657, 710]}
     wait: 4
     region: [0, 38, 800, 700]
     text_order: [Bugs, Mac, Linux, Fix resume crash, Enter]

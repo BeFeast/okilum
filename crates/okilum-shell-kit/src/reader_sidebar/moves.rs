@@ -247,12 +247,12 @@ pub fn save_sidebar(
     root: &Path,
     extra: Vec<String>,
     sequence: u64,
-    latest: &std::sync::atomic::AtomicU64,
+    saves: &super::recovery::Saves,
 ) -> anyhow::Result<()> {
-    if latest.load(std::sync::atomic::Ordering::SeqCst) != sequence {
+    if !saves.is_latest(sequence) {
         return Ok(());
     }
-    let previous = State::load(path).path_identities;
+    let previous = State::read(path)?.unwrap_or_default().path_identities;
     let native = native_ids(root);
     state.path_identities = state
         .recent
@@ -272,7 +272,7 @@ pub fn save_sidebar(
             current.or_else(|| old.cloned()).map(|id| (rel, id))
         })
         .collect();
-    state.save_ordered(path, sequence, latest)
+    state.save_ordered(path, sequence, saves)
 }
 
 #[cfg(test)]

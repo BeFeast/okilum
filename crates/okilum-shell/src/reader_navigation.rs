@@ -17,6 +17,7 @@ pub(super) struct State {
     pub history_positions: Vec<Position>,
     pub history_ix: usize,
     pub history_nav: Option<usize>,
+    pub scrolling: okilum_shell_text::reader_view_query_eval::Scrolling,
     /// Latest reading place per canonical root/document, independent of the
     /// Back/Forward branch. Contents derives its active section from this viewport.
     pub places: HashMap<(PathBuf, String), Position>,

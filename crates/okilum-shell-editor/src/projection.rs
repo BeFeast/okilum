@@ -30,37 +30,6 @@ pub fn take_materialized_value_bytes() -> usize {
         + gpui_base::input::take_materialized_value_bytes()
 }
 
-pub fn clip_hit_offset(text: &str, offset: usize, bias: ConcealBias) -> Option<usize> {
-    use unicode_segmentation::UnicodeSegmentation as _;
-    if offset > text.len() {
-        return None;
-    }
-    if offset > 0
-        && text.as_bytes().get(offset - 1) == Some(&b'\r')
-        && text.as_bytes().get(offset) == Some(&b'\n')
-    {
-        return Some(offset - 1);
-    }
-    let mut previous = 0;
-    for boundary in text
-        .grapheme_indices(true)
-        .map(|(i, _)| i)
-        .chain(std::iter::once(text.len()))
-    {
-        if boundary == offset {
-            return Some(offset);
-        }
-        if boundary > offset {
-            return Some(match bias {
-                ConcealBias::Left => previous,
-                ConcealBias::Right => boundary,
-            });
-        }
-        previous = boundary;
-    }
-    Some(text.len())
-}
-
 /// Maximum canonical bytes admitted to native projected layout and anchoring.
 pub const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 
@@ -395,25 +364,6 @@ pub trait SourceProjection: Send + Sync {
     }
     fn display_edit(&self, _previous: u64) -> Option<EditDelta> {
         None
-    }
-    fn text_rope(&self) -> ropey::Rope {
-        self.display_rope()
-            .cloned()
-            .unwrap_or_else(|| ropey::Rope::from(self.text()))
-    }
-    fn clip_hit(&self, offset: usize, bias: ConcealBias) -> Option<usize> {
-        if let Some(rope) = self.display_rope() {
-            use gpui_base::input::RopeExt as _;
-            if offset > rope.len() {
-                return None;
-            }
-            let row = rope.offset_to_point(offset).row;
-            let start = rope.line_start_offset(row);
-            let end = (rope.line_end_offset(row) + 1).min(rope.len());
-            let line = rope.slice(start..end).to_string();
-            return clip_hit_offset(&line, offset - start, bias).map(|at| start + at);
-        }
-        clip_hit_offset(self.text(), offset, bias)
     }
     fn styles(&self) -> &[ProjectionStyle];
     /// Theme decorations of this composition; None draws none.

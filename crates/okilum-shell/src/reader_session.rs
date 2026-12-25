@@ -208,6 +208,7 @@ impl Reader {
                 network_poll_unavailable: false,
                 progress_revision: 0,
                 replaced_root: None,
+                failure: None,
             });
         }
         if let Some(load) = self.loading.as_mut().filter(|load| !load.active) {
