@@ -116,6 +116,20 @@ fn queued(
     })
 }
 
+/// Runs Agent: Queue edit. Whether it accepts the selection.
+fn asks_for_instruction(visual: &mut VisualTestContext) -> bool {
+    visual.simulate_keystrokes("secondary-shift-a");
+    visual.run_until_parked();
+    // The field takes the focus on the next frame.
+    visual.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.simulate_next_frame(cx);
+        window.draw(cx).clear(cx);
+    });
+    visual.run_until_parked();
+    visual.debug_bounds("agent-edit-queue-prompt").is_some()
+}
+
 fn nth(text: &str, nth: usize) -> usize {
     NOTE.match_indices(text).nth(nth).unwrap().0
 }
@@ -140,8 +154,7 @@ fn written_text_of_a_topic_page_is_queued_at_its_place(cx: &mut TestAppContext) 
     assert_eq!(queued(&reader, visual), Ok((nth("First", 0), text.into())));
     // The whole way, for the second repeat.
     drag(&reader, ("Twice here.", 1), ("Twice here.", 1), visual);
-    visual.simulate_keystrokes("secondary-shift-a");
-    visual.run_until_parked();
+    assert!(asks_for_instruction(visual));
     visual.simulate_input("Shorter");
     visual.simulate_keystrokes("enter");
     visual.run_until_parked();
@@ -182,10 +195,7 @@ fn generated_text_and_text_of_other_notes_are_refused(cx: &mut TestAppContext) {
     drag(&reader, ("See", 0), ("today", 0), visual);
     assert_eq!(queued(&reader, visual), Err(UNPLACED_SELECTION));
 
-    visual.simulate_keystrokes("secondary-shift-a");
-    visual.run_until_parked();
-    visual.simulate_keystrokes("enter");
-    visual.run_until_parked();
+    assert!(!asks_for_instruction(visual));
     reader.read_with(visual, |reader, _| {
         assert!(reader.agent_queue().items.is_empty());
     });
