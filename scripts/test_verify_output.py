@@ -17,6 +17,19 @@ spec.loader.exec_module(verify_mod)
 
 
 class VerifyOutputTests(unittest.TestCase):
+    def test_a_cli_step_may_change_only_its_folder_and_the_parents_made_for_it(self):
+        root = Path('/r')
+        allowed = root / 'state/okilum/registry'
+        new, made, kept = {}, {'/r/state', '/r/state/okilum'}, {
+            '/r/state', '/r/state/okilum', '/r/state/okilum/registry'}
+        for path, before, expected in [
+                ('state/okilum/registry/a.lock', kept, True),
+                ('state/okilum', new, True), ('state/okilum', made, True),
+                ('state', made, False), ('state/okilum', kept, False),
+                ('state/okilum/history.json', new, False), ('vault/Note.md', new, False)]:
+            with self.subTest(path=path, before=before):
+                self.assertIs(verify_mod.may_change(root / path, allowed, before), expected)
+
     def test_pool_memory_reservation_default_and_override(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = SimpleNamespace(scenario='reader-basic', output=Path(tmp),
@@ -30,6 +43,7 @@ class VerifyOutputTests(unittest.TestCase):
                     self.assertEqual(verify_mod.run_in_pool(args), 0)
                     cmd = run.call_args.args[0]
                     self.assertEqual(cmd[cmd.index('--mem') + 1], expected)
+                    self.assertEqual(cmd[cmd.index('--timeout-minutes') + 1], '75')
 
     def test_pool_verify_redirects_to_log_and_caps_stdout_at_4kib(self):
         with tempfile.TemporaryDirectory() as tmp:

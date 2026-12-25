@@ -1,6 +1,20 @@
 # Agent access without MCP
 
-Shell agents (Claude Code, Codex, Cursor CLI) can use a Okilum vault through **`okilum-cored`** subcommands. The same operations exist as MCP tools when the desktop app exposes MCP; the CLI does not require a running GUI.
+Shell agents (Claude Code, Codex, Cursor CLI) can use an Okilum vault through **`okilum cored`**, a subcommand of the installed app. It opens no window and works whether or not Okilum is running. `okilum cored mcp --vault <path>` serves the same operations as MCP tools over stdio, for a client you connect yourself.
+
+## Where the command is
+
+| Installation | Full command |
+|--------------|--------------|
+| Linux, AppImage | `~/.local/bin/okilum cored …` (created by the first ordinary start) |
+| Linux, Arch package | `/usr/bin/okilum cored …` |
+| macOS | `/Applications/Okilum.app/Contents/MacOS/okilum cored …`, or the same path under `~/Applications`. The first start also creates `~/.local/bin/okilum` |
+| Windows, PowerShell | `& "$env:LOCALAPPDATA\BeFeast.Okilum\current\cli\okilum.exe" cored …`. The installer adds this `cli` folder to the user's `PATH` |
+
+- On Windows `current\okilum.exe` is the window program: it prints nothing in a console. Use the one in `cli`.
+- On Linux the AppImage launcher runs before the command. While it is applying or recovering an update it can show its own notice and exit with 1 and a message on stderr; run the command again after the update.
+- An Okilum build from before this subcommand prints its own usage text and exits with 2.
+- A source build also has a separate executable, `okilum-cored`, with the same commands and the AI Brain service ([building](building.md)). No package contains it.
 
 ## Commands
 
@@ -17,9 +31,9 @@ Shell agents (Claude Code, Codex, Cursor CLI) can use a Okilum vault through **`
 | `write` | Revision-checked direct write (`write_source`) |
 | `skill install` | Install bundled `SKILL.md` for your agent environment |
 
-Global flags: `--vault`, `--index-dir`, `--state-dir`. **`--vault`** defaults to the configured active vault (Reader default, else most recent), or **`OKILUM_VAULT`**.
+Global flags: `--vault`, `--index-dir`, `--state-dir`. **`--vault`** defaults to **`OKILUM_VAULT`**, else the vault chosen in the app (Reader default, else most recent). The current folder is not used: pass `--vault .` when you work in the vault.
 
-Output is **JSON on stdout** (`{"ok": true, …}` or `{"ok": false, "error": …}`). Usage text goes to stderr (exit **2**).
+Output is **JSON on stdout** (`{"ok": true, …}` or `{"ok": false, "error": …}`). Usage text goes to stderr (exit **2**), as does the message for a vault folder that does not exist (exit **1**).
 
 ### Exit codes
 
@@ -50,7 +64,7 @@ Use `outline` to discover `address` values. Fragments follow wikilink rules: `No
 
 ## Skill file
 
-Run `okilum-cored skill install` to copy the repository skill to:
+Run `okilum cored skill install` to copy the repository skill to:
 
 - Cursor: `~/.cursor/skills/okilum/SKILL.md`
 - Codex / other: `~/.agents/skills/okilum/SKILL.md`

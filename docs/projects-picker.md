@@ -109,7 +109,7 @@ The picker appends one section per linked machine after the connected T3's
 Pinned, Brain and Code sections. Okilum uses its existing MCP sign-in for
 `t3_environment_links` and the environment-scoped `t3_project_list`. Project and
 thread IDs are scoped to their machine. A failed peer read leaves a muted
-section line with T3's reason.
+section line with T3's reason, next to the projects known before it.
 
 The installed T3 protocol streams the local directory and can relay individual
 linked conversations. It exposes linked catalogs through listing tools. Okilum

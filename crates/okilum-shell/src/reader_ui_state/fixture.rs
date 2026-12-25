@@ -55,6 +55,16 @@ impl ReaderView<'_> {
         let page = self.reader.pane.query_navigation.active.borrow();
         page.as_ref().map(|page| page.text.clone())
     }
+    /// The note as written, which stands in for a page that is not ready.
+    pub fn written_note(&self) -> gpui::Entity<gpui_component::text::TextViewState> {
+        self.reader.pane.content.clone()
+    }
+    pub fn note_stands_in(&self) -> bool {
+        self.reader.pane.query_navigation.note_shown()
+    }
+    pub fn reading_place(&self) -> reader_ui_state::Position {
+        self.reader.retained_document_position(self.cx)
+    }
     pub fn history_index(&self) -> usize {
         self.reader.pane.navigation.history_ix
     }
@@ -76,6 +86,21 @@ impl ReaderMut<'_, '_> {
     }
     pub fn record_ui_state(&mut self, active: bool) {
         self.reader.record_ui_state(active, self.cx)
+    }
+    pub fn find_in_note(&mut self, term: &str) {
+        let input = self.reader.pane.find_input.clone();
+        input.update(self.cx, |input, cx| input.set_value(term, self.window, cx));
+        self.reader.open_find(self.window, self.cx);
+    }
+    pub fn step_note_find(&mut self, delta: isize) {
+        self.reader.find_step(delta, self.cx);
+    }
+    pub fn close_note_find(&mut self) {
+        self.reader.close_find(self.window, self.cx);
+    }
+    pub fn refresh_note(&mut self) {
+        self.reader
+            .reconcile_document_source(None, self.window, self.cx);
     }
     pub fn app(&self) -> &App {
         self.cx

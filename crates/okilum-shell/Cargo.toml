@@ -41,6 +41,12 @@ name = "reader_incremental"
 path = "tests/reader_incremental.rs"
 required-features = ["reader-test-support"]
 
+# Runs the built `okilum` executable and links nothing of the shell (#4282),
+# so unlike a suite of `reader` it costs no second 1.2 GB binary.
+[[test]]
+name = "cored_command"
+path = "tests/cored_command.rs"
+
 [features]
 # Dedicated Linux development distribution; guarded by build.rs, never a release feature.
 linux-sprint = ["okilum-shell-platform/linux-sprint"]
@@ -90,6 +96,8 @@ tokio-util = { version = "0.7", features = ["io"] }
 futures-util = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 okilum-core = { workspace = true, default-features = false }
+# `okilum cored …` (#4282), without the AI Brain service.
+okilum-cored = { path = "../okilum-cored", default-features = false }
 okilum-t3 = { path = "../okilum-t3" }
 okilum-http = { path = "../okilum-http" }
 # Smart paste converters (#1611): HTML/RTF to Markdown, TSV, code fences, titles.
@@ -111,7 +119,6 @@ log = "0.4"
 arboard = { version = "=3.7.0", default-features = false, features = ["wayland-data-control"] }
 # Already locked through GPUI; process names only, no network discovery (#2093).
 sysinfo = { version = "=0.31.4", default-features = false, features = ["system"] }
-raw-window-handle = { version = "0.6", features = ["std"] }
 # Named in GPUI's Platform trait signatures, wrapped for #1121 and #1312; already locked through gpui.
 futures = "0.3"
 smallvec = "1"
@@ -195,8 +202,6 @@ mimalloc = { version = "=0.1.52", features = ["override"] }
 okilum-appimage = { path = "../okilum-appimage" }
 okilum-sync-controller = { path = "../okilum-sync-controller" }
 wayland-client = "=0.31.15"
-wayland-protocols = { version = "=0.32.13", features = ["client", "staging"] }
-ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "global_shortcuts"] }
 wayland-protocols-wlr = { version = "=0.3.12", features = ["client"] }
 # Smart paste on X11 reads CLIPBOARD targets GPUI 0.3.3 does not (#2006); already
 # locked through GPUI. `res` names the selection owner's process.

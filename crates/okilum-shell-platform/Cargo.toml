@@ -82,6 +82,11 @@ libc = "0.2"
 # draft_shortcut_*: the AppImage launcher path and its quoted command (#3473).
 okilum-appimage = { path = "../okilum-appimage" }
 shell-words = "1.1"
+# draft_shortcut: the GlobalShortcuts portal, the uninstall deadline and window activation.
+ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "global_shortcuts"] }
+futures-util = "0.3"
+tokio = { version = "1", features = ["rt", "time"] }
+wayland-protocols = { version = "=0.32.13", features = ["client", "staging"] }
 rustix = { version = "=1.1.6", features = ["event", "net", "pipe", "fs", "process"] }
 wayland-client = "=0.31.15"
 wayland-protocols-wlr = { version = "=0.3.12", features = ["client"] }
@@ -92,6 +97,8 @@ zbus = { version = "5.19", default-features = false, features = ["async-io"] }
 # t3_sign_in_cli writes the T3 token as a login-keychain item (Security.framework).
 core-foundation-sys = "0.8"
 libc = "0.2"
+# draft_shortcut: the agent and the hot key it shares with the app.
+okilum-draft-shortcut = { path = "../okilum-draft-shortcut" }
 objc2 = "=0.6.4"
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem", "NSAttributedString", "NSFont", "NSFontDescriptor", "NSParagraphStyle", "NSTextList"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSAttributedString", "NSData", "NSDictionary", "NSString", "NSFileManager", "NSURL", "NSError", "NSProcessInfo", "NSBundle", "NSRange", "NSValue", "NSGeometry", "objc2-core-foundation"] }

@@ -1,0 +1,111 @@
+# Seeds the main-scoped dependency caches that agent-checks `pre-merge-part`
+# restores. Runs on agent-checks-fast/** refs cannot read each other's caches,
+# only main's, and save none. Off the merge path; needs no secrets.
+name: pre-merge-cache
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  # A newer main push waits, then usually finds the entry this run saved.
+  group: pre-merge-cache
+  cancel-in-progress: false
+jobs:
+  seed:
+    if: github.ref == 'refs/heads/main'
+    name: seed (${{ matrix.part }})
+    # The same image, packages and commands as `pre-merge-part`: Cargo
+    # fingerprints depend on them. test_hosted_pre_merge.py compares the two.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [lint, release]
+    outputs:
+      saved: ${{ steps.save.outcome == 'success' && 'true' || '' }}
+    env:
+      OKILUM_SOURCE_COMMIT: ${{ github.sha }}
+      OKILUM_PRE_MERGE_PART: ${{ matrix.part }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Before the lookup: the key contains the installed versions.
+      - name: Install system libraries
+        timeout-minutes: 10
+        run: |
+          sudo bash scripts/ci/hosted-ubuntu-apt.sh \
+            $(cat scripts/ci/pre-merge-native-packages.txt)
+      - name: Identify the dependency set
+        id: key
+        run: |
+          digest=$(python3 scripts/ci/pre-merge-cache-key.py)
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+      # Always build from an empty target: a target grown from an older entry
+      # would keep that entry's superseded crates.
+      - name: Look for this dependency set
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          lookup-only: true
+          path: |
+            target/
+            vendor/
+          key: pre-merge-${{ matrix.part }}-v2-${{ runner.os }}-${{ steps.key.outputs.digest }}
+      - name: Reclaim unused hosted SDKs for Rust artifacts
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: bash scripts/ci/reclaim-hosted-disk.sh 14
+      - name: Build the part's own graph
+        if: steps.cache.outputs.cache-hit != 'true'
+        id: pool
+        run: python3 scripts/ci/hosted-pre-merge.py
+      # A failed phase stops the later ones and would leave an incomplete set
+      # under a key that is never written again.
+      - name: Require every phase, then drop this workspace's own crates
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          PART_RECEIPT: ${{ steps.pool.outputs[matrix.part] }}
+        run: |
+          python3 scripts/ci/hosted-pre-merge.py --require-pass
+          python3 scripts/ci/prune-workspace-artifacts.py
+          du -sm target vendor
+      - name: Save compiled dependencies
+        id: save
+        if: ${{ steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            target/
+            vendor/
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  # Two entries per part (~1.2 GB a pair) in the 10 GB repository quota: branches
+  # that do not have the newest dependency change yet still hit the previous one.
+  prune:
+    needs: seed
+    if: ${{ !cancelled() && needs.seed.outputs.saved == 'true' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Delete superseded pre-merge cache entries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          for prefix in pre-merge-lint-v2-Linux- pre-merge-release-v2-Linux-; do
+            keep=$(gh api "repos/$GH_REPO/actions/caches?key=$prefix&ref=refs/heads/main&sort=created_at&direction=desc&per_page=2" \
+              --jq '[.actions_caches[].id] | join(",")')
+            if [ -z "$keep" ]; then echo "No main entry for $prefix; nothing pruned"; continue; fi
+            gh api --paginate "repos/$GH_REPO/actions/caches?key=$prefix&ref=refs/heads/main&per_page=100" \
+              --jq ".actions_caches[] | select(.id | IN($keep) | not) | \"\\(.id) \\(.key)\"" |
+            while read -r id key; do
+              gh api -X DELETE "repos/$GH_REPO/actions/caches/$id" >/dev/null
+              echo "Deleted superseded $key"
+            done
+          done

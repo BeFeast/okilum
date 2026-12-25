@@ -51,6 +51,32 @@ impl Reader {
     }
 }
 
+/// Follows each scroll gesture, to know which note it began on. Must be the
+/// first child of the window: a scroll area takes the events it scrolls by, and
+/// what is drawn after it does not see them.
+pub(super) fn watch_scrolling(cx: &mut Context<Reader>) -> impl IntoElement {
+    let reader = cx.weak_entity();
+    canvas(
+        |_, _, _| (),
+        move |_, _, window, _| {
+            window.on_mouse_event(move |event: &ScrollEvent, phase, _, cx| {
+                if !phase.capture() {
+                    return;
+                }
+                let _ = reader.update(cx, |reader, cx| {
+                    let now = cx.background_executor().now();
+                    let pane = &mut reader.pane;
+                    let left_over = pane.navigation.scrolling.left_over(event, now);
+                    if left_over && pane.query_navigation.note_shown() {
+                        pane.query_navigation.excuse(&pane.content, cx);
+                    }
+                });
+            });
+        },
+    )
+    .absolute()
+}
+
 pub(super) fn render(
     reader: &Reader,
     source: Arc<str>,
@@ -175,7 +201,8 @@ pub(super) fn render(
     let Some(content) = cached.content.clone() else {
         if home {
             // The note stands in for the moment; a landing waits for the page.
-            reader.pane.query_navigation.pending.set(true);
+            let navigation = &reader.pane.query_navigation;
+            navigation.stands_in(&reader.pane.content, cx);
             return None;
         }
         return Some(loading(reader, cx));

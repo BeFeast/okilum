@@ -158,6 +158,8 @@ pub struct LivePreviewHost {
     focus: FocusHandle,
     scroll: ScrollHandle,
     scroll_caret_into_view: Rc<Cell<bool>>,
+    /// The scroll the last frame settled at after its rows were placed.
+    settling: Rc<Cell<Option<Pixels>>>,
     pending_top_line: Rc<Cell<Option<usize>>>,
     /// The first visible row of the last frame, held in place by the next
     /// frame of the same source revision (#4007).
@@ -177,7 +179,8 @@ pub struct LivePreviewHost {
     caret_visible: bool,
     caret_blink_epoch: usize,
     _caret_blink_task: gpui::Task<()>,
-    marked_range: Option<Range<usize>>,
+    /// The text an input method composes, and the document revision it is in.
+    marked: Option<(Range<usize>, u64)>,
     spelling_ranges: Vec<Range<usize>>,
     spelling_color: Hsla,
     font_family: Option<SharedString>,
@@ -223,6 +226,7 @@ impl LivePreviewHost {
             focus,
             scroll: ScrollHandle::new(),
             scroll_caret_into_view: Rc::new(Cell::new(false)),
+            settling: Rc::default(),
             pending_top_line: Rc::new(Cell::new(None)),
             view_anchor: Rc::new(Cell::new(None)),
             geometry: Geometries::default(),
@@ -238,7 +242,7 @@ impl LivePreviewHost {
             caret_visible: true,
             caret_blink_epoch: 0,
             _caret_blink_task: gpui::Task::ready(()),
-            marked_range: None,
+            marked: None,
             spelling_ranges: Vec::new(),
             spelling_color: hsla(0., 0.85, 0.5, 1.0),
             font_family: None,
@@ -708,11 +712,17 @@ impl LivePreviewHost {
         cx.notify();
     }
 
+    /// The composed text, unless something else changed the document since:
+    /// Undo, Redo or an edit from outside ends a composition, as in Source.
+    fn marked_range(&self, cx: &App) -> Option<Range<usize>> {
+        let (range, revision) = self.marked.as_ref()?;
+        (*revision == self.input.read(cx).document_revision()).then(|| range.clone())
+    }
+
     fn current_active(&self, cx: &App) -> ActiveSource {
         let (anchor, head) = self.selection_endpoints(cx);
         let composition = self
-            .marked_range
-            .as_ref()
+            .marked_range(cx)
             .map(|r| SourceByte(r.start)..SourceByte(r.end));
         ActiveSource {
             anchor: SourceByte(anchor),
@@ -740,6 +750,23 @@ impl LivePreviewHost {
             } else {
                 state.replace_text_grouped(range, replacement, group_typing, window, cx);
             }
+        });
+        self.scroll_caret_into_view.set(true);
+        cx.notify();
+    }
+
+    /// Text of an input method. What it writes until it commits is one undo
+    /// step: `continues` says that this composition wrote before.
+    fn compose(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        continues: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.input.update(cx, |state, cx| {
+            state.replace_composed_text(range, text, continues, window, cx);
         });
         self.scroll_caret_into_view.set(true);
         cx.notify();
@@ -1179,13 +1206,13 @@ impl EntityInputHandler for LivePreviewHost {
     }
 
     fn marked_text_range(&self, _: &mut Window, cx: &mut Context<Self>) -> Option<Range<usize>> {
-        let range = self.marked_range.as_ref()?;
+        let range = self.marked_range(cx)?;
         let rope = self.input.read(cx).text();
         Some(rope.offset_to_offset_utf16(range.start)..rope.offset_to_offset_utf16(range.end))
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.marked_range = None;
+        self.marked = None;
         cx.notify();
     }
 
@@ -1196,17 +1223,20 @@ impl EntityInputHandler for LivePreviewHost {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let marked = self.marked_range(cx);
+        self.marked = None;
+        let composing = marked.is_some();
         let range = match range_utf16 {
             Some(r) => {
                 let rope = self.input.read(cx).text();
                 rope.offset_utf16_to_offset(r.start)..rope.offset_utf16_to_offset(r.end)
             }
-            None => self
-                .marked_range
-                .take()
-                .unwrap_or_else(|| self.input.read(cx).selected_range()),
+            None => marked.unwrap_or_else(|| self.input.read(cx).selected_range()),
         };
-        self.marked_range = None;
+        if composing {
+            self.compose(range, new_text, true, window, cx);
+            return;
+        }
         let is_single_typing = new_text.chars().count() == 1;
         self.apply_edit(range, new_text, is_single_typing, window, cx);
     }
@@ -1219,24 +1249,20 @@ impl EntityInputHandler for LivePreviewHost {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let marked = self.marked_range(cx);
+        let continues = marked.is_some();
         let range = match range_utf16 {
             Some(r) => {
                 let rope = self.input.read(cx).text();
                 rope.offset_utf16_to_offset(r.start)..rope.offset_utf16_to_offset(r.end)
             }
-            None => self
-                .marked_range
-                .clone()
-                .unwrap_or_else(|| self.input.read(cx).selected_range()),
+            None => marked.unwrap_or_else(|| self.input.read(cx).selected_range()),
         };
         let mark_start = range.start;
-        self.apply_edit(range, new_text, false, window, cx);
+        self.compose(range, new_text, continues, window, cx);
         let mark_end = mark_start + new_text.len();
-        self.marked_range = if new_text.is_empty() {
-            None
-        } else {
-            Some(mark_start..mark_end)
-        };
+        let revision = self.input.read(cx).document_revision();
+        self.marked = (!new_text.is_empty()).then_some((mark_start..mark_end, revision));
         if let Some(sel) = new_selected_range_utf16 {
             let rope = self.input.read(cx).text().clone();
             let base = rope.offset_to_offset_utf16(mark_start);
@@ -1295,9 +1321,9 @@ struct Typewriter {
     hold: bool,
     /// The source revision and caret the last prepaint followed.
     last: Option<(SourceStamp, usize)>,
-    /// The caret's offset below the top of its row in the last prepaint, by
-    /// leaf key and caret index: the estimate for a caret inside a wrapped
-    /// paragraph before this frame's text is laid out.
+    /// The middle of the caret's line below the top of its row in the last
+    /// prepaint, by leaf key and caret index: the estimate for a caret inside a
+    /// wrapped paragraph before this frame's text is laid out.
     caret_dy: Option<(u64, usize, Pixels)>,
 }
 
@@ -1425,6 +1451,8 @@ struct HostCanvas {
     focus: FocusHandle,
     scroll: ScrollHandle,
     scroll_caret_into_view: Rc<Cell<bool>>,
+    /// The scroll the last frame settled at after its rows were placed.
+    settling: Rc<Cell<Option<Pixels>>>,
     pending_top_line: Rc<Cell<Option<usize>>>,
     view_anchor: Rc<Cell<Option<ViewAnchor>>>,
     anchor_row: Option<AnchorRow>,
@@ -1472,28 +1500,37 @@ impl HostCanvas {
             return (px(0.), None);
         };
         let row_top = window.layout_bounds(layout).top();
-        let dy = match (row.leaf, self.typewriter.borrow().caret_dy) {
-            (Some((key, index)), Some((dy_key, dy_index, dy)))
+        // Below the row's top: the middle of the caret's line. A line of code
+        // is lower than its row, so the row's own middle would never agree
+        // with the drawn caret.
+        let middle = match (row.leaf, self.typewriter.borrow().caret_dy) {
+            (Some((key, index)), Some((dy_key, dy_index, middle)))
                 if (key, index) == (dy_key, dy_index) =>
             {
-                dy
+                middle
             }
-            (Some((key, index)), _) => self.geometry.borrow().get(&key).map_or(px(0.), |leaf| {
-                leaf.position_for_caret(Caret {
-                    index,
-                    affinity: CaretAffinity::Downstream,
-                })
-                .y - leaf.bounds().top()
-            }),
-            (None, _) => px(0.),
+            (Some((key, index)), _) => {
+                self.geometry
+                    .borrow()
+                    .get(&key)
+                    .map_or(row.line_height / 2., |leaf| {
+                        leaf.position_for_caret(Caret {
+                            index,
+                            affinity: CaretAffinity::Downstream,
+                        })
+                        .y - leaf.bounds().top()
+                            + leaf.line_height() / 2.
+                    })
+            }
+            (None, _) => row.line_height / 2.,
         };
-        let delta = self.scroll.bounds().center().y - (row_top + dy + row.line_height / 2.);
+        let delta = self.scroll.bounds().center().y - (row_top + middle);
         (self.scroll_by(delta), Some(row_top))
     }
 
     /// Correct the estimate with the prepainted caret; a remaining error
     /// (a rewrap moved the caret inside its paragraph) is fixed next frame.
-    fn settle_typewriter(&self, row: &CaretRow, row_top: Pixels, window: &mut Window) {
+    fn settle_typewriter(&self, row: &CaretRow, row_top: Pixels) {
         let caret = match row.leaf {
             Some((key, index)) => {
                 let geom = self.geometry.borrow();
@@ -1506,14 +1543,13 @@ impl HostCanvas {
                         affinity: CaretAffinity::Downstream,
                     })
                     .y;
-                self.typewriter.borrow_mut().caret_dy = Some((key, index, top - row_top));
-                top + leaf.line_height() / 2.
+                let middle = top + leaf.line_height() / 2.;
+                self.typewriter.borrow_mut().caret_dy = Some((key, index, middle - row_top));
+                middle
             }
             None => row_top + row.line_height / 2.,
         };
-        if self.scroll_by(self.scroll.bounds().center().y - caret) != px(0.) {
-            window.refresh();
-        }
+        self.scroll_by(self.scroll.bounds().center().y - caret);
     }
 
     /// Hold the last frame's first visible row: scroll so its row starts
@@ -1655,15 +1691,13 @@ impl HostCanvas {
         *self.geometry.borrow_mut() = collected;
         let drawn_at = self.scroll.offset().y;
         if let (Some(row), Some(row_top)) = (&follow, row_top) {
-            self.settle_typewriter(row, row_top + extra, window);
+            self.settle_typewriter(row, row_top + extra);
         }
         if let Some((anchor, _)) = held {
             // Correct the estimate with the prepainted row: the byte may
             // start a row of a longer leaf this frame.
             if let Some(top) = self.drawn_top(anchor.source, cx) {
-                if self.scroll_by(anchor.top - top) != px(0.) {
-                    window.refresh();
-                }
+                self.scroll_by(anchor.top - top);
             }
         }
         if let Some(row) = &self.caret_row {
@@ -1695,11 +1729,6 @@ impl HostCanvas {
                 };
                 if (new_y - offset.y).abs() > px(0.5) {
                     self.scroll.set_offset(point(offset.x, new_y));
-                    // These rows were placed at the old offset. A refresh is
-                    // ignored while the window draws, so ask for the frame
-                    // that shows the jump once this one is done (#4250).
-                    let host = self.entity.entity_id();
-                    cx.defer(move |cx| cx.notify(host));
                 }
             }
         }
@@ -1726,7 +1755,6 @@ impl HostCanvas {
                             let new_y = (offset.y + delta_y).min(px(0.)).max(-max_y);
                             if (new_y - offset.y).abs() > px(0.5) {
                                 self.scroll.set_offset(point(offset.x, new_y));
-                                window.refresh();
                             }
                         }
                     }
@@ -1734,6 +1762,21 @@ impl HostCanvas {
             }
         }
         drop(geom);
+        let settled = self.scroll.offset().y;
+        let moved = (settled - drawn_at).abs() > px(0.5);
+        // A frame asked for this very place and still drawn beside it would ask
+        // without end.
+        let asked = self
+            .settling
+            .replace(moved.then_some(settled))
+            .is_some_and(|asked| (asked - settled).abs() <= px(1.));
+        if moved && !asked {
+            // The rows were placed before the scroll moved. A refresh is
+            // ignored while the window draws, so ask for the frame that shows
+            // the new place once this one is done (#4250, #4276).
+            let host = self.entity.entity_id();
+            cx.defer(move |cx| cx.notify(host));
+        }
         self.view_anchor.set(self.first_visible(drawn_at, cx));
         true
     }
@@ -2306,6 +2349,7 @@ impl Render for LivePreviewHost {
             focus: self.focus.clone(),
             scroll: self.scroll.clone(),
             scroll_caret_into_view: self.scroll_caret_into_view.clone(),
+            settling: self.settling.clone(),
             pending_top_line: self.pending_top_line.clone(),
             view_anchor: self.view_anchor.clone(),
             anchor_row: content.anchor_row,

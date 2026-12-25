@@ -30,7 +30,7 @@ mod build_info;
 mod change_history_build;
 mod desktop_app_menu;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-mod draft_shortcut;
+use okilum_shell_platform::draft_shortcut;
 #[cfg(target_os = "macos")]
 mod folder_service;
 #[cfg(test)]
@@ -471,6 +471,9 @@ struct Opts {
     open_path: Option<PathBuf>,
     /// Reopen an internally managed file without creating a missing note.
     existing_path_only: bool,
+    /// Retry repeats a load that failed or was cancelled; it is not a new
+    /// navigation (#4278).
+    retry: bool,
     /// Exact window set supplied by the updater, independent of launch defaults.
     restart_windows: Vec<reader_update_restart::Window>,
     /// Windows Restart now attempt this relaunch may report on (#3756).
@@ -793,6 +796,11 @@ struct Reader {
     view_query_generation: u64,
     workbench: Arc<okilum_core::workbench::Index>,
     workbench_ready: Option<Arc<okilum_core::workbench::Index>>,
+    /// `workbench_ready` was built from the accepted vault. False while a load
+    /// or refresh runs, and after one failed: the rows may be stale (#4107).
+    workbench_current: bool,
+    /// The root and kind of rows `now_rows_drawn` was last recorded for.
+    now_rows_traced: Option<(PathBuf, bool)>,
     workbench_pending: u64,
     workbench_clock_minute: u64,
     workbench_times: std::collections::BTreeMap<u64, String>,
@@ -805,7 +813,7 @@ struct Reader {
     inbox_scan: u64,
     inbox_opened: Option<reader_sidebar::inbox::Opened>,
     recent_expanded: bool,
-    sidebar_save_sequence: Arc<std::sync::atomic::AtomicU64>,
+    sidebar_saves: Arc<reader_sidebar::recovery::Saves>,
     /// Root whose first Inbox result arrived; the tree re-reveals once then.
     inbox_ready_root: Option<PathBuf>,
     /// Display titles of notes (#381), read from their first bytes. Shared
@@ -911,6 +919,7 @@ USAGE:
     okilum --new-draft
     okilum sync <COMMAND>   Pair computers without a window (Linux, macOS; see okilum sync --help)
     okilum probe vault|search <PATH> …  Check a vault or a search hit without a window (see okilum probe --help)
+    okilum cored <COMMAND>  Read notes and propose edits without a window, for agents (see okilum cored --help)
 
 OPTIONS:
     --managed-workspace       Open the saved Brain/workspace chooser explicitly.
@@ -953,9 +962,15 @@ fn set_startup_menus(cx: &mut App) {
 #[doc(hidden)]
 pub fn run() {
     // First of all: it changes the environment, which is only sound before any
-    // thread exists, and every child process must start without it (#4235).
+    // thread exists, and every child process must start without it (#4235). It
+    // opens no window, so `okilum cored` below is not held up by it.
     #[cfg(target_os = "linux")]
     let refused_update = updater::appimage::take_launch_notice();
+    // `okilum cored …` (#4282), the agent commands and MCP server, comes next:
+    // steps below can ask or refuse in a window, and nobody may be there.
+    if let Some(call) = okilum_cored::app_call() {
+        std::process::exit(call.run(linux_sprint::enabled(), linux_sprint::initialize));
+    }
     // The GPU pipeline warm-up helper (#3563): compile, report, exit.
     #[cfg(target_os = "linux")]
     if let Some(code) = gpu_warmup::child_entry() {
@@ -1706,7 +1721,20 @@ pub fn run() {
         }));
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if serves_sync {
-            draft_shortcut::install(opts.session_directory.clone(), cx);
+            draft_shortcut::install(
+                opts.session_directory.clone(),
+                |session_directory, token, cx| {
+                    reader_startup::open_new_draft(
+                        Opts {
+                            session_directory,
+                            draft_activation_token: token,
+                            ..Default::default()
+                        },
+                        cx,
+                    )
+                },
+                cx,
+            );
         }
         if opts.new_draft {
             reader_untitled::archive::install(&opts, cx);
