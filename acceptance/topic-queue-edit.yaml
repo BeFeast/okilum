@@ -1,0 +1,122 @@
+# #4265: Agent: Queue edit takes the text selected on a topic page in Read mode.
+# State: a topic note with the same paragraph twice, and lists that Okilum adds to
+# its page. Actions: run the command on an item of «All notes», on a word and on the
+# second of the two equal paragraphs, then send the batch to the mock.
+# Visible: the added item is refused with the reason; the other two are in Agent queue
+# with their exact text. The stored proposals name the second paragraph, not the first.
+vault: tests/fixtures/lifecycle-vault
+open: state/health/sleep/@index.md
+appearance: light
+preferences:
+  note_open_mode: read
+rig:
+  persistent_pointer: true
+region: [280, 42, 806, 720]
+ready_text: Sleep routine
+generate:
+  - path: state/health/sleep/@index.md
+    kind: text
+    text: |
+      # Sleep routine
+
+      Lanterns stay beside the window.
+
+      Repeat the harbor walk.
+
+      Between them is one quiet line.
+
+      Repeat the harbor walk.
+  - path: state/health/sleep/Orchard.md
+    kind: text
+    text: |
+      # Orchard evening
+env:
+  OKILUM_AGENT_EDIT_QUEUE_MOCK: '1'
+state_files:
+  - path: agent-edit-queue/mock-response.json
+    text: |
+      {"items": [
+        {"replacement": "near", "rationale": "word"},
+        {"replacement": "Walk again.", "rationale": "second paragraph"}
+      ]}
+steps:
+  - id: topic-page
+    wait_for_text: 60
+    text_order: [Sleep routine, Changed in 7 days, Lanterns, Repeat, Between, Repeat, All notes, Orchard evening]
+  # Not on the link itself: a click would open it.
+  - id: select-generated
+    drag: [330, 700, 480, 700]
+    wait: .5
+  - id: open-generated-palette
+    keys: [k]
+    mods: [ctrl]
+    wait: .8
+  - id: generated-palette
+    type: 'agent: queue edit'
+    type_delay_ms: 30
+    wait: 1
+    region: [365, 45, 640, 450]
+    text: Queue edit
+  # A picture of the toast, whatever it says; then its two lines.
+  - id: generated-toast
+    keys: [Return]
+    wait: .6
+  - id: generated-refused
+    gate: generated-refused
+    wait: 0
+    region: [970, 642, 372, 46]
+    text: [Okilum added to the page, only text of the note]
+  - id: select-word
+    wait: 4
+    click_word: {word: beside, count: 2}
+  - id: open-word-palette
+    keys: [k]
+    mods: [ctrl]
+    wait: .8
+  - id: word-palette
+    type: 'agent: queue edit'
+    type_delay_ms: 30
+    wait: 1
+    region: [365, 45, 640, 450]
+    text: Queue edit
+  - id: word-prompt
+    gate: word-queued
+    keys: [Return]
+    wait: 1
+    text_order: ['Agent: Queue edit', beside, Cancel]
+  - id: word-queued
+    gate: word-queued
+    type: Choose a shorter word
+    keys_after_type: [Return]
+    wait: 1
+    text_order: [Agent queue, batch, Choose a shorter word, beside, Sleep routine]
+  - id: select-second-repeat
+    click_word: {word: Repeat, below: Between, count: 3}
+  - id: open-repeat-palette
+    keys: [k]
+    mods: [ctrl]
+    wait: .8
+  - id: repeat-palette
+    type: 'agent: queue edit'
+    type_delay_ms: 30
+    wait: 1
+    region: [365, 45, 640, 450]
+    text: Queue edit
+  - id: repeat-prompt
+    gate: repeat-queued
+    keys: [Return]
+    wait: 1
+    text_order: ['Agent: Queue edit', Repeat the harbor walk, Cancel]
+  - id: repeat-queued
+    gate: repeat-queued
+    type: Rewrite the last line
+    keys_after_type: [Return]
+    wait: 1
+    text_order: [Agent queue, Choose a shorter word, beside, Rewrite the last line, Repeat the harbor walk, Sleep routine]
+  - id: send-batch
+    gate: repeat-queued
+    click: [962, 114]
+    wait: 1.5
+    proposal_edits:
+      - {path: state/health/sleep/@index.md, quote: beside, nth: 1, replacement: near}
+      - {path: state/health/sleep/@index.md, quote: Repeat the harbor walk., nth: 2, replacement: Walk again.}
