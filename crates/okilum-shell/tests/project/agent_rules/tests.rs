@@ -1,9 +1,15 @@
-use super::*;
 use ::core::prelude::v1::test;
+use gpui::{point, px, size, AppContext as _, Modifiers, ScrollEvent, TestAppContext};
+use okilum_core::Vault;
+use okilum_shell::project_fixture::{self as harness, ProjectReader};
+use okilum_shell_project::project::agent_rules::{discover, RulesView};
+use okilum_shell_project::project::{fixture, ProjectSection, ProjectSkillOpen};
+use std::path::PathBuf;
+use std::sync::Arc;
 
 #[gpui::test]
 fn rules_1590_mounted_layers_scroll_and_open_at_last_layer(cx: &mut TestAppContext) {
-    cx.update(crate::test_init);
+    cx.update(harness::test_init);
     let temp = fixture::canonical_tempdir();
     let vault = temp.path().join("vault");
     std::fs::create_dir_all(vault.join("ops")).unwrap();
@@ -25,33 +31,21 @@ fn rules_1590_mounted_layers_scroll_and_open_at_last_layer(cx: &mut TestAppConte
     assert_eq!(stack.layers.len(), 9);
     let last = stack.layers.len() - 1;
     let original = std::fs::read(vault.join(&stack.layers[last].path)).unwrap();
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(vault.clone()),
-                    note: Some("home.md".into()),
-                    index_dir: Some(temp.path().join("index")),
-                    session_directory: Some(temp.path().join("state")),
-                    panel_settings_override: Some(temp.path().join("panels.json")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let reader = reader.unwrap();
+    let (reader, visual) = ProjectReader::open(
+        vault.clone(),
+        "home.md",
+        temp.path().join("index"),
+        temp.path().join("state"),
+        Some(temp.path().join("panels.json")),
+        cx,
+    );
     visual.simulate_resize(size(px(1400.), px(950.)));
     visual.run_until_parked();
     let mut rules = None;
-    reader.update_in(visual, |reader, window, cx| {
+    let project = visual.update(|window, cx| {
         let rule_view = cx.new(|_| RulesView::new(stack));
         rules = Some(rule_view.clone());
-        let project = cx.new(|cx| {
+        cx.new(|cx| {
             let mut view = fixture::view(
                 temp.path().join("fixture"),
                 Arc::new(fixture::Fake::default()),
@@ -62,16 +56,9 @@ fn rules_1590_mounted_layers_scroll_and_open_at_last_layer(cx: &mut TestAppConte
             view.rules = Some(rule_view);
             view.section = ProjectSection::Rules;
             view
-        });
-        reader.project_navigation.active =
-            Some(okilum_t3::projects::Project::read(&vault).unwrap());
-        reader.project = Some(project);
-        reader.project_open = true;
-        reader.panels.close(reader_layout::Panel::Notes);
-        reader.panels.open(reader_layout::Panel::Backlinks);
-        reader.panel_widths.backlinks = 440.;
-        cx.notify();
+        })
     });
+    reader.mount_backlinks_project(&vault, project, 440., visual);
     visual.run_until_parked();
     let rules = rules.unwrap();
     let viewport = visual
@@ -142,47 +129,21 @@ fn rules_1590_mounted_layers_scroll_and_open_at_last_layer(cx: &mut TestAppConte
 async fn issue2970_claude_md_warning_opens_the_file(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     cx.update(|cx| {
-        crate::test_init(cx);
-        reader_features::enable_test_modules(cx);
+        harness::test_init(cx);
+        harness::enable_test_modules(cx);
     });
     let state = tempfile::tempdir().unwrap();
     let root = state.path().join("vault");
     std::fs::create_dir_all(root.join("p")).unwrap();
     std::fs::write(root.join("p/AGENTS.md"), "# Project rules\n").unwrap();
-    let mut entities = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let reader = cx.new(|cx| {
-            let mut reader = Reader::new(
-                Opts {
-                    defer_loading: true,
-                    session_directory: Some(state.path().join("state")),
-                    panel_settings_override: Some(state.path().join("panels.json")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            );
-            reader.vault_root = root.clone();
-            reader
-        });
-        let project = cx.new(|cx| {
-            let mut view = ProjectView::empty(Some(state.path().join("state")), window, cx);
-            view.area = Some(root.join("p"));
-            crate::project::bind_reader_resources(
-                &mut view,
-                &reader,
-                root.clone(),
-                reader.read(cx).vault.clone(),
-                reader.read(cx).source_publication_epoch,
-                cx,
-            );
-            view.select_section(ProjectSection::Rules, cx);
-            view
-        });
-        entities = Some(project.clone());
-        Root::new(project, window, cx)
+    let mut vault = Vault::from_note_paths(vec![]);
+    vault.root = root.clone();
+    let (_reader, project, visual) =
+        ProjectReader::mount_skills(state.path(), root.clone(), Arc::new(vault), cx);
+    project.update(visual, |view, cx| {
+        view.select_section(ProjectSection::Rules, cx)
     });
-    let project = entities.unwrap();
+    visual.run_until_parked();
     visual.simulate_resize(size(px(1200.), px(900.)));
     visual
         .condition(&project, |view, cx| {

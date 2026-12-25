@@ -1,3 +1,15 @@
+use ::core::prelude::v1::test;
+use gpui::{div, AppContext as _, Context, IntoElement, Render, TestAppContext, Window};
+#[cfg(target_os = "linux")]
+use gpui::{ParentElement as _, Styled as _};
+use gpui_component::Root;
+use okilum_shell::project_fixture::test_init;
+#[cfg(target_os = "linux")]
+use okilum_shell::reader_editor_fixture::{logged, record_closes_with_drawn_controls};
+use okilum_shell_platform::diagnostic_trace::{
+    window_close_requested, LaunchTrace, PlatformLogger, Trace, LOG_FILE, PLATFORM_TRACE,
+};
+
 struct CloseSurface;
 impl Render for CloseSurface {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -7,7 +19,7 @@ impl Render for CloseSurface {
 
 #[gpui::test]
 fn json2787_close_requests_and_actual_window_removal_are_recorded(cx: &mut TestAppContext) {
-    cx.update(crate::test_init);
+    cx.update(test_init);
     let state = tempfile::tempdir().unwrap();
     let trace = Trace::new(Some(state.path().to_owned()), None);
     cx.update(|cx| {
@@ -51,7 +63,7 @@ fn issue2805_unhandled_drawn_close_button_is_unattributed(cx: &mut TestAppContex
                 .child(gpui_component::TitleBar::new().child("Unhandled"))
         }
     }
-    cx.update(crate::test_init);
+    cx.update(test_init);
     let state = tempfile::tempdir().unwrap();
     cx.update(|cx| record_closes_with_drawn_controls(state.path(), cx));
     let (_, visual) =
@@ -148,6 +160,3 @@ fn issue3333_panic_and_quit_flush_async_events_before_the_sync_line() {
     let panic_at = text.find("\"phase\":\"panic\"").expect("panic");
     assert!(queued < quit && quit < panic_at);
 }
-
-use super::*;
-use ::core::prelude::v1::test;

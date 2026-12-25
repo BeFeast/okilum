@@ -253,6 +253,26 @@ impl ProjectReader {
             .read_with(visual, |view, _| view.pane.current_rel.clone())
     }
 
+    pub fn note_source(&self, visual: &VisualTestContext) -> String {
+        self.entity
+            .read_with(visual, |view, _| view.pane.note_source.to_string())
+    }
+
+    /// Makes `manager` the active Manager of `project` with its file links bound.
+    #[cfg(native_manager)]
+    pub fn connect_manager_links(
+        &self,
+        project: okilum_t3::projects::Project,
+        manager: Entity<ProjectView>,
+        visual: &mut VisualTestContext,
+    ) {
+        self.entity.update_in(visual, |reader, window, cx| {
+            reader.project_navigation.active = Some(project);
+            reader.project = Some(manager.clone());
+            reader.connect_manager_links(&manager, window, cx);
+        });
+    }
+
     pub fn content_entity_id(&self, visual: &VisualTestContext) -> EntityId {
         self.entity
             .read_with(visual, |view, _| view.pane.content.entity_id())

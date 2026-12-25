@@ -1,5 +1,8 @@
-use super::*;
 use ::core::prelude::v1::test;
+use gpui::{Modifiers, TestAppContext, VisualTestContext};
+use gpui_component::WindowExt;
+use okilum_shell::project_fixture::{self as harness, ProjectReader};
+use okilum_shell_platform::reader_confirm::{confirm, Body};
 
 fn body() -> Body {
     Body {
@@ -13,38 +16,26 @@ fn body() -> Body {
 fn escape_and_cancel_answer_false_and_confirm_answers_true(cx: &mut TestAppContext) {
     cx.update(|cx| {
         cx.set_reduce_motion(true);
-        crate::test_init(cx);
-        super::super::bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("vault");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("Start.md"), "# Start\n").unwrap();
     let root = root.canonicalize().unwrap();
-    let mut entity = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let reader = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("Start.md".into()),
-                    index_dir: Some(temp.path().join("index")),
-                    session_directory: Some(temp.path().join("state")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        entity = Some(reader.clone());
-        Root::new(reader, window, cx)
-    });
-    let reader = entity.unwrap();
+    let (_reader, visual) = ProjectReader::open(
+        root.clone(),
+        "Start.md",
+        temp.path().join("index"),
+        temp.path().join("state"),
+        None,
+        cx,
+    );
     visual.run_until_parked();
     let ask = |visual: &mut VisualTestContext| {
-        let answer = reader.update_in(visual, |_, window, cx| {
-            confirm(window, cx, "Revert this link move?", body(), "Revert")
-        });
+        let answer = visual
+            .update(|window, cx| confirm(window, cx, "Revert this link move?", body(), "Revert"));
         visual.run_until_parked();
         visual.update(|window, cx| window.draw(cx).clear(cx));
         answer

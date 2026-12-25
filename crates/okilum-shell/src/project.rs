@@ -4,13 +4,12 @@
 use super::*;
 pub(crate) use okilum_shell_project::project::*;
 
-pub(crate) mod agent_rules;
 #[cfg(native_manager)]
 pub(crate) mod links;
 #[cfg(all(target_os = "linux", any(test, feature = "project-ui-harness")))]
 pub(crate) mod performance;
 
-#[cfg(any(test, feature = "reader-test-support"))]
+#[cfg(all(feature = "reader-test-support", not(test)))]
 pub(crate) fn bind_reader_resources(
     view: &mut ProjectView,
     reader: &Entity<Reader>,

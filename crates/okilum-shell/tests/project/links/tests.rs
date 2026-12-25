@@ -1,9 +1,13 @@
-use super::*;
 use ::core::prelude::v1::test;
+use gpui::{AppContext as _, TestAppContext};
+use okilum_shell::project_fixture::{self as harness, ProjectReader};
+use okilum_shell_project::project::feed::content;
+use okilum_shell_project::project::links::local_file;
+use okilum_shell_project::project::ProjectView;
 
 #[gpui::test]
 fn chat_file_links_open_the_confirmed_project_note_in_the_real_reader(cx: &mut TestAppContext) {
-    cx.update(crate::test_init);
+    cx.update(harness::test_init);
     let temp = tempfile::tempdir().unwrap();
     let vault = temp.path().join("vault");
     let area = vault.join("Project");
@@ -23,59 +27,40 @@ fn chat_file_links_open_the_confirmed_project_note_in_the_real_reader(cx: &mut T
         manager: okilum_t3::projects::Manager::NotStarted,
         appearance: Default::default(),
     };
-    let mut entity = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let reader = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(vault.clone()),
-                    open_path: Some(vault.join("start.md")),
-                    index_dir: Some(temp.path().join("index")),
-                    session_directory: Some(temp.path().join("state")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        entity = Some(reader.clone());
-        Root::new(reader, window, cx)
-    });
+    let (reader, visual) = ProjectReader::open(
+        vault.clone(),
+        "start.md",
+        temp.path().join("index"),
+        temp.path().join("state"),
+        None,
+        cx,
+    );
     visual.run_until_parked();
-    let reader = entity.unwrap();
-    let manager = reader.update_in(visual, |reader, window, cx| {
-        let manager = cx.new(|cx| {
+    let manager = visual.update(|window, cx| {
+        cx.new(|cx| {
             let mut view = ProjectView::empty(Some(temp.path().join("state")), window, cx);
             view.area = Some(area.clone());
             view.active = true;
             view
-        });
-        reader.project_navigation.active = Some(project);
-        reader.project = Some(manager.clone());
-        reader.connect_manager_links(&manager, window, cx);
-        manager
+        })
     });
+    reader.connect_manager_links(project, manager.clone(), visual);
     manager.update_in(visual, |manager, window, cx| {
         manager.open_chat_link(
-            super::super::feed::content::resolve_link("Target.md#Destination", Some(&area)),
+            content::resolve_link("Target.md#Destination", Some(&area)),
             window,
             cx,
         );
     });
     visual.run_until_parked();
-    reader.read_with(visual, |reader, _| {
-        assert_eq!(
-            reader.pane.current_rel, "Project/Target.md",
-            "file action must use the confirmed area, not start.md's directory"
-        );
-        assert!(reader.pane.note_source.contains("From chat."));
-    });
+    assert_eq!(
+        reader.current_rel(visual),
+        "Project/Target.md",
+        "file action must use the confirmed area, not start.md's directory"
+    );
+    assert!(reader.note_source(visual).contains("From chat."));
     manager.update_in(visual, |manager, window, cx| {
-        manager.open_chat_link(
-            super::super::feed::content::resolve_link("Missing.md", Some(&area)),
-            window,
-            cx,
-        );
+        manager.open_chat_link(content::resolve_link("Missing.md", Some(&area)), window, cx);
     });
     visual.run_until_parked();
     manager.read_with(visual, |manager, _| {
@@ -86,9 +71,7 @@ fn chat_file_links_open_the_confirmed_project_note_in_the_real_reader(cx: &mut T
             .unwrap()
             .contains("missing"))
     });
-    reader.read_with(visual, |reader, _| {
-        assert_eq!(reader.pane.current_rel, "Project/Target.md")
-    });
+    assert_eq!(reader.current_rel(visual), "Project/Target.md");
 }
 
 #[test]
