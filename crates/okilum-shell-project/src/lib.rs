@@ -12,6 +12,8 @@
 mod diagnostic_io;
 
 pub mod hooks;
+#[cfg(test)]
+mod native_overlay_frame_tests;
 pub mod project;
 pub mod project_terminal;
 #[cfg(any(unix, windows))]
@@ -19,7 +21,6 @@ pub mod reader_agent_batch;
 #[cfg(any(unix, windows))]
 pub mod reader_agent_proposals;
 pub mod reader_manager_links;
-pub mod reader_manager_occlusion;
 pub mod reader_manager_start;
 pub mod reader_project_create;
 pub mod reader_project_navigation;
