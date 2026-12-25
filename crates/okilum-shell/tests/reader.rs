@@ -386,6 +386,7 @@ mod reader_settings_sync {
 }
 
 mod reader_shortcuts {
+    mod collisions;
     mod tests;
 }
 

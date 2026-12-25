@@ -1063,8 +1063,11 @@ impl Reader {
                 ),
                 PaletteItem::CopyForAgent
                 | PaletteItem::CopyLinkToBlock
-                | PaletteItem::ShareNote
-                | PaletteItem::AgentQueueEdit => None,
+                | PaletteItem::ShareNote => None,
+                PaletteItem::AgentQueueEdit => Some(
+                    reader_shortcuts::all_shortcuts(&reader_agent_edit_queue::QueueAgentEdit, cx)
+                        .into_any_element(),
+                ),
                 PaletteItem::PasteFromJira => Some(
                     reader_shortcuts::all_shortcuts(&note_paste::PasteFromJira, cx)
                         .into_any_element(),

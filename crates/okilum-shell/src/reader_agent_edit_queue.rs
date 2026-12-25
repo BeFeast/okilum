@@ -19,7 +19,15 @@ gpui::actions!(
     [QueueAgentEdit, ToggleAgentQueuePanel, SendAgentEditBatch]
 );
 
-pub const QUEUE_AGENT_EDIT_KEY: &str = "secondary-shift-a";
+/// Shift+Cmd+A on macOS. Not Ctrl+Shift+A elsewhere: that is Open in default
+/// editor (#4333), and no other Ctrl+Shift letter is free on Windows. Q for
+/// queue; Alt+Q is bound neither in Okilum nor in the toolkit, and plain
+/// Alt+letter is neither AltGr nor the Windows language switch.
+pub const QUEUE_AGENT_EDIT_KEY: &str = if cfg!(target_os = "macos") {
+    "cmd-shift-a"
+} else {
+    "alt-q"
+};
 
 #[derive(Default)]
 pub(super) struct Prompt {

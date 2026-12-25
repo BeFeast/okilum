@@ -38,7 +38,8 @@ gpui::actions!(
 );
 struct KeysInstalled;
 impl Global for KeysInstalled {}
-fn init(cx: &mut App) {
+/// Bind the picker's keys, once.
+pub fn init(cx: &mut App) {
     if cx.has_global::<KeysInstalled>() {
         return;
     }

@@ -32,6 +32,13 @@ pub fn test_init(cx: &mut App) {
     cx.set_global(crate::reader_window_state::UnitTestDefaults);
 }
 
+/// The keys an editor binds when it first opens.
+pub fn bind_editor_keys(cx: &mut App) {
+    super::code_comforts::ensure_keys(cx);
+    super::tables::ensure_keys(cx);
+    super::spelling::ensure_keys(cx);
+}
+
 pub fn bind_keys(cx: &mut App) {
     crate::bind_keys(cx);
 }
