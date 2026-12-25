@@ -311,7 +311,7 @@ impl Reader {
             inbox_scan: 0,
             inbox_opened: None,
             recent_expanded: false,
-            sidebar_save_sequence: Arc::default(),
+            sidebar_saves: Arc::default(),
             inbox_ready_root: None,
             backlink_titles: Arc::default(),
             // docs/design/reader.md: from R2 the sidebar starts open where it
@@ -343,6 +343,10 @@ impl Reader {
             }
         })
         .detach();
+        this._subs
+            .push(cx.on_app_quit(|this, cx| this.finish_sidebar(cx)));
+        this._subs
+            .push(cx.on_release(|this, cx| this.finish_sidebar(cx).detach()));
         let weak = cx.weak_entity();
         this._subs
             .push(

@@ -808,7 +808,7 @@ struct Reader {
     inbox_scan: u64,
     inbox_opened: Option<reader_sidebar::inbox::Opened>,
     recent_expanded: bool,
-    sidebar_save_sequence: Arc<std::sync::atomic::AtomicU64>,
+    sidebar_saves: Arc<reader_sidebar::recovery::Saves>,
     /// Root whose first Inbox result arrived; the tree re-reveals once then.
     inbox_ready_root: Option<PathBuf>,
     /// Display titles of notes (#381), read from their first bytes. Shared
