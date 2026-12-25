@@ -528,7 +528,9 @@ jobs:
         if: ${{ !startsWith(github.ref, 'refs/heads/agent-checks-benchmark/') }}
         run: python3 scripts/ci/at-vault-regression-control.py
       # #2988: no workflow called this, so its source moved unnoticed (#4357).
+      # Bounded: this job already uses up to 82 of its 100 minutes.
       - name: Verify sidebar keyboard controls
+        timeout-minutes: 15
         if: ${{ !cancelled() && steps.build.outcome == 'success' && !startsWith(github.ref, 'refs/heads/agent-checks-benchmark/') }}
         run: python3 scripts/ci/sidebar-keyboard-check.py
       - name: Warm complete okilum-core suite offline
