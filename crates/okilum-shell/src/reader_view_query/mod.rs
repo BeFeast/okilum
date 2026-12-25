@@ -1,6 +1,7 @@
 //! Declarative query views presented through the Reader's Markdown typography,
 //! with explicit revision-bound task actions and T3 navigation controls.
 use super::*;
+use okilum_shell_kit::reading_density::ReadingDensity;
 pub(super) use okilum_shell_text::reader_view_query_eval::Navigation;
 use okilum_shell_text::reader_view_query_eval::{evaluate, Request};
 use okilum_shell_text::reader_view_query_refresh::{publish, show_next};
@@ -218,11 +219,13 @@ pub(super) fn render(
         window.focus(&focus, cx);
     }
     *reader.pane.query_navigation.active.borrow_mut() = Some(content.clone());
-    let mut style = reader_text_zoom::document_style(cx);
-    if home {
+    let style = reader_text_zoom::document_style(cx);
+    let mut style = if home {
         // The note stands in for its page, so their blocks are equally high.
-        style = okilum_shell_text::markdown_style::with_reading_density(style, cx);
-    }
+        okilum_shell_text::markdown_style::with_reading_density(style, cx)
+    } else {
+        okilum_shell_text::markdown_style::with_density(style, ReadingDensity::Compact)
+    };
     style.heading_base_font_size = px(reader_ui_state::font_size(cx));
     style.top_padding = px(44.);
     style.bottom_padding = reader_toast::bottom_space(window, cx);
