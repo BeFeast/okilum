@@ -156,6 +156,16 @@ the quitting process starts Okilum again as its very last act, with
   more was queued before the quit, the rest is dropped and its number is logged.
   A very long executable path, `--index-dir` or environment is not counted: if
   the start fails for it, the requests are lost and their number is logged.
+- A second start that finds the lock held, but whose request is not taken because
+  Okilum has quit meanwhile, takes the lock itself and opens the request (#4342).
+  "OK" is sent for every request that was taken, before the lock is released, so a
+  request without an "OK" is still the sender's and nothing opens twice. The first
+  start of an update never takes over, and nobody takes over from an Okilum that
+  closes for an update: it removes its endpoint file first.
+- A start that is turned away at once asks for about a second. If Okilum holds the
+  connection but does not answer, the start gives up after 10 s in all. Its window
+  then says that Okilum does not answer, or that it is closing or restarting, and
+  that nothing was opened. An owner that wakes up later drops such a request.
 - If another launch takes the lock first, the new process hands its requests to
   it. With `--no-history` it drops them instead: that owner may record them.
 

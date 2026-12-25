@@ -5,11 +5,11 @@ use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[path = "reader_instance/quit.rs"]
 mod quit;
-pub use quit::{parse_reopen, quit, quit_cancelled, stay_closed, Queue};
+pub use quit::{parse_reopen, quit, quit_cancelled, session_ended, stay_closed, Queue};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Endpoint {
@@ -125,12 +125,24 @@ pub struct Ownership {
     index_dir: Option<PathBuf>,
     /// Set once a quit has begun: what its restart can still carry.
     room: Room,
+    directory: PathBuf,
     _lock: std::fs::File,
 }
 
 impl Ownership {
     fn room(&self) -> MutexGuard<'_, Option<usize>> {
         self.room.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Closing for an update: a start that waits for the lock must leave it to
+    /// the new version. Removal works on a full disk too.
+    fn withdraw(&self) {
+        match std::fs::remove_file(self.directory.join(DESCRIPTOR)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                diagnostic_error!("Cannot withdraw the Reader endpoint: {error}");
+            }
+            _ => {}
+        }
     }
 }
 
@@ -140,6 +152,9 @@ impl Drop for Ownership {
             drop(running);
             let _ = retry.join();
         }
+        // A request that was just taken is answered before the lock is free, or
+        // its sender would open it as well. Nothing is taken after that.
+        *self.room() = Some(0);
         // Closing the file is not enough while a child that was just forked
         // still has a copy of it.
         let _ = self._lock.unlock();
@@ -213,11 +228,9 @@ pub fn connect_reopening(
         &intent.index_dir,
         &std::env::current_dir().unwrap_or_default(),
     );
-    // An ordinary launch asks the owner once. Reopened requests were answered
-    // "OK" before, so they outlive an owner that quits while it takes them.
-    let mut tries = if reopen.is_empty() { 1 } else { 3 };
     if matches!(ownership, Err(std::fs::TryLockError::WouldBlock)) {
-        if reopen.is_empty() {
+        let ordinary = reopen.is_empty();
+        if ordinary {
             reopen.push(intent.request(&directory)?);
         } else if okilum_shell_kit::reader_history::recording_disabled() {
             // That owner may record what this process must not (#3208).
@@ -225,16 +238,14 @@ pub fn connect_reopening(
             diagnostic_error!("Another Okilum started first: {lost} requests not reopened");
             return Ok(Instance::Forwarded);
         }
-    }
-    while matches!(ownership, Err(std::fs::TryLockError::WouldBlock)) {
-        let Err(error) = forward_all(&directory, &mut reopen) else {
+        if hand_over(&directory, &lock, &mut reopen)? == HandedOver::All {
             return Ok(Instance::Forwarded);
-        };
-        tries -= 1;
-        if tries == 0 {
-            return Err(error);
         }
-        ownership = lock.try_lock();
+        ownership = Ok(());
+        if ordinary {
+            // The app opens what it was started with itself, not from the queue.
+            reopen.clear();
+        }
     }
     match ownership {
         Ok(()) => {
@@ -258,6 +269,7 @@ pub fn connect_reopening(
             }
             let room = Room::default();
             let (admitted, profile) = (room.clone(), directory.clone());
+            let own_directory = directory.clone();
             std::thread::Builder::new()
                 .name("reader-open-intents".into())
                 .spawn(move || {
@@ -284,8 +296,12 @@ pub fn connect_reopening(
                         let draft = request.new_draft;
                         // If the first acknowledgement was lost, retrying this
                         // request must not allocate a second scratch draft.
+                        // Held until the answer is out (`Ownership::drop`).
+                        let mut room = admitted.lock().unwrap_or_else(PoisonError::into_inner);
                         if !draft.is_some_and(|id| delivered_drafts.contains(&id)) {
-                            let mut room = admitted.lock().unwrap_or_else(PoisonError::into_inner);
+                            if hung_up(&stream) {
+                                continue;
+                            }
                             if let Some(free) = room.as_mut() {
                                 let Some(left) = free.checked_sub(quit::cost(&request)) else {
                                     continue;
@@ -302,6 +318,8 @@ pub fn connect_reopening(
                                 delivered_drafts.push_back(id);
                             }
                         }
+                        #[cfg(test)]
+                        handover_tests::before_answer();
                         let _ = stream.write_all(b"OK\n");
                     }
                 })?;
@@ -309,6 +327,7 @@ pub fn connect_reopening(
                 retry: None,
                 index_dir,
                 room,
+                directory: own_directory,
                 _lock: lock,
             };
             if unpublished {
@@ -319,6 +338,9 @@ pub fn connect_reopening(
                         while ended.recv_timeout(ENDPOINT_RETRY)
                             == Err(mpsc::RecvTimeoutError::Timeout)
                         {
+                            if quit::closing_for_update() {
+                                break;
+                            }
                             if publish(&directory, &descriptor).is_ok() {
                                 okilum_shell_kit::storage_failure::saved(ENDPOINT);
                                 break;
@@ -358,49 +380,165 @@ impl LaunchIntent {
     }
 }
 
-/// Removes each request that the owner has acknowledged.
-fn forward_all(directory: &Path, requests: &mut Vec<Request>) -> anyhow::Result<()> {
-    while let Some(request) = requests.first_mut() {
-        forward(directory, request)?;
-        requests.remove(0);
-    }
-    Ok(())
+/// Why a start could neither hand its request over nor become the owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotHandedOver {
+    /// Something holds the connection and does not answer.
+    Silent,
+    /// Nobody took the request, and the lock was not to be had.
+    Closing,
 }
 
-fn forward(directory: &Path, request: &mut Request) -> anyhow::Result<()> {
-    // The owner may still be writing its endpoint immediately after
-    // winning the lock. Retry only that handoff; never start a duplicate.
-    let mut last = anyhow::anyhow!("The existing Reader is not responding");
-    for _ in 0..20 {
-        let result = (|| -> anyhow::Result<()> {
-            let endpoint: Endpoint =
-                serde_json::from_slice(&std::fs::read(directory.join(DESCRIPTOR))?)?;
-            #[cfg(windows)]
-            unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(endpoint.pid);
-            }
-            let mut stream = TcpStream::connect_timeout(
-                &std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, endpoint.port)),
-                Duration::from_millis(250),
-            )?;
-            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-            stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-            request.nonce = endpoint.nonce;
-            serde_json::to_writer(&mut stream, request)?;
-            stream.write_all(b"\n")?;
-            let mut ack = [0; 3];
-            stream.read_exact(&mut ack)?;
-            anyhow::ensure!(&ack == b"OK\n", "Reader rejected the open request");
-            Ok(())
-        })();
-        match result {
-            Ok(()) => return Ok(()),
-            Err(error) => last = error,
-        }
-        std::thread::sleep(Duration::from_millis(50));
+impl std::fmt::Display for NotHandedOver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Silent => "The running Reader does not answer",
+            Self::Closing => "Cannot contact the already running Reader",
+        })
     }
-    Err(last.context("Cannot contact the already running Reader"))
 }
+
+impl NotHandedOver {
+    /// For the window that explains why nothing was opened.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Silent => {
+                "Okilum is already running but does not answer, so this start opened nothing. \
+                 Switch to its window, or wait until it responds, then try again."
+            }
+            Self::Closing => {
+                "Okilum is just starting, closing or restarting, so this start opened nothing. \
+                 Wait a moment, then try again."
+            }
+        }
+    }
+}
+
+/// All that a start waits for an owner that holds the connection but does not
+/// answer. A healthy one answers at once, on a thread that only another silent
+/// connection can hold up, for 2 s. Longer than this, people take a start that
+/// shows nothing for a failed one and click again.
+const SILENCE: Duration = Duration::from_secs(10);
+/// How often a start asks when it is turned away at once, about a second in all.
+const TRIES: usize = 20;
+
+#[derive(PartialEq)]
+enum HandedOver {
+    All,
+    /// This process has the lock now, and the requests that are left are its own.
+    OwnerGone,
+}
+
+/// Hand `requests` to the owner, or become the owner once it has gone (#4342).
+/// Each request that was acknowledged is removed; the others were not taken.
+fn hand_over(
+    directory: &Path,
+    lock: &std::fs::File,
+    requests: &mut Vec<Request>,
+) -> anyhow::Result<HandedOver> {
+    // The update helper must see that its first start did not get the lock
+    // (#4252), so that one never takes over.
+    #[cfg(target_os = "linux")]
+    let may_own = !okilum_appimage::is_update_start();
+    #[cfg(not(target_os = "linux"))]
+    let may_own = true;
+    let (mut tries, mut deadline) = (TRIES, Instant::now() + SILENCE);
+    while let Some(request) = requests.first_mut() {
+        let error = match forward(directory, request, deadline) {
+            Answer::Taken => {
+                requests.remove(0);
+                (tries, deadline) = (TRIES, Instant::now() + SILENCE);
+                continue;
+            }
+            Answer::Silent(error) => return Err(error.context(NotHandedOver::Silent)),
+            Answer::NotTaken(error) => error,
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        // An owner that closes for an update withdraws its endpoint before it
+        // releases the lock: the new version must find that free.
+        let closed_for_update = || !directory.join(DESCRIPTOR).exists();
+        if may_own && !closed_for_update() {
+            match lock.try_lock() {
+                Ok(()) if !closed_for_update() => return Ok(HandedOver::OwnerGone),
+                Ok(()) => lock.unlock()?,
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+            }
+        }
+        tries -= 1;
+        if tries == 0 {
+            return Err(error.context(NotHandedOver::Closing));
+        }
+    }
+    Ok(HandedOver::All)
+}
+
+enum Answer {
+    Taken,
+    /// The owner says "OK" to every request it takes before it can end, so a
+    /// connection that ends without one means that it did not take this.
+    NotTaken(anyhow::Error),
+    Silent(anyhow::Error),
+}
+
+/// Ask once, on one connection: were it given up and tried again, the owner
+/// could still find the first request there and take both.
+fn forward(directory: &Path, request: &mut Request, deadline: Instant) -> Answer {
+    let connected = (|| -> anyhow::Result<TcpStream> {
+        let endpoint: Endpoint =
+            serde_json::from_slice(&std::fs::read(directory.join(DESCRIPTOR))?)?;
+        #[cfg(windows)]
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(endpoint.pid);
+        }
+        request.nonce = endpoint.nonce;
+        Ok(TcpStream::connect_timeout(
+            &std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, endpoint.port)),
+            Duration::from_millis(250),
+        )?)
+    })();
+    let mut stream = match connected {
+        Ok(stream) => stream,
+        Err(error) => return Answer::NotTaken(error),
+    };
+    let mut ack = [0; 3];
+    let answered = (|| -> std::io::Result<()> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let left = left.max(Duration::from_millis(1));
+        stream.set_read_timeout(Some(left))?;
+        stream.set_write_timeout(Some(left))?;
+        let mut line = serde_json::to_vec(request)?;
+        line.push(b'\n');
+        stream.write_all(&line)?;
+        stream.read_exact(&mut ack)
+    })();
+    match answered {
+        Ok(()) if &ack == b"OK\n" => Answer::Taken,
+        Ok(()) => Answer::NotTaken(anyhow::anyhow!("Reader rejected the open request")),
+        Err(error) => match error.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+                Answer::Silent(error.into())
+            }
+            _ => Answer::NotTaken(error.into()),
+        },
+    }
+}
+
+/// The sender gave up while its request waited here, and has told its user so.
+fn hung_up(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let gone = match stream.peek(&mut [0]) {
+        Ok(read) => read == 0,
+        Err(error) => error.kind() != std::io::ErrorKind::WouldBlock,
+    };
+    gone || stream.set_nonblocking(false).is_err()
+}
+
+#[cfg(test)]
+#[path = "reader_instance/handover_tests.rs"]
+mod handover_tests;
 
 #[cfg(test)]
 #[path = "reader_instance/quit_tests.rs"]

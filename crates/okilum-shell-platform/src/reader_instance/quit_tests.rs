@@ -281,8 +281,12 @@ fn reopen_child() {
     };
     let queue = Queue::new(lock, requests);
     queue.quit_with(vec![request]);
-    if std::env::var_os("OKILUM_REOPEN_ARMED").is_some() {
-        stay_closed();
+    if let Some(end) = std::env::var_os("OKILUM_REOPEN_ARMED") {
+        if end == "update" {
+            stay_closed();
+        } else {
+            session_ended();
+        }
         queue.restart();
         return;
     }
@@ -380,8 +384,10 @@ fn an_inherited_draft_is_not_created_twice() {
     else {
         panic!("primary expected");
     };
-    forward(&state, &mut draft(id)).unwrap();
-    forward(&state, &mut draft(uuid::Uuid::new_v4())).unwrap();
+    for id in [id, uuid::Uuid::new_v4()] {
+        let answer = forward(&state, &mut draft(id), Instant::now() + SILENCE);
+        assert!(matches!(answer, Answer::Taken));
+    }
     let drafts: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok()).collect();
     assert_eq!(drafts.len(), 2, "one of each id");
     assert_eq!(drafts[0].new_draft, Some(id));
@@ -447,7 +453,7 @@ fn a_reopened_request_follows_the_rules_of_a_launch() {
 #[test]
 fn an_armed_update_or_session_end_lets_the_process_end() {
     use std::os::unix::fs::PermissionsExt as _;
-    for armed in [false, true] {
+    for end in ["", "update", "session"] {
         let fixture = tempfile::tempdir().unwrap();
         let image = fixture.path().join("Okilum.AppImage");
         let script = "#!/bin/sh\n: > \"$OKILUM_REOPEN_TEST/started\"\n";
@@ -459,12 +465,15 @@ fn an_armed_update_or_session_end_lets_the_process_end() {
             .env("OKILUM_REOPEN_TEST", fixture.path())
             .env("HOME", fixture.path())
             .env("APPIMAGE", &image);
-        if armed {
-            child.env("OKILUM_REOPEN_ARMED", "1");
+        if !end.is_empty() {
+            child.env("OKILUM_REOPEN_ARMED", end);
         }
         assert!(child.status().unwrap().success());
         let started = fixture.path().join("started").exists();
-        assert_eq!(started, !armed, "control: without the helper it starts");
+        assert_eq!(started, end.is_empty(), "control: without either it starts");
+        // A start that waits for the lock may take it, but not from an update.
+        let endpoint = fixture.path().join("state").join(DESCRIPTOR);
+        assert_eq!(endpoint.exists(), end != "update", "{end}");
     }
 }
 

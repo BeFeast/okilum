@@ -359,6 +359,45 @@ fn the_first_start_of_an_update_reports_that_it_handed_over() {
     }
 }
 
+/// The owner quits after the lock check (#4342). An ordinary start becomes the
+/// owner. The first start of an update must not: it ends with its status 1.
+#[cfg(target_os = "linux")]
+#[test]
+fn only_an_ordinary_start_takes_over_from_an_owner_that_quit() {
+    use std::io::BufRead as _;
+    for update in [true, false] {
+        let home = tempfile::tempdir().unwrap();
+        let state = home.path().join("state/okilum");
+        std::fs::create_dir_all(&state).unwrap();
+        let lock = std::fs::File::create(state.join("reader-instance.lock")).unwrap();
+        lock.lock().unwrap();
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let endpoint = serde_json::json!({ "port": port, "pid": 1, "nonce": "quitting" });
+        let descriptor = state.join("reader-instance.json");
+        std::fs::write(&descriptor, endpoint.to_string()).unwrap();
+        let mut child = okilum(home.path(), update)
+            .env_remove("GPUI_HEADLESS")
+            .env_remove("OKILUM_STATE_DIR")
+            .env("PATH", "/nonexistent")
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        std::io::BufReader::new(&mut stream)
+            .read_line(&mut String::new())
+            .unwrap();
+        drop(listener);
+        lock.unlock().unwrap();
+        drop(stream);
+        // Without a display both end with 1; only an owner has its endpoint.
+        assert_eq!(child.wait().unwrap().code(), Some(1), "update {update}");
+        let now: Endpoint = serde_json::from_slice(&std::fs::read(&descriptor).unwrap()).unwrap();
+        let owner = if update { 1 } else { child.id() };
+        assert_eq!(now.pid, owner, "update {update}");
+    }
+}
+
 /// The arguments of a quitting Okilum reach the queue of the next one (#4255).
 #[test]
 fn reopen_arguments_reach_the_queue_of_the_started_process() {

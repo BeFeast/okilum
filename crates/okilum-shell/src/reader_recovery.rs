@@ -28,7 +28,7 @@ impl TerminationSignals {
             let registration = unsafe {
                 signal_hook_registry::register(signal.as_raw(), move || {
                     requested.store(true, std::sync::atomic::Ordering::SeqCst);
-                    okilum_shell_platform::reader_instance::stay_closed();
+                    okilum_shell_platform::reader_instance::session_ended();
                 })?
             };
             signals.registrations.push(registration);

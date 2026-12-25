@@ -145,6 +145,9 @@ fn show_unsaved_notice(message: &'static str, outage: Option<Outage>, cx: &mut A
 }
 
 fn refusal(error: &anyhow::Error) -> &'static str {
+    if let Some(reason) = error.downcast_ref::<crate::reader_instance::NotHandedOver>() {
+        return reason.message();
+    }
     match storage_failure::reason(error) {
         Some(Reason::Full) => {
             "The disk is full. Okilum could not prepare its data folder, so it did not open. \
