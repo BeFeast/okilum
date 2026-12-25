@@ -560,7 +560,10 @@ impl Install {
         self.reset();
         let stage = self.arm();
         fs::remove_file(self.dir.path().join("armed")).ok();
-        let lock = crate::update_lock(&self.image).unwrap();
+        // Another test's fork can hold the lock for a moment after its release.
+        let lock = acquire_lock_wait(&self.image, Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
         let log = File::create(stage.join("apply.log")).unwrap();
         let mut command = crate::helper_command(crate::apply_script());
         command
