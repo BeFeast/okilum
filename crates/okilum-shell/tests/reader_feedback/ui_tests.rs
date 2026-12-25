@@ -308,16 +308,21 @@ fn png() -> Vec<u8> {
     bytes.into_inner()
 }
 
-fn reveal_form_control(visual: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> {
+pub(super) fn reveal_form_control(
+    visual: &mut VisualTestContext,
+    selector: &'static str,
+) -> Bounds<Pixels> {
     let form = visual.debug_bounds("feedback-form").unwrap();
     for _ in 0..4 {
         let bounds = visual.debug_bounds(selector).unwrap();
         if bounds.top() >= form.top() && bounds.bottom() <= form.bottom() {
             break;
         }
+        let above = bounds.top() < form.top();
+        let step = if above { 300. } else { -300. };
         visual.simulate_event(ScrollEvent {
             position: point(form.center().x, form.top() + px(4.)),
-            delta: ScrollDelta::Pixels(point(px(0.), px(-300.))),
+            delta: ScrollDelta::Pixels(point(px(0.), px(step))),
             touch_phase: TouchPhase::Moved,
             modifiers: Modifiers::default(),
             source: Default::default(),

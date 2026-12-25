@@ -49,8 +49,8 @@ pub fn write_modes(directory: &Path, windows: &[Window], modes: &[bool]) -> anyh
 
 /// The vault roots to reopen, in order; empty when none were recorded or the
 /// file cannot be read, so startup falls back to the last vault.
-#[cfg(test)]
-pub(crate) fn load(directory: &Path) -> Vec<PathBuf> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn load(directory: &Path) -> Vec<PathBuf> {
     load_windows(directory)
         .into_iter()
         .map(|(root, _)| root)
@@ -59,7 +59,7 @@ pub(crate) fn load(directory: &Path) -> Vec<PathBuf> {
 
 /// The windows to reopen, each with the note it showed. A note that is not
 /// a plain relative path is dropped, and the window opens as its vault would.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn load_windows(directory: &Path) -> Vec<Window> {
     load_session_windows(directory)
         .into_iter()

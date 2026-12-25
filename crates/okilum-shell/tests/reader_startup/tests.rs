@@ -1171,7 +1171,11 @@ fn issue4240_a_failed_first_read_does_not_lose_the_saved_windows(cx: &mut TestAp
     std::fs::rename(&list, &kept).unwrap();
     std::fs::create_dir(&list).unwrap();
     issue4240_start(&state, cx);
-    assert_eq!(issue4240_shown(cx), [two.clone()], "only the last vault");
+    assert_eq!(
+        issue4240_shown(cx),
+        std::slice::from_ref(&two),
+        "only the last vault"
+    );
     let notices = issue4240_notices(cx);
     assert!(list.is_dir());
 
@@ -1524,7 +1528,11 @@ fn issue4240_first_opening(ending: Issue4240Opening, cx: &mut TestAppContext) {
     std::fs::remove_file(&list).unwrap();
     std::fs::create_dir(&list).unwrap();
     issue4240_start(&state, cx);
-    assert_eq!(issue4240_shown(cx), [two.clone()], "control: the fallback");
+    assert_eq!(
+        issue4240_shown(cx),
+        std::slice::from_ref(&two),
+        "control: the fallback"
+    );
     let request = |note: &str, hold, cx: &mut TestAppContext| {
         let opts = open::Opts {
             vault: Some(one.clone()),
@@ -1619,6 +1627,180 @@ fn issue4240_a_request_after_a_cancelled_load_takes_no_entry(cx: &mut TestAppCon
 #[gpui::test]
 fn issue4240_a_request_after_a_failed_load_takes_no_entry(cx: &mut TestAppContext) {
     issue4240_first_opening(Issue4240Opening::LoadFails, cx);
+}
+
+/// #4278: the list cannot be read and the first load of a saved window fails or
+/// is cancelled. Retry repeats that opening, so its success takes the entry,
+/// whether the list is recovered before or after it.
+///
+/// `outside` is asked for in that vault while the Retry is held back. The window
+/// moves on to it, so the saved window stays, unless it is the same note.
+fn issue4278_retry(
+    cancelled: bool,
+    recovered_first: bool,
+    outside: Option<&str>,
+    cx: &mut TestAppContext,
+) {
+    use okilum_shell::reader_open_fixture as open;
+    let fixture = tempfile::tempdir().unwrap();
+    let base = fixture.path().canonicalize().unwrap();
+    let (state, [one, two, _]) = issue4240_session(&base);
+    std::fs::write(one.join("other.md"), "# Other\n").unwrap();
+    let (list, kept) = (state.join("open-windows.json"), state.join("kept.json"));
+    let away = base.join("away");
+    std::fs::rename(&list, &kept).unwrap();
+    std::fs::create_dir(&list).unwrap();
+    issue4240_start(&state, cx);
+    assert_eq!(issue4240_shown(cx), [two.as_path()], "control: fallback");
+    let (release, hold) = async_channel::bounded(1);
+    cx.update(|cx| {
+        let opts = open::Opts {
+            vault: Some(one.clone()),
+            note: Some("note.md".into()),
+            session_directory: Some(state.clone()),
+            cache_base_override: Some(state.join("cache")),
+            validation_hold: Some(hold),
+            ..Default::default()
+        };
+        open::open_window(opts, cx).unwrap();
+    });
+    issue4240_settle(cx);
+    let ready = |cx: &mut TestAppContext| {
+        let readers = cx.update(|cx| harness::reader_snapshots(cx));
+        let reader = readers.into_iter().find(|r| r.vault_root == one).unwrap();
+        reader.document_ready
+    };
+    if cancelled {
+        cx.update(|cx| harness::cancel_loading(&one, cx));
+        // The cancelled worker ends, so that the next one gets the next pass.
+        release.try_send(()).unwrap();
+    } else {
+        std::fs::rename(&one, &away).unwrap();
+        release.try_send(()).unwrap();
+        issue4240_settle(cx);
+        std::fs::rename(&away, &one).unwrap();
+    }
+    issue4240_settle(cx);
+    assert!(!ready(cx), "control: the first load ended without a note");
+    let recover = |cx: &mut TestAppContext| {
+        std::fs::remove_dir(&list).unwrap();
+        std::fs::rename(&kept, &list).unwrap();
+        cx.update(harness::record_open_windows);
+        issue4240_settle(cx);
+    };
+    if recovered_first {
+        recover(cx);
+    }
+    cx.update(|cx| harness::retry_loading(&one, cx));
+    issue4240_settle(cx);
+    assert!(!ready(cx), "control: the Retry is held back");
+    if let Some(note) = outside {
+        cx.update(|cx| {
+            open::open_vault_note_reusing_window(one.clone(), Some(note.into()), cx);
+        });
+        issue4240_settle(cx);
+        assert_eq!(cx.windows().len(), 2, "control: the same window is reused");
+    }
+    release.try_send(()).unwrap();
+    issue4240_settle(cx);
+    assert!(ready(cx), "control: Retry shows the note");
+    if !recovered_first {
+        recover(cx);
+    }
+    cx.update(harness::quit_open_windows);
+    cx.update(|cx| {
+        for window in cx.windows() {
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+        }
+    });
+    issue4240_settle(cx);
+    issue4240_start(&state, cx);
+    let shown = |cx: &mut TestAppContext| {
+        let readers = cx.update(|cx| harness::reader_snapshots(cx));
+        let of_one = readers.into_iter().filter(|r| r.vault_root == one);
+        let mut notes: Vec<_> = of_one.map(|r| r.current_rel).collect();
+        notes.sort();
+        notes
+    };
+    let mut expected = vec!["note.md"];
+    expected.extend(outside.filter(|note| *note != "note.md"));
+    assert_eq!(shown(cx), expected, "the next start");
+}
+
+#[gpui::test]
+fn issue4278_retry_takes_its_entry_from_a_recovered_list(cx: &mut TestAppContext) {
+    issue4278_retry(false, true, None, cx);
+}
+
+#[gpui::test]
+fn issue4278_retry_takes_its_entry_when_the_list_is_recovered_later(cx: &mut TestAppContext) {
+    issue4278_retry(false, false, None, cx);
+}
+
+#[gpui::test]
+fn issue4278_retry_after_cancel_takes_its_entry(cx: &mut TestAppContext) {
+    issue4278_retry(true, true, None, cx);
+}
+
+/// Another note asked for from outside while the Retry prepares: both windows
+/// are there at the next start.
+#[gpui::test]
+fn issue4278_a_request_during_retry_keeps_the_entry_of_a_recovered_list(cx: &mut TestAppContext) {
+    issue4278_retry(false, true, Some("other.md"), cx);
+}
+
+#[gpui::test]
+fn issue4278_a_request_during_retry_keeps_the_entry_of_a_list_recovered_later(
+    cx: &mut TestAppContext,
+) {
+    issue4278_retry(false, false, Some("other.md"), cx);
+}
+
+/// Control: the same note asked for again is still that opening.
+#[gpui::test]
+fn issue4278_the_same_note_asked_for_during_retry_takes_its_entry(cx: &mut TestAppContext) {
+    issue4278_retry(false, true, Some("note.md"), cx);
+}
+
+/// A second window of an open vault fails to show the saved `file`. The same
+/// file opened there later is a new navigation: the saved window stays.
+fn issue4278_shared_window_fails(file: &str, cx: &mut TestAppContext) {
+    use okilum_shell::reader_open_fixture as open;
+    let session = Issue4240::with(false, "A.md", &["A.md", file]);
+    let path = session.root.join(file);
+    std::fs::write(&path, "# Saved\n").unwrap();
+    session.failed_start(cx);
+    session.focus(cx);
+    assert_eq!(session.saved(), ["A.md", file], "control: recovered");
+    let first = cx.update(|cx| cx.windows()[0]);
+    std::fs::remove_file(&path).unwrap();
+    cx.update(|cx| {
+        let source = open::reader_of(&session.root, cx).unwrap();
+        open::duplicate_window(source, Some(file.into()), cx).detach();
+    });
+    issue4240_settle(cx);
+    let second = cx.update(|cx| cx.windows().into_iter().find(|w| *w != first));
+    let second = second.expect("control: a second window");
+    assert_eq!(session.shown(cx), ["", "A.md"], "control: it shows nothing");
+    std::fs::write(&path, "# Saved\n").unwrap();
+    for note in [file, "C.md"] {
+        cx.update(|cx| harness::navigate(second, note, cx));
+        issue4240_settle(cx);
+    }
+    assert_eq!(session.shown(cx), ["A.md", "C.md"], "control: it moved on");
+    cx.update(harness::quit_open_windows);
+    assert_eq!(session.saved(), ["A.md", file, "C.md"]);
+}
+
+#[gpui::test]
+fn issue4278_a_shared_window_whose_note_fails_takes_no_entry(cx: &mut TestAppContext) {
+    issue4278_shared_window_fails("B.md", cx);
+}
+
+#[gpui::test]
+fn issue4278_a_shared_window_whose_preview_fails_takes_no_entry(cx: &mut TestAppContext) {
+    // A file type without a live watcher, whose thread this scheduler refuses.
+    issue4278_shared_window_fails("B.bin", cx);
 }
 
 /// A list on a slow or absent disk is not read at every focus change: the next

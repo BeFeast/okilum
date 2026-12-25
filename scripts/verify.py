@@ -3204,6 +3204,8 @@ def run_in_pool(args):
            os.environ.get('OKILUM_VERIFY_HOST', 'okilum-dev'),
            '--env', f'OKILUM_SOURCE_COMMIT={revision}',
            '--mem', os.environ.get('OKILUM_VERIFY_MEM_GB', '4'),
+           # A cold build alone can take most of the pool's default 40 minutes.
+           '--timeout-minutes', os.environ.get('OKILUM_VERIFY_TIMEOUT_MINUTES', '75'),
            *incremental_env(),
            '--source-dir', str(ROOT), '--receipt', str(args.output / 'slot.json'),
            '--', 'python3', 'scripts/verify.py', args.scenario,

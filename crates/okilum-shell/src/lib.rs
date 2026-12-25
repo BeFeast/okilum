@@ -471,6 +471,9 @@ struct Opts {
     open_path: Option<PathBuf>,
     /// Reopen an internally managed file without creating a missing note.
     existing_path_only: bool,
+    /// Retry repeats a load that failed or was cancelled; it is not a new
+    /// navigation (#4278).
+    retry: bool,
     /// Exact window set supplied by the updater, independent of launch defaults.
     restart_windows: Vec<reader_update_restart::Window>,
     /// Windows Restart now attempt this relaunch may report on (#3756).

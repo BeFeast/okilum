@@ -1,5 +1,7 @@
-# #3941: typing, a selection-replacing edit, Undo twice and Redo once in Live
-# Preview. Each state is visible, and the saved file holds the redone text.
+# #3941, #4259: typing, typing over a selection, Undo twice and Redo twice in
+# Live Preview. Typing over a selection is one step. The text on screen is read
+# by OCR, which misses a single letter, so every Undo and Redo is also saved and
+# the file is compared exactly.
 appearance: light
 preferences:
   note_open_mode: read
@@ -30,18 +32,9 @@ steps:
   - id: undo-replace
     keys: [z]
     mods: [ctrl]
-    text: Kilo lima mike
+    text: [Kilo lima mike, ovember]
     text_absent: oscar
-  - id: undo-type
-    keys: [z]
-    mods: [ctrl]
-    text: Kilo lima mike
-    text_absent: november
-  - id: redo
-    keys: [y]
-    mods: [ctrl]
-    text: ovember
-  - id: save
+  - id: save-undo-replace
     keys: [s]
     mods: [ctrl]
     wait: 1.5
@@ -50,3 +43,44 @@ steps:
         # Undo redo
 
         Kilo **lima** mike november
+  - id: undo-type
+    keys: [z]
+    mods: [ctrl]
+    text: Kilo lima mike
+    text_absent: [ovember, oscar]
+  - id: save-undo-type
+    keys: [s]
+    mods: [ctrl]
+    wait: 1.5
+    vault_text:
+      scenario.md: |-
+        # Undo redo
+
+        Kilo **lima** mike
+  - id: redo-type
+    keys: [y]
+    mods: [ctrl]
+    text: ovember
+  - id: save-redo-type
+    keys: [s]
+    mods: [ctrl]
+    wait: 1.5
+    vault_text:
+      scenario.md: |-
+        # Undo redo
+
+        Kilo **lima** mike november
+  - id: redo-replace
+    keys: [y]
+    mods: [ctrl]
+    text: Kilo lima mike oscar
+    text_absent: ovember
+  - id: save-redo-replace
+    keys: [s]
+    mods: [ctrl]
+    wait: 1.5
+    vault_text:
+      scenario.md: |-
+        # Undo redo
+
+        Kilo **lima** mike oscar

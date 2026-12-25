@@ -741,7 +741,9 @@ impl Reader {
             Err(error) => {
                 diagnostic_error!("Cannot preview file {rel}: {error:#}");
                 self.window_opened(None, cx);
-                reader_toast::error(preview_error_text(&error), window, cx)
+                // A window that opens on this file has no root for a toast yet.
+                let text = preview_error_text(&error);
+                window.defer(cx, move |window, cx| reader_toast::error(text, window, cx));
             }
         }
         cx.notify();
