@@ -994,7 +994,9 @@ impl Reader {
     /// long as the Reader is still drawn (the element's nearest drawn ancestor
     /// is the Reader or inside it).
     pub(super) fn refocus_lost_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !std::mem::take(&mut self.refocus_if_lost) {
+        // Now went away with the focus, or a field of its feed did (#4317).
+        let now = self.showing_now_feed() || self.now_feed_focus.is_focused(window);
+        if !std::mem::take(&mut self.refocus_if_lost) && !now {
             return;
         }
         let reader_drawn = window.focus_lost_restore_target(cx).is_some_and(|target| {
@@ -1006,14 +1008,16 @@ impl Reader {
         }
     }
 
-    /// Keyboard focus goes to the document as it is drawn (#2957): the editor
+    /// Keyboard focus goes to the document as it is drawn (#2957): Now, the editor
     /// while editing, the file viewer while a file preview replaces the note,
     /// otherwise the note. A file preview, the empty vault page, a timeline
     /// version or a tree Quick Look does not draw the note's TextView, so
     /// focusing it would leave key dispatch at the window root, outside every
     /// Reader context, until a click; the last three take the Reader's handle.
     pub(crate) fn focus_document(&self, window: &mut Window, cx: &mut App) {
-        if self.viewing_t3_dashboard() || self.main_area_without_document() {
+        if self.showing_now_feed() {
+            self.now_feed_focus.focus(window, cx);
+        } else if self.viewing_t3_dashboard() || self.main_area_without_document() {
             // Nothing that owns focus is drawn there; the Reader's handle
             // keeps its key contexts in the dispatch path.
             self.focus_handle.focus(window, cx);
