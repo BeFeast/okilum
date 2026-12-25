@@ -70,6 +70,8 @@ non-incremental, and pool config/`BASE_ENV` are untouched. Opt out with
 `scripts/verify` reserves 4 GiB per run (`okilum-slot run --mem 4`).
 The December 23 three-day sample put `verify-*` at about 3.3 GiB peak anonymous
 memory. Override with `OKILUM_VERIFY_MEM_GB=<GiB>` for a larger workload.
+A run may take 75 minutes including its build (the pool's default of 40 cut off
+runs after a cold build); `OKILUM_VERIFY_TIMEOUT_MINUTES` changes it, at most 90.
 
 For a standalone development build or ordinary check, pass `okilum-slot run
 --mem 5 …` explicitly. Use `--mem 9` for measured high-memory runs, including
