@@ -206,10 +206,12 @@ impl Reader {
         on_disk: Option<String>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let editing = self.pane.editing.is_some();
-        if self.is_generated_ai_digest() {
+        // Still in its place: nothing to track, nothing to redraw (#4359).
+        let in_place = on_disk.is_some() && self.pane.deleted_note.is_none();
+        if in_place || self.is_generated_ai_digest() {
             return false;
         }
+        let editing = self.pane.editing.is_some();
         let retained = self.source_text(cx);
         let mut returned = false;
         let held = match (on_disk, self.pane.deleted_note.as_mut()) {

@@ -286,6 +286,6 @@ impl OpenNoteSyncReader {
             .read(cx)
             .sync_note_conflicts
             .as_ref()
-            .map(|(_, _, copies, _)| copies.len())
+            .map(|conflicts| conflicts.copies.len())
     }
 }

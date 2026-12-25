@@ -42,7 +42,7 @@ struct Watch {
     last: Option<std::time::Instant>,
 }
 impl Watch {
-    fn new(selection: Selection) -> anyhow::Result<Self> {
+    fn new(selection: Selection, now: std::time::Instant) -> anyhow::Result<Self> {
         use notify::Watcher;
         let path = Path::new(&selection.rel);
         anyhow::ensure!(
@@ -67,7 +67,6 @@ impl Watch {
                 }
             })?;
         watcher.watch(parent, notify::RecursiveMode::NonRecursive)?;
-        let now = std::time::Instant::now();
         // Registration precedes the first reread, closing the selection/watch gap.
         Ok(Self {
             selection,
@@ -77,18 +76,17 @@ impl Watch {
             last: Some(now),
         })
     }
-    fn changed(&mut self) -> bool {
-        let now = std::time::Instant::now();
+    fn changed(&mut self, now: std::time::Instant) -> bool {
         if self.events.try_recv().is_ok() {
             self.first.get_or_insert(now);
             self.last = Some(now);
         }
         if self
             .last
-            .is_some_and(|t| t.elapsed() >= okilum_core::watch::QUIET_WINDOW)
+            .is_some_and(|t| now.duration_since(t) >= okilum_core::watch::QUIET_WINDOW)
             || self
                 .first
-                .is_some_and(|t| t.elapsed() >= Duration::from_secs(1))
+                .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(1))
         {
             self.first = None;
             self.last = None;
@@ -152,15 +150,15 @@ impl Reader {
                 };
                 let target = selection.clone();
                 #[cfg(target_os = "linux")]
-                let selection_root = selection.root.clone();
-                #[cfg(target_os = "linux")]
-                let selection_rel = selection.rel.clone();
+                let (root, rel) = (selection.root.clone(), selection.rel.clone());
+                // The executor's clock, so tests control when a reread is due.
+                let now = cx.background_executor().now();
                 let (next, changed, error, conflicts) = cx
                     .background_executor()
                     .spawn(async move {
                         let mut error = None;
                         if watch.as_ref().is_none_or(|w| w.selection != target) {
-                            watch = match Watch::new(target) {
+                            watch = match Watch::new(target, now) {
                                 Ok(watch) => Some(watch),
                                 Err(cause) => {
                                     error = Some(format!(
@@ -170,16 +168,10 @@ impl Reader {
                                 }
                             };
                         }
-                        let changed = watch.as_mut().is_some_and(|w| w.changed());
+                        let changed = watch.as_mut().is_some_and(|w| w.changed(now));
                         #[cfg(target_os = "linux")]
-                        let conflicts = if changed {
-                            Some(okilum_sync_controller::conflicts::inspect_note(
-                                &selection_root,
-                                Path::new(&selection_rel),
-                            ))
-                        } else {
-                            None
-                        };
+                        let conflicts = changed
+                            .then(|| reader_sync_conflicts::NoteConflicts::inspect(root, rel));
                         #[cfg(not(target_os = "linux"))]
                         let conflicts: Option<()> = None;
                         (watch, changed, error, conflicts)
@@ -192,19 +184,9 @@ impl Reader {
                         let _ = this.update(cx, |reader, cx| {
                             if Selection::current(reader).as_ref() == Some(&selection) {
                                 #[cfg(target_os = "linux")]
-                                if let Some(conflicts) = conflicts {
-                                    let (copies, complete) = match conflicts {
-                                        Ok(inventory) => (inventory.copies, inventory.complete),
-                                        Err(_) => (vec![], false),
-                                    };
-                                    let next_conflicts = Some((
-                                        selection.root.clone(),
-                                        selection.rel.clone(),
-                                        copies,
-                                        complete,
-                                    ));
-                                    if reader.sync_note_conflicts != next_conflicts {
-                                        reader.sync_note_conflicts = next_conflicts;
+                                if let Some(next) = conflicts {
+                                    let state = &mut reader.sync_note_conflicts;
+                                    if reader_sync_conflicts::NoteConflicts::update(state, next) {
                                         cx.notify();
                                     }
                                 }
@@ -228,6 +210,7 @@ impl Reader {
                                         n.starts_with("Automatic note updates unavailable:")
                                     }) {
                                         reader.link_notice = None;
+                                        cx.notify();
                                     }
                                     reader.reconcile_published_document(window, cx);
                                 }

@@ -809,3 +809,61 @@ fn issue3564_continuous_typing_throttles_open_drafts_row(cx: &mut TestAppContext
 
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+/// The open-note watch rereads the note about 300 ms after Edit opens it. The
+/// reread finds the same bytes and no conflict copies, so the root Reader view
+/// has nothing to redraw in the middle of a typing pause (#4359).
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn issue4359_unchanged_reread_in_a_typing_pause_does_not_notify_reader(cx: &mut TestAppContext) {
+    let (reader, visual, temp) = fixture(cx);
+    // The first vault poll, 250 ms after opening, looks up agent proposals and
+    // redraws once. It is not part of the reread, so let it pass.
+    visual.executor().advance_clock(Duration::from_millis(250));
+    visual.run_until_parked();
+    reader.update_in(visual, |reader, window| reader.toggle_source(window));
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+
+    let input = reader.read_with(visual, |reader| reader.input());
+    let notifies = Rc::new(std::cell::Cell::new(0usize));
+    let counter = notifies.clone();
+    let _watch = reader.observe(visual, move || counter.set(counter.get() + 1));
+    input.update_in(visual, |input, window, cx| {
+        // In the paragraph: an edited heading changes the outline.
+        input.replace_text_in_range(Some(11..11), "x", window, cx);
+    });
+    // Edit gets a new watch on the next 250 ms tick. Its reread is due 300 ms
+    // later, so it runs on the 750 ms tick, before autosave at 1 s.
+    for _ in 0..16 {
+        visual.executor().advance_clock(Duration::from_millis(50));
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    assert_eq!(
+        notifies.get(),
+        0,
+        "rereading an unchanged note must not notify Reader"
+    );
+
+    // Positive control: the same watch does redraw for a conflict copy. Its
+    // event comes from the operating system, so wait for it.
+    std::fs::write(
+        temp.path()
+            .join("vault/first.sync-conflict-20261225-123456-ABC2345.md"),
+        "other version",
+    )
+    .unwrap();
+    let start = std::time::Instant::now();
+    while visual.debug_bounds("sync-conflict-banner").is_none() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the open-note watch must report a conflict copy"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+        visual.executor().advance_clock(Duration::from_millis(100));
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    assert!(notifies.get() > 0, "Reader notifications are observed");
+}

@@ -2154,8 +2154,11 @@ impl Reader {
                             this.link_notice = Some(format!("{CONFLICT_NOTICE} Your edits are still here. Reload, keep your version, or compare before saving.").into());
                             this.describe_source_conflict(cx);
                         }
-                        let chrome_changed =
-                            replaced || state_changed || this.link_notice != had_notice;
+                        // Compare shows the disk side of a conflict.
+                        let chrome_changed = replaced
+                            || state_changed
+                            || result == Save::Conflict
+                            || this.link_notice != had_notice;
                         if chrome_changed {
                             cx.notify();
                         } else {
