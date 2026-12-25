@@ -1831,6 +1831,10 @@ pub fn run() {
             .detach();
         }
     });
+    #[cfg(target_os = "linux")]
+    if updater::appimage::unconfirmed_start() {
+        return;
+    }
     if let Some(queue) = _instance_lock {
         queue.restart();
     }

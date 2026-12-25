@@ -434,6 +434,13 @@ fn restart_verified(cx: &mut gpui::App) {
     BUSY.store(false, Ordering::SeqCst);
 }
 
+/// The first start of an update that has not confirmed yet. The update helper and
+/// `okilum-launch` watch this very process, so it must end when it quits: were it
+/// to start Okilum again in its place, that start would wait for itself (#4255).
+pub(crate) fn unconfirmed_start() -> bool {
+    okilum_appimage::is_update_start() && !STARTUP_CONFIRMED.load(Ordering::SeqCst)
+}
+
 /// Called after GPUI has a window, without requiring focus, outside rendering.
 pub(super) fn confirm_startup() {
     if !crate::linux_sprint::allows_updates() {
@@ -515,6 +522,38 @@ mod restart_tests {
         assert!(super::super::restart_feedback::pending_message()
             .is_some_and(|reason| reason.contains("busy") && reason.contains("Restart now again")));
         assert!(!ready());
+    }
+
+    /// In its own process: the receipt is an environment variable.
+    #[test]
+    fn only_an_unconfirmed_first_start_never_starts_okilum_again() {
+        const NAME: &str = "updater::appimage::restart_tests::only_an_unconfirmed_first_start_never_starts_okilum_again";
+        const CHILD: &str = "OKILUM_TEST_UNCONFIRMED_START";
+        if let Some(update) = std::env::var_os(CHILD) {
+            assert_eq!(unconfirmed_start(), update == "1");
+            STARTUP_CONFIRMED.store(true, Ordering::SeqCst);
+            assert!(!unconfirmed_start());
+            return;
+        }
+        for update in ["0", "1"] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([NAME, "--exact"])
+                .env(CHILD, update)
+                .env_remove("OKILUM_APPIMAGE_UPDATE_RECEIPT");
+            if update == "1" {
+                child.env("OKILUM_APPIMAGE_UPDATE_RECEIPT", "/stage");
+            }
+            let output = child.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed"),
+                "{update}: {stdout}"
+            );
+        }
+        let run = include_str!("../lib.rs");
+        let (_, end) = run.split_once("if updater::appimage::unconfirmed_start() {").unwrap();
+        assert!(end.trim_start().starts_with("return;") && end.contains("queue.restart();"));
     }
 
     #[test]
