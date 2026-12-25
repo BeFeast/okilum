@@ -263,24 +263,4 @@ impl EditEditorSpelling {
             cx,
         );
     }
-
-    pub fn remove_mark_before_replace(
-        &mut self,
-        input: &Entity<EditorState>,
-        range: &Range<usize>,
-        word: &str,
-        cx: &mut App,
-    ) -> bool {
-        let stamp = input.read(cx).source_stamp();
-        let unmarked = {
-            let mut shared = self.shared.borrow_mut();
-            let current = shared.stamp == Some(stamp)
-                && shared.text.as_deref().and_then(|t| t.get(range.clone())) == Some(word);
-            current && shared.marks.remove(range)
-        };
-        if unmarked {
-            self.paint(input, cx);
-        }
-        unmarked
-    }
 }

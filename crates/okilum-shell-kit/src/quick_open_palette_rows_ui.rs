@@ -9,8 +9,6 @@ use gpui::*;
 use gpui_component::h_flex;
 use std::rc::Rc;
 
-pub type SectionClick = Rc<dyn Fn(&mut Window, &mut App)>;
-
 /// Shared chrome for Pinned, Recent, Projects, and command rows.
 pub fn palette_section_row_shell(
     ix: usize,

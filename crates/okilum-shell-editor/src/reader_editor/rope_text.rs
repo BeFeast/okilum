@@ -116,14 +116,6 @@ pub fn run_after(text: &Text, at: usize, mark: u8) -> usize {
     n
 }
 
-/// Whether `text[range]` contains an ASCII byte `needle`, without flattening.
-pub fn range_contains_byte(text: &Text, range: Range<usize>, needle: u8) -> bool {
-    text.rope()
-        .slice(range)
-        .chunks()
-        .any(|chunk| chunk.as_bytes().contains(&needle))
-}
-
 /// A fence line: its character, length and info string (up to three spaces,
 /// three or more marks).
 pub fn fence_line(line: &str) -> Option<(char, usize, &str)> {

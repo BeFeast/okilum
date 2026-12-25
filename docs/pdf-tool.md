@@ -563,8 +563,7 @@ Slice S5 adds `okilum_pdf::forms` (`list_form_fields`, `fill_form`,
 
 ## Save an unlocked copy (S4, #3374)
 
-`security::remove_security` returns the PDFium copy in memory.
-`security::save_unlocked_copy` publishes it through the safe output writer as
+`security::save_unlocked_copy` publishes the PDFium copy through the safe output writer as
 `<stem> (unlocked).pdf`, with a numeric suffix on collision. The writer
 reopens the staged copy without a password, checks its page count and
 compares each page's rendered ink count with the authenticated original.

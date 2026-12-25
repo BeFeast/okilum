@@ -105,19 +105,6 @@ impl SourceText {
     pub fn is_char_boundary(&self, at: usize) -> bool {
         at <= self.len() && self.0.rope.is_char_boundary(at)
     }
-    pub fn edit_steps(&self, steps: u64) -> Option<EditDelta> {
-        if steps == 0 {
-            return Some(EditDelta {
-                previous: self.id(),
-                old: self.len()..self.len(),
-                inserted: 0,
-            });
-        }
-        self.0
-            .ancestors
-            .get(usize::try_from(steps).ok()?.checked_sub(1)?)
-            .cloned()
-    }
     pub fn edit_since(&self, previous: u64) -> Option<EditDelta> {
         if self.id() == previous {
             return Some(EditDelta {

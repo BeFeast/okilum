@@ -503,20 +503,6 @@ pub struct SavedFiles {
     pub linked_outside: Vec<String>,
 }
 
-/// Copy pasted files into the note's attachment folder (never replacing a
-/// file) and return their links: `![[name]]` for images, `[[name]]` for other
-/// files, a vault-relative link for a file already in the vault, a `file://`
-/// link for a file over [`MAX_COPY_BYTES`]. Every linked file exists when
-/// this returns.
-pub fn save_pasted_files(
-    vault_root: &Path,
-    note_rel: &str,
-    files: &[PathBuf],
-    stamp: &str,
-) -> Result<SavedFiles, SaveError> {
-    save_pasted_files_with(vault_root, note_rel, files, stamp, &is_clipboard_cache)
-}
-
 pub fn save_pasted_files_with(
     vault_root: &Path,
     note_rel: &str,
