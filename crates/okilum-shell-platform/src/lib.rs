@@ -22,6 +22,9 @@ pub mod app_footprint_purge;
 // #1528, #3474: untitled draft storage, link-rewriting save, retype, archive, and discard core.
 pub mod reader_untitled;
 
+// #3473: the system shortcut for New draft, its desktop bindings and Settings panel.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod draft_shortcut;
 // #3473: GNOME custom keybinding management for the New draft global shortcut.
 #[cfg(target_os = "linux")]
 pub mod draft_shortcut_gnome;
@@ -94,12 +97,16 @@ pub mod reader_trash_messages;
 pub mod reader_welcome;
 pub mod running_clock;
 pub mod shortcut_toast;
+// #4009: a launch whose first window fails ends with a native message.
+pub mod first_window;
 // #4232: the window for a start that is refused, and the unsaved-state notice.
 pub mod startup_failure;
 // `okilum t3-sign-in`: headless T3 MCP token renewal into the macOS keychain.
 pub mod t3_sign_in_cli;
 #[cfg(windows)]
 pub mod url_protocol;
+// #1097: the OS name in the version line and Feedback.
+pub mod version_info;
 #[cfg(any(windows, test))]
 pub mod windows_about;
 #[cfg(windows)]

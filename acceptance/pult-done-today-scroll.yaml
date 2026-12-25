@@ -96,6 +96,7 @@ t3_projects:
 steps:
   - id: initial
     restart: session
+    wait_for_text: 30  # a loaded host needs over 10 s for the restart
     text: [AmberFirst]
   # Scroll the page (over the lower half of the «Сделано сегодня» card, where
   # a tall «Проекты» card stretches «Сделано сегодня» down): on current main,

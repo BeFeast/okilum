@@ -266,8 +266,9 @@ fn show_section_from(
             settings.read(cx).focus.clone().focus(window, cx);
             cx.new(|cx| Root::new(settings, window, cx))
         });
-        cx.spawn(async move |cx| match open_task.await {
-            Ok(handle) => {
+        let attempt = okilum_shell_platform::first_window::attempt();
+        cx.spawn(async move |cx| match (open_task.await, attempt) {
+            (Ok(handle), _attempt) => {
                 cx.update(|cx| {
                     let weak = opened.borrow_mut().take().expect("opened Settings view");
                     reader_owned_windows::register(
@@ -286,7 +287,7 @@ fn show_section_from(
                     cx.set_global(SettingsWindow(Some(handle)));
                 });
             }
-            Err(error) => diagnostic_error!("Could not open Settings: {error}"),
+            (Err(error), _attempt) => diagnostic_error!("Could not open Settings: {error}"),
         })
         .detach();
     });

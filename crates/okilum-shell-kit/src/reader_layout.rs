@@ -565,17 +565,23 @@ impl Widths {
         }
     }
     pub fn load(path: &std::path::Path) -> Self {
-        let mut result: Self = std::fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        Self::read(path).unwrap_or_default()
+    }
+    /// Missing or invalid contents are the defaults; an error means that the
+    /// saved widths are not known.
+    fn read(path: &std::path::Path) -> std::io::Result<Self> {
+        let mut result: Self = match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(error) => return Err(error),
+        };
         result.set(Panel::Notes, result.notes);
         result.set(Panel::Backlinks, result.backlinks);
-        result
+        Ok(result)
     }
     pub fn save_panel(&self, panel: Panel, path: &std::path::Path) -> std::io::Result<()> {
         // Multiple Reader windows share settings; never write a stale sibling width.
-        let mut latest = Self::load(path);
+        let mut latest = Self::read(path)?;
         latest.set(panel, self.get(panel));
         latest.save(path)
     }
@@ -803,6 +809,15 @@ mod tests {
         let merged = Widths::load(&path);
         assert_eq!(merged.notes, 650.);
         assert_eq!(merged.backlinks, 410.);
+        #[cfg(unix)]
+        {
+            // #4245: a link to itself fails for every user, yet a rename
+            // replaces it.
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(&path, &path).unwrap();
+            assert!(merged.save_panel(Panel::Notes, &path).is_err());
+            assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }

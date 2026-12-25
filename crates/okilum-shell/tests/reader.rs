@@ -132,6 +132,10 @@ mod reader_deep_link {
     mod tests;
 }
 
+mod reader_agent_proposals {
+    mod tests;
+}
+
 mod reader_deleted_note {
     mod close_tests;
     mod tests;
@@ -220,6 +224,7 @@ mod reader_external_changes {
 
 mod reader_feedback {
     mod recovery_mounted_tests;
+    mod report_id_tests;
     mod ui_tests;
 }
 
@@ -485,6 +490,7 @@ mod reader_viewer_chrome {
 mod reader_viewer_tests;
 
 mod reader_workbench {
+    mod start_tests;
     mod tests;
 }
 

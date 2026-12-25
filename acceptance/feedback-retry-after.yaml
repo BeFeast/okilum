@@ -40,5 +40,6 @@ steps:
     click: [715, 704]
     wait: 2
     region: [200, 100, 550, 580]
-    text: [Keep this report, rate limited, Retry after]
+    # The caret stands on the K of "Keep", which OCR then misreads.
+    text: [this report, rate limited, Retry after]
     feedback_intake_check: {count: 1}

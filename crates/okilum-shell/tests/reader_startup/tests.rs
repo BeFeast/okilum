@@ -2017,3 +2017,63 @@ fn full_disk_start(test: &str, known_vault: bool, cx: &mut TestAppContext) {
     assert_eq!(saved["toolbar_labels"], true);
     assert_eq!(saved["shortcut_toast"], true);
 }
+
+/// #4009: the saved window cannot be created, and the start screen comes only
+/// after a slow look at the known vaults. The launch waits for it. When the
+/// start screen fails too, nothing is left and the launch ends.
+#[cfg(target_os = "linux")]
+#[test]
+fn issue4009_a_launch_waits_for_its_slow_start_screen() {
+    use okilum_shell_platform::{first_window, platform::text_platform};
+    use std::time::Duration;
+    const CHILD: &str = "OKILUM_ISSUE4009_FAILING_WINDOWS";
+    if let Ok(failing) = std::env::var(CHILD) {
+        let fixture = tempfile::tempdir().unwrap();
+        let (state, _) = issue4240_session(&fixture.path().canonicalize().unwrap());
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(40));
+            std::process::exit(77);
+        });
+        first_window::guard(None);
+        first_window::fail_next_windows(failing.parse().unwrap());
+        okilum_shell_viewers::reader_startup_data::FALLBACK_DELAY_MS
+            .store(2500, std::sync::atomic::Ordering::SeqCst);
+        text_platform::application().run(move |cx| {
+            harness::test_init(cx);
+            harness::install_open(cx);
+            harness::install_ui_state(&state, cx);
+            harness::install_open_windows(state.clone(), cx);
+            harness::set_test_session_directory(state.clone(), cx);
+            harness::launch_with_state(state.clone(), Some(state.join("cache")), cx);
+            cx.spawn(async move |cx| {
+                while cx.update(|cx| cx.windows().is_empty()) {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(20))
+                        .await;
+                }
+                std::process::exit(0);
+            })
+            .detach();
+        });
+        return;
+    }
+    // Both saved windows fail; the third one is the fallback.
+    for (failing, code) in [("2", 0), ("9", first_window::EXIT)] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "reader_startup::tests::issue4009_a_launch_waits_for_its_slow_start_screen",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, failing)
+            .env("GPUI_HEADLESS", "1")
+            // No tool that could show a message on this desktop.
+            .env("PATH", "/nonexistent")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(code), "{failing}: {text}");
+        assert!(text.contains("Cannot reopen"), "control: {text}");
+    }
+}

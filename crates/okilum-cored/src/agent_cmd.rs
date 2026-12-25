@@ -1,6 +1,5 @@
 //! Agent-facing CLI subcommands over the same vault operations as MCP (#3966).
 
-use std::io::Write;
 use std::path::PathBuf;
 
 use okilum_core::agent_cli::{
@@ -12,10 +11,12 @@ const INDEX_DIR_NAME: &str = ".okilum-index";
 use serde_json::{json, Value};
 
 use crate::agent_ops::{call_agent_op, AgentOpResult, SearchIndex};
+use crate::program::{self, Usage};
 
 const SKILL_MD: &str = include_str!("../../../skills/okilum/SKILL.md");
 
-const USAGE: &str = "\
+const USAGE: Usage = Usage::new(
+    "\
 Agent CLI (stable JSON on stdout, errors on stderr only for usage)
 
 USAGE:
@@ -30,11 +31,12 @@ USAGE:
     okilum-cored proposals [--path PATH] [--status pending|accepted|rejected|conflict] ...
     okilum-cored write --path PATH --expected-revision REV --operation-id ID
             [--content-base64 B64 | --edits JSON] ...
-    okilum-cored skill install [--dest DIR] [--agents|--claude|--cursor]
+    okilum-cored skill install [--dest DIR]
 
     --vault defaults to the configured active Okilum vault (or OKILUM_VAULT).
     Exit codes: 0 ok, 2 usage, 10 not_found, 11 forbidden, 12 conflict, 1 other errors.
-";
+",
+);
 
 pub fn is_agent_command(name: &str) -> bool {
     matches!(
@@ -77,8 +79,7 @@ impl GlobalOpts {
                     state_dir = Some(flag_value(rest, &mut i, "--state-dir")?);
                 }
                 "-h" | "--help" => {
-                    print!("{USAGE}");
-                    return Err(EXIT_USAGE);
+                    return Err(program::print_and_exit_with(USAGE, EXIT_OK));
                 }
                 other => {
                     positional.push(other.to_owned());
@@ -322,15 +323,13 @@ fn emit_op_result(command: &str, result: AgentOpResult) -> i32 {
                     }
                 }
             }
-            print_json(&out);
-            EXIT_OK
+            print_json(&out, EXIT_OK)
         }
         AgentOpResult::Source(err) => emit_source_error(&err),
         AgentOpResult::Write(err) => emit_write_error(&err),
         AgentOpResult::Failed(msg) => {
             let out = json!({"ok": false, "error": "failed", "message": msg});
-            print_json(&out);
-            EXIT_ERROR
+            print_json(&out, EXIT_ERROR)
         }
     }
 }
@@ -341,8 +340,7 @@ fn emit_source_error(err: &okilum_core::agent_source::AgentSourceError) -> i32 {
         "error": err.code_str(),
         "message": err.message,
     });
-    print_json(&out);
-    exit_for_source(err.code)
+    print_json(&out, exit_for_source(err.code))
 }
 
 fn emit_write_error(err: &okilum_core::agent_write::AgentWriteError) -> i32 {
@@ -352,19 +350,18 @@ fn emit_write_error(err: &okilum_core::agent_write::AgentWriteError) -> i32 {
     } else {
         out = json!({"ok": false, "message": err.message});
     }
-    print_json(&out);
-    exit_for_write(err.code)
+    print_json(&out, exit_for_write(err.code))
 }
 
-fn print_json(v: &Value) {
-    let mut stdout = std::io::stdout().lock();
-    writeln!(stdout, "{}", serde_json::to_string(v).unwrap()).unwrap();
+fn print_json(v: &Value, code: i32) -> i32 {
+    program::print_and_exit_with(format_args!("{v}\n"), code)
 }
 
 fn run_skill(args: &[String]) -> i32 {
     let sub = args.first().map(String::as_str);
     if sub != Some("install") {
-        eprintln!("usage: okilum-cored skill install [--dest DIR]\n{USAGE}");
+        let program = program::name();
+        eprintln!("usage: {program} skill install [--dest DIR]\n{USAGE}");
         return EXIT_USAGE;
     }
     let mut dest: Option<PathBuf> = None;
@@ -385,8 +382,7 @@ fn run_skill(args: &[String]) -> i32 {
                 i += 1;
             }
             "-h" | "--help" => {
-                print!("{USAGE}");
-                return EXIT_OK;
+                return program::print_and_exit_with(USAGE, EXIT_OK);
             }
             other => {
                 eprintln!("unknown skill argument: {other}");
@@ -410,12 +406,14 @@ fn run_skill(args: &[String]) -> i32 {
         "installed": path.display().to_string(),
         "hint": "Cursor: ~/.cursor/skills/okilum/SKILL.md; Codex: ~/.agents/skills/okilum/SKILL.md; Claude: ~/.claude/skills/okilum/SKILL.md",
     });
-    print_json(&out);
-    EXIT_OK
+    print_json(&out, EXIT_OK)
 }
 
 fn default_skill_dest() -> PathBuf {
-    if let Some(home) = std::env::var_os("HOME") {
+    let home = std::env::var_os("HOME");
+    #[cfg(windows)]
+    let home = home.or_else(|| std::env::var_os("USERPROFILE"));
+    if let Some(home) = home {
         let home = PathBuf::from(home);
         if home.join(".cursor/skills").is_dir() || !home.join(".agents/skills").is_dir() {
             return home.join(".cursor/skills");

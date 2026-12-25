@@ -1,37 +1,43 @@
-use super::*;
+//! The system shortcut for New draft (#3473): its saved preference, the desktop
+//! or agent that holds the key, and the Settings panel. The app passes in how a
+//! draft opens.
+#[cfg(target_os = "macos")]
+use crate::after_first_frame;
+use crate::prelude::*;
 use gpui_component::{
     button::Button,
     h_flex,
     input::{Input, InputState},
     v_flex,
 };
+use okilum_shell_kit::reader_history;
 
 #[cfg(target_os = "linux")]
 mod hyprland;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
-pub(crate) mod macos;
+pub mod macos;
 #[cfg(target_os = "linux")]
 mod wayland;
 #[cfg(target_os = "linux")]
-pub(crate) use hyprland::{
+pub use hyprland::{
     owned_for_uninstall as hyprland_binding_files, remove_for_uninstall as remove_hyprland_binding,
 };
 #[cfg(target_os = "linux")]
-pub(crate) use wayland::activate_wayland;
+pub use wayland::activate_wayland;
 
 #[cfg(target_os = "macos")]
 use okilum_draft_shortcut::{BindingStatus, Preference};
 
-use okilum_shell_platform::draft_shortcut_keys::Shortcut;
+use crate::draft_shortcut_keys::Shortcut;
 #[cfg(target_os = "linux")]
-use okilum_shell_platform::draft_shortcut_keys::{read_preference, Preference};
+use crate::draft_shortcut_keys::{read_preference, Preference};
 #[cfg(target_os = "linux")]
-use okilum_shell_platform::{draft_shortcut_gnome as gnome, draft_shortcut_kde as kde};
+use crate::{draft_shortcut_gnome as gnome, draft_shortcut_kde as kde};
 
 #[cfg(target_os = "linux")]
-use okilum_shell_platform::draft_shortcut_uninstall::{Desktop, Kind, PersistentBinding, Removal};
+use crate::draft_shortcut_uninstall::{Desktop, Kind, PersistentBinding, Removal};
 
 struct State {
     path: PathBuf,
@@ -58,11 +64,14 @@ enum Event {
     PortalDescription(String),
 }
 
-pub(crate) fn install(session: Option<PathBuf>, cx: &mut App) {
+/// Opens a new draft for a session directory, with the desktop's activation token.
+pub type OpenDraft = fn(Option<PathBuf>, Option<String>, &mut App);
+
+pub fn install(session: Option<PathBuf>, open: OpenDraft, cx: &mut App) {
     #[cfg(target_os = "macos")]
     {
         let (send, receive) = async_channel::unbounded();
-        macos::install(send, session.clone(), cx);
+        macos::install(send, session.clone(), open, cx);
         let session = session.clone();
         cx.spawn(async move |cx| {
             while let Ok(token) = receive.recv().await {
@@ -131,12 +140,12 @@ pub(crate) fn install(session: Option<PathBuf>, cx: &mut App) {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn describe_binding(binding: &PersistentBinding) -> String {
+pub fn describe_binding(binding: &PersistentBinding) -> String {
     binding.describe(kde::desktop_path().ok().as_deref())
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn remove_binding(binding: &PersistentBinding) -> anyhow::Result<Removal> {
+pub fn remove_binding(binding: &PersistentBinding) -> anyhow::Result<Removal> {
     binding.remove_with(&mut SystemDesktop)
 }
 
@@ -159,19 +168,8 @@ impl Desktop for SystemDesktop {
     }
 }
 
-fn open(session_directory: Option<PathBuf>, token: Option<String>, cx: &mut App) {
-    reader_startup::open_new_draft(
-        Opts {
-            session_directory,
-            draft_activation_token: token,
-            ..Default::default()
-        },
-        cx,
-    );
-}
-
 #[cfg(target_os = "linux")]
-use okilum_shell_platform::draft_shortcut_store::{reconcile, store, Applied};
+use crate::draft_shortcut_store::{reconcile, store, Applied};
 
 #[cfg(target_os = "macos")]
 use macos::apply;
@@ -271,7 +269,7 @@ async fn apply_linux(
     store(next, previous, path, user_change, change).await
 }
 
-pub(crate) struct Panel {
+pub struct Panel {
     input: Entity<InputState>,
 }
 
@@ -378,7 +376,7 @@ impl Render for Panel {
     }
 }
 
-pub(crate) fn panel(window: &mut Window, cx: &mut App) -> Option<Entity<Panel>> {
+pub fn panel(window: &mut Window, cx: &mut App) -> Option<Entity<Panel>> {
     cx.has_global::<State>()
         .then(|| cx.new(|cx| Panel::new(window, cx)))
 }

@@ -30,7 +30,7 @@ mod build_info;
 mod change_history_build;
 mod desktop_app_menu;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-mod draft_shortcut;
+use okilum_shell_platform::draft_shortcut;
 #[cfg(target_os = "macos")]
 mod folder_service;
 #[cfg(test)]
@@ -796,6 +796,11 @@ struct Reader {
     view_query_generation: u64,
     workbench: Arc<okilum_core::workbench::Index>,
     workbench_ready: Option<Arc<okilum_core::workbench::Index>>,
+    /// `workbench_ready` was built from the accepted vault. False while a load
+    /// or refresh runs, and after one failed: the rows may be stale (#4107).
+    workbench_current: bool,
+    /// The root and kind of rows `now_rows_drawn` was last recorded for.
+    now_rows_traced: Option<(PathBuf, bool)>,
     workbench_pending: u64,
     workbench_clock_minute: u64,
     workbench_times: std::collections::BTreeMap<u64, String>,
@@ -808,7 +813,7 @@ struct Reader {
     inbox_scan: u64,
     inbox_opened: Option<reader_sidebar::inbox::Opened>,
     recent_expanded: bool,
-    sidebar_save_sequence: Arc<std::sync::atomic::AtomicU64>,
+    sidebar_saves: Arc<reader_sidebar::recovery::Saves>,
     /// Root whose first Inbox result arrived; the tree re-reveals once then.
     inbox_ready_root: Option<PathBuf>,
     /// Display titles of notes (#381), read from their first bytes. Shared
@@ -914,6 +919,7 @@ USAGE:
     okilum --new-draft
     okilum sync <COMMAND>   Pair computers without a window (Linux, macOS; see okilum sync --help)
     okilum probe vault|search <PATH> …  Check a vault or a search hit without a window (see okilum probe --help)
+    okilum cored <COMMAND>  Read notes and propose edits without a window, for agents (see okilum cored --help)
 
 OPTIONS:
     --managed-workspace       Open the saved Brain/workspace chooser explicitly.
@@ -955,6 +961,11 @@ fn set_startup_menus(cx: &mut App) {
 /// Entry point of the shipped `okilum` binary (`src/main.rs`).
 #[doc(hidden)]
 pub fn run() {
+    // `okilum cored …` (#4282), the agent commands and MCP server, comes first:
+    // steps below can ask or refuse in a window, and nobody may be there.
+    if let Some(call) = okilum_cored::app_call() {
+        std::process::exit(call.run(linux_sprint::enabled(), linux_sprint::initialize));
+    }
     // The GPU pipeline warm-up helper (#3563): compile, report, exit.
     #[cfg(target_os = "linux")]
     if let Some(code) = gpu_warmup::child_entry() {
@@ -964,6 +975,11 @@ pub fn run() {
     // (#1610): forward the prompt to the running app and exit before any
     // app, updater or GUI initialization.
     if let Some(code) = okilum_core::ssh_askpass::helper_entry() {
+        std::process::exit(code);
+    }
+    // The message of a launch that could not open its first window (#4009).
+    #[cfg(windows)]
+    if let Some(code) = okilum_shell_platform::first_window::message_entry() {
         std::process::exit(code);
     }
     // `okilum probe vault|search …` (#3771): read-only headless checks that exit
@@ -1132,6 +1148,8 @@ pub fn run() {
             std::process::exit(2);
         }
     };
+    // A first window that cannot open ends this process with a message (#4009).
+    okilum_shell_platform::first_window::guard(Some(diagnostics.clone()));
 
     if opts.no_history {
         reader_history::disable_recording();
@@ -1689,7 +1707,20 @@ pub fn run() {
         }));
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if serves_sync {
-            draft_shortcut::install(opts.session_directory.clone(), cx);
+            draft_shortcut::install(
+                opts.session_directory.clone(),
+                |session_directory, token, cx| {
+                    reader_startup::open_new_draft(
+                        Opts {
+                            session_directory,
+                            draft_activation_token: token,
+                            ..Default::default()
+                        },
+                        cx,
+                    )
+                },
+                cx,
+            );
         }
         if opts.new_draft {
             reader_untitled::archive::install(&opts, cx);
@@ -1838,6 +1869,9 @@ pub use project_terminal::fixture as project_terminal_fixture;
 /// Fixture entry points of `tests/reader.rs` (`quick_open`) (#4006, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use quick_open::fixture as quick_open_fixture;
+/// Fixture entry points of `tests/reader.rs` (`reader_agent_proposals`) (#4261).
+#[cfg(all(feature = "reader-test-support", not(test), any(unix, windows)))]
+pub use reader_agent_proposals::fixture as reader_agent_proposals_fixture;
 /// Fixture entry points of `tests/reader.rs` (`reader_capture`) (#3988, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_capture::fixture as reader_capture_fixture;

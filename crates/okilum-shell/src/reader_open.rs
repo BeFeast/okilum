@@ -368,6 +368,7 @@ pub(crate) fn file_url_path(value: &str) -> Result<PathBuf> {
 
 use gpui::*;
 use gpui_component::{Root, TitleBar};
+use okilum_shell_platform::first_window;
 
 #[derive(Default)]
 pub(crate) struct Readers(Vec<(WeakEntity<super::Reader>, PathBuf)>);
@@ -873,46 +874,7 @@ fn vault_window_opening(cx: &App) -> bool {
     })
 }
 
-/// What a dashboard link does when no published vault window can take it.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ColdDashboard {
-    /// Startup is still choosing the vault; its window takes the link.
-    AwaitStartup,
-    /// A vault window is loading; it takes the link once it restores.
-    AwaitWindow,
-    /// The start screen is up: bring it forward, nothing waits.
-    ShowStart,
-    /// Only other windows (a single file, logs, an error) are up: say so.
-    Refuse,
-    /// Nothing is running: start like a plain launch (the last vault).
-    Launch,
-}
-
-impl ColdDashboard {
-    /// Whether a vault window will take the link later.
-    pub(crate) fn waits(&self) -> bool {
-        matches!(self, Self::AwaitStartup | Self::AwaitWindow | Self::Launch)
-    }
-}
-
-pub(crate) fn cold_dashboard(
-    launching: bool,
-    vault_opening: bool,
-    start_window: bool,
-    windows: usize,
-) -> ColdDashboard {
-    if launching {
-        ColdDashboard::AwaitStartup
-    } else if vault_opening {
-        ColdDashboard::AwaitWindow
-    } else if start_window {
-        ColdDashboard::ShowStart
-    } else if windows > 0 {
-        ColdDashboard::Refuse
-    } else {
-        ColdDashboard::Launch
-    }
-}
+use okilum_shell_kit::open_prompts::{cold_dashboard, ColdDashboard};
 
 /// A cold start through `okilum://dashboard` (macOS open-URL event or the
 /// Linux `%u` argument) opens the last vault and its Пульт, never an error
@@ -1149,8 +1111,10 @@ pub(crate) fn open_window(opts: super::Opts, cx: &mut App) -> Result<()> {
     if let Some(path) = &draft_path {
         cx.default_global::<OpeningDrafts>().0.push(path.clone());
     }
+    let attempt = first_window::attempt();
     let resolving = resolve(opts, cx);
     cx.spawn(async move |cx| {
+        let _attempt = attempt;
         let resolved = resolving.await;
         cx.update(|cx| {
             if let Some(path) = draft_path {
@@ -1623,8 +1587,10 @@ pub(crate) fn create_window(
     duplicate_options: Option<WindowOptions>,
     cx: &mut App,
 ) -> Result<()> {
+    let attempt = first_window::attempt();
     let task = open_reader_window(opts, shared, duplicate_options, None, cx);
     cx.spawn(async move |cx| {
+        let _attempt = attempt;
         if let Err(error) = task.await {
             cx.update(|cx| show_error(error, cx));
         }
@@ -2009,16 +1975,20 @@ fn confirm_link_vault(root: PathBuf, opts: super::Opts, cx: &mut App) {
         view.read(cx).focus.clone().focus(window, cx);
         cx.new(|cx| Root::new(view, window, cx))
     });
-    cx.spawn(async move |cx| match result.await {
-        Ok(handle) => {
-            cx.update(|cx| {
-                cx.global_mut::<LinkPrompts>()
-                    .0
-                    .insert(root, (handle.into(), opts));
-            });
-        }
-        Err(error) => {
-            cx.update(|cx| show_error(error, cx));
+    let attempt = first_window::attempt();
+    cx.spawn(async move |cx| {
+        let _attempt = attempt;
+        match result.await {
+            Ok(handle) => {
+                cx.update(|cx| {
+                    cx.global_mut::<LinkPrompts>()
+                        .0
+                        .insert(root, (handle.into(), opts));
+                });
+            }
+            Err(error) => {
+                cx.update(|cx| show_error(error, cx));
+            }
         }
     })
     .detach();
@@ -2114,14 +2084,18 @@ fn choose_link_vault(
         });
         cx.new(|cx| Root::new(view, window, cx))
     });
-    cx.spawn(async move |cx| match result.await {
-        Ok(handle) => {
-            cx.update(|cx| {
-                cx.global_mut::<LinkChooser>().0 = Some(handle.into());
-            });
-        }
-        Err(error) => {
-            cx.update(|cx| show_error(error, cx));
+    let attempt = first_window::attempt();
+    cx.spawn(async move |cx| {
+        let _attempt = attempt;
+        match result.await {
+            Ok(handle) => {
+                cx.update(|cx| {
+                    cx.global_mut::<LinkChooser>().0 = Some(handle.into());
+                });
+            }
+            Err(error) => {
+                cx.update(|cx| show_error(error, cx));
+            }
         }
     })
     .detach();
@@ -2187,14 +2161,18 @@ fn offer_logs_link_window(
         view.read(cx).focus.clone().focus(window, cx);
         cx.new(|cx| Root::new(view, window, cx))
     });
-    cx.spawn(async move |cx| match result.await {
-        Ok(handle) => {
-            cx.update(|cx| {
-                cx.global_mut::<LogsLinkOfferPrompt>().0 = Some((handle.into(), root, link));
-            });
-        }
-        Err(error) => {
-            cx.update(|cx| show_error(error, cx));
+    let attempt = first_window::attempt();
+    cx.spawn(async move |cx| {
+        let _attempt = attempt;
+        match result.await {
+            Ok(handle) => {
+                cx.update(|cx| {
+                    cx.global_mut::<LogsLinkOfferPrompt>().0 = Some((handle.into(), root, link));
+                });
+            }
+            Err(error) => {
+                cx.update(|cx| show_error(error, cx));
+            }
         }
     })
     .detach();
@@ -2271,11 +2249,15 @@ pub(crate) fn show_error_window(error: anyhow::Error, cx: &mut App) -> Task<()> 
         super::window_state::track(&root, frame_key, window, cx);
         root
     });
-    cx.spawn(async move |cx| match result.await {
-        Ok(handle) => {
-            cx.update(|cx| super::window_state::reveal(handle.into(), cx));
+    let attempt = first_window::attempt();
+    cx.spawn(async move |cx| {
+        let _attempt = attempt;
+        match result.await {
+            Ok(handle) => {
+                cx.update(|cx| super::window_state::reveal(handle.into(), cx));
+            }
+            Err(error) => diagnostic_error!("Cannot show open failure: {error:#}"),
         }
-        Err(error) => diagnostic_error!("Cannot show open failure: {error:#}"),
     })
 }
 

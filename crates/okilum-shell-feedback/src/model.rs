@@ -11,6 +11,9 @@ use std::{
 
 #[path = "draft.rs"]
 pub mod draft;
+#[path = "submission.rs"]
+mod submission;
+pub use submission::{LogSelection, Submission};
 
 const FALLBACK_ENDPOINT: &str = "https://feedback.befeast.com/api/feedback/okilum";
 const TARGET: Target<'static> = Target {
@@ -230,7 +233,7 @@ fn parse_units(input: &str, unit: u64) -> Result<u64> {
         .context("Attachment limit is too large")
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Metadata {
     pub version: String,
     pub build: String,
@@ -289,6 +292,7 @@ impl Metadata {
 }
 #[derive(Clone, Debug)]
 pub struct Report {
+    pub report_id: Option<oklabs_feedback_client::ReportId>,
     pub text: String,
     pub kind: Kind,
     pub meta: Metadata,
@@ -567,8 +571,8 @@ fn send_using_cancellable(
         send_to_cancellable(endpoint, report, cancel.clone())
     })
 }
-#[cfg_attr(not(test), allow(dead_code, reason = "exercised only by tests"))]
-fn send_to(endpoint: &str, report: &Report) -> Result<Receipt> {
+/// Sends to one endpoint; the harness tests pass a loopback server.
+pub fn send_to(endpoint: &str, report: &Report) -> Result<Receipt> {
     send_to_cancellable(endpoint, report, None)
 }
 fn send_to_cancellable(
@@ -598,6 +602,25 @@ fn send_to_cancellable(
         })
 }
 async fn send_to_async(endpoint: &str, report: &Report) -> Result<Receipt> {
+    let result = attempt(endpoint, report).await;
+    let refused = result.as_ref().err().is_some_and(|error| {
+        matches!(
+            error.downcast_ref(),
+            Some(AttemptFailure::ReportIdUnsupported)
+        )
+    });
+    if !refused {
+        return result;
+    }
+    // The server turned the request away because of the ID and stored nothing.
+    // Without the ID the report still arrives, as from an older build.
+    let report = Report {
+        report_id: None,
+        ..report.clone()
+    };
+    attempt(endpoint, &report).await
+}
+async fn attempt(endpoint: &str, report: &Report) -> Result<Receipt> {
     report.validate()?;
     let mut meta = serde_json::to_value(&report.meta)?;
     let title = if super::sprint::enabled() {
@@ -626,6 +649,7 @@ async fn send_to_async(endpoint: &str, report: &Report) -> Result<Receipt> {
         None
     };
     let payload = oklabs_feedback_client::Report {
+        report_id: report.report_id,
         target: TARGET,
         text: &report.text,
         title: title.as_deref(),
@@ -688,7 +712,10 @@ async fn send_to_async(endpoint: &str, report: &Report) -> Result<Receipt> {
                     };
                     Err(error.context(reason))
                 }
-                Some(Attachment | Receipt) => {
+                Some(
+                    Attachment | Receipt | ReportIdUnsupported | ReportIdConflict
+                    | ReportIdPending(_) | ReportIdSpent,
+                ) => {
                     crate::reader_diagnostics::network_failure(&operation, &error);
                     Err(error)
                 }
@@ -744,6 +771,18 @@ pub fn log_tail(path: &Path) -> Result<String> {
     log_tail_with_limit(path, MAX_LOG)
 }
 pub fn log_tail_with_limit(path: &Path, maximum: usize) -> Result<String> {
+    read_log_selection(path, maximum, None).map(|(text, _)| text)
+}
+
+/// The one log selection that is previewed, copied, exported and sent: the
+/// lines of the first attempt (`previous`) while the log still has them under
+/// the same size limit, else the current tail. The returned selection tells
+/// which one it is.
+pub fn read_log_selection(
+    path: &Path,
+    maximum: usize,
+    previous: Option<&LogSelection>,
+) -> Result<(String, LogSelection)> {
     ensure!(
         maximum > 0 && maximum <= MAX_LOG,
         "Invalid diagnostic log limit"
@@ -752,9 +791,24 @@ pub fn log_tail_with_limit(path: &Path, maximum: usize) -> Result<String> {
         "Couldn't read the diagnostic log. Uncheck the log attachment to send without it.",
     )?;
     let length = file.metadata()?.len();
-    let start = length.saturating_sub(maximum as u64);
+    let repeated = previous
+        .filter(|pin| pin.limit == maximum && pin.end <= length)
+        .and_then(|pin| {
+            log_region(&mut file, pin.end, maximum)
+                .ok()
+                .filter(|(_, found)| found == pin)
+        });
+    match repeated {
+        Some(repeated) => Ok(repeated),
+        None => log_region(&mut file, length, maximum),
+    }
+}
+fn log_region(file: &mut std::fs::File, end: u64, limit: usize) -> Result<(String, LogSelection)> {
+    use sha2::{Digest, Sha256};
+    let start = end.saturating_sub(limit as u64);
     file.seek(SeekFrom::Start(start))?;
-    let bytes = bounded(file.take(length - start), maximum)?;
+    let bytes = bounded(file.take(end - start), limit)?;
+    let digest = Sha256::digest(&bytes).into();
     // A byte cap may split a UTF-8 character or a line. Discard that first
     // partial line, then keep at most 250 complete trailing lines.
     let bytes = if start > 0 {
@@ -768,7 +822,8 @@ pub fn log_tail_with_limit(path: &Path, maximum: usize) -> Result<String> {
     let text =
         std::str::from_utf8(bytes).context("Diagnostic log isn't UTF-8; send without the log.")?;
     let lines = text.lines().collect::<Vec<_>>();
-    Ok(lines[lines.len().saturating_sub(250)..].join("\n"))
+    let text = lines[lines.len().saturating_sub(250)..].join("\n");
+    Ok((text, LogSelection { end, limit, digest }))
 }
 
 /// Accept user-selected PNG/JPEG, plus the BMP representation native
@@ -989,6 +1044,7 @@ mod limits_tests {
             text: "Keep authored feedback".into(),
             kind: Kind::Bug,
             meta: tests::meta(),
+            report_id: None,
             identity: super::super::identity::Data::anonymous(),
             screenshot: Some(Arc::new(vec![1; 8])),
             log: Some("log".into()),
@@ -1031,6 +1087,7 @@ mod cancellation_tests {
             text: "Keep this draft".into(),
             kind: Kind::Bug,
             meta: tests::meta(),
+            report_id: None,
             identity: super::super::identity::Data::anonymous(),
             screenshot: Some(Arc::new(b"\x89PNG\r\n\x1a\n".to_vec())),
             log: None,

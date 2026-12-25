@@ -450,3 +450,44 @@ impl Render for OpenError {
             .child(controls(ControlsPresentation::Entry, self.1))
     }
 }
+
+/// What a dashboard link does when no published vault window can take it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ColdDashboard {
+    /// Startup is still choosing the vault; its window takes the link.
+    AwaitStartup,
+    /// A vault window is loading; it takes the link once it restores.
+    AwaitWindow,
+    /// The start screen is up: bring it forward, nothing waits.
+    ShowStart,
+    /// Only other windows (a single file, logs, an error) are up: say so.
+    Refuse,
+    /// Nothing is running: start like a plain launch (the last vault).
+    Launch,
+}
+
+impl ColdDashboard {
+    /// Whether a vault window will take the link later.
+    pub fn waits(&self) -> bool {
+        matches!(self, Self::AwaitStartup | Self::AwaitWindow | Self::Launch)
+    }
+}
+
+pub fn cold_dashboard(
+    launching: bool,
+    vault_opening: bool,
+    start_window: bool,
+    windows: usize,
+) -> ColdDashboard {
+    if launching {
+        ColdDashboard::AwaitStartup
+    } else if vault_opening {
+        ColdDashboard::AwaitWindow
+    } else if start_window {
+        ColdDashboard::ShowStart
+    } else if windows > 0 {
+        ColdDashboard::Refuse
+    } else {
+        ColdDashboard::Launch
+    }
+}
