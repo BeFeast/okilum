@@ -653,6 +653,9 @@ jobs:
       - name: Verify additive vault regression controls
         if: ${{ steps.pool.outputs.kind == 'verdict' && !startsWith(github.ref, 'refs/heads/agent-checks-benchmark/') }}
         run: bash scripts/ci/pool-phase.sh "Verify additive vault regression controls"
+      - name: Verify sidebar keyboard controls
+        if: ${{ steps.pool.outputs.kind == 'verdict' && !startsWith(github.ref, 'refs/heads/agent-checks-benchmark/') }}
+        run: bash scripts/ci/pool-phase.sh "Verify sidebar keyboard controls"
       - name: Warm build Linux desktop offline
         if: ${{ steps.pool.outputs.kind == 'verdict' && startsWith(github.ref, 'refs/heads/agent-checks-benchmark/') }}
         run: bash scripts/ci/pool-phase.sh "Warm build Linux desktop offline"
