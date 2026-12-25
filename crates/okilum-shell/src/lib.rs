@@ -1172,8 +1172,7 @@ pub fn run() {
         match connection {
             Ok(reader_instance::Instance::Forwarded) => return,
             Ok(reader_instance::Instance::Primary(lock, requests)) => {
-                let stay_closed = reader_instance::stay_closed;
-                Some(reader_instance::Queue::new(lock, requests, stay_closed))
+                Some(reader_instance::Queue::new(lock, requests))
             }
             Err(error) => {
                 diagnostic_error!("Cannot start Reader: {error:#}");
@@ -1185,7 +1184,6 @@ pub fn run() {
         None
     };
     drop(instance_phase);
-    // Holds the instance lock until the app has quit.
     let _instance_lock = instance.clone();
     // A helper process compiles GPUI's pipelines into Mesa's shader cache
     // while GPUI starts; the launch callback waits for it (#3563).
@@ -1704,7 +1702,6 @@ pub fn run() {
             reader_update_restart::restore(opts, cx).detach();
             return;
         }
-        // The queue opens these. A plain start among them opens the last windows.
         if opts.reopen.iter().any(reader_instance::Request::has_target) {
             return;
         }
@@ -1786,9 +1783,8 @@ pub fn run() {
             .detach();
         }
     });
-    #[cfg(not(target_os = "macos"))]
     if let Some(queue) = _instance_lock {
-        reader_instance::reopen(queue.finish());
+        queue.restart();
     }
 }
 

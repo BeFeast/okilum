@@ -3,47 +3,132 @@
 use super::{Ownership, Request};
 use gpui::{App, Global};
 use std::cell::{Cell, RefCell};
+use std::ffi::{OsStr, OsString};
+use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// What one start can carry, as [`cost`] counts it. Windows allows 32767 UTF-16
+/// units for the whole command line, Linux 128 KiB for one argument.
+pub(super) const LIMIT: usize = 28_000;
+
+static STAY_CLOSED: AtomicBool = AtomicBool::new(false);
+
+/// This process ends for good: the session ends (SIGTERM), or an update helper
+/// waits for its end. An `exec` would keep the process that it waits for alive.
+/// Only an atomic store, so a signal handler may call it.
+pub fn stay_closed() {
+    STAY_CLOSED.store(true, Ordering::SeqCst);
+}
 
 /// The owner's lock and the requests it has not opened yet.
 pub struct Queue {
-    lock: Cell<Option<Ownership>>,
+    lock: RefCell<Option<Ownership>>,
     requests: async_channel::Receiver<Request>,
     /// Taken from the queue when the quit could not be stopped any more.
     late: RefCell<Vec<Request>>,
     /// The user quit Okilum. Any other end (SIGTERM, logout, an update restart)
     /// starts nothing: the session is over, or the helper starts the new version.
     by_user: Cell<bool>,
-    /// Whether to start nothing even then, asked when all else is done.
-    stay_closed: fn() -> bool,
+    /// Starts Okilum again with these arguments.
+    restart: Box<dyn Fn(Vec<OsString>) -> anyhow::Result<()>>,
 }
 
 struct Serving(Rc<Queue>);
 impl Global for Serving {}
 
 impl Request {
-    /// Not a plain second start, which only raises the running app.
+    /// Not a plain second start: that one only raises the running app, and as the
+    /// only reopened request it opens the last windows.
     pub fn has_target(&self) -> bool {
         self.link.is_some()
             || self.new_draft.is_some()
             || self.vault.is_some()
             || self.path.is_some()
     }
+
+    /// The rules of the command line, which also made every genuine request.
+    fn is_launch(&self) -> bool {
+        let reader = self.vault.is_some() || self.note.is_some() || self.single_file;
+        let paths = [&self.vault, &self.path, &self.index_dir];
+        let note = self.note.as_ref();
+        paths.into_iter().flatten().all(|path| path.is_absolute())
+            && !(self.new_draft.is_some() && (reader || self.path.is_some() || self.link.is_some()))
+            && !(self.single_file
+                && (self.path.is_none() || self.vault.is_some() || self.link.is_some()))
+            && !(self.path.is_some() && (note.is_some() || self.jump))
+            && note.is_none_or(|note| self.vault.is_some() && !Path::new(note).is_absolute())
+    }
+}
+
+/// An upper bound of the length in the argument of a new process, in bytes and
+/// in UTF-16 units: Windows puts a backslash before a quote or a backslash.
+pub(super) fn cost(request: &Request) -> usize {
+    let json = serde_json::to_vec(request).unwrap_or_default();
+    let quoted = json.iter().filter(|b| matches!(b, b'"' | b'\\')).count();
+    json.len() + quoted + 1
+}
+
+/// The value of `--reopen`. Requests that no launch can make are refused.
+pub fn parse_reopen(value: &OsStr) -> anyhow::Result<Vec<Request>> {
+    let mut requests: Vec<Request> = serde_json::from_slice(value.as_encoded_bytes())?;
+    requests.retain(Request::is_launch);
+    anyhow::ensure!(!requests.is_empty(), "--reopen has no valid request");
+    // A plain start only raises the app, and the others do that as well.
+    if requests.iter().any(Request::has_target) {
+        requests.retain(Request::has_target);
+    }
+    Ok(requests)
 }
 
 impl Queue {
-    pub fn new(
+    pub fn new(lock: Ownership, requests: async_channel::Receiver<Request>) -> Rc<Self> {
+        Self::restarting(lock, requests, start)
+    }
+
+    pub(super) fn restarting(
         lock: Ownership,
         requests: async_channel::Receiver<Request>,
-        stay_closed: fn() -> bool,
+        restart: impl Fn(Vec<OsString>) -> anyhow::Result<()> + 'static,
     ) -> Rc<Self> {
         Rc::new(Self {
-            lock: Cell::new(Some(lock)),
+            lock: RefCell::new(Some(lock)),
             requests,
             late: RefCell::default(),
             by_user: Cell::new(false),
-            stay_closed,
+            restart: Box::new(restart),
         })
+    }
+
+    /// The quit has begun: from now on the listener answers "OK" only to what
+    /// the next start can still carry.
+    fn begin(&self) {
+        let lock = self.lock.borrow();
+        let Some(mut room) = lock.as_ref().map(Ownership::room) else {
+            return;
+        };
+        if room.is_some() {
+            return;
+        }
+        let (mut free, mut lost) = (LIMIT, 0);
+        let mut late = self.late.borrow_mut();
+        late.extend(std::iter::from_fn(|| self.requests.try_recv().ok()));
+        late.retain(|request| {
+            let left = free.checked_sub(cost(request));
+            free = left.unwrap_or(free);
+            lost += usize::from(left.is_none());
+            left.is_some()
+        });
+        *room = Some(free);
+        if lost > 0 {
+            diagnostic_error!("Too much arrived before the quit: {lost} not reopened");
+        }
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn quit_with(&self, late: Vec<Request>) {
+        self.by_user.set(true);
+        self.late.replace(late);
     }
 
     /// Open requests on the UI thread until the app quits.
@@ -61,13 +146,14 @@ impl Queue {
             if closed.get() && cx.windows().is_empty() {
                 queue.by_user.set(true);
             }
+            queue.begin();
             #[cfg(target_os = "macos")]
             let queue = queue.clone();
             async move {
                 // AppKit ends the process without returning to `run`. GPUI polls
                 // this after every quit observer has saved.
                 #[cfg(target_os = "macos")]
-                reopen(queue.finish());
+                queue.restart();
             }
         })
         .detach();
@@ -90,20 +176,41 @@ impl Queue {
         .detach();
     }
 
-    /// Stop answering, release the lock and return what is left to open.
-    /// A request is answered only after it was queued, and a closed queue takes
-    /// none, so none is lost in between.
-    pub fn finish(&self) -> Vec<Request> {
+    /// Stop answering, release the lock and start Okilum again with what is left
+    /// to open. Nothing may run in this process after it. A request is answered
+    /// only after it was queued, and a closed queue takes none, so none is lost
+    /// in between.
+    pub fn restart(&self) {
         self.requests.close();
         let mut left = self.late.take();
         while let Ok(request) = self.requests.try_recv() {
             left.push(request);
         }
-        drop(self.lock.take());
-        if !self.by_user.get() || (self.stay_closed)() {
-            left.clear();
+        let Some(lock) = self.lock.take() else {
+            return;
+        };
+        let index_dir = lock.index_dir.clone();
+        drop(lock);
+        if left.is_empty() || !self.by_user.get() || STAY_CLOSED.load(Ordering::SeqCst) {
+            return;
         }
-        left
+        // The options of this process; each request carries its own.
+        let mut arguments: Vec<OsString> = Vec::new();
+        if okilum_shell_kit::reader_history::recording_disabled() {
+            arguments.push("--no-history".into());
+        }
+        if let Some(index_dir) = index_dir {
+            arguments.extend(["--index-dir".into(), index_dir.into()]);
+        }
+        let started = serde_json::to_string(&left)
+            .map_err(Into::into)
+            .and_then(|json| {
+                arguments.extend(["--reopen".into(), json.into()]);
+                (self.restart)(arguments)
+            });
+        if let Err(error) = started {
+            diagnostic_error!("Cannot reopen what arrived during the quit: {error:#}");
+        }
     }
 }
 
@@ -111,32 +218,24 @@ impl Queue {
 pub fn quit(cx: &mut App) {
     if let Some(serving) = cx.try_global::<Serving>() {
         serving.0.by_user.set(true);
+        // On macOS the updater can still cancel this quit.
+        if !cfg!(target_os = "macos") {
+            serving.0.begin();
+        }
     }
     cx.quit();
-}
-
-/// Start Okilum again with `requests`. Nothing may run in this process after it.
-pub fn reopen(requests: Vec<Request>) {
-    if requests.is_empty() {
-        return;
-    }
-    if let Err(error) = start(&requests) {
-        diagnostic_error!("Cannot reopen what arrived during the quit: {error:#}");
-    }
 }
 
 /// Replace this process: systemd ends every other process of a user service
 /// with its main one, so a child would not survive (#3077).
 #[cfg(target_os = "linux")]
-fn start(requests: &[Request]) -> anyhow::Result<()> {
+pub(super) fn start(arguments: Vec<OsString>) -> anyhow::Result<()> {
     use std::os::unix::process::CommandExt as _;
     let launcher = crate::draft_shortcut_launcher::executable()?;
     // A package update replaced the file of the running app.
     let launcher = launcher.trim_end_matches(" (deleted)");
     let mut command = std::process::Command::new(launcher);
-    command
-        .arg("--reopen")
-        .arg(serde_json::to_string(requests)?);
+    command.args(arguments);
     if std::env::var_os("APPDIR").is_some() {
         for name in ["APPIMAGE", "APPDIR", "LD_LIBRARY_PATH"] {
             command.env_remove(name);
@@ -163,7 +262,7 @@ fn start(requests: &[Request]) -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn start(requests: &[Request]) -> anyhow::Result<()> {
+pub(super) fn start(arguments: Vec<OsString>) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let executable = std::env::current_exe()?;
     let bundle = executable
@@ -172,21 +271,22 @@ fn start(requests: &[Request]) -> anyhow::Result<()> {
         .context("Okilum does not run from an app bundle")?;
     let mut command = std::process::Command::new("/usr/bin/open");
     command.arg("-n").arg(bundle);
-    if let Ok(state) = std::env::var("OKILUM_STATE_DIR") {
-        command.args(["--env", &format!("OKILUM_STATE_DIR={state}")]);
+    // The new process does not inherit this environment.
+    for (mut name, value) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("OKILUM_") {
+            name.push("=");
+            name.push(value);
+            command.arg("--env").arg(name);
+        }
     }
-    command
-        .args(["--args", "--reopen"])
-        .arg(serde_json::to_string(requests)?)
-        .spawn()?;
+    command.arg("--args").args(arguments).spawn()?;
     Ok(())
 }
 
 #[cfg(windows)]
-fn start(requests: &[Request]) -> anyhow::Result<()> {
+pub(super) fn start(arguments: Vec<OsString>) -> anyhow::Result<()> {
     std::process::Command::new(std::env::current_exe()?)
-        .arg("--reopen")
-        .arg(serde_json::to_string(requests)?)
+        .args(arguments)
         .spawn()?;
     Ok(())
 }

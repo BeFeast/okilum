@@ -146,8 +146,13 @@ the quitting process starts Okilum again as its very last act, with
   the queue.
 - It starts again only after Quit in Okilum or after the last window closed. A
   SIGTERM, a logout, Quit from the macOS Dock and an update restart start
-  nothing, and neither does a macOS quit that installs an update. A link that
-  arrives during such a quit is lost.
+  nothing, and neither does a quit while an update helper waits for this process
+  to end (AppImage, Velopack, Sparkle). A link that arrives then is lost.
+- The new process gets the options of the old one (`--no-history`,
+  `--index-dir`) and opens the requests in its own profile only.
+- One start carries at most 28,000 bytes, counted with the quoting of a Windows
+  command line. During the quit a request beyond that is not answered "OK". If
+  more was queued before the quit, the rest is dropped and its number is logged.
 
 ## Web form
 

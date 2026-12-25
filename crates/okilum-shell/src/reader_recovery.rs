@@ -6,10 +6,6 @@ use gpui::App;
 use gpui::Global;
 use std::{path::Path, sync::Arc};
 
-/// The session or an administrator ended this process (SIGTERM, SIGINT).
-pub(crate) static TERMINATED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 /// Signal callbacks do only atomic stores. Saving, marker cleanup and GPUI
 /// shutdown always run on the normal application thread, never in a handler.
 #[cfg(unix)]
@@ -32,7 +28,7 @@ impl TerminationSignals {
             let registration = unsafe {
                 signal_hook_registry::register(signal.as_raw(), move || {
                     requested.store(true, std::sync::atomic::Ordering::SeqCst);
-                    TERMINATED.store(true, std::sync::atomic::Ordering::SeqCst);
+                    okilum_shell_platform::reader_instance::stay_closed();
                 })?
             };
             signals.registrations.push(registration);

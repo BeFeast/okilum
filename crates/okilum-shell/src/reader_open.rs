@@ -120,7 +120,7 @@ pub(crate) fn parse_args(
                     continue;
                 }
                 Some("--reopen") => {
-                    opts.reopen = serde_json::from_slice(value()?.as_encoded_bytes())?;
+                    opts.reopen = super::reader_instance::parse_reopen(&value()?)?;
                     continue;
                 }
                 Some("--update-restart-attempt") => {

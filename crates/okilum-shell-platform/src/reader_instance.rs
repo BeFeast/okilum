@@ -4,12 +4,12 @@
 use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 #[path = "reader_instance/quit.rs"]
 mod quit;
-pub use quit::{quit, reopen, Queue};
+pub use quit::{parse_reopen, quit, stay_closed, Queue};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Endpoint {
@@ -115,11 +115,23 @@ const DESCRIPTOR: &str = "reader-instance.json";
 const ENDPOINT: &str = "endpoint";
 const ENDPOINT_RETRY: Duration = Duration::from_secs(2);
 
+type Room = Arc<Mutex<Option<usize>>>;
+
 /// Holds the instance lock. A retry of a refused endpoint has ended before the
 /// lock is released, so it cannot overwrite a successor's.
 pub struct Ownership {
     retry: Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
+    /// `--index-dir` of this process.
+    index_dir: Option<PathBuf>,
+    /// Set once a quit has begun: what its restart can still carry.
+    room: Room,
     _lock: std::fs::File,
+}
+
+impl Ownership {
+    fn room(&self) -> MutexGuard<'_, Option<usize>> {
+        self.room.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl Drop for Ownership {
@@ -176,7 +188,7 @@ pub fn connect_reopening(
     directory: PathBuf,
     intent: LaunchIntent,
     reservation: Option<StartupReservation>,
-    reopen: Vec<Request>,
+    mut reopen: Vec<Request>,
 ) -> anyhow::Result<Instance> {
     let reserved = match reservation {
         Some(reservation) => {
@@ -192,11 +204,31 @@ pub fn connect_reopening(
         Some(lock) => (lock, true),
         None => (open_lock(&directory)?, false),
     };
-    let ownership = if already_held {
+    let mut ownership = if already_held {
         Ok(())
     } else {
         lock.try_lock()
     };
+    let index_dir = absolute(
+        &intent.index_dir,
+        &std::env::current_dir().unwrap_or_default(),
+    );
+    // An ordinary launch asks the owner once. Reopened requests were answered
+    // "OK" before, so they outlive an owner that quits while it takes them.
+    let mut tries = if reopen.is_empty() { 1 } else { 3 };
+    if reopen.is_empty() && matches!(ownership, Err(std::fs::TryLockError::WouldBlock)) {
+        reopen.push(intent.request(&directory)?);
+    }
+    while matches!(ownership, Err(std::fs::TryLockError::WouldBlock)) {
+        let Err(error) = forward_all(&directory, &mut reopen) else {
+            return Ok(Instance::Forwarded);
+        };
+        tries -= 1;
+        if tries == 0 {
+            return Err(error);
+        }
+        ownership = lock.try_lock();
+    }
     match ownership {
         Ok(()) => {
             let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
@@ -208,13 +240,20 @@ pub fn connect_reopening(
             let descriptor = serde_json::to_vec(&endpoint)?;
             let unpublished = publish_or_withdraw(&directory, &descriptor)?;
             let (send, receive) = async_channel::unbounded();
-            for request in reopen {
+            // Their senders may ask again too, if the answer was lost.
+            let mut delivered_drafts: std::collections::VecDeque<_> = reopen
+                .iter()
+                .filter_map(|request| request.new_draft)
+                .collect();
+            for mut request in reopen {
+                request.session_directory = Some(directory.clone());
                 let _ = send.try_send(request);
             }
+            let room = Room::default();
+            let (admitted, profile) = (room.clone(), directory.clone());
             std::thread::Builder::new()
                 .name("reader-open-intents".into())
                 .spawn(move || {
-                    let mut delivered_drafts = std::collections::VecDeque::new();
                     for connection in listener.incoming() {
                         let Ok(mut stream) = connection else {
                             break;
@@ -228,21 +267,29 @@ pub fn connect_reopening(
                         {
                             continue;
                         }
-                        let Ok(request) = serde_json::from_str::<Request>(&line) else {
+                        let Ok(mut request) = serde_json::from_str::<Request>(&line) else {
                             continue;
                         };
                         if request.nonce != endpoint.nonce {
                             continue;
                         }
+                        request.session_directory = Some(profile.clone());
                         let draft = request.new_draft;
                         // If the first acknowledgement was lost, retrying this
                         // request must not allocate a second scratch draft.
                         if !draft.is_some_and(|id| delivered_drafts.contains(&id)) {
+                            let mut room = admitted.lock().unwrap_or_else(PoisonError::into_inner);
+                            if let Some(free) = room.as_mut() {
+                                let Some(left) = free.checked_sub(quit::cost(&request)) else {
+                                    continue;
+                                };
+                                *free = left;
+                            }
                             if send.try_send(request).is_err() {
                                 break;
                             }
                             if let Some(id) = draft {
-                                if delivered_drafts.len() == 128 {
+                                if delivered_drafts.len() >= 128 {
                                     delivered_drafts.pop_front();
                                 }
                                 delivered_drafts.push_back(id);
@@ -253,6 +300,8 @@ pub fn connect_reopening(
                 })?;
             let mut owner = Ownership {
                 retry: None,
+                index_dir,
+                room,
                 _lock: lock,
             };
             if unpublished {
@@ -273,18 +322,7 @@ pub fn connect_reopening(
             }
             Ok(Instance::Primary(owner, receive))
         }
-        Err(std::fs::TryLockError::WouldBlock) => {
-            let requests = if reopen.is_empty() {
-                vec![intent.request(&directory)?]
-            } else {
-                reopen
-            };
-            for request in requests {
-                forward(&directory, request)?;
-            }
-            Ok(Instance::Forwarded)
-        }
-        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+        Err(error) => Err(std::io::Error::from(error).into()),
     }
 }
 
@@ -313,7 +351,16 @@ impl LaunchIntent {
     }
 }
 
-fn forward(directory: &Path, mut request: Request) -> anyhow::Result<()> {
+/// Removes each request that the owner has acknowledged.
+fn forward_all(directory: &Path, requests: &mut Vec<Request>) -> anyhow::Result<()> {
+    while let Some(request) = requests.first_mut() {
+        forward(directory, request)?;
+        requests.remove(0);
+    }
+    Ok(())
+}
+
+fn forward(directory: &Path, request: &mut Request) -> anyhow::Result<()> {
     // The owner may still be writing its endpoint immediately after
     // winning the lock. Retry only that handoff; never start a duplicate.
     let mut last = anyhow::anyhow!("The existing Reader is not responding");
@@ -332,7 +379,7 @@ fn forward(directory: &Path, mut request: Request) -> anyhow::Result<()> {
             stream.set_read_timeout(Some(Duration::from_secs(2)))?;
             stream.set_write_timeout(Some(Duration::from_secs(2)))?;
             request.nonce = endpoint.nonce;
-            serde_json::to_writer(&mut stream, &request)?;
+            serde_json::to_writer(&mut stream, request)?;
             stream.write_all(b"\n")?;
             let mut ack = [0; 3];
             stream.read_exact(&mut ack)?;
@@ -355,7 +402,6 @@ mod quit_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
     pub(super) fn intent() -> LaunchIntent {
