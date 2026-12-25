@@ -1,0 +1,305 @@
+# #4316: a hidden dashboard keeps no retry timer and reads what is still unread as soon
+# as it is shown again. State: a vault on a polled (network) root, a project whose item
+# log cannot be read, and a note in Inbox. Actions: open the dashboard, go to the Inbox
+# note, make the log readable, then «Ask manager» → the project, which shows the same
+# dashboard again. Visible: the read error, then the item within 1.5 s; before the fix it
+# came with the next tick of a 4 s timer. Three rounds, because one can meet that tick.
+# Last, a control: the project picker always makes a new dashboard, which reads the
+# vault at once with or without the fix.
+appearance: light
+network_vault: true
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+note: |
+  # Workspace entry
+
+  Start here before opening Inbox.
+ready_text: Start here before opening Inbox
+region: [310, 42, 1010, 670]
+rig:
+  persistent_pointer: true
+generate:
+  - path: inbox/Field capture.md
+    kind: text
+    text: |
+      # Field capture
+
+      Glaze samples arrived today.
+  - path: state/dev/cedar/@index.md
+    kind: text
+    text: '# Cedar Studio'
+  - path: state/dev/cedar/ops/items/2026-12.jsonl
+    kind: text
+    text: |
+      {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9RA","rev":1,"at":"{now-1h}","project":"cedar","topic":{"id":"cedar/kiln","title":"Kiln"},"kind":"question","status":"open","blocking":true,"title":"Confirm kiln delivery"}
+# Older than the poller's window for a second report of fresh files.
+mtime:
+  state/dev/cedar/ops/items/2026-12.jsonl: 1
+t3_projects:
+  projects:
+    - {id: cedar, title: Cedar Studio, workspaceRoot: '{vault}/state/dev/cedar'}
+  threads:
+    - {id: chosen, projectId: cedar, title: Cedar Manager, status: idle, pinnedAt: '2026-01-01T00:00:00Z'}
+steps:
+  # Two walks of the poller, so that none reports the new folders later.
+  - id: settled
+    wait: 25
+    text: Start here before opening Inbox
+  - id: unreadable-1
+    vault_chmod: {state/dev/cedar/ops/items/2026-12.jsonl: '000'}
+    wait: .5
+  - id: picker-1
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1.5
+    region: &all [0, 35, 1366, 730]
+    text: By activity
+  # The picker keeps its last search.
+  - id: read-error-1
+    keys: [a]
+    mods: [ctrl]
+    type: Cedar Studio
+    type_delay_ms: 30
+    keys_after_type: [Return]
+    wait: 1
+    region: *all
+    text: could not be read
+    text_absent: Confirm kiln delivery
+  - id: inbox-menu-1
+    click: [1312, 22]
+    type: inbox
+    hover: [700, 400]
+    wait: 1.5
+    region: [900, 30, 466, 600]
+    text: Inbox
+  - id: inbox-1
+    keys: [Return]
+    wait: 1.5
+    region: *all
+    text: Field capture
+  - id: note-1
+    click_word: {word: capture, region: [0, 90, 800, 60]}
+    wait: 1.5
+    region: *all
+    text: Glaze samples
+  - id: readable-1
+    vault_chmod: {state/dev/cedar/ops/items/2026-12.jsonl: '644'}
+    wait: .5
+    region: *all
+    text: Glaze samples
+  - id: ask-manager-1
+    click: [562, 104]
+    wait: .8
+  - id: ask-project-1
+    keys: [Down]
+    wait: .4
+    region: *all
+    text: Cedar Studio
+  - id: shown-again-1
+    gate: read-at-once
+    keys: [Return]
+    max_ms: 1500
+    region: &left [0, 35, 805, 700]
+    text: Confirm kiln delivery
+  - id: data-1
+    wait: .5
+    region: *left
+    text: Confirm kiln delivery
+    text_absent: could not be read
+  - id: unreadable-2
+    vault_chmod: {state/dev/cedar/ops/items/2026-12.jsonl: '000'}
+    wait: .5
+  - id: leave-2
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+  - id: picker-2
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1.5
+    region: *all
+    text: By activity
+  - id: read-error-2
+    keys: [a]
+    mods: [ctrl]
+    type: Cedar Studio
+    type_delay_ms: 30
+    keys_after_type: [Return]
+    wait: 1
+    region: *all
+    text: could not be read
+    text_absent: Confirm kiln delivery
+  - id: inbox-menu-2
+    click: [1312, 22]
+    type: inbox
+    hover: [700, 400]
+    wait: 1.5
+    region: [900, 30, 466, 600]
+    text: Inbox
+  - id: inbox-2
+    keys: [Return]
+    wait: 1.5
+    region: *all
+    text: Field capture
+  - id: note-2
+    click_word: {word: capture, region: [0, 90, 800, 60]}
+    wait: 1.5
+    region: *all
+    text: Glaze samples
+  - id: readable-2
+    vault_chmod: {state/dev/cedar/ops/items/2026-12.jsonl: '644'}
+    wait: .5
+    region: *all
+    text: Glaze samples
+  - id: ask-manager-2
+    click: [562, 104]
+    wait: .8
+  - id: ask-project-2
+    keys: [Down]
+    wait: .4
+    region: *all
+    text: Cedar Studio
+  - id: shown-again-2
+    gate: read-at-once
+    keys: [Return]
+    max_ms: 1500
+    region: *left
+    text: Confirm kiln delivery
+  - id: data-2
+    wait: .5
+    region: *left
+    text: Confirm kiln delivery
+    text_absent: could not be read
+  - id: unreadable-3
+    vault_chmod: {state/dev/cedar/ops/items/2026-12.jsonl: '000'}
+    wait: .5
+  - id: leave-3
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+  - id: picker-3
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1.5
+    region: *all
+    text: By activity
+  - id: read-error-3
+    keys: [a]
+    mods: [ctrl]
+    type: Cedar Studio
+    type_delay_ms: 30
+    keys_after_type: [Return]
+    wait: 1
+    region: *all
+    text: could not be read
+    text_absent: Confirm kiln delivery
+  - id: inbox-menu-3
+    click: [1312, 22]
+    type: inbox
+    hover: [700, 400]
+    wait: 1.5
+    region: [900, 30, 466, 600]
+    text: Inbox
+  - id: inbox-3
+    keys: [Return]
+    wait: 1.5
+    region: *all
+    text: Field capture
+  - id: note-3
+    click_word: {word: capture, region: [0, 90, 800, 60]}
+    wait: 1.5
+    region: *all
+    text: Glaze samples
+  - id: readable-3
+    vault_chmod: {state/dev/cedar/ops/items/2026-12.jsonl: '644'}
+    wait: .5
+    region: *all
+    text: Glaze samples
+  - id: ask-manager-3
+    click: [562, 104]
+    wait: .8
+  - id: ask-project-3
+    keys: [Down]
+    wait: .4
+    region: *all
+    text: Cedar Studio
+  - id: shown-again-3
+    gate: read-at-once
+    keys: [Return]
+    max_ms: 1500
+    region: *left
+    text: Confirm kiln delivery
+  - id: data-3
+    wait: .5
+    region: *left
+    text: Confirm kiln delivery
+    text_absent: could not be read
+  - id: unreadable-4
+    vault_chmod: {state/dev/cedar/ops/items/2026-12.jsonl: '000'}
+    wait: .5
+  - id: leave-4
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+  - id: picker-4
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1.5
+    region: *all
+    text: By activity
+  - id: read-error-4
+    keys: [a]
+    mods: [ctrl]
+    type: Cedar Studio
+    type_delay_ms: 30
+    keys_after_type: [Return]
+    wait: 1
+    region: *all
+    text: could not be read
+    text_absent: Confirm kiln delivery
+  - id: inbox-menu-4
+    click: [1312, 22]
+    type: inbox
+    hover: [700, 400]
+    wait: 1.5
+    region: [900, 30, 466, 600]
+    text: Inbox
+  - id: inbox-4
+    keys: [Return]
+    wait: 1.5
+    region: *all
+    text: Field capture
+  - id: note-4
+    click_word: {word: capture, region: [0, 90, 800, 60]}
+    wait: 1.5
+    region: *all
+    text: Glaze samples
+  - id: readable-4
+    vault_chmod: {state/dev/cedar/ops/items/2026-12.jsonl: '644'}
+    wait: .5
+    region: *all
+    text: Glaze samples
+  - id: leave-by-picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+  - id: picker-again
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1.5
+    region: *all
+    text: By activity
+  - id: type-project
+    keys: [a]
+    mods: [ctrl]
+    type: Cedar Studio
+    type_delay_ms: 30
+    wait: 1
+  - id: new-dashboard
+    gate: picker-control
+    keys: [Return]
+    max_ms: 1500
+    region: *left
+    text: Confirm kiln delivery
