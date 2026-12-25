@@ -83,6 +83,19 @@ impl NativeAscii {
         })
     }
 
+    /// Adds the advances of the glyphs in `layout`.
+    pub(super) fn add_advances(
+        &mut self,
+        layout: &LineLayout,
+        size: Pixels,
+        font: FontId,
+        shaper: &dyn PlatformTextSystem,
+    ) -> Option<()> {
+        let glyphs = layout.runs.iter().flat_map(|run| &run.glyphs);
+        self.advances = advances(size, font, glyphs, Some(self), shaper)?.into();
+        Some(())
+    }
+
     /// Plans an edit of this line, whose previous layout is `old`, into
     /// `text`: its changed words are the admitted `middle` shape. `prefix` and
     /// `suffix` are the unchanged byte counts; `left_at` indexes the first

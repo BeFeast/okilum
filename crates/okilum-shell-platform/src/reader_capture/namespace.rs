@@ -424,7 +424,9 @@ mod tests {
     use std::os::unix::{ffi::OsStringExt, fs::symlink};
 
     fn fixture() -> (tempfile::TempDir, Binding, Snapshot) {
-        let temp = tempfile::tempdir().unwrap();
+        // Capture storage must be the real path: macOS reaches its temporary
+        // directory through a symlink (/var), which `prepare` refuses.
+        let temp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let root = temp.path().join("vault");
         let session = temp.path().join("session");
         std::fs::create_dir(&root).unwrap();
@@ -555,6 +557,14 @@ mod tests {
         symlink(&snapshot.session, &alias).unwrap();
         let mut changed = binding.clone();
         changed.session = Some(alias);
+        assert!(Snapshot::capture(snapshot.root.clone(), &changed)
+            .unwrap()
+            .prepare()
+            .is_err());
+        // A symlink above the session folder is refused like the folder itself.
+        let above = temp.path().join("above");
+        symlink(temp.path(), &above).unwrap();
+        changed.session = Some(above.join("session"));
         assert!(Snapshot::capture(snapshot.root.clone(), &changed)
             .unwrap()
             .prepare()

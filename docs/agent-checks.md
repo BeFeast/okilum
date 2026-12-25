@@ -180,6 +180,9 @@ Forgejo CI does not run on PRs; main has no required status checks. Forgejo
 suites run nightly and on workflow_dispatch; pre-Stable certification remains
 source-pinned, dispatched at night or by hand. Main pushes only mirror source and build the beta of
 that exact commit for every OS.
+`macos-platform-nightly.yml` runs the complete `okilum-shell-platform` suite on a
+hosted Mac once a day on main (#4336). A second tick retries when GitHub had no
+Mac for the first; nothing waits for either.
 Ordinary fast manual retries on one ref supersede older manual runs; each
 certified source has its own concurrency group and is never cancelled, so the
 certifications of two Stable candidates run at the same time.

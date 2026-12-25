@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR. A split PR that moves tests out of the shell adds their modules to the Reader harness crates/okilum-shell/tests/reader.rs, keeping the module paths, and adds no new [[test]] target: every okilum-shell test binary links the whole shell (~1.2 GB with debug info), and ~115 separate targets filled the CI runner disk (#4016). Only a suite that needs its own global allocator or other process-wide setup gets its own binary (tests/reader_incremental.rs).",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 108838,
+      "max_lines": 108600,
       "measured": {
-        "lines": 107838,
-        "commit": "Shell split: connect the OS name of the version line (Refs #3241)",
-        "date": "2026-12-24",
-        "lowered_from": 108900,
-        "reason": "Move the New draft system shortcut (draft_shortcut.rs and its Hyprland, portal, macOS and Wayland files, 1 test) and the OS name of the version line (2 tests) to okilum-shell-platform. Reduce shell sources by 1,060 lines and retain 1,000 lines of headroom for the six finished fixes that add about 660 lines."
+        "lines": 108097,
+        "commit": "Shell split: connect the Rules, Manager link, confirm and diagnostics tests (Refs #3241)",
+        "date": "2026-12-25",
+        "lowered_from": 108838,
+        "reason": "Move the source edit latency trace to okilum-shell-platform and the mounted Rules (2 tests), Manager link (2), confirm (1) and diagnostics (4) tests to the Reader harness, and delete a source file no module named. Reduce shell sources by 765 lines and retain about 500 lines of headroom."
       },
       "raised": [
         {
