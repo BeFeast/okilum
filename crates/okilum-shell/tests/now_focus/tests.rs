@@ -11,6 +11,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 const EMPTY_FEED: &str = r#"{"version":2,"generated_at":"2026-11-27T18:05:00Z","groups":[]}"#;
+/// One case to decide: its row has a text field.
+const CASE_FEED: &str = r#"{"version":2,"generated_at":"2026-11-27T18:05:00Z","groups":[
+    {"id":"answer","items":[{"id":"case","group":"answer","kind":"question","area":"lab",
+        "title":"Release channel","source_path":"state/lab/case.md","overdue":false,
+        "answer_target":{"kind":"case","path":"state/lab/case.md"}}]}]}"#;
 
 struct Fixture {
     reader: FocusReader,
@@ -30,6 +35,9 @@ fn open<'a>(
     std::fs::create_dir_all(root.join("@views/out")).unwrap();
     let root = root.canonicalize().unwrap();
     std::fs::write(root.join("state/lab/@index.md"), "# Lab\n\n## Intentions\n").unwrap();
+    let case =
+        "---\ntype: case\ncase_status: needs-decision\n---\n# Release channel\n\n## History\n";
+    std::fs::write(root.join("state/lab/case.md"), case).unwrap();
     std::fs::write(root.join("Feed.md"), "# Morning briefing\n").unwrap();
     std::fs::write(root.join("Other.md"), "# Field notebook\n").unwrap();
     let path = root.join("@views/out/now.json");
@@ -76,6 +84,20 @@ fn click(visual: &mut VisualTestContext, selector: &'static str) {
         .unwrap_or_else(|| panic!("{selector} is drawn"));
     visual.simulate_click(bounds.center(), Modifiers::default());
     settle(visual);
+}
+
+/// From the first heading past the second one to the case, then into its field.
+fn focus_the_decision_field(visual: &mut VisualTestContext) {
+    press(visual, "down down tab");
+    visual.simulate_input("draft");
+    settle(visual);
+    visual.update(|window, _| {
+        let typing = window.context_stack();
+        assert!(
+            typing.iter().any(|context| context.contains("Input")),
+            "control: Tab puts the focus in the Decision field"
+        );
+    });
 }
 
 /// Quick Open opens, closes with Escape, and opens again without a click.
@@ -144,20 +166,12 @@ fn issue4317_shortcuts_work_while_now_is_prepared(cx: &mut TestAppContext) {
 fn issue4317_shortcuts_work_after_the_shown_feed_disappears(cx: &mut TestAppContext) {
     // With the focus on the feed itself, then in a field of the feed.
     for in_field in [false, true] {
-        let (fixture, visual) = open(cx, Some(EMPTY_FEED));
+        let feed = if in_field { CASE_FEED } else { EMPTY_FEED };
+        let (fixture, visual) = open(cx, Some(feed));
         click(visual, "left-mode-now");
-        assert!(drawn(visual, "now-feed-empty"));
+        assert!(drawn(visual, "now-feed-pane"));
         if in_field {
-            press(visual, "tab");
-            visual.simulate_input("draft");
-            settle(visual);
-            visual.update(|window, _| {
-                let typing = window.context_stack();
-                assert!(
-                    typing.iter().any(|context| context.contains("Input")),
-                    "control: Tab puts the focus in the Intention field"
-                );
-            });
+            focus_the_decision_field(visual);
         }
         std::fs::remove_file(&fixture.feed).unwrap();
         visual.update(|_, cx| fixture.reader.refresh_now_feed(cx));
@@ -165,19 +179,19 @@ fn issue4317_shortcuts_work_after_the_shown_feed_disappears(cx: &mut TestAppCont
         assert!(drawn(visual, "now-heading-active"), "the feed is gone");
         assert_shortcuts(&fixture, visual, "feed gone");
         // The feed comes back and takes its own keys again.
-        std::fs::write(&fixture.feed, EMPTY_FEED).unwrap();
+        std::fs::write(&fixture.feed, feed).unwrap();
         visual.update(|_, cx| fixture.reader.refresh_now_feed(cx));
         settle(visual);
-        assert!(drawn(visual, "now-feed-empty"), "the feed is back");
+        assert!(drawn(visual, "now-feed-pane"), "the feed is back");
         assert_shortcuts(&fixture, visual, "feed back");
     }
 }
 
 #[gpui::test]
 fn issue4317_shortcuts_work_after_a_field_of_now_is_left_for_tree(cx: &mut TestAppContext) {
-    let (fixture, visual) = open(cx, Some(EMPTY_FEED));
+    let (fixture, visual) = open(cx, Some(CASE_FEED));
     click(visual, "left-mode-now");
-    press(visual, "tab");
+    focus_the_decision_field(visual);
     visual.update(|window, cx| fixture.reader.toggle_left_mode(window, cx));
     settle(visual);
     assert!(!drawn(visual, "now-feed-pane"), "back to the note");
