@@ -1,0 +1,44 @@
+# Issue #4333: Alt+Q opens Queue edit in Read mode (Ctrl+Shift+A opened the
+# default editor instead), and the palette names the key.
+note: |
+  # Orchard
+
+  Pears ripen slowly here.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+region: [0, 0, 1366, 768]
+ready_text: Pears ripen slowly here
+steps:
+  - id: before
+    text: Pears ripen slowly here
+    text_absent: Queue edit
+  - id: select-word
+    click_word: {word: ripen, count: 2}
+    hover: [700, 450]
+    wait: 0.5
+    # Light theme selection background #C9DEFA over "ripen": without a
+    # selection the shortcut has nothing to queue.
+    pixels:
+      region: [404, 188, 42, 22]
+      expression: 'abs(r-0.79)<0.04 && abs(g-0.87)<0.04 && abs(b-0.98)<0.04 ? 1 : 0'
+      min: 200
+      max: 924
+  - id: queue-edit
+    keys: [q]
+    mods: [alt]
+    wait: 0.6
+    text: ["Queue edit", "instruction for the agent"]
+  - id: close-prompt
+    keys: [Escape]
+    wait: 0.5
+  - id: open-palette
+    keys: [k]
+    mods: [ctrl]
+    wait: 0.6
+  - id: palette-names-the-key
+    type: Queue edit
+    wait: 0.8
+    text: ["Queue edit", "Alt+Q"]

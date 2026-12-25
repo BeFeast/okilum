@@ -314,20 +314,95 @@ impl Reader {
         let Some(path) = self.sidebar_path.clone() else {
             return;
         };
+        let saves = self.sidebar_saves.clone();
+        let sequence = saves.next(&path);
+        if self.sidebar.is_unread() {
+            return Self::recover_sidebar(path, sequence, saves, cx);
+        }
         let state = self.sidebar.clone();
         let root = self.vault_root.clone();
         let navigation = self.navigation_paths();
-        let latest = self.sidebar_save_sequence.clone();
-        let sequence = latest.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let executor = cx.background_executor().clone();
         cx.background_executor()
             .spawn(async move {
-                if let Err(error) = reader_path_moves::save_sidebar(
-                    state, &path, &root, navigation, sequence, &latest,
-                ) {
-                    diagnostic_error!("Could not save sidebar state: {error:#}");
+                for pause in reader_sidebar::recovery::ATTEMPTS {
+                    if !pause.is_zero() {
+                        executor.timer(pause).await;
+                    }
+                    let (state, navigation) = (state.clone(), navigation.clone());
+                    match reader_path_moves::save_sidebar(
+                        state, &path, &root, navigation, sequence, &saves,
+                    ) {
+                        Ok(()) => return,
+                        Err(error) => {
+                            diagnostic_error!("Could not save sidebar state: {error:#}")
+                        }
+                    }
                 }
             })
             .detach();
+    }
+
+    /// Nothing is saved over a state that was not read (#4245): commit this
+    /// session's changes to the latest one, then go on with the result. A
+    /// newer save takes the remaining attempts over.
+    fn recover_sidebar(
+        path: PathBuf,
+        sequence: u64,
+        saves: Arc<reader_sidebar::recovery::Saves>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            for pause in reader_sidebar::recovery::ATTEMPTS {
+                if !pause.is_zero() {
+                    cx.background_executor().timer(pause).await;
+                }
+                if !saves.is_latest(sequence) {
+                    return;
+                }
+                let Ok(Some(snapshot)) = this.read_with(cx, |this, _| {
+                    let current = this.sidebar_path.as_ref() == Some(&path);
+                    current.then(|| this.sidebar.clone())
+                }) else {
+                    return;
+                };
+                let (state, file) = (snapshot.clone(), path.clone());
+                let commit = cx
+                    .background_executor()
+                    .spawn(async move { state.try_commit(&file, sequence) });
+                let Some(saved) = commit.await else {
+                    continue;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    // `None`: the vault was left, even if it is open again.
+                    if let Some(changed) = this.sidebar.settle(&snapshot, saved) {
+                        if changed {
+                            this.save_sidebar(cx);
+                        } else {
+                            this.sidebar_saves.settled();
+                        }
+                        // First sightings and removals come from the file.
+                        this.inbox_source = None;
+                        this.sync_sidebar(cx);
+                        cx.notify();
+                    }
+                });
+                return;
+            }
+        })
+        .detach();
+    }
+
+    /// The window, the vault or the app closes: the last chance for a state
+    /// that is still unread or whose latest save has not succeeded. Quit waits
+    /// for this only as long as for any other observer.
+    pub(super) fn finish_sidebar(&mut self, cx: &App) -> Task<()> {
+        let path = self.sidebar_path.as_deref();
+        let Some(last) = path.and_then(|path| self.sidebar.close(path, &self.sidebar_saves)) else {
+            return Task::ready(());
+        };
+        self.sidebar_path = None;
+        cx.background_executor().spawn(async move { last.commit() })
     }
 
     pub(super) fn note_opened(&mut self, cx: &mut Context<Self>) {
@@ -347,7 +422,7 @@ impl Reader {
                 .unwrap_or(Path::new(""));
             self.load_quick_folder(okilum_core::vault::note_path(parent), cx);
         }
-        self.load_sidebar_state();
+        self.load_sidebar_state(cx);
         let rel = self.pane.current_rel.clone();
         if self.sidebar.record_open(&rel, reader_sidebar::now()) {
             self.save_sidebar(cx);
@@ -356,7 +431,7 @@ impl Reader {
 
     /// Switch sidebar state to the current root before anything records into
     /// it. Only the very first load keeps opens recorded before it.
-    pub(super) fn load_sidebar_state(&mut self) {
+    pub(super) fn load_sidebar_state(&mut self, cx: &App) {
         let path = self
             .session_directory
             .as_ref()
@@ -364,11 +439,13 @@ impl Reader {
         if path == self.sidebar_path {
             return;
         }
+        let first = self.sidebar_path.is_none();
+        self.finish_sidebar(cx).detach();
         let mut state = path
             .as_deref()
-            .map(reader_sidebar::State::load)
+            .map(reader_sidebar::State::open)
             .unwrap_or_default();
-        if self.sidebar_path.is_none() {
+        if first {
             for (rel, at) in self.sidebar.recent.iter().rev() {
                 if !state.recent.iter().any(|(p, _)| p == rel) {
                     state.record_open(rel, *at);
@@ -378,6 +455,7 @@ impl Reader {
         self.clear_open_vault_notes();
         self.sidebar = state;
         self.sidebar_path = path;
+        self.sidebar_saves = Arc::default();
         self.workbench_scroll = ScrollHandle::new();
         self.inbox.clear();
         self.inbox_source = None;
@@ -389,6 +467,8 @@ impl Reader {
     /// Show hidden files (#395): per root, remembered with the sidebar.
     pub(super) fn toggle_hidden_files(&mut self, cx: &mut Context<Self>) {
         self.sidebar.show_hidden = !self.sidebar.show_hidden;
+        self.sidebar
+            .chose(reader_sidebar::recovery::Choice::Hidden, "");
         self.tree.set_show_hidden(self.sidebar.show_hidden);
         self.tree_revealed.clear();
         self.save_sidebar(cx);
@@ -417,7 +497,7 @@ impl Reader {
         if self.single_file {
             return;
         }
-        self.load_sidebar_state();
+        self.load_sidebar_state(cx);
         self.refresh_agents_offer(cx);
         self.refresh_logs_offer(cx);
         self.refresh_tree_rules(cx);

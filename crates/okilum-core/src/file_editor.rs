@@ -2414,6 +2414,22 @@ mod tests {
     }
 
     #[test]
+    fn hard_linked_notes_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let state = root.join("state");
+        let path = root.join("note.md");
+        fs::write(&path, "base").unwrap();
+        // Positive control: the note opens while it has one name.
+        drop(FileEditor::open_in_vault(&root, &path, &state).unwrap());
+        fs::hard_link(&path, root.join("hard.md")).unwrap();
+        for note in [&path, &root.join("hard.md")] {
+            assert!(FileEditor::open_in_vault(&root, note, &state).is_err());
+            assert!(FileEditor::open(note, &state).is_err());
+        }
+    }
+
+    #[test]
     fn lossless_and_recovery() {
         for original in [
             "\u{feff}---\r\ntitle: Привет 🧠\r\n---\r\nbody\r\n".to_owned(),

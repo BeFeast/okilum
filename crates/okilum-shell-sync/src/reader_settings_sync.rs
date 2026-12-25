@@ -601,6 +601,10 @@ impl SyncSettings {
                     }
                     this.busy = false;
                     this.refreshing = false;
+                    #[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
+                    {
+                        this.presentation.helper_notice = health::helper_notice();
+                    }
                     let succeeded = result.is_ok();
                     match result {
                         Ok(output) => {
@@ -1961,7 +1965,9 @@ mod isolated_helper_lifecycle {
         Ok(None)
     }
 
-    pub fn restart_replaced_helper() -> anyhow::Result<Option<replaced::Outcome>> {
+    pub fn restart_replaced_helper(
+        _: &okilum_t3::NetworkAccess,
+    ) -> anyhow::Result<Option<replaced::Outcome>> {
         Ok(None)
     }
 }

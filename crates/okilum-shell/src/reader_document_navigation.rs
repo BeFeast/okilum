@@ -546,8 +546,11 @@ impl Reader {
             cx.notify();
             return;
         }
-        self.visible_markdown()
-            .update(cx, |s, cx| s.step_search_match(delta, cx));
+        let shown = self.visible_markdown();
+        if self.pane.query_navigation.note_shown() && shown.read(cx).search_status().1 > 0 {
+            self.cancel_pending_landing();
+        }
+        shown.update(cx, |s, cx| s.step_search_match(delta, cx));
         cx.notify();
     }
 
@@ -593,6 +596,7 @@ impl Reader {
 
     pub(super) fn cancel_pending_landing(&mut self) {
         self.clear_landing_notice();
+        self.pane.query_navigation.forget_stand_in();
         self.pane.navigation.pending_landing = None;
         self.pane.navigation.landing_generation =
             self.pane.navigation.landing_generation.wrapping_add(1);
@@ -685,7 +689,13 @@ impl Reader {
             cx.notify();
             return true;
         }
-        if self.pane.query_navigation.pending.get() {
+        // Scrolling the note that stands in for a page is the newer wish (#4262).
+        let navigation = &self.pane.query_navigation;
+        if navigation.scrolled(&self.pane.content, cx) {
+            self.cancel_pending_landing();
+            return true;
+        }
+        if navigation.pending.get() {
             return false;
         }
         let query = self.pane.query_navigation.active.borrow().clone();

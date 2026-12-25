@@ -7,15 +7,27 @@ license = "MIT"
 [[bin]]
 name = "okilum-cored"
 path = "src/main.rs"
+required-features = ["brain"]
+
+# The installed app links this library as `okilum cored …` (#4282).
+[lib]
+name = "okilum_cored"
+path = "src/lib.rs"
+doctest = false
+
+[features]
+default = ["brain"]
+# The AI Brain service of the `okilum-cored` executable; the app links without it.
+brain = ["okilum-core/brain", "dep:okilum-brain"]
 
 [dependencies]
-okilum-core = { workspace = true, features = ["brain"] }
+okilum-core = { workspace = true }
 anyhow.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 serde.workspace = true
 serde_json.workspace = true
 
-okilum-brain = { path = "../okilum-brain" }
+okilum-brain = { path = "../okilum-brain", optional = true }
 
 [dev-dependencies]
 # Private writer state and temp directory per test process (#3271).

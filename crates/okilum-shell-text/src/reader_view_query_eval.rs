@@ -1,7 +1,8 @@
 //! Declarative view-query state, navigation landing, and background evaluation
 //! extracted from `reader_view_query/mod.rs` (epic #3241).
-use gpui::{px, App, Entity, EntityId, ListOffset, Task};
-use gpui_component::text::TextViewState;
+use gpui::{px, App, Entity, EntityId, ListOffset, ScrollDelta, ScrollEvent, Task, TouchPhase};
+use gpui_component::text::{SelectionFormat, TextViewState};
+use okilum_core::agent_edit_queue;
 use okilum_core::document_links::HeadingEntry;
 use okilum_core::records::{
     area_home,
@@ -13,11 +14,58 @@ use okilum_core::vault::Vault;
 use okilum_core::view;
 use okilum_shell_kit::reader_ui_state::{GeneratedPlace, Position};
 use std::collections::BTreeMap;
+use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::reader_view_query_index::Index;
 use crate::reader_view_query_markdown::unavailable;
 use crate::reader_view_query_ui::{render_document, Blocks, Expansion};
+
+/// Momentum comes once per frame, so a longer silence is the end of it. The
+/// Kit's bounce uses the same limit.
+const MOMENTUM_GAP: Duration = Duration::from_millis(250);
+
+/// Fingers that never pause look like momentum on Wayland, so what is left over
+/// also ends some time after the arrival. The fastest fling GPUI knows, 8000
+/// pixels per second, takes 3.3 s to stop at the rate of `UIScrollView`.
+const LONGEST_MOMENTUM: Duration = Duration::from_millis(3400);
+
+/// Tells scrolling that began on this document from what is left of a gesture
+/// made on the one before it (#4262).
+///
+/// GPUI does not mark momentum: on macOS it comes as `Moved` after `Ended`, and
+/// Wayland sends `Moved` for all of a gesture. So a precise `Moved` continues
+/// the events before it until they pause. A wheel with notches sends lines and
+/// has no momentum.
+#[derive(Default)]
+pub struct Scrolling {
+    last: Option<Instant>,
+    /// When the document was shown, until a scroll begins on it.
+    arrived: Option<Instant>,
+}
+
+impl Scrolling {
+    /// Another document is shown: the gesture under way was not made on it.
+    pub fn arrive(&mut self, now: Instant) {
+        self.arrived = Some(now);
+    }
+
+    /// Whether `event` belongs to a gesture from before the last arrival.
+    pub fn left_over(&mut self, event: &ScrollEvent, now: Instant) -> bool {
+        let since = |at: Option<Instant>, limit| {
+            at.is_none_or(|at| now.saturating_duration_since(at) >= limit)
+        };
+        let over = since(self.last, MOMENTUM_GAP) || since(self.arrived, LONGEST_MOMENTUM);
+        let notched = matches!(event.delta, ScrollDelta::Lines(_));
+        if over || notched || event.touch_phase == TouchPhase::Started {
+            self.arrived = None;
+        }
+        self.last = Some(now);
+        self.arrived.is_some()
+    }
+}
 
 #[derive(Default)]
 pub struct Navigation {
@@ -26,6 +74,8 @@ pub struct Navigation {
     /// The page of this document while something else is drawn in its place.
     pub hidden: std::cell::RefCell<Option<Content>>,
     wish: std::cell::Cell<Option<Wish>>,
+    /// Where the last frame left the note that stands in for its page.
+    stand_in: Rc<std::cell::Cell<Option<Seen>>>,
 }
 
 /// A place that was asked for before the vault's index was ready. The page did
@@ -34,11 +84,24 @@ pub struct Navigation {
 #[derive(Clone, Copy)]
 struct Wish {
     place: Position,
+    seen: Seen,
+}
+
+/// The place that a view was at.
+#[derive(Clone, Copy)]
+struct Seen {
     view: EntityId,
     top: ListOffset,
 }
 
-impl Wish {
+impl Seen {
+    fn now(text: &Entity<TextViewState>, cx: &App) -> Self {
+        Self {
+            view: text.entity_id(),
+            top: text.read(cx).list_state().logical_scroll_top(),
+        }
+    }
+
     /// Nothing but the layout moved the view: it pulls a list back that would
     /// end above the bottom of the window.
     fn waits(&self, text: &Entity<TextViewState>, cx: &App) -> bool {
@@ -102,7 +165,7 @@ impl Navigation {
     ) -> Option<Wish> {
         self.wish
             .get()
-            .filter(|wish| page.is_none_or(|page| !page.indexed) && wish.waits(shown, cx))
+            .filter(|wish| page.is_none_or(|page| !page.indexed) && wish.seen.waits(shown, cx))
     }
 
     /// The place asked for in `shown`, if the next version should go there.
@@ -119,9 +182,44 @@ impl Navigation {
     pub fn landed(&self, place: Position, text: &Entity<TextViewState>, cx: &App) {
         self.wish.set(Some(Wish {
             place,
-            view: text.entity_id(),
-            top: text.read(cx).list_state().logical_scroll_top(),
+            seen: Seen::now(text, cx),
         }));
+    }
+
+    /// This frame draws `note` in place of its page, which is not ready.
+    ///
+    /// The place is taken once the frame is drawn. A frame moves the note by
+    /// itself (the layout, a search that goes to its match), so only what moves
+    /// it between two frames is the user.
+    pub fn stands_in(&self, note: &Entity<TextViewState>, cx: &mut App) {
+        self.pending.set(true);
+        self.excuse(note, cx);
+    }
+
+    /// What moves `note` until the running update ends is not the user. A note
+    /// that was scrolled before stays so.
+    pub fn excuse(&self, note: &Entity<TextViewState>, cx: &mut App) {
+        if !self.scrolled(note, cx) {
+            let (stand_in, note) = (self.stand_in.clone(), note.clone());
+            cx.defer(move |cx| stand_in.set(Some(Seen::now(&note, cx))));
+        }
+    }
+
+    /// Whether the user scrolled `note` while it stood in for its page. It
+    /// stays so until [`Self::forget_stand_in`].
+    pub fn scrolled(&self, note: &Entity<TextViewState>, cx: &App) -> bool {
+        self.stand_in
+            .get()
+            .is_some_and(|seen| seen.view == note.entity_id() && !seen.waits(note, cx))
+    }
+
+    /// Whether a note is on screen in place of its page.
+    pub fn note_shown(&self) -> bool {
+        self.pending.get() && self.stand_in.get().is_some()
+    }
+
+    pub fn forget_stand_in(&self) {
+        self.stand_in.take();
     }
 }
 
@@ -147,6 +245,28 @@ impl Content {
         self.heading_labels
             .get(source)
             .map_or(source, String::as_str)
+    }
+
+    /// The bytes of the note `source` selected on this page, and their text.
+    pub fn selected_in_note(
+        &self,
+        source: &str,
+        cx: &App,
+    ) -> Result<(Range<usize>, String), &'static str> {
+        let text = self.text.read(cx);
+        let quote = text.selected_text_as(SelectionFormat::Source);
+        if quote.is_empty() {
+            return Err(agent_edit_queue::NO_SELECTION);
+        }
+        if self.home_links.is_none() {
+            // The results of a query view.
+            return Err(agent_edit_queue::GENERATED_SELECTION);
+        }
+        let map = self.map.as_deref();
+        let map = map.ok_or(agent_edit_queue::UNPLACED_SELECTION)?;
+        let selected = text.selected_source_range();
+        agent_edit_queue::locate_page_selection(&self.markdown, map, source, selected, &quote)
+            .map(|range| (range, quote))
     }
 
     /// The saved form of a place on this page: the place in the note as written,

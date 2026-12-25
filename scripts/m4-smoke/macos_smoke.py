@@ -131,6 +131,14 @@ def frontmost_app_name() -> Optional[str]:
     return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
 
 
+def frontmost_pid() -> Optional[int]:
+    ok, out, _ = osascript(
+        'tell application "System Events" to get unix id of first application process whose frontmost is true',
+        timeout=10,
+    )
+    return int(out) if ok and out.isdigit() else None
+
+
 def osascript(script: str, timeout: float = 15.0) -> Tuple[bool, str, str]:
     try:
         r = run_cmd(["osascript", "-e", script], timeout=timeout)
@@ -584,13 +592,170 @@ def wait_until(
     timeout_s: float,
     interval_s: float = 0.25,
 ) -> Tuple[bool, Any]:
-    """Call `check` until it reports True or `timeout_s` passes; return its last result."""
+    """Call `check` until it reports True or `timeout_s` passes; return its last result.
+
+    The last check starts at the deadline, never after it.
+    """
     deadline = time.monotonic() + timeout_s
     while True:
         ok, value = check()
-        if ok or time.monotonic() >= deadline:
+        left = deadline - time.monotonic()
+        if ok or left <= 0:
             return ok, value
-        time.sleep(interval_s)
+        time.sleep(min(interval_s, left))
+
+
+Ocr = List[Dict[str, Any]]
+Frame = Tuple[bool, Dict[str, Any], str, Ocr]
+
+
+class OpenFilesStep:
+    """Step 02: from the start view to the file tree, with All files chosen.
+
+    Records every wait and click in order (`events`), and keeps the frame and
+    the sidebar's OCR lines before each click and at each timeout.
+    """
+
+    def __init__(
+        self,
+        png: Path,
+        *,
+        snap_ocr: Callable[[Path], Frame],
+        snap_until: Callable[..., Tuple[bool, bool, Dict[str, Any], str, Ocr]],
+        click: Callable[[Dict[str, Any], float, float], bool],
+        reveal_sidebar: Callable[[], Any],
+        probe: Callable[[], Dict[str, Any]],
+        started: float,
+    ) -> None:
+        self.png = png
+        self._snap_until = snap_until
+        self._click = click
+        self._reveal_sidebar = reveal_sidebar
+        self._probe = probe
+        self._started = started
+        self.events: List[Dict[str, Any]] = []
+        self.frames: List[Path] = []
+        self.all_files_clicked = False
+        self.cap_ok, self.win, self.err, self.ocr = snap_ocr(png)
+
+    def _at_ms(self) -> float:
+        return round((time.monotonic() - self._started) * 1000.0, 1)
+
+    def _keep_frame(self, name: str) -> Dict[str, Any]:
+        kept: Dict[str, Any] = {
+            "view": lib.sidebar_view(self.ocr),
+            "sidebar": lib.sidebar_lines(self.ocr),
+        }
+        frame = self.png.with_name(f"02-{len(self.frames) + 1}-{name}.png")
+        # Without a capture the file on disk is an older frame.
+        if self.cap_ok:
+            try:
+                shutil.copyfile(self.png, frame)
+                self.frames.append(frame)
+                kept["frame"] = frame.name
+            except OSError as error:
+                kept["frame_error"] = str(error)
+        else:
+            kept["frame_error"] = self.err
+        return kept
+
+    def click(self, name: str, at: Tuple[float, float]) -> bool:
+        event = {"event": "click", "name": name, "at_ms": self._at_ms(), "x": at[0], "y": at[1]}
+        event["sent"] = bool(self._click(self.win, *at))
+        # After the click, so that keeping the frame does not delay it.
+        event.update(self._keep_frame(f"before-{name}"))
+        self.events.append(event)
+        return event["sent"]
+
+    def wait(
+        self, name: str, cond: Callable[[Ocr], bool], limit_s: float, settle_s: float = 0.3
+    ) -> bool:
+        polls = 0
+
+        def counted(ocr: Ocr) -> bool:
+            nonlocal polls
+            polls += 1
+            return cond(ocr)
+
+        at_ms = self._at_ms()
+        met, self.cap_ok, self.win, self.err, self.ocr = self._snap_until(
+            self.png, counted, limit_s, settle_s=settle_s
+        )
+        event: Dict[str, Any] = {
+            "event": "wait",
+            "name": name,
+            "at_ms": at_ms,
+            "limit_s": limit_s,
+            "waited_ms": round(self._at_ms() - at_ms, 1),
+            "polls": polls,
+            "met": met,
+        }
+        if not met:
+            event.update(self._keep_frame(f"timeout-{name}"))
+            event.update(self._probe())
+        self.events.append(event)
+        return met
+
+    def run(self, *, has_areas: bool, vault_tops: Any) -> None:
+        files_btn = lib.find_header_files_button(self.ocr)
+        if files_btn is not None:
+            self.click("files", files_btn)
+            # Wait for Files mode before judging the sidebar: a stale frame
+            # without the Tree tab would toggle an open sidebar closed.
+            self.wait("files-mode", lambda o: lib.find_header_files_button(o) is None, 5.0)
+        if (
+            lib.find_sidebar_tree_tab(self.ocr) is None
+            and lib.find_sidebar_all_files(self.ocr) is None
+        ):
+            self.events.append({"event": "shortcut", "name": "sidebar", "at_ms": self._at_ms()})
+            self._reveal_sidebar()
+            self.wait(
+                "sidebar",
+                lambda o: lib.find_sidebar_tree_tab(o) is not None
+                or lib.find_sidebar_all_files(o) is not None,
+                5.0,
+            )
+        if has_areas and lib.find_sidebar_tree_tab(self.ocr) is not None:
+            # Files or the shortcut only reveals the tree until the window
+            # closes. Return to the areas to choose All files from there.
+            self.wait("areas-row", lambda o: lib.find_sidebar_areas(o) is not None, 10.0)
+            areas_row = lib.find_sidebar_areas(self.ocr)
+            if areas_row is not None:
+                self.click("areas", areas_row)
+                self.wait(
+                    "all-files-row", lambda o: lib.find_sidebar_all_files(o) is not None, 5.0
+                )
+        all_files = lib.find_sidebar_all_files(self.ocr)
+        if lib.find_sidebar_tree_tab(self.ocr) is None and all_files is not None:
+            # A lifecycle vault opens on its areas. Choose All files as a
+            # user does: that choice, unlike a reveal, survives the
+            # restart that step 08c checks.
+            self.all_files_clicked = self.click("all-files", all_files)
+            self.wait("tree-tab", lambda o: lib.find_sidebar_tree_tab(o) is not None, 5.0)
+        tree_tab = lib.find_sidebar_tree_tab(self.ocr)
+        if tree_tab is not None:
+            self.click("tree-tab", tree_tab)
+            self.wait(
+                "tree-rows",
+                lambda o: lib.tree_sidebar_has_vault_tops(o, vault_tops),
+                6.0,
+                settle_s=0.6,
+            )
+
+    def cause(self) -> str:
+        """The clicks not sent and the waits that ran out, for the step's summary."""
+        found: List[str] = []
+        previous: Dict[str, Any] = {}
+        for event in self.events:
+            if event["event"] == "click" and not event["sent"]:
+                found.append(f"click on {event['name']} not sent")
+            elif event["event"] == "wait" and not event["met"]:
+                text = f"{event['name']} not seen in {event['limit_s']:g} s"
+                if previous.get("event") == "click":
+                    text += f" after the click on {previous['name']}"
+                found.append(f"{text} (sidebar: {event['view']})")
+            previous = event
+        return "; ".join(found)
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -902,61 +1067,25 @@ def main(argv: Optional[List[str]] = None) -> int:
             t2 = time.monotonic()
             activate_pid(active_proc.pid)
             png2 = out_dir / "02-open-grove-files.png"
-            cap2_ok, win2, cap2_err, ocr2 = snap_ocr(png2)
-            opened_from_areas = False
             has_areas = lib.vault_has_areas(vault_path)
+            step2 = OpenFilesStep(
+                png2,
+                snap_ocr=snap_ocr,
+                snap_until=snap_until,
+                click=helper.click_window_norm,
+                reveal_sidebar=lambda: send_key_code_pid(
+                    active_proc.pid, 42, ["command", "shift"]
+                ),
+                probe=lambda: {
+                    "app_frontmost": frontmost_pid() == active_proc.pid,
+                    "saved_choice": lib.saved_sidebar_choice(profile_dir, vault_path),
+                },
+                started=t2,
+            )
             if ax_ok:
-                files_btn = lib.find_header_files_button(ocr2)
-                if files_btn is not None:
-                    helper.click_window_norm(win2, *files_btn)
-                    # Wait for Files mode before judging the sidebar: a stale frame
-                    # without the Tree tab would toggle an open sidebar closed.
-                    _, cap2_ok, win2, cap2_err, ocr2 = snap_until(
-                        png2, lambda o: lib.find_header_files_button(o) is None, 5.0
-                    )
-                tree_tab = lib.find_sidebar_tree_tab(ocr2)
-                all_files = lib.find_sidebar_all_files(ocr2)
-                if tree_tab is None and all_files is None:
-                    send_key_code_pid(active_proc.pid, 42, ["command", "shift"])
-                    _, cap2_ok, win2, cap2_err, ocr2 = snap_until(
-                        png2,
-                        lambda o: lib.find_sidebar_tree_tab(o) is not None
-                        or lib.find_sidebar_all_files(o) is not None,
-                        5.0,
-                    )
-                    tree_tab = lib.find_sidebar_tree_tab(ocr2)
-                    all_files = lib.find_sidebar_all_files(ocr2)
-                if has_areas and tree_tab is not None:
-                    # Files or the shortcut only reveals the tree until the window
-                    # closes. Return to the areas to choose All files from there.
-                    _, cap2_ok, win2, cap2_err, ocr2 = snap_until(
-                        png2, lambda o: lib.find_sidebar_areas(o) is not None, 10.0
-                    )
-                    areas_row = lib.find_sidebar_areas(ocr2)
-                    if areas_row is not None:
-                        helper.click_window_norm(win2, *areas_row)
-                        _, cap2_ok, win2, cap2_err, ocr2 = snap_until(
-                            png2, lambda o: lib.find_sidebar_all_files(o) is not None, 5.0
-                        )
-                    tree_tab = lib.find_sidebar_tree_tab(ocr2)
-                    all_files = lib.find_sidebar_all_files(ocr2)
-                if tree_tab is None and all_files is not None:
-                    # A lifecycle vault opens on its areas. Choose All files as a
-                    # user does: that choice, unlike a reveal, survives the
-                    # restart that step 08c checks.
-                    opened_from_areas = helper.click_window_norm(win2, *all_files)
-                    _, cap2_ok, win2, cap2_err, ocr2 = snap_until(
-                        png2, lambda o: lib.find_sidebar_tree_tab(o) is not None, 5.0
-                    )
-                    tree_tab = lib.find_sidebar_tree_tab(ocr2)
-                if tree_tab is not None:
-                    helper.click_window_norm(win2, *tree_tab)
-                    _, cap2_ok, win2, cap2_err, ocr2 = snap_until(
-                        png2,
-                        lambda o: lib.tree_sidebar_has_vault_tops(o, vault_top_low),
-                        6.0,
-                        settle_s=0.6,
-                    )
+                step2.run(has_areas=has_areas, vault_tops=vault_top_low)
+            cap2_ok, ocr2 = step2.cap_ok, step2.ocr
+            opened_from_areas = step2.all_files_clicked
 
             text2 = ocr_text_joined(ocr2)
             in_proj2 = lib.find_header_files_button(ocr2) is not None
@@ -989,8 +1118,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     f"vault={vault_path.name} open in Files (sidebar={sidebar_visible2})"
                     if step2_ok
                     else f"Files mode not confirmed (vault_open={vault_open}, in_project={in_proj2}, tree_populated={tree_populated}, all_files_chosen={all_files_chosen})"
+                    + (f": {step2.cause()}" if step2.cause() else "")
                 ),
                 screenshot=png2,
+                extra_screenshots=step2.frames,
                 timings_ms={"step_ms": round((time.monotonic() - t2) * 1000.0, 1)},
                 details={
                     "open_windows_roots": roots2,
@@ -999,6 +1130,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "tree_populated": tree_populated,
                     "sidebar_visible": sidebar_visible2,
                     "opened_from_areas": opened_from_areas,
+                    "saved_choice": lib.saved_sidebar_choice(profile_dir, vault_path),
+                    "events": step2.events,
                     "ocr_lines": len(ocr2),
                 },
             )

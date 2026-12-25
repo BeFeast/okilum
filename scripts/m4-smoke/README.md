@@ -27,7 +27,13 @@ Support state directory), pointed read-only at the real target vault:
    the Tree sidebar visible. In a vault with a lifecycle layout the step returns
    to the areas and chooses **All files** there: Files and `Cmd+Shift+\` only
    reveal the tree until the window closes, and step 08c expects the choice
-   after the restart. The step fails if All files could not be chosen.
+   after the restart. The step fails if All files could not be chosen, and its
+   summary names the wait that ran out and the click before it. `details.events`
+   lists every wait (limit, time taken, polls) and click (time, position) with
+   the sidebar's OCR lines; the frame before each click and at each timeout is
+   kept as `02-<n>-before-<click>.png` / `02-<n>-timeout-<wait>.png`. A timeout
+   also records whether the app was frontmost and the choice it had saved:
+   `all_files_at: 0` after a click means the click never reached the row.
 3. **`03-open-note`**: Open a known note in the vault via `okilum://v/...`
    (forwarded to the isolated instance via `OKILUM_STATE_DIR`).
 4. **`04-drafts-titles`**: Capture and OCR the `Open / Drafts` sidebar section

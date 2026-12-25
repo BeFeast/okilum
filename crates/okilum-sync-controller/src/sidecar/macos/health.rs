@@ -63,8 +63,8 @@ fn process_live(pid: u32) -> Result<bool> {
 /// launchd's current PID for the account helper job, or None when the job is
 /// absent or not running. Read-only.
 #[cfg(target_os = "macos")]
-pub fn account_helper_pid() -> Result<Option<u32>> {
-    listed_job_pid(std::time::Instant::now() + std::time::Duration::from_secs(2))
+pub fn account_helper_pid(budget: std::time::Duration) -> Result<Option<u32>> {
+    listed_job_pid(std::time::Instant::now() + budget)
 }
 
 #[cfg(target_os = "macos")]

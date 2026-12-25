@@ -549,7 +549,14 @@ pub(super) fn cards<H: Host>(host: &H, root_entry: &T3Entry, cx: &mut Context<H>
     let now = chrono::Local::now();
     let fold = topic::fold(host);
     let items_read = Reading::items(blocks.control_plane.as_ref());
-    let activity_read = items_read.and(Reading::threads(directory.threads_complete()));
+    let threads_read = Reading::threads(directory.threads_complete());
+    let activity_read = items_read.and(threads_read);
+    // The first card names what failed; the others only say that it did.
+    let failures = if matches!(threads_read, Reading::Failed(_)) {
+        directory.thread_failures()
+    } else {
+        Vec::new()
+    };
     let rollup = match directory.dashboard.rollup.as_ref() {
         Some(RollupOutcome::Ready { rollup }) => Some(rollup),
         _ => None,
@@ -957,6 +964,7 @@ pub(super) fn cards<H: Host>(host: &H, root_entry: &T3Entry, cx: &mut Context<H>
             EMPTY_NEEDS_ME
         },
         activity_read,
+        failures,
         old_section(
             OLD_WAITING_KEY,
             old_waiting.waiting_label(),
@@ -976,6 +984,7 @@ pub(super) fn cards<H: Host>(host: &H, root_entry: &T3Entry, cx: &mut Context<H>
             EMPTY_IN_PROGRESS
         },
         activity_read.and(queue_read),
+        Vec::new(),
         old_section(
             OLD_RUNNING_KEY,
             old_running.running_label(),
@@ -992,6 +1001,7 @@ pub(super) fn cards<H: Host>(host: &H, root_entry: &T3Entry, cx: &mut Context<H>
             done,
             EMPTY_DONE,
             activity_read,
+            Vec::new(),
             None,
             cx,
         ),
@@ -1442,12 +1452,14 @@ fn project_group<H: Host>(name: &str, rows: Vec<AnyElement>, cx: &Context<H>) ->
 
 const LOADING_HEIGHT: Pixels = px(48.);
 
+#[allow(clippy::too_many_arguments)]
 fn activity_card<H: Host>(
     title: &'static str,
     counts: String,
     groups: Vec<gpui::Div>,
     empty_label: &'static str,
     reading: Reading,
+    failures: Vec<String>,
     old: Option<OldSection>,
     cx: &mut Context<H>,
 ) -> gpui::Div {
@@ -1472,6 +1484,15 @@ fn activity_card<H: Host>(
                     .debug_selector(move || format!("{title}: loading more")),
             )
         })
+        .when(
+            !empty && reading == Reading::Failed(Source::Threads),
+            |card| {
+                card.child(
+                    feed::status(FAILED_THREADS, &palette)
+                        .debug_selector(move || format!("{title}: failed more")),
+                )
+            },
+        )
         .when(empty, |card| {
             let (text, state) = match reading {
                 Reading::Loading => (LOADING, "loading"),
@@ -1496,6 +1517,10 @@ fn activity_card<H: Host>(
                     .child(text),
             )
         })
+        .children(failures.into_iter().map(|failure| {
+            feed::status(failure.clone(), &palette)
+                .debug_selector(move || format!("t3 failure: {failure}"))
+        }))
         .when_some(old, |card, old| {
             let key = old.key;
             let color = if old.danger {

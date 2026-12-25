@@ -27,5 +27,5 @@ materialize: true
 Gardener uses the instance filename to publish
 `@views/out/domain-health.json`. The instance uses the built-in template or
 the vault override. To inspect the JSON that Gardener consumes, run
-`okilum-cored view @views/domain-health.md --format json` with the vault
+`okilum cored view @views/domain-health.md --format json` with the vault
 selected. The command reads the vault and emits JSON to standard output.

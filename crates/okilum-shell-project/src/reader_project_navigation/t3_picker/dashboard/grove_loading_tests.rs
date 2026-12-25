@@ -54,7 +54,7 @@ pub(super) fn changed(path: &str) -> Changes {
 }
 
 /// The Пульт of `root`, before any of its reads has finished.
-fn open<'a>(
+pub(super) fn open<'a>(
     cx: &'a mut TestAppContext,
     root: &Path,
 ) -> (Entity<TestHost>, &'a mut VisualTestContext) {
@@ -83,7 +83,7 @@ fn open<'a>(
 }
 
 /// What each card shows now, without letting a background read finish.
-fn shown(view: &Entity<TestHost>, cx: &mut VisualTestContext) -> [Vec<&'static str>; 3] {
+pub(super) fn shown(view: &Entity<TestHost>, cx: &mut VisualTestContext) -> [Vec<&'static str>; 3] {
     cx.update(|window, cx| {
         view.update(cx, |_, cx| cx.notify());
         window.refresh();

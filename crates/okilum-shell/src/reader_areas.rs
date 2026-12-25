@@ -107,6 +107,8 @@ impl Reader {
             Op::ToggleArea(id) => {
                 let open = self.sidebar.open_area.as_deref() == Some(id.as_str());
                 self.sidebar.open_area = (!open).then(|| id.clone());
+                self.sidebar
+                    .chose(reader_sidebar::recovery::Choice::Area, "");
                 self.sidebar.all_topics = false;
             }
             Op::AllTopics => {

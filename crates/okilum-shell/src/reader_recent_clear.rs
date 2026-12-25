@@ -46,7 +46,7 @@ impl Reader {
         }
         let cleared = Cleared {
             root: self.vault_root.clone(),
-            recent: std::mem::take(&mut self.sidebar.recent),
+            recent: self.sidebar.clear_recent(),
             archive: self
                 .sidebar
                 .archive_shortcuts
@@ -115,7 +115,7 @@ impl Reader {
             }
         }
         recent.truncate(reader_sidebar::RECENT_KEPT);
-        self.sidebar.recent = recent;
+        self.sidebar.restore_recent(recent);
         if let Some(archive) = self
             .sidebar
             .archive_shortcuts

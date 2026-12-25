@@ -17,7 +17,7 @@ impl wayland_client::Dispatch<wl_registry::WlRegistry, globals::GlobalListConten
 }
 delegate_noop!(Activation: ignore XdgActivationV1);
 
-pub(crate) fn activate_wayland(window: &gpui::Window, token: String) -> anyhow::Result<()> {
+pub fn activate_wayland(window: &gpui::Window, token: String) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let (Ok(display), Ok(surface)) = (
         window.display_handle(),

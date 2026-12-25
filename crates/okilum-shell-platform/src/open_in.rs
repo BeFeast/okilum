@@ -16,8 +16,9 @@ actions!(okilum, [OpenInDefaultEditor]);
 /// Open the note in the default editor (#1400). Not ⌘O / Ctrl+O, the one T3
 /// Code uses: Okilum opens a file there. ⌥⌘O on macOS. Linux and Windows
 /// may not get a new Ctrl+Alt+letter (#2813, AltGr), and Ctrl+Shift+O is Open
-/// Folder, so they use Ctrl+Shift+A, free in Okilum, the toolkit and the
-/// common input methods (Ctrl+Shift+U is IBus Unicode entry).
+/// Folder, so they use Ctrl+Shift+A, which nothing else may take (#4333). The
+/// toolkit binds it only on macOS, and the common input methods leave it alone
+/// (Ctrl+Shift+U is IBus Unicode entry).
 pub const OPEN_IN_EDITOR_KEY: &str = if cfg!(target_os = "macos") {
     "cmd-alt-o"
 } else {

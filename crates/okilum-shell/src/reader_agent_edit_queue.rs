@@ -12,13 +12,22 @@ use okilum_core::agent_edit_queue::{
     mock_response_path, DocumentQueue, QueueAddError, NO_SELECTION, UNPLACED_SELECTION,
 };
 use okilum_core::agent_write::AgentWriteStore;
+use okilum_t3::edit_batch::SendError;
 
 gpui::actions!(
     reader_agent_edit_queue,
     [QueueAgentEdit, ToggleAgentQueuePanel, SendAgentEditBatch]
 );
 
-pub const QUEUE_AGENT_EDIT_KEY: &str = "secondary-shift-a";
+/// Shift+Cmd+A on macOS. Not Ctrl+Shift+A elsewhere: that is Open in default
+/// editor (#4333), and no other Ctrl+Shift letter is free on Windows. Q for
+/// queue; Alt+Q is bound neither in Okilum nor in the toolkit, and plain
+/// Alt+letter is neither AltGr nor the Windows language switch.
+pub const QUEUE_AGENT_EDIT_KEY: &str = if cfg!(target_os = "macos") {
+    "cmd-shift-a"
+} else {
+    "alt-q"
+};
 
 #[derive(Default)]
 pub(super) struct Prompt {
@@ -100,7 +109,7 @@ impl Reader {
             .unwrap_or(&pane.note_source)
     }
 
-    fn selection_for_queue(
+    pub(super) fn selection_for_queue(
         &self,
         cx: &App,
     ) -> Result<(std::ops::Range<usize>, String), &'static str> {
@@ -115,6 +124,9 @@ impl Reader {
         }
         if self.pane.editing.is_some() {
             return Err(NO_SELECTION);
+        }
+        if let Some(page) = self.pane.query_navigation.active.borrow().as_ref() {
+            return page.selected_in_note(self.read_source(), cx);
         }
         let content = self.pane.content.read(cx);
         let selected = content.selected_text_as(SelectionFormat::Source);
@@ -180,15 +192,12 @@ impl Reader {
             let input = cx.new(|cx| {
                 InputState::new(window, cx).placeholder("Short instruction for the agent…")
             });
-            let reader = cx.entity();
             let submit = cx.subscribe_in(
                 &input,
                 window,
-                move |_, _, event: &InputEvent, window, cx| {
+                |reader, _, event: &InputEvent, window, cx| {
                     if matches!(event, InputEvent::PressEnter { .. }) {
-                        reader.update(cx, |reader, cx| {
-                            reader.submit_queue_prompt(window, cx);
-                        });
+                        reader.submit_queue_prompt(window, cx);
                     }
                 },
             );
@@ -277,6 +286,17 @@ impl Reader {
     }
 
     pub(super) fn send_agent_edit_batch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_agent_edit_batch_beside(Vec::new(), window, cx);
+    }
+
+    /// `beside`: sessions that may have the edits and that the user leaves
+    /// behind for a new one. The batch is built again from the saved note.
+    fn send_agent_edit_batch_beside(
+        &mut self,
+        beside: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.pane.agent_edit_queue.items.is_empty() || self.pane.agent_edit_queue.sending {
             return;
         }
@@ -340,8 +360,13 @@ impl Reader {
         let pane = self.pane.id();
         self.pane.agent_edit_queue.sending = true;
         let vault = self.vault_root.clone();
-        let sent =
-            okilum_shell_project::reader_agent_batch::send(vault, state_dir, packet.clone(), cx);
+        let sent = okilum_shell_project::reader_agent_batch::send(
+            vault,
+            state_dir,
+            packet.clone(),
+            beside,
+            cx,
+        );
         cx.spawn_in(window, async move |this, cx| {
             let result = sent.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -356,15 +381,51 @@ impl Reader {
                     Ok(_) => {
                         reader_toast::transient("Agent batch sent to a T3 session", window, cx)
                     }
-                    Err(err) => {
-                        reader_toast::error(format!("Agent batch was not sent: {err}"), window, cx)
+                    Err(choice @ SendError::NeedsChoice { .. }) => {
+                        this.offer_new_batch_session(pane, packet.path, choice, window, cx)
                     }
+                    Err(err) => reader_toast::error(err.to_string(), window, cx),
                 }
                 cx.notify();
             });
         })
         .detach();
         cx.notify();
+    }
+
+    fn offer_new_batch_session(
+        &mut self,
+        pane: reader_panes::PaneId,
+        path: String,
+        choice: SendError,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let detail = format!("{choice}. A new session can propose the same edits a second time.");
+        let SendError::NeedsChoice { sessions } = choice else {
+            return;
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Send the edits to a new T3 session?",
+            Some(&detail),
+            &["New session", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.pane.id() != pane || this.selected_file() != path {
+                    let notice = format!("Open {path} to send its agent batch");
+                    return reader_toast::error(notice, window, cx);
+                }
+                let beside = sessions.into_iter().map(|session| session.thread_id);
+                this.send_agent_edit_batch_beside(beside.collect(), window, cx);
+            });
+        })
+        .detach();
     }
 
     pub(super) fn render_agent_queue_prompt(

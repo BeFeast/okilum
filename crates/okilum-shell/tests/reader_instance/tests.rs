@@ -251,3 +251,202 @@ fn fixture_closes_its_listener_fds() {
         "Listener descriptor probe passed: live +1, {CYCLES} cycles, baseline {baseline}"
     );
 }
+
+#[cfg(target_os = "linux")]
+fn okilum(home: &std::path::Path, update: bool) -> std::process::Command {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_okilum"));
+    command
+        .env("HOME", home)
+        .env("XDG_STATE_HOME", home.join("state"))
+        // It comes before XDG_STATE_HOME, and other tests of this binary set it
+        // for the whole process (`reader_outline_fixture::init`).
+        .env_remove("OKILUM_STATE_DIR")
+        .env_remove("APPIMAGE")
+        .env_remove("APPDIR")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("OKILUM_APPIMAGE_UPDATE_RECEIPT");
+    if update {
+        command.env("OKILUM_APPIMAGE_UPDATE_RECEIPT", home.join("stage"));
+    }
+    command
+}
+
+/// The helper restores the previous version as soon as this process ends, so
+/// the window that explains a refused start would only delay that (#4254).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_first_start_of_an_update_ends_without_a_window() {
+    use std::time::Instant;
+    let home = tempfile::tempdir().unwrap();
+    let state = home.path().join("state/okilum");
+    std::fs::create_dir_all(&state).unwrap();
+    // Another process owns the lock and answers nobody.
+    let lock = std::fs::File::create(state.join("reader-instance.lock")).unwrap();
+    lock.lock().unwrap();
+    // A display that never answers: a process that opens a window waits here.
+    let display = home.path().join("display");
+    let _display = std::os::unix::net::UnixListener::bind(&display).unwrap();
+    for update in [false, true] {
+        let mut child = okilum(home.path(), update)
+            .env("WAYLAND_DISPLAY", &display)
+            .env("XDG_RUNTIME_DIR", home.path())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(if update { 20 } else { 6 });
+        let ended = loop {
+            let ended = child.try_wait().unwrap();
+            if ended.is_some() || Instant::now() >= deadline {
+                break ended;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let _ = child.kill();
+        child.wait().unwrap();
+        let code = ended.map(|status| status.code());
+        // The ordinary start is the control: it does go on to its window.
+        assert_eq!(code, update.then_some(Some(1)), "update {update}");
+    }
+}
+
+/// The native message of a launch without a first window (#4009) must not come
+/// from the first start of an update either: the helper speaks to the user.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_first_start_of_an_update_shows_no_native_message() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = tempfile::tempdir().unwrap();
+    let state = home.path().join("state/okilum");
+    std::fs::create_dir_all(&state).unwrap();
+    let lock = std::fs::File::create(state.join("reader-instance.lock")).unwrap();
+    lock.lock().unwrap();
+    let message = home.path().join("message");
+    let zenity = home.path().join("zenity");
+    std::fs::write(&zenity, "#!/bin/sh\necho \"$*\" > \"$HOME/message\"\n").unwrap();
+    std::fs::set_permissions(&zenity, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for update in [true, false] {
+        let ended = okilum(home.path(), update)
+            .env("PATH", format!("{}:/usr/bin:/bin", home.path().display()))
+            .env_remove("GPUI_HEADLESS")
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(ended.code(), Some(1), "update {update}");
+        // It is a process of its own. The ordinary start, which finds no
+        // display for its window, is the control.
+        for _ in 0..if update { 20 } else { 100 } {
+            if message.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(message.exists(), !update, "update {update}");
+    }
+}
+
+/// The update helper must tell this from a user's quit (#4252).
+#[cfg(target_os = "linux")]
+#[test]
+fn the_first_start_of_an_update_reports_that_it_handed_over() {
+    let home = tempfile::tempdir().unwrap();
+    let opts = Opts {
+        session_directory: Some(home.path().join("state/okilum")),
+        ..Default::default()
+    };
+    let primary = PrimaryFixture::start(&opts, None);
+    for (update, status) in [(false, 0), (true, okilum_appimage::HANDED_OVER_EXIT)] {
+        let ended = okilum(home.path(), update).status().unwrap();
+        assert_eq!(ended.code(), Some(status), "update {update}");
+        primary.requests.try_recv().expect("the request arrived");
+    }
+}
+
+/// Which tests ran before in this process must not matter: with the state folder
+/// that some of them set, the started Okilum finds no owner and becomes one.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_started_okilum_ignores_the_state_folder_of_other_tests() {
+    let elsewhere = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "reader_instance::tests::the_first_start_of_an_update_reports_that_it_handed_over",
+            "--exact",
+        ])
+        .env("OKILUM_STATE_DIR", elsewhere.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The arguments of a quitting Okilum reach the queue of the next one (#4255).
+#[test]
+fn reopen_arguments_reach_the_queue_of_the_started_process() {
+    use okilum_shell::reader_open_fixture::{parse_args, Command};
+    let fixture = tempfile::tempdir().unwrap();
+    let request = |link: &str| {
+        serde_json::json!({
+            "nonce": "", "use_html": false, "copy_source": false, "jump": false, "link": link
+        })
+    };
+    let links = ["okilum://open?note=a", "okilum://open?note=b"];
+    let json = serde_json::json!([request(links[0]), request(links[1])]).to_string();
+    let parse = |json: &str| {
+        let defaults = Opts {
+            session_directory: Some(fixture.path().join("state")),
+            ..Default::default()
+        };
+        parse_args(["--reopen".into(), json.into()], defaults)
+    };
+    assert!(parse("not JSON").is_err());
+    let Command::Launch(opts) = parse(&json).unwrap() else {
+        panic!("launch expected");
+    };
+    let primary = PrimaryFixture::start(&opts, None);
+    for link in links {
+        let request = primary.requests.try_recv().unwrap();
+        assert_eq!(request.link.as_deref(), Some(link));
+    }
+    assert!(primary.requests.try_recv().is_err());
+}
+
+/// `--reopen` cannot name another profile: it has a lock of its own.
+#[test]
+fn a_reopened_draft_stays_in_the_profile_whose_lock_is_held() {
+    use okilum_shell::reader_open_fixture::{parse_args, Command};
+    let fixture = tempfile::tempdir().unwrap();
+    let [own, other] = ["own", "other"].map(|name| fixture.path().join(name));
+    let profile = |directory: &PathBuf| Opts {
+        session_directory: Some(directory.clone()),
+        ..Default::default()
+    };
+    let running = PrimaryFixture::start(&profile(&other), None);
+    let files = || {
+        let mut names: Vec<_> = std::fs::read_dir(&other)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = files();
+    let json = serde_json::json!([{
+        "nonce": "", "use_html": false, "copy_source": false, "jump": false,
+        "session_directory": other, "new_draft": "6f1c0c4e-6a0b-4d3c-9b0e-0d8f2f1f7a11"
+    }]);
+    let arguments = ["--reopen".into(), json.to_string().into()];
+    let Command::Launch(opts) = parse_args(arguments, profile(&own)).unwrap() else {
+        panic!("launch expected");
+    };
+    let started = PrimaryFixture::start(&opts, None);
+    let request = started.requests.try_recv().unwrap();
+    assert!(request.new_draft.is_some(), "control: it is the draft");
+    assert_eq!(request.session_directory.as_ref(), Some(&own));
+    assert_eq!(files(), before);
+    assert!(running.requests.try_recv().is_err());
+}

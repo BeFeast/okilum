@@ -30,7 +30,7 @@ mod build_info;
 mod change_history_build;
 mod desktop_app_menu;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-mod draft_shortcut;
+use okilum_shell_platform::draft_shortcut;
 #[cfg(target_os = "macos")]
 mod folder_service;
 #[cfg(test)]
@@ -488,6 +488,8 @@ struct Opts {
     read_only: bool,
     new_draft: bool,
     draft_activation_token: Option<String>,
+    /// Launches that the previous process could not open before it quit (#4255).
+    reopen: Vec<reader_instance::Request>,
     /// OS double-click of a Markdown file inside a marked vault opens the
     /// instant quick viewer first instead of focusing an open vault window.
     prefer_quick_viewer: bool,
@@ -796,6 +798,11 @@ struct Reader {
     view_query_generation: u64,
     workbench: Arc<okilum_core::workbench::Index>,
     workbench_ready: Option<Arc<okilum_core::workbench::Index>>,
+    /// `workbench_ready` was built from the accepted vault. False while a load
+    /// or refresh runs, and after one failed: the rows may be stale (#4107).
+    workbench_current: bool,
+    /// The root and kind of rows `now_rows_drawn` was last recorded for.
+    now_rows_traced: Option<(PathBuf, bool)>,
     workbench_pending: u64,
     workbench_clock_minute: u64,
     workbench_times: std::collections::BTreeMap<u64, String>,
@@ -808,7 +815,7 @@ struct Reader {
     inbox_scan: u64,
     inbox_opened: Option<reader_sidebar::inbox::Opened>,
     recent_expanded: bool,
-    sidebar_save_sequence: Arc<std::sync::atomic::AtomicU64>,
+    sidebar_saves: Arc<reader_sidebar::recovery::Saves>,
     /// Root whose first Inbox result arrived; the tree re-reveals once then.
     inbox_ready_root: Option<PathBuf>,
     /// Display titles of notes (#381), read from their first bytes. Shared
@@ -914,6 +921,7 @@ USAGE:
     okilum --new-draft
     okilum sync <COMMAND>   Pair computers without a window (Linux, macOS; see okilum sync --help)
     okilum probe vault|search <PATH> …  Check a vault or a search hit without a window (see okilum probe --help)
+    okilum cored <COMMAND>  Read notes and propose edits without a window, for agents (see okilum cored --help)
 
 OPTIONS:
     --managed-workspace       Open the saved Brain/workspace chooser explicitly.
@@ -955,6 +963,16 @@ fn set_startup_menus(cx: &mut App) {
 /// Entry point of the shipped `okilum` binary (`src/main.rs`).
 #[doc(hidden)]
 pub fn run() {
+    // First of all: it changes the environment, which is only sound before any
+    // thread exists, and every child process must start without it (#4235). It
+    // opens no window, so `okilum cored` below is not held up by it.
+    #[cfg(target_os = "linux")]
+    let refused_update = updater::appimage::take_launch_notice();
+    // `okilum cored …` (#4282), the agent commands and MCP server, comes next:
+    // steps below can ask or refuse in a window, and nobody may be there.
+    if let Some(call) = okilum_cored::app_call() {
+        std::process::exit(call.run(linux_sprint::enabled(), linux_sprint::initialize));
+    }
     // The GPU pipeline warm-up helper (#3563): compile, report, exit.
     #[cfg(target_os = "linux")]
     if let Some(code) = gpu_warmup::child_entry() {
@@ -964,6 +982,11 @@ pub fn run() {
     // (#1610): forward the prompt to the running app and exit before any
     // app, updater or GUI initialization.
     if let Some(code) = okilum_core::ssh_askpass::helper_entry() {
+        std::process::exit(code);
+    }
+    // The message of a launch that could not open its first window (#4009).
+    #[cfg(windows)]
+    if let Some(code) = okilum_shell_platform::first_window::message_entry() {
         std::process::exit(code);
     }
     // `okilum probe vault|search …` (#3771): read-only headless checks that exit
@@ -1121,8 +1144,8 @@ pub fn run() {
             {
                 let _ = assume_yes;
                 diagnostic_error!(
-                    "--uninstall-data is for Linux. On Windows use Settings → Apps; on macOS \
-                     use Okilum → Settings → Uninstall Okilum…"
+                    "--uninstall-data is for Linux. On Windows use Windows Settings → Apps; on macOS \
+                     use Okilum → Settings → Updates and About → Uninstall Okilum…"
                 );
                 std::process::exit(2);
             }
@@ -1132,6 +1155,8 @@ pub fn run() {
             std::process::exit(2);
         }
     };
+    // A first window that cannot open ends this process with a message (#4009).
+    okilum_shell_platform::first_window::guard(Some(diagnostics.clone()));
 
     if opts.no_history {
         reader_history::disable_recording();
@@ -1161,31 +1186,47 @@ pub fn run() {
     // initialization. The runtime then supplies the canonical APPIMAGE path.
     #[cfg(target_os = "linux")]
     if !linux_sprint::enabled() && opts.brain_endpoint.is_none() && !opts.managed_workspace {
-        app_footprint::enter_managed_appimage();
+        app_footprint::enter_managed_appimage(refused_update);
     }
 
     let instance_phase = diagnostics.phase("instance_connect");
-    let (instance_lock, instance_requests) = if opts.brain_endpoint.is_none()
-        && !opts.managed_workspace
-    {
+    let instance = if opts.brain_endpoint.is_none() && !opts.managed_workspace {
         #[cfg(windows)]
         let connection = reader_instance::connect_reserved(&opts, startup_reservation);
         #[cfg(not(windows))]
         let connection = reader_instance::connect(&opts);
         match connection {
-            Ok(reader_instance::Instance::Forwarded) => return,
-            Ok(reader_instance::Instance::Primary(lock, requests)) => (Some(lock), Some(requests)),
+            Ok(reader_instance::Instance::Forwarded) => {
+                #[cfg(target_os = "linux")]
+                if okilum_appimage::is_update_start() {
+                    std::process::exit(okilum_appimage::HANDED_OVER_EXIT);
+                }
+                return;
+            }
+            Ok(reader_instance::Instance::Primary(lock, requests)) => {
+                Some(reader_instance::Queue::new(lock, requests))
+            }
             Err(error) => {
                 diagnostic_error!("Cannot start Reader: {error:#}");
-                okilum_shell_platform::startup_failure::show(&error);
+                // The update helper waits for this exit to restore the previous
+                // version, whose own start shows what is wrong (#4254).
+                #[cfg(target_os = "linux")]
+                if okilum_appimage::is_update_start() {
+                    std::process::exit(1);
+                }
+                let _shown = okilum_shell_platform::startup_failure::show(&error);
+                #[cfg(target_os = "linux")]
+                if _shown {
+                    std::process::exit(okilum_appimage::REFUSAL_SHOWN_EXIT);
+                }
                 std::process::exit(1);
             }
         }
     } else {
-        (None, None)
+        None
     };
     drop(instance_phase);
-    let _instance_lock = instance_lock;
+    let _instance_lock = instance.clone();
     // A helper process compiles GPUI's pipelines into Mesa's shader cache
     // while GPUI starts; the launch callback waits for it (#3563).
     #[cfg(target_os = "linux")]
@@ -1571,8 +1612,8 @@ pub fn run() {
         bind_keys(cx);
         reader_open::install(cx);
         reader_open::receive_events(open_rx, cx);
-        if let Some(requests) = instance_requests {
-            reader_instance::receive(requests, cx);
+        if let Some(queue) = instance {
+            queue.serve(cx, reader_instance::open);
         }
         #[cfg(all(unix, feature = "brain"))]
         {
@@ -1689,7 +1730,20 @@ pub fn run() {
         }));
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if serves_sync {
-            draft_shortcut::install(opts.session_directory.clone(), cx);
+            draft_shortcut::install(
+                opts.session_directory.clone(),
+                |session_directory, token, cx| {
+                    reader_startup::open_new_draft(
+                        Opts {
+                            session_directory,
+                            draft_activation_token: token,
+                            ..Default::default()
+                        },
+                        cx,
+                    )
+                },
+                cx,
+            );
         }
         if opts.new_draft {
             reader_untitled::archive::install(&opts, cx);
@@ -1701,6 +1755,9 @@ pub fn run() {
         reader_untitled::archive::install(&opts, cx);
         if !opts.restart_windows.is_empty() {
             reader_update_restart::restore(opts, cx).detach();
+            return;
+        }
+        if opts.reopen.iter().any(reader_instance::Request::has_target) {
             return;
         }
         if let Some(link) = &opts.link {
@@ -1781,6 +1838,13 @@ pub fn run() {
             .detach();
         }
     });
+    #[cfg(target_os = "linux")]
+    if updater::appimage::unconfirmed_start() {
+        return;
+    }
+    if let Some(queue) = _instance_lock {
+        queue.restart();
+    }
 }
 
 /// Explicit acceptance scope before state, threads or services are opened. A
@@ -1838,6 +1902,9 @@ pub use project_terminal::fixture as project_terminal_fixture;
 /// Fixture entry points of `tests/reader.rs` (`quick_open`) (#4006, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use quick_open::fixture as quick_open_fixture;
+/// Fixture entry points of `tests/reader.rs` (`reader_agent_proposals`) (#4261).
+#[cfg(all(feature = "reader-test-support", not(test), any(unix, windows)))]
+pub use reader_agent_proposals::fixture as reader_agent_proposals_fixture;
 /// Fixture entry points of `tests/reader.rs` (`reader_capture`) (#3988, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_capture::fixture as reader_capture_fixture;

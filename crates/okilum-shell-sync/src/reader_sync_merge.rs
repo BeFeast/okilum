@@ -340,15 +340,6 @@ impl SyncMergePreview {
             }
         }
     }
-    /// Settings mount: `cx.new(|cx| SyncMergePreview::pending_recovery(session, cx))`.
-    /// Parent supplies an already-authorized OFFLINE session and preserves its
-    /// quiescence until background work returns, even if this entity is closed. No discovery, stop/start, selection
-    /// change or live Sync is performed here. The local gate excludes only its
-    /// cooperating users; global exclusion still requires every writer to share it.
-    /// Construction schedules a read-only review, never recovery or fresh apply.
-    pub(crate) fn pending_recovery(session: FilesystemSession, cx: &mut Context<Self>) -> Self {
-        Self::pending_recovery_tracked(session, Work::unknown(), cx)
-    }
     /// The incoming session is covered by the factory's lease until we reserve
     /// the constructor preview BEFORE queueing. Retain the mount's shared Work.
     pub(crate) fn pending_recovery_tracked(

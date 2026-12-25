@@ -450,6 +450,18 @@ fn feedback_limits_path() -> Option<PathBuf> {
     }
 }
 
+/// The app config folder that holds exported reports.
+fn feedback_export_base() -> Option<PathBuf> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(base) = TEST_DRAFT_ROOT.with(|root| {
+        let root = root.borrow();
+        root.as_ref().and_then(|p| p.parent()).map(Path::to_owned)
+    }) {
+        return Some(base);
+    }
+    reader_layout::config_base()
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub struct SendHold {
     pub reached: async_channel::Sender<()>,
@@ -463,6 +475,16 @@ thread_local! {
     // The original Sender, cancellation signal and completion path still run.
     pub static TEST_SEND_HOLD: std::cell::RefCell<Option<(EntityId, SendHold)>> = const { std::cell::RefCell::new(None) };
 }
+
+/// The log no longer has the lines of the first attempt.
+#[derive(Debug)]
+struct LogNeedsReview;
+impl std::fmt::Display for LogNeedsReview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The diagnostic log no longer has the lines of the first attempt, so nothing was sent, copied or exported. The current log and system details are shown now. Review them and repeat the action.")
+    }
+}
+impl std::error::Error for LogNeedsReview {}
 
 pub enum SendState {
     Compose,
@@ -510,7 +532,10 @@ pub struct FeedbackView {
     pub video_error: Option<String>,
     pub include_log: bool,
     pub log_path: Option<PathBuf>,
-    live_logs: Entity<FeedbackLiveLogsView>,
+    submission: model::Submission,
+    /// The last action stopped at `LogNeedsReview`.
+    log_review: bool,
+    pub live_logs: Entity<FeedbackLiveLogsView>,
     _live_logs: Subscription,
     pub state: SendState,
     delivery: DeliveryState,
@@ -671,6 +696,8 @@ impl FeedbackView {
             video: None,
             video_error: None,
             include_log: true,
+            submission: model::Submission::new(),
+            log_review: false,
             log_path,
             live_logs,
             _live_logs: live_logs_subscription,
@@ -767,7 +794,9 @@ impl FeedbackView {
             }
         }
         if self.draft_store.is_none() {
-            if self.text.read(cx).value().is_empty()
+            // An empty, diagnostics-only report must keep its ID over a restart.
+            if !matches!(self.state, SendState::Sending)
+                && self.text.read(cx).value().is_empty()
                 && self.images.is_empty()
                 && self.video.is_none()
             {
@@ -783,7 +812,7 @@ impl FeedbackView {
                 }
             };
             self.draft_store = Some(model::draft::Store::new(
-                root.join(uuid::Uuid::new_v4().to_string()),
+                root.join(self.submission.folder_name()),
             ));
         }
         let status = match &self.state {
@@ -798,6 +827,7 @@ impl FeedbackView {
                 text: self.text.read(cx).value().to_string(),
                 feature: self.kind == Kind::Feature,
                 include_log: self.include_log,
+                submission: Some(self.submission.clone()),
                 video: self.video.clone(),
                 images: Vec::new(),
             },
@@ -837,11 +867,14 @@ impl FeedbackView {
         };
         // Preserve unsaved authored changes under a new identity before loading
         // a revision changed by another window/process.
+        let submission = std::mem::replace(&mut self.submission, model::Submission::new());
         if !self.checkpoint(cx) {
             self.draft_store = Some(previous);
+            self.submission = submission;
             cx.notify();
             return;
         }
+        self.set_submission(self.submission.clone(), cx);
         match model::draft::load(previous.directory) {
             Ok(loaded) => {
                 let index = self.saved_drafts.len();
@@ -936,6 +969,9 @@ impl FeedbackView {
             Kind::Bug
         };
         self.include_log = saved.contents.include_log;
+        let submission = saved.contents.submission;
+        self.set_submission(submission.unwrap_or_else(model::Submission::new), cx);
+        self.drop_missing_log(cx);
         self.image_note = None;
         self.state = SendState::Failed(format!(
             "Reopened saved draft. {} Review the attachments and explicitly choose Retry.",
@@ -1048,6 +1084,7 @@ impl FeedbackView {
                     logs.set_max_bytes(limits.log_bytes as usize, cx)
                 });
                 *self.sender_limits.lock().unwrap_or_else(|e| e.into_inner()) = limits;
+                self.drop_missing_log(cx);
                 self.limits_error = None;
                 self.preflight_error = self
                     .video
@@ -1083,9 +1120,10 @@ impl FeedbackView {
     }
     pub fn report_without_log(&self, cx: &App) -> Report {
         Report {
+            report_id: None,
             text: report_text(&self.text.read(cx).value(), sprint_enabled()),
             kind: self.kind,
-            meta: self.meta.clone(),
+            meta: self.effective_meta().clone(),
             identity: identity::Data {
                 install_id: self.identity.install_id,
                 reporter_name: self.reporter.read(cx).value().trim().to_owned(),
@@ -1095,21 +1133,103 @@ impl FeedbackView {
             video: self.video.clone(),
         }
     }
+    /// The one place that builds a report for sending, copying or exporting.
+    /// Its log lines and system details are the ones the form shows. It never
+    /// replaces lost lines of the first attempt with other ones: that is
+    /// `LogNeedsReview`, and `release` shows the current log.
     pub fn report(&self, cx: &App) -> anyhow::Result<Report> {
+        self.report_and_selection(cx).map(|(report, _)| report)
+    }
+    fn report_and_selection(
+        &self,
+        cx: &App,
+    ) -> anyhow::Result<(Report, Option<model::LogSelection>)> {
         let mut report = self.report_without_log(cx);
         if self.include_log && sprint_enabled() {
             report.log = Some(String::new());
         } else if self.include_log {
-            let path = self.log_path.as_deref().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Diagnostic log unavailable. Uncheck the log attachment to send without it."
-                )
-            })?;
-            report.log = Some(model::log_tail_with_limit(
-                path,
-                self.limits.log_bytes as usize,
-            )?);
+            let (text, selection) = self.selected_log()?;
+            let first = self.submission.log.as_ref();
+            if first.is_some_and(|first| *first != selection) {
+                return Err(LogNeedsReview.into());
+            }
+            report.log = Some(text);
+            return Ok((report, Some(selection)));
         }
+        Ok((report, None))
+    }
+    /// Passes a built report on, or shows the current log and asks for the
+    /// action once more when the first attempt's lines are gone.
+    fn release<T>(
+        &mut self,
+        built: anyhow::Result<T>,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<T> {
+        self.log_review = built
+            .as_ref()
+            .is_err_and(|error| error.is::<LogNeedsReview>());
+        if self.log_review {
+            self.use_current_details(cx);
+            self.checkpoint(cx);
+            cx.notify();
+        }
+        built
+    }
+    fn selected_log(&self) -> anyhow::Result<(String, model::LogSelection)> {
+        let path = self.log_path.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Diagnostic log unavailable. Uncheck the log attachment to send without it."
+            )
+        })?;
+        model::read_log_selection(
+            path,
+            self.limits.log_bytes as usize,
+            self.submission.log.as_ref(),
+        )
+    }
+    /// What the form shows and every copy of the report contains: the system
+    /// details of the first attempt while a retry repeats them (#4135).
+    fn effective_meta(&self) -> &Metadata {
+        self.submission.meta.as_ref().unwrap_or(&self.meta)
+    }
+    fn set_submission(&mut self, submission: model::Submission, cx: &mut Context<Self>) {
+        self.submission = submission;
+        let repeated = self.submission.log.clone();
+        self.live_logs
+            .update(cx, |logs, cx| logs.set_repeated(repeated, cx));
+    }
+    /// Go back to the current log and system details. The report changes, its
+    /// ID does not: a server that has the first version answers with 409.
+    fn use_current_details(&mut self, cx: &mut Context<Self>) {
+        let mut submission = self.submission.clone();
+        submission.log = None;
+        submission.meta = None;
+        self.set_submission(submission, cx);
+    }
+    /// After a restore or a new size limit: shows the current log at once when
+    /// it no longer has the first attempt's lines.
+    fn drop_missing_log(&mut self, cx: &mut Context<Self>) {
+        if self
+            .report(cx)
+            .is_err_and(|error| error.is::<LogNeedsReview>())
+        {
+            self.use_current_details(cx);
+        }
+    }
+    /// Takes the shown report for sending and pins its log lines and system
+    /// details, so that a retry repeats them and a server can recognize it.
+    /// Sprint reports use a separate ingestion contract without an ID.
+    fn delivery_report(&mut self, cx: &mut Context<Self>) -> anyhow::Result<Report> {
+        let built = self.report_and_selection(cx);
+        let (mut report, selection) = self.release(built, cx)?;
+        if sprint_enabled() {
+            return Ok(report);
+        }
+        let mut submission = self.submission.clone();
+        submission.log = selection;
+        submission.meta = Some(report.meta.clone());
+        report.report_id = Some(submission.report_id()?);
+        self.set_submission(submission, cx);
         Ok(report)
     }
     pub fn can_send(&self, cx: &App) -> bool {
@@ -1133,8 +1253,10 @@ impl FeedbackView {
             return;
         }
         self._draft_checkpoint = None;
-        let report = match self.report(cx) {
+        let before = self.submission.clone();
+        let report = match self.delivery_report(cx) {
             Ok(report) => report,
+            Err(_) if self.log_review => return,
             Err(error) => {
                 self.state = SendState::Failed(error.to_string());
                 self.checkpoint(cx);
@@ -1205,11 +1327,31 @@ impl FeedbackView {
                     this.video_needs_reselect = selection_error.is_some();
                     this.video_error = selection_error;
                 }
-                this.delivery = result
+                let failure = result
                     .as_ref()
                     .err()
                     .and_then(|error| error.downcast_ref::<AttemptFailure>())
-                    .map_or(DeliveryState::Draft, |failure| failure.delivery_state());
+                    .copied();
+                this.delivery =
+                    failure.map_or(DeliveryState::Draft, |failure| failure.delivery_state());
+                match failure {
+                    Some(failure) if failure.retires_report_id() => {
+                        this.set_submission(model::Submission::new(), cx);
+                        // An older build that rewrites the draft keeps only the
+                        // folder's ID, so the folder follows the new one.
+                        if let Some(store) = &mut this.draft_store {
+                            if let Err(error) = store.rename(&this.submission.folder_name()) {
+                                eprintln!("Could not rename the Feedback draft folder: {error}");
+                            }
+                        }
+                    }
+                    // Nothing reached a server: the next attempt may carry the
+                    // log lines written since.
+                    Some(AttemptFailure::Network(DeliveryState::Draft)) => {
+                        this.set_submission(before, cx);
+                    }
+                    _ => {}
+                }
                 this.state = match result {
                     Ok(receipt) => SendState::Sent(receipt),
                     Err(error) => SendState::Failed(error.to_string()),
@@ -1247,7 +1389,7 @@ impl FeedbackView {
         }
         self.export_error = None;
         self.export_note = None;
-        let base = match reader_layout::config_base() {
+        let base = match feedback_export_base() {
             Some(base) => base,
             None => {
                 self.export_error =
@@ -1256,8 +1398,10 @@ impl FeedbackView {
                 return;
             }
         };
-        let mut report = match self.report(cx) {
+        let built = self.report(cx);
+        let mut report = match self.release(built, cx) {
             Ok(report) => report,
+            Err(_) if self.log_review => return,
             Err(error) => {
                 self.export_error = Some(error.to_string());
                 cx.notify();
@@ -1317,7 +1461,9 @@ impl FeedbackView {
         .detach();
     }
     pub fn copy(&mut self, cx: &mut Context<Self>) {
-        match self.report(cx) {
+        let built = self.report(cx);
+        match self.release(built, cx) {
+            Err(_) if self.log_review => {}
             Ok(report) => cx.write_to_clipboard(ClipboardItem::new_string(report.copy_text())),
             Err(error) => {
                 let mut text = self.report_without_log(cx).copy_text();
@@ -1866,7 +2012,7 @@ impl Render for FeedbackView {
                     .debug_selector(|| "feedback-metadata".into())
                     .text_sm()
                     .text_color(p.text_muted)
-                    .child(self.meta.summary()),
+                    .child(self.effective_meta().summary()),
             )
             .child(
                 h_flex()
@@ -1987,12 +2133,15 @@ impl Render for FeedbackView {
                     .child(note.clone()),
             );
         }
+        let first_log = self.live_logs.read(cx).shows_repeated();
         body = body
             .child(
                 Checkbox::new("feedback-log")
                     .debug_selector(|| "feedback-log".into())
                     .label(if sprint_enabled() {
                         "Attach Sprint and app diagnostic logs"
+                    } else if first_log {
+                        "Attach the log lines of the first attempt"
                     } else {
                         "Attach last 250 log lines"
                     })
@@ -2000,6 +2149,7 @@ impl Render for FeedbackView {
                     .disabled(busy)
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.include_log = *checked;
+                        this.use_current_details(cx);
                         this.preflight_error = None;
                         this.checkpoint(cx);
                         cx.notify();
@@ -2008,6 +2158,47 @@ impl Render for FeedbackView {
             .child(div().text_sm().text_color(p.text_muted).child(
                 "The log names your vault folder and opened files. Review it before sharing.",
             ));
+        if self.submission.meta.is_some() && !busy {
+            body = body.child(
+                // A column: in a wrapping row the text keeps its one-line width.
+                v_flex()
+                    .w_full()
+                    .items_start()
+                    .gap_1()
+                    .child(
+                        div()
+                            .debug_selector(|| "feedback-first-attempt".into())
+                            .w_full()
+                            .text_sm()
+                            .text_color(p.text_muted)
+                            .child(if self.submission.log.is_some() && !first_log {
+                                "The log no longer has the lines of the first attempt. Review the current log."
+                            } else {
+                                "Retry repeats the first attempt with the system details and log lines shown here, so that the server can recognize it."
+                            }),
+                    )
+                    .child(
+                        Button::new("feedback-use-current")
+                            .debug_selector(|| "feedback-use-current".into())
+                            .small()
+                            .ghost()
+                            .label("Use current details and log")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.use_current_details(cx);
+                                this.checkpoint(cx);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        if self.log_review {
+            body = body.child(
+                div()
+                    .debug_selector(|| "feedback-log-review".into())
+                    .text_sm()
+                    .child(LogNeedsReview.to_string()),
+            );
+        }
         if let SendState::Failed(error) = &self.state {
             body = body.child(
                 div()
