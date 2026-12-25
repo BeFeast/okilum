@@ -5,6 +5,7 @@ orchestration hosts, and is fully unit-testable without a GUI.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import unicodedata
@@ -504,6 +505,47 @@ def find_sidebar_all_files(ocr_lines: Sequence[Dict[str, Any]]) -> Optional[Tupl
 def find_sidebar_areas(ocr_lines: Sequence[Dict[str, Any]]) -> Optional[Tuple[float, float]]:
     """Locate the «Areas» row under the file tree of a lifecycle vault."""
     return _find_sidebar_bottom_row(ocr_lines, "areas")
+
+
+def sidebar_lines(ocr_lines: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The OCR lines that start in the sidebar, with their positions."""
+    return [
+        {
+            "text": _extract_line_text(line),
+            "x": round(float(line.get("x", 1.0)), 3),
+            "y": round(float(line.get("y", 1.0)), 3),
+        }
+        for line in ocr_lines
+        if float(line.get("x", 1.0)) < 0.19
+    ]
+
+
+def sidebar_view(ocr_lines: Sequence[Dict[str, Any]]) -> str:
+    """What the sidebar shows: `project`, `tree`, `areas` or `unknown`."""
+    if find_header_files_button(ocr_lines) is not None:
+        return "project"
+    if find_sidebar_tree_tab(ocr_lines) is not None:
+        return "tree"
+    return "areas" if find_sidebar_all_files(ocr_lines) is not None else "unknown"
+
+
+def saved_sidebar_choice(profile_dir: Path, vault_path: Path) -> Optional[Dict[str, Any]]:
+    """The choice between areas and All files the app saved for the vault.
+
+    `all_files_at` is set whenever the app handles a click on either row, so 0
+    after a click means that the click never reached the row.
+    """
+    key = hashlib.sha256(str(vault_path).encode("utf-8")).digest()[:12].hex()
+    try:
+        state = json.loads((profile_dir / "sidebar" / f"{key}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(state, dict):
+        return None
+    return {
+        "all_files": bool(state.get("all_files")),
+        "all_files_at": state.get("all_files_at") or 0,
+    }
 
 
 def normalize_sidebar_tree_label(raw: str) -> str:
