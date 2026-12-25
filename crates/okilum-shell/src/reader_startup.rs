@@ -242,6 +242,7 @@ async fn launch_task(
                 if let Some(dir) = &preloaded.directory {
                     opts.session_directory = Some(dir.clone());
                 }
+                super::reader_open_windows::restoring(&restorable, cx);
                 Some(restore_session_windows(restorable, opts.clone(), cx))
             });
             let Some(restoring) = restored else {
@@ -430,7 +431,6 @@ fn restore_session_windows(
         {
             let recorded = ((root.clone(), note.clone()), single_file);
             let directory = base.session_directory.clone();
-            cx.update(|cx| super::reader_open_windows::restoring(&recorded, cx));
             if !single_file && away.contains(&root) {
                 unopened::keep_if_away(directory, recorded, cx).await;
                 continue;

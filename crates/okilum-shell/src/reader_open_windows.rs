@@ -147,10 +147,12 @@ fn opened(window: gpui::AnyWindowHandle, recorded: Option<Recorded>, cx: &mut Ap
     record_soon(cx);
 }
 
-/// This saved window is about to open; it is kept again if it does not.
-pub(crate) fn restoring(window: &Recorded, cx: &mut App) {
+/// These saved windows are about to open; each is kept again if it does not. A
+/// macOS reopen restores the list a second time in one session.
+pub(crate) fn restoring(windows: &[Recorded], cx: &mut App) {
     if cx.has_global::<State>() {
-        cx.global_mut::<State>().claim(window);
+        let state = cx.global_mut::<State>();
+        windows.iter().for_each(|window| state.claim(window));
     }
 }
 
