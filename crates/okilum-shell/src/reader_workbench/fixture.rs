@@ -98,6 +98,30 @@ impl WorkbenchReader {
         )
     }
 
+    /// A Reader that loads the vault `opts` names, as a start of the app does.
+    pub fn load(
+        cx: &mut TestAppContext,
+        opts: reader_open::fixture::Opts,
+    ) -> (Self, &mut VisualTestContext) {
+        cx.update(|cx| {
+            reader_open::fixture::test_init(cx);
+            crate::bind_keys(cx);
+        });
+        let mut entity = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let reader = cx.new(|cx| Reader::new(opts.into(), window, cx));
+            entity = Some(reader.clone());
+            Root::new(reader, window, cx)
+        });
+        visual.simulate_resize(size(px(1400.), px(800.)));
+        let entity = entity.unwrap();
+        (Self { entity }, visual)
+    }
+
+    pub fn now_refresh(&self, visual: &VisualTestContext) -> ui::Refresh {
+        self.entity.read_with(visual, |r, _| r.now_refresh())
+    }
+
     pub fn update<R>(
         &self,
         visual: &mut VisualTestContext,
@@ -215,6 +239,7 @@ impl WorkbenchMut<'_, '_> {
     pub fn set_workbench(&mut self, index: Index, now: u64) {
         self.reader.workbench = Arc::new(index);
         self.reader.workbench_ready = Some(self.reader.workbench.clone());
+        self.reader.workbench_current = true;
         self.reader.workbench_clock_minute = now / 60;
     }
 
@@ -222,10 +247,66 @@ impl WorkbenchMut<'_, '_> {
     pub fn set_workbench_ready(&mut self, index: Index) {
         self.reader.workbench = Arc::new(index);
         self.reader.workbench_ready = Some(self.reader.workbench.clone());
+        self.reader.workbench_current = true;
     }
 
     pub fn publish_workbench(&mut self, index: Arc<Index>) {
         self.reader.publish_workbench(index, self.cx);
+    }
+
+    /// The index later batches continue from.
+    pub fn accepted_workbench(&self) -> Arc<Index> {
+        self.reader.workbench.clone()
+    }
+
+    pub fn scroll_projects(&mut self, y: f32) {
+        self.reader
+            .workbench_scroll
+            .set_offset(point(px(0.), px(y)));
+        self.cx.notify();
+    }
+
+    pub fn rescan(&mut self, window: &mut Window) {
+        self.reader
+            .refresh_inventory(Default::default(), window, self.cx);
+    }
+
+    /// Activates a row; its opening waits until `hold` receives.
+    pub fn open_row(
+        &mut self,
+        path: &str,
+        hold: Option<async_channel::Receiver<()>>,
+        window: &mut Window,
+    ) {
+        self.reader.pane.preparation_hold = hold;
+        self.reader.open_note(path, None, window, self.cx);
+    }
+
+    /// Chooses another view, as its control does.
+    pub fn choose_view(&mut self, view: &str, window: &mut Window) {
+        let (r, cx) = (&mut *self.reader, &mut *self.cx);
+        match view {
+            "tree" => r.set_left_mode(LeftMode::Tree, window, cx),
+            "all-areas" => r.sidebar.choose_all_files(false),
+            "search" => r.open_quick_open(false, window, cx),
+            _ => panic!("unknown view {view}"),
+        }
+        cx.notify();
+    }
+
+    /// What is on screen, and the last notice.
+    pub fn view(&self) -> (String, Option<String>) {
+        let r = &self.reader;
+        let (left, areas) = (r.sidebar.left_mode, !r.sidebar.all_files());
+        let (now, search, note) = (r.ui_state.now_page, r.quick_open.open, &r.pane.current_rel);
+        (
+            format!("now={now} search={search} left={left:?} areas={areas} note={note:?}"),
+            r.link_notice.as_deref().map(str::to_owned),
+        )
+    }
+
+    pub fn retry(&mut self, window: &mut Window) {
+        self.reader.retry_loading(window, self.cx);
     }
 
     pub fn bump_watcher_generation(&mut self) {
