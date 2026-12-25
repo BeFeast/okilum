@@ -12,6 +12,53 @@ const MAX_RESHAPE: usize = 64 * 1024;
 /// edits the retained layout in place instead of reallocating it.
 const GLYPH_SLACK: usize = 16 * 1024;
 
+/// Whether the platform may shape a long line without the font's substitutions
+/// although it applies them to a short piece of it. CoreText does (#4364): it
+/// draws `->` as two characters in the line, and as one arrow in the piece.
+///
+/// Measured on macOS 15: complete texts of up to 10,240 characters are
+/// substituted, longer ones are not. That limit is not documented, so each line
+/// is judged by its own glyphs instead of by a length.
+const PLAIN_LONG_LINES: bool = cfg!(any(target_os = "macos", test));
+
+/// What the complete layout of a line says about the font's substitutions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Substitutions {
+    /// The line has substituted glyphs, or the platform always applies them.
+    Applied,
+    /// Every glyph is its character's own, and so far no piece showed whether
+    /// that is the text or the platform.
+    Unseen,
+    /// Every glyph is its character's own although a piece alone is not.
+    Skipped,
+}
+
+/// The bytes at the start of a plain line that may also be shaped alone.
+const SUBSTITUTION_SAMPLE: usize = 2048;
+
+/// Each printable ASCII character's own glyph.
+type OwnGlyphs = [Option<GlyphId>; 95];
+
+fn own_glyphs(font: FontId, shaper: &dyn PlatformTextSystem) -> Arc<OwnGlyphs> {
+    Arc::new(std::array::from_fn(|at| {
+        shaper.glyph_for_char(font, (b' ' + at as u8) as char)
+    }))
+}
+
+fn own_glyph(own: &OwnGlyphs, byte: u8) -> Option<GlyphId> {
+    *own.get(usize::from(byte.checked_sub(b' ')?))?
+}
+
+/// Whether `layout` draws each character of `text` with its own glyph.
+fn plain(own: &OwnGlyphs, text: &str, layout: &LineLayout) -> bool {
+    let mut bytes = text.bytes().enumerate();
+    layout.runs.iter().flat_map(|run| &run.glyphs).all(|glyph| {
+        bytes
+            .next()
+            .is_some_and(|(at, byte)| glyph.index == at && own_glyph(own, byte) == Some(glyph.id))
+    }) && bytes.next().is_none()
+}
+
 #[derive(Clone)]
 pub(super) struct LargeLine {
     text: Arc<String>,
@@ -20,6 +67,8 @@ pub(super) struct LargeLine {
     runs: Arc<[FontRun]>,
     layout: Arc<LineLayout>,
     native: Option<Arc<native_ascii::NativeAscii>>,
+    own: Arc<OwnGlyphs>,
+    pub(super) substitutions: Substitutions,
     pub(super) incremental: bool,
     pub(super) bytes: usize,
 }
@@ -80,6 +129,17 @@ impl LargeLine {
         let native = native.filter(|data| bytes + data.bytes() <= MAX_BYTES);
         let bytes = bytes + native.as_ref().map_or(0, |data| data.bytes());
         let incremental = native.is_some();
+        let (own, substitutions) = if PLAIN_LONG_LINES && incremental {
+            let own = own_glyphs(runs[0].font_id, shaper);
+            let seen = if plain(&own, text, layout) {
+                Substitutions::Unseen
+            } else {
+                Substitutions::Applied
+            };
+            (own, seen)
+        } else {
+            (Arc::new([None; 95]), Substitutions::Applied)
+        };
         Some(Self {
             text: Arc::new(text.into()),
             font_size,
@@ -87,8 +147,78 @@ impl LargeLine {
             runs: runs.into(),
             layout: Arc::new(copy_layout(layout)),
             native,
+            own,
+            substitutions,
             incremental,
             bytes,
+        })
+    }
+
+    /// Whether `alone`, the shape of `piece` by itself, has substitutions that
+    /// the platform does not apply in this line. `old` is what the piece was
+    /// before the edit. None when only the complete line can tell.
+    fn skips_substitutions(
+        &mut self,
+        piece: &str,
+        alone: &LineLayout,
+        old: std::ops::Range<usize>,
+        shaper: &dyn PlatformTextSystem,
+    ) -> Option<bool> {
+        if self.substitutions == Substitutions::Applied || plain(&self.own, piece, alone) {
+            return Some(false);
+        }
+        if self.substitutions == Substitutions::Unseen {
+            // The line shows no substitution. If its old piece or its start
+            // alone has one, the platform skips them here; otherwise nothing
+            // tells yet.
+            let ends = &self.native.as_ref()?.boundaries;
+            let start = ends.partition_point(|end| *end <= SUBSTITUTION_SAMPLE);
+            let start = 0..ends[start.saturating_sub(1)];
+            let substituted_alone = |part: std::ops::Range<usize>| {
+                let part = &self.text[part];
+                let alone = shaper.layout_line(
+                    part,
+                    self.font_size,
+                    &[FontRun {
+                        len: part.len(),
+                        font_id: self.font,
+                    }],
+                );
+                !plain(&self.own, part, &alone)
+            };
+            if !substituted_alone(old) && (start.is_empty() || !substituted_alone(start)) {
+                return None;
+            }
+            self.substitutions = Substitutions::Skipped;
+        }
+        Some(true)
+    }
+
+    /// `piece` drawn with each character's own glyph. Its positions are not
+    /// set: the edit replays them from the advances.
+    fn own_layout(&self, piece: &str) -> Option<LineLayout> {
+        let glyphs = piece
+            .bytes()
+            .enumerate()
+            .map(|(index, byte)| {
+                Some(ShapedGlyph {
+                    id: own_glyph(&self.own, byte)?,
+                    position: Default::default(),
+                    index,
+                    is_emoji: false,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(LineLayout {
+            font_size: self.font_size,
+            width: Pixels::ZERO,
+            ascent: self.layout.ascent,
+            descent: self.layout.descent,
+            runs: vec![ShapedRun {
+                font_id: self.font,
+                glyphs: gpui::ShapedGlyphs::from_vec(glyphs),
+            }],
+            len: piece.len(),
         })
     }
 
@@ -115,7 +245,6 @@ impl LargeLine {
         if !self.incremental || self.font_size != font_size || self.font != runs[0].font_id {
             return None;
         }
-        // Borrowed, not cloned: the in-place edit below must own it uniquely.
         let native = self.native.as_deref()?;
         let old_len = self.text.len();
         let left_at = native
@@ -132,7 +261,7 @@ impl LargeLine {
         if middle.len() > MAX_RESHAPE {
             return None;
         }
-        let middle_layout = shaper.layout_line(
+        let mut middle_layout = shaper.layout_line(
             middle,
             font_size,
             &[FontRun {
@@ -149,7 +278,10 @@ impl LargeLine {
         {
             return None;
         }
-        let middle_native = native_ascii::NativeAscii::prepare(
+        let skips = self.skips_substitutions(middle, &middle_layout, left..right, shaper)?;
+        // Borrowed, not cloned: the in-place edit below must own it uniquely.
+        let native = self.native.as_deref()?;
+        let mut middle_native = native_ascii::NativeAscii::prepare(
             middle,
             font_size,
             self.font,
@@ -157,6 +289,10 @@ impl LargeLine {
             Some(native),
             shaper,
         )?;
+        if skips {
+            middle_layout = self.own_layout(middle)?;
+            middle_native.add_advances(&middle_layout, font_size, self.font, shaper)?;
+        }
         let edit = native.plan_edit(
             &self.layout,
             text,
