@@ -5,7 +5,7 @@ use okilum_shell::reader_shortcuts_fixture::*;
 use std::collections::BTreeSet;
 
 /// The binders a Reader window runs, without the toolkit's own inputs.
-pub(super) fn reader_keymap(cx: &mut TestAppContext) -> gpui::Keymap {
+fn reader_keymap(cx: &mut TestAppContext) -> gpui::Keymap {
     cx.update(|cx| {
         bind_keys(cx);
         reader_open::install(cx);

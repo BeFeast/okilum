@@ -173,7 +173,8 @@ pub struct CommandMenu {
 struct KeysInstalled;
 impl Global for KeysInstalled {}
 
-fn bind_keys(cx: &mut App) {
+/// Bind the menu's keys, once.
+pub fn bind_keys(cx: &mut App) {
     if cx.has_global::<KeysInstalled>() {
         return;
     }

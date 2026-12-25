@@ -182,8 +182,6 @@ zip = { version = "9.5", default-features = false, features = ["deflate-flate2-z
 tar = "0.4"
 # Reads the log CSV export back with a parser that did not write it (#1387).
 csv = "1"
-# Evaluates each platform's key bindings from source (#4333); already locked through derive macros.
-syn = { version = "2", features = ["full", "visit"] }
 velopack = { version = "=1.2.161", features = ["public-utils"] }
 gpui = { package = "okilum-gpui", path = "../okilum-gpui", features = ["test-support"] }
 

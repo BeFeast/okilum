@@ -200,6 +200,9 @@ jobs:
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         # The owned Feedback window runs from the reader-test-support integration target (#3977).
         cargo test --locked -p okilum-shell --features reader-test-support --test reader reader_feedback::ui_tests::owned_ -- --nocapture --test-threads=1
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        # No two commands on one default shortcut, on Windows' own keymap (#4333).
+        cargo test --locked -p okilum-shell --features reader-test-support --test reader issue4333_ -- --nocapture --test-threads=1
         exit $LASTEXITCODE
 
     - name: Run own-window capture regressions
