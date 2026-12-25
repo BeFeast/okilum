@@ -159,7 +159,7 @@ pub struct PaletteCommandContext<'a> {
     pub vault_dashboard: bool,
 }
 
-/// The Quick Open row of the vault's Пульт (#3582).
+/// The Quick Open row and the title-bar button of the vault's Пульт (#3582).
 pub const VAULT_DASHBOARD_LABEL: &str = "Dashboard";
 
 /// Words that find the Пульт row in Quick Open.
