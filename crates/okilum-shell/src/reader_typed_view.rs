@@ -29,11 +29,51 @@ pub(super) fn outline(reader: &Reader, cx: &mut Context<Reader>) -> Option<AnyEl
 }
 
 pub(super) fn is_area_home(reader: &Reader) -> bool {
+    is_area_home_at(reader, reader.selected_file())
+}
+
+fn is_area_home_at(reader: &Reader, path: &str) -> bool {
     !reader.single_file
         && reader.vault.folders().layout().is_some_and(|layout| {
-            okilum_core::records::area_home::Scope::for_path(layout, reader.selected_file())
-                .is_some()
+            okilum_core::records::area_home::Scope::for_path(layout, path).is_some()
         })
+}
+
+/// The page of the note in a pane without the focus. A native Tasks view is
+/// drawn only in the active pane; the other one shows its note.
+pub(super) fn inactive_page(
+    reader: &Reader,
+    surface: &reader_pane::Surface,
+    window: &mut Window,
+    cx: &mut Context<Reader>,
+) -> reader_view_query::Page {
+    use reader_view_query::Page;
+    surface.query_navigation.begin_frame();
+    if surface.file_preview.is_some() || surface.editing.is_some() {
+        return Page::Note;
+    }
+    let Some(source) = surface.note_canonical_source.clone() else {
+        return Page::Note;
+    };
+    if is_area_home_at(reader, &surface.current_rel) {
+        return reader_view_query::page(reader, surface, source, true, window, cx);
+    }
+    let preferences = reader_ui_state::typed_views(cx);
+    let today = reader_tasks::today();
+    let cache = window.use_keyed_state(
+        SharedString::from(format!("inactive-typed-view:{:?}", surface.id())),
+        cx,
+        |_, _| Cached::new(Arc::from(""), Preferences::default(), today),
+    );
+    let query = cache.update(cx, |cached, _| {
+        cached.refresh(source.clone(), preferences, today);
+        matches!(cached.view, View::Query)
+    });
+    if query {
+        reader_view_query::page(reader, surface, source, false, window, cx)
+    } else {
+        Page::Note
+    }
 }
 
 pub(super) fn render(

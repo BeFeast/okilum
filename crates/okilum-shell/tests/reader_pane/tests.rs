@@ -2,7 +2,7 @@
 //! One pane is visible; replacing its note and closing it (a fresh surface in
 //! its place) are the two ways a completion becomes stale.
 use ::core::prelude::v1::test;
-use gpui::{px, size, ListOffset, Modifiers};
+use gpui::{px, size, ListOffset, Modifiers, MouseButton};
 use okilum_shell::reader_pane_fixture::{
     dropped_for_closed_pane, install_and_record_ui_state, Destination, PaneExit, PaneId,
     PaneReader, EDITED_ELSEWHERE,
@@ -807,4 +807,170 @@ fn guarding_the_other_pane_keeps_the_recent_gesture(cx: &mut gpui::TestAppContex
     release_control(visual);
     settle(visual);
     assert_panes(&reader, visual, "C.md", "A.md");
+}
+
+// #4350: both panes of a split draw their document alike.
+
+const NOTE: &str = "---\nstatus: active\n---\n# Title\n\nText with a [[C]] link.\n\n> [!note] Callout\n> Its body.\n\n## Section\n\nMore text.\n\n| One | Two |\n| --- | --- |\n| a | b |\n\n- [ ] A task\n- An item\n\n### Deeper\n\nText.\n\n---\n\nText.\n";
+
+/// Swaps the focus twice; neither pane may move or show anything else.
+fn focus_moves_nothing(reader: &PaneReader, visual: &mut gpui::VisualTestContext, case: &str) {
+    let before = [true, false].map(|left| reader.drawn(visual, left));
+    for (_, _, blocks) in &before {
+        assert!(blocks.len() > 1, "{case}: control, the blocks are drawn");
+    }
+    for turn in 0..2 {
+        reader.focus_other_pane(visual);
+        settle(visual);
+        for (left, before) in [true, false].into_iter().zip(&before) {
+            let after = reader.drawn(visual, left);
+            assert_eq!(&after, before, "{case}, turn {turn}, left {left}");
+        }
+    }
+}
+
+#[gpui::test]
+fn split4350_focus_moves_no_text_of_a_note_in_any_density(cx: &mut gpui::TestAppContext) {
+    use okilum_shell::reader_open_fixture::reader_ui_state::{install, set_reading_density};
+    use okilum_shell_kit::reading_density::ReadingDensity::{Comfortable, Compact, Spacious};
+    let (reader, visual, dir) = fixture(cx);
+    let long = format!("{NOTE}{}", "\n## Part\n\nText of this part.\n".repeat(40));
+    for name in ["A", "B"] {
+        std::fs::write(dir.path().join(format!("notes/{name}.md")), &long).unwrap();
+    }
+    reader.open_note(visual, "C.md");
+    settle(visual);
+    reader.open_note(visual, "A.md");
+    settle(visual);
+    reader.open_beside(visual, "B.md");
+    settle(visual);
+    visual.update(|_, cx| install(&dir.path().join("ui"), cx));
+    let mut heights = Vec::new();
+    for density in [Compact, Comfortable, Spacious] {
+        visual.update(|_, cx| set_reading_density(density, cx));
+        settle(visual);
+        let blocks = [true, false].map(|left| reader.drawn(visual, left).2);
+        assert_eq!(
+            blocks[0].iter().map(|b| b.size).collect::<Vec<_>>(),
+            blocks[1].iter().map(|b| b.size).collect::<Vec<_>>(),
+            "{density:?}: the same note in both panes"
+        );
+        heights.push(blocks[0][1].size.height);
+        focus_moves_nothing(&reader, visual, &format!("{density:?}"));
+    }
+    assert!(heights.is_sorted_by(|a, b| a < b), "control: {heights:?}");
+    // Read on in one pane, then in the other.
+    for _ in 0..2 {
+        reader.scroll_active(visual, px(700.));
+        settle(visual);
+        focus_moves_nothing(&reader, visual, "scrolled");
+        reader.focus_other_pane(visual);
+        settle(visual);
+    }
+}
+
+#[gpui::test]
+fn split4350_a_page_stays_a_page_without_the_focus(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("notes");
+    let write = |rel: &str, text: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let long = "\n## Part\n\nText of this part.\n".repeat(40);
+    let vault = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/lifecycle-vault"
+    );
+    for rel in [
+        ".okilum/vault.json",
+        "@Schema/fields.yaml",
+        "@Schema/frontmatter-schema.yaml",
+        "@Schema/tags.yaml",
+    ] {
+        write(
+            rel,
+            &std::fs::read_to_string(format!("{vault}/{rel}")).unwrap(),
+        );
+    }
+    write("A.md", &format!("# A\n{long}"));
+    write("state/health/sleep/@index.md", &format!("# Sleep\n{long}"));
+    write("state/health/sleep/Fresh.md", "# Fresh note\n");
+    let view = "---\ntype: view\nview: query\ntitle: Rows\n---\n# Rows\n\n```view\nfrom: notes\nwhere: area = Health\ncols: [title]\nshow: table\n```\n";
+    write("@views/rows.md", &format!("{view}{long}"));
+    cx.executor().allow_parking();
+    let (reader, visual) = PaneReader::open(
+        cx,
+        root.clone(),
+        Some("A.md".into()),
+        dir.path().join("state"),
+        dir.path().join("index"),
+        true,
+    );
+    visual.simulate_resize(size(px(1200.), px(800.)));
+    settle(visual);
+    // The right pane has the focus from here on.
+    reader.open_beside(visual, "A.md");
+    settle(visual);
+    for note in ["state/health/sleep/@index.md", "@views/rows.md"] {
+        reader.open_note(visual, note);
+        // The rows come with the index, and are laid out a frame later.
+        for attempt in 0.. {
+            settle(visual);
+            let (source, top, blocks) = reader.drawn(visual, false);
+            if source.contains("Fresh note") && blocks.len() > 1 {
+                break;
+            }
+            assert!(attempt < 200, "{note}: {top:?} {blocks:?} {source}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        focus_moves_nothing(&reader, visual, note);
+        reader.scroll_active(visual, px(900.));
+        settle(visual);
+        assert!(reader.drawn(visual, false).1.item_ix > 0, "control");
+        focus_moves_nothing(&reader, visual, &format!("{note}, scrolled"));
+    }
+}
+
+#[gpui::test]
+fn split4350_a_link_without_the_focus_only_takes_the_focus(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, dir) = fixture(cx);
+    std::fs::write(
+        dir.path().join("notes/B.md"),
+        "# B\n\n[[C|A link as long as a line of text]]\n",
+    )
+    .unwrap();
+    reader.open_note(visual, "B.md");
+    settle(visual);
+    let click = |reader: &PaneReader, visual: &mut gpui::VisualTestContext, button| {
+        // The start of the paragraph that is only the link.
+        let link = reader.drawn(visual, true).2[1];
+        let at = gpui::point(link.left() + px(80.), link.top() + px(12.));
+        visual.simulate_mouse_move(at, None, Modifiers::default());
+        visual.simulate_mouse_down(at, button, Modifiers::default());
+        visual.simulate_mouse_up(at, button, Modifiers::default());
+        settle(visual);
+    };
+    reader.open_beside(visual, "A.md");
+    settle(visual);
+    click(&reader, visual, MouseButton::Right);
+    assert_eq!(
+        reader.current_rel(visual),
+        "A.md",
+        "a right click does nothing"
+    );
+    click(&reader, visual, MouseButton::Left);
+    assert_eq!(
+        reader.current_rel(visual),
+        "B.md",
+        "focus, but no navigation"
+    );
+    assert_eq!(reader.other_rel(visual), "A.md");
+    click(&reader, visual, MouseButton::Left);
+    assert_eq!(
+        reader.current_rel(visual),
+        "C.md",
+        "control: it was the link"
+    );
 }

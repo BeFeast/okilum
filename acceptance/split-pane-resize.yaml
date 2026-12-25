@@ -37,7 +37,8 @@ steps:
       - {a: Cedar, b: Meadow, axis: x, min: 420, max: 460}
   - id: left-limit
     drag: [790, 360, 30, 360]
-    text_order: [Cedar forest trail, Meadow river]
+    # The heading of the narrow pane wraps, so its text is the lower one.
+    text: [Cedar forest trail, Meadow river]
     layout:
       - {a: Cedar, b: Meadow, axis: x, min: 155, max: 195}
   - id: right-limit

@@ -349,8 +349,11 @@ def words(path, region):
 
 def word_gap(found, rule):
     """Distance from word `a` to word `b` (first exact OCR match each): on `axis: y`
-    (default) top(b) - top(a), on `axis: x` left(b) - right(a)."""
+    (default) top(b) - top(a), on `axis: x` left(b) - right(a). The name `@origin`
+    is the top left corner of the screenshot, so that `b` has its place on screen."""
     def box(name):
+        if name == '@origin':
+            return {'left': 0, 'top': 0, 'right': 0, 'bottom': 0}
         match = next((w for w in found if w['text'].strip('.,:;') == name), None)
         require(match is not None, {'layout_missing_word': name, 'words': [w['text'] for w in found]})
         return match

@@ -218,10 +218,14 @@ pub(super) fn render_line(
 
 impl Reader {
     pub(super) fn agent_document_enabled(&self, cx: &App) -> bool {
+        self.agent_document_in(&self.pane, cx)
+    }
+
+    pub(super) fn agent_document_in(&self, surface: &reader_pane::Surface, cx: &App) -> bool {
         reader_features::enabled(reader_features::Feature::Agents, cx)
             && !self.single_file
-            && !self.pane.outside_link
-            && okilum_core::agent_imports::is_agent_document(&self.pane.current_rel)
+            && !surface.outside_link
+            && okilum_core::agent_imports::is_agent_document(&surface.current_rel)
     }
 
     pub(super) fn open_agent_import(

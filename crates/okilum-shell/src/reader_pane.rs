@@ -733,6 +733,43 @@ impl Reader {
         self.focus_other_pane(window, cx);
     }
 
+    /// The document of the pane without the focus, laid out as in the active one.
+    #[inline(never)]
+    fn render_inactive_document(
+        &self,
+        other: &Surface,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use reader_view_query::Page;
+        let view = match reader_typed_view::inactive_page(self, other, window, cx) {
+            Page::Loading => return reader_view_query::loading(other, cx),
+            Page::Ready(page) => {
+                let view = reader_view_query::page_view(self, other, &page, window, cx);
+                view.selectable(false).into_any_element()
+            }
+            Page::Note => v_flex()
+                .h_full()
+                .w_full()
+                .max_w(px(reader_ui_state::note_column_width(cx)))
+                .children(self.render_properties_strip(other, cx))
+                .child(
+                    self.note_view(other, window, cx)
+                        .selectable(false)
+                        .flex_1()
+                        .min_h_0(),
+                )
+                .into_any_element(),
+        };
+        h_flex()
+            .size_full()
+            .min_w_0()
+            .overflow_hidden()
+            .justify_center()
+            .child(view)
+            .into_any_element()
+    }
+
     /// The inactive pane: its note title and its rendered document, read-only.
     /// A layer above it takes the first click and only focuses the pane, so a
     /// click never acts on the active pane's state through this drawing.
@@ -749,16 +786,12 @@ impl Reader {
         } else {
             other.current_title.clone()
         };
-        let mut style = reader_text_zoom::document_style(cx);
-        style.heading_base_font_size = px(reader_ui_state::font_size(cx));
+        let document = self.render_inactive_document(other, window, cx);
         split_ui::inactive_pane(
             split_ui::InactivePane {
                 title,
                 editing: other.editing.is_some(),
-                content: &other.content,
-                selection_format: self.sel_format,
-                style,
-                gutter: note_gutter(window),
+                document,
                 on_focus: cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     this.focus_pane(pane, window, cx);

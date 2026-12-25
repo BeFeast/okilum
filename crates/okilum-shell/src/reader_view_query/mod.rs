@@ -1,9 +1,8 @@
 //! Declarative query views presented through the Reader's Markdown typography,
 //! with explicit revision-bound task actions and T3 navigation controls.
 use super::*;
-use okilum_shell_kit::reading_density::ReadingDensity;
-pub(super) use okilum_shell_text::reader_view_query_eval::Navigation;
 use okilum_shell_text::reader_view_query_eval::{evaluate, Request};
+pub(super) use okilum_shell_text::reader_view_query_eval::{Content, Navigation};
 use okilum_shell_text::reader_view_query_refresh::{publish, show_next};
 
 mod actions;
@@ -78,25 +77,38 @@ pub(super) fn watch_scrolling(cx: &mut Context<Reader>) -> impl IntoElement {
     .absolute()
 }
 
-pub(super) fn render(
+/// What a pane shows for a note that may have a page made with the index.
+pub(super) enum Page {
+    Ready(Content),
+    /// A query view before its results.
+    Loading,
+    /// The note as written, for good or until its area or topic page is ready.
+    Note,
+}
+
+/// Evaluates the page of the note in `surface`, which either pane may show. Its
+/// content, and with it the reading place, lives while a pane asks for it.
+#[inline(never)]
+pub(super) fn page(
     reader: &Reader,
+    surface: &reader_pane::Surface,
     source: Arc<str>,
     home: bool,
     window: &mut Window,
     cx: &mut Context<Reader>,
-) -> Option<AnyElement> {
-    let path = reader.selected_file();
+) -> Page {
+    let path = surface.current_rel.as_str();
     if reader.single_file || (!home && !reader.vault.folders().view_source(path)) {
-        return None;
+        return Page::Note;
     }
     let cache = window.use_keyed_state(
         SharedString::from(format!(
             "query-view:{:?}:{}",
-            reader.pane.id(),
+            surface.id(),
             reader.vault_root.join(path).display()
         )),
         cx,
-        |_, _| reader.pane.query_navigation.cache(),
+        |_, _| surface.query_navigation.cache(),
     );
     let request = Request {
         epoch: reader.view_query_generation,
@@ -111,12 +123,12 @@ pub(super) fn render(
                     projection.schema().today_now()
                 })
         }),
-        note: reader.pane.link_rendered_source.clone().filter(|_| home),
+        note: surface.link_rendered_source.clone().filter(|_| home),
         indexed: reader.view_query_index.is_some(),
     };
     // A home page shows the sections of its note before the index is ready.
     if !request.indexed && !home {
-        return Some(loading(reader, cx));
+        return Page::Loading;
     }
     if cache.update(cx, |cache, _| cache.begin(&request)) {
         let index = reader.view_query_index.clone();
@@ -125,7 +137,7 @@ pub(super) fn render(
         let lease = reader.cache_lease.clone();
         let path = path.to_owned();
         let input_path = path.clone();
-        let pane = reader.pane.id();
+        let pane = surface.id();
         let input = request.clone();
         let worker = cx.background_executor().spawn(async move {
             let _lease = lease;
@@ -144,6 +156,9 @@ pub(super) fn render(
             let _ = reader.update_in_own_window(cx, |reader, window, cx| {
                 let visible = reader.pane.id() == pane && reader.selected_file() == path;
                 let reader_handle = cx.weak_entity();
+                let Some(surface) = reader.surfaces().find(|surface| surface.id() == pane) else {
+                    return;
+                };
                 let _ = target.update(cx, |cache, cx| {
                     if cache.request.as_ref() != Some(&request) {
                         return;
@@ -157,7 +172,7 @@ pub(super) fn render(
                                         TextView::new(text),
                                         reader_handle,
                                         reader.sel_format,
-                                        reader.pane.link_presentations.clone(),
+                                        surface.link_presentations.clone(),
                                         links,
                                         false,
                                     );
@@ -185,59 +200,44 @@ pub(super) fn render(
         cache.update(cx, |cache, _| cache.task = Some(task));
     }
 
+    let navigation = &surface.query_navigation;
     if cache.read(cx).next.is_some() {
-        let term = reader.pane.find_input.read(cx).value().trim().to_owned();
-        let find = (reader.pane.find_open && !term.is_empty())
+        let term = surface.find_input.read(cx).value().trim().to_owned();
+        let find = (surface.find_open && !term.is_empty())
             .then(|| (term, reader_ui_state::find_case_sensitive(cx)));
         cache.update(cx, |cache, cx| {
-            let navigation = &reader.pane.query_navigation;
-            show_next(cache, navigation, &reader.pane.content, find, window, cx)
+            show_next(cache, navigation, &surface.content, find, window, cx)
         });
     }
     let cached = cache.read(cx);
     if cached.fallback {
-        reader.pane.query_navigation.hidden.take();
-        return None;
+        navigation.hidden.take();
+        return Page::Note;
     }
     let Some(content) = cached.content.clone() else {
         if home {
             // The note stands in for the moment; a landing waits for the page.
-            let navigation = &reader.pane.query_navigation;
-            navigation.stands_in(&reader.pane.content, cx);
-            return None;
+            navigation.stands_in(&surface.content, cx);
+            return Page::Note;
         }
-        return Some(loading(reader, cx));
+        return Page::Loading;
     };
-    if reader
-        .pane
-        .content
-        .read(cx)
-        .focus_handle()
-        .is_focused(window)
-    {
-        let focus = content.text.read(cx).focus_handle().clone();
-        window.focus(&focus, cx);
-    }
-    *reader.pane.query_navigation.active.borrow_mut() = Some(content.clone());
-    let style = reader_text_zoom::document_style(cx);
-    let mut style = if home {
-        // The note stands in for its page, so their blocks are equally high.
-        okilum_shell_text::markdown_style::with_reading_density(style, cx)
-    } else {
-        okilum_shell_text::markdown_style::with_density(style, ReadingDensity::Compact)
-    };
-    style.heading_base_font_size = px(reader_ui_state::font_size(cx));
-    style.top_padding = px(44.);
-    style.bottom_padding = reader_toast::bottom_space(window, cx);
-    let states = reader.pane.link_presentations.clone();
-    let view = TextView::new(&content.text)
-        .style(style)
-        .font_family(reader_fonts::note(cx))
-        .text_size(px(reader_ui_state::font_size(cx)))
-        .inline_code_style(reader_text_zoom::inline_code_style(cx))
-        .scrollable(true)
-        .selectable(true)
-        .selection_format(reader.sel_format)
+    *navigation.active.borrow_mut() = Some(content.clone());
+    Page::Ready(content)
+}
+
+/// The document of a page, with the plugins that decide how it is parsed.
+#[inline(never)]
+pub(super) fn page_view(
+    reader: &Reader,
+    surface: &reader_pane::Surface,
+    content: &Content,
+    window: &mut Window,
+    cx: &mut Context<Reader>,
+) -> TextView {
+    let states = surface.link_presentations.clone();
+    let view = reader
+        .document_view(&content.text, Some(content), window, cx)
         .link_presentation(move |url| {
             if actions::Blocks::is_open_url(url) {
                 gpui_component::text::LinkPresentation::default()
@@ -250,11 +250,45 @@ pub(super) fn render(
             let reader = cx.weak_entity();
             move |url, event, window, cx| open_view_link(&reader, &root, url, event, window, cx)
         })
-        .pl(reader_window_view::note_gutter(window))
-        .pr(px(READER_SIDE_PADDING))
-        .w_full()
         .h_full()
         .max_w(px(reader_ui_state::note_column_width(cx)));
+    if let Some(links) = &content.home_links {
+        reader_plugins(
+            reader.vault_root.clone(),
+            view,
+            cx.weak_entity(),
+            reader.sel_format,
+            surface.link_presentations.clone(),
+            links,
+            false,
+        )
+    } else {
+        actions::install(view, cx.weak_entity())
+    }
+}
+
+pub(super) fn render(
+    reader: &Reader,
+    source: Arc<str>,
+    home: bool,
+    window: &mut Window,
+    cx: &mut Context<Reader>,
+) -> Option<AnyElement> {
+    let content = match page(reader, &reader.pane, source, home, window, cx) {
+        Page::Ready(content) => content,
+        Page::Loading => return Some(loading(&reader.pane, cx)),
+        Page::Note => return None,
+    };
+    if reader
+        .pane
+        .content
+        .read(cx)
+        .focus_handle()
+        .is_focused(window)
+    {
+        let focus = content.text.read(cx).focus_handle().clone();
+        window.focus(&focus, cx);
+    }
     let hover = window.use_keyed_state(
         ("linked-row-hover", content.text.entity_id()),
         cx,
@@ -268,19 +302,7 @@ pub(super) fn render(
         cx,
     );
     let home = content.home_links.is_some();
-    let view = if let Some(links) = &content.home_links {
-        reader_plugins(
-            reader.vault_root.clone(),
-            view,
-            cx.weak_entity(),
-            reader.sel_format,
-            reader.pane.link_presentations.clone(),
-            links,
-            false,
-        )
-    } else {
-        actions::install(view, cx.weak_entity())
-    };
+    let view = page_view(reader, &reader.pane, &content, window, cx).selectable(true);
     let reader = cx.weak_entity();
     let view = view.on_link_hover(move |url, active, position, window, cx| {
         let _ = reader.update(cx, |reader, cx| {
@@ -374,8 +396,8 @@ fn open_view_link(
     }
 }
 
-fn loading(reader: &Reader, cx: &App) -> AnyElement {
-    reader.pane.query_navigation.pending.set(true);
+pub(super) fn loading(surface: &reader_pane::Surface, cx: &App) -> AnyElement {
+    surface.query_navigation.pending.set(true);
     div()
         .px_6()
         .pt_4()

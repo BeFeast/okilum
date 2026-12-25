@@ -515,6 +515,39 @@ impl PaneReader {
         })
     }
 
+    /// What the pane on the `left` or the right draws: the Markdown, the place it is
+    /// scrolled to, and where each of its blocks near that place is in the window.
+    pub fn drawn(
+        &self,
+        visual: &mut VisualTestContext,
+        left: bool,
+    ) -> (String, ListOffset, Vec<Bounds<Pixels>>) {
+        self.entity.read_with(visual, |r, cx| {
+            let split = r.split.as_ref().expect("a split");
+            let surface = if split.active_left == left {
+                &r.pane
+            } else {
+                &split.other
+            };
+            let page = surface.query_navigation.active.borrow();
+            let text = page.as_ref().map_or(&surface.content, |page| &page.text);
+            let text = text.read(cx);
+            let top = text.list_state().logical_scroll_top();
+            let blocks = (top.item_ix..)
+                .map_while(|item| text.list_state().bounds_for_item(item))
+                .collect();
+            (text.rendered_text().source().to_owned(), top, blocks)
+        })
+    }
+
+    pub fn scroll_active(&self, visual: &mut VisualTestContext, by: Pixels) {
+        self.entity.update(visual, |r, cx| {
+            let text = r.visible_markdown();
+            text.read(cx).list_state().scroll_by(by);
+            cx.notify();
+        });
+    }
+
     pub fn recorded_split(&self, visual: &mut VisualTestContext) -> Option<SplitLayout> {
         self.entity.read_with(visual, |r, cx| r.recorded_split(cx))
     }
