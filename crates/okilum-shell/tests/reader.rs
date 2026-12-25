@@ -61,6 +61,10 @@ mod issue2957_focus_kept_tests;
 #[path = "issue2957/tests.rs"]
 mod issue2957_tests;
 
+mod now_focus {
+    mod tests;
+}
+
 mod prepared_links {
     mod tests;
 }

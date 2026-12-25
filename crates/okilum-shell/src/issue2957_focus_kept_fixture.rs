@@ -247,6 +247,15 @@ impl FocusReader {
             .update(cx, |r, cx| r.set_now_enabled(enabled, window, cx));
     }
 
+    pub fn refresh_now_feed(&self, cx: &mut App) {
+        self.entity.update(cx, |r, cx| r.refresh_now_feed(cx));
+    }
+
+    pub fn toggle_left_mode(&self, window: &mut Window, cx: &mut App) {
+        self.entity
+            .update(cx, |r, cx| r.toggle_left_mode(window, cx));
+    }
+
     pub fn focus_reader(&self, window: &mut Window, cx: &mut App) {
         self.entity.update(cx, |r, cx| {
             r.focus_handle.focus(window, cx);
