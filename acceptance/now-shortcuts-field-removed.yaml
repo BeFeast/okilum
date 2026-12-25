@@ -1,0 +1,90 @@
+# #4317: the focus is in a Decision field of the feed when its file is removed.
+# Ctrl+K must still work without a click.
+# The first Escape clears the query, the second closes the panel.
+open: Harbor.md
+generate:
+  - path: Harbor.md
+    kind: text
+    text: |
+      # Harbor notes
+  - path: logbook/Quince.md
+    kind: text
+    text: |
+      # Quince ledger
+  - path: state/lab/case.md
+    kind: text
+    text: |
+      ---
+      type: case
+      case_status: needs-decision
+      ---
+      # Release channel case
+
+      ## History
+  - path: "@views/out/now.json"
+    kind: text
+    text: |
+      {
+        "version": 2,
+        "generated_at": "{now}",
+        "groups": [
+          {"id":"answer","items":[
+            {"id":"channel","group":"answer","kind":"question","area":"lab","title":"Release channel","project":"Pine","source_path":"state/lab/case.md","overdue":false,"answer_target":{"kind":"case","path":"state/lab/case.md"}}
+          ]}
+        ]
+      }
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+region: [280, 40, 806, 690]
+ready_text: Harbor notes
+wait_for_vault: 20
+steps:
+  - id: select-now
+    click: [180, 69]
+    wait: 1.5
+    region: [0, 46, 1086, 690]
+    text: Pine
+  - id: open-fold
+    keys: [Down, Right]
+    wait: 0.6
+    text: Release channel
+  - id: type-in-decision
+    keys: [Down, Tab]
+    type: Use beta
+    wait: 0.6
+    text: Use beta
+  - id: feed-removed
+    vault_remove: "@views/out/now.json"
+    wait: 3
+    region: [0, 46, 1086, 690]
+    text: Rescan
+    text_absent: Pine
+  - id: removed-quick-open
+    keys: [k]
+    mods: [ctrl]
+    wait: 0.6
+    text: Type to search
+  - id: removed-quick-open-finds
+    type: Quince
+    wait: 0.8
+    text: Quince ledger
+  - id: removed-escape-closes
+    keys: [Escape, Escape]
+    wait: 0.6
+    text_absent: [Type to search, Quince]
+  - id: removed-again-quick-open
+    keys: [k]
+    mods: [ctrl]
+    wait: 0.6
+    text: Type to search
+  - id: removed-again-quick-open-finds
+    type: Quince
+    wait: 0.8
+    text: Quince ledger
+  - id: removed-again-escape-closes
+    keys: [Escape, Escape]
+    wait: 0.6
+    text_absent: [Type to search, Quince]
