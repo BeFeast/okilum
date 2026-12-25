@@ -21,7 +21,8 @@ use std::{
 
 /// Show each outage of Okilum's own storage once, in the front window, whenever
 /// it begins. It stays until the user closes it: if its window closes first, it
-/// moves to the main window (#4244). Nothing is polled before that.
+/// moves to the main window (#4244). It also goes away with the outage, that is
+/// with the next successful save (#4347). Nothing is polled before that.
 pub fn install_unsaved_notice(cx: &mut App) {
     let (send, failed) = async_channel::bounded(1);
     storage_failure::listen(move || {
@@ -40,10 +41,15 @@ pub fn install_unsaved_notice(cx: &mut App) {
         while failed.recv().await.is_ok() {
             // The endpoint and markers fail before any window exists. An outage
             // that ended meanwhile is not shown.
-            while !cx.update(|cx| {
-                storage_failure::outage().is_none_or(|outage| {
-                    show_unsaved_notice(outage.reason.message(), Some(outage), cx)
-                })
+            while !cx.update(|cx| match storage_failure::outage() {
+                Some(outage) => show_unsaved_notice(outage.reason.message(), Some(outage), cx),
+                None => {
+                    if cx.has_global::<Open>() {
+                        let open = cx.remove_global::<Open>();
+                        close_notice(open.window, cx);
+                    }
+                    true
+                }
             }) {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
@@ -88,6 +94,12 @@ struct Open {
     main: AnyWindowHandle,
 }
 impl Global for Open {}
+
+fn close_notice(window: AnyWindowHandle, cx: &mut App) {
+    let _ = window.update(cx, |_, window, cx| {
+        window.defer(cx, |window, cx| window.remove_notification::<Unsaved>(cx));
+    });
+}
 
 /// `outage` is `None` for a notice that is not about the disk: it stays with its
 /// window.
@@ -136,9 +148,7 @@ fn show_unsaved_notice(message: &'static str, outage: Option<Outage>, cx: &mut A
         });
         // The notice of an earlier outage may still be open elsewhere.
         if let Some(old) = previous.map(|open| open.window).filter(|w| *w != window) {
-            let _ = old.update(cx, |_, window, cx| {
-                window.defer(cx, |window, cx| window.remove_notification::<Unsaved>(cx));
-            });
+            close_notice(old, cx);
         }
     }
     shown
@@ -617,6 +627,37 @@ mod tests {
             .unwrap();
         refuse();
         assert_eq!(shown(&[main, other], cx), [0, 1], "a new outage");
+    }
+
+    /// #4347: a successful save closes the notice, in whichever window it is.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn the_notice_goes_away_when_saving_works_again(cx: &mut TestAppContext) {
+        if !crate::full_disk::in_child(
+            "startup_failure::tests::the_notice_goes_away_when_saving_works_again",
+        ) {
+            return;
+        }
+        let [main, other] = two_windows(cx);
+        let tool = settings(main, cx);
+        refuse();
+        assert_eq!(shown(&[main, other, tool], cx), [0, 0, 1], "control");
+        storage_failure::saved("settings");
+        assert_eq!(shown(&[main, other, tool], cx), [0, 0, 0], "in Settings");
+
+        // Space is free, but nothing was saved before Settings closed.
+        refuse();
+        assert_eq!(shown(&[main, other, tool], cx), [0, 0, 1], "control");
+        close(tool, cx);
+        assert_eq!(shown(&[main, other], cx), [1, 0], "control: it moved");
+        storage_failure::saved("another file");
+        assert_eq!(shown(&[main, other], cx), [1, 0], "that one never failed");
+        storage_failure::saved("settings");
+        assert_eq!(shown(&[main, other], cx), [0, 0], "in the main window");
+
+        refuse();
+        let front: usize = shown(&[main, other], cx).into_iter().sum();
+        assert_eq!(front, 1, "a later outage is news");
     }
 
     /// The first notice was never dismissed and its window is behind.

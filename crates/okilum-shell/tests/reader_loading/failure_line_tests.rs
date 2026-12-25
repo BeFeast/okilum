@@ -6,14 +6,13 @@ use okilum_shell::reader_loading_fixture::*;
 use okilum_shell_kit::load_failure::{Action, LoadFailure};
 use std::path::Path;
 
-/// Open a vault, let `spoil` break it before its preparation, and return the
-/// status line and tooltip after checking that the line fits a window of the
-/// smallest width.
-fn failed_line(
+/// Open a vault in a window of the smallest width and let `spoil` break it
+/// before its preparation.
+fn failed_reader(
     cx: &mut TestAppContext,
     spoil: impl FnOnce(&Path),
     injected: Option<std::io::Error>,
-) -> (String, String) {
+) -> (Reader, &mut VisualTestContext) {
     cx.update(|cx| {
         test_init(cx);
         okilum_shell::reader_startup_fixture::bind_keys(cx);
@@ -58,6 +57,17 @@ fn failed_line(
     spoil(&root);
     release.send_blocking(()).unwrap();
     visual.run_until_parked();
+    (reader, visual)
+}
+
+/// The status line and tooltip of [`failed_reader`], after checking that the
+/// line fits its window.
+fn failed_line(
+    cx: &mut TestAppContext,
+    spoil: impl FnOnce(&Path),
+    injected: Option<std::io::Error>,
+) -> (String, String) {
+    let (reader, visual) = failed_reader(cx, spoil, injected);
     let (line, tooltip) = reader.read_with(visual, |reader, _| {
         assert!(!*reader.loading().active(), "control: the load ended");
         reader.loading_line().expect("a failed load has a line")
@@ -86,6 +96,7 @@ fn failed_line(
         place.size.width
     );
     assert!(tooltip.starts_with("Prepare vault "), "{tooltip}");
+    let root = reader.read_with(visual, |reader, _| reader.vault_root().clone());
     assert!(tooltip.contains(&root.display().to_string()), "{tooltip}");
     (line, tooltip)
 }
@@ -209,4 +220,129 @@ fn issue4244_an_unchanged_failure_is_logged_once_across_retries(cx: &mut TestApp
         });
     }
     assert_eq!(logged(), 1);
+}
+
+/// #4348: the folder was shown, and its listing failed after that. Retry lists it
+/// again, with the folders open in the tree, and the error goes away.
+#[cfg(unix)]
+#[gpui::test]
+fn issue4348_retry_lists_a_quick_view_folder_that_failed_later(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    cx.update(|cx| {
+        test_init(cx);
+        okilum_shell::reader_startup_fixture::bind_keys(cx);
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().canonicalize().unwrap().join("folder");
+    std::fs::create_dir_all(folder.join("sub/deep")).unwrap();
+    std::fs::write(folder.join("one.md"), "# One\n").unwrap();
+    std::fs::write(folder.join("sub/deep/nested.md"), "# Nested\n").unwrap();
+    let (release, hold) = async_channel::bounded(1);
+    let (reader, visual) = open_reader(
+        cx,
+        Opts {
+            // The folder is published, but not yet listed and watched.
+            panel_preferences_hold: Some(hold),
+            open_path: Some(folder.clone()),
+            single_file: true,
+            session_directory: Some(temp.path().join("state")),
+            ..Default::default()
+        },
+    );
+    visual.run_until_parked();
+    let listed = |reader: &Reader, visual: &mut VisualTestContext| {
+        reader.read_with(visual, |reader, _| {
+            let entries = reader.vault().entries.iter();
+            entries.map(|entry| entry.path.clone()).collect::<Vec<_>>()
+        })
+    };
+    for browsed in ["", "sub", "sub/deep"] {
+        reader.update_in(visual, |reader, _, cx| {
+            reader.load_quick_folder(browsed.into(), cx)
+        });
+        visual.run_until_parked();
+    }
+    let before = listed(&reader, visual);
+    assert!(before.contains(&"sub/deep/nested.md".to_owned()), "control");
+
+    let mode = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&folder, mode).unwrap();
+    };
+    let retry = |reader: &Reader, visual: &mut VisualTestContext| {
+        reader.update_in(visual, |reader, window, cx| {
+            reader.retry_loading(window, cx)
+        });
+        visual.run_until_parked();
+    };
+    // The listing after the first publication is refused.
+    mode(0o000);
+    std::fs::read_dir(&folder).expect_err("control: not run as root");
+    release.send_blocking(()).unwrap();
+    drop(release);
+    visual.run_until_parked();
+    let line = |reader: &Reader, visual: &mut VisualTestContext| {
+        reader.read_with(visual, |reader, _| reader.loading_line().map(|line| line.0))
+    };
+    let refused = Some("Can’t open this folder: no permission".to_owned());
+    assert_eq!(line(&reader, visual), refused, "control");
+    retry(&reader, visual);
+    assert_eq!(line(&reader, visual), refused, "still refused");
+
+    mode(0o755);
+    std::fs::write(folder.join("two.md"), "# Two\n").unwrap();
+    retry(&reader, visual);
+    assert_eq!(line(&reader, visual), None, "the error is gone");
+    let after = listed(&reader, visual);
+    assert!(after.contains(&"two.md".to_owned()), "{after:?}");
+    for path in before {
+        assert!(after.contains(&path), "{path} is no longer listed");
+    }
+}
+
+/// #4347: the whole chain can be read in the narrowest window.
+#[gpui::test]
+fn issue4347_the_tooltip_wraps_inside_the_window(cx: &mut TestAppContext) {
+    let (reader, visual) = failed_reader(cx, |_| {}, Some(std::io::ErrorKind::StorageFull.into()));
+    let line = visual.debug_bounds("reader-loading-phase").unwrap();
+    visual.simulate_mouse_move(line.center(), None, Modifiers::default());
+    for _ in 0..20 {
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+        visual.run_until_parked();
+    }
+    let window = visual.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+        window.viewport_size()
+    });
+    let shown = visual
+        .debug_bounds("reader-loading-tooltip")
+        .expect("control: the tooltip is up");
+    assert!(shown.left() >= px(0.) && shown.top() >= px(0.), "{shown:?}");
+    assert!(shown.right() <= window.width, "{shown:?} in {window:?}");
+    assert!(shown.bottom() <= window.height, "{shown:?} in {window:?}");
+    let text = reader.read_with(visual, |reader, _| reader.loading_line().unwrap().1);
+    let (needed, line_height) = visual.update(|window, _| {
+        let run = TextRun {
+            len: text.len(),
+            font: window.text_style().font(),
+            color: black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let size = rems(0.875).to_pixels(window.rem_size());
+        let line = window
+            .text_system()
+            .shape_line(text.into(), size, &[run], None);
+        (line.width(), size)
+    });
+    assert!(needed > window.width, "control: longer than the window");
+    let lines = (needed / shown.size.width).ceil();
+    assert!(
+        shown.size.height >= line_height * lines,
+        "{shown:?} cannot hold {lines} lines"
+    );
 }

@@ -252,7 +252,17 @@ pub fn render_loading_status(
                 .text_color(if failed { danger } else { muted })
                 .child(load.line().to_owned())
                 .tooltip(move |window, cx| {
-                    gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
+                    // An error chain is longer than the window is wide (#4347).
+                    let tooltip = tooltip.clone();
+                    let width = (window.viewport_size().width - px(48.)).min(px(640.));
+                    gpui_component::tooltip::Tooltip::element(move |_, _| {
+                        div()
+                            .debug_selector(|| "reader-loading-tooltip".into())
+                            .whitespace_normal()
+                            .child(tooltip.clone())
+                    })
+                    .max_w(width)
+                    .build(window, cx)
                 })
         })
         .when(load.active && !load.warm, |view| {
