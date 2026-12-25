@@ -273,6 +273,12 @@ impl Reader {
         if !store.remove(key) {
             store.insert(key.to_owned());
         }
+        let choice = if expanded {
+            reader_sidebar::recovery::Choice::NowExpanded
+        } else {
+            reader_sidebar::recovery::Choice::NowCollapsed
+        };
+        self.sidebar.chose(choice, key);
         self.save_sidebar(cx);
         cx.notify();
     }

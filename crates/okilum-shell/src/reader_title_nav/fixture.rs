@@ -268,6 +268,14 @@ impl TitleNavReader {
             .update(visual, |view, cx| view.toggle_pin(path, cx));
     }
 
+    /// Shows the sidebar state of another vault, as switching to it does.
+    pub fn switch_sidebar(&self, visual: &mut VisualTestContext, root: &Path) {
+        self.entity.update(visual, |view, cx| {
+            view.vault_root = root.to_owned();
+            view.load_sidebar_state(cx);
+        });
+    }
+
     pub fn is_pinned(&self, visual: &mut VisualTestContext, path: &str) -> bool {
         self.entity
             .read_with(visual, |view, _| view.sidebar.is_pinned(path))

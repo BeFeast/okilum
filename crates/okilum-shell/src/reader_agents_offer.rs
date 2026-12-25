@@ -614,7 +614,7 @@ mod tests {
                     view.vault = Arc::new(Vault::from_note_paths(["note.md".into()]));
                     view.panels.open(reader_layout::Panel::Notes);
                     view.sync_tree();
-                    view.load_sidebar_state();
+                    view.load_sidebar_state(cx);
                     // Hold the result so the test observes the exact arrival boundary.
                     view.agents_offer = Offer {
                         root: Some(root.clone()),

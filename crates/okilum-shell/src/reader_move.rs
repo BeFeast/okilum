@@ -441,12 +441,7 @@ impl Reader {
     }
 
     pub(super) fn remap_move_sidebar(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
-        for path in &mut self.sidebar.pinned {
-            *path = okilum_core::link_rewrite::moved_path(path, from, to);
-        }
-        for (path, _) in &mut self.sidebar.recent {
-            *path = okilum_core::link_rewrite::moved_path(path, from, to);
-        }
+        self.sidebar.follow_move(from, to);
         self.tree_revealed = okilum_core::link_rewrite::moved_path(&self.tree_revealed, from, to);
         self.save_sidebar(cx);
     }

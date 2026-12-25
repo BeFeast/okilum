@@ -4,7 +4,7 @@ use okilum_shell::reader_title_nav_fixture::{
     contexts, disambiguate, in_folder, location, reader_sidebar, switcher_face, Entry, Menu, Scope,
     TitleNavReader,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[test]
@@ -979,4 +979,427 @@ fn a_pinned_folder_chosen_inside_a_project_opens_the_tree(cx: &mut TestAppContex
         "choosing the pinned folder shows it in the tree"
     );
     assert!(drawn(visual, "tree-row-Dev/Areas/App/design/rules.md"));
+}
+
+/// #4245: the saved sidebar state of a vault with three notes, two pinned.
+struct SavedPins {
+    fixture: tempfile::TempDir,
+    vault: PathBuf,
+    file: PathBuf,
+}
+
+impl SavedPins {
+    fn new() -> Self {
+        let fixture = tempfile::tempdir().unwrap();
+        let vault = fixture.path().join("vault");
+        std::fs::create_dir(&vault).unwrap();
+        for note in ["note.md", "a.md", "b.md", "c.md", "d.md"] {
+            std::fs::write(vault.join(note), format!("# {note}\n")).unwrap();
+        }
+        let vault = vault.canonicalize().unwrap();
+        let file = reader_sidebar::State::path(&fixture.path().join("state"), &vault);
+        let mut saved = reader_sidebar::State::default();
+        saved.toggle_pin("a.md");
+        saved.toggle_pin("b.md");
+        saved.recent_projects = vec!["Work".into()];
+        saved.save(&file).unwrap();
+        Self {
+            fixture,
+            vault,
+            file,
+        }
+    }
+
+    fn kept(&self) -> PathBuf {
+        self.fixture.path().join("kept.json")
+    }
+
+    /// A folder in its place cannot be read as a file by any user.
+    fn fail(&self) {
+        std::fs::rename(&self.file, self.kept()).unwrap();
+        std::fs::create_dir(&self.file).unwrap();
+    }
+
+    fn return_access(&self) {
+        std::fs::remove_dir(&self.file).unwrap();
+        std::fs::rename(self.kept(), &self.file).unwrap();
+    }
+
+    fn open<'a>(&self, cx: &'a mut TestAppContext) -> (TitleNavReader, &'a mut VisualTestContext) {
+        TitleNavReader::open(cx, self.fixture.path(), &self.vault)
+    }
+
+    fn pins(&self) -> Vec<String> {
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&self.file).unwrap()).unwrap();
+        serde_json::from_value(saved["pinned"].clone()).unwrap()
+    }
+}
+
+fn pass(visual: &mut VisualTestContext, seconds: u64) {
+    visual.run_until_parked();
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(seconds));
+    visual.run_until_parked();
+}
+
+#[gpui::test]
+fn issue4245_a_failed_first_read_keeps_old_and_new_pins(cx: &mut TestAppContext) {
+    let saved = SavedPins::new();
+    saved.fail();
+    let (reader, visual) = saved.open(cx);
+    reader.toggle_pin(visual, "c.md");
+    // Pinned again because it seemed lost, and then removed on purpose.
+    reader.toggle_pin(visual, "a.md");
+    reader.toggle_pin(visual, "a.md");
+    visual.run_until_parked();
+    assert!(saved.file.is_dir());
+
+    saved.return_access();
+    reader.toggle_pin(visual, "d.md");
+    visual.run_until_parked();
+    assert_eq!(saved.pins(), ["b.md", "c.md", "d.md"]);
+    assert!(reader.is_pinned(visual, "b.md"), "shown in the window too");
+
+    // Decided once: a pin removed later does not come back.
+    reader.toggle_pin(visual, "b.md");
+    reader.toggle_hidden_files(visual);
+    pass(visual, 100);
+    assert_eq!(saved.pins(), ["c.md", "d.md"]);
+    visual.quit();
+    assert_eq!(saved.pins(), ["c.md", "d.md"]);
+}
+
+#[gpui::test]
+fn issue4245_saved_pins_return_without_another_action(cx: &mut TestAppContext) {
+    let saved = SavedPins::new();
+    saved.fail();
+    let (reader, visual) = saved.open(cx);
+    saved.return_access();
+    pass(visual, 2);
+    assert!(reader.is_pinned(visual, "a.md") && reader.is_pinned(visual, "b.md"));
+    assert_eq!(saved.pins(), ["a.md", "b.md"]);
+}
+
+/// Every attempt failed; the file is readable again only when the app quits.
+#[gpui::test]
+fn issue4245_quit_makes_a_last_attempt(cx: &mut TestAppContext) {
+    let saved = SavedPins::new();
+    saved.fail();
+    let (reader, visual) = saved.open(cx);
+    reader.toggle_pin(visual, "c.md");
+    for _ in 0..5 {
+        pass(visual, 60);
+    }
+    saved.return_access();
+    pass(visual, 600);
+    assert_eq!(
+        saved.pins(),
+        ["a.md", "b.md"],
+        "control: attempts are bounded"
+    );
+    visual.quit();
+    assert_eq!(saved.pins(), ["a.md", "b.md", "c.md"]);
+}
+
+#[gpui::test]
+fn issue4245_closing_the_window_makes_a_last_attempt(cx: &mut TestAppContext) {
+    let saved = SavedPins::new();
+    saved.fail();
+    let (reader, visual) = saved.open(cx);
+    reader.toggle_pin(visual, "c.md");
+    for _ in 0..5 {
+        pass(visual, 60);
+    }
+    saved.return_access();
+    drop(reader);
+    visual.update(|window, _| window.remove_window());
+    pass(visual, 1);
+    assert_eq!(saved.pins(), ["a.md", "b.md", "c.md"]);
+}
+
+/// Two starts in a row fail, the first one to its end.
+#[gpui::test]
+fn issue4245_a_second_failed_start_loses_nothing(cx: &mut TestAppContext) {
+    let saved = SavedPins::new();
+    let before = std::fs::read(&saved.file).unwrap();
+    saved.fail();
+    {
+        let (reader, visual) = saved.open(cx);
+        reader.toggle_pin(visual, "d.md");
+        drop(reader);
+        visual.update(|window, _| window.remove_window());
+        pass(visual, 100);
+    }
+    assert_eq!(std::fs::read(saved.kept()).unwrap(), before);
+    let (reader, visual) = saved.open(cx);
+    reader.toggle_pin(visual, "c.md");
+    visual.run_until_parked();
+    assert!(saved.file.is_dir());
+    saved.return_access();
+    pass(visual, 2);
+    assert_eq!(saved.pins(), ["a.md", "b.md", "c.md"]);
+}
+
+/// The state stays unreadable to the end: it is not replaced at all.
+#[cfg(unix)]
+#[gpui::test]
+fn issue4245_a_state_that_stays_unreadable_is_not_replaced(cx: &mut TestAppContext) {
+    let saved = SavedPins::new();
+    // A link to itself fails for every user, yet a rename replaces it.
+    std::fs::rename(&saved.file, saved.kept()).unwrap();
+    std::os::unix::fs::symlink(&saved.file, &saved.file).unwrap();
+    let (reader, visual) = saved.open(cx);
+    reader.toggle_pin(visual, "c.md");
+    pass(visual, 100);
+    visual.quit();
+    assert!(std::fs::symlink_metadata(&saved.file).unwrap().is_symlink());
+    let directory = saved.file.parent().unwrap();
+    assert_eq!(std::fs::read_dir(directory).unwrap().count(), 1);
+}
+
+/// Controls: a readable state and a missing one are saved as before.
+#[gpui::test]
+fn issue4245_readable_and_missing_states_are_saved_as_before(cx: &mut TestAppContext) {
+    let saved = SavedPins::new();
+    {
+        let (reader, visual) = saved.open(cx);
+        assert!(reader.is_pinned(visual, "a.md"));
+        reader.toggle_pin(visual, "a.md");
+        reader.toggle_pin(visual, "c.md");
+        visual.run_until_parked();
+        assert_eq!(saved.pins(), ["b.md", "c.md"]);
+        drop(reader);
+        visual.update(|window, _| window.remove_window());
+        visual.run_until_parked();
+    }
+    std::fs::remove_file(&saved.file).unwrap();
+    let (reader, visual) = saved.open(cx);
+    reader.toggle_pin(visual, "d.md");
+    visual.run_until_parked();
+    assert_eq!(saved.pins(), ["d.md"]);
+}
+
+/// Whatever step the recovery has reached when the app quits, the pin of this
+/// session is saved.
+#[gpui::test]
+fn issue4245_a_quit_at_any_step_of_the_recovery_keeps_the_pins(cx: &mut TestAppContext) {
+    for steps in 0..12 {
+        let mut cx = cx.new_app();
+        let saved = SavedPins::new();
+        saved.fail();
+        let (reader, visual) = saved.open(&mut cx);
+        saved.return_access();
+        reader.toggle_pin(visual, "c.md");
+        for _ in 0..steps {
+            visual.executor().tick();
+        }
+        visual.quit();
+        assert_eq!(saved.pins(), ["a.md", "b.md", "c.md"], "{steps} steps");
+    }
+}
+
+/// The vault is left and opened again during another outage, with a recovery
+/// of the first visit at any step. Its result is not the second visit's.
+#[cfg(unix)]
+#[gpui::test]
+fn issue4245_a_late_recovery_is_not_taken_by_the_next_visit(cx: &mut TestAppContext) {
+    for steps in 0..12 {
+        let mut cx = cx.new_app();
+        let saved = SavedPins::new();
+        let other = saved.fixture.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        saved.fail();
+        let (reader, visual) = saved.open(&mut cx);
+        saved.return_access();
+        reader.toggle_pin(visual, "c.md");
+        for _ in 0..steps {
+            visual.executor().tick();
+        }
+        // Unreadable again, although a rename would replace it.
+        std::fs::remove_file(&saved.file).unwrap();
+        std::os::unix::fs::symlink(&saved.file, &saved.file).unwrap();
+        reader.switch_sidebar(visual, &other);
+        reader.switch_sidebar(visual, &saved.vault);
+        visual.run_until_parked();
+        // Newer pins, saved elsewhere, are there when access returns.
+        let mut newer = reader_sidebar::State::default();
+        newer.toggle_pin("b.md");
+        newer.toggle_pin("d.md");
+        newer.save(&saved.kept()).unwrap();
+        std::fs::remove_file(&saved.file).unwrap();
+        std::fs::rename(saved.kept(), &saved.file).unwrap();
+        reader.toggle_pin(visual, "note.md");
+        for _ in 0..3 {
+            pass(visual, 10);
+        }
+        assert_eq!(saved.pins(), ["b.md", "d.md", "note.md"], "{steps} steps");
+    }
+}
+
+/// The sidebar was read, and then one save fails. The change stays pending
+/// until `then` happens with the file readable again.
+fn save_fails_once(
+    cx: &mut TestAppContext,
+    then: impl FnOnce(TitleNavReader, &mut VisualTestContext, &Path),
+) {
+    let saved = SavedPins::new();
+    let other = saved.fixture.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let (reader, visual) = saved.open(cx);
+    // Saves that belong to the start must not stand in for the retry.
+    pass(visual, 100);
+    saved.fail();
+    reader.toggle_pin(visual, "a.md");
+    reader.toggle_pin(visual, "c.md");
+    visual.run_until_parked();
+    assert!(saved.file.is_dir(), "control: the save was refused");
+    saved.return_access();
+    then(reader, visual, &other);
+    visual.run_until_parked();
+    assert_eq!(saved.pins(), ["b.md", "c.md"]);
+}
+
+#[gpui::test]
+fn issue4245_a_failed_save_is_tried_again(cx: &mut TestAppContext) {
+    save_fails_once(cx, |_, visual, _| pass(visual, 2));
+}
+
+#[gpui::test]
+fn issue4245_a_failed_save_is_made_at_quit(cx: &mut TestAppContext) {
+    save_fails_once(cx, |_, visual, _| visual.quit());
+}
+
+#[gpui::test]
+fn issue4245_a_failed_save_is_made_when_the_window_closes(cx: &mut TestAppContext) {
+    save_fails_once(cx, |reader, visual, _| {
+        drop(reader);
+        visual.update(|window, _| window.remove_window());
+    });
+}
+
+#[gpui::test]
+fn issue4245_a_failed_save_is_made_when_the_vault_is_left(cx: &mut TestAppContext) {
+    save_fails_once(cx, |reader, visual, other| {
+        reader.switch_sidebar(visual, other)
+    });
+}
+
+/// Without a pending change the end of a session writes nothing: another
+/// window may have saved newer pins.
+#[gpui::test]
+fn issue4245_a_session_without_a_pending_change_writes_nothing_at_its_end(cx: &mut TestAppContext) {
+    for recovered in [false, true] {
+        let mut cx = cx.new_app();
+        let saved = SavedPins::new();
+        if recovered {
+            saved.fail();
+        }
+        let (reader, visual) = saved.open(&mut cx);
+        if recovered {
+            saved.return_access();
+        }
+        reader.toggle_pin(visual, "c.md");
+        pass(visual, 100);
+        assert_eq!(saved.pins(), ["a.md", "b.md", "c.md"]);
+        let mut newer = reader_sidebar::State::default();
+        newer.toggle_pin("d.md");
+        newer.save(&saved.file).unwrap();
+        let before = std::fs::read(&saved.file).unwrap();
+        visual.quit();
+        assert_eq!(std::fs::read(&saved.file).unwrap(), before, "{recovered}");
+    }
+}
+
+/// Two windows of one vault: a save of the first one fails, and then the second
+/// one saves a pin, or not. `then` ends the wait of the first one.
+fn save_fails_beside_another_window(
+    cx: &mut TestAppContext,
+    then: impl Fn(TitleNavReader, &mut VisualTestContext),
+) {
+    for newer in [true, false] {
+        let mut cx = cx.new_app();
+        let saved = SavedPins::new();
+        let (first, visual) = saved.open(&mut cx);
+        {
+            let (second, both) = saved.open(visual);
+            pass(both, 100);
+            saved.fail();
+            first.toggle_pin(both, "c.md");
+            both.run_until_parked();
+            assert!(saved.file.is_dir(), "control: the save was refused");
+            saved.return_access();
+            if newer {
+                second.toggle_pin(both, "d.md");
+                both.run_until_parked();
+                assert_eq!(saved.pins(), ["a.md", "b.md", "d.md"]);
+            }
+        }
+        then(first, visual);
+        visual.run_until_parked();
+        let last = if newer { "d.md" } else { "c.md" };
+        assert_eq!(saved.pins(), ["a.md", "b.md", last]);
+    }
+}
+
+#[gpui::test]
+fn issue4245_a_retry_does_not_undo_a_later_save_of_another_window(cx: &mut TestAppContext) {
+    save_fails_beside_another_window(cx, |_, visual| pass(visual, 2));
+}
+
+#[gpui::test]
+fn issue4245_a_closing_window_does_not_undo_a_later_save_of_another_window(
+    cx: &mut TestAppContext,
+) {
+    save_fails_beside_another_window(cx, |reader, visual| {
+        drop(reader);
+        visual.update(|window, _| window.remove_window());
+    });
+}
+
+/// A vault that was saved several times is left with nothing pending. A pin in
+/// the next vault is pending all the same until it is saved.
+fn pin_in_the_next_vault(
+    cx: &mut TestAppContext,
+    then: impl FnOnce(TitleNavReader, &mut VisualTestContext, &Path),
+) {
+    let saved = SavedPins::new();
+    let other = saved.fixture.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let (reader, visual) = saved.open(cx);
+    for pin in ["c.md", "d.md", "note.md"] {
+        reader.toggle_pin(visual, pin);
+        visual.run_until_parked();
+    }
+    pass(visual, 100);
+    assert_eq!(saved.pins().len(), 5);
+    reader.switch_sidebar(visual, &other);
+    let file = reader.sidebar_path(visual).unwrap();
+    then(reader, visual, &file);
+    assert_eq!(reader_sidebar::State::load(&file).pinned, ["x.md"]);
+    assert_eq!(saved.pins().len(), 5);
+}
+
+#[gpui::test]
+fn issue4245_a_pin_in_the_next_vault_is_saved_at_quit(cx: &mut TestAppContext) {
+    pin_in_the_next_vault(cx, |reader, visual, _| {
+        reader.toggle_pin(visual, "x.md");
+        visual.quit();
+    });
+}
+
+#[gpui::test]
+fn issue4245_a_failed_save_in_the_next_vault_is_made_when_the_window_closes(
+    cx: &mut TestAppContext,
+) {
+    pin_in_the_next_vault(cx, |reader, visual, file| {
+        std::fs::create_dir(file).unwrap();
+        reader.toggle_pin(visual, "x.md");
+        visual.run_until_parked();
+        std::fs::remove_dir(file).unwrap();
+        drop(reader);
+        visual.update(|window, _| window.remove_window());
+        visual.run_until_parked();
+    });
 }

@@ -660,6 +660,8 @@ impl Reader {
                 Rc::new(move |cx| {
                     let _ = toggle_reader.update(cx, |this, cx| {
                         this.sidebar.open_drafts_collapsed = !this.sidebar.open_drafts_collapsed;
+                        this.sidebar
+                            .chose(reader_sidebar::recovery::Choice::Drafts, "");
                         this.save_sidebar(cx);
                         cx.notify();
                     });
