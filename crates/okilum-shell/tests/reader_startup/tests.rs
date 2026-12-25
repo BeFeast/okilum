@@ -1466,17 +1466,18 @@ fn issue4346_a_write_during_the_restore_keeps_the_pending_window(cx: &mut TestAp
 fn issue4346_a_folder_that_comes_back_during_the_restore_keeps_all_windows(
     cx: &mut TestAppContext,
 ) {
-    for ticks in 0..40 {
+    for ticks in 0..80 {
         let session = Issue4346::new(&[1, 1, 1]);
         let away = Issue4346::move_away(&session.two);
         let release = session.start_held(cx);
         release.try_send(()).unwrap();
         cx.run_until_parked();
         assert!(Issue4346::load_ended(cx), "control: the first load failed");
-        cx.executor()
-            .advance_clock(std::time::Duration::from_millis(100));
+        // One step at a time: `advance_clock` would run everything at once.
         for _ in 0..ticks {
-            cx.executor().tick();
+            if !cx.executor().tick() {
+                cx.dispatcher.advance_clock_to_next_timer();
+            }
         }
         std::fs::rename(away, &session.two).unwrap();
         drop(release);
