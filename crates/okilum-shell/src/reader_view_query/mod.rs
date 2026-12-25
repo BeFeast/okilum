@@ -219,6 +219,10 @@ pub(super) fn render(
     }
     *reader.pane.query_navigation.active.borrow_mut() = Some(content.clone());
     let mut style = reader_text_zoom::document_style(cx);
+    if home {
+        // The note stands in for its page, so their blocks are equally high.
+        style = okilum_shell_text::markdown_style::with_reading_density(style, cx);
+    }
     style.heading_base_font_size = px(reader_ui_state::font_size(cx));
     style.top_padding = px(44.);
     style.bottom_padding = reader_toast::bottom_space(window, cx);

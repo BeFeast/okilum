@@ -2,8 +2,11 @@
 use ::core::prelude::v1::test;
 use gpui::*;
 use gpui_component::text::TextViewState;
-use okilum_shell::reader_open_fixture::reader_ui_state::{flush, install, layout, Position};
+use okilum_shell::reader_open_fixture::reader_ui_state::{
+    flush, install, layout, reading_density, set_reading_density, Position,
+};
 use okilum_shell::reader_open_fixture::{test_init, OpenReader, Opts};
+use okilum_shell_kit::reading_density::ReadingDensity::{Comfortable, Compact, Spacious};
 use std::{path::Path, time::Duration};
 
 const TOPIC: &str = "state/health/sleep/@index.md";
@@ -325,13 +328,61 @@ fn scrolling_before_the_page_is_ready_gives_up_the_place_of_back(cx: &mut TestAp
 fn closing_find_after_scrolling_keeps_the_place_being_read(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().unwrap();
     let (reader, visual) = go_back(temp.path(), Some(LAST), cx);
-    // Paragraphs are further apart in the note than on the page, so a place in
-    // the gap has no equal there. The second turn stops inside the text.
+    // Stop inside the text; the gap is tested in
+    // `the_page_and_its_note_have_the_same_reading_density`.
     wheel(&reader, 900., visual);
     let place = wheel(&reader, -12., visual);
     held(&reader, visual);
     reader.update_visual(visual, |reader| reader.close_note_find());
     assert_eq!(settled(&reader, visual), place);
+}
+
+/// The height of a paragraph with the gap below it, which is painted or below.
+fn height(text: &Entity<TextViewState>, item: usize, visual: &VisualTestContext) -> Pixels {
+    text.read_with(visual, |text, _| {
+        let bounds = text.list_state().bounds_for_item(item);
+        bounds.expect("the paragraph is laid out").size.height
+    })
+}
+
+#[gpui::test]
+fn the_page_and_its_note_have_the_same_reading_density(cx: &mut TestAppContext) {
+    const LOW: usize = 79;
+    let mut heights = Vec::new();
+    for density in [Compact, Comfortable, Spacious] {
+        let temp = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            test_init(cx);
+            install(&temp.path().join("ui"), cx);
+            set_reading_density(density, cx);
+            assert_eq!(reading_density(cx), density, "control");
+        });
+        let (reader, visual) = go_back(temp.path(), Some(LAST), cx);
+        held(&reader, visual);
+        let note = reader.read_with(visual, |reader, _| reader.written_note());
+        let in_note = height(&note, LOW, visual);
+        // One pixel above the next paragraph: far down in the gap.
+        let place = moved(&reader, visual, |note, visual| {
+            note.update(visual, |note, cx| {
+                note.list_state().scroll_to(ListOffset {
+                    item_ix: 40,
+                    offset_in_item: in_note - px(1.),
+                });
+                cx.notify();
+            });
+            visual.run_until_parked();
+        });
+        held(&reader, visual);
+        reader.update_visual(visual, |reader| reader.close_note_find());
+        let kept = settled(&reader, visual);
+        let page = reader.read_with(visual, |reader, _| reader.topic_page().unwrap());
+        let (first, _) = top(&reader, visual).unwrap();
+        let on_page = height(&page, first + LOW - kept.item, visual);
+        assert_eq!(on_page, in_note, "{density:?}");
+        assert_eq!(kept, place, "{density:?}");
+        heights.push(in_note);
+    }
+    assert!(heights.is_sorted_by(|a, b| a < b), "control: {heights:?}");
 }
 
 #[gpui::test]
@@ -441,10 +492,7 @@ fn a_new_scroll_after_momentum_gives_up_the_place_of_back(cx: &mut TestAppContex
         let place = moved(&reader, visual, scroll);
         held(&reader, visual);
         reader.update_visual(visual, |reader| reader.close_note_find());
-        // The paragraph is enough: a place in the gap below it can move by some
-        // pixels, see above.
-        let kept = settled(&reader, visual).item;
-        assert_eq!(kept, place.item, "{name}");
+        assert_eq!(settled(&reader, visual), place, "{name}");
         assert_ne!(top(&reader, visual), Some(PLACES[1].0), "{name}: control");
     }
 }

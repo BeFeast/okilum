@@ -61,7 +61,9 @@ to `spacious`. Add independent dirty-state tracking for merge-on-save so
 an unrelated preference write from a sibling process preserves the selected
 density. Reuse scheduled save and window refresh from the reading controls.
 
-The main Reader applies the preset to its document style.
+The main Reader applies the preset to its document style, for a note and for its
+area or topic page alike. The note stands in until that page is ready, so a
+difference would move the text. The results of a query view keep Compact spacing.
 GPUI-kit receives the prose line-height and heading padding through its
 TextViewStyle compatibility adapter, alongside the existing paragraph gap.
 Prose leading applies to paragraphs, including wrapped list text. Headings keep
