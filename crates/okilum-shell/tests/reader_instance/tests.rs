@@ -323,3 +323,70 @@ fn the_first_start_of_an_update_reports_that_it_handed_over() {
         primary.requests.try_recv().expect("the request arrived");
     }
 }
+
+/// The arguments of a quitting Okilum reach the queue of the next one (#4255).
+#[test]
+fn reopen_arguments_reach_the_queue_of_the_started_process() {
+    use okilum_shell::reader_open_fixture::{parse_args, Command};
+    let fixture = tempfile::tempdir().unwrap();
+    let request = |link: &str| {
+        serde_json::json!({
+            "nonce": "", "use_html": false, "copy_source": false, "jump": false, "link": link
+        })
+    };
+    let links = ["okilum://open?note=a", "okilum://open?note=b"];
+    let json = serde_json::json!([request(links[0]), request(links[1])]).to_string();
+    let parse = |json: &str| {
+        let defaults = Opts {
+            session_directory: Some(fixture.path().join("state")),
+            ..Default::default()
+        };
+        parse_args(["--reopen".into(), json.into()], defaults)
+    };
+    assert!(parse("not JSON").is_err());
+    let Command::Launch(opts) = parse(&json).unwrap() else {
+        panic!("launch expected");
+    };
+    let primary = PrimaryFixture::start(&opts, None);
+    for link in links {
+        let request = primary.requests.try_recv().unwrap();
+        assert_eq!(request.link.as_deref(), Some(link));
+    }
+    assert!(primary.requests.try_recv().is_err());
+}
+
+/// `--reopen` cannot name another profile: it has a lock of its own.
+#[test]
+fn a_reopened_draft_stays_in_the_profile_whose_lock_is_held() {
+    use okilum_shell::reader_open_fixture::{parse_args, Command};
+    let fixture = tempfile::tempdir().unwrap();
+    let [own, other] = ["own", "other"].map(|name| fixture.path().join(name));
+    let profile = |directory: &PathBuf| Opts {
+        session_directory: Some(directory.clone()),
+        ..Default::default()
+    };
+    let running = PrimaryFixture::start(&profile(&other), None);
+    let files = || {
+        let mut names: Vec<_> = std::fs::read_dir(&other)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = files();
+    let json = serde_json::json!([{
+        "nonce": "", "use_html": false, "copy_source": false, "jump": false,
+        "session_directory": other, "new_draft": "6f1c0c4e-6a0b-4d3c-9b0e-0d8f2f1f7a11"
+    }]);
+    let arguments = ["--reopen".into(), json.to_string().into()];
+    let Command::Launch(opts) = parse_args(arguments, profile(&own)).unwrap() else {
+        panic!("launch expected");
+    };
+    let started = PrimaryFixture::start(&opts, None);
+    let request = started.requests.try_recv().unwrap();
+    assert!(request.new_draft.is_some(), "control: it is the draft");
+    assert_eq!(request.session_directory.as_ref(), Some(&own));
+    assert_eq!(files(), before);
+    assert!(running.requests.try_recv().is_err());
+}

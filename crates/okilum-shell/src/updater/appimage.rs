@@ -411,6 +411,7 @@ fn restart_verified(cx: &mut gpui::App) {
             .take()
             .ok_or_else(|| anyhow::anyhow!("Check for updates again"))?;
         let recovery = staged.arm(&args)?;
+        okilum_shell_platform::reader_instance::stay_closed();
         diagnostic_error!("AppImage update recovery directory: {}", recovery.display());
         super::restart_feedback::record(
             "accepted",

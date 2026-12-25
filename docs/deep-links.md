@@ -131,6 +131,33 @@ rendered link is rewritten to the `v/` form.
   the `Request` gains `link: Option<String>`. The running instance resolves
   it, so a click with Okilum already running never starts a second app.
 
+### While Okilum quits (#4255)
+
+The running instance answers "OK" when a request is queued, and the second
+process exits. While the quit saves, nothing takes requests from that queue. So
+the quitting process starts Okilum again as its very last act, with
+`--reopen <JSON>` holding every request it did not open.
+
+- It closes the queue, takes what is left, releases the instance lock, then
+  starts: `exec` of the managed launcher on Linux, `open -n` on macOS, the
+  installed executable on Windows. A request that comes after the queue is closed
+  is not answered "OK".
+- A cancelled quit or a failed save changes nothing: the window that stays opens
+  the queue.
+- It starts again only after Quit in Okilum or after the last window closed. A
+  SIGTERM, a logout, Quit from the macOS Dock and an update restart start
+  nothing, and neither does a quit while an update helper waits for this process
+  to end (AppImage, Velopack, Sparkle). A link that arrives then is lost.
+- The new process gets the options of the old one (`--no-history`,
+  `--index-dir`) and opens the requests in its own profile only.
+- One start carries at most 28,000 bytes, counted with the quoting of a Windows
+  command line. During the quit a request beyond that is not answered "OK". If
+  more was queued before the quit, the rest is dropped and its number is logged.
+  A very long executable path, `--index-dir` or environment is not counted: if
+  the start fails for it, the requests are lost and their number is logged.
+- If another launch takes the lock first, the new process hands its requests to
+  it. With `--no-history` it drops them instead: that owner may record them.
+
 ## Web form
 
 `https://okilum.app/open#<address>` (the same under `inbox.okilum.app`), e.g.
