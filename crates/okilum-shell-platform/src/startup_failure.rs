@@ -11,7 +11,13 @@ use okilum_shell_kit::{
     brand,
     storage_failure::{self, Outage, Reason},
 };
-use std::time::Duration;
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 /// Show each outage of Okilum's own storage once, in the front window, whenever
 /// it begins. It stays until the user closes it: if its window closes first, it
@@ -154,8 +160,18 @@ fn refusal(error: &anyhow::Error) -> &'static str {
 
 /// Run a minimal app with only this window, until it is closed. The caller
 /// holds no instance lock, so nothing here may read or write Okilum's state.
-pub fn show(error: &anyhow::Error) {
+/// Returns whether the window was there to be read.
+pub fn show(error: &anyhow::Error) -> bool {
+    show_then(error, |_, _| {})
+}
+
+fn show_then(
+    error: &anyhow::Error,
+    then: impl FnOnce(WindowHandle<Root>, &mut App) + 'static,
+) -> bool {
     crate::first_window::refuse(refusal(error));
+    let shown = Arc::new(AtomicBool::new(false));
+    let opened = shown.clone();
     let view = Refused {
         message: refusal(error),
         details: format!("{error:#}"),
@@ -169,11 +185,15 @@ pub fn show(error: &anyhow::Error) {
             }
             Theme::sync_system_appearance(None, cx);
             brand::apply_theme(cx);
-            let opened = open(view, cx);
+            let window = open(view, cx);
             cx.spawn(async move |cx| {
-                let opened = opened.await;
-                cx.update(|cx| match opened {
-                    Ok(_) => cx.activate(true),
+                let window = window.await;
+                cx.update(|cx| match window {
+                    Ok(window) => {
+                        opened.store(true, Ordering::SeqCst);
+                        cx.activate(true);
+                        then(window, cx);
+                    }
                     Err(error) => {
                         diagnostic_error!("Cannot show why Okilum did not start: {error:#}");
                         cx.quit();
@@ -182,6 +202,7 @@ pub fn show(error: &anyhow::Error) {
             })
             .detach();
         });
+    shown.load(Ordering::SeqCst)
 }
 
 fn open(view: Refused, cx: &mut App) -> Task<Result<WindowHandle<Root>>> {
@@ -254,6 +275,41 @@ mod tests {
         let mut visual = VisualTestContext::from_window(window, cx);
         visual.run_until_parked();
         assert!(visual.debug_bounds("startup-failure-details").is_some());
+    }
+
+    /// A process of its own on the real platform, without a display: only the
+    /// closed window ends it. The update helper relies on the answer (#4254).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn closing_the_window_returns_that_it_was_shown() {
+        const NAME: &str = "startup_failure::tests::closing_the_window_returns_that_it_was_shown";
+        const CHILD: &str = "OKILUM_TEST_REFUSAL_WINDOW";
+        if std::env::var_os(CHILD).is_some() {
+            let shown = show_then(&anyhow::anyhow!("refused"), |window, cx| {
+                window
+                    .update(cx, |_, window, _| window.remove_window())
+                    .unwrap();
+            });
+            std::process::exit(if shown { 76 } else { 1 });
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact"])
+            .env(CHILD, "1")
+            .env("GPUI_HEADLESS", "1")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let ended = loop {
+            let ended = child.try_wait().unwrap();
+            if ended.is_some() || started.elapsed() > Duration::from_secs(30) {
+                break ended;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let _ = child.kill();
+        assert_eq!(ended.and_then(|status| status.code()), Some(76));
     }
 
     #[cfg(target_os = "linux")]

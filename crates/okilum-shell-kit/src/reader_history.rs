@@ -65,7 +65,7 @@ pub fn disable_recording() {
 
 /// Recording is off: `--no-history`, or `OKILUM_NO_HISTORY=1` (#3208). QA
 /// scripts, fixtures and one-off opens leave the recent list as it was.
-fn recording_disabled() -> bool {
+pub fn recording_disabled() -> bool {
     static FROM_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     NO_HISTORY.load(std::sync::atomic::Ordering::Relaxed)
         || *FROM_ENV.get_or_init(|| no_history_from(std::env::var_os("OKILUM_NO_HISTORY")))

@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
@@ -751,6 +752,200 @@ class TestRecordedFalseRedAudit(unittest.TestCase):
             note_title="Okilum (project index)",
         )
         self.assertFalse(verdict["ok"])
+
+
+class FakeSidebar:
+    """The app as step 02 sees it, on a clock that only sleeps and captures move."""
+
+    CAPTURE_S = 0.5
+    BUTTON = {"text": "Files", "x": 0.05, "y": 0.02, "w": 0.04, "h": 0.02}
+    TREE = [
+        {"text": "Tree", "x": 0.15, "y": 0.06, "w": 0.02, "h": 0.02},
+        {"text": "state", "x": 0.02, "y": 0.35, "w": 0.03, "h": 0.02},
+    ]
+    AREAS_ROW = {"text": "Areas", "x": 0.035, "y": 0.90, "w": 0.03, "h": 0.02}
+    ALL_FILES_ROW = {"text": "All files", "x": 0.035, "y": 0.90, "w": 0.04, "h": 0.02}
+
+    def __init__(self, folder, *, row_after=0.0, lost=(), unsent=()):
+        self.now = 0.0
+        self.view = "project"
+        self.tree_since = None
+        self.row_after = row_after
+        self.lost, self.unsent = set(lost), set(unsent)
+        self.clicked = []
+        self.png = Path(folder) / "02-open-grove-files.png"
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def show_tree(self):
+        self.view, self.tree_since = "tree", self.now
+
+    def ocr(self):
+        if self.view == "project":
+            return [self.BUTTON]
+        if self.view == "areas":
+            return [self.ALL_FILES_ROW, {"text": "Areas of work", "x": 0.4, "y": 0.9}]
+        row = self.now - self.tree_since >= self.row_after
+        return self.TREE + ([self.AREAS_ROW] if row else [])
+
+    def snap(self, dest, crop=None):
+        ocr = self.ocr()
+        dest.write_text(self.view)
+        self.now += self.CAPTURE_S
+        return True, {}, "", ocr
+
+    def snap_until(self, dest, cond, timeout_s, *, settle_s=0.3):
+        self.sleep(settle_s)
+
+        def check():
+            frame = self.snap(dest)
+            return cond(frame[3]), frame
+
+        met, frame = macos_smoke.wait_until(check, timeout_s)
+        return (met, *frame)
+
+    def click(self, _win, _x, y):
+        if self.view == "project":
+            name = "files"
+        elif y < 0.5:
+            name = "tree-tab"
+        else:
+            name = "all-files" if self.view == "areas" else "areas"
+        self.clicked.append(name)
+        if name in self.unsent:
+            return False
+        if name in self.lost:
+            return True
+        if name == "areas":
+            self.view = "areas"
+        elif name != "tree-tab":
+            self.show_tree()
+        return True
+
+    def run(self):
+        clock = mock.Mock(monotonic=lambda: self.now, sleep=self.sleep)
+        with mock.patch.object(macos_smoke, "time", clock):
+            step = macos_smoke.OpenFilesStep(
+                self.png,
+                snap_ocr=self.snap,
+                snap_until=self.snap_until,
+                click=self.click,
+                reveal_sidebar=self.show_tree,
+                probe=lambda: {"app_frontmost": True, "saved_choice": None},
+                started=0.0,
+            )
+            step.run(has_areas=True, vault_tops={"state"})
+        return step
+
+
+class TestOpenFilesStepNamesItsCause(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = folder.name
+
+    def events(self, step, kind):
+        return [event for event in step.events if event["event"] == kind]
+
+    def test_a_good_run_records_each_click_and_wait(self) -> None:
+        step = FakeSidebar(self.folder).run()
+        self.assertTrue(step.all_files_clicked)
+        self.assertEqual(step.cause(), "")
+        clicks = self.events(step, "click")
+        self.assertEqual(
+            [(c["name"], c["view"], c["frame"]) for c in clicks],
+            [
+                ("files", "project", "02-1-before-files.png"),
+                ("areas", "tree", "02-2-before-areas.png"),
+                ("all-files", "areas", "02-3-before-all-files.png"),
+                ("tree-tab", "tree", "02-4-before-tree-tab.png"),
+            ],
+        )
+        # The frame each click was decided on, not a later one.
+        self.assertEqual(
+            [frame.read_text() for frame in step.frames], ["project", "tree", "areas", "tree"]
+        )
+        self.assertIn("Areas", [line["text"] for line in clicks[1]["sidebar"]])
+        self.assertNotIn("Areas of work", [line["text"] for line in clicks[2]["sidebar"]])
+        self.assertEqual(
+            [(w["name"], w["met"], w["polls"], w["waited_ms"]) for w in self.events(step, "wait")],
+            [
+                ("files-mode", True, 1, 800.0),
+                ("areas-row", True, 1, 800.0),
+                ("all-files-row", True, 1, 800.0),
+                ("tree-tab", True, 1, 800.0),
+                ("tree-rows", True, 1, 1100.0),
+            ],
+        )
+
+    def test_a_lost_click_on_areas_is_named(self) -> None:
+        app = FakeSidebar(self.folder, lost=["areas"])
+        step = app.run()
+        self.assertFalse(step.all_files_clicked)
+        self.assertEqual(app.clicked.count("areas"), 1, "no silent second click")
+        self.assertEqual(
+            step.cause(),
+            "all-files-row not seen in 5 s after the click on areas (sidebar: tree)",
+        )
+        timeout = next(w for w in self.events(step, "wait") if not w["met"])
+        self.assertGreaterEqual(timeout["waited_ms"], 5000)
+        self.assertTrue(timeout["app_frontmost"])
+        self.assertIn("Areas", [line["text"] for line in timeout["sidebar"]])
+        self.assertTrue((Path(self.folder) / timeout["frame"]).is_file())
+
+    def test_a_late_areas_row_fails_only_after_ten_seconds(self) -> None:
+        slow = FakeSidebar(self.folder, row_after=9.0).run()
+        self.assertTrue(slow.all_files_clicked)
+        row = next(w for w in self.events(slow, "wait") if w["name"] == "areas-row")
+        self.assertGreater(row["waited_ms"], 8000)
+
+        late = FakeSidebar(self.folder, row_after=11.2)
+        step = late.run()
+        self.assertFalse(step.all_files_clicked)
+        self.assertNotIn("areas", late.clicked)
+        self.assertEqual(step.cause(), "areas-row not seen in 10 s (sidebar: tree)")
+
+    def test_a_click_that_was_not_sent_is_named(self) -> None:
+        step = FakeSidebar(self.folder, unsent=["all-files"]).run()
+        self.assertFalse(step.all_files_clicked)
+        self.assertEqual(
+            step.cause(),
+            "click on all-files not sent; "
+            "tree-tab not seen in 5 s after the click on all-files (sidebar: areas)",
+        )
+
+    def test_the_last_check_of_a_wait_starts_by_its_deadline(self) -> None:
+        now, starts = [0.0], []
+        clock = mock.Mock(
+            monotonic=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s)
+        )
+
+        def check():
+            starts.append(now[0])
+            # A check that ends 0.1 s before the deadline: a full pause would pass it.
+            now[0] += 0.1
+            return False, None
+
+        with mock.patch.object(macos_smoke, "time", clock):
+            self.assertEqual(macos_smoke.wait_until(check, 10.0), (False, None))
+        self.assertLessEqual(starts[-1], 10.0 + 1e-6)
+        self.assertGreater(starts[-1], 9.9)
+
+    def test_the_saved_choice_tells_a_handled_click_from_a_lost_one(self) -> None:
+        profile, vault = Path(self.folder), Path("/vault")
+        self.assertIsNone(lib.saved_sidebar_choice(profile, vault))
+        # The app names the file by the first 12 bytes of the root's SHA-256.
+        saved = profile / "sidebar" / "27d33c883a0ee639bfd4331c.json"
+        saved.parent.mkdir()
+        saved.write_text('{"recent": []}')
+        self.assertEqual(
+            lib.saved_sidebar_choice(profile, vault), {"all_files": False, "all_files_at": 0}
+        )
+        saved.write_text('{"all_files": true, "all_files_at": 7}')
+        self.assertEqual(
+            lib.saved_sidebar_choice(profile, vault), {"all_files": True, "all_files_at": 7}
+        )
 
 
 class TestInputSourceAndShortcuts(unittest.TestCase):

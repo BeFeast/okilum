@@ -707,6 +707,23 @@ impl SyncSettings {
             );
         }
         result = result.child(line.child(actions));
+        if let Some(notice) = &self.presentation.helper_notice {
+            result = result.child(
+                div()
+                    .id("sync-helper-notice")
+                    .debug_selector(|| "sync-helper-notice".into())
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_sm()
+                    .text_color(if notice.attention {
+                        p.warning
+                    } else {
+                        p.text_muted
+                    })
+                    .child(notice.text.clone()),
+            );
+        }
         if self.error.is_some() {
             result = result.child(
                 Button::new("sync-error-details")

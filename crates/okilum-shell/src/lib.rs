@@ -488,6 +488,8 @@ struct Opts {
     read_only: bool,
     new_draft: bool,
     draft_activation_token: Option<String>,
+    /// Launches that the previous process could not open before it quit (#4255).
+    reopen: Vec<reader_instance::Request>,
     /// OS double-click of a Markdown file inside a marked vault opens the
     /// instant quick viewer first instead of focusing an open vault window.
     prefer_quick_viewer: bool,
@@ -961,7 +963,12 @@ fn set_startup_menus(cx: &mut App) {
 /// Entry point of the shipped `okilum` binary (`src/main.rs`).
 #[doc(hidden)]
 pub fn run() {
-    // `okilum cored …` (#4282), the agent commands and MCP server, comes first:
+    // First of all: it changes the environment, which is only sound before any
+    // thread exists, and every child process must start without it (#4235). It
+    // opens no window, so `okilum cored` below is not held up by it.
+    #[cfg(target_os = "linux")]
+    let refused_update = updater::appimage::take_launch_notice();
+    // `okilum cored …` (#4282), the agent commands and MCP server, comes next:
     // steps below can ask or refuse in a window, and nobody may be there.
     if let Some(call) = okilum_cored::app_call() {
         std::process::exit(call.run(linux_sprint::enabled(), linux_sprint::initialize));
@@ -1137,8 +1144,8 @@ pub fn run() {
             {
                 let _ = assume_yes;
                 diagnostic_error!(
-                    "--uninstall-data is for Linux. On Windows use Settings → Apps; on macOS \
-                     use Okilum → Settings → Uninstall Okilum…"
+                    "--uninstall-data is for Linux. On Windows use Windows Settings → Apps; on macOS \
+                     use Okilum → Settings → Updates and About → Uninstall Okilum…"
                 );
                 std::process::exit(2);
             }
@@ -1179,31 +1186,47 @@ pub fn run() {
     // initialization. The runtime then supplies the canonical APPIMAGE path.
     #[cfg(target_os = "linux")]
     if !linux_sprint::enabled() && opts.brain_endpoint.is_none() && !opts.managed_workspace {
-        app_footprint::enter_managed_appimage();
+        app_footprint::enter_managed_appimage(refused_update);
     }
 
     let instance_phase = diagnostics.phase("instance_connect");
-    let (instance_lock, instance_requests) = if opts.brain_endpoint.is_none()
-        && !opts.managed_workspace
-    {
+    let instance = if opts.brain_endpoint.is_none() && !opts.managed_workspace {
         #[cfg(windows)]
         let connection = reader_instance::connect_reserved(&opts, startup_reservation);
         #[cfg(not(windows))]
         let connection = reader_instance::connect(&opts);
         match connection {
-            Ok(reader_instance::Instance::Forwarded) => return,
-            Ok(reader_instance::Instance::Primary(lock, requests)) => (Some(lock), Some(requests)),
+            Ok(reader_instance::Instance::Forwarded) => {
+                #[cfg(target_os = "linux")]
+                if okilum_appimage::is_update_start() {
+                    std::process::exit(okilum_appimage::HANDED_OVER_EXIT);
+                }
+                return;
+            }
+            Ok(reader_instance::Instance::Primary(lock, requests)) => {
+                Some(reader_instance::Queue::new(lock, requests))
+            }
             Err(error) => {
                 diagnostic_error!("Cannot start Reader: {error:#}");
-                okilum_shell_platform::startup_failure::show(&error);
+                // The update helper waits for this exit to restore the previous
+                // version, whose own start shows what is wrong (#4254).
+                #[cfg(target_os = "linux")]
+                if okilum_appimage::is_update_start() {
+                    std::process::exit(1);
+                }
+                let _shown = okilum_shell_platform::startup_failure::show(&error);
+                #[cfg(target_os = "linux")]
+                if _shown {
+                    std::process::exit(okilum_appimage::REFUSAL_SHOWN_EXIT);
+                }
                 std::process::exit(1);
             }
         }
     } else {
-        (None, None)
+        None
     };
     drop(instance_phase);
-    let _instance_lock = instance_lock;
+    let _instance_lock = instance.clone();
     // A helper process compiles GPUI's pipelines into Mesa's shader cache
     // while GPUI starts; the launch callback waits for it (#3563).
     #[cfg(target_os = "linux")]
@@ -1589,8 +1612,8 @@ pub fn run() {
         bind_keys(cx);
         reader_open::install(cx);
         reader_open::receive_events(open_rx, cx);
-        if let Some(requests) = instance_requests {
-            reader_instance::receive(requests, cx);
+        if let Some(queue) = instance {
+            queue.serve(cx, reader_instance::open);
         }
         #[cfg(all(unix, feature = "brain"))]
         {
@@ -1734,6 +1757,9 @@ pub fn run() {
             reader_update_restart::restore(opts, cx).detach();
             return;
         }
+        if opts.reopen.iter().any(reader_instance::Request::has_target) {
+            return;
+        }
         if let Some(link) = &opts.link {
             reader_open::open_deep_link(link, cx);
             return;
@@ -1812,6 +1838,13 @@ pub fn run() {
             .detach();
         }
     });
+    #[cfg(target_os = "linux")]
+    if updater::appimage::unconfirmed_start() {
+        return;
+    }
+    if let Some(queue) = _instance_lock {
+        queue.restart();
+    }
 }
 
 /// Explicit acceptance scope before state, threads or services are opened. A

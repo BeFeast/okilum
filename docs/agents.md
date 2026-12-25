@@ -40,7 +40,7 @@ Output is **JSON on stdout** (`{"ok": true, …}` or `{"ok": false, "error": …
 | Code | When |
 |------|------|
 | 10 | `not_found` |
-| 11 | `forbidden` — direct `write` outside **Settings → Agents** allowed folders |
+| 11 | `forbidden` — direct `write` outside **Settings → Agents and T3** allowed folders |
 | 12 | `conflict` — stale `expected_revision` |
 
 ## Revision workflow
@@ -54,7 +54,7 @@ Output is **JSON on stdout** (`{"ok": true, …}` or `{"ok": false, "error": …
 In the desktop app, **Agent: Queue edit** collects up to 10 selections of a note, each with a short instruction. **Send batch** opens one new T3 session in the T3 project whose workspace is the vault, and sends it the note path, `expected_revision` and every item's byte range, quote and instruction. The session answers with one `propose_edit` per item.
 
 - The T3 server is the one named by the nearest project above the note (`t3.environment`), otherwise the app's connection. If several T3 projects use the vault, that project's `t3.manager.project_id` decides; without it nothing is sent.
-- A selection made in Read mode is queued as the exact place in the saved note, also when its text repeats. If that place cannot be told (for example the text comes from an embed), nothing is queued and the app asks to select it in Edit mode.
+- A selection made in Read mode is queued as the exact place in the saved note, also when its text repeats. If that place cannot be told (for example the text comes from an embed), nothing is queued and the app asks to select it in Edit mode. On an area or topic page the same holds for the text of its note. A selection with text that Okilum added to the page, or with text of an embedded note, is refused with that reason.
 - If the note changed since the text was queued, **Send batch** follows the change to the same place in the saved note. For text that occurs more than once, the line with it must also be unchanged. When a repeat still makes the place uncertain, nothing is sent and the app asks to queue the text again.
 - The queue is cleared only after T3 acknowledges the message; after an error the items stay. *Not sent* means that T3 has none of the edits. *Not confirmed* means that T3 may already have them, and names the session; the unchanged batch sent again resumes that session. After a change of the note or the queue, **Send batch** names it again and starts a new session only if you choose so.
 - The proposals of one batch can be accepted in any order. After an Accept, every pending proposal of the same note revision whose byte ranges do not overlap the accepted ones moves to the new revision, so its `expected_revision` and diff change. Overlapping edits, two insertions at one point, proposals sent as whole content or stored by an earlier Okilum, and any other change of the note keep the conflict.
@@ -73,4 +73,4 @@ Run `okilum cored skill install` to copy the repository skill to:
 - Codex / other: `~/.agents/skills/okilum/SKILL.md`
 - Claude Code: `~/.claude/skills/okilum/SKILL.md` (copy manually or use `--dest`)
 
-The desktop **Settings → Agents** screen lists the same destination paths for allowed-folder direct writes.
+The desktop **Settings → Agents and T3** screen lists the same destination paths for allowed-folder direct writes.
