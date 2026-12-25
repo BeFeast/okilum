@@ -17,7 +17,6 @@ pub mod fixture;
 mod focus_save;
 pub(crate) mod format;
 mod ime_guard;
-mod latency;
 mod link_complete;
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use link_complete::fixture as link_complete_fixture;
@@ -76,6 +75,7 @@ use okilum_shell_editor::projection::{
     ActiveSource, MarkerClick, MarkerKind, ProjectionProvider, SourceClick, SourceMutation,
     SourceProjection, SourceSnapshot, SourceStamp,
 };
+use okilum_shell_platform::reader_editor_latency as latency;
 use okilum_shell_text::block_context::{self, BlockNote};
 pub(crate) use writing_modes::{toggle_focus_mode, toggle_typewriter_mode};
 
