@@ -255,7 +255,8 @@ mod launches {
         if let Some(state) = child() {
             guard(Some(Trace::new(Some(state), None)));
             let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
-            return crate::startup_failure::show(&full.into());
+            crate::startup_failure::show(&full.into());
+            return;
         }
         run(
             "a_refused_start_without_a_window_still_gives_its_reason",
