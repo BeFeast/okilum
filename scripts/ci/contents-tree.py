@@ -73,7 +73,7 @@ CONTROLS = [
  ('no-path-open', 'contents2814_a_caret_move_opens_the_path_and_scrolling_never_opens'),
  ('scroll-wins', 'contents2814_a_caret_move_opens_the_path_and_scrolling_never_opens'),
  ('tree-selection-ignored', 'contents2814_find_hits_and_tree_selection_become_where_you_are'),
- ('scroll-before-landed', 'contents2814_a_newer_parse_costs_viewport_samples_no_child_walk'),
+ ('scroll-before-landed', 'contents2814_a_scroll_that_lands_after_a_sample_belongs_to_the_caret_move'),
  ('caret-sticks', 'contents2814_scrolling_right_after_a_caret_move_follows_the_top'),
  ('jump-gen-ignored', 'contents2814_a_repeated_jump_after_scrolling_away_marks_the_node_again'),
  ('local-caret', 'contents2814_find_hits_at_the_same_local_offset_on_adjacent_pages'),
