@@ -486,7 +486,8 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(release_shape(check, "check"), appimage_release_shape())
         for blob in (script, *[step.get("run", "") for step in steps]):
             for heavy in ("cargo build", "cargo test", "cargo run", "nextest",
-                          "at-vault-regression-control", "linux-rust-tests"):
+                          "at-vault-regression-control", "sidebar-keyboard-check",
+                          "linux-rust-tests"):
                 self.assertNotIn(heavy, blob)
         for job_name in ("linux-pool",):
             dumped = yaml.dump(jobs[job_name])
