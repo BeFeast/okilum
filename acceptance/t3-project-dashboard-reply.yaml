@@ -55,7 +55,8 @@ t3_projects:
       status: waiting
       modelSelection: *model
       runtimeMode: full-access
-      updatedAt: '{now}'
+      # Not «just now»: the longer age wraps, which moved the form mid-run.
+      updatedAt: '{now-20m}'
       hasPendingUserInput: true
   conversations:
     pine-manager:
@@ -112,19 +113,19 @@ steps:
     wait: 1
     text_order: [Approval needed, Approve reader layout, Submit answer]
   - id: inline-draft
-    click_word: Your
+    click_word: {word: Your, region: &cards [0, 38, 795, 710]}
     type: Layout approved
-    region: [44, 270, 320, 28]
+    region: *cards
     text: Layout approved
     t3_commands: 0
   - id: unconfirmed-send
-    click_word: Submit
+    click_word: {word: Submit, region: *cards}
     wait: 1
+    wait_for_text: 30
     text: Retry same action
     t3_commands: 1
   - id: retry-resumes-worker
-    click_word: Retry
-    click_region: [120, 380, 170, 35]
+    click_word: {word: Retry, region: *cards}
     wait: 1
     text_order: [RUNNING NOW, Approval needed]
     text_absent: decide
@@ -182,7 +183,7 @@ steps:
             model: Fixture model
             providerInstanceId: codex
             runtimeMode: full-access
-            updatedAt: '{now}'
+            updatedAt: '{now-20m}'
           - &remote-builder
             threadId: remote-builder
             projectId: spruce
@@ -212,7 +213,6 @@ steps:
     text_order: [RUNNING NOW, Remote Builder]
     text_absent: Layout decision
   - id: open-linked-request-in-t3
-    click_word: Open
-    click_region: [300, 136, 87, 28]
+    click_word: {word: Open, region: [17, 100, 380, 120]}
     wait: 1
     t3_opened_url: t3code://threads/remote-machine/remote-question

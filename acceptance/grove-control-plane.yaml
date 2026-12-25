@@ -36,12 +36,19 @@ t3_projects:
 steps:
   - id: restore-grove
     restart: session
+    wait_for_text: 30  # a loaded host needs over 10 s for the restart
     text: Firing Worker
     text_absent: Archived proposal
   # «Нужно от меня» sits above the stage goal since #3582 (first screen); the
   # topic title is behind «Подробности», the item title is on the line.
   - id: root-index
     text_order: [Confirm delivery, Maintain the shared archive]
+  # The Projects card lists a project by its rollup name; one without open
+  # items sits under its own «Простой» heading, so the two names are apart.
+  - id: idle-project-apart
+    region: &right [688, 38, 657, 710]
+    text_order: [ceramics, printing]
+    layout: [{a: ceramics, b: printing, axis: y, min: 75, max: 110}]
   # «Нужно от меня» header counts «1 срочно · 1 к ответу», and «В работе» sits
   # beside it; English-only OCR reads the Cyrillic as Latin look-alikes.
   # The «к ответу» word OCRs as oTBeTy or oTBeTY (both seen 18.12); the counts
@@ -53,11 +60,13 @@ steps:
       path: '@views/out/control-plane.json'
       before: '"printing":{"open":0'
       after: '"printing":{"open":1'
-    wait: 1
-    text: Printing Room
+    wait: 3
+    region: *right
+    text_order: [ceramics, printing]
+    # With an open item it joins the active projects: no heading in between.
+    layout: [{a: ceramics, b: printing, axis: y, min: 30, max: 70}]
   - id: project
-    click_word: Ceramic
-    click_region: [414, 374, 365, 63]
+    click_word: {word: ceramics, region: *right}
     wait: 2
     text_order: [Ceramic Studio, Prepare the kiln]
   - id: restore-project
