@@ -989,6 +989,123 @@ mod tests {
         }
     }
 
+    /// #4364: a shaper with one arrow glyph for `->`. CoreText leaves such
+    /// substitutions out of a long line and applies them to a short piece.
+    struct ArrowShaper {
+        counting: CountingShaper,
+        /// The longest text whose arrows are joined.
+        joins_up_to: usize,
+    }
+
+    const ARROW: [GlyphId; 2] = [GlyphId(900), GlyphId(901)];
+
+    impl PlatformTextSystem for ArrowShaper {
+        fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+            self.counting.add_fonts(fonts)
+        }
+        fn all_font_names(&self) -> Vec<String> {
+            self.counting.all_font_names()
+        }
+        fn font_id(&self, font: &Font) -> Result<FontId> {
+            self.counting.font_id(font)
+        }
+        fn font_metrics(&self, font: FontId) -> FontMetrics {
+            self.counting.font_metrics(font)
+        }
+        fn typographic_bounds(&self, _: FontId, _: GlyphId) -> Result<gpui::Bounds<f32>> {
+            unimplemented!()
+        }
+        fn advance(&self, font: FontId, glyph: GlyphId) -> Result<Size<f32>> {
+            self.counting.advance(font, glyph)
+        }
+        fn glyph_for_char(&self, font: FontId, ch: char) -> Option<GlyphId> {
+            self.counting.glyph_for_char(font, ch)
+        }
+        fn glyph_raster_bounds(&self, _: &RenderGlyphParams) -> Result<gpui::Bounds<DevicePixels>> {
+            unimplemented!()
+        }
+        fn rasterize_glyph(
+            &self,
+            _: &RenderGlyphParams,
+            _: gpui::Bounds<DevicePixels>,
+        ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+            unimplemented!()
+        }
+        fn layout_line(&self, text: &str, size: Pixels, runs: &[FontRun]) -> LineLayout {
+            let mut layout = self.counting.layout_line(text, size, runs);
+            if text.len() <= self.joins_up_to {
+                let mut glyphs = std::mem::take(&mut layout.runs[0].glyphs).into_vec();
+                for (at, _) in text.match_indices("->") {
+                    glyphs[at].id = ARROW[0];
+                    glyphs[at + 1].id = ARROW[1];
+                }
+                layout.runs[0].glyphs = gpui::ShapedGlyphs::from_vec(glyphs);
+            }
+            layout
+        }
+        fn recommended_rendering_mode(&self, _: FontId, _: Pixels) -> TextRenderingMode {
+            TextRenderingMode::Grayscale
+        }
+    }
+
+    #[test]
+    fn edit4364_a_piece_gets_the_substitutions_of_its_whole_line() {
+        let arrows = "alpha -> beta gamma ".repeat(3500);
+        let words = "alpha beta gamma ".repeat(4100);
+        // (longest joined text, line, full shapes the edits may take)
+        for (joins_up_to, source, allowed) in [
+            // Long lines are plain, and the start of this one alone is not.
+            (32 * 1024, &arrows, 0),
+            // No arrow yet: the first typed one needs the complete line once.
+            (32 * 1024, &words, 1),
+            // The platform joins arrows everywhere.
+            (usize::MAX, &arrows, 0),
+            (usize::MAX, &words, 1),
+        ] {
+            let shaper = Arc::new(ArrowShaper {
+                counting: CountingShaper::default(),
+                joins_up_to,
+            });
+            let cache = ShapedLineCache::new(shaper.clone(), SHAPED_LINES_MAX_BYTES);
+            let mut text = source.clone();
+            cache.layout_line(&text, px(16.), &run(&text));
+            let before = cache.full_large_shapes.load(Ordering::Relaxed);
+            let mut arrows_seen = 0;
+            for start in [text.len() / 2, 6] {
+                let mut at = start;
+                for typed in "x -> y->".chars() {
+                    text.insert(at, typed);
+                    at += 1;
+                    let actual = cache.layout_line(&text, px(16.), &run(&text));
+                    let direct = shaper.layout_line(&text, px(16.), &run(&text));
+                    assert!(
+                        native_ascii::exact_geometry(&actual, &direct),
+                        "joined up to {joins_up_to}: typing {typed:?} at {at}"
+                    );
+                    arrows_seen += actual.runs[0]
+                        .glyphs
+                        .iter()
+                        .filter(|glyph| glyph.id == ARROW[0])
+                        .count();
+                }
+                for _ in 0..3 {
+                    at -= 1;
+                    text.remove(at);
+                    let actual = cache.layout_line(&text, px(16.), &run(&text));
+                    let direct = shaper.layout_line(&text, px(16.), &run(&text));
+                    assert!(native_ascii::exact_geometry(&actual, &direct));
+                }
+            }
+            assert_eq!(
+                arrows_seen > 0,
+                joins_up_to == usize::MAX,
+                "positive control: only one platform joins arrows in this line"
+            );
+            let full = cache.full_large_shapes.load(Ordering::Relaxed) - before;
+            assert!(full <= allowed, "{full} complete shapes, {allowed} allowed");
+        }
+    }
+
     #[test]
     fn edit2803_large_line_reshapes_only_changed_word_context_with_a_bounded_cache() {
         let shaper = Arc::new(CountingShaper::default());

@@ -5,6 +5,9 @@ use objc2::{class, msg_send, runtime::AnyObject};
 use objc2_foundation::NSString;
 use std::{path::Path, sync::Arc};
 
+/// `NSBitmapImageFileTypePNG`.
+const PNG: usize = 4;
+
 /// The `.app` bundle containing `path` (or `path` itself), following the
 /// symlinks a `PATH` launcher such as `/usr/local/bin/code` goes through.
 pub(super) fn bundle(path: &Path) -> Option<std::path::PathBuf> {
@@ -22,8 +25,9 @@ pub(super) fn load(path: &Path) -> Option<Arc<RenderImage>> {
     let bundle = NSString::from_str(bundle.to_str()?);
     objc2::rc::autoreleasepool(|_| {
         // SAFETY: `sharedWorkspace` and `iconForFile:` are documented as
-        // thread-safe; every returned object is autoreleased into this pool
-        // and the borrowed TIFF bytes are copied by `raster` before it drains.
+        // thread-safe; the bitmap is used on this thread only; every returned
+        // object is autoreleased into this pool and the borrowed PNG bytes are
+        // copied by `raster` before it drains.
         unsafe {
             let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
             if workspace.is_null() {
@@ -33,7 +37,20 @@ pub(super) fn load(path: &Path) -> Option<Arc<RenderImage>> {
             if icon.is_null() {
                 return None;
             }
-            let data: *mut AnyObject = msg_send![icon, TIFFRepresentation];
+            let tiff: *mut AnyObject = msg_send![icon, TIFFRepresentation];
+            if tiff.is_null() {
+                return None;
+            }
+            // macOS 26 writes 16-bit floating-point samples here, which the
+            // `image` crate cannot decode; AppKit converts them (#4336).
+            let bitmap: *mut AnyObject =
+                msg_send![class!(NSBitmapImageRep), imageRepWithData: tiff];
+            if bitmap.is_null() {
+                return None;
+            }
+            let none: *mut AnyObject = msg_send![class!(NSDictionary), dictionary];
+            let data: *mut AnyObject =
+                msg_send![bitmap, representationUsingType: PNG, properties: none];
             if data.is_null() {
                 return None;
             }
