@@ -1906,6 +1906,125 @@ fn a_plain_folder_open_is_a_folder_view_until_converted(cx: &mut TestAppContext)
     });
 }
 
+/// #4302: with only a folder window open, the New Window shortcut opens a
+/// second window of the same folder, on the same file, and still no vault.
+#[gpui::test]
+fn issue4302_new_window_opens_a_second_window_of_a_folder(cx: &mut TestAppContext) {
+    for note in ["", "notes.md", "tasks/deep.md", "data.json"] {
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        let root = fixture.path().join("Cline");
+        std::fs::create_dir_all(root.join("tasks")).unwrap();
+        std::fs::write(root.join("notes.md"), "# Notes").unwrap();
+        std::fs::write(root.join("tasks/deep.md"), "# Deep").unwrap();
+        std::fs::write(root.join("data.json"), "{}").unwrap();
+        let root = root.canonicalize().unwrap();
+        cx.update(|cx| {
+            test_init(cx);
+            install(cx);
+            cx.set_quit_mode(gpui::QuitMode::Explicit);
+            cx.set_global(okilum_shell_kit::reader_history::TestSessionDirectory(
+                state.clone(),
+            ));
+            reader_ui_state::install(&state, cx);
+            open_window(
+                Opts {
+                    open_path: Some(root.clone()),
+                    session_directory: Some(state.clone()),
+                    ..Default::default()
+                },
+                cx,
+            )
+            .unwrap();
+        });
+        cx.run_until_parked();
+        let shown = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                readers(cx)
+                    .into_iter()
+                    .filter(|r| cx.windows().contains(&r.read(cx).reader_window()))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let first = shown(cx).remove(0);
+        let window = cx.update(|cx| first.read(cx).reader_window());
+        cx.update(|cx| {
+            window
+                .update(cx, |_, window, cx| {
+                    window.activate_window();
+                    if !note.is_empty() {
+                        first.update_in(window, cx, |reader| reader.open_note(note));
+                    }
+                })
+                .unwrap();
+        });
+        cx.run_until_parked();
+        // The real shortcut, dispatched inside the folder window.
+        let mut visual = gpui::VisualTestContext::from_window(window, cx);
+        visual.simulate_keystrokes("secondary-shift-n");
+        cx.run_until_parked();
+        let open = shown(cx);
+        assert_eq!(open.len(), 2, "a second window for {note:?}");
+        cx.update(|cx| {
+            for reader in &open {
+                let r = reader.read(cx);
+                assert!(r.single_file(), "a folder does not become a vault");
+                assert_eq!(r.vault_root(), root, "the same folder for {note:?}");
+                assert_eq!(r.selected_file(), note, "the same file");
+            }
+            for window in cx.windows() {
+                let _ = window.update(cx, |_, window, _| window.remove_window());
+            }
+        });
+        cx.run_until_parked();
+    }
+}
+
+/// #4302: a draft is one file that its window owns, so New Window says why it
+/// opens no second window of it instead of doing nothing.
+#[gpui::test]
+fn issue4302_new_window_of_a_draft_says_why_not(cx: &mut TestAppContext) {
+    let fixture = tempfile::tempdir().unwrap();
+    let state = fixture.path().join("state");
+    std::fs::create_dir(&state).unwrap();
+    let state = state.canonicalize().unwrap();
+    let drafts = state.join(okilum_shell_kit::draft_storage::ACTIVE);
+    std::fs::create_dir(&drafts).unwrap();
+    std::fs::write(drafts.join("Untitled.md"), "# Draft").unwrap();
+    cx.update(|cx| {
+        test_init(cx);
+        install(cx);
+        cx.set_global(okilum_shell_kit::reader_history::TestSessionDirectory(
+            state.clone(),
+        ));
+        reader_ui_state::install(&state, cx);
+        open_window(
+            Opts {
+                open_path: Some(drafts.join("Untitled.md")),
+                session_directory: Some(state.clone()),
+                single_file: true,
+                ..Default::default()
+            },
+            cx,
+        )
+        .unwrap();
+    });
+    cx.run_until_parked();
+    let window = cx.update(|cx| cx.windows()[0]);
+    let mut visual = gpui::VisualTestContext::from_window(window, cx);
+    visual.simulate_keystrokes("secondary-shift-n");
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| readers(cx).len()), 1, "one window owns it");
+    let notice = cx.update(|cx| cx.windows().into_iter().find(|other| *other != window));
+    let notice = notice.expect("a message is shown");
+    assert_eq!(
+        gpui::VisualTestContext::from_window(notice, cx)
+            .window_title()
+            .as_deref(),
+        Some("Okilum — Cannot open document")
+    );
+}
+
 /// #3098 control: the Finder Service «Open in Okilum as Vault» shares the
 /// open queue with ordinary folder opens and still opens a vault; the same
 /// folder URL without its mark is a folder view.

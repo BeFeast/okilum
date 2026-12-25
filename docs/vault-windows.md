@@ -22,6 +22,10 @@ mutable graph baseline, search index and cache lease. Session workers outlive an
 one window; completed updates reach the surviving windows. Watcher overflow uses
 one full reconciliation and keeps the last usable snapshot meanwhile.
 
+When no vault window is open, New Window opens a second window of the front folder
+view or single file, on the same folder and file (#4302). It shares no session. A
+draft has to be saved as a file first; the command says so.
+
 Repeated desktop launches send open intents to the existing Reader process through
 an authenticated local endpoint protected by an OS file lock in application state.
 A crashed process releases the lock automatically. Managed/Brain launches are
