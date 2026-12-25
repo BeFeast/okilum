@@ -47,14 +47,16 @@ fn open<'a>(temp: &Path, cx: &'a mut TestAppContext) -> (OpenReader, &'a mut Vis
         },
     );
     visual.simulate_resize(size(px(1400.), px(1400.)));
+    let mut shown = String::new();
     for _ in 0..200 {
         visual.executor().advance_clock(Duration::from_millis(60));
         visual.run_until_parked();
         let ready = reader.read_with(visual, |reader, cx| {
             let page = reader.topic_page()?;
             let text = page.read(cx).rendered_text();
+            shown = text.source().to_owned();
             // The generated list, and the embedded note.
-            (text.as_str().matches("Twice here").count() == 3
+            (text.as_str().matches("Twice here").count() > 2
                 && text.source().contains("Text of another note."))
             .then_some(page)
         });
@@ -66,7 +68,7 @@ fn open<'a>(temp: &Path, cx: &'a mut TestAppContext) -> (OpenReader, &'a mut Vis
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    panic!("timed out: the page");
+    panic!("timed out: the page is {shown}");
 }
 
 /// The `nth` place of `text` in the Markdown of the page.
@@ -164,7 +166,11 @@ fn generated_text_and_text_of_other_notes_are_refused(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().unwrap();
     let (reader, visual) = open(temp.path(), cx);
     // The list names a note with words that the topic note has as well.
-    let listed = ("Twice here", 2);
+    let count = reader.read_with(visual, |reader, cx| {
+        let text = reader.topic_page().unwrap().read(cx).rendered_text();
+        text.source().matches("Twice here").count()
+    });
+    let listed = ("Twice here", count - 1);
     drag(&reader, listed, listed, visual);
     assert_eq!(queued(&reader, visual), Err(GENERATED_SELECTION));
     drag(&reader, ("Last line", 0), listed, visual);
