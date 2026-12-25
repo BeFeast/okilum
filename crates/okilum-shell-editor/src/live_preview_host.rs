@@ -179,7 +179,8 @@ pub struct LivePreviewHost {
     caret_visible: bool,
     caret_blink_epoch: usize,
     _caret_blink_task: gpui::Task<()>,
-    marked_range: Option<Range<usize>>,
+    /// The text an input method composes, and the document revision it is in.
+    marked: Option<(Range<usize>, u64)>,
     spelling_ranges: Vec<Range<usize>>,
     spelling_color: Hsla,
     font_family: Option<SharedString>,
@@ -241,7 +242,7 @@ impl LivePreviewHost {
             caret_visible: true,
             caret_blink_epoch: 0,
             _caret_blink_task: gpui::Task::ready(()),
-            marked_range: None,
+            marked: None,
             spelling_ranges: Vec::new(),
             spelling_color: hsla(0., 0.85, 0.5, 1.0),
             font_family: None,
@@ -711,11 +712,17 @@ impl LivePreviewHost {
         cx.notify();
     }
 
+    /// The composed text, unless something else changed the document since:
+    /// Undo, Redo or an edit from outside ends a composition, as in Source.
+    fn marked_range(&self, cx: &App) -> Option<Range<usize>> {
+        let (range, revision) = self.marked.as_ref()?;
+        (*revision == self.input.read(cx).document_revision()).then(|| range.clone())
+    }
+
     fn current_active(&self, cx: &App) -> ActiveSource {
         let (anchor, head) = self.selection_endpoints(cx);
         let composition = self
-            .marked_range
-            .as_ref()
+            .marked_range(cx)
             .map(|r| SourceByte(r.start)..SourceByte(r.end));
         ActiveSource {
             anchor: SourceByte(anchor),
@@ -743,6 +750,23 @@ impl LivePreviewHost {
             } else {
                 state.replace_text_grouped(range, replacement, group_typing, window, cx);
             }
+        });
+        self.scroll_caret_into_view.set(true);
+        cx.notify();
+    }
+
+    /// Text of an input method. What it writes until it commits is one undo
+    /// step: `continues` says that this composition wrote before.
+    fn compose(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        continues: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.input.update(cx, |state, cx| {
+            state.replace_composed_text(range, text, continues, window, cx);
         });
         self.scroll_caret_into_view.set(true);
         cx.notify();
@@ -1182,13 +1206,13 @@ impl EntityInputHandler for LivePreviewHost {
     }
 
     fn marked_text_range(&self, _: &mut Window, cx: &mut Context<Self>) -> Option<Range<usize>> {
-        let range = self.marked_range.as_ref()?;
+        let range = self.marked_range(cx)?;
         let rope = self.input.read(cx).text();
         Some(rope.offset_to_offset_utf16(range.start)..rope.offset_to_offset_utf16(range.end))
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.marked_range = None;
+        self.marked = None;
         cx.notify();
     }
 
@@ -1199,17 +1223,20 @@ impl EntityInputHandler for LivePreviewHost {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let marked = self.marked_range(cx);
+        self.marked = None;
+        let composing = marked.is_some();
         let range = match range_utf16 {
             Some(r) => {
                 let rope = self.input.read(cx).text();
                 rope.offset_utf16_to_offset(r.start)..rope.offset_utf16_to_offset(r.end)
             }
-            None => self
-                .marked_range
-                .take()
-                .unwrap_or_else(|| self.input.read(cx).selected_range()),
+            None => marked.unwrap_or_else(|| self.input.read(cx).selected_range()),
         };
-        self.marked_range = None;
+        if composing {
+            self.compose(range, new_text, true, window, cx);
+            return;
+        }
         let is_single_typing = new_text.chars().count() == 1;
         self.apply_edit(range, new_text, is_single_typing, window, cx);
     }
@@ -1222,24 +1249,20 @@ impl EntityInputHandler for LivePreviewHost {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let marked = self.marked_range(cx);
+        let continues = marked.is_some();
         let range = match range_utf16 {
             Some(r) => {
                 let rope = self.input.read(cx).text();
                 rope.offset_utf16_to_offset(r.start)..rope.offset_utf16_to_offset(r.end)
             }
-            None => self
-                .marked_range
-                .clone()
-                .unwrap_or_else(|| self.input.read(cx).selected_range()),
+            None => marked.unwrap_or_else(|| self.input.read(cx).selected_range()),
         };
         let mark_start = range.start;
-        self.apply_edit(range, new_text, false, window, cx);
+        self.compose(range, new_text, continues, window, cx);
         let mark_end = mark_start + new_text.len();
-        self.marked_range = if new_text.is_empty() {
-            None
-        } else {
-            Some(mark_start..mark_end)
-        };
+        let revision = self.input.read(cx).document_revision();
+        self.marked = (!new_text.is_empty()).then_some((mark_start..mark_end, revision));
         if let Some(sel) = new_selected_range_utf16 {
             let rope = self.input.read(cx).text().clone();
             let base = rope.offset_to_offset_utf16(mark_start);
