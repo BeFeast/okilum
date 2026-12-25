@@ -1139,8 +1139,8 @@ pub fn run() {
             {
                 let _ = assume_yes;
                 diagnostic_error!(
-                    "--uninstall-data is for Linux. On Windows use Settings → Apps; on macOS \
-                     use Okilum → Settings → Uninstall Okilum…"
+                    "--uninstall-data is for Linux. On Windows use Windows Settings → Apps; on macOS \
+                     use Okilum → Settings → Updates and About → Uninstall Okilum…"
                 );
                 std::process::exit(2);
             }

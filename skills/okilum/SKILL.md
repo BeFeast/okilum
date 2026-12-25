@@ -40,7 +40,7 @@ On Windows use the `okilum.exe` in `cli`; the one above it is the window program
 | Intent | Command | Notes |
 |--------|---------|--------|
 | Reviewable change anywhere | `propose` | Does not modify the note; user accepts in Okilum. |
-| Direct write | `write` | Only under folders the user added in **Settings → Agents**. Otherwise exit **11** `forbidden` — use `propose`. |
+| Direct write | `write` | Only under folders the user added in **Settings → Agents and T3**. Otherwise exit **11** `forbidden` — use `propose`. |
 
 Always pass `--expected-revision` from `read`. Stale revision → exit **12** `conflict` (never overwrites).
 
