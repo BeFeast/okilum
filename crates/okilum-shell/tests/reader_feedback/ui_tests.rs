@@ -313,13 +313,15 @@ pub(super) fn reveal_form_control(
     selector: &'static str,
 ) -> Bounds<Pixels> {
     let form = visual.debug_bounds("feedback-form").unwrap();
-    for _ in 0..4 {
+    // Half a form at a time: a longer step jumps past a control in a low window.
+    let half = (form.size.height / 2.).as_f32().min(300.);
+    for _ in 0..24 {
         let bounds = visual.debug_bounds(selector).unwrap();
         if bounds.top() >= form.top() && bounds.bottom() <= form.bottom() {
             break;
         }
         let above = bounds.top() < form.top();
-        let step = if above { 300. } else { -300. };
+        let step = if above { half } else { -half };
         visual.simulate_event(ScrollEvent {
             position: point(form.center().x, form.top() + px(4.)),
             delta: ScrollDelta::Pixels(point(px(0.), px(step))),
