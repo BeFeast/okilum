@@ -135,11 +135,11 @@ for module in attachments composer drafts feed message_types native rotation thr
     run_tests okilum-shell-project --lib "project::${module}::"
     manager_skip+=(--skip "project::${module}::")
 done
-# Run every remaining project test once in both okilum-shell-project (non-Reader)
-# and okilum-shell (Reader-integration, including links), with the same non-empty control.
+# Run every remaining project test once in okilum-shell-project (non-Reader), with
+# the same non-empty control.
 run_tests okilum-shell-project --lib 'project::' "${manager_skip[@]}"
-run_tests okilum-shell --lib 'project::'
-# Project Reader integration tests run from the reader-test-support target (#3981).
+# Project Reader integration tests, including links and the mounted Rules, run
+# from the reader-test-support target (#3981).
 base_cargo_args=("${cargo_args[@]}")
 cargo_args+=(--features okilum-shell/reader-test-support)
 run_tests okilum-shell --test=reader 'project::'
