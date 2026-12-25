@@ -16,6 +16,8 @@ pub mod project;
 pub mod project_terminal;
 #[cfg(any(unix, windows))]
 pub mod reader_agent_batch;
+#[cfg(any(unix, windows))]
+pub mod reader_agent_proposals;
 pub mod reader_manager_links;
 pub mod reader_manager_occlusion;
 pub mod reader_manager_start;
