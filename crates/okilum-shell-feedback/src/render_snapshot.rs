@@ -1,10 +1,10 @@
 //! The render-scale reading (#3244), free of GPUI so the feedback payload
 //! carries it below the app crate.
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// One reading of a window's render scale. Flattened into feedback metadata,
 /// so every field name is a metadata key.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     /// GPUI's device scale: OS display scale × UI zoom.
     pub render_scale: f32,

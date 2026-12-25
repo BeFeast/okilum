@@ -1113,6 +1113,9 @@ def start_feedback_intake(output, config):
     request_file = output / 'intake-request.json'
     screenshot_file = output / 'intake-screenshot.png'
     retry_after = config.get('retry_after') if isinstance(config, dict) else None
+    # #4135: file the first N reports but close the connection instead of answering.
+    lose_answers = config.get('lose_answers', 0) if isinstance(config, dict) else 0
+    issues = []
     count = 0
 
     def read_chunked(rfile):
@@ -1160,10 +1163,19 @@ def start_feedback_intake(output, config):
                         fields[name] = payload.decode('utf-8', 'replace')
             if screenshot_bytes is not None:
                 screenshot_file.write_bytes(screenshot_bytes)
-            nonlocal count
+            nonlocal count, lose_answers
             count += 1
+            limited = count == 1 and retry_after is not None
+            # Like pomoi: a known ID with the same contents gets its first issue
+            # again, with other contents HTTP 409.
+            report_id = fields.pop('report_id', None)
+            contents = (fields, screenshot_bytes)
+            known = next((issue for issue in issues if report_id and issue[0] == report_id), None)
+            if known is None and not limited:
+                issues.append((report_id, contents))
             record = {
                 'count': count,
+                'issues': len(issues),
                 'path': self.path,
                 'fields': sorted(fields.keys()) + (['screenshot'] if screenshot_bytes is not None else []),
                 'text': fields.get('text', ''),
@@ -1174,7 +1186,18 @@ def start_feedback_intake(output, config):
             tmp = request_file.with_suffix('.json.tmp')
             tmp.write_text(json.dumps(record, indent=2), encoding='utf-8')
             os.replace(tmp, request_file)
-            if count == 1 and retry_after is not None:
+            if known is not None and known[1] != contents:
+                refusal = b'{"error":"report id already used with different content"}'
+                self.send_response(409)
+                self.send_header('Content-Length', str(len(refusal)))
+                self.end_headers()
+                self.wfile.write(refusal)
+                return
+            if lose_answers > 0 and not limited:
+                lose_answers -= 1
+                self.close_connection = True
+                return
+            if limited:
                 self.send_response(429)
                 self.send_header('Retry-After', str(retry_after))
                 self.send_header('Content-Length', '0')
@@ -1353,7 +1376,7 @@ def _count_color_pixels(image_path, rgb):
 def check_feedback_intake(output, rule):
     """Verify a Feedback submission received by the local fake intake server (#3801)."""
     require(set(rule) <= {'text_contains', 'screenshot_present', 'screenshot_has_colors',
-                          'screenshot_absent_colors', 'count', 'wait'},
+                          'screenshot_absent_colors', 'count', 'issues', 'wait'},
             f'Unknown feedback_intake_check keys: {rule}')
     request_file = output / 'intake-request.json'
     deadline = time.monotonic() + float(rule.get('wait', 15))
@@ -1369,6 +1392,9 @@ def check_feedback_intake(output, rule):
     if 'count' in rule:
         check['count'] = record['count']
         require(record['count'] == rule['count'], check)
+    if 'issues' in rule:
+        check['issues'] = record['issues']
+        require(record['issues'] == rule['issues'], check)
     if 'text_contains' in rule:
         needle = rule['text_contains']
         check['text_contains'] = needle in record.get('text', '')
