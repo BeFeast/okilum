@@ -101,6 +101,13 @@ fn refusal(error: &anyhow::Error) -> &'static str {
 /// holds no instance lock, so nothing here may read or write Okilum's state.
 /// Returns whether the window was there to be read.
 pub fn show(error: &anyhow::Error) -> bool {
+    show_then(error, |_, _| {})
+}
+
+fn show_then(
+    error: &anyhow::Error,
+    then: impl FnOnce(WindowHandle<Root>, &mut App) + 'static,
+) -> bool {
     let shown = Arc::new(AtomicBool::new(false));
     let opened = shown.clone();
     let view = Refused {
@@ -120,9 +127,10 @@ pub fn show(error: &anyhow::Error) -> bool {
             cx.spawn(async move |cx| {
                 let window = window.await;
                 cx.update(|cx| match window {
-                    Ok(_) => {
+                    Ok(window) => {
                         opened.store(true, Ordering::SeqCst);
-                        cx.activate(true)
+                        cx.activate(true);
+                        then(window, cx);
                     }
                     Err(error) => {
                         diagnostic_error!("Cannot show why Okilum did not start: {error:#}");
@@ -205,6 +213,41 @@ mod tests {
         let mut visual = VisualTestContext::from_window(window, cx);
         visual.run_until_parked();
         assert!(visual.debug_bounds("startup-failure-details").is_some());
+    }
+
+    /// A process of its own on the real platform, without a display: only the
+    /// closed window ends it. The update helper relies on the answer (#4254).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn closing_the_window_returns_that_it_was_shown() {
+        const NAME: &str = "startup_failure::tests::closing_the_window_returns_that_it_was_shown";
+        const CHILD: &str = "OKILUM_TEST_REFUSAL_WINDOW";
+        if std::env::var_os(CHILD).is_some() {
+            let shown = show_then(&anyhow::anyhow!("refused"), |window, cx| {
+                window
+                    .update(cx, |_, window, _| window.remove_window())
+                    .unwrap();
+            });
+            std::process::exit(if shown { 76 } else { 1 });
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact"])
+            .env(CHILD, "1")
+            .env("GPUI_HEADLESS", "1")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let ended = loop {
+            let ended = child.try_wait().unwrap();
+            if ended.is_some() || started.elapsed() > Duration::from_secs(30) {
+                break ended;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let _ = child.kill();
+        assert_eq!(ended.and_then(|status| status.code()), Some(76));
     }
 
     #[cfg(target_os = "linux")]
