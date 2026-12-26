@@ -461,6 +461,9 @@ mod tests {
             "saved files changed or partial files were left behind"
         );
 
+        // The endpoint can be the last to recover: its own thread then ends the
+        // outage (#4382), which the test scheduler refuses by default.
+        cx.executor().allow_parking();
         disk.free();
         assert_eq!(save_everything(cx, &mut sidebar), [true; 3]);
         cx.update(|cx| assert!(ui::flush_is_current(cx)));
@@ -471,7 +474,7 @@ mod tests {
         assert_eq!(ui["shortcut_toast"], true, "new settings are saved");
         // The endpoint follows on its own, so later launches reach this one.
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while !endpoint.exists() {
+        while !endpoint.exists() || storage_failure::outage().is_some() {
             assert!(std::time::Instant::now() < deadline, "endpoint not retried");
             std::thread::sleep(Duration::from_millis(50));
         }

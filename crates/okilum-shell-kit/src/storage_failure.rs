@@ -2,10 +2,16 @@
 //! not stop the app from opening, and it fails every writer at once: each one
 //! reports here, and the app shows a single notice per outage.
 //! The files keep their last good contents; writers retry on their own terms.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind, Write as _};
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// How long a refused writer keeps the notice open after its last attempt, once
+/// another one saves again. Most writers try again only when something changes,
+/// so nobody can know that one never will.
+const RETRY_HOLD: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
@@ -51,12 +57,16 @@ pub struct Outage {
 type Listener = Box<dyn Fn() + Send>;
 
 /// One outage lasts from the first failure until a writer that failed in it
-/// saves again. A small file that still fits while a larger one does not never
-/// failed, so its saves do not end the outage and repeat the notice.
+/// saves again and no other is still refused (#4382), except one that has not
+/// tried for [`RETRY_HOLD`]. A small file that still fits while a larger one does
+/// not never failed, so its saves do not end the outage and repeat the notice.
 struct Notices {
     failed: BTreeSet<&'static str>,
-    /// Writers whose own last write was refused, whatever the others did since.
-    refused: BTreeSet<&'static str>,
+    /// A writer that failed in this outage has saved since.
+    recovered: bool,
+    /// Writers whose own last write was refused, whatever the others did since,
+    /// and when that was.
+    refused: BTreeMap<&'static str, Instant>,
     /// The outage that was told and is not over.
     current: Option<Outage>,
     last_id: u64,
@@ -67,7 +77,8 @@ impl Notices {
     const fn new() -> Self {
         Self {
             failed: BTreeSet::new(),
-            refused: BTreeSet::new(),
+            recovered: false,
+            refused: BTreeMap::new(),
             current: None,
             last_id: 0,
             listener: None,
@@ -76,10 +87,11 @@ impl Notices {
 
     fn fail(&mut self, writer: Option<&'static str>, reason: Reason) {
         self.failed.extend(writer);
-        self.refused.extend(writer);
+        self.refused.extend(writer.map(|w| (w, Instant::now())));
         if self.current.is_some() {
             return;
         }
+        self.recovered = false;
         self.last_id += 1;
         self.current = Some(Outage {
             reason,
@@ -91,8 +103,15 @@ impl Notices {
     }
 
     fn saved(&mut self, writer: &'static str) {
+        self.saved_at(writer, Instant::now());
+    }
+
+    fn saved_at(&mut self, writer: &'static str, now: Instant) {
         self.refused.remove(writer);
-        if self.current.is_some() && (self.failed.is_empty() || self.failed.contains(writer)) {
+        self.recovered |= self.failed.is_empty() || self.failed.contains(writer);
+        let held = (self.refused.values())
+            .any(|refused| now.saturating_duration_since(*refused) < RETRY_HOLD);
+        if self.current.is_some() && self.recovered && !held {
             self.failed.clear();
             self.current = None;
             if let Some(listener) = &self.listener {
@@ -283,6 +302,9 @@ mod tests {
         notices.saved("history");
         notices.fail(Some("ui"), Reason::Full);
         assert_eq!((count(), notices.current), (1, Some(first)));
+        // The endpoint is still refused.
+        notices.saved("endpoint");
+        assert_eq!((count(), notices.current), (1, Some(first)));
         // Writing recovered; the next outage is news, also of the same kind.
         notices.saved("ui");
         assert_eq!((count(), notices.current), (2, None), "the end is told too");
@@ -314,6 +336,41 @@ mod tests {
         early.fail(None, Reason::Full);
         early.saved("ui");
         early.listen(Box::new(|| panic!("the outage was over")));
+    }
+
+    /// #4382: a little space comes back, enough for the small file only.
+    #[test]
+    fn the_outage_lasts_while_another_refused_writer_may_try_again() {
+        let ended = Arc::new(Mutex::new(0));
+        let count = || *ended.lock().unwrap();
+        let mut notices = Notices::new();
+        for writer in ["settings", "session"] {
+            notices.fail(Some(writer), Reason::Full);
+        }
+        let outage = notices.current;
+        assert!(outage.is_some(), "control");
+        let seen = ended.clone();
+        notices.listener = Some(Box::new(move || *seen.lock().unwrap() += 1));
+        notices.saved("settings");
+        assert_eq!((count(), notices.current), (0, outage), "session waits");
+        notices.fail(Some("session"), Reason::Full);
+        notices.saved("settings");
+        assert_eq!((count(), notices.current), (0, outage), "refused again");
+        notices.saved("session");
+        assert_eq!((count(), notices.current), (1, None), "all saved");
+
+        // A writer that never tries again does not hold the notice forever.
+        for writer in ["settings", "session"] {
+            notices.fail(Some(writer), Reason::Full);
+        }
+        let later = Instant::now() + RETRY_HOLD;
+        notices.saved_at("history", later);
+        assert!(notices.current.is_some(), "nothing refused has recovered");
+        notices.saved("settings");
+        assert!(notices.current.is_some(), "session may still try");
+        notices.saved_at("history", later);
+        assert_eq!(notices.current, None, "session has given up");
+        assert!(notices.unsettled(), "its next write is still checked");
     }
 
     #[test]
