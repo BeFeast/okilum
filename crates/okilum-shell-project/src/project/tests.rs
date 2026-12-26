@@ -787,8 +787,10 @@ fn executors_segment_uses_real_registry_shows_mismatches_and_retains_rows_and_dr
     view.read_with(visual, |v, _| {
         let error = v.executors_error.as_ref().unwrap();
         assert!(
-            error.contains("ops/thread-ids.md:5")
-                && error.contains("Manager")
+            error.contains(&format!(
+                "{}:5",
+                Path::new("ops").join("thread-ids.md").display()
+            )) && error.contains("Manager")
                 && error.contains("`mcp:<id>`"),
             "{error}"
         );

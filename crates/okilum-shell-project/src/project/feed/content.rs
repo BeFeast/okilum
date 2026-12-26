@@ -232,6 +232,18 @@ mod tests {
     use super::*;
     use ::core::prelude::v1::test;
 
+    /// An absolute project root on this platform, and its `file:` URL.
+    const ROOT: &str = if cfg!(windows) {
+        "C:/projects/okilum"
+    } else {
+        "/projects/okilum"
+    };
+    const ROOT_URL: &str = if cfg!(windows) {
+        "file:///C:/projects/okilum"
+    } else {
+        "file:///projects/okilum"
+    };
+
     #[test]
     fn external_links_do_not_depend_on_a_local_project_root() {
         let raw = "https://example.org/issues/42#discussion";
@@ -247,14 +259,15 @@ mod tests {
 
     #[test]
     fn file_targets_use_only_the_confirmed_project_root_and_keep_fragments() {
-        let root = Path::new("/projects/okilum");
+        let root = Path::new(ROOT);
         for raw in [
-            "docs/../notes/hello%20world.md#My%20heading",
-            "/projects/okilum/notes/hello%20world.md#My%20heading",
-            "file:///projects/okilum/notes/hello%20world.md#My%20heading",
+            "docs/../notes/hello%20world.md#My%20heading".to_owned(),
+            // On Windows this is rooted on the drive of the project root.
+            "/projects/okilum/notes/hello%20world.md#My%20heading".to_owned(),
+            format!("{ROOT_URL}/notes/hello%20world.md#My%20heading"),
         ] {
             assert_eq!(
-                resolve_link(raw, Some(root)),
+                resolve_link(&raw, Some(root)),
                 LinkTarget::File {
                     path: root.join("notes/hello world.md"),
                     fragment: Some("My heading".into()),
@@ -287,8 +300,10 @@ mod tests {
 
     #[test]
     fn escaping_paths_fragments_and_other_schemes_are_explicit() {
-        let root = Some(Path::new("/projects/okilum"));
+        let root = Some(Path::new(ROOT));
+        let neighbor_url = format!("{ROOT_URL}-neighbor/file.md");
         for raw in [
+            neighbor_url.as_str(),
             "../outside.md",
             "%2E%2E/outside.md",
             "/projects/okilum-neighbor/file.md",
