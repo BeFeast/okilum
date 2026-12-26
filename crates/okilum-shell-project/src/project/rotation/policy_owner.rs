@@ -585,8 +585,22 @@ fn now() -> Result<i64> {
         .as_secs();
     i64::try_from(seconds).map_err(|_| "Clock is outside the supported range".into())
 }
-fn resolver() -> TzifResolver {
-    TzifResolver::new("/usr/share/zoneinfo")
+/// Windows has no such database: scheduled rotation reports the time zone as
+/// unavailable there (`docs/windows-native-manager.md`).
+#[cfg(any(windows, not(test)))]
+const SYSTEM_ZONES: &str = "/usr/share/zoneinfo";
+/// Tests read the committed zone, so they do not depend on the host's database.
+#[cfg(test)]
+const TEST_ZONES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../okilum-t3/tests/fixtures/zoneinfo"
+);
+pub(in crate::project) fn resolver() -> TzifResolver {
+    #[cfg(not(test))]
+    let zones = SYSTEM_ZONES;
+    #[cfg(test)]
+    let zones = TEST_ZONES;
+    TzifResolver::new(zones)
 }
 fn input(value: &str, placeholder: &str, window: &mut Window, cx: &mut App) -> Entity<InputState> {
     let state = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder.to_owned()));
