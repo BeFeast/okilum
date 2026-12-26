@@ -3,7 +3,6 @@
 //! Windows: it closes only once another window can say what is missing.
 use super::*;
 use crate::reader_open_windows as list;
-use okilum_shell_kit::load_failure::Cause;
 
 #[derive(Default)]
 struct Unopened {
@@ -26,9 +25,10 @@ pub(super) fn ended_empty(window: AnyWindowHandle, cx: &App) -> bool {
 }
 
 pub(crate) fn loads_again(window: AnyWindowHandle, cx: &mut App) {
-    let again = &mut cx.default_global::<Unopened>().again;
-    if !again.contains(&window) {
-        again.push(window);
+    let state = cx.default_global::<Unopened>();
+    state.closing.retain(|other| *other != window);
+    if !state.again.contains(&window) {
+        state.again.push(window);
     }
 }
 
@@ -36,7 +36,7 @@ pub(crate) fn loads_again(window: AnyWindowHandle, cx: &mut App) {
 /// since, or is loading one.
 pub(super) fn moved_on(window: AnyWindowHandle, cx: &App) -> bool {
     cx.try_global::<Unopened>()
-        .is_some_and(|state| state.again.contains(&window))
+        .is_some_and(|state| state.again.contains(&window) && !state.closing.contains(&window))
         && reader_in(window, cx).is_some()
         && !ended_empty(window, cx)
 }
@@ -108,10 +108,10 @@ fn replace_now(cx: &mut App) {
 /// This saved window did not open. It stays saved, unless its vault is off the
 /// list, for the folder may come back. A target that stays wrong in a folder
 /// that can be read would fail at every start with no window to close: it is
-/// kept without its note, or given up if it has none.
-pub(crate) async fn check(opts: Opts, cx: &mut AsyncApp) {
+/// kept without its note, or given up if it has none. Whether the folder is away.
+pub(crate) async fn check(opts: Opts, cx: &mut AsyncApp) -> bool {
     let Some(saved) = opts.saved.clone() else {
-        return;
+        return false;
     };
     let ((root, note), single_file) = saved.clone();
     let checking = cx.background_executor().spawn(async move {
@@ -120,16 +120,19 @@ pub(crate) async fn check(opts: Opts, cx: &mut AsyncApp) {
             && directory
                 .as_deref()
                 .is_some_and(|dir| reader_history::ReadingHistory::is_hidden(dir, &root));
+        let away = std::fs::read_dir(&root).is_err();
         if hidden {
-            return Some(None);
+            return (Some(None), away);
         }
-        let stays =
-            reader_open::resolve_sync(opts, directory).is_ok() || std::fs::read_dir(&root).is_err();
-        (!stays).then(|| note.map(|_| ((root, None), single_file)))
+        let stays = away || reader_open::resolve_sync(opts, directory).is_ok();
+        let other = (!stays).then(|| note.map(|_| ((root, None), single_file)));
+        (other, away)
     });
-    if let Some(other) = checking.await {
+    let (other, away) = checking.await;
+    if let Some(other) = other {
         cx.update(|cx| list::replace(&saved, other, cx));
     }
+    away
 }
 
 /// The check ended after the window had shown something or had been waited for
@@ -170,26 +173,15 @@ pub(super) fn close_if_asked(window: AnyWindowHandle, cx: &mut App) {
 }
 
 impl crate::Reader {
-    /// The user closes a window that did not open its saved folder. If it is the
-    /// only one, it waits for the start screen, which says why; a second close
-    /// is not held back. If the folder is there and something else is wrong, the
-    /// saved window is given up: it would fail like this at every start.
+    /// The user closes a restored window that is still opening, or did not open.
+    /// If its folder is there, the saved window is given up. If not, it stays
+    /// saved, and the only window waits for the start screen, which says why; a
+    /// second close is not held back. A quit does not come here.
     pub(crate) fn close_waits_for_startup(&self, cx: &mut App) -> bool {
         let window = self.reader_window;
         let Some(saved) = list::standing(window, cx) else {
             return false;
         };
-        let Some(load) = self.loading.as_ref().filter(|load| !load.active) else {
-            return false;
-        };
-        let cause = load.failure.as_ref().and_then(|failure| failure.cause);
-        if !matches!(
-            cause,
-            Some(Cause::Missing | Cause::NoPermission | Cause::NetworkAway)
-        ) {
-            list::replace(&saved, None, cx);
-            return false;
-        }
         let mut others = cx.windows().into_iter().filter(|other| *other != window);
         let alone = others.all(|other| contains(other, cx));
         let closing = &mut cx.default_global::<Unopened>().closing;
@@ -201,21 +193,22 @@ impl crate::Reader {
         }
         let base = Opts {
             session_directory: self.session_directory.clone(),
-            cache_base_override: load.opts.cache_base_override.clone(),
+            #[cfg(any(test, feature = "reader-test-support"))]
+            cache_base_override: (self.loading.as_ref())
+                .and_then(|load| load.opts.cache_base_override.clone()),
             restore_workspace: true,
             ..Default::default()
         };
         let launching = cx.try_global::<Startup>().is_some_and(Startup::launching);
-        let ((root, note), _) = saved.clone();
-        let reading = cx.background_executor().spawn(async move {
-            let there = std::fs::read_dir(&root).is_ok();
-            let opens = note.is_some_and(|note| std::fs::File::open(root.join(note)).is_ok());
-            (there, opens)
-        });
+        let root = saved.0 .0.clone();
+        let reading = (cx.background_executor())
+            .spawn(async move { std::fs::read_dir(root.as_path()).is_ok() });
         cx.spawn(async move |cx| {
-            let (there, opens) = reading.await;
+            let there = reading.await;
             cx.update(|cx| {
-                if there && !opens {
+                // Unless it has opened meanwhile and stands for itself.
+                let opening = list::standing(window, cx).is_some();
+                if there && (opening || !cx.windows().contains(&window)) {
                     list::replace(&saved, None, cx);
                 }
                 if there {

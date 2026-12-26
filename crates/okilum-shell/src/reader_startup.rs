@@ -592,9 +592,9 @@ fn restore_session_windows(
                 cx.update(|cx| unopened::close_if_asked(handle, cx));
             } else {
                 // The next saved window opens in front instead.
-                unopened::check(open_opts, cx).await;
+                let folder_away = unopened::check(open_opts, cx).await;
                 cx.update(|cx| unopened::add(handle, cx));
-                if !single_file {
+                if !single_file && folder_away {
                     away.push(root.clone());
                 }
                 skipped.push(root);

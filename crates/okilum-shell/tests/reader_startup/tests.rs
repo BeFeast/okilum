@@ -1403,6 +1403,13 @@ impl Issue4346 {
 
     /// Start with every load of a window held back until a release.
     fn start_held(&self, cx: &mut TestAppContext) -> async_channel::Sender<()> {
+        let release = self.launch_held(cx);
+        cx.run_until_parked();
+        release
+    }
+
+    /// [`Self::start_held`], before anything has run.
+    fn launch_held(&self, cx: &mut TestAppContext) -> async_channel::Sender<()> {
         use okilum_shell::reader_open_fixture as open;
         let (release, hold) = async_channel::bounded(1);
         cx.update(|cx| {
@@ -1419,7 +1426,6 @@ impl Issue4346 {
             };
             open::reader_startup::launch(opts, cx);
         });
-        cx.run_until_parked();
         release
     }
 
@@ -1467,8 +1473,14 @@ fn issue4346_a_folder_that_comes_back_during_the_restore_keeps_all_windows(
     cx: &mut TestAppContext,
 ) {
     for ticks in 0..80 {
-        let session = Issue4346::new(&[1, 1, 1]);
-        let away = Issue4346::move_away(&session.two);
+        let session = Issue4346::new(&[1]);
+        let two = &session.two;
+        let notes = ["a.md", "b.md", "note.md"];
+        for note in &notes[..2] {
+            std::fs::write(two.join(note), "# Note\n").unwrap();
+        }
+        session.save(&notes.map(|note| (two, note, true)));
+        let away = Issue4346::move_away(two);
         let release = session.start_held(cx);
         release.try_send(()).unwrap();
         cx.run_until_parked();
@@ -1485,6 +1497,7 @@ fn issue4346_a_folder_that_comes_back_during_the_restore_keeps_all_windows(
         session.quit(cx);
         let all = vec![session.two.clone(); 3];
         assert_eq!(session.saved(), all, "after {ticks} ticks");
+        assert_eq!(session.saved_notes(), notes, "after {ticks} ticks");
     }
 }
 
@@ -1538,6 +1551,8 @@ fn issue4346_closing_the_failed_window_leads_to_the_start_screen(cx: &mut TestAp
             Issue4346::move_away(&session.two);
         }
         let release = session.start_held(cx);
+        let window = cx.update(|cx| cx.windows()[0]);
+        assert_eq!(issue4240_shown(cx).len(), 1, "control: a vault window");
         if !launching {
             Issue4346::move_away(&session.two);
         }
@@ -1547,7 +1562,7 @@ fn issue4346_closing_the_failed_window_leads_to_the_start_screen(cx: &mut TestAp
             issue4240_settle(cx);
         }
         assert!(Issue4346::load_ended(cx), "control: the load failed");
-        let window = cx.update(|cx| cx.windows()[0]);
+        assert_eq!(cx.windows(), [window], "control: no start screen yet");
         let closed = Issue4346::close(window, cx);
         assert!(!closed, "the only window closed, so the app ended");
         let again = VisualTestContext::from_window(window, cx).simulate_close();
@@ -1557,6 +1572,120 @@ fn issue4346_closing_the_failed_window_leads_to_the_start_screen(cx: &mut TestAp
         session.quit(cx);
         assert_eq!(session.saved(), std::slice::from_ref(&session.two));
     }
+}
+
+/// The user closes a restored window while it still loads: it is not saved any
+/// more. The front window is the only one; the other one opens behind it.
+#[gpui::test]
+fn issue4346_a_window_closed_while_it_loads_is_given_up(cx: &mut TestAppContext) {
+    for behind in [false, true] {
+        let session = Issue4346::new(if behind { &[0, 1] } else { &[1] });
+        let release = session.start_held(cx);
+        if behind {
+            release.try_send(()).unwrap();
+            issue4240_settle(cx);
+        }
+        let window = *cx.windows().last().unwrap();
+        assert_eq!(cx.windows().len(), 1 + usize::from(behind), "control");
+        assert!(!Issue4346::load_ended(cx) || behind, "control: it loads");
+        Issue4346::close(window, cx);
+        cx.run_until_parked();
+        assert!(!cx.windows().contains(&window), "it closes at once");
+        let rest: &[PathBuf] = match behind {
+            true => std::slice::from_ref(&session.two),
+            false => &[],
+        };
+        assert_eq!(session.saved(), rest, "behind: {behind}");
+        drop(release);
+        session.quit(cx);
+        assert_eq!(session.saved(), rest, "after the quit, behind: {behind}");
+    }
+}
+
+/// Controls: the app quits, or the folder is away, while the window loads.
+#[gpui::test]
+fn issue4346_a_quit_or_a_missing_folder_keeps_a_loading_window(cx: &mut TestAppContext) {
+    for away in [false, true] {
+        let session = Issue4346::new(&[1]);
+        let two = std::slice::from_ref(&session.two);
+        let release = session.start_held(cx);
+        let window = cx.windows()[0];
+        assert!(!Issue4346::load_ended(cx), "control: it loads");
+        if away {
+            // Startup has stopped waiting for it; the load itself goes on.
+            for _ in 0..3 {
+                issue4240_settle(cx);
+            }
+            Issue4346::move_away(&session.two);
+            assert!(!Issue4346::close(window, cx), "it waits for the start");
+            issue4240_settle(cx);
+            Issue4346::only_start_screen(&session.two, "Folder was moved or deleted", cx);
+            assert_eq!(session.saved(), two);
+        }
+        session.quit(cx);
+        assert_eq!(session.saved(), two, "away: {away}");
+        drop(release);
+    }
+}
+
+/// An update restart reopens the windows that were open. A saved window whose
+/// folder is away was not one of them and stays saved.
+#[gpui::test]
+fn issue4346_an_update_restart_keeps_a_window_whose_folder_is_away(cx: &mut TestAppContext) {
+    let session = Issue4346::new(&[0, 1]);
+    let both = session.saved();
+    let away = Issue4346::move_away(&session.one);
+    session.start(cx);
+    let two = std::slice::from_ref(&session.two);
+    assert_eq!(issue4240_shown(cx), two, "control: one is away");
+    let restart = cx.update(|cx| harness::UpdateRestart::capture(cx));
+    session.quit(cx);
+    assert_eq!(session.saved(), both, "control: before the restart");
+    cx.update(|cx| {
+        harness::install_open(cx);
+        harness::install_open_windows(session.state.clone(), cx);
+        restart.restore(session.state.clone(), cx);
+    });
+    issue4240_settle(cx);
+    assert_eq!(issue4240_shown(cx), two, "only what was open");
+    cx.update(harness::record_open_windows);
+    cx.run_until_parked();
+    assert_eq!(session.saved(), both, "the first write after it");
+    session.quit(cx);
+    std::fs::rename(away, &session.one).unwrap();
+    session.start(cx);
+    assert_eq!(issue4240_shown(cx).len(), 2, "the next start");
+    session.quit(cx);
+    assert_eq!(session.saved(), both, "each once");
+}
+
+/// The front window's note goes away before it is checked, not the folder: the
+/// other window of the vault opens.
+#[gpui::test]
+fn issue4346_a_missing_note_does_not_hold_back_the_other_window(cx: &mut TestAppContext) {
+    let session = Issue4346::new(&[1]);
+    let two = &session.two;
+    std::fs::write(two.join("other.md"), "# Other\n").unwrap();
+    session.save(&[(two, "other.md", true), (two, "note.md", true)]);
+    let release = session.launch_held(cx);
+    while cx.windows().is_empty() {
+        if !cx.executor().tick() {
+            cx.dispatcher.advance_clock_to_next_timer();
+        }
+    }
+    std::fs::remove_file(two.join("note.md")).unwrap();
+    cx.run_until_parked();
+    release.try_send(()).unwrap();
+    cx.run_until_parked();
+    assert!(Issue4346::load_ended(cx), "control: the first load failed");
+    issue4240_settle(cx);
+    let _ = release.try_send(());
+    issue4240_settle(cx);
+    let readers = cx.update(|cx| harness::reader_snapshots(cx));
+    let shown: Vec<_> = readers.iter().map(|r| r.current_rel.as_str()).collect();
+    assert_eq!(shown, ["other.md"]);
+    session.quit(cx);
+    assert_eq!(session.saved_notes(), ["", "other.md"], "both stay saved");
 }
 
 /// The user pressed Retry before the failed check closes the window: it stays,

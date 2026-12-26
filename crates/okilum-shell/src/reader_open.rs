@@ -1780,7 +1780,8 @@ pub(crate) fn reader_of(root: &Path, cx: &App) -> Option<WeakEntity<super::Reade
         let state = reader.read(cx);
         (state.vault_root == root
             && !state.single_file
-            && cx.windows().contains(&state.reader_window))
+            && cx.windows().contains(&state.reader_window)
+            && !super::reader_startup::unopened::contains(state.reader_window, cx))
         .then(|| weak.clone())
     })
 }

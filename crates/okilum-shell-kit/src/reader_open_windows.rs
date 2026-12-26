@@ -57,10 +57,16 @@ impl Unrestored {
     /// time in one session, perhaps on other notes, so each replaces its entry.
     pub fn restoring(&mut self, windows: &[Recorded]) {
         let windows: Vec<_> = windows.iter().map(as_saved).collect();
+        // Equal ones first: another note must not take the entry of a later one.
+        let mut moved = Vec::new();
         for window in &windows {
-            let ((root, _), mode) = window;
-            let same = (self.0.iter().position(|kept| kept == window))
-                .or_else(|| (self.0.iter()).position(|((r, _), m)| r == root && m == mode));
+            match self.0.iter().position(|kept| kept == window) {
+                Some(index) => drop(self.0.remove(index)),
+                None => moved.push(window),
+            }
+        }
+        for ((root, _), mode) in moved {
+            let same = (self.0.iter()).position(|((r, _), m)| r == root && m == mode);
             same.map(|index| self.0.remove(index));
         }
         self.0.extend(windows);
@@ -240,6 +246,11 @@ mod tests {
         assert_eq!(kept[..], [one.clone(), two.clone(), folder.clone()]);
         kept.restoring(&[window(Some(""), false), two.clone(), folder.clone()]);
         assert_eq!(kept.len(), 3, "a window on another note is the same one");
+        let away = ((PathBuf::from("/b"), None), false);
+        let mut restart = Unrestored::from(vec![two.clone(), away.clone(), one.clone()]);
+        restart.restoring(&[window(Some("3.md"), false), two.clone()]);
+        let expected = [away, window(Some("3.md"), false), two.clone()];
+        assert_eq!(restart[..], expected, "only the moved one is replaced");
         kept.replace(&two, Some(window(None, false)));
         assert!(!kept.contains(&two));
         kept.replace(&two, Some(two.clone()));

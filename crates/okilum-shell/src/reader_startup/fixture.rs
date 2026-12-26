@@ -74,6 +74,25 @@ pub fn quit_open_windows(cx: &mut App) {
     crate::reader_open_windows::quit(cx);
 }
 
+/// The windows an update restart reopens, and the restart with them.
+pub struct UpdateRestart(Vec<crate::reader_update_restart::Window>);
+
+impl UpdateRestart {
+    pub fn capture(cx: &App) -> Self {
+        Self(crate::reader_update_restart::capture(cx))
+    }
+
+    pub fn restore(self, state: PathBuf, cx: &mut App) {
+        let opts = Opts {
+            restart_windows: self.0,
+            cache_base_override: Some(state.join("cache")),
+            session_directory: Some(state),
+            ..Default::default()
+        };
+        crate::reader_update_restart::restore(opts, cx).detach();
+    }
+}
+
 pub fn install_ui_state(state: &Path, cx: &mut App) {
     crate::reader_ui_state::install(state, cx);
 }

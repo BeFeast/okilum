@@ -8,7 +8,9 @@
 use gpui::{App, Global};
 use std::path::PathBuf;
 
-use okilum_shell_kit::reader_open_windows::{keep_recorded_windows, write_modes, Unrestored};
+use okilum_shell_kit::reader_open_windows::{
+    keep_recorded_windows, read_session_windows, write_modes, Unrestored,
+};
 pub(crate) use okilum_shell_kit::reader_open_windows::{
     load_session_windows, read_recorded_windows, Recorded, Unknown, Window,
 };
@@ -158,6 +160,18 @@ fn opened(window: gpui::AnyWindowHandle, recorded: Option<Recorded>, up: bool, c
 pub(crate) fn restoring(windows: &[Recorded], cx: &mut App) {
     if cx.has_global::<State>() {
         cx.global_mut::<State>().unrestored.restoring(windows);
+    }
+}
+
+/// An update restart opens its own windows, not the list. What else is saved is
+/// read here, before anything can write a list without it.
+pub(crate) fn keep_saved(cx: &mut App) {
+    let Some(state) = cx.try_global::<State>() else {
+        return;
+    };
+    match read_session_windows(&state.directory) {
+        Ok(saved) => restoring(&saved, cx),
+        Err(unknown) => hold(&unknown, cx),
     }
 }
 
