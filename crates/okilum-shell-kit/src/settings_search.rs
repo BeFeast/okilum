@@ -34,6 +34,7 @@ const ENTRIES: &[Entry] = &[
     entry(Section::Sidebar, "Show previews in Recent", "thumbnails switcher everywhere"),
     entry(Section::Editor, "Open notes in", "read edit mode default live preview source"),
     entry(Section::Editor, "Reading density", "line spacing paragraph compact"),
+    entry(Section::Editor, "Line numbers in Edit", "gutter source rows note"),
     entry(Section::Editor, "Archive closed scratch drafts", "untitled days"),
     entry(Section::Editor, "Close brackets and quotes", "auto pair"),
     entry(Section::Editor, "Close Markdown marks", "auto pair bold italic"),

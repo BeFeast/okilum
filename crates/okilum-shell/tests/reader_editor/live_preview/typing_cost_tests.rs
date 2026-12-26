@@ -102,7 +102,7 @@ impl Note<'_> {
     }
 }
 
-fn spread(samples: &mut [f64]) -> String {
+pub(super) fn spread(samples: &mut [f64]) -> String {
     samples.sort_by(f64::total_cmp);
     let at = |q: f64| samples[((samples.len() - 1) as f64 * q).round() as usize];
     format!("{:7.3} [{:.3}..{:.3}]", at(0.5), at(0.1), at(0.9))
@@ -150,7 +150,7 @@ fn typing_cost_profile() {
 const WARM_UP: usize = 10;
 
 /// A test app that shapes text with the platform's fonts.
-fn real_text_context() -> TestAppContext {
+pub(super) fn real_text_context() -> TestAppContext {
     TestAppContext::build_with_text_system(
         TestDispatcher::new(0),
         None,

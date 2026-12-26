@@ -323,6 +323,8 @@ struct Saved {
     note_open_mode: String,
     /// Soft wrap in code files (#998); off means horizontal scroll.
     code_soft_wrap: bool,
+    /// Line numbers beside notes in Edit (#4383); off by default.
+    note_line_numbers: bool,
     /// The «Open in» default code editor (#1400): the id of the editor last
     /// used to open a note. Empty, or an editor that is no longer installed,
     /// falls back to the first installed one.
@@ -426,6 +428,7 @@ impl Default for Saved {
             draft_archive_days: Some(DEFAULT_DRAFT_ARCHIVE_DAYS),
             note_open_mode: String::new(),
             code_soft_wrap: false,
+            note_line_numbers: false,
             open_in_editor: String::new(),
             focus_mode: false,
             typewriter_mode: false,
@@ -488,6 +491,7 @@ struct Store {
     draft_archive_days_changed: bool,
     note_open_mode_changed: bool,
     code_soft_wrap_changed: bool,
+    note_line_numbers_changed: bool,
     open_in_editor_changed: bool,
     writing_modes_changed: bool,
     vault_open_changed: bool,
@@ -657,6 +661,7 @@ pub fn install_prepared(prepared: Prepared, cx: &mut App) {
         draft_archive_days_changed: false,
         note_open_mode_changed: false,
         code_soft_wrap_changed: false,
+        note_line_numbers_changed: false,
         open_in_editor_changed: false,
         writing_modes_changed: false,
         vault_open_changed: false,
@@ -956,6 +961,7 @@ struct WriteJob {
     draft_archive_days_changed: bool,
     note_open_mode_changed: bool,
     code_soft_wrap_changed: bool,
+    note_line_numbers_changed: bool,
     open_in_editor_changed: bool,
     writing_modes_changed: bool,
     vault_open_changed: bool,
@@ -1124,6 +1130,9 @@ impl WriteJob {
         }
         if self.code_soft_wrap_changed {
             latest.code_soft_wrap = self.saved.code_soft_wrap;
+        }
+        if self.note_line_numbers_changed {
+            latest.note_line_numbers = self.saved.note_line_numbers;
         }
         if self.open_in_editor_changed {
             latest.open_in_editor = self.saved.open_in_editor.clone();
@@ -1308,6 +1317,7 @@ fn job(cx: &App) -> Option<WriteJob> {
             && !state.vault_open_changed
             && !state.settings_section_changed
             && !state.code_soft_wrap_changed
+            && !state.note_line_numbers_changed
             && !state.open_in_editor_changed
             && !state.writing_modes_changed
             && !state.auto_pair_changed
@@ -1362,6 +1372,7 @@ fn job(cx: &App) -> Option<WriteJob> {
         draft_archive_days_changed: state.draft_archive_days_changed,
         note_open_mode_changed: state.note_open_mode_changed,
         code_soft_wrap_changed: state.code_soft_wrap_changed,
+        note_line_numbers_changed: state.note_line_numbers_changed,
         open_in_editor_changed: state.open_in_editor_changed,
         writing_modes_changed: state.writing_modes_changed,
         vault_open_changed: state.vault_open_changed,
@@ -1861,6 +1872,24 @@ pub fn set_code_soft_wrap(value: bool, cx: &mut App) {
     let state = cx.global_mut::<Store>();
     state.saved.code_soft_wrap = value;
     state.code_soft_wrap_changed = true;
+    schedule(cx);
+    cx.refresh_windows();
+}
+
+/// Settings → Editor (#4383): line numbers beside notes in Edit; off by
+/// default. Code and text files always have theirs.
+pub fn note_line_numbers(cx: &App) -> bool {
+    cx.try_global::<Store>()
+        .is_some_and(|state| state.saved.note_line_numbers)
+}
+
+pub fn set_note_line_numbers(value: bool, cx: &mut App) {
+    if !installed(cx) || note_line_numbers(cx) == value {
+        return;
+    }
+    let state = cx.global_mut::<Store>();
+    state.saved.note_line_numbers = value;
+    state.note_line_numbers_changed = true;
     schedule(cx);
     cx.refresh_windows();
 }
@@ -2614,6 +2643,7 @@ fn mark_saved(generation: u64, cx: &mut App) {
         state.draft_archive_days_changed = false;
         state.note_open_mode_changed = false;
         state.code_soft_wrap_changed = false;
+        state.note_line_numbers_changed = false;
         state.open_in_editor_changed = false;
         state.writing_modes_changed = false;
         state.vault_open_changed = false;
@@ -3149,10 +3179,16 @@ mod tests {
             flush(cx);
             install(directory.path(), cx);
             assert!(!close_code_fences(cx));
+            assert!(!note_line_numbers(cx), "line numbers start off (#4383)");
+            set_note_line_numbers(true, cx);
+            flush(cx);
+            install(directory.path(), cx);
+            assert!(note_line_numbers(cx));
             set_auto_pair(false, true, cx);
             flush(cx);
             install(directory.path(), cx);
             assert_eq!(auto_pair(cx), (false, true));
+            assert!(note_line_numbers(cx), "another setting keeps this one");
             assert!(
                 !close_code_fences(cx),
                 "inline pairing cannot reset the fence preference"
@@ -3924,6 +3960,7 @@ mod tests {
                 draft_archive_days_changed: false,
                 note_open_mode_changed: false,
                 code_soft_wrap_changed: false,
+                note_line_numbers_changed: false,
                 open_in_editor_changed: false,
                 writing_modes_changed: false,
                 vault_open_changed: false,
@@ -4180,6 +4217,7 @@ mod tests {
                     draft_archive_days_changed: false,
                     note_open_mode_changed: false,
                     code_soft_wrap_changed: false,
+                    note_line_numbers_changed: false,
                     open_in_editor_changed: false,
                     writing_modes_changed: false,
                     vault_open_changed: false,

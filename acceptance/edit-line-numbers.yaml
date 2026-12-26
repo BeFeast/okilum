@@ -1,0 +1,150 @@
+# #4383: "Line numbers in Edit" numbers the lines of the file beside a note,
+# in Live Preview and in Source. Off by default. A wrapped line has one number,
+# a rendered table the number of its first line, and the numbers are right after
+# a scroll. The switch is found by the Settings search; the open editor follows.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+note: |
+  ---
+  title: Harbor ledger
+  ---
+  # Harbor ledger
+
+  This entry is long enough to wrap in the note column. The harbor keeps a different rhythm after sunset, and nobody in the village seems to mind the change. Mara reads the ledger once more before noon and compares it with the travel notes.
+
+  Seventh paragraph
+
+  - Outer item
+    - Inner item
+
+  | Place | State |
+  | --- | --- |
+  | Harbor | Quiet |
+  | Tower | Open |
+
+  נמל קטן על החוף
+
+  ## Second heading
+
+  Plain line alder
+
+  Plain line birch
+
+  Plain line cedar
+
+  Plain line dogwood
+
+  Plain line elder
+
+  Plain line fir
+
+  Plain line gorse
+
+  Plain line hazel
+
+  Plain line ivy
+
+  Plain line juniper
+
+  Plain line katsura
+
+  Plain line larch
+
+  Plain line maple
+
+  Plain line nutmeg
+
+  Plain line olive
+
+  Plain line pine
+
+  Plain line quince
+
+  Plain line rowan
+
+  Plain line sorrel
+
+  Plain line tamarisk
+
+  Plain line ulex
+
+  Plain line viburnum
+
+  Plain line willow
+
+  Plain line yarrow
+
+  Plain line zelkova
+
+region: [350, 90, 700, 640]
+ready_text: Seventh
+steps:
+  - id: live-off
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 1.5
+    text: Seventh paragraph
+    # The margin left of the text (it starts at x 361) is empty.
+    pixels: {region: [300, 100, 48, 620], expression: 'r<0.75 ? 1 : 0', min: 0, max: 0}
+  - id: open-settings
+    keys: [comma]
+    mods: [ctrl]
+    wait: 4
+    region: [300, 100, 170, 540]
+    text: Reading and editing
+  - id: focus-search
+    keys: [f]
+    mods: [ctrl]
+    wait: 1
+  - id: find-setting
+    type: line numbers
+    wait: 1.5
+    region: [515, 162, 400, 26]
+    text: Line numbers in Edit
+  - id: open-setting
+    keys: [Return]
+    wait: 1
+    region: [480, 370, 520, 40]
+    text: Line numbers in Edit
+  - id: switch-on
+    click: [1034, 409]
+    wait: 0.5
+    state_json:
+      reader-ui.json:
+        note_line_numbers: true
+  - id: live-on
+    keys: [Escape]
+    wait: 1
+    text: Seventh paragraph
+    pixels: {region: [300, 100, 48, 620], expression: 'r<0.75 ? 1 : 0', min: 200, max: 6000}
+  - id: live-wrapped-rows
+    # Line 6 has three rows: the second and the third have no number.
+    text: Seventh paragraph
+    pixels: {region: [300, 264, 48, 44], expression: 'r<0.75 ? 1 : 0', min: 0, max: 0}
+  - id: live-table-rows
+    # A rendered table has the number of its first line only.
+    text: Seventh paragraph
+    pixels: {region: [300, 484, 48, 60], expression: 'r<0.75 ? 1 : 0', min: 0, max: 0}
+  - id: live-scrolled
+    scroll: [680, 500, 600]
+    wait: 0.6
+    text: Plain line maple
+    pixels: {region: [300, 100, 48, 620], expression: 'r<0.75 ? 1 : 0', min: 200, max: 6000}
+  - id: source-on
+    # The Source button of the header.
+    click: [934, 70]
+    wait: 1.5
+    text: Plain line
+    pixels: {region: [300, 100, 48, 620], expression: 'r<0.75 ? 1 : 0', min: 200, max: 6000}
+  - id: source-top
+    scroll: [680, 500, -3000]
+    wait: 0.8
+    text: Seventh paragraph
+    pixels: {region: [300, 100, 48, 620], expression: 'r<0.75 ? 1 : 0', min: 200, max: 6000}
+  - id: source-table-lines
+    # Beside the table, where Live Preview has no numbers.
+    text: Seventh paragraph
+    pixels: {region: [300, 484, 48, 60], expression: 'r<0.75 ? 1 : 0', min: 40, max: 2000}

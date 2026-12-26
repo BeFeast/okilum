@@ -71,6 +71,8 @@ pub(crate) use block_entry::OpenRenderedBlock;
 pub(crate) use external_edit::{OpenBlockExternally, StopBlockExternally};
 use gpui_component::input::clipboard::{ClipboardPasteEvent, ClipboardReadError, PasteMode};
 use gpui_component::input::{Editor, EditorState, WrappingIndent};
+use gpui_component::RopeExt as _;
+use okilum_shell_editor::line_numbers;
 use okilum_shell_editor::projection::{
     ActiveSource, MarkerClick, MarkerKind, ProjectionProvider, SourceClick, SourceMutation,
     SourceProjection, SourceSnapshot, SourceStamp,
@@ -3479,7 +3481,6 @@ impl Reader {
                     }
                     // Place the source selection without changing keyboard
                     // focus (including an IME in a later sidebar action).
-                    use gpui_component::input::RopeExt as _;
                     let offset =
                         input
                             .text()
@@ -3536,13 +3537,43 @@ impl Reader {
             .map(|editing| editing.scroll_offset(cx))
     }
 
+    /// The margins of the note text in Edit, and its line numbers while
+    /// Settings → Line numbers in Edit is on (#4383). Files with a code
+    /// language have the kit's own gutter.
+    fn edit_margins(
+        &self,
+        text_font: SharedString,
+        text_size: Pixels,
+        window: &Window,
+        cx: &App,
+    ) -> ((Pixels, Pixels), Option<line_numbers::LineNumbers>) {
+        let (left, right) = self.note_text_margins(window, cx);
+        let editing = self.pane.editing.as_ref().unwrap();
+        let own_gutter = !editing.markdown && self.selected_code_language(cx).is_some();
+        if own_gutter || !reader_ui_state::note_line_numbers(cx) {
+            return ((left, right), None);
+        }
+        let palette = brand::palette(cx);
+        let numbers = line_numbers::LineNumbers {
+            font: reader_fonts::code(cx),
+            size: px(11. * reader_ui_state::font_size(cx) / BODY_FONT_SIZE),
+            color: palette.text_muted,
+            active_color: palette.text,
+            text_font,
+            text_size,
+        };
+        let needed = numbers.margin(editing.input.read(cx).text().lines_len(), window);
+        ((left.max(needed), right), Some(numbers))
+    }
+
     #[inline(never)]
     fn render_source_input(&self, window: &Window, cx: &mut App) -> AnyElement {
         let editing = self.pane.editing.as_ref().unwrap();
         if editing.live_preview.enabled && editing.markdown {
-            let margins = self.note_text_margins(window, cx);
-            let font = Some(reader_fonts::note(cx));
+            let text_font = reader_fonts::note(cx);
             let font_size = px(reader_ui_state::font_size(cx));
+            let (margins, numbers) = self.edit_margins(text_font.clone(), font_size, window, cx);
+            let font = Some(text_font);
             let palette = brand::palette(cx);
             let marker_color = palette.text_muted;
             let selection_color = cx.theme().selection;
@@ -3579,17 +3610,22 @@ impl Reader {
                     selection_color,
                     caret_color,
                 );
+                host.set_line_numbers(numbers);
                 host.set_inline_code_style(Some(inline_code));
                 host.set_context_menu(Some(context_menu));
             });
             return host.into_any_element();
         }
+        let (font, font_size) = if editing.live_preview.enabled {
+            (reader_fonts::note(cx), reader_ui_state::font_size(cx))
+        } else {
+            let size = 13. * reader_ui_state::font_size(cx) / BODY_FONT_SIZE;
+            (reader_fonts::code(cx), size)
+        };
+        let ((left, right), numbers) = self.edit_margins(font.clone(), px(font_size), window, cx);
         let editor = Editor::new(&editing.input)
             .appearance(false)
-            .map(|editor| {
-                let (left, right) = self.note_text_margins(window, cx);
-                editor.text_margins(left, right)
-            })
+            .text_margins(left, right)
             .context_menu({
                 let facts = editing.menu_facts.clone();
                 let markdown = editing.markdown;
@@ -3607,18 +3643,24 @@ impl Reader {
                     }
                 }
             })
-            .font_family(if editing.live_preview.enabled {
-                reader_fonts::note(cx)
-            } else {
-                reader_fonts::code(cx)
-            })
-            .text_size(px(if editing.live_preview.enabled {
-                reader_ui_state::font_size(cx)
-            } else {
-                13. * reader_ui_state::font_size(cx) / BODY_FONT_SIZE
-            }))
+            .font_family(font)
+            .text_size(px(font_size))
             .size_full()
             .into_any_element();
+        let editor = match numbers {
+            Some(numbers) => div()
+                .debug_selector(|| "source-line-numbers".into())
+                .relative()
+                .size_full()
+                .child(editor)
+                .child(line_numbers::source_overlay(
+                    numbers,
+                    editing.input.clone(),
+                    left,
+                ))
+                .into_any_element(),
+            None => editor,
+        };
         if editing.markdown {
             okilum_shell_editor::live_preview_host::LivePreviewHost::source_click_capture(
                 &editing.live_host,
