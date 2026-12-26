@@ -18,6 +18,7 @@ tool succeeded and printed nothing, and a script in UNFINISHED is checked after 
 where it stops only by the names in its text.
 """
 import ast
+from collections import Counter
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
 import functools
@@ -896,6 +897,16 @@ class WorkflowTestFilters(unittest.TestCase):
     def test_no_list_of_calls_ran_dry(self):
         self.assertEqual({name: len(self.reading.counts.get(name, ())) for name, least in LEAST.items()
                           if len(self.reading.counts.get(name, ())) < least}, {})
+
+    def test_the_appimage_groups_run_every_test_once(self):
+        def names(args):
+            _, selection = select(tuple(args), self.reading.spaces['.'], 'linux')
+            return Counter((target, name) for _, target, found in selection for name in found or ())
+        text = (ROOT / 'scripts/ci/linux-rust-tests.sh').read_text(encoding='utf-8')
+        groups = re.findall(r'^suite appimage\S* \d+ cargo (.*)', text, re.M)
+        every = names(['test', '-p', 'okilum-appimage', '--all-features'])
+        self.assertGreater(len(every), 150)
+        self.assertEqual(sum((names(shlex.split(group)) for group in groups), Counter()), every)
 
     def test_every_script_with_a_cargo_test_is_read(self):
         self.assertEqual(unread(ROOT, self.reading.scripts | BY_HAND | set(EXCEPTIONS)), [])
