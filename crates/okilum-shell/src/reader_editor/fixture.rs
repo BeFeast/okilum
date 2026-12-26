@@ -12,6 +12,7 @@ use gpui::{Subscription, TestAppContext, VisualTestContext};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+pub use super::ime_guard::{allows as ime_policy, Trigger as ImeTrigger, IME_SETTLE};
 pub use crate::reader_image_actions::metadata::fixture as image_hover;
 use crate::reader_image_actions::{ImageCommand, Target, TargetExt};
 pub use crate::reader_open_drafts::{rendered_open_drafts, RenderedOpenDraftRow};
@@ -132,14 +133,14 @@ pub struct EditorReader {
 
 /// Read access inside `EditorReader::read_with`.
 pub struct EditorRef<'a> {
-    reader: &'a Reader,
+    pub(crate) reader: &'a Reader,
     cx: &'a App,
 }
 
 /// Mutable access inside `EditorReader::update_in` and `update`.
 pub struct EditorMut<'a, 'b> {
-    reader: &'a mut Reader,
-    cx: &'a mut Context<'b, Reader>,
+    pub(crate) reader: &'a mut Reader,
+    pub(crate) cx: &'a mut Context<'b, Reader>,
 }
 
 impl EditorReader {
@@ -619,6 +620,9 @@ impl EditorReader {
 }
 
 impl EditorRef<'_> {
+    pub fn ime_allows(&self, trigger: ImeTrigger) -> bool {
+        self.reader.ime_allows(trigger, self.cx)
+    }
     pub fn capture_image(&self, url: Option<&str>) -> Target {
         Target::captured(self.reader, url)
     }

@@ -311,9 +311,6 @@ impl<'a> ReaderView<'a> {
     pub fn vault_arc(&self) -> &'a Arc<okilum_core::Vault> {
         &self.reader.vault
     }
-    pub fn backlink_title(&self, path: &str) -> Option<&'a str> {
-        self.reader.backlink_titles.get(path).map(String::as_str)
-    }
     pub fn source_stamp(&self) -> okilum_shell_editor::projection::SourceStamp {
         self.reader
             .pane
