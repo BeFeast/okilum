@@ -1,0 +1,52 @@
+# #4408: in Source every character of a Hebrew row is in its own place. The code
+# font draws "**" and "//" as one wide glyph for left-to-right text; in a Hebrew
+# row it covered the letter beside it and left its own place empty.
+# The OCR reads English only, so the marks are checked by their pixels: each
+# region is the place that was empty.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+note: |
+  Harbor ledger
+
+  נמל קטן על החוף ומגדלור גבוה ש **מאיר את הים בלילה לכל הספינות החוזרות הביתה א** נמל קטן על החוף ומגדלור גבוה שמאיר את הי [לור גבוה שמאיר את הים בלילה לכל הספינות ](https://example.com) סוף
+
+  נמל *על החוף* ו`code == one` **bold** קטן **גבוה** סוף
+
+  A **tall** lighthouse at https://example.com
+
+  Last words
+
+region: [290, 90, 780, 640]
+ready_text: Harbor ledger
+steps:
+  - id: live
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 4
+    text: Last words
+  - id: source
+    # The Source button of the header.
+    click: [934, 70]
+    wait: 1.5
+    text: [ledger, Last words]
+  - id: bold-end
+    # The last star of the bold words in the first row.
+    text: Last words
+    pixels: {region: [427, 146, 8, 14], expression: 'r<0.75 ? 1 : 0', min: 8, max: 60}
+  - id: link-slashes
+    # The end of the row where the link breaks, after "https:".
+    text: Last words
+    pixels: {region: [418, 166, 16, 14], expression: 'r<0.75 ? 1 : 0', min: 15, max: 120}
+  - id: link-scheme
+    region: [440, 162, 48, 22]
+    text: https
+  - id: mixed-bold-end
+    text: Last words
+    pixels: {region: [644, 226, 8, 14], expression: 'r<0.75 ? 1 : 0', min: 8, max: 60}
+  - id: mixed-latin-bold-end
+    # After the Latin "bold", before the code.
+    text: Last words
+    pixels: {region: [737, 226, 8, 14], expression: 'r<0.75 ? 1 : 0', min: 8, max: 60}

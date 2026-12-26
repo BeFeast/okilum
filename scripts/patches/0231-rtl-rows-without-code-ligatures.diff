@@ -1,0 +1,124 @@
+diff --git a/crates/base/src/font_presentation.rs b/crates/base/src/font_presentation.rs
+index 0621806b..6910c602 100644
+--- a/crates/base/src/font_presentation.rs
++++ b/crates/base/src/font_presentation.rs
+@@ -113,6 +113,34 @@ pub(crate) fn font_runs<'a>(text: &str, runs: &'a [TextRun]) -> Cow<'a, [TextRun
+     Cow::Owned(result)
+ }
+ 
++/// Runs for a row of an editor: emoji presentation, and no code ligatures in a
++/// row with right-to-left letters.
++///
++/// A code font draws `**` or `//` as one wide glyph that starts in the cell of
++/// one character and reaches over the empty glyph of the next. It is made for
++/// left to right: in a right-to-left run the empty glyph is on the other side,
++/// so the wide one covers the letter before the pair.
++///
++/// The whole row changes, not only the marks: cosmic-text shapes a word with the
++/// features at its start, and its words can hold spaces, as in `a !=`. A row
++/// without two marks side by side keeps `calt`, which an Arabic font may need.
++pub(crate) fn row_font_runs<'a>(text: &str, runs: &'a [TextRun]) -> Cow<'a, [TextRun]> {
++    let marks = |pair: &[u8]| pair.iter().all(u8::is_ascii_punctuation);
++    if !crate::input::bidi_geometry::has_rtl_script(text)
++        || !text.as_bytes().windows(2).any(marks)
++    {
++        return font_runs(text, runs);
++    }
++    let mut runs = runs.to_vec();
++    for run in &mut runs {
++        let mut features = run.font.features.tag_value_list().to_vec();
++        features.retain(|(tag, _)| tag != "calt");
++        features.push(("calt".into(), 0));
++        run.font.features = FontFeatures(features.into());
++    }
++    Cow::Owned(font_runs(text, &runs).into_owned())
++}
++
+ /// Measure each emoji as the same shaped cluster that will be painted. Feed it
+ /// to GPUI's upstream wrapper as one atomic element, preserving UTF-8 lengths.
+ pub(crate) fn line_fragments<'a>(
+@@ -183,4 +211,46 @@ mod tests {
+         assert_eq!(actual[2].color, second.color);
+         assert_eq!(actual.iter().map(|r| r.len).sum::<usize>(), text.len());
+     }
++
++    #[test]
++    fn only_rows_with_right_to_left_letters_lose_code_ligatures() {
++        for (text, off) in [
++            ("אב **גד** הו", true),
++            ("אב [גד](https://example.com) הו", true),
++            ("مرحبا -> a", true),
++            ("אב, גד. `קוד` *הו*", false),
++            ("", false),
++            ("a **b** https://c", false),
++            ("привет **мир** -> ок", false),
++            ("é != ü", false),
++        ] {
++            let runs = [TextStyle::default().to_run(text.len())];
++            let actual = row_font_runs(text, &runs);
++            assert_eq!(matches!(actual, Cow::Owned(_)), off, "{text}");
++            let calt = actual[0].font.features.is_calt_enabled();
++            assert_eq!(calt, off.then_some(false), "{text}");
++        }
++    }
++
++    #[test]
++    fn rows_without_code_ligatures_keep_the_other_font_choices() {
++        let text = "אב **👍🏽**";
++        let mut first = TextStyle::default().to_run("אב ".len());
++        first.font.features = FontFeatures(vec![("calt".into(), 1), ("zero".into(), 1)].into());
++        let mut second = first.clone();
++        second.len = text.len() - first.len;
++        second.font.weight = FontWeight::BOLD;
++        let actual = row_font_runs(text, &[first, second]).into_owned();
++        let lengths: Vec<_> = actual.iter().map(|run| run.len).collect();
++        assert_eq!(lengths, ["אב ".len(), 2, "👍🏽".len(), 2]);
++        assert_eq!(actual[0].font.weight, FontWeight::NORMAL);
++        assert_eq!(actual[1].font.weight, FontWeight::BOLD);
++        assert_eq!(actual[2].font.family.as_ref(), family());
++        for run in [&actual[0], &actual[1], &actual[3]] {
++            assert_eq!(
++                run.font.features.tag_value_list(),
++                [("zero".to_owned(), 1), ("calt".to_owned(), 0)]
++            );
++        }
++    }
+ }
+diff --git a/crates/base/src/input/base/element.rs b/crates/base/src/input/base/element.rs
+index ab843b92..93a903b5 100644
+--- a/crates/base/src/input/base/element.rs
++++ b/crates/base/src/input/base/element.rs
+@@ -61,9 +61,9 @@ fn source_row_text(text: &str, range: &Range<usize>, whole_unwrapped: bool) -> S
+ 
+ const UNNECESSARY_DIAGNOSTIC_FADE_OUT: f32 = 0.5;
+ 
+-/// Apply Unicode emoji font presentation before shaping an editor row.
++/// Choose the fonts of an editor row before shaping it.
+ fn shape_input_runs<'a>(text: &str, runs: &'a [TextRun]) -> std::borrow::Cow<'a, [TextRun]> {
+-    crate::font_presentation::font_runs(text, runs)
++    crate::font_presentation::row_font_runs(text, runs)
+ }
+ 
+ fn diagnostic_highlight_style(
+diff --git a/crates/base/src/input/editor/display_map/text_wrapper.rs b/crates/base/src/input/editor/display_map/text_wrapper.rs
+index 3e2d549d..0555957e 100644
+--- a/crates/base/src/input/editor/display_map/text_wrapper.rs
++++ b/crates/base/src/input/editor/display_map/text_wrapper.rs
+@@ -983,7 +983,7 @@ impl TextWrapper {
+                 underline: None,
+                 strikethrough: None,
+             }];
+-            let runs = crate::font_presentation::font_runs(text, &base);
++            let runs = crate::font_presentation::row_font_runs(text, &base);
+             text_system.layout_line(text, font_size, &runs, None)
+         };
+         let shaped = |text: &str| expanded_width(&layout(text), text, tab_stop);
+@@ -1014,7 +1014,7 @@ impl TextWrapper {
+                 offset = to;
+             }
+             run(text.len() - offset, font.clone());
+-            let runs = crate::font_presentation::font_runs(text, &runs);
++            let runs = crate::font_presentation::row_font_runs(text, &runs);
+             let layout = text_system.layout_line(text, font_size, &runs, None);
+             expanded_width(&layout, text, tab_stop)
+         };
