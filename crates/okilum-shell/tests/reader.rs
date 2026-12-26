@@ -209,6 +209,7 @@ mod reader_editor {
         mod key_tests;
     }
     mod live_preview {
+        mod code_indent_tests;
         mod gutter_tests;
         mod heading_jump_tests;
         #[cfg(target_os = "linux")]
@@ -224,6 +225,7 @@ mod reader_editor {
         mod line_number_tests;
         mod panel_click_tests;
         mod scroll_frame_tests;
+        mod style_overlap_tests;
         mod tests;
         mod typing_cost_tests;
         mod undo_replace_tests;

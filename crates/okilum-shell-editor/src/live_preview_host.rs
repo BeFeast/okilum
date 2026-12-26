@@ -97,12 +97,13 @@ struct ProjectedLeaf {
     /// The hanging prefix of this line (list marker, quote bars), laid out
     /// in its own column left of this leaf's text.
     prefix: Option<Box<ProjectedLeaf>>,
-    /// A prefix leaf's text, measured for its column width.
+    /// The text of a prefix leaf all in the note's font, for the least width
+    /// of its column. One with code is only as wide as it is drawn.
     column_text: Option<String>,
 }
 
-/// The unwrapped width of a hanging prefix in the host's font, with a pixel
-/// to spare so the prefix never wraps inside its own column.
+/// The unwrapped width of a hanging prefix in the note's font, with a pixel
+/// to spare.
 fn column_width(
     text: &str,
     family: Option<&SharedString>,

@@ -7,7 +7,7 @@
 //! of what all rows share ([`RowEnv`]), so an unchanged line keeps it when
 //! the lines above it move.
 use super::*;
-use gpui::{size, AvailableSpace, Style};
+use gpui::{prelude::FluentBuilder as _, size, AvailableSpace, Style};
 use gpui_base::text::{LetterGradient, TextViewStyle};
 use std::cell::OnceCell;
 use std::hash::{Hash as _, Hasher as _};
@@ -338,57 +338,54 @@ impl DisplayLines {
 
         let mut paragraph = Paragraph::default();
         let mut markers = Vec::new();
-        let mut pos = 0usize;
+        let mut marked = Vec::new();
         for style in self.style_hits.on(ix).map(|at| &styles[at]) {
-            let s_start = style.range.start.0.max(line_start);
-            let s_end = style.range.end.0.min(line_end);
-            if s_start >= s_end {
+            let range = style.range.start.0..style.range.end.0;
+            let Some(rel) = clip_to_line(&range, line_start, line_end) else {
                 continue;
+            };
+            let mut mark = TextMark::default();
+            if style.bold {
+                mark = mark.bold();
             }
-            let rel_start = s_start - line_start;
-            let rel_end = s_end - line_start;
-            if rel_start > pos {
-                paragraph.push(InlineNode::new(line[pos..rel_start].to_owned()));
+            if style.italic {
+                mark = mark.italic();
             }
-            if rel_end > rel_start {
-                let run = line[rel_start..rel_end].to_owned();
-                let run_len = run.len();
-                let mut mark = TextMark::default();
-                if style.bold {
-                    mark = mark.bold();
-                }
-                if style.italic {
-                    mark = mark.italic();
-                }
-                if style.strikethrough {
-                    mark = mark.strikethrough();
-                }
-                if style.font_family.is_some() {
-                    mark = mark.code();
-                }
-                match style.color {
-                    Some(color) if color == gpui_base::text::gradient_run_color() => {
-                        push_gradient_letters(
-                            &mut markers,
-                            &run,
-                            rel_start,
-                            line_start,
-                            bold_gradient,
-                            &letters(),
-                            self.background_color,
-                        );
-                    }
-                    Some(color) => {
-                        markers.push((
-                            rel_start..rel_end,
-                            opaque_over(self.background_color, color),
-                        ));
-                    }
-                    None => {}
-                }
-                paragraph.push(InlineNode::new(run).marks(vec![(0..run_len, mark)]));
-                pos = rel_end;
+            if style.strikethrough {
+                mark = mark.strikethrough();
             }
+            if style.font_family.is_some() {
+                mark = mark.code();
+            }
+            match style.color {
+                Some(color) if color == gpui_base::text::gradient_run_color() => {
+                    push_gradient_letters(
+                        &mut markers,
+                        &line[rel.clone()],
+                        rel.start,
+                        line_start,
+                        bold_gradient,
+                        &letters(),
+                        self.background_color,
+                    );
+                }
+                Some(color) => {
+                    markers.push((rel.clone(), opaque_over(self.background_color, color)));
+                }
+                None => {}
+            }
+            marked.push((rel, mark));
+        }
+        let mut pos = 0usize;
+        let has_code = marked.iter().any(|(_, mark)| mark.code);
+        for (range, mark) in disjoint_marks(marked) {
+            if range.start > pos {
+                paragraph.push(InlineNode::new(line[pos..range.start].to_owned()));
+            }
+            pos = range.end;
+            let run = line[range].to_owned();
+            let run_len = run.len();
+            paragraph.push(InlineNode::new(run).marks(vec![(0..run_len, mark)]));
         }
         if pos < line.len() {
             paragraph.push(InlineNode::new(line[pos..].to_owned()));
@@ -478,9 +475,62 @@ impl DisplayLines {
             spelling_ranges: line_spelling,
             heading_rule,
             prefix,
-            column_text: (key & PREFIX_LEAF != 0).then(|| line.to_owned()),
+            column_text: (key & PREFIX_LEAF != 0 && !has_code).then(|| line.to_owned()),
         }
     }
+}
+
+/// The marks of a line in text order, no byte in two of them: a leaf draws the
+/// text of each. Providers list styles in any order and over each other, as
+/// syntax colours over the code font (#4419); where they meet, all their marks
+/// apply. Marks that do not meet are returned as they are.
+fn disjoint_marks(marks: Vec<(Range<usize>, TextMark)>) -> Vec<(Range<usize>, TextMark)> {
+    if marks.windows(2).all(|two| two[0].0.end <= two[1].0.start) {
+        return marks;
+    }
+    let mut edges = Vec::with_capacity(marks.len() * 2);
+    for (index, (range, _)) in marks.iter().enumerate() {
+        edges.extend([(range.start, index, true), (range.end, index, false)]);
+    }
+    edges.sort_unstable();
+    // How many of the marks open at `pos` are bold, italic, struck and code.
+    let mut counts = [0usize; 4];
+    let mut open = 0usize;
+    let mut pos = 0usize;
+    let mut out: Vec<(Range<usize>, TextMark)> = Vec::new();
+    for (at, index, starts) in edges {
+        if open > 0 && pos < at {
+            let [bold, italic, strikethrough, code] = counts.map(|count| count > 0);
+            let mark = TextMark {
+                bold,
+                italic,
+                strikethrough,
+                code,
+                ..TextMark::default()
+            };
+            match out.last_mut() {
+                // A colour alone does not cut the text.
+                Some((last, same)) if last.end == pos && *same == mark => last.end = at,
+                _ => out.push((pos..at, mark)),
+            }
+        }
+        pos = at;
+        let mark = &marks[index].1;
+        let flags = [mark.bold, mark.italic, mark.strikethrough, mark.code];
+        for (count, on) in counts.iter_mut().zip(flags) {
+            if starts {
+                *count += usize::from(on);
+            } else {
+                *count -= usize::from(on);
+            }
+        }
+        if starts {
+            open += 1;
+        } else {
+            open -= 1;
+        }
+    }
+    out
 }
 
 type ProjectedRanges = (
@@ -878,16 +928,18 @@ impl Flow {
                 rcx = rcx.with_foreground_ranges(leaf.key, leaf.markers.clone());
             }
         }
-        // The prefix keeps its natural width up to half the text width;
-        // deeper nesting hangs left of the text column, as the native
-        // editor did (#1641).
-        let natural = leaf.prefix.as_deref().map(|prefix| {
-            column_width(
-                prefix.column_text.as_deref().unwrap_or_default(),
+        // The prefix is as wide as it is drawn: its column is laid out from
+        // the prefix itself, in its fonts and with the box of its code
+        // (#4422). A prefix in the note's font also gets the pixel to spare
+        // it always had.
+        let least = leaf.prefix.as_deref().and_then(|prefix| {
+            let text = prefix.column_text.as_deref()?;
+            Some(column_width(
+                text,
                 self.font_family.as_ref(),
                 scaled_size,
                 window,
-            )
+            ))
         });
         let mut render_leaf = |leaf: &ProjectedLeaf| {
             let single = [&leaf.block];
@@ -895,24 +947,33 @@ impl Flow {
             leaf.block
                 .render_with_id(ElementId::Integer(leaf.key), pos, &rcx, window, cx)
         };
-        let rendered = match (leaf.prefix.as_deref(), natural) {
-            (Some(prefix), Some(natural)) => {
-                let column = natural.min(self.text_width / 2.);
+        let rendered = match leaf.prefix.as_deref() {
+            Some(prefix) => {
                 let prefix_el = render_leaf(prefix);
                 let body_el = render_leaf(&leaf);
+                // Up to half the text width; deeper nesting hangs left of
+                // the text column, as the native editor did (#1641).
                 div()
                     .flex()
                     .w_full()
                     .child(
                         div()
+                            .flex()
                             .flex_none()
-                            .w(column)
-                            .child(div().w(natural).ml(column - natural).child(prefix_el)),
+                            .justify_end()
+                            .max_w(self.text_width / 2.)
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .whitespace_nowrap()
+                                    .when_some(least, |column, least| column.min_w(least))
+                                    .child(prefix_el),
+                            ),
                     )
                     .child(div().flex_1().min_w_0().child(body_el))
                     .into_any_element()
             }
-            _ => render_leaf(&leaf),
+            None => render_leaf(&leaf),
         };
         let mut row = div()
             .w_full()
