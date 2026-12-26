@@ -1,0 +1,686 @@
+//! #4413: in Read, a drag selects the text under the pointer in right-to-left
+//! paragraphs too. Shaped with the platform's fonts: the test shaper has no
+//! visual order. Where a letter is comes from shaping the text here, not from
+//! the geometry the selection itself reads.
+use super::typing_cost_tests::real_text_context;
+use ::core::prelude::v1::test;
+use gpui::*;
+use okilum_shell::reader_editor_live_preview_fixture as harness;
+use okilum_shell::reader_read_menu_fixture::{ReadMenuReader, BODY_FONT_SIZE};
+use std::ops::Range;
+use unicode_bidi::BidiInfo;
+
+/// "a small harbor on the coast", "and a tall lighthouse" and "that lights the
+/// sea at night" in Hebrew.
+const HARBOR: &str =
+    "\u{5e0}\u{5de}\u{5dc} \u{5e7}\u{5d8}\u{5df} \u{5e2}\u{5dc} \u{5d4}\u{5d7}\u{5d5}\u{5e3}";
+const TOWER: &str =
+    "\u{5d5}\u{5de}\u{5d2}\u{5d3}\u{5dc}\u{5d5}\u{5e8} \u{5d2}\u{5d1}\u{5d5}\u{5d4}";
+const SEA: &str = "\u{5e9}\u{5de}\u{5d0}\u{5d9}\u{5e8} \u{5d0}\u{5ea} \u{5d4}\u{5d9}\u{5dd}";
+const LINK: &str = "okilum-link-target";
+/// The height of a row of body text.
+const ROW: Pixels = px(28.);
+
+struct Page<'a> {
+    reader: ReadMenuReader,
+    visual: &'a mut VisualTestContext,
+    /// Each paragraph as it reads, without its markup.
+    shown: Vec<String>,
+    bold: Vec<Range<usize>>,
+    /// Where code starts in each paragraph. It has its own font and margins, so
+    /// the letters from there on are not where `letters` puts them.
+    code: Vec<usize>,
+    failures: Vec<String>,
+    _files: tempfile::TempDir,
+}
+
+/// A letter and the box it takes up in its row.
+#[derive(Clone, Debug)]
+struct Letter {
+    /// Its bytes in the paragraph.
+    at: Range<usize>,
+    cell: Bounds<Pixels>,
+    row: usize,
+    rtl: bool,
+}
+
+/// A place in the note: a paragraph and bytes of its shown text.
+type Place = (usize, Range<usize>);
+
+fn logical(bounds: Bounds<ScaledPixels>, scale: f32) -> Bounds<Pixels> {
+    bounds.map(|value| px(value.0 / scale))
+}
+
+fn words(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+impl Page<'_> {
+    fn draw(&mut self) {
+        for _ in 0..2 {
+            self.visual.run_until_parked();
+            self.visual.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+        }
+    }
+
+    /// The first and last lines of the note are around the paragraphs.
+    fn paragraph(&mut self, block: usize) -> Bounds<Pixels> {
+        let reader = self.reader.clone();
+        self.visual
+            .update(|_, cx| reader.content_item_bounds(block + 1, cx))
+            .unwrap_or_else(|| panic!("paragraph {block} is drawn"))
+    }
+
+    /// The letters of a paragraph in text order. The text is shaped here, row
+    /// by row, and placed in the note's column the way its direction reads.
+    fn letters(&mut self, block: usize) -> Vec<Letter> {
+        let area = self.paragraph(block);
+        let (text, bold) = (self.shown[block].clone(), self.bold[block].clone());
+        let base = BidiInfo::new(&text, None).paragraphs[0].level;
+        self.visual.update(|window, cx| {
+            let size = px(BODY_FONT_SIZE);
+            let mut font = font(okilum_shell_text::reader_fonts::note(cx));
+            font.fallbacks = window.text_style().font_fallbacks;
+            let run = |len: usize, weight| TextRun {
+                len,
+                font: Font {
+                    weight,
+                    ..font.clone()
+                },
+                color: black(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let runs = |range: Range<usize>| -> Vec<_> {
+                let inside = |at: usize| at.clamp(range.start, range.end) - range.start;
+                let (from, to) = (inside(bold.start), inside(bold.end));
+                [
+                    run(from, FontWeight::NORMAL),
+                    run(to - from, FontWeight::BOLD),
+                    run(range.len() - to, FontWeight::NORMAL),
+                ]
+                .into_iter()
+                .filter(|run| run.len > 0)
+                .collect()
+            };
+            let system = window.text_system();
+            let shape = |range: Range<usize>| {
+                let line = text[range.clone()].to_owned();
+                system.shape_line(line.into(), size, &runs(range), None)
+            };
+            let mut rows = Vec::new();
+            let mut start = 0;
+            if BidiInfo::new(&text, None).has_rtl() {
+                // As many whole words on a row as fit.
+                let words = text.match_indices(' ').map(|(at, _)| at);
+                let ends: Vec<_> = words.chain([text.len()]).collect();
+                while start < text.len() {
+                    let fits = |end: &usize| {
+                        *end <= start || shape(start..*end).width() <= area.size.width
+                    };
+                    let end = ends.iter().copied().take_while(fits).last();
+                    let end = end.filter(|end| *end > start).expect("a word fits");
+                    rows.push(start..end);
+                    start = end + 1;
+                }
+            } else {
+                // GPUI breaks the rows of other text.
+                let all = runs(0..text.len());
+                let lines = system
+                    .shape_text(text.clone().into(), size, &all, Some(area.size.width), None)
+                    .unwrap();
+                for wrap in lines[0].wrap_boundaries() {
+                    let glyph = &lines[0].runs()[wrap.run_ix].glyphs[wrap.glyph_ix];
+                    rows.push(start..start + text[start..glyph.index].trim_end().len());
+                    start = glyph.index;
+                }
+                rows.push(start..text.len());
+            }
+            let mut letters = Vec::new();
+            for (row, range) in rows.into_iter().enumerate() {
+                let line = shape(range.clone());
+                let left = if base.is_rtl() {
+                    area.right() - line.width()
+                } else {
+                    area.left()
+                };
+                let bidi = BidiInfo::new(&text[range.clone()], Some(base));
+                let mut glyphs: Vec<_> = line
+                    .runs
+                    .iter()
+                    .flat_map(|run| &run.glyphs)
+                    .map(|glyph| (glyph.position.x, glyph.index))
+                    .collect();
+                glyphs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+                for (ix, (x, at)) in glyphs.iter().enumerate() {
+                    let letter = text[range.start + at..].chars().next().unwrap();
+                    if letter.is_whitespace() {
+                        continue;
+                    }
+                    let end = glyphs.get(ix + 1).map_or(line.width(), |next| next.0);
+                    let at = range.start + at;
+                    letters.push(Letter {
+                        at: at..at + letter.len_utf8(),
+                        cell: Bounds::from_corners(
+                            point(left + *x, area.top() + ROW * row as f32),
+                            point(left + end, area.top() + ROW * (row + 1) as f32),
+                        ),
+                        row,
+                        rtl: bidi.levels[at - range.start].is_rtl(),
+                    });
+                }
+            }
+            letters.sort_by_key(|letter| letter.at.start);
+            letters
+        })
+    }
+
+    /// Just inside the side of a letter where reading enters or leaves it.
+    fn side(&mut self, block: usize, offset: usize, leading: bool) -> Point<Pixels> {
+        let letters = self.letters(block);
+        let letter = letters
+            .iter()
+            .find(|letter| letter.at.contains(&offset))
+            .unwrap_or_else(|| panic!("byte {offset} of paragraph {block} is a letter"));
+        let inset = letter.cell.size.width * 0.15;
+        let x = if leading == letter.rtl {
+            letter.cell.right() - inset
+        } else {
+            letter.cell.left() + inset
+        };
+        point(x, letter.cell.center().y)
+    }
+
+    fn quads(&mut self) -> Vec<Bounds<Pixels>> {
+        self.visual.update(|window, _| {
+            let scale = window.scale_factor();
+            let quads = window.painted_quads().into_iter();
+            quads.map(|quad| logical(quad.bounds, scale)).collect()
+        })
+    }
+
+    fn press(&mut self, at: Point<Pixels>, clicks: usize) {
+        for click_count in 1..=clicks {
+            self.visual.simulate_event(MouseDownEvent {
+                button: MouseButton::Left,
+                position: at,
+                modifiers: Modifiers::default(),
+                click_count,
+                first_mouse: false,
+            });
+            if click_count < clicks {
+                self.release(at, click_count);
+            }
+        }
+    }
+
+    fn release(&mut self, at: Point<Pixels>, click_count: usize) {
+        self.visual.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers: Modifiers::default(),
+            click_count,
+        });
+    }
+
+    fn drag(&mut self, from: Point<Pixels>, to: Point<Pixels>, clicks: usize) {
+        self.press(from, clicks);
+        self.draw();
+        for step in 1..=4 {
+            let at = from + (to - from) * (step as f32 / 4.);
+            self.visual
+                .simulate_mouse_move(at, MouseButton::Left, Modifiers::default());
+            self.draw();
+        }
+        self.release(to, clicks);
+        self.leave();
+    }
+
+    /// Move the pointer off the text, so that no link shows its card.
+    fn leave(&mut self) {
+        let below = self.below();
+        self.visual
+            .simulate_mouse_move(below, None, Modifiers::default());
+        self.draw();
+    }
+
+    fn below(&mut self) -> Point<Pixels> {
+        point(
+            px(700.),
+            self.paragraph(self.shown.len() - 1).bottom() + px(120.),
+        )
+    }
+
+    fn deselect(&mut self) {
+        let reader = self.reader.clone();
+        self.visual.update(|_, cx| reader.clear_selection(cx));
+        let below = self.below();
+        self.visual.simulate_click(below, Modifiers::default());
+        self.draw();
+    }
+
+    /// Compare what is selected, copied and highlighted with `expected`, given
+    /// as the bytes of each paragraph it takes in.
+    fn expect(&mut self, name: &str, before: &[Bounds<Pixels>], expected: &[Place]) {
+        let wanted = expected
+            .iter()
+            .map(|(block, range)| self.shown[*block][range.clone()].to_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let reader = self.reader.clone();
+        let selected = self.visual.update(|_, cx| reader.selected_text(cx));
+        self.visual
+            .update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("nothing".into())));
+        self.visual.simulate_keystrokes("ctrl-c");
+        self.draw();
+        let copied = self
+            .visual
+            .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .unwrap_or_default();
+        let marks: Vec<_> = self
+            .quads()
+            .into_iter()
+            .filter(|quad| !before.contains(quad))
+            .collect();
+        let mut wrong = Vec::new();
+        for block in 0..self.shown.len() {
+            for letter in self.letters(block) {
+                if letter.at.start >= self.code[block] {
+                    continue;
+                }
+                let taken = expected
+                    .iter()
+                    .any(|(at, range)| *at == block && range.contains(&letter.at.start));
+                let marked = marks
+                    .iter()
+                    .any(|mark| mark.contains(&letter.cell.center()));
+                if taken != marked {
+                    wrong.push(self.shown[block][letter.at.clone()].to_owned());
+                }
+            }
+        }
+        let text_ok = words(&selected) == words(&wanted);
+        // A copy across styles has the Markdown of the link or bold text.
+        let copied = copied.replace("**", "").replace(&format!("]({LINK})"), "");
+        let copy_ok = words(&copied.replace('[', "")) == words(&wanted);
+        let result = format!(
+            "{name}: text {text_ok}, copy {copy_ok}, highlight {}; wanted {wanted:?}, \
+             selected {selected:?}, copied {copied:?}, wrong highlight at {wrong:?}",
+            wrong.is_empty()
+        );
+        println!("CASE {result}");
+        if !(text_ok && copy_ok && wrong.is_empty()) {
+            self.failures.push(result);
+        }
+    }
+
+    fn find(&self, block: usize, text: &str) -> Range<usize> {
+        let start = self.shown[block]
+            .find(text)
+            .unwrap_or_else(|| panic!("{text:?} is in paragraph {block}"));
+        start..start + text.len()
+    }
+
+    /// Drag over `text`, forwards and backwards.
+    fn over(&mut self, name: &str, block: usize, text: &str) {
+        let range = self.find(block, text);
+        self.between(name, (block, range.start), (block, range.end));
+    }
+
+    /// Drag from before the letter at `from` to after the letter ending at `to`.
+    fn between(&mut self, name: &str, from: (usize, usize), to: (usize, usize)) {
+        let last = self.shown[to.0][..to.1].char_indices().last().unwrap().0;
+        let start = self.side(from.0, from.1, true);
+        let end = self.side(to.0, last, false);
+        let expected: Vec<Place> = (from.0..=to.0)
+            .map(|block| {
+                let start = if block == from.0 { from.1 } else { 0 };
+                let end = if block == to.0 {
+                    to.1
+                } else {
+                    self.shown[block].len()
+                };
+                (block, start..end)
+            })
+            .collect();
+        for (direction, a, b) in [("forward", start, end), ("backward", end, start)] {
+            self.deselect();
+            let before = self.quads();
+            self.drag(a, b, 1);
+            self.expect(&format!("{name}, {direction}"), &before, &expected);
+        }
+    }
+
+    /// Two or three clicks on the first letter of `on` select `expected`.
+    fn clicks(&mut self, name: &str, block: usize, on: &str, count: usize, expected: &str) {
+        self.deselect();
+        let before = self.quads();
+        let at = self.side(block, self.find(block, on).start, true);
+        self.press(at, count);
+        self.release(at, count);
+        self.leave();
+        let range = self.find(block, expected);
+        self.expect(name, &before, &[(block, range)]);
+    }
+}
+
+/// `note` open in Read, whose paragraphs read as `shown`.
+fn with_page(note: &[String], shown: &[&str], check: impl FnOnce(&mut Page)) {
+    let mut cx = real_text_context();
+    let failures = {
+        let files = tempfile::tempdir().unwrap();
+        let vault = files.path().join("notes");
+        std::fs::create_dir(&vault).unwrap();
+        std::fs::write(
+            vault.join("Note.md"),
+            format!("First words\n\n{}\n\nLast words\n", note.join("\n\n")),
+        )
+        .unwrap();
+        cx.update(|cx| {
+            harness::test_init(cx);
+            harness::bind_keys(cx);
+            harness::install_ui_state(&files.path().join("state"), cx);
+            harness::set_test_session_directory(files.path().join("history"), cx);
+            cx.set_reduce_motion(true);
+        });
+        let (reader, visual) = ReadMenuReader::open(
+            vault,
+            "Note.md",
+            files.path().join("state"),
+            files.path().join("index"),
+            &mut cx,
+        );
+        visual.simulate_resize(size(px(1366.), px(900.)));
+        let mut page = Page {
+            reader,
+            visual,
+            shown: shown.iter().map(|text| text.to_string()).collect(),
+            bold: note
+                .iter()
+                .map(|text| match (text.find("**"), text.rfind("**")) {
+                    (Some(from), Some(to)) => from..to - 2,
+                    _ => 0..0,
+                })
+                .collect(),
+            code: note
+                .iter()
+                .map(|text| text.find('`').unwrap_or(usize::MAX))
+                .collect(),
+            failures: Vec::new(),
+            _files: files,
+        };
+        page.draw();
+        check(&mut page);
+        page.failures
+    };
+    cx.executor().forbid_parking();
+    cx.quit();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn plain(paragraphs: &[&str], check: impl FnOnce(&mut Page)) {
+    let note: Vec<_> = paragraphs.iter().map(|text| text.to_string()).collect();
+    with_page(&note, paragraphs, check);
+}
+
+/// Paragraphs with `middle` as a link and in bold.
+fn styled(before: &str, middle: &str, after: &str, check: impl Fn(&mut Page)) {
+    let shown = format!("{before} {middle} {after}");
+    let note = [
+        format!("{before} [{middle}]({LINK}) {after}"),
+        format!("{before} **{middle}** {after}"),
+    ];
+    with_page(&note, &[&shown, &shown], check);
+}
+
+fn long() -> String {
+    format!("{HARBOR} {TOWER} {SEA} ")
+        .repeat(4)
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn drags_and_clicks_select_hebrew_words() {
+    let text = format!("{HARBOR} {TOWER} {SEA}");
+    let part = &TOWER[2..8];
+    plain(&[&text], |page| {
+        page.over("hebrew, words", 0, TOWER);
+        page.over("hebrew, part of a word", 0, part);
+        page.over("hebrew, whole paragraph", 0, &text);
+        page.clicks(
+            "hebrew, double click",
+            0,
+            &TOWER[4..],
+            2,
+            TOWER.split(' ').next().unwrap(),
+        );
+        page.clicks("hebrew, triple click", 0, TOWER, 3, &text);
+    });
+}
+
+#[test]
+fn drags_select_hebrew_across_rows_and_paragraphs() {
+    let text = long();
+    plain(&[&text, &text], |page| {
+        let rows = page.letters(0).last().unwrap().row;
+        assert!(rows > 0, "the paragraph has rows");
+        let second = page
+            .letters(0)
+            .iter()
+            .find(|l| l.row == 1)
+            .unwrap()
+            .at
+            .start;
+        let from = page.find(0, TOWER).start;
+        let to = second + text[second..].find(TOWER).unwrap() + TOWER.len();
+        page.between("hebrew, two rows", (0, from), (0, to));
+        page.between(
+            "hebrew, two paragraphs",
+            (0, second),
+            (1, from + TOWER.len()),
+        );
+        page.clicks("hebrew rows, triple click", 0, TOWER, 3, &text);
+    });
+}
+
+#[test]
+fn drags_select_hebrew_links_and_bold_text() {
+    styled(HARBOR, TOWER, SEA, |page| {
+        for (block, kind) in ["link", "bold"].into_iter().enumerate() {
+            page.over(&format!("hebrew, {kind}"), block, TOWER);
+            page.over(&format!("hebrew, part of {kind}"), block, &TOWER[2..8]);
+            page.over(&format!("hebrew, before {kind}"), block, &HARBOR[7..]);
+            page.over(&format!("hebrew, after {kind}"), block, SEA);
+            let from = page.find(block, &HARBOR[7..]).start;
+            let to = page.find(block, SEA).start + 4;
+            page.between(
+                &format!("hebrew, across {kind}"),
+                (block, from),
+                (block, to),
+            );
+            let word = TOWER.split(' ').next().unwrap();
+            page.clicks(
+                &format!("hebrew {kind}, double click"),
+                block,
+                word,
+                2,
+                word,
+            );
+            let all = page.shown[block].clone();
+            page.clicks(
+                &format!("hebrew {kind}, triple click"),
+                block,
+                HARBOR,
+                3,
+                &all,
+            );
+        }
+    });
+}
+
+#[test]
+fn drags_select_in_mixed_paragraphs() {
+    let hebrew_first = format!("{HARBOR} harbor 123 {TOWER}");
+    let latin_first = format!("The old {HARBOR} by the bay");
+    plain(&[&hebrew_first, &latin_first], |page| {
+        page.over("latin word in hebrew", 0, "harbor");
+        page.over("hebrew before latin", 0, HARBOR);
+        page.over("hebrew after latin", 0, TOWER);
+        page.over("hebrew paragraph with latin", 0, &hebrew_first);
+        page.over("hebrew words in latin", 1, HARBOR);
+        page.over("latin before hebrew", 1, "The old");
+        page.over("latin after hebrew", 1, "by the bay");
+        page.over("latin paragraph with hebrew", 1, &latin_first);
+        page.clicks(
+            "latin word in hebrew, double click",
+            0,
+            "harbor",
+            2,
+            "harbor",
+        );
+        page.clicks(
+            "hebrew word in latin, double click",
+            1,
+            HARBOR,
+            2,
+            &HARBOR[..6],
+        );
+    });
+}
+
+#[test]
+fn drags_select_links_in_mixed_paragraphs() {
+    for (name, before, middle, after) in [
+        ("latin link in hebrew", HARBOR, "old harbor", TOWER),
+        ("hebrew link in latin", "The old", HARBOR, "by the bay"),
+    ] {
+        styled(before, middle, after, |page| {
+            for block in 0..2 {
+                page.over(&format!("{name} {block}"), block, middle);
+                page.over(&format!("{name} {block}, before"), block, before);
+                page.over(&format!("{name} {block}, after"), block, after);
+                let all = page.shown[block].clone();
+                page.over(&format!("{name} {block}, all"), block, &all);
+            }
+        });
+    }
+}
+
+/// Control: the same drags in Latin paragraphs.
+#[test]
+fn drags_select_latin_text() {
+    let text = "A small harbor on the coast and a tall tower by the bay. ".repeat(4);
+    let text = text.trim();
+    plain(&[text, text], |page| {
+        page.over("latin, words", 0, "small harbor");
+        page.over("latin, part of a word", 0, "arbo");
+        page.clicks("latin, double click", 0, "harbor", 2, "harbor");
+        page.clicks("latin, triple click", 0, "harbor", 3, text);
+        let second = page
+            .letters(0)
+            .iter()
+            .find(|l| l.row == 1)
+            .unwrap()
+            .at
+            .start;
+        let to = second + text[second..].find("the").unwrap() + 3;
+        page.between("latin, two rows", (0, 2), (0, to));
+        page.between("latin, two paragraphs", (0, second), (1, 14));
+    });
+    styled("A small harbor", "on the coast", "by the bay", |page| {
+        for block in 0..2 {
+            page.over(
+                &format!("latin link or bold {block}"),
+                block,
+                "on the coast",
+            );
+            page.over(
+                &format!("latin across {block}"),
+                block,
+                "harbor on the coast by",
+            );
+        }
+    });
+    with_page(
+        &["A small `harbor on` the coast".into()],
+        &["A small harbor on the coast"],
+        |page| {
+            // Past the end of the row.
+            let from = page.find(0, "small").start;
+            let start = page.side(0, from, true);
+            let end = point(page.paragraph(0).right() - px(4.), start.y);
+            let taken = [(0, from..page.shown[0].len())];
+            for (name, a, b) in [("forward", start, end), ("backward", end, start)] {
+                page.deselect();
+                let before = page.quads();
+                page.drag(a, b, 1);
+                page.expect(&format!("latin across code, {name}"), &before, &taken);
+            }
+        },
+    );
+}
+
+#[test]
+fn pointer_finds_hebrew_links() {
+    styled(HARBOR, TOWER, SEA, |page| {
+        let link = page.find(0, TOWER);
+        for letter in page.letters(0) {
+            let at = letter.cell.center();
+            page.visual
+                .simulate_mouse_move(at, None, Modifiers::default());
+            page.draw();
+            let reader = page.reader.clone();
+            let found = page
+                .visual
+                .update(|_, cx| reader.pointer_link_contains(LINK, cx));
+            if found != link.contains(&letter.at.start) {
+                page.failures.push(format!(
+                    "byte {} of the link line: {found}",
+                    letter.at.start
+                ));
+            }
+        }
+        println!("CASE link pointer: {:?}", page.failures);
+    });
+}
+
+#[test]
+fn find_marks_the_hebrew_it_found() {
+    let text = format!("{HARBOR} {TOWER} {SEA}");
+    let note = [text.clone(), format!("{HARBOR} [{TOWER}]({LINK}) {SEA}")];
+    with_page(&note, &[&text, &text], |page| {
+        page.deselect();
+        let before = page.quads();
+        page.visual.simulate_keystrokes("ctrl-f");
+        page.draw();
+        page.visual.simulate_input(TOWER);
+        page.draw();
+        let marks = page.quads();
+        for block in 0..2 {
+            let found = page.find(block, TOWER);
+            let area = page.paragraph(block);
+            let marks: Vec<_> = marks
+                .iter()
+                .filter(|mark| !before.contains(mark) && area.contains(&mark.center()))
+                .filter(|mark| mark.size.height < px(60.))
+                .collect();
+            for letter in page.letters(block) {
+                let marked = marks
+                    .iter()
+                    .any(|mark| mark.contains(&letter.cell.center()));
+                if marked != found.contains(&letter.at.start) {
+                    page.failures.push(format!(
+                        "find, paragraph {block}, byte {}: {marked}",
+                        letter.at.start
+                    ));
+                }
+            }
+        }
+        println!("CASE find marks: {:?}", page.failures);
+    });
+}
