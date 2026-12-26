@@ -1070,9 +1070,10 @@ class NewWorkflow(unittest.TestCase):
                 self.assertEqual(self.read('echo x > ../../../escaped; cargo test -p demo --lib kept::'), [])
             self.assertEqual(os.listdir(directory), [])
             child = int(run_alone(['bash', '-c', 'sleep 300 > /dev/null & echo $!'], stdout=subprocess.PIPE))
-            state, end = Path(f'/proc/{child}/stat'), time.monotonic() + 10
-            while state.exists() and state.read_text().split()[2] != 'Z':  # Z: dead, but not reaped yet.
-                self.assertLess(time.monotonic(), end, 'a process outlived its step')
+            end = time.monotonic() + 10
+            with contextlib.suppress(FileNotFoundError, ProcessLookupError):  # It is gone.
+                while Path(f'/proc/{child}/stat').read_text().split()[2] != 'Z':  # Dead, but not reaped yet.
+                    self.assertLess(time.monotonic(), end, 'a process outlived its step')
         for run in ('/usr/bin/touch x', 'A=1 /usr/bin/touch x', "bash -c '/usr/bin/touch x'"):
             with self.subTest(run):
                 self.assertIn('calls /usr/bin/touch', '\n'.join(self.read(f'{run}\ncargo test -p demo --lib kept::')))
