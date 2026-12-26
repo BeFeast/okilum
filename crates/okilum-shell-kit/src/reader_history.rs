@@ -602,6 +602,11 @@ impl ReadingHistory {
             .collect())
     }
 
+    /// The user took this folder off the vault list.
+    pub fn is_hidden(directory: &Path, root: &Path) -> bool {
+        matches!(Self::load(directory), Ok(Some(state)) if state.hidden_roots.contains(root))
+    }
+
     /// The current full vault leads the switcher even before a note records
     /// it in history. Keep an explicit removal from the list effective.
     pub(crate) fn switcher_roots(

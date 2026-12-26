@@ -25,6 +25,73 @@ struct Saved {
 /// A window to reopen: its vault and the note it showed, if known.
 pub type Window = (PathBuf, Option<String>);
 
+/// A window as it is saved, with its single-file mode.
+pub type Recorded = (Window, bool);
+
+/// `window` as the list holds it: a window asked to open without a note has none.
+pub fn as_saved(((root, note), single_file): &Recorded) -> Recorded {
+    let note = note.clone().filter(|note| !note.is_empty());
+    ((root.clone(), note), *single_file)
+}
+
+/// The saved windows that no window of this session stands for (#4240, #4346).
+/// An entry leaves only when a window has opened on it or the user gave it up.
+#[derive(Default)]
+pub struct Unrestored(Vec<Recorded>);
+
+impl std::ops::Deref for Unrestored {
+    type Target = [Recorded];
+    fn deref(&self) -> &[Recorded] {
+        &self.0
+    }
+}
+
+impl From<Vec<Recorded>> for Unrestored {
+    fn from(windows: Vec<Recorded>) -> Self {
+        Self(windows)
+    }
+}
+
+impl Unrestored {
+    /// Startup is about to open these. A macOS reopen restores the list a second
+    /// time in one session, perhaps on other notes, so each replaces its entry.
+    pub fn restoring(&mut self, windows: &[Recorded]) {
+        let windows: Vec<_> = windows.iter().map(as_saved).collect();
+        // Equal ones first: another note must not take the entry of a later one.
+        let mut moved = Vec::new();
+        for window in &windows {
+            match self.0.iter().position(|kept| kept == window) {
+                Some(index) => drop(self.0.remove(index)),
+                None => moved.push(window),
+            }
+        }
+        for ((root, _), mode) in moved {
+            let same = (self.0.iter()).position(|((r, _), m)| r == root && m == mode);
+            same.map(|index| self.0.remove(index));
+        }
+        self.0.extend(windows);
+    }
+
+    pub fn keep(&mut self, window: Recorded) {
+        self.0.push(window);
+    }
+
+    /// Put `other` in the place of one entry equal to `window`, or take that
+    /// entry out. Anything less certain keeps it: a window too many can be
+    /// closed, a lost one is gone.
+    pub fn replace(&mut self, window: &Recorded, other: Option<Recorded>) {
+        if let Some(index) = self.0.iter().position(|kept| kept == window) {
+            self.0.splice(index..=index, other);
+        }
+    }
+
+    /// The user took this vault off the list. Folder and single-file views of
+    /// the same folder are not that vault.
+    pub fn forget(&mut self, vault: &Path) {
+        (self.0).retain(|((root, _), single_file)| *single_file || root != vault);
+    }
+}
+
 #[cfg(test)]
 fn write(directory: &Path, windows: &[Window]) -> anyhow::Result<()> {
     write_modes(directory, windows, &[])
@@ -163,6 +230,34 @@ pub fn keep_recorded_windows(
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
+
+    #[test]
+    fn unrestored_windows_are_counted_once_and_forgotten_by_vault() {
+        let window =
+            |note: Option<&str>, single| ((PathBuf::from("/a"), note.map(String::from)), single);
+        let (one, two) = (window(Some("1.md"), false), window(Some("2.md"), false));
+        let folder = window(None, true);
+        let mut kept = Unrestored::default();
+        let saved = [one.clone(), one.clone(), two.clone(), folder.clone()];
+        kept.restoring(&saved);
+        kept.restoring(&saved);
+        assert_eq!(kept[..], saved, "a second restore adds nothing");
+        kept.replace(&one, None);
+        assert_eq!(kept[..], [one.clone(), two.clone(), folder.clone()]);
+        kept.restoring(&[window(Some(""), false), two.clone(), folder.clone()]);
+        assert_eq!(kept.len(), 3, "a window on another note is the same one");
+        let away = ((PathBuf::from("/b"), None), false);
+        let mut restart = Unrestored::from(vec![two.clone(), away.clone(), one.clone()]);
+        restart.restoring(&[window(Some("3.md"), false), two.clone()]);
+        let expected = [away, window(Some("3.md"), false), two.clone()];
+        assert_eq!(restart[..], expected, "only the moved one is replaced");
+        kept.replace(&two, Some(window(None, false)));
+        assert!(!kept.contains(&two));
+        kept.replace(&two, Some(two.clone()));
+        assert!(!kept.contains(&two), "what is gone does not come back");
+        kept.forget(Path::new("/a"));
+        assert_eq!(kept[..], [folder], "the folder view is not the vault");
+    }
 
     #[test]
     fn scratch_roots_are_dropped_without_shifting_real_window_modes_or_notes() {

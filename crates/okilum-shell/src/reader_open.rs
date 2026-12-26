@@ -11,6 +11,11 @@ pub use missing_note::fixture as missing_note_fixture;
 pub mod fixture;
 pub(crate) use missing_note::resolve_explicit_path;
 
+pub(crate) use okilum_shell_platform::open_request::file_url_path;
+use okilum_shell_platform::open_request::{has_scheme, is_known_vault, open_error_text};
+pub(crate) use okilum_shell_platform::reader_cache::cache_base;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+use okilum_shell_platform::reader_cache::cache_base_with;
 pub(crate) use okilum_shell_viewers::reader_open_intent::OpenIntent;
 pub(super) use okilum_shell_viewers::reader_open_intent::{
     enclosing_link_vault, resolve_requested_path,
@@ -30,7 +35,9 @@ pub(crate) fn request_reader_close(
     super::reader_diagnostics::window_close_requested(window, cx, origin);
     super::window_state::record_window(window, cx);
     reader
-        .update(cx, |reader, cx| reader.prepare_window_close(window, cx))
+        .update(cx, |reader, cx| {
+            reader.prepare_window_close(window, cx) && !reader.close_waits_for_startup(cx)
+        })
         .unwrap_or(true)
 }
 
@@ -295,20 +302,6 @@ pub(crate) fn parse_args(
     Ok(Command::Launch(Box::new(opts)))
 }
 
-/// Where derived caches live. An isolated instance (an absolute `OKILUM_STATE_DIR`: QA, a
-/// portable copy) owns them under `<state>/cache`, exactly as it owns its config under
-/// `<state>/config`, for every window and the first-run folder picker. Without that, a second
-/// vault opened in such an instance went to the user's shared cache, and its retention (the three
-/// most recently opened vaults) evicted caches that belong to the user's own Reader (#1129).
-pub(crate) fn cache_base() -> Result<PathBuf> {
-    okilum_shell_platform::reader_cache::cache_base()
-}
-
-#[cfg(all(feature = "reader-test-support", not(test)))]
-fn cache_base_with(isolated_state: Option<PathBuf>) -> Result<PathBuf> {
-    okilum_shell_platform::reader_cache::cache_base_with(isolated_state)
-}
-
 /// Compute without touching the filesystem; preparation validates before writes.
 pub(crate) fn cache_candidate_path(root: &Path) -> Result<PathBuf> {
     Ok(OpenIntent {
@@ -335,39 +328,6 @@ pub(crate) fn cache_path_for(root: &Path, opts: &super::Opts) -> Result<PathBuf>
         .cache_path(base));
     }
     cache_candidate_path(root)
-}
-
-/// Compatibility seam for the session owner. Cache validation belongs to the
-/// background preparation job, never to creation of a Reader window.
-#[allow(dead_code)]
-pub(crate) fn apply_intent(opts: &mut super::Opts, intent: &OpenIntent) -> Result<()> {
-    opts.vault = Some(intent.root.clone());
-    opts.note = intent.note.clone();
-    Ok(())
-}
-
-/// `value` starts with `scheme` (case-insensitive) and has more after it.
-/// `get` keeps a multi-byte first character from panicking the slice.
-fn has_scheme(value: &str, scheme: &str) -> bool {
-    value.len() > scheme.len()
-        && value
-            .get(..scheme.len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
-}
-
-pub(crate) fn file_url_path(value: &str) -> Result<PathBuf> {
-    let url = url::Url::parse(value).context("Invalid file-open URL")?;
-    if url.scheme() != "file"
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || url
-            .host_str()
-            .is_some_and(|host| host != "localhost" && !host.is_empty())
-    {
-        bail!("Only local file URLs without query or fragment can be opened");
-    }
-    url.to_file_path()
-        .map_err(|_| anyhow::anyhow!("The file-open URL is not a local path"))
 }
 
 use gpui::*;
@@ -1078,18 +1038,6 @@ pub(crate) const VAULT_URL_PREFIX: &str = "okilum-open-as-vault+";
 /// can tell «Open in Okilum as Single File» from an ordinary file open (#3264).
 pub(crate) const SINGLE_FILE_URL_PREFIX: &str = "okilum-open-as-single-file+";
 
-/// Vaults the user already has: open vault windows and full vaults in the
-/// reading history (quick-viewer folders are not vaults). Opening one of these
-/// folders opens the vault again instead of a folder view (#3098).
-fn is_known_vault(folder: &Path, open_vaults: &[PathBuf], state: Option<&Path>) -> bool {
-    let same =
-        |root: &PathBuf| root == folder || root.canonicalize().ok().as_deref() == Some(folder);
-    open_vaults.iter().any(same)
-        || state
-            .and_then(|state| super::reader_history::ReadingHistory::known_vault_roots(state).ok())
-            .is_some_and(|roots| roots.iter().any(same))
-}
-
 #[derive(Default)]
 struct OpeningDrafts(Vec<PathBuf>);
 impl Global for OpeningDrafts {}
@@ -1312,6 +1260,7 @@ fn finish_open_from(
                 && !opts.single_file
                 && opts.vault.as_ref() != Some(&state.vault_root)
                 && cx.windows().contains(&state.reader_window)
+                && !super::reader_startup::unopened::contains(state.reader_window, cx)
         })
     });
     if let Some(source) = source {
@@ -1696,6 +1645,9 @@ pub(crate) fn open_reader_window(
         let explicit_selection = opts.explicit_duplicate_selection;
         let root_path = opts.vault.clone();
         let full_vault = !opts.single_file;
+        if let Some(saved) = opts.saved.clone() {
+            super::reader_open_windows::stands_for(window.window_handle(), saved, cx);
+        }
         let reader = cx.new(|cx| super::Reader::new(opts, window, cx));
         if full_vault {
             if let Some(root) = root_path {
@@ -1828,7 +1780,8 @@ pub(crate) fn reader_of(root: &Path, cx: &App) -> Option<WeakEntity<super::Reade
         let state = reader.read(cx);
         (state.vault_root == root
             && !state.single_file
-            && cx.windows().contains(&state.reader_window))
+            && cx.windows().contains(&state.reader_window)
+            && !super::reader_startup::unopened::contains(state.reader_window, cx))
         .then(|| weak.clone())
     })
 }
@@ -1868,19 +1821,20 @@ pub(crate) fn duplicate_window_behind(
     source: WeakEntity<super::Reader>,
     note: Option<String>,
     behind: Option<AnyWindowHandle>,
-    frame_slot: Option<usize>,
+    restored: Option<(usize, super::reader_open_windows::Recorded)>,
     cx: &mut App,
 ) -> Task<bool> {
-    duplicate_window_with_selection(source, (note, None), behind, frame_slot, cx)
+    duplicate_window_with_selection(source, (note, None), behind, restored, cx)
 }
 
 fn duplicate_window_with_selection(
     source: WeakEntity<super::Reader>,
     (note, selected_root): (Option<String>, Option<PathBuf>),
     behind: Option<AnyWindowHandle>,
-    frame_slot: Option<usize>,
+    restored: Option<(usize, super::reader_open_windows::Recorded)>,
     cx: &mut App,
 ) -> Task<bool> {
+    let (frame_slot, saved) = restored.unzip();
     cx.spawn(async move |cx| loop {
         let outcome = source.update(cx, |reader, cx| {
             if selected_root
@@ -1901,6 +1855,7 @@ fn duplicate_window_with_selection(
                 defer_loading: true,
                 explicit_duplicate_selection: selected_root.is_some(),
                 frame_slot,
+                saved: saved.clone(),
                 ..Default::default()
             };
             let session = reader.share_session();
@@ -2240,38 +2195,6 @@ fn answer_logs_link_offer(enable: bool, window: &mut Window, cx: &mut App) {
     window.remove_window();
 }
 
-/// The open-failure text: plain words for the common OS errors, otherwise
-/// the outermost, human-written context. The full chain stays in stderr.
-fn open_error_text(error: &anyhow::Error) -> String {
-    if let Some(parent) = error.downcast_ref::<missing_note::MissingParent>() {
-        return parent.to_string();
-    }
-    use std::io::ErrorKind;
-    let io = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<std::io::Error>());
-    match io.map(std::io::Error::kind) {
-        Some(ErrorKind::PermissionDenied) => {
-            "Okilum doesn’t have permission to open this file or folder. Check its \
-             permissions, then try again."
-                .into()
-        }
-        Some(ErrorKind::NotFound) => "This file or folder no longer exists. It may have \
-                                      been moved, renamed or deleted."
-            .into(),
-        // `downcast_ref` looks through context, so inspect only the outermost layer.
-        Some(_)
-            if error
-                .chain()
-                .next()
-                .is_some_and(|e| e.downcast_ref::<std::io::Error>().is_some()) =>
-        {
-            "This file or folder couldn’t be opened.".into()
-        }
-        _ => error.to_string(),
-    }
-}
-
 pub(crate) fn show_error(error: anyhow::Error, cx: &mut App) {
     show_error_window(error, cx).detach();
 }
@@ -2294,7 +2217,10 @@ pub(crate) fn show_error_window(error: anyhow::Error, cx: &mut App) -> Task<()> 
         let _attempt = attempt;
         match result.await {
             Ok(handle) => {
-                cx.update(|cx| super::window_state::reveal(handle.into(), cx));
+                cx.update(|cx| {
+                    super::window_state::reveal(handle.into(), cx);
+                    super::reader_startup::unopened::replace(cx);
+                });
             }
             Err(error) => diagnostic_error!("Cannot show open failure: {error:#}"),
         }

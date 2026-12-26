@@ -1468,6 +1468,15 @@ def remove_vault_file(vault, relative):
     target.unlink()
 
 
+def move_vault_folder(vault, away):
+    """`vault_away: true` moves the whole vault folder aside, `false` back (#4346)."""
+    source, target = vault, vault.with_name(vault.name + '-away')
+    if not away:
+        source, target = target, source
+    require(source.is_dir() and not target.exists(), f'Cannot move {source} to {target}')
+    source.rename(target)
+
+
 def chmod_vault_paths(vault, modes):
     """`vault_chmod: {path: '000'}`: octal modes of existing fixture entries (#4316)."""
     for relative, mode in modes.items():
@@ -2747,6 +2756,8 @@ def run_app(args, scenario, output, result):
                                 remove_vault_file(vault, step['vault_remove'])
                             if 'vault_move' in step:
                                 move_vault_fixture(vault, step['vault_move'])
+                            if 'vault_away' in step:
+                                move_vault_folder(vault, step['vault_away'])
                             if 'vault_chmod' in step:
                                 chmod_vault_paths(vault, step['vault_chmod'])
                             if 'cutover' in step:

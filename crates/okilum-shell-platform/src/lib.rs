@@ -68,6 +68,7 @@ pub mod note_share;
 pub mod note_upload;
 pub mod open_in;
 // #1502: Windows own-window capture; its pixel checks also run in tests elsewhere.
+pub mod open_request;
 #[cfg(any(windows, test, feature = "test-support"))]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod own_window_capture;

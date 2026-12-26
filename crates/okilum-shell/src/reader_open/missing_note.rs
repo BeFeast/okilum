@@ -1,7 +1,6 @@
 //! Explicit OS/CLI paths may create a missing Markdown file. Core logic lives
 //! in `okilum_shell_platform::path_resolution` (epic #3241).
 use anyhow::Result;
-pub(super) use okilum_shell_platform::path_resolution::MissingParent;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn resolve_explicit_path(

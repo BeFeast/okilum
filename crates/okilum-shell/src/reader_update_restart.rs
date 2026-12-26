@@ -1,6 +1,7 @@
 //! Exact update relaunch targets, independent of the ordinary saved session.
 use crate::{reader_open, reader_startup, Opts};
 use gpui::{App, Task};
+use okilum_shell_kit::reader_open_windows::{as_saved, Recorded};
 use serde::{Deserialize, Serialize};
 #[cfg(any(windows, target_os = "linux", test))]
 use std::ffi::OsString;
@@ -23,6 +24,23 @@ pub(crate) enum Window {
         root: PathBuf,
         note: Option<String>,
     },
+}
+
+impl Window {
+    /// This window as the list of open windows holds it.
+    fn recorded(self) -> Recorded {
+        match self {
+            Window::Vault { root, note } => ((root, note), false),
+            // The folder the window was opened with stays its root (#3124);
+            // a folder view has no note and comes back as a folder view.
+            Window::Quick { root, note } => ((root, note), true),
+            Window::File { path } => {
+                let note = path.file_name().map(|name| name.to_string_lossy().into());
+                let root = path.parent().unwrap_or(&path).to_path_buf();
+                ((root, note), true)
+            }
+        }
+    }
 }
 
 pub(crate) fn capture(cx: &App) -> Vec<Window> {
@@ -99,6 +117,7 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
     base.single_file = false;
     base.reusable_roots.clear();
     base.restore_workspace = true;
+    crate::reader_open_windows::keep_saved(cx);
     let attempt = okilum_shell_platform::first_window::attempt();
     cx.spawn(async move |cx| {
         let _attempt = attempt;
@@ -110,46 +129,29 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
         let scratch = state
             .as_deref()
             .map(okilum_shell_kit::draft_storage::Storage::new);
+        let windows: Vec<_> = (windows.into_iter().map(Window::recorded))
+            .filter(|((root, _), _)| !scratch.as_ref().is_some_and(|s| s.contains(root)))
+            .collect();
+        cx.update(|cx| crate::reader_open_windows::restoring(&windows, cx));
         for window in windows {
-            let path = match &window {
-                Window::Vault { root, .. } | Window::Quick { root, .. } => root,
-                Window::File { path } => path,
-            };
-            if scratch
-                .as_ref()
-                .is_some_and(|storage| storage.contains(path))
-            {
+            let saved = as_saved(&window);
+            let ((root, note), single_file) = window;
+            if !single_file {
+                opened |= cx
+                    .update(|cx| {
+                        reader_startup::restore_windows(vec![(root, note)], base.clone(), cx)
+                    })
+                    .await;
                 continue;
             }
-            let (vault, note) = match window {
-                Window::Vault { root, note } => {
-                    opened |= cx
-                        .update(|cx| {
-                            reader_startup::restore_windows(vec![(root, note)], base.clone(), cx)
-                        })
-                        .await;
-                    continue;
-                }
-                // The folder the window was opened with stays its root (#3124);
-                // a folder view has no note and comes back as a folder view.
-                Window::Quick { root, note } => (Some(root), note),
-                Window::File { path } => (
-                    path.parent().map(std::path::Path::to_path_buf),
-                    path.file_name()
-                        .map(|name| name.to_string_lossy().into_owned()),
-                ),
+            let quick = Opts {
+                vault: Some(root),
+                note,
+                single_file,
+                saved: Some(saved),
+                ..base.clone()
             };
-            let resolving = cx.update(|cx| {
-                reader_open::resolve(
-                    Opts {
-                        vault,
-                        note,
-                        single_file: true,
-                        ..base.clone()
-                    },
-                    cx,
-                )
-            });
+            let resolving = cx.update(|cx| reader_open::resolve(quick.clone(), cx));
             match resolving.await {
                 Ok(opts) => {
                     // Do not route this file into an already restored vault,
@@ -163,17 +165,23 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
                 // Await the error window, so the start-screen check below sees it.
                 Err(error) => {
                     cx.update(|cx| reader_open::show_error_window(error, cx))
-                        .await
+                        .await;
+                    reader_startup::unopened::check(quick, cx).await;
                 }
             }
         }
         // If every saved vault disappeared, use the normal start screen /
         // missing-folder notice instead of leaving an invisible application.
-        cx.update(|cx| {
+        let unopened = cx.update(|cx| {
             if cx.windows().is_empty() {
-                reader_startup::launch(base, cx);
+                reader_startup::launch(base.clone(), cx);
+                return false;
             }
+            reader_startup::unopened::nothing_else(cx)
         });
+        if unopened {
+            reader_startup::fall_back(base, cx).await;
+        }
         opened
     })
 }

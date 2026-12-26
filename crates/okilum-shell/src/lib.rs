@@ -502,6 +502,8 @@ struct Opts {
     /// Session restore: the frame slot this window had in recorded order, so
     /// windows reopened out of that order keep their own saved frames.
     frame_slot: Option<usize>,
+    /// Session restore: the saved window this one opens (#4346).
+    saved: Option<reader_open_windows::Recorded>,
     diagnostics: Option<reader_diagnostics::Trace>,
     /// Explicit manual refresh verifies canonical bytes even with unchanged revisions.
     force_source_read: bool,

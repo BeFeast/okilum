@@ -3090,6 +3090,9 @@ impl Reader {
         {
             self.move_index = None;
         }
+        if refresh.is_none() && self.loading.is_some() {
+            reader_startup::unopened::loads_again(self.reader_window, cx);
+        }
         // Supersession is not terminal session failure: the replacement still
         // owns the intent to publish. Explicit Cancel uses cancel_loading.
         if let Some(load) = &self.loading {
@@ -3834,6 +3837,7 @@ impl Reader {
         };
         if let Some(root) = load.replaced_root.take() {
             let generation = load.generation;
+            reader_startup::unopened::loads_again(self.reader_window, cx);
             let rebind = cx.background_executor().spawn(async move {
                 let result = okilum_write_authority::Authority::rebind_replaced_root(&root);
                 let result = result.map(drop);

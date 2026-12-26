@@ -298,7 +298,8 @@ pub fn restorable_windows(
                     if let Some(target) = plans.get(&root).and_then(|plan| plan.target(&note)) {
                         return Some(target.to_owned());
                     }
-                    if root.join(&note).is_file() {
+                    // Unless the whole folder is away: it may come back (#4346).
+                    if root.join(&note).is_file() || std::fs::read_dir(&root).is_err() {
                         Some(note)
                     } else {
                         // Keep the window in its original mode with no selected file.
@@ -363,6 +364,15 @@ impl Notice {
             root: Some(root.to_path_buf()),
         }
     }
+}
+
+/// A quiet notice in the front window naming the vaults that did not reopen.
+pub fn skipped_message(skipped: &[PathBuf], cx: &App) -> String {
+    let names: Vec<_> = (skipped.iter())
+        .map(|root| vault_name::shown(root, cx))
+        .collect();
+    let names = names.join(", ");
+    format!("Couldn’t reopen {names}: the folder is missing or can’t be read.")
 }
 
 /// What the start screen lists besides the vault roots, read off the UI

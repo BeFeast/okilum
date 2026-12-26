@@ -74,6 +74,32 @@ pub fn quit_open_windows(cx: &mut App) {
     crate::reader_open_windows::quit(cx);
 }
 
+/// Closes ask for their folder only once the sender is dropped.
+pub fn hold_close_checks(cx: &mut App) -> async_channel::Sender<()> {
+    let (release, hold) = async_channel::bounded(1);
+    cx.set_global(unopened::CloseCheckHold(hold));
+    release
+}
+
+/// The windows an update restart reopens, and the restart with them.
+pub struct UpdateRestart(Vec<crate::reader_update_restart::Window>);
+
+impl UpdateRestart {
+    pub fn capture(cx: &App) -> Self {
+        Self(crate::reader_update_restart::capture(cx))
+    }
+
+    pub fn restore(self, state: PathBuf, cx: &mut App) {
+        let opts = Opts {
+            restart_windows: self.0,
+            cache_base_override: Some(state.join("cache")),
+            session_directory: Some(state),
+            ..Default::default()
+        };
+        crate::reader_update_restart::restore(opts, cx).detach();
+    }
+}
+
 pub fn install_ui_state(state: &Path, cx: &mut App) {
     crate::reader_ui_state::install(state, cx);
 }
@@ -165,6 +191,23 @@ pub fn show_empty_entry(cx: &mut App) {
         },
         cx,
     );
+}
+
+/// The check of the first window ends with a failure after it showed `note`.
+pub fn fail_saved_window_late(root: PathBuf, note: &str, state: PathBuf, cx: &mut App) {
+    let (handle, note) = (cx.windows()[0], Some(note.to_owned()));
+    let base = Opts {
+        session_directory: Some(state),
+        ..Default::default()
+    };
+    let opts = Opts {
+        saved: Some(((root.clone(), note.clone()), false)),
+        vault: Some(root),
+        note,
+        ..base.clone()
+    };
+    cx.spawn(async move |cx| unopened::failed_late(handle, opts, base, cx).await)
+        .detach();
 }
 
 pub fn install_launch_trace(state: PathBuf, cx: &mut App) {
