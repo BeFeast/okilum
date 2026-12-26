@@ -1,0 +1,59 @@
+# #4417: in code every character of a Hebrew line is in its own place, in inline
+# code and in code blocks, in Read and in Live Preview. The code font draws "**"
+# as one wide glyph for left-to-right text, which covered the letter beside it
+# and left its own place empty.
+# The OCR reads English only, so the marks are checked by their pixels: each
+# region is the place of the last star, which was empty.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+note: |
+  Harbor ledger
+
+  נמל `גבוה** קטן` על `code // גבוה == קטן` החוף
+
+  ```
+  גבוה** קטן // גבוה
+  let a = 1; // גבוה ** קטן
+  let b = a != 2; // plain
+  ```
+
+  ```rust
+  let name = "גבוה**"; // קטן != גבוה
+  ```
+
+  Code `a != b // c` in Latin
+
+  Last words
+
+region: [290, 90, 780, 640]
+ready_text: Harbor ledger
+steps:
+  - id: read-inline
+    # The inline code of the first paragraph.
+    text: Last words
+    pixels: {region: [938, 189, 7, 14], expression: 'r<0.8 ? 1 : 0', min: 8, max: 60}
+  - id: read-block
+    # The first line of the plain block.
+    text: Last words
+    pixels: {region: [460, 243, 7, 14], expression: 'r<0.8 ? 1 : 0', min: 8, max: 60}
+  - id: read-block-colors
+    # The block with syntax colors.
+    text: Last words
+    pixels: {region: [589, 351, 7, 14], expression: 'r<0.8 ? 1 : 0', min: 8, max: 60}
+  - id: live-inline
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 4
+    text: Last words
+    pixels: {region: [948, 154, 7, 14], expression: 'r<0.8 ? 1 : 0', min: 8, max: 60}
+  - id: live-block
+    # The first line of the plain block.
+    text: Last words
+    pixels: {region: [460, 213, 7, 14], expression: 'r<0.8 ? 1 : 0', min: 8, max: 60}
+  - id: live-block-colors
+    # The block with syntax colors.
+    text: Last words
+    pixels: {region: [589, 329, 7, 14], expression: 'r<0.8 ? 1 : 0', min: 8, max: 60}
