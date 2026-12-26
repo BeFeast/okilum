@@ -42,6 +42,10 @@ mod brain_reader_tests;
 #[path = "brand_reader_style/tests.rs"]
 mod brand_reader_style_tests;
 
+mod desktop_app_menu {
+    mod tests;
+}
+
 #[path = "document_link_landing/tests.rs"]
 mod document_link_landing_tests;
 
@@ -195,6 +199,9 @@ mod reader_editor {
     mod format {
         mod key_tests;
     }
+    mod ime_guard {
+        mod tests;
+    }
     mod link_complete {
         mod tests;
     }
@@ -282,6 +289,10 @@ mod reader_image_actions {
     mod save {
         mod tests;
     }
+    mod source_hover {
+        mod tests;
+    }
+    mod tests;
 }
 
 mod reader_instance {
@@ -395,6 +406,10 @@ mod reader_scroll_geometry_tests;
 #[path = "reader_scroll_key/tests.rs"]
 mod reader_scroll_key_tests;
 
+mod reader_service_storage {
+    mod tests;
+}
+
 mod reader_settings {
     mod tests;
 }
@@ -462,6 +477,10 @@ mod reader_trash {
     mod tests;
 }
 
+mod reader_tree {
+    mod tests;
+}
+
 mod reader_tree_breadcrumbs {
     mod tests;
 }
@@ -485,6 +504,10 @@ mod reader_ui_state {
 }
 
 mod reader_untitled {
+    mod tests;
+}
+
+mod reader_vaults {
     mod tests;
 }
 

@@ -73,6 +73,9 @@ unicode-segmentation = "1.12.0"
 # DirectComposition path as GPUI; already in the graph through gpui-pre-windows.
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_DirectComposition", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
 
+[target.'cfg(unix)'.dependencies]
+signal-hook-registry = "1"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 async-io = "2"
 # Already in the graph through gpui-pre-linux; its `wgpu` builds GPUI's

@@ -872,4 +872,6 @@ pub use notifications::{install_notifications, set_notification_time};
 
 mod deep_link;
 mod recent;
+mod sidebar;
 pub use crate::reader_recent::fixture::{Switcher, HOLD_DELAY};
+pub use sidebar::{install_settings, open_known_vault, open_vault_in_new_window, show_about};

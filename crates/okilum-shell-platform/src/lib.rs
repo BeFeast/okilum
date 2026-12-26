@@ -104,6 +104,9 @@ pub mod shortcut_toast;
 pub mod first_window;
 // #4232: the window for a start that is refused, and the unsaved-state notice.
 pub mod startup_failure;
+// Graceful quit on SIGTERM and SIGINT.
+#[cfg(unix)]
+pub mod termination;
 // `okilum t3-sign-in`: headless T3 MCP token renewal into the macOS keychain.
 pub mod t3_sign_in_cli;
 #[cfg(windows)]

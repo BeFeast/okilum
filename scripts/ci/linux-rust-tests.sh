@@ -70,7 +70,8 @@ suite issue2572 120 cargo test --locked -p okilum-shell --features okilum-shell/
 # #1587: preserve explicit non-empty classifier/tree/badge click evidence. The badge
 # click runs from the Reader harness, the tree from okilum-shell-kit (#4178).
 suite issue1587 120 cargo test --locked -p okilum-shell -p okilum-shell-text -p okilum-shell-kit --lib --test reader --features okilum-shell/reader-test-support issue1587_ -- --nocapture
-suite issue1622 120 cargo test --locked -p okilum-shell --lib issue1622_ -- --nocapture
+# The mounted source hover test runs from the Reader harness (#3241).
+suite issue1622 120 cargo test --locked -p okilum-shell --features okilum-shell/reader-test-support --test reader issue1622_ -- --nocapture
 # Keep an explicit non-empty Settings dismissal verdict ahead of the full shell (#3981).
 suite settings-2487 120 cargo test --locked -p okilum-shell --features okilum-shell/reader-test-support --test reader settings_2487_ -- --nocapture
 suite board-order 120 cargo test --locked -p okilum-t3 board::order:: -- --nocapture

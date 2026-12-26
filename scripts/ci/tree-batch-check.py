@@ -7,11 +7,10 @@ import subprocess
 QA = Path("qa/tree-batch-2681")
 BASE = ["cargo", "test", "--locked"]
 SHELL = ["-p", "okilum-shell", "--features", "reader-test-support"]
-# The #2681 suite after the shell split (#3241): Reader tests in the app's
-# unit harness and the reader_batch harness, batch preflight in
-# okilum-shell-text and the selection model in okilum-shell-kit.
+# The #2681 suite after the shell split (#3241): mounted Reader tests in the
+# Reader harness (reader_batch), batch preflight in okilum-shell-text and the
+# selection model in okilum-shell-kit.
 TARGETS = {
-    "shell-lib": [*SHELL, "--lib"],
     "shell-reader-batch": [*SHELL, "--test", "reader"],
     "text-lib": ["-p", "okilum-shell-text", "--lib"],
     "kit-lib": ["-p", "okilum-shell-kit", "--lib"],

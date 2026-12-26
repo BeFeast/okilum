@@ -126,12 +126,6 @@ impl Run {
         Ok(stale)
     }
 
-    /// Test seam: the open marker that holds the launch lock.
-    #[cfg(feature = "test-support")]
-    pub fn lock(&self) -> &File {
-        &self._lock
-    }
-
     // Explicit only: dropping on panic must leave evidence of the failed launch.
     pub fn clean(&self) -> Result<()> {
         for path in self.stale.iter().chain(std::iter::once(&self.marker)) {
@@ -236,5 +230,34 @@ mod tests {
         // An existing marker of another launch is never removed.
         assert!(create_direct(&marker, create, File::sync_all).is_err());
         assert!(marker.exists());
+    }
+}
+
+#[cfg(test)]
+mod run_tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+
+    #[test]
+    fn crash_marker_survives_drop_and_live_launches_are_not_crashes() {
+        let directory =
+            std::env::temp_dir().join(format!("okilum-run-test-{}", uuid::Uuid::new_v4()));
+        let first = Run::begin(&directory).unwrap();
+        assert!(first.stale.is_empty());
+        let concurrent = Run::begin(&directory).unwrap();
+        assert!(concurrent.stale.is_empty());
+        concurrent.clean().unwrap();
+        #[cfg(unix)]
+        let inherited = first._lock.try_clone().unwrap();
+        drop(first); // Release synchronously even while a duplicated descriptor exists.
+        let recovered = Run::begin(&directory).unwrap();
+        assert_eq!(recovered.stale.len(), 1);
+        #[cfg(unix)]
+        drop(inherited);
+        recovered.clean().unwrap();
+        let clean = Run::begin(&directory).unwrap();
+        assert!(clean.stale.is_empty());
+        clean.clean().unwrap();
+        fs::remove_dir_all(directory).unwrap();
     }
 }

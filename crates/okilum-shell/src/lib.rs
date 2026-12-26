@@ -240,8 +240,6 @@ use reader_sidebar_view::{
     SideItem, SidebarAction, SidebarNameItem, TreeKey, HIDDEN_FILES_MENU, TREE_ROW_HEIGHT,
     VAULT_ACCENT_LINE,
 };
-#[cfg(test)]
-use reader_window_view::reader_more_menu;
 use reader_window_view::{
     preserve_reader_selection, reader_icon_button, reader_titlebar_options, READER_HEADER_HEIGHT,
     READER_SIDE_PADDING,
@@ -1958,6 +1956,9 @@ pub use reader_feedback::fixture as reader_feedback_fixture;
 /// Fixture entry points of `tests/reader.rs` (`reader_har`) (#3977, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_har::fixture as reader_har_fixture;
+/// Fixture entry points of `tests/reader.rs` (`reader_image_actions`) (epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_image_actions::fixture as reader_image_actions_fixture;
 /// Fixture entry points of `tests/reader.rs` (`reader_image_actions::save`) (#3999, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_image_actions::save_fixture as reader_image_save_fixture;

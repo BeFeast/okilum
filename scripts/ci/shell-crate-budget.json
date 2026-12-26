@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR. A split PR that moves tests out of the shell adds their modules to the Reader harness crates/okilum-shell/tests/reader.rs, keeping the module paths, and adds no new [[test]] target: every okilum-shell test binary links the whole shell (~1.2 GB with debug info), and ~115 separate targets filled the CI runner disk (#4016). Only a suite that needs its own global allocator or other process-wide setup gets its own binary (tests/reader_incremental.rs).",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 108600,
+      "max_lines": 107870,
       "measured": {
-        "lines": 108097,
-        "commit": "Shell split: connect the Rules, Manager link, confirm and diagnostics tests (Refs #3241)",
-        "date": "2026-12-25",
-        "lowered_from": 108838,
-        "reason": "Move the source edit latency trace to okilum-shell-platform and the mounted Rules (2 tests), Manager link (2), confirm (1) and diagnostics (4) tests to the Reader harness, and delete a source file no module named. Reduce shell sources by 765 lines and retain about 500 lines of headroom."
+        "lines": 106866,
+        "commit": "Shell split: move mounted menu, vault, image, batch and IME tests out and the termination signals to okilum-shell-platform (Refs #3241)",
+        "date": "2026-12-26",
+        "lowered_from": 108600,
+        "reason": "Move the mounted More menu (5 tests), vault menu (3), image action and source hover (2), Tree (2), batch (1), service storage (1) and IME guard (4) tests to the Reader harness, and the SIGTERM/SIGINT handling with its launch marker tests (3) to okilum-shell-platform. Reduce shell sources by 1,694 lines and retain about 1,000 lines of headroom."
       },
       "raised": [
         {
