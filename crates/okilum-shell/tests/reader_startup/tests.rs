@@ -1693,11 +1693,8 @@ fn issue4346_a_close_during_startup_leads_to_the_start_screen(cx: &mut TestAppCo
             Issue4346::only_start_screen(&session.two, "Folder was moved or deleted", cx);
         }
         session.quit(cx);
-        // The start screen's fallback may open a folder that is back, beside the
-        // kept entry (#4384): one window too many, but none lost.
-        let mut saved = session.saved();
-        assert!(back || saved.len() == 1, "control: kept once");
-        saved.dedup();
+        // The fallback opens the kept window of a folder that is back (#4384).
+        let saved = session.saved();
         assert_eq!(saved, std::slice::from_ref(&session.two), "back: {back}");
     }
 }
@@ -1853,6 +1850,290 @@ fn issue4346_a_window_whose_note_stays_unreadable_can_be_closed_for_good(cx: &mu
         }
         assert!(session.saved().is_empty(), "vault: {vault}");
     }
+}
+
+impl Issue4346 {
+    /// The updated app starts and gets these windows from the one before it.
+    fn restart(&self, restart: harness::UpdateRestart, cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            harness::install_open(cx);
+            harness::install_open_windows(self.state.clone(), cx);
+            restart.restore(self.state.clone(), cx);
+        });
+    }
+
+    fn notes(cx: &mut TestAppContext) -> Vec<String> {
+        let readers = cx.update(|cx| harness::reader_snapshots(cx));
+        readers.into_iter().map(|r| r.current_rel).collect()
+    }
+}
+
+/// The update restarts the app while the front window loads and the other
+/// window of its vault is not open yet. The front one comes back on its note,
+/// the other stays saved, also after a build that did not hand the note over.
+fn issue4384_restart_while_loading(older_build: bool, cx: &mut TestAppContext) {
+    let session = Issue4346::new(&[1]);
+    let two = &session.two;
+    for note in ["a.md", "b.md"] {
+        std::fs::write(two.join(note), "# Note\n").unwrap();
+    }
+    session.save(&[(two, "a.md", true), (two, "b.md", true)]);
+    let release = session.start_held(cx);
+    assert_eq!(cx.windows().len(), 1, "control: a.md has no window");
+    assert!(!Issue4346::load_ended(cx), "control: b.md loads");
+    let restart = match older_build {
+        true => harness::UpdateRestart::without_note(two.clone()),
+        false => cx.update(|cx| harness::UpdateRestart::capture(cx)),
+    };
+    session.quit(cx);
+    assert_eq!(session.saved_notes(), ["a.md", "b.md"], "control");
+    session.restart(restart, cx);
+    issue4240_settle(cx);
+    let shown = Issue4346::notes(cx);
+    session.quit(cx);
+    let mut all = vec!["a.md", "b.md", "note.md"];
+    all.truncate(if older_build { 3 } else { 2 });
+    assert_eq!(session.saved_notes(), all, "older: {older_build}");
+    // Without a note the vault opens on its last document.
+    let note = if older_build { "note.md" } else { "b.md" };
+    assert_eq!(shown, [note], "older: {older_build}");
+    drop(release);
+}
+
+#[gpui::test]
+fn issue4384_a_restart_while_a_window_loads_keeps_every_note(cx: &mut TestAppContext) {
+    issue4384_restart_while_loading(false, cx);
+}
+
+#[gpui::test]
+fn issue4384_a_restart_from_an_older_build_keeps_every_note(cx: &mut TestAppContext) {
+    issue4384_restart_while_loading(true, cx);
+}
+
+/// The saved list is damaged at an update restart, and the app quits before
+/// all its windows have opened.
+#[gpui::test]
+fn issue4384_a_damaged_list_loses_no_window_of_a_restart(cx: &mut TestAppContext) {
+    let session = Issue4346::new(&[0, 1]);
+    let both = session.saved();
+    session.start(cx);
+    assert_eq!(issue4240_shown(cx).len(), 2, "control: both were open");
+    let restart = cx.update(|cx| harness::UpdateRestart::capture(cx));
+    session.quit(cx);
+    std::fs::write(session.state.join("open-windows.json"), "{ not json").unwrap();
+    session.restart(restart, cx);
+    let set_aside = || {
+        let mut state = std::fs::read_dir(&session.state).unwrap();
+        state.any(|entry| {
+            let name = entry.unwrap().file_name();
+            name.to_string_lossy().starts_with("open-windows.invalid-")
+        })
+    };
+    // One step at a time, until the damaged list was found and a window is up.
+    while cx.windows().is_empty() || !set_aside() {
+        if !cx.executor().tick() {
+            cx.dispatcher.advance_clock_to_next_timer();
+        }
+    }
+    assert_eq!(cx.windows().len(), 1, "control: the second is pending");
+    session.quit(cx);
+    assert_eq!(session.saved(), both);
+}
+
+/// The start of an update restart does not read the list itself, and nothing
+/// is saved until it is read: what is in it by then is kept.
+#[gpui::test]
+fn issue4384_a_restart_reads_the_list_later_and_saves_nothing_before(cx: &mut TestAppContext) {
+    let session = Issue4346::new(&[0, 1]);
+    let both = session.saved();
+    let (one, two) = (&session.one, &session.two);
+    Issue4346::move_away(one);
+    session.start(cx);
+    let restart = cx.update(|cx| harness::UpdateRestart::capture(cx));
+    session.quit(cx);
+    assert_eq!(session.saved(), both, "control: one is kept");
+    session.save(&[(two, "note.md", true)]);
+    session.restart(restart, cx);
+    session.save(&[(one, "note.md", true), (two, "note.md", true)]);
+    let list = || std::fs::read(session.state.join("open-windows.json")).unwrap();
+    let before = list();
+    cx.update(harness::record_open_windows);
+    assert_eq!(list(), before, "saved before the list was read");
+    issue4240_settle(cx);
+    assert_eq!(issue4240_shown(cx), std::slice::from_ref(two), "control");
+    assert_ne!(list(), before, "control: it saves again");
+    assert_eq!(session.saved(), both, "the list was read at once");
+    session.quit(cx);
+    assert_eq!(session.saved(), both, "each once");
+}
+
+/// The list can be read only after the restart has found that the note of its
+/// window is gone: that still counts, and the window is saved once.
+#[gpui::test]
+fn issue4384_a_list_read_late_takes_what_happened_before(cx: &mut TestAppContext) {
+    let session = Issue4346::new(&[1]);
+    let two = &session.two;
+    std::fs::write(two.join("other.md"), "# Other\n").unwrap();
+    session.start(cx);
+    let restart = cx.update(|cx| harness::UpdateRestart::capture(cx));
+    session.quit(cx);
+    std::fs::remove_file(two.join("note.md")).unwrap();
+    let list = session.state.join("open-windows.json");
+    let kept = session.state.join("kept.json");
+    // A folder in its place cannot be read as a file by any user.
+    std::fs::rename(&list, &kept).unwrap();
+    std::fs::create_dir(&list).unwrap();
+    session.restart(restart, cx);
+    issue4240_settle(cx);
+    assert_eq!(issue4240_shown(cx), std::slice::from_ref(two), "control");
+    assert!(list.is_dir(), "control: the list is not read yet");
+    std::fs::remove_dir(&list).unwrap();
+    std::fs::rename(&kept, &list).unwrap();
+    assert_eq!(session.saved_notes(), ["note.md"], "control: the old note");
+    cx.update(harness::record_open_windows);
+    issue4240_settle(cx);
+    let shown = Issue4346::notes(cx);
+    session.quit(cx);
+    assert_eq!(session.saved(), std::slice::from_ref(two), "once");
+    assert_eq!(session.saved_notes(), shown, "as the window shows it");
+}
+
+/// macOS keeps the app without a window. The user closes the only failed one a
+/// second time while its folder is still checked: no start screen comes up by
+/// itself, and a reopen shows it.
+fn issue4384_second_close(launching: bool, cx: &mut TestAppContext) {
+    use okilum_shell::reader_open_fixture as open;
+    let session = Issue4346::new(&[1]);
+    let two = std::slice::from_ref(&session.two);
+    let release = session.start_held(cx);
+    let window = cx.windows()[0];
+    if !launching {
+        // Startup has stopped waiting for it; the load itself goes on.
+        for _ in 0..3 {
+            issue4240_settle(cx);
+        }
+    }
+    Issue4346::move_away(&session.two);
+    release.try_send(()).unwrap();
+    cx.run_until_parked();
+    assert!(Issue4346::load_ended(cx), "control: the load failed");
+    let checked = cx.update(harness::hold_close_checks);
+    assert!(!Issue4346::close(window, cx), "control: the close waits");
+    assert!(Issue4346::close(window, cx), "a second one does not");
+    drop(checked);
+    issue4240_settle(cx);
+    assert!(cx.windows().is_empty(), "launching: {launching}");
+    assert_eq!(session.saved(), two, "its folder is away: it stays");
+    cx.update(|cx| {
+        let base = open::Opts {
+            session_directory: Some(session.state.clone()),
+            cache_base_override: Some(session.state.join("cache")),
+            ..Default::default()
+        };
+        open::reader_startup::set_reopen_base(base, cx);
+        open::reader_startup::reopen(cx);
+    });
+    issue4240_settle(cx);
+    Issue4346::only_start_screen(&session.two, "Folder was moved or deleted", cx);
+    session.quit(cx);
+    assert_eq!(session.saved(), two);
+}
+
+#[gpui::test]
+fn issue4384_a_second_close_is_not_followed_by_the_start_screen(cx: &mut TestAppContext) {
+    issue4384_second_close(false, cx);
+}
+
+#[gpui::test]
+fn issue4384_a_second_close_during_startup_is_not_followed_by_it(cx: &mut TestAppContext) {
+    issue4384_second_close(true, cx);
+}
+
+/// macOS: every window is closed, and a dashboard link starts Okilum again. The
+/// late folder check of the close does not drop the window that comes back.
+#[gpui::test]
+fn issue4384_a_dashboard_link_ends_a_pending_close(cx: &mut TestAppContext) {
+    use okilum_shell::reader_open_fixture as open;
+    let session = Issue4346::new(&[1]);
+    let two = std::slice::from_ref(&session.two);
+    let release = session.start_held(cx);
+    let window = cx.windows()[0];
+    for _ in 0..3 {
+        issue4240_settle(cx);
+    }
+    let checked = cx.update(harness::hold_close_checks);
+    assert!(!Issue4346::close(window, cx), "control: the close waits");
+    assert!(Issue4346::close(window, cx), "a second one does not");
+    let (again, hold) = async_channel::bounded(1);
+    cx.update(|cx| {
+        let base = open::Opts {
+            session_directory: Some(session.state.clone()),
+            cache_base_override: Some(session.state.join("cache")),
+            validation_hold: Some(hold),
+            ..Default::default()
+        };
+        open::reader_startup::set_reopen_base(base, cx);
+        open::open_deep_link("okilum://dashboard", cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(issue4240_shown(cx), two, "control: it comes back");
+    assert_ne!(cx.windows(), [window], "control: in a new window");
+    drop(checked);
+    cx.run_until_parked();
+    assert!(!Issue4346::load_ended(cx), "control: it still loads");
+    session.quit(cx);
+    assert_eq!(session.saved(), two);
+    drop((release, again));
+}
+
+/// Startup would close a window whose text it cannot save: that one stays up,
+/// and the other window does not name its folder as one that did not open.
+fn issue4384_failed_window_with_text(conflict: bool, cx: &mut TestAppContext) {
+    use gpui_component::{Root, WindowExt as _};
+    let session = Issue4346::new(&[0, 1]);
+    session.start(cx);
+    let windows = cx.windows();
+    let (window, other) = (windows[0], windows[1].downcast::<Root>().unwrap());
+    cx.update(|cx| {
+        let reader = okilum_shell::reader_open_fixture::reader_of(&session.two, cx).unwrap();
+        let reader = reader.upgrade().unwrap();
+        window
+            .update(cx, |_, window, cx| {
+                reader.update_in(window, cx, |reader| {
+                    if !reader.editing() {
+                        reader.toggle_source();
+                    }
+                    reader.set_editor_value("# Note\ntyped\n");
+                })
+            })
+            .unwrap();
+    });
+    if conflict {
+        std::fs::write(session.two.join("note.md"), "# Changed outside\n").unwrap();
+    }
+    let named = |cx: &mut TestAppContext| {
+        cx.update(|cx| other.update(cx, |_, w, cx| w.notifications(cx).len()))
+            .unwrap()
+    };
+    assert_eq!(named(cx), 0, "control");
+    cx.update(|cx| {
+        let (root, state) = (session.two.clone(), session.state.clone());
+        harness::fail_saved_window_late(root, "note.md", state, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.windows().contains(&window), conflict, "control");
+    assert_eq!(named(cx), usize::from(!conflict), "conflict: {conflict}");
+    session.quit(cx);
+}
+
+#[gpui::test]
+fn issue4384_a_window_kept_for_its_text_is_not_named_as_skipped(cx: &mut TestAppContext) {
+    issue4384_failed_window_with_text(true, cx);
+}
+
+#[gpui::test]
+fn issue4384_a_window_closed_with_its_text_is_named_as_skipped(cx: &mut TestAppContext) {
+    issue4384_failed_window_with_text(false, cx);
 }
 
 /// Saved windows of one folder, and the one that the fallback opens.

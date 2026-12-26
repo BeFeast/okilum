@@ -134,6 +134,11 @@ pub(crate) fn reopen(cx: &mut App) {
     let Some(base) = cx.try_global::<ReopenBase>().map(|base| base.0.clone()) else {
         return;
     };
+    launch_again(base, cx);
+}
+
+/// Start again with no window up. Nothing asked before it counts.
+pub(crate) fn launch_again(base: Opts, cx: &mut App) {
     cx.set_global(Startup::default());
     unopened::reset(cx);
     launch(base, cx);
@@ -313,7 +318,8 @@ fn open_fallback(mut opts: Opts, fb: FallbackData, cx: &mut AsyncApp) {
             fell_back,
             ..
         } = cx.default_global::<Startup>();
-        if requested || fell_back || (superseded && !unopened::nothing_else(cx)) {
+        let done = requested || fell_back || unopened::all_closed(cx);
+        if done || (superseded && !unopened::nothing_else(cx)) {
             return;
         }
         cx.global_mut::<Startup>().fell_back = true;
@@ -365,17 +371,15 @@ fn open_fallback(mut opts: Opts, fb: FallbackData, cx: &mut AsyncApp) {
         if let Some(intent) = restore {
             let last = intent.root.clone();
             // Folder intent revalidates the last document and falls back if it disappeared.
-            if intent.single_file {
-                // A folder view comes back as a folder view (#3098), and a
-                // quick viewer on the folder it was opened with, not on the
-                // folder of its last document (#3124).
-                opts.vault = Some(intent.root);
-                opts.note = intent.note;
-                opts.single_file = true;
-            } else {
-                opts.vault = Some(intent.root);
-                opts.note = intent.note;
-            }
+            // A folder view comes back as a folder view (#3098), and a
+            // quick viewer on the folder it was opened with, not on the
+            // folder of its last document (#3124).
+            opts.single_file |= intent.single_file;
+            // Its folder is back, so this opens a window that was kept (#4384).
+            opts.saved = super::reader_open_windows::kept(&last, opts.single_file, cx);
+            let saved = opts.saved.as_ref().and_then(|((_, note), _)| note.clone());
+            opts.note = saved.or(intent.note);
+            opts.vault = Some(intent.root);
             if let Err(error) = reader_open::open_window(opts, cx) {
                 diagnostic_error!("Cannot open {}: {error:#}", last.display());
                 let notice = Notice::unopened(&last, None, cx);

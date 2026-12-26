@@ -72,6 +72,18 @@ impl Unrestored {
         self.0.extend(windows);
     }
 
+    /// An update restart opens these, and only these. One without a note was
+    /// still loading: it does not say which saved window of its folder it was,
+    /// so it takes the place of none that has a note (#4384).
+    pub fn restarting(&mut self, windows: &[Recorded]) {
+        let unsure = |((root, note), mode): &Recorded| {
+            let mut kept = self.0.iter();
+            note.is_none() && kept.any(|((r, n), m)| r == root && m == mode && n.is_some())
+        };
+        let sure: Vec<_> = (windows.iter()).filter(|w| !unsure(w)).cloned().collect();
+        self.restoring(&sure);
+    }
+
     pub fn keep(&mut self, window: Recorded) {
         self.0.push(window);
     }
@@ -251,6 +263,13 @@ mod tests {
         restart.restoring(&[window(Some("3.md"), false), two.clone()]);
         let expected = [away, window(Some("3.md"), false), two.clone()];
         assert_eq!(restart[..], expected, "only the moved one is replaced");
+        let mut restart = Unrestored::from(vec![one.clone(), two.clone()]);
+        restart.restarting(&[window(None, false), folder.clone()]);
+        let expected = [one.clone(), two.clone(), folder.clone()];
+        assert_eq!(restart[..], expected, "no note says which one it was");
+        restart.restarting(&[window(Some("3.md"), false), two.clone()]);
+        let expected = [folder.clone(), window(Some("3.md"), false), two.clone()];
+        assert_eq!(restart[..], expected, "control: a note replaces one entry");
         kept.replace(&two, Some(window(None, false)));
         assert!(!kept.contains(&two));
         kept.replace(&two, Some(two.clone()));

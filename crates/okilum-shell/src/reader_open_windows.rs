@@ -8,15 +8,15 @@
 use gpui::{App, Global};
 use std::path::PathBuf;
 
-use okilum_shell_kit::reader_open_windows::{
-    keep_recorded_windows, read_session_windows, write_modes, Unrestored,
-};
+use okilum_shell_kit::reader_open_windows::{keep_recorded_windows, write_modes, Unrestored};
 pub(crate) use okilum_shell_kit::reader_open_windows::{
     load_session_windows, read_recorded_windows, Recorded, Unknown, Window,
 };
 
 /// The least time between two attempts to read a list that could not be read.
 const REREAD: std::time::Duration = std::time::Duration::from_secs(5);
+
+type Change = Box<dyn Fn(&mut Unrestored)>;
 
 struct State {
     directory: PathBuf,
@@ -29,6 +29,8 @@ struct State {
     /// Saved windows that no window of this session stands for. They stay in
     /// every list it saves, unchanged.
     unrestored: Unrestored,
+    /// What changed them while the list is unread, to repeat on it.
+    changes: Vec<Change>,
     /// The window that opens each of them. Until it is up, the entry is saved.
     standing: Vec<(gpui::AnyWindowHandle, Recorded)>,
     /// The windows that finished opening, each as it opened (see [`opened`]);
@@ -54,12 +56,22 @@ impl State {
             && (self.unrestored.iter()).any(|((saved, _), m)| saved == root && m == mode)
     }
 
+    fn change(&mut self, change: impl Fn(&mut Unrestored) + 'static) {
+        change(&mut self.unrestored);
+        if self.unread {
+            self.changes.push(Box::new(change));
+        }
+    }
+
     /// Decide once which saved windows this session has not restored.
     fn reread(&mut self, read: Result<Vec<Recorded>, Unknown>) {
         match keep_recorded_windows(&self.directory, read) {
             Ok(saved) => {
                 self.unread = false;
                 self.unrestored = saved.into();
+                for change in std::mem::take(&mut self.changes) {
+                    change(&mut self.unrestored);
+                }
                 for recorded in self.opened.clone().into_iter().filter_map(|(_, w)| w) {
                     self.unrestored.replace(&recorded, None);
                 }
@@ -77,6 +89,7 @@ pub(crate) fn install(directory: PathBuf, cx: &mut App) {
         rereading: false,
         reread_after: std::time::Duration::ZERO,
         unrestored: Unrestored::default(),
+        changes: Vec::new(),
         standing: Vec::new(),
         opened: Vec::new(),
         quitting: false,
@@ -163,19 +176,19 @@ fn opened(window: gpui::AnyWindowHandle, recorded: Option<Recorded>, up: bool, c
 /// window is up, so a quit or a crash meanwhile loses none (#4346).
 pub(crate) fn restoring(windows: &[Recorded], cx: &mut App) {
     if cx.has_global::<State>() {
-        cx.global_mut::<State>().unrestored.restoring(windows);
+        let windows = windows.to_vec();
+        (cx.global_mut::<State>()).change(move |kept| kept.restoring(&windows));
     }
 }
 
-/// An update restart opens its own windows, not the list. What else is saved is
-/// read here, before anything can write a list without it.
-pub(crate) fn keep_saved(cx: &mut App) {
-    let Some(state) = cx.try_global::<State>() else {
-        return;
-    };
-    match read_session_windows(&state.directory) {
-        Ok(saved) => restoring(&saved, cx),
-        Err(unknown) => hold(&unknown, cx),
+/// An update restart opens these windows, not the list. What else is saved is
+/// read off the UI thread meanwhile, and nothing is written before that (#4384).
+pub(crate) fn restarting(windows: Vec<Recorded>, cx: &mut App) {
+    if cx.has_global::<State>() {
+        let state = cx.global_mut::<State>();
+        state.unread = true;
+        state.change(move |kept| kept.restarting(&windows));
+        reread(cx);
     }
 }
 
@@ -184,6 +197,13 @@ pub(crate) fn stands_for(window: gpui::AnyWindowHandle, saved: Recorded, cx: &mu
     if cx.has_global::<State>() {
         cx.global_mut::<State>().standing.push((window, saved));
     }
+}
+
+/// The saved window of this folder and mode that was in front.
+pub(crate) fn kept(root: &std::path::Path, single_file: bool, cx: &App) -> Option<Recorded> {
+    let mut kept = cx.try_global::<State>()?.unrestored.iter().rev();
+    kept.find(|((r, _), mode)| r == root && *mode == single_file)
+        .cloned()
 }
 
 /// The saved window that `window` is still opening.
@@ -201,7 +221,8 @@ pub(crate) fn is_kept(saved: &Recorded, cx: &App) -> bool {
 /// Keep `other` instead of this saved window, or give it up.
 pub(crate) fn replace(saved: &Recorded, other: Option<Recorded>, cx: &mut App) {
     if cx.has_global::<State>() {
-        cx.global_mut::<State>().unrestored.replace(saved, other);
+        let saved = saved.clone();
+        (cx.global_mut::<State>()).change(move |kept| kept.replace(&saved, other.clone()));
         record_soon(cx);
     }
 }
@@ -219,7 +240,8 @@ pub(crate) fn keep(window: gpui::AnyWindowHandle, cx: &mut App) {
 /// The user took this vault off the list or replaced it.
 pub(crate) fn forget(vault: &std::path::Path, cx: &mut App) {
     if cx.has_global::<State>() {
-        cx.global_mut::<State>().unrestored.forget(vault);
+        let vault = vault.to_owned();
+        (cx.global_mut::<State>()).change(move |kept| kept.forget(&vault));
         record_soon(cx);
     }
 }
@@ -346,7 +368,7 @@ fn reread(cx: &mut App) {
 }
 
 /// Vault windows that are open now, the one focused last at the end.
-fn open_windows(cx: &App) -> Vec<(gpui::AnyWindowHandle, Recorded)> {
+pub(crate) fn open_windows(cx: &App) -> Vec<(gpui::AnyWindowHandle, Recorded)> {
     let windows = cx.windows();
     let active = cx
         .try_global::<State>()
