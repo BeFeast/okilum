@@ -1669,22 +1669,33 @@ fn issue4346_retry_ends_a_pending_close(cx: &mut TestAppContext) {
 }
 
 /// The saved target passes its check, then its folder goes away, and the user
-/// closes the window while startup is still running.
+/// closes the window while startup is still running. The folder may be back
+/// before startup is done: the window still does not go without another one.
 #[gpui::test]
 fn issue4346_a_close_during_startup_leads_to_the_start_screen(cx: &mut TestAppContext) {
-    let session = Issue4346::new(&[1]);
-    let release = session.start_held(cx);
-    let window = cx.windows()[0];
-    Issue4346::move_away(&session.two);
-    release.try_send(()).unwrap();
-    cx.run_until_parked();
-    assert!(Issue4346::load_ended(cx), "control: the load failed");
-    assert!(!Issue4346::close(window, cx), "control: the close waits");
-    issue4240_settle(cx);
-    assert!(!cx.windows().is_empty(), "the app ended without a word");
-    Issue4346::only_start_screen(&session.two, "Folder was moved or deleted", cx);
-    session.quit(cx);
-    assert_eq!(session.saved(), std::slice::from_ref(&session.two));
+    for back in [false, true] {
+        let session = Issue4346::new(&[1]);
+        let release = session.start_held(cx);
+        let window = cx.windows()[0];
+        let away = Issue4346::move_away(&session.two);
+        release.try_send(()).unwrap();
+        cx.run_until_parked();
+        assert!(Issue4346::load_ended(cx), "control: the load failed");
+        assert!(!Issue4346::close(window, cx), "control: the close waits");
+        cx.run_until_parked();
+        assert_eq!(cx.windows(), [window], "control: startup still runs");
+        if back {
+            std::fs::rename(away, &session.two).unwrap();
+        }
+        issue4240_settle(cx);
+        assert!(!cx.windows().is_empty(), "the app ended without a word");
+        if !back {
+            Issue4346::only_start_screen(&session.two, "Folder was moved or deleted", cx);
+        }
+        session.quit(cx);
+        let two = std::slice::from_ref(&session.two);
+        assert_eq!(session.saved(), two, "back: {back}");
+    }
 }
 
 /// Controls: the app quits, or the folder is away, while the window loads.

@@ -3837,6 +3837,7 @@ impl Reader {
         };
         if let Some(root) = load.replaced_root.take() {
             let generation = load.generation;
+            reader_startup::unopened::loads_again(self.reader_window, cx);
             let rebind = cx.background_executor().spawn(async move {
                 let result = okilum_write_authority::Authority::rebind_replaced_root(&root);
                 let result = result.map(drop);

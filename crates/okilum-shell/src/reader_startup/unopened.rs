@@ -224,11 +224,11 @@ async fn answer_close(
     if let Some(hold) = cx.update(|cx| cx.try_global::<CloseCheckHold>().map(|h| h.0.clone())) {
         let _ = hold.recv().await;
     }
+    // Asked once: a folder that comes back later does not close the window.
+    let root = saved.0 .0.clone();
+    let reading = (cx.background_executor()).spawn(async move { std::fs::read_dir(root).is_ok() });
+    let there = reading.await;
     loop {
-        let root = saved.0 .0.clone();
-        let reading =
-            (cx.background_executor()).spawn(async move { std::fs::read_dir(root).is_ok() });
-        let there = reading.await;
         let launching = cx.update(|cx| {
             if asked(window, cx) != Some(id) || !(there || alone) {
                 return None;
