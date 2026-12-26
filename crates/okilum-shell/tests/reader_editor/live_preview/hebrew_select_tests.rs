@@ -27,9 +27,9 @@ struct Page<'a> {
     /// Each paragraph as it reads, without its markup.
     shown: Vec<String>,
     bold: Vec<Range<usize>>,
-    /// Where code starts in each paragraph. It has its own font and margins, so
-    /// the letters from there on are not where `letters` puts them.
-    code: Vec<usize>,
+    /// The letters of each paragraph that `letters` does not place: code has its
+    /// own font and margins, which also move what follows it on its row.
+    unplaced: Vec<Range<usize>>,
     failures: Vec<String>,
     _files: tempfile::TempDir,
 }
@@ -115,17 +115,20 @@ impl Page<'_> {
             let mut rows = Vec::new();
             let mut start = 0;
             if BidiInfo::new(&text, None).has_rtl() {
-                // As many whole words on a row as fit.
-                let words = text.match_indices(' ').map(|(at, _)| at);
-                let ends: Vec<_> = words.chain([text.len()]).collect();
-                while start < text.len() {
-                    let fits = |end: &usize| {
-                        *end <= start || shape(start..*end).width() <= area.size.width
-                    };
-                    let end = ends.iter().copied().take_while(fits).last();
-                    let end = end.filter(|end| *end > start).expect("a word fits");
-                    rows.push(start..end);
-                    start = end + 1;
+                // As many whole words on a row as fit, in each line of the text.
+                for line in text.split('\n') {
+                    let line_end = start + line.len();
+                    let spaces = line.match_indices(' ').map(|(at, _)| start + at);
+                    let ends: Vec<_> = spaces.chain([line_end]).collect();
+                    while start < line_end {
+                        let fits = |end: &usize| {
+                            *end <= start || shape(start..*end).width() <= area.size.width
+                        };
+                        let end = ends.iter().copied().take_while(fits).last();
+                        let end = end.filter(|end| *end > start).expect("a word fits");
+                        rows.push(start..end);
+                        start = end + 1;
+                    }
                 }
             } else {
                 // GPUI breaks the rows of other text.
@@ -289,7 +292,7 @@ impl Page<'_> {
         let mut wrong = Vec::new();
         for block in 0..self.shown.len() {
             for letter in self.letters(block) {
-                if letter.at.start >= self.code[block] {
+                if self.unplaced[block].contains(&letter.at.start) {
                     continue;
                 }
                 let taken = expected
@@ -305,7 +308,10 @@ impl Page<'_> {
         }
         let text_ok = words(&selected) == words(&wanted);
         // A copy across styles has the Markdown of the link or bold text.
-        let copied = copied.replace("**", "").replace(&format!("]({LINK})"), "");
+        let copied = copied
+            .replace("**", "")
+            .replace(&format!("]({LINK})"), "")
+            .replace(['`', '\\'], "");
         let copy_ok = words(&copied.replace('[', "")) == words(&wanted);
         let result = format!(
             "{name}: text {text_ok}, copy {copy_ok}, highlight {}; wanted {wanted:?}, \
@@ -365,12 +371,65 @@ impl Page<'_> {
         (to_block, to): (usize, usize),
         expected: &[Place],
     ) {
-        self.deselect();
-        let before = self.quads();
         let from = self.middle(block, on);
         let to = self.middle(to_block, to);
+        self.points(name, from, count, to, expected);
+    }
+
+    fn points(
+        &mut self,
+        name: &str,
+        from: Point<Pixels>,
+        count: usize,
+        to: Point<Pixels>,
+        expected: &[Place],
+    ) {
+        self.deselect();
+        let before = self.quads();
         self.drag(from, to, count);
         self.expect(name, &before, expected);
+    }
+
+    /// Just inside the left or the right end of a word as it is drawn.
+    fn end_of(&mut self, block: usize, word: &Range<usize>, left: bool) -> Point<Pixels> {
+        let mut letters = self.letters(block);
+        letters.retain(|letter| word.contains(&letter.at.start));
+        let cells = letters.iter().map(|letter| letter.cell);
+        let cell = if left {
+            cells.min_by(|a, b| a.left().partial_cmp(&b.left()).unwrap())
+        } else {
+            cells.max_by(|a, b| a.left().partial_cmp(&b.left()).unwrap())
+        }
+        .unwrap();
+        let inset = cell.size.width * 0.15;
+        let x = if left {
+            cell.left() + inset
+        } else {
+            cell.right() - inset
+        };
+        point(x, cell.center().y)
+    }
+
+    /// About where inline `code` is on a row of a right-to-left paragraph when
+    /// it ends, on the right, at `right`: exact enough to point at its words.
+    fn code_box(&mut self, block: usize, row: usize, code: &str, right: Pixels) -> Bounds<Pixels> {
+        let top = self.paragraph(block).top() + ROW * row as f32;
+        let width = self.visual.update(|window, cx| {
+            let run = TextRun {
+                len: code.len(),
+                font: font(okilum_shell_text::reader_fonts::code(cx)),
+                color: black(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let size = px(BODY_FONT_SIZE * 0.9);
+            let system = window.text_system();
+            let line = system.shape_line(code.to_owned().into(), size, &[run], None);
+            line.width()
+        });
+        let right = right - px(4.);
+        Bounds::from_corners(point(right - width, top), point(right, top + ROW))
     }
 
     fn middle(&mut self, block: usize, offset: usize) -> Point<Pixels> {
@@ -437,9 +496,9 @@ fn with_page(note: &[String], shown: &[&str], check: impl FnOnce(&mut Page)) {
                     _ => 0..0,
                 })
                 .collect(),
-            code: note
+            unplaced: note
                 .iter()
-                .map(|text| text.find('`').unwrap_or(usize::MAX))
+                .map(|text| text.find('`').unwrap_or(usize::MAX)..usize::MAX)
                 .collect(),
             failures: Vec::new(),
             _files: files,
@@ -727,22 +786,196 @@ fn drags_from_clicks_keep_a_word_of_the_other_direction() {
                 // of its sides, as it is drawn.
                 let end = text.len();
                 for (to, expected) in [(end - 1, phrase.start..end), (0, 0..phrase.end)] {
-                    page.deselect();
-                    let from = page.middle(block, word.start);
-                    let to = page.middle(block, to);
-                    page.drag(from, to, 2);
-                    let reader = page.reader.clone();
-                    let selected = page.visual.update(|_, cx| reader.selected_text(cx));
-                    let kept = selected.contains(&text[word.clone()]);
-                    let inside = words(&text[expected.clone()]).contains(&words(&selected));
-                    let result = format!(
-                        "{block}: {:?} to {expected:?}: {selected:?}",
-                        &text[word.clone()]
-                    );
-                    println!("CASE mixed click drag {kept} {inside} {result}");
-                    if !(kept && inside) {
-                        page.failures.push(result);
+                    let name = format!("mixed {block}, {:?} to {to}", &text[word.clone()]);
+                    let expected = [(block, expected)];
+                    page.click_drag(&name, (block, word.start), 2, (block, to), &expected);
+                }
+            }
+        }
+    });
+}
+
+/// The words of `text` from byte `start` on.
+fn words_of(text: &str, start: usize) -> Vec<Range<usize>> {
+    let starts = text.split(' ').scan(start, |at, word| {
+        let from = *at;
+        *at += word.len() + 1;
+        Some(from..from + word.len())
+    });
+    starts.collect()
+}
+
+/// One, two and three clicks on a row of Hebrew, of Latin and of both, in a
+/// right-to-left and in a left-to-right paragraph, then a drag to each side.
+#[test]
+fn drags_from_one_two_and_three_clicks_in_every_direction() {
+    let hebrew = "\u{5e0}\u{5de}\u{5dc} \u{5e7}\u{5d8}\u{5df} \u{5d2}\u{5d1}\u{5d5}\u{5d4}";
+    let h: Vec<_> = hebrew.split(' ').collect();
+    let latin = "cat dog pig";
+    for rtl in [true, false] {
+        let rows = if rtl {
+            [
+                hebrew.into(),
+                latin.into(),
+                format!("{} dog {}", h[0], h[2]),
+            ]
+        } else {
+            [latin.into(), hebrew.into(), format!("cat {} pig", h[1])]
+        };
+        let side = if rtl { hebrew } else { latin };
+        let shown = rows.join("\n");
+        let note = [side.into(), rows.join("\\\n"), side.into()];
+        with_page(&note, &[side, &shown, side], |page| {
+            let near = words_of(side, 0)[1].clone();
+            let mut start = 0;
+            for (ix, row) in rows.iter().enumerate() {
+                let words = words_of(row, start);
+                let row = start..start + row.len();
+                start = row.end + 1;
+                let kind = if ix == 2 {
+                    "mixed"
+                } else if rtl == (ix == 0) {
+                    "hebrew"
+                } else {
+                    "latin"
+                };
+                // Whether the word after the middle one is drawn right of it.
+                let next_is_right = match kind {
+                    "hebrew" => false,
+                    "latin" => true,
+                    _ => !rtl,
+                };
+                // Such a row is one word of the other direction in the paragraph:
+                // a drag that leaves it takes it whole.
+                let other = kind == if rtl { "latin" } else { "hebrew" };
+                let word = &words[1];
+                for count in 1..=3 {
+                    for way in ["right", "left", "up", "down"] {
+                        let dir = if rtl { "rtl" } else { "ltr" };
+                        let name = format!("cell {dir} {kind} x{count} {way}");
+                        let across = way == "right" || way == "left";
+                        let onward = (way == "right") == next_is_right;
+                        let next = &words[if onward { 2 } else { 0 }];
+                        let expected = match way {
+                            _ if across && count == 3 => vec![(1, 0..shown.len())],
+                            _ if across && onward => vec![(1, word.start..next.end)],
+                            _ if across => vec![(1, next.start..word.end)],
+                            "down" => {
+                                let from = if other { row.start } else { word.start };
+                                let (from, to) = if count == 3 {
+                                    (0, side.len())
+                                } else {
+                                    (from, near.end)
+                                };
+                                vec![(1, from..shown.len()), (2, 0..to)]
+                            }
+                            _ => {
+                                let to = if other { row.end } else { word.end };
+                                let (from, to) = if count == 3 {
+                                    (0, shown.len())
+                                } else {
+                                    (near.start, to)
+                                };
+                                vec![(0, from..side.len()), (1, 0..to)]
+                            }
+                        };
+                        // One click takes the word when the drag crosses it: it
+                        // starts on the far side of it.
+                        let from_left = match way {
+                            "right" => true,
+                            "left" => false,
+                            "down" => !rtl,
+                            _ => rtl,
+                        };
+                        let from = if count == 1 {
+                            page.end_of(1, word, from_left)
+                        } else {
+                            page.middle(1, word.start)
+                        };
+                        let to = match way {
+                            "right" | "left" => page.end_of(1, next, way == "left"),
+                            "down" => page.end_of(2, &near, rtl),
+                            _ => page.end_of(0, &near, !rtl),
+                        };
+                        page.points(&name, from, count, to, &expected);
                     }
+                }
+            }
+        });
+    }
+}
+
+/// Pieces of a right-to-left paragraph with no right-to-left letter.
+#[test]
+fn drags_keep_a_latin_word_of_code_a_link_or_a_number_in_hebrew() {
+    let word = |text: &str, ix: usize| text.split(' ').nth(ix).unwrap().to_owned();
+    let side = format!("{} {}", word(HARBOR, 0), word(HARBOR, 1));
+    let rows = [&side, "cat dog", "old harbor", "123 456", &side];
+    let shown = rows.join("\n");
+    let line = format!("{} cat dog {}", word(HARBOR, 0), word(HARBOR, 1));
+    let note = [
+        side.clone(),
+        format!("{side}\\\n`cat dog`\\\n[old harbor]({LINK})\\\n**123 456**\\\n{side}"),
+        side.clone(),
+        line.replace("cat dog", "`cat dog`"),
+        side.clone(),
+    ];
+    with_page(&note, &[&side, &shown, &side, &line, &side], |page| {
+        page.bold[1] = page.find(1, "123 456");
+        page.unplaced[1] = page.find(1, "cat dog");
+        let near = words_of(&side, 0);
+        for (block, row, text) in [
+            (1, 1, "cat dog"),
+            (1, 2, "old harbor"),
+            (1, 3, "123 456"),
+            (3, 0, "cat dog"),
+        ] {
+            let piece = page.find(block, text);
+            let end = page.shown[block].len();
+            let at = if text == "cat dog" {
+                let right = if row == 0 {
+                    page.end_of(block, &(0..word(HARBOR, 0).len()), true).x - px(4.)
+                } else {
+                    page.paragraph(block).right()
+                };
+                let code = page.code_box(block, row, text, right);
+                let at = |part| point(code.left() + code.size.width * part, code.center().y);
+                [at(0.22), at(0.78)]
+            } else {
+                let words = words_of(text, piece.start);
+                [
+                    page.middle(block, words[0].start),
+                    page.middle(block, words[1].start),
+                ]
+            };
+            for (ix, from) in at.into_iter().enumerate() {
+                let name = format!("{block}, {:?} ", word(text, ix));
+                let above = page.middle(block - 1, near[1].start);
+                let below = page.middle(block + 1, near[0].start);
+                let up = [(block - 1, near[1].clone()), (block, 0..piece.end)];
+                let down = [(block, piece.start..end), (block + 1, near[0].clone())];
+                page.points(&(name.clone() + "up"), from, 2, above, &up);
+                page.points(&(name.clone() + "down"), from, 2, below, &down);
+                page.points(
+                    &(name.clone() + "to its neighbor"),
+                    from,
+                    2,
+                    at[1 - ix],
+                    &[(block, piece.clone())],
+                );
+                // From the text above to this word.
+                page.points(&(name.clone() + "from above"), above, 2, from, &up);
+                if block == 3 {
+                    let first = page.middle(3, 0);
+                    let last = point(at[0].x - px(45.), first.y);
+                    page.points(
+                        &(name.clone() + "right"),
+                        from,
+                        2,
+                        first,
+                        &[(3, 0..piece.end)],
+                    );
+                    page.points(&(name + "left"), from, 2, last, &[(3, piece.start..end)]);
                 }
             }
         }

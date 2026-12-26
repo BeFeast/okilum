@@ -1,5 +1,5 @@
 diff --git a/crates/base/src/input/bidi_geometry.rs b/crates/base/src/input/bidi_geometry.rs
-index 5277c4b1..03907fa3 100644
+index 5277c4b1..71824e45 100644
 --- a/crates/base/src/input/bidi_geometry.rs
 +++ b/crates/base/src/input/bidi_geometry.rs
 @@ -1,7 +1,7 @@
@@ -12,7 +12,7 @@ index 5277c4b1..03907fa3 100644
  use unicode_bidi::BidiInfo;
  use unicode_segmentation::UnicodeSegmentation;
  
-@@ -145,6 +145,85 @@ impl Geometry {
+@@ -145,6 +145,87 @@ impl Geometry {
          Self { cells }
      }
  
@@ -70,8 +70,10 @@ index 5277c4b1..03907fa3 100644
 +        right: Option<Pixels>,
 +        rtl: bool,
 +    ) -> Range<usize> {
-+        let from = left.filter(|x| *x >= self.left());
-+        let to = right.filter(|x| *x <= self.right());
++        // An end put on the side of a letter can be off by rounding.
++        let slack = gpui::px(0.5);
++        let from = left.filter(|x| *x >= self.left() - slack);
++        let to = right.filter(|x| *x <= self.right() + slack);
 +        let edge = |x| self.hit(x).and_then(|hit| self.position(hit));
 +        let (from_x, to_x) = (
 +            from.and_then(edge).unwrap_or(self.left()),
@@ -98,7 +100,7 @@ index 5277c4b1..03907fa3 100644
      pub(crate) fn position(&self, caret: Caret) -> Option<Pixels> {
          self.cells.iter().find_map(|cell| match caret.affinity {
              Affinity::Before if cell.source.start == caret.index => Some(cell.leading()),
-@@ -431,6 +510,60 @@ mod tests {
+@@ -431,6 +512,62 @@ mod tests {
          assert_eq!(map.selection(0..2), vec![px(0.)..px(15.)]);
          assert_eq!(map.selection(0..8), vec![px(0.)..px(50.)]);
      }
@@ -149,6 +151,8 @@ index 5277c4b1..03907fa3 100644
 +        // on from both of its ends: the word is taken whole.
 +        assert_eq!(map.drag_range(None, Some(px(21.)), false), 0..6);
 +        assert_eq!(map.drag_range(Some(px(9.)), Some(px(21.)), false), 2..4);
++        assert_eq!(map.drag_range(Some(px(9.)), Some(px(30.01)), false), 0..4);
++        assert_eq!(map.drag_range(Some(px(9.)), Some(px(31.)), false), 0..6);
 +        assert_eq!(map.drag_range(Some(px(-5.)), Some(px(29.)), false), 0..6);
 +        assert_eq!(map.sides(&(0..4), true), Some((px(30.), px(10.))));
 +        assert_eq!(map.sides(&(0..4), false), Some((px(10.), px(30.))));
@@ -159,6 +163,164 @@ index 5277c4b1..03907fa3 100644
  }
  
  #[cfg(test)]
+diff --git a/crates/base/src/selectable_text.rs b/crates/base/src/selectable_text.rs
+index bd5b6f2b..a671d09c 100644
+--- a/crates/base/src/selectable_text.rs
++++ b/crates/base/src/selectable_text.rs
+@@ -7,7 +7,9 @@ use gpui::{
+ };
+ 
+ use crate::{
+-    TextSelectionHandle, TextSelectionRegistration, TextSelectionRun, text::RevealHandlerFn,
++    TextSelectionHandle, TextSelectionRegistration, TextSelectionRun,
++    input::bidi_geometry::{Geometry, has_rtl_script},
++    text::RevealHandlerFn,
+ };
+ 
+ /// Plain text that participates in the window-scoped [`TextSelection`](crate::TextSelection).
+@@ -154,13 +156,15 @@ impl SelectableText {
+         color: Hsla,
+         window: &mut Window,
+     ) {
+-        let (Some(start), Some(end)) = (
+-            layout.position_for_index(range.start),
+-            layout.position_for_index(range.end),
+-        ) else {
+-            return;
+-        };
+-        for bounds in selection_quad_bounds(start, end, layout.bounds(), layout.line_height()) {
++        let quads = bidi_quad_bounds(layout, &range).or_else(|| {
++            Some(selection_quad_bounds(
++                layout.position_for_index(range.start)?,
++                layout.position_for_index(range.end)?,
++                layout.bounds(),
++                layout.line_height(),
++            ))
++        });
++        for bounds in quads.unwrap_or_default() {
+             window.paint_quad(PaintQuad {
+                 bounds,
+                 background: color.into(),
+@@ -180,6 +184,36 @@ struct OwnedSelection {
+     _refresh: Subscription,
+ }
+ 
++/// Where the letters of `range` are drawn in unwrapped text with right-to-left
++/// letters, whose ends are not the ends of what a range covers.
++fn bidi_quad_bounds(layout: &gpui::TextLayout, range: &Range<usize>) -> Option<Vec<Bounds<Pixels>>> {
++    let text = layout.text();
++    let lines = layout.line_layouts();
++    if !has_rtl_script(&text) || lines.iter().any(|line| !line.wrap_boundaries.is_empty()) {
++        return None;
++    }
++    let line_height = layout.line_height();
++    let mut origin = layout.bounds().origin;
++    let mut start = 0;
++    let mut quads = Vec::new();
++    for line in &lines {
++        let end = start + line.len();
++        let (from, to) = (range.start.max(start), range.end.min(end));
++        if from < to {
++            let row = Geometry::from_layout(text.get(start..end)?, &line.unwrapped_layout);
++            quads.extend(row.selection(from - start..to - start).into_iter().map(|span| {
++                Bounds::new(
++                    origin + gpui::point(span.start, Pixels::ZERO),
++                    gpui::size(span.end - span.start, line_height),
++                )
++            }));
++        }
++        origin.y += line_height;
++        start = end + 1;
++    }
++    Some(quads)
++}
++
+ fn selection_quad_bounds(
+     start: Point<Pixels>,
+     end: Point<Pixels>,
+@@ -379,6 +413,82 @@ mod tests {
+         });
+     }
+ 
++    struct BidiTestView(&'static str);
++
++    impl Render for BidiTestView {
++        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++            div()
++                .size_full()
++                .child(TextSelectionLayer)
++                .child(SelectableText::new("bidi", self.0).selection_color(gpui::red()))
++        }
++    }
++
++    /// Shaped with the platform's fonts: the test shaper has no visual order.
++    #[test]
++    fn a_selection_of_right_to_left_text_is_painted_at_its_letters() {
++        // "abc", two Hebrew words and "xyz", then the Hebrew words alone.
++        const HEBREW: &str = "\u{5d0}\u{5d1}\u{5d2} \u{5d3}\u{5d4}\u{5d5}";
++        for (text, part) in [
++            ("abc \u{5d0}\u{5d1}\u{5d2} \u{5d3}\u{5d4}\u{5d5} xyz", HEBREW),
++            (HEBREW, &HEBREW[..6]),
++            (HEBREW, &HEBREW[7..]),
++        ] {
++            let mut cx = TestAppContext::build_with_text_system(
++                gpui::TestDispatcher::new(0),
++                None,
++                gpui_platform::current_platform(true).text_system(),
++            );
++            cx.update(crate::init);
++            {
++                let (_, cx) = cx.add_window_view(|_, _| BidiTestView(text));
++                let start = text.find(part).unwrap();
++                let span = cx.update(|window, cx| {
++                    window.draw(cx).clear(cx);
++                    let style = window.text_style();
++                    let line = window.text_system().shape_line(
++                        text.into(),
++                        style.font_size.to_pixels(window.rem_size()),
++                        &[style.to_run(text.len())],
++                        None,
++                    );
++                    super::Geometry::new(&line).selection(start..start + part.len())
++                });
++                assert_eq!(span.len(), 1);
++                let at = |x| point(x, px(10.));
++                cx.simulate_mouse_down(
++                    at(span[0].start + px(1.)),
++                    MouseButton::Left,
++                    Modifiers::default(),
++                );
++                cx.simulate_mouse_move(
++                    at(span[0].end - px(1.)),
++                    Some(MouseButton::Left),
++                    Modifiers::default(),
++                );
++                cx.update(|window, cx| {
++                    window.draw(cx).clear(cx);
++                    assert_eq!(TextSelection::selected_text(window, cx), part);
++                    let scale = window.scale_factor();
++                    let painted: Vec<_> = window
++                        .painted_quads()
++                        .into_iter()
++                        .filter(|quad| quad.background == gpui::red().into())
++                        .map(|quad| (quad.bounds.left().0 / scale, quad.bounds.right().0 / scale))
++                        .collect();
++                    assert_eq!(painted.len(), 1, "{text:?}: {painted:?}");
++                    let near = |a: f32, b: gpui::Pixels| (a - f32::from(b)).abs() < 1.;
++                    assert!(
++                        near(painted[0].0, span[0].start) && near(painted[0].1, span[0].end),
++                        "{text:?}: {painted:?} is not at {span:?}"
++                    );
++                });
++            }
++            cx.executor().forbid_parking();
++            cx.quit();
++        }
++    }
++
+     struct HighlightedTestView;
+ 
+     impl Render for HighlightedTestView {
 diff --git a/crates/base/src/text/editor_host.rs b/crates/base/src/text/editor_host.rs
 index 7e09909f..d791cb34 100644
 --- a/crates/base/src/text/editor_host.rs
@@ -187,7 +349,7 @@ index 7e09909f..d791cb34 100644
              bounds: layout.bounds(),
              len: layout.len(),
 diff --git a/crates/base/src/text/inline.rs b/crates/base/src/text/inline.rs
-index 788adfc0..1d9ff300 100644
+index 788adfc0..7495ca59 100644
 --- a/crates/base/src/text/inline.rs
 +++ b/crates/base/src/text/inline.rs
 @@ -1,6 +1,7 @@
@@ -369,7 +531,7 @@ index 788adfc0..1d9ff300 100644
          let glyphs = layout
              .runs
              .iter()
-@@ -2842,18 +2876,35 @@ fn range_carets(
+@@ -2842,18 +2876,28 @@ fn range_carets(
      align: TextAlign,
      range: &Range<usize>,
      row: Option<Bounds<Pixels>>,
@@ -378,23 +540,16 @@ index 788adfc0..1d9ff300 100644
 -    let caret = |index| {
 -        let position = aligned_position_for_index(text_layout, align, index)?;
 -        Some(match row {
-+    let bidi = Geometry::of_bidi_row(&text_layout.text(), &text_layout.line_layouts())
-+        .and_then(|bidi| bidi.sides(range, rtl));
-+    let (start, end) = match bidi {
-+        Some((start, end)) => {
-+            let bounds = text_layout.bounds();
-+            let origin = bounds.origin
-+                + point(
-+                    aligned_row_left(align, bounds.size.width, text_layout.line_layouts()[0].unwrapped_layout.width),
-+                    px(0.),
-+                );
-+            (origin + point(start, px(0.)), origin + point(end, px(0.)))
-+        }
-+        None => (
-+            aligned_position_for_index(text_layout, align, range.start)?,
-+            aligned_position_for_index(text_layout, align, range.end)?,
-+        ),
-+    };
++    let lines = text_layout.line_layouts();
++    let bounds = text_layout.bounds();
++    let row_width = lines.first()?.unwrapped_layout.width;
++    let (start, end) = crate::text_selection::range_ends(
++        Geometry::of_bidi_row(&text_layout.text(), &lines),
++        bounds.origin + point(aligned_row_left(align, bounds.size.width, row_width), px(0.)),
++        range,
++        rtl,
++        |index| aligned_position_for_index(text_layout, align, index),
++    )?;
 +    let caret = |position: Point<Pixels>| {
 +        match row {
              Some(row) => crate::touch_selection::caret_line_box(
@@ -410,7 +565,7 @@ index 788adfc0..1d9ff300 100644
  }
  
  trait SelectionGeometry {
-@@ -2910,6 +2961,7 @@ fn project_selection(
+@@ -2910,6 +2954,7 @@ fn project_selection(
      selection_bounds: Option<Bounds<Pixels>>,
      selection_start: Point<Pixels>,
      selection_end: Point<Pixels>,
@@ -418,7 +573,7 @@ index 788adfc0..1d9ff300 100644
  ) -> Option<Selection> {
      text_layout
          .with_lines(|lines| {
-@@ -2923,6 +2975,7 @@ fn project_selection(
+@@ -2923,6 +2968,7 @@ fn project_selection(
                      align,
                      align_width: text_layout.align_width(),
                      selection_bounds,
@@ -426,7 +581,7 @@ index 788adfc0..1d9ff300 100644
                  },
                  selection_start,
                  selection_end,
-@@ -3278,8 +3331,8 @@ mod row_selection_tests {
+@@ -3278,8 +3324,8 @@ mod row_selection_tests {
                          let expected = text[range].trim_end_matches('\n');
                          for (start, end) in [(before, after), (after, before)] {
                              for selection in [
@@ -437,7 +592,7 @@ index 788adfc0..1d9ff300 100644
                              ] {
                                  let selection = selection.expect("the row is selected");
                                  let selected = &text[selection.start..selection.end];
-@@ -3463,6 +3516,7 @@ mod row_selection_tests {
+@@ -3463,6 +3509,7 @@ mod row_selection_tests {
                                  selection_bounds,
                                  start,
                                  end,
@@ -445,7 +600,7 @@ index 788adfc0..1d9ff300 100644
                              );
                              let actual_painted = project_selection(
                                  text,
-@@ -3471,6 +3525,7 @@ mod row_selection_tests {
+@@ -3471,6 +3518,7 @@ mod row_selection_tests {
                                  selection_bounds,
                                  start,
                                  end,
@@ -701,8 +856,64 @@ index 8f552f00..da44a70d 100644
          }
      }
  }
+diff --git a/crates/base/src/text/text_view.rs b/crates/base/src/text/text_view.rs
+index 75350bd5..0ae5d90b 100644
+--- a/crates/base/src/text/text_view.rs
++++ b/crates/base/src/text/text_view.rs
+@@ -2157,6 +2157,51 @@ mod tests {
+         }
+     }
+ 
++    #[gpui::test]
++    fn a_drag_from_a_formula_in_right_to_left_text_keeps_the_formula(cx: &mut TestAppContext) {
++        const FIRST: &str = "\u{5e9}\u{5dc}\u{5d5}\u{5dd}";
++        const LAST: &str = "\u{5e2}\u{5d5}\u{5dc}\u{5dd}";
++        cx.update(crate::init);
++        let (root, cx) = cx.add_window_view(|_, cx| InlinePluginTestRoot {
++            text_view: cx
++                .new(|cx| TextViewState::markdown(&format!("{FIRST} $x$ {LAST}"), cx)),
++            width: px(420.),
++            font_size: px(16.),
++            source_format: false,
++            prepared_size: None,
++        });
++        let cx: &mut VisualTestContext = cx;
++        cx.run_until_parked();
++        cx.update(|window, cx| window.draw(cx).clear(cx));
++        let regions = root.read_with(cx, |root, cx| {
++            root.text_view.read(cx).selection_adapter.text_bounds()
++        });
++        assert!(regions[0].left() > regions[1].left() && regions[1].left() > regions[2].left());
++        for (to, expected) in [
++            (regions[0].center(), format!("{FIRST} x\u{b2}")),
++            (regions[2].center(), format!("x\u{b2} {LAST}")),
++        ] {
++            let press = |click_count| MouseDownEvent {
++                position: regions[1].center(),
++                modifiers: Modifiers::default(),
++                button: MouseButton::Left,
++                click_count,
++                first_mouse: false,
++            };
++            cx.simulate_event(press(1));
++            cx.simulate_mouse_up(regions[1].center(), MouseButton::Left, Modifiers::default());
++            cx.simulate_event(press(2));
++            cx.update(|window, cx| window.draw(cx).clear(cx));
++            cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
++            cx.update(|window, cx| window.draw(cx).clear(cx));
++            let selected =
++                root.read_with(cx, |root, cx| root.text_view.read(cx).selected_text());
++            assert_eq!(selected.trim(), expected);
++            cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
++            cx.update(|window, cx| window.draw(cx).clear(cx));
++        }
++    }
++
+     #[gpui::test]
+     fn inline_resource_size_update_reflows_without_changing_selection(cx: &mut TestAppContext) {
+         cx.update(crate::init);
 diff --git a/crates/base/src/text_selection.rs b/crates/base/src/text_selection.rs
-index 749f53ba..3221ddbd 100644
+index 749f53ba..8081f2f0 100644
 --- a/crates/base/src/text_selection.rs
 +++ b/crates/base/src/text_selection.rs
 @@ -19,6 +19,7 @@ use gpui::{
@@ -937,22 +1148,49 @@ index 749f53ba..3221ddbd 100644
                  ));
              }
          },
-@@ -1173,6 +1232,14 @@ fn unit_carets(
+@@ -1173,12 +1232,39 @@ fn unit_carets(
          return None;
      }
      let line_height = run.layout.line_height();
-+    if let Some(row) = run.bidi_row() {
-+        let (start, end) = row.sides(&range, run.rtl)?;
-+        let origin = run.layout.bounds().origin;
-+        return Some((
-+            caret_line_box(origin + point(start, px(0.)), line_height),
-+            caret_line_box(origin + point(end, px(0.)), line_height),
-+        ));
-+    }
++    let (start, end) = range_ends(
++        run.bidi_row(),
++        run.layout.bounds().origin,
++        &range,
++        run.rtl,
++        |index| run.layout.position_for_index(index),
++    )?;
      Some((
-         caret_line_box(run.layout.position_for_index(range.start)?, line_height),
-         caret_line_box(run.layout.position_for_index(range.end)?, line_height),
-@@ -1562,19 +1629,21 @@ impl TextSelectionHandle {
+-        caret_line_box(run.layout.position_for_index(range.start)?, line_height),
+-        caret_line_box(run.layout.position_for_index(range.end)?, line_height),
++        caret_line_box(start, line_height),
++        caret_line_box(end, line_height),
+     ))
+ }
+ 
++/// Where `range` of a piece of text starts and ends the way its paragraph
++/// reads: in a right-to-left one (`rtl`) it starts on the right, also when the
++/// piece itself holds only Latin text or digits.
++///
++/// `bidi` is the geometry of a piece with right-to-left letters, whose row
++/// starts at `origin`; `position_for_index` places any other piece.
++pub(crate) fn range_ends(
++    bidi: Option<Geometry>,
++    origin: Point<Pixels>,
++    range: &Range<usize>,
++    rtl: bool,
++    position_for_index: impl Fn(usize) -> Option<Point<Pixels>>,
++) -> Option<(Point<Pixels>, Point<Pixels>)> {
++    if let Some((start, end)) = bidi.and_then(|bidi| bidi.sides(range, rtl)) {
++        return Some((origin + point(start, px(0.)), origin + point(end, px(0.))));
++    }
++    let (left, right) = (position_for_index(range.start)?, position_for_index(range.end)?);
++    Some(if rtl { (right, left) } else { (left, right) })
++}
++
+ type FocusCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+ type PreservePointerPredicate = Rc<dyn Fn(&MouseDownEvent) -> bool>;
+ type ClearHandler = Rc<dyn Fn(&mut App)>;
+@@ -1562,19 +1648,21 @@ impl TextSelectionHandle {
      /// Lets a drag from a double or triple click that this participant
      /// selected for itself, from the caret `start` to the caret `end` in
      /// window coordinates, extend the selection by the same unit through the
@@ -976,7 +1214,7 @@ index 749f53ba..3221ddbd 100644
                  state.hold_unit(unit, cx);
              }
          });
-@@ -1811,6 +1880,8 @@ struct SelectionUnit {
+@@ -1811,6 +1899,8 @@ struct SelectionUnit {
      end: SelectionEndpoint,
      /// The heights of the rows the unit starts and ends on.
      row_heights: (Pixels, Pixels),
@@ -985,7 +1223,7 @@ index 749f53ba..3221ddbd 100644
  }
  
  /// What a long press left behind: the handles and the edit menu.
-@@ -2825,9 +2896,12 @@ impl WindowSelectionState {
+@@ -2825,9 +2915,12 @@ impl WindowSelectionState {
              return None;
          }
          let participant = hit.participant?.upgrade()?;
@@ -1001,7 +1239,7 @@ index 749f53ba..3221ddbd 100644
          self.anchor = Some(unit.start.clone());
          self.cursor = Some(unit.end.clone());
          self.drag_containment = None;
-@@ -2846,6 +2920,7 @@ impl WindowSelectionState {
+@@ -2846,6 +2939,7 @@ impl WindowSelectionState {
          start: Bounds<Pixels>,
          end: Bounds<Pixels>,
          click_count: usize,
@@ -1009,7 +1247,7 @@ index 749f53ba..3221ddbd 100644
          cx: &App,
      ) -> Option<SelectionUnit> {
          let registration = self
-@@ -2873,6 +2948,7 @@ impl WindowSelectionState {
+@@ -2873,6 +2967,7 @@ impl WindowSelectionState {
              start: to_endpoint(start.origin),
              end: to_endpoint(end.origin),
              row_heights: (start.size.height, end.size.height),
@@ -1017,7 +1255,7 @@ index 749f53ba..3221ddbd 100644
          })
      }
  
-@@ -2908,9 +2984,13 @@ impl WindowSelectionState {
+@@ -2908,9 +3003,13 @@ impl WindowSelectionState {
              return;
          };
          let (start_height, end_height) = unit.row_heights;
@@ -1034,7 +1272,7 @@ index 749f53ba..3221ddbd 100644
          if !before && !after {
              // A participant's own multi-click selection stands until the
              // pointer leaves it.
-@@ -2946,13 +3026,9 @@ impl WindowSelectionState {
+@@ -2946,13 +3045,9 @@ impl WindowSelectionState {
          }
          let participant = endpoint.participant.as_ref()?.upgrade()?;
          let runs = participant.read(cx).runs.borrow();
@@ -1049,7 +1287,7 @@ index 749f53ba..3221ddbd 100644
              .index_for_position(position)
              .unwrap_or_else(|closest| closest);
          let (start, end) = unit_carets(run, offset, click_count)?;
-@@ -5431,6 +5507,7 @@ mod tests {
+@@ -5431,6 +5526,7 @@ mod tests {
              align: gpui::TextAlign::Left,
              align_width: px(100.),
              selection_bounds: None,
