@@ -7,7 +7,7 @@
 //! of what all rows share ([`RowEnv`]), so an unchanged line keeps it when
 //! the lines above it move.
 use super::*;
-use gpui::{size, AvailableSpace, Style};
+use gpui::{prelude::FluentBuilder as _, size, AvailableSpace, Style};
 use gpui_base::text::{LetterGradient, TextViewStyle};
 use std::cell::OnceCell;
 use std::hash::{Hash as _, Hasher as _};
@@ -377,6 +377,7 @@ impl DisplayLines {
             marked.push((rel, mark));
         }
         let mut pos = 0usize;
+        let has_code = marked.iter().any(|(_, mark)| mark.code);
         for (range, mark) in disjoint_marks(marked) {
             if range.start > pos {
                 paragraph.push(InlineNode::new(line[pos..range.start].to_owned()));
@@ -474,7 +475,7 @@ impl DisplayLines {
             spelling_ranges: line_spelling,
             heading_rule,
             prefix,
-            column_text: (key & PREFIX_LEAF != 0).then(|| line.to_owned()),
+            column_text: (key & PREFIX_LEAF != 0 && !has_code).then(|| line.to_owned()),
         }
     }
 }
@@ -927,16 +928,18 @@ impl Flow {
                 rcx = rcx.with_foreground_ranges(leaf.key, leaf.markers.clone());
             }
         }
-        // The prefix keeps its natural width up to half the text width;
-        // deeper nesting hangs left of the text column, as the native
-        // editor did (#1641).
-        let natural = leaf.prefix.as_deref().map(|prefix| {
-            column_width(
-                prefix.column_text.as_deref().unwrap_or_default(),
+        // The prefix is as wide as it is drawn: its column is laid out from
+        // the prefix itself, in its fonts and with the box of its code
+        // (#4422). A prefix in the note's font also gets the pixel to spare
+        // it always had.
+        let least = leaf.prefix.as_deref().and_then(|prefix| {
+            let text = prefix.column_text.as_deref()?;
+            Some(column_width(
+                text,
                 self.font_family.as_ref(),
                 scaled_size,
                 window,
-            )
+            ))
         });
         let mut render_leaf = |leaf: &ProjectedLeaf| {
             let single = [&leaf.block];
@@ -944,24 +947,33 @@ impl Flow {
             leaf.block
                 .render_with_id(ElementId::Integer(leaf.key), pos, &rcx, window, cx)
         };
-        let rendered = match (leaf.prefix.as_deref(), natural) {
-            (Some(prefix), Some(natural)) => {
-                let column = natural.min(self.text_width / 2.);
+        let rendered = match leaf.prefix.as_deref() {
+            Some(prefix) => {
                 let prefix_el = render_leaf(prefix);
                 let body_el = render_leaf(&leaf);
+                // Up to half the text width; deeper nesting hangs left of
+                // the text column, as the native editor did (#1641).
                 div()
                     .flex()
                     .w_full()
                     .child(
                         div()
+                            .flex()
                             .flex_none()
-                            .w(column)
-                            .child(div().w(natural).ml(column - natural).child(prefix_el)),
+                            .justify_end()
+                            .max_w(self.text_width / 2.)
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .whitespace_nowrap()
+                                    .when_some(least, |column, least| column.min_w(least))
+                                    .child(prefix_el),
+                            ),
                     )
                     .child(div().flex_1().min_w_0().child(body_el))
                     .into_any_element()
             }
-            _ => render_leaf(&leaf),
+            None => render_leaf(&leaf),
         };
         let mut row = div()
             .w_full()
