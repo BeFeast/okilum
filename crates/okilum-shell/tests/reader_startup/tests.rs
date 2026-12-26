@@ -1910,6 +1910,54 @@ fn issue4384_a_restart_from_an_older_build_keeps_every_note(cx: &mut TestAppCont
     issue4384_restart_while_loading(true, cx);
 }
 
+/// Drafts are not reopened by an update restart, so they do not stay in the
+/// list of windows either.
+#[gpui::test]
+fn issue4384_a_draft_of_a_restart_does_not_stay_saved(cx: &mut TestAppContext) {
+    let session = Issue4346::new(&[1]);
+    let drafts = okilum_shell_kit::draft_storage::ACTIVE;
+    let draft = session.state.join(drafts).join("one");
+    std::fs::create_dir_all(&draft).unwrap();
+    std::fs::write(draft.join("Untitled.md"), "# Draft\n").unwrap();
+    session.save(&[
+        (&session.two, "note.md", true),
+        (&draft, "Untitled.md", false),
+    ]);
+    assert_eq!(
+        session.saved().len(),
+        2,
+        "control: the draft is in the list"
+    );
+    let restart = harness::UpdateRestart::quick(draft, "Untitled.md");
+    session.restart(restart, cx);
+    issue4240_settle(cx);
+    session.quit(cx);
+    assert_eq!(session.saved(), std::slice::from_ref(&session.two));
+}
+
+/// The folder of the only window comes back without its note while startup
+/// runs: the vault opens on what it has, not a window with an error.
+#[gpui::test]
+fn issue4384_the_fallback_opens_a_vault_whose_note_is_gone(cx: &mut TestAppContext) {
+    let session = Issue4346::new(&[1]);
+    let release = session.start_held(cx);
+    let window = cx.windows()[0];
+    let away = Issue4346::move_away(&session.two);
+    release.try_send(()).unwrap();
+    cx.run_until_parked();
+    assert!(Issue4346::load_ended(cx), "control: the load failed");
+    assert!(!Issue4346::close(window, cx), "control: the close waits");
+    cx.run_until_parked();
+    std::fs::rename(away, &session.two).unwrap();
+    std::fs::rename(session.two.join("note.md"), session.two.join("new.md")).unwrap();
+    issue4240_settle(cx);
+    let two = std::slice::from_ref(&session.two);
+    assert_eq!(cx.windows().len(), 1);
+    assert_eq!(issue4240_shown(cx), two, "the vault is not open");
+    session.quit(cx);
+    assert_eq!(session.saved(), two, "once");
+}
+
 /// The saved list is damaged at an update restart, and the app quits before
 /// all its windows have opened.
 #[gpui::test]

@@ -98,6 +98,15 @@ impl UpdateRestart {
         }])
     }
 
+    /// One single-file window, such as a draft.
+    pub fn quick(root: PathBuf, note: &str) -> Self {
+        let note = Some(note.to_owned());
+        Self(vec![crate::reader_update_restart::Window::Quick {
+            root,
+            note,
+        }])
+    }
+
     pub fn restore(self, state: PathBuf, cx: &mut App) {
         let opts = Opts {
             restart_windows: self.0,

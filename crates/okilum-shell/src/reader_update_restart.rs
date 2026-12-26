@@ -114,7 +114,7 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
     base.single_file = false;
     base.reusable_roots.clear();
     base.restore_workspace = true;
-    let mut windows: Vec<_> = windows.into_iter().map(Window::recorded).collect();
+    let windows: Vec<_> = windows.into_iter().map(Window::recorded).collect();
     list::restarting(windows.clone(), cx);
     let attempt = okilum_shell_platform::first_window::attempt();
     cx.spawn(async move |cx| {
@@ -122,13 +122,15 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
         let mut opened = false;
         let state = base.session_directory.clone();
         let documents = cx.background_executor().spawn(async move {
-            if let Some(state) = state.or_else(|| crate::reader_history::state_directory().ok()) {
-                let scratch = okilum_shell_kit::draft_storage::Storage::new(&state);
-                windows.retain(|((root, _), _)| !scratch.contains(root));
-            }
-            windows
+            let state = state.or_else(|| crate::reader_history::state_directory().ok());
+            let scratch = (state.as_deref()).map(okilum_shell_kit::draft_storage::Storage::new);
+            (windows.into_iter())
+                .partition(|((root, _), _)| scratch.as_ref().is_some_and(|s| s.contains(root)))
         });
-        for window in documents.await {
+        let (drafts, windows): (Vec<Recorded>, Vec<Recorded>) = documents.await;
+        // Drafts are not reopened, so nothing would take them off the list.
+        cx.update(|cx| (drafts.iter()).for_each(|draft| list::replace(&as_saved(draft), None, cx)));
+        for window in windows {
             let saved = as_saved(&window);
             let ((root, note), single_file) = window;
             if !single_file {

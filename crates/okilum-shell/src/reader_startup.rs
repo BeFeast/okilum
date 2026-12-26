@@ -286,7 +286,7 @@ async fn launch_task(
                 read_fallback(dir, cx).await
             }
         };
-        open_fallback(opts, fallback, cx);
+        open_fallback(opts, fallback, cx).await;
     }
 }
 
@@ -303,11 +303,29 @@ async fn read_fallback(directory: Option<PathBuf>, cx: &mut AsyncApp) -> Fallbac
 /// screen.
 pub(crate) async fn fall_back(opts: Opts, cx: &mut AsyncApp) {
     let fallback = read_fallback(opts.session_directory.clone(), cx).await;
-    open_fallback(opts, fallback, cx);
+    open_fallback(opts, fallback, cx).await;
 }
 
-fn open_fallback(mut opts: Opts, fb: FallbackData, cx: &mut AsyncApp) {
+async fn open_fallback(mut opts: Opts, fb: FallbackData, cx: &mut AsyncApp) {
     let (history, status, listing) = (fb.history, fb.status, fb.listing);
+    // Its folder is back, so this opens a window that was kept (#4384): on its
+    // note, or on the last document if that note is gone.
+    let kept = match &history {
+        Ok((_, _, Some((_, Ok(intent))))) => cx
+            .update(|cx| super::reader_open_windows::kept(&intent.root, intent.single_file, cx))
+            .map(|saved| {
+                cx.background_executor().spawn(async move {
+                    let ((root, note), _) = &saved;
+                    let note = note.clone().filter(|note| root.join(note).is_file());
+                    (saved, note)
+                })
+            }),
+        _ => None,
+    };
+    let kept = match kept {
+        Some(kept) => Some(kept.await),
+        None => None,
+    };
     cx.update(|cx| {
         super::vault_name::remember(fb.names, cx);
         super::vault_name::remember_sync(fb.sync_names, cx);
@@ -375,10 +393,9 @@ fn open_fallback(mut opts: Opts, fb: FallbackData, cx: &mut AsyncApp) {
             // quick viewer on the folder it was opened with, not on the
             // folder of its last document (#3124).
             opts.single_file |= intent.single_file;
-            // Its folder is back, so this opens a window that was kept (#4384).
-            opts.saved = super::reader_open_windows::kept(&last, opts.single_file, cx);
-            let saved = opts.saved.as_ref().and_then(|((_, note), _)| note.clone());
-            opts.note = saved.or(intent.note);
+            let (saved, note) = kept.unzip();
+            opts.saved = saved;
+            opts.note = note.flatten().or(intent.note);
             opts.vault = Some(intent.root);
             if let Err(error) = reader_open::open_window(opts, cx) {
                 diagnostic_error!("Cannot open {}: {error:#}", last.display());
