@@ -6,37 +6,43 @@ use super::tests::viewport;
 use super::typing_cost_tests::{open_note, Note};
 use ::core::prelude::v1::test;
 use gpui::*;
+use okilum_shell_kit::brand::MONO_FONT;
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 /// "a small harbor on the coast " and "a tall lighthouse" in Hebrew.
-const WORDS: &str =
+pub(super) const WORDS: &str =
     "\u{5e0}\u{5de}\u{5dc} \u{5e7}\u{5d8}\u{5df} \u{5e2}\u{5dc} \u{5d4}\u{5d7}\u{5d5}\u{5e3} ";
-const TOWER: &str = "\u{5de}\u{5d2}\u{5d3}\u{5dc}\u{5d5}\u{5e8} \u{5d2}\u{5d1}\u{5d5}\u{5d4}";
+pub(super) const TOWER: &str =
+    "\u{5de}\u{5d2}\u{5d3}\u{5dc}\u{5d5}\u{5e8} \u{5d2}\u{5d1}\u{5d5}\u{5d4}";
 /// Glyphs are drawn this much larger to measure their ink.
 const ZOOM: f32 = 8.;
 
 /// A glyph of a shaped row, in pixels from the left end of the row.
-#[derive(Clone, Debug)]
-struct Glyph {
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Glyph {
     /// Its first byte in the row.
-    index: usize,
-    left: f32,
+    pub index: usize,
+    pub left: f32,
     /// `None` when it draws nothing.
-    ink: Option<(f32, f32)>,
+    pub ink: Option<(f32, f32)>,
 }
 
-#[derive(Clone, Debug)]
-struct Shaped {
-    text: String,
-    width: f32,
-    glyphs: Vec<Glyph>,
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Shaped {
+    pub text: String,
+    /// All of it is in Okilum's code font.
+    pub code: bool,
+    pub width: f32,
+    pub glyphs: Vec<Glyph>,
 }
 
 /// The platform's text system, which also keeps every line it shapes.
 struct Recorder {
     shaper: Arc<dyn PlatformTextSystem>,
+    code_fonts: Mutex<HashSet<FontId>>,
     lines: Arc<Mutex<Vec<Shaped>>>,
 }
 
@@ -69,7 +75,11 @@ impl PlatformTextSystem for Recorder {
         self.shaper.all_font_names()
     }
     fn font_id(&self, descriptor: &Font) -> anyhow::Result<FontId> {
-        self.shaper.font_id(descriptor)
+        let id = self.shaper.font_id(descriptor)?;
+        if descriptor.family == MONO_FONT {
+            self.code_fonts.lock().unwrap().insert(id);
+        }
+        Ok(id)
     }
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
         self.shaper.font_metrics(font_id)
@@ -107,8 +117,10 @@ impl PlatformTextSystem for Recorder {
             }));
         }
         glyphs.sort_by(|a, b| a.left.total_cmp(&b.left));
+        let code_fonts = self.code_fonts.lock().unwrap();
         self.lines.lock().unwrap().push(Shaped {
             text: text.to_owned(),
+            code: runs.iter().all(|run| code_fonts.contains(&run.font_id)),
             width: layout.width.into(),
             glyphs,
         });
@@ -117,6 +129,19 @@ impl PlatformTextSystem for Recorder {
     fn recommended_rendering_mode(&self, font_id: FontId, size: Pixels) -> TextRenderingMode {
         self.shaper.recommended_rendering_mode(font_id, size)
     }
+}
+
+/// An app with the platform's fonts and Okilum's, and the lines it shapes.
+pub(super) fn recording_context() -> (TestAppContext, Arc<Mutex<Vec<Shaped>>>) {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let recorder = Arc::new(Recorder {
+        shaper: gpui_platform::current_platform(true).text_system(),
+        code_fonts: Mutex::default(),
+        lines: lines.clone(),
+    });
+    let cx = TestAppContext::build_with_text_system(TestDispatcher::new(0), None, recorder);
+    cx.update(|cx| okilum_shell_kit::brand::load_fonts(cx).unwrap());
+    (cx, lines)
 }
 
 /// A drawn row of the paragraph.
@@ -131,13 +156,7 @@ struct Row {
 
 /// The rows of `lines` in Source, and the note they are in.
 fn with_rows(lines: &[String], check: impl FnOnce(&mut Note, &str, &[Row])) {
-    let recorded = Arc::new(Mutex::new(Vec::new()));
-    let recorder = Arc::new(Recorder {
-        shaper: gpui_platform::current_platform(true).text_system(),
-        lines: recorded.clone(),
-    });
-    let mut cx = TestAppContext::build_with_text_system(TestDispatcher::new(0), None, recorder);
-    cx.update(|cx| okilum_shell_kit::brand::load_fonts(cx).unwrap());
+    let (mut cx, recorded) = recording_context();
     let head = "The first line\n\n";
     let body = lines.join("\n");
     let text = format!("{head}{body}\n\nThe last line\n");
@@ -181,7 +200,7 @@ fn with_rows(lines: &[String], check: impl FnOnce(&mut Note, &str, &[Row])) {
 
 /// Each character but a space has a glyph that draws something, and no two of
 /// them draw in the same place.
-fn unreadable(row: &Shaped) -> Option<String> {
+pub(super) fn unreadable(row: &Shaped) -> Option<String> {
     let glyph = |at: usize| row.glyphs.iter().find(|glyph| glyph.index == at);
     for (at, ch) in row.text.char_indices().filter(|(_, ch)| *ch != ' ') {
         if glyph(at).is_none_or(|glyph| glyph.ink.is_none()) {
