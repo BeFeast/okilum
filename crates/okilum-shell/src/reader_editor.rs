@@ -3311,7 +3311,11 @@ impl Reader {
                     if let Some(notice) = reader
                         .link_notice
                         .as_deref()
-                        .filter(|n| n.starts_with(CONFLICT_NOTICE))
+                        // Lookups of one version overlap (#4380): say it once.
+                        .filter(|n| {
+                            n.starts_with(CONFLICT_NOTICE)
+                                && !n.contains("A newer version arrived from")
+                        })
                     {
                         reader.link_notice = Some(
                             notice

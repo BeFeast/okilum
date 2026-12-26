@@ -921,3 +921,79 @@ fn issue4377_code_file_compare_says_the_file_changed_again(cx: &mut TestAppConte
     keep_mine(visual, &reader);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), mine);
 }
+
+/// Loopback Syncthing REST double: "Laptop" sent the version `remote line`.
+#[cfg(target_os = "linux")]
+fn serve_origin(vault: &Path) -> std::net::SocketAddr {
+    use std::io::{BufRead, BufReader};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = serde_json::json!({
+        "folders": [{"id": "vault", "path": vault}],
+        "devices": [{"deviceID": "AAAAAAA-LOCAL", "name": "Desktop"},
+                    {"deviceID": "BBBBBBB-REMOTE", "name": "Laptop"}],
+    });
+    let version = serde_json::json!({"size": 12, "numBlocks": 1, "version": ["BBBBBBB:1"],
+        "modifiedBy": "BBBBBBB", "blocksHash": "TySb+a4YDBNk45oMorddvkviK/qHGlJanSTJWfALCGc="});
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let request = lines.next().unwrap().unwrap();
+            lines.find(|line| line.as_ref().is_ok_and(String::is_empty));
+            let body = match request.split(['?', ' ']).nth(1).unwrap() {
+                "/rest/system/status" => serde_json::json!({"myID": "AAAAAAA-LOCAL"}),
+                "/rest/system/version" => serde_json::json!({"version": "v2.1.6"}),
+                "/rest/config" => config.clone(),
+                "/rest/db/file" => serde_json::json!({"local": version, "global": version}),
+                other => panic!("unexpected request {other}"),
+            }
+            .to_string();
+            let length = body.len();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}").unwrap();
+        }
+    });
+    address
+}
+
+/// A save finds a newer version, and Compare versions is chosen before the
+/// computer it came from is known: both ask for the name of the same version.
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn issue4380_overlapping_lookups_name_the_computer_once(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let (reader, visual) = conflicted(cx, &base, 0, "note.md", "theirs B\n");
+    visual.update(|window, cx| reader.toggle_compare(window, cx));
+    look(visual);
+
+    let home = base.join("connection");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let address = serve_origin(&base.join("vault"));
+    let config = home.join("config.xml");
+    std::fs::write(&config, format!(r#"<configuration><gui tls="false"><address>{address}</address><apikey>synthetic</apikey></gui></configuration>"#)).unwrap();
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(home.join("cert.pem"), b"synthetic certificate").unwrap();
+    let controller =
+        okilum_sync_controller::direct::Controller::open(base.join("direct"), vec![config])
+            .unwrap();
+    visual.update(|_, cx| {
+        okilum_shell_sync::reader_settings_sync::install_controller(controller, cx)
+    });
+
+    std::fs::write(base.join("vault/note.md"), "remote line\n").unwrap();
+    let arrived = "A newer version arrived from Laptop.";
+    visual.update(|window, cx| {
+        assert!(!reader.save_source(cx));
+        let notice = reader.link_notice(cx).unwrap();
+        assert!(notice.contains("changed again"), "control: {notice}");
+        assert!(!notice.contains(arrived), "control: not known yet");
+        reader.toggle_compare(window, cx);
+    });
+    // Both answers, before the file watcher reads the note and starts over.
+    visual.run_until_parked();
+    let notice = visual.read(|cx| reader.link_notice(cx)).unwrap();
+    assert_eq!(notice.matches(arrived).count(), 1, "{notice}");
+}

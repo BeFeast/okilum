@@ -129,6 +129,14 @@ pub fn shared(window: &mut Window, cx: &mut App) -> Entity<SyncSettings> {
     cx.set_global(BackgroundSync(view.clone()));
     view
 }
+/// Makes `controller` the running one, without a window or a refresh.
+#[cfg(any(test, feature = "test-support"))]
+pub fn install_controller(controller: Controller, cx: &mut App) {
+    let mut settings = SyncSettings::idle();
+    settings.controller = Some(controller);
+    let view = cx.new(|_| settings);
+    cx.set_global(BackgroundSync(view));
+}
 /// Reuse an already running controller; a conflict never starts Sync or
 /// discovers credentials on the UI thread merely to decorate a notice.
 pub fn active_controller(cx: &App) -> Option<Controller> {
