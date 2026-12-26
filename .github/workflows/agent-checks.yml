@@ -22,10 +22,6 @@ on:
         required: false
         type: boolean
         default: false
-      publication_baseline:
-        description: 'Optional public main SHA for same-host editor publication controls'
-        required: false
-        type: string
 
 permissions:
   contents: read
@@ -239,7 +235,6 @@ jobs:
     env:
       OKILUM_SOURCE_COMMIT: ${{ github.sha }}
       OKILUM_PRE_MERGE_PART: ${{ matrix.part }}
-      PUBLICATION_BASELINE: ${{ inputs.publication_baseline }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -545,17 +540,6 @@ jobs:
         env:
           CARGO_NET_OFFLINE: 'true'
         run: tini -s -- bash scripts/ci/test-group.sh agent-linux-rust 3000 bash scripts/ci/linux-rust-tests.sh
-      - name: Compare editor publication with pinned main on this host
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && inputs.publication_baseline != '' }}
-        env:
-          PUBLICATION_BASELINE: ${{ inputs.publication_baseline }}
-          TMPDIR: ${{ runner.temp }}
-          CARGO_NET_OFFLINE: 'true'
-        run: |
-          source scripts/ci/test-nofile.sh
-          [[ "$PUBLICATION_BASELINE" =~ ^[0-9a-f]{40}$ ]]
-          git fetch --no-tags https://github.com/BeFeast/okilum.git "$PUBLICATION_BASELINE"
-          python3 scripts/perf/editor/publication-controls.py "$PUBLICATION_BASELINE"
       - name: Save Rust downloads and target cache
         if: ${{ (!cancelled() && steps.cache.outputs.cache-hit != 'true') && github.ref == 'refs/heads/main' }}
         uses: actions/cache/save@v4
@@ -582,7 +566,6 @@ jobs:
     timeout-minutes: 45
     env:
       OKILUM_SOURCE_COMMIT: ${{ github.sha }}
-      PUBLICATION_BASELINE: ${{ inputs.publication_baseline }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -665,9 +648,6 @@ jobs:
       - name: Warm Linux Rust suites offline
         if: ${{ steps.pool.outputs.kind == 'verdict' && startsWith(github.ref, 'refs/heads/agent-checks-benchmark/') }}
         run: bash scripts/ci/pool-phase.sh "Warm Linux Rust suites offline"
-      - name: Compare editor publication with pinned main on this host
-        if: ${{ steps.pool.outputs.kind == 'verdict' && inputs.publication_baseline != '' }}
-        run: bash scripts/ci/pool-phase.sh "Compare editor publication with pinned main on this host"
       # Every shard and every recorded phase, including phases without their own
       # step above and a phase one shard skipped after an earlier failure.
       - name: Verify every pool shard and phase passed

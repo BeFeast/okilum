@@ -254,7 +254,7 @@ pool_phase() { printf '%s\\t%s\\n' "$1" "$(tr '\\n' ' ' <<<"${*:2}")"; }
         self.assertEqual(require["env"], {"PART_RECEIPT": "${{ steps.pool.outputs[matrix.part] }}"})
         self.assertTrue(require["run"].startswith("python3 scripts/ci/hosted-pre-merge.py --require-pass\n"))
         self.assertEqual(part["runs-on"], seed["runs-on"])
-        self.assertEqual({k: v for k, v in part["env"].items() if k != "PUBLICATION_BASELINE"}, seed["env"])
+        self.assertEqual(part["env"], seed["env"])
         packages = lambda job: step(job, "Install system libraries")["run"].replace("${{ matrix.packages }}", "").split()
         self.assertEqual(packages(part), packages(seed))
         cached = [leg["part"] for leg in part["strategy"]["matrix"]["include"] if leg["part"] != "checks"]

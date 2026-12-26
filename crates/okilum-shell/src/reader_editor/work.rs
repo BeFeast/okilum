@@ -18,8 +18,8 @@ thread_local! {
     static DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 // A whole App update includes native input and GPUI test-executor bookkeeping.
-// Scope app editor/persistence entry points to match this issue's layer. The
-// same scopes are overlaid on origin/main; actual allocations are intercepted.
+// Scope app editor/persistence entry points to match this issue's layer.
+// Actual allocations are intercepted.
 pub struct Scope(std::time::Instant);
 pub fn scope() -> Scope {
     DEPTH.with(|d| d.set(d.get() + 1));

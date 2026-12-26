@@ -2,7 +2,6 @@
 """Push committed HEAD to the public mirror and return an exact-source verdict."""
 import argparse
 import json
-import re
 import subprocess
 import sys
 import time
@@ -90,7 +89,7 @@ def fast_verdict(info):
 NON_GATING_JOBS = {"linux-pool"}
 
 
-def verdict(info, sha, benchmark=False, publication_controls=False, macos_sync=False, fast=False):
+def verdict(info, sha, benchmark=False, macos_sync=False, fast=False):
     """Missing/mismatched/partial/cancelled work never counts as a verdict."""
     if info.get("headSha") != sha or info.get("status") != "completed":
         return 75
@@ -125,8 +124,6 @@ def verdict(info, sha, benchmark=False, publication_controls=False, macos_sync=F
                 "Reject and reap surviving agent fixture daemons"}
     if not benchmark:
         required.add("Verify additive vault regression controls")
-    if publication_controls:
-        required.add("Compare editor publication with pinned main on this host")
     if benchmark:
         required |= {"Warm build Linux desktop offline", "Warm complete okilum-core suite offline",
                      "Warm Linux Rust suites offline"}
@@ -228,19 +225,16 @@ def main():
     parser.add_argument("--fast", action="store_true",
                         help="pre-merge gate: formatting, Python and script checks, workspace clippy, "
                              "release-binary check; no tests")
-    parser.add_argument("--publication-baseline", help="public main SHA for same-host editor controls; requires --dispatch")
     parser.add_argument("--pool-linux", action="store_true",
                         help="also run the non-gating sharded pool Linux gate (linux-pool); requires --dispatch")
     args = parser.parse_args()
-    if args.publication_baseline and (not args.dispatch or not re.fullmatch(r"[0-9a-f]{40}", args.publication_baseline)):
-        parser.error("--publication-baseline requires --dispatch and a full lowercase SHA")
     if args.macos_sync and not args.dispatch:
         parser.error("--macos-sync requires --dispatch")
     if args.pool_linux and not args.dispatch:
         parser.error("--pool-linux requires --dispatch")
     if args.rerun and args.dispatch:
         parser.error("choose --rerun or --dispatch")
-    if args.fast and (args.benchmark or args.macos_sync or args.publication_baseline or args.pool_linux):
+    if args.fast and (args.benchmark or args.macos_sync or args.pool_linux):
         parser.error("--fast is the pre-merge gate; full-only controls need a full check")
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
@@ -271,8 +265,6 @@ def main():
         dispatch = ["gh", "workflow", "run", WORKFLOW, "-R", REPO, "--ref", branch]
         if args.macos_sync:
             dispatch += ["-f", "macos_sync_check=true"]
-        if args.publication_baseline:
-            dispatch += ["-f", "publication_baseline=" + args.publication_baseline]
         if args.pool_linux:
             dispatch += ["-f", "pool_linux=true"]
         run(*dispatch)
@@ -316,7 +308,7 @@ def main():
     summarize(info)
     if attempt is not None and info["attempt"] <= attempt:
         return 75
-    result = verdict(info, sha, args.benchmark, bool(args.publication_baseline), args.macos_sync, args.fast)
+    result = verdict(info, sha, args.benchmark, args.macos_sync, args.fast)
     if result:
         complete, logs = failed_gating_logs(run_id, info)
         tail = logs.splitlines()[-100:]
