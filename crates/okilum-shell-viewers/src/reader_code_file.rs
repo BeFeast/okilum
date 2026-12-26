@@ -868,6 +868,23 @@ impl CodePreview {
 mod tests {
     use super::*;
 
+    /// #4373: the probe of an Edit attempt is not a change of the vault.
+    #[test]
+    fn the_edit_probe_starts_no_index_update() {
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        let file = root.join("tool.py");
+        std::fs::write(&file, "one = 1\n").unwrap();
+        let mut watcher = okilum_core::VaultWatcher::new(&root).unwrap();
+        // Registration can still deliver the write above.
+        while watcher.wait(Duration::from_secs(1)).is_some() {}
+        check_edit_location(&file).unwrap();
+        assert_eq!(watcher.wait(Duration::from_secs(1)), None);
+        // Control: the same watcher reports an ordinary file beside it.
+        std::fs::write(root.join("other.py"), "two = 2\n").unwrap();
+        assert!(watcher.wait(Duration::from_secs(5)).is_some());
+    }
+
     #[test]
     fn xml2887_only_a_non_utf8_declaration_refuses_editing() {
         let refused = |rel: &str, text: &str| xml_encoding_refusal(rel, text);

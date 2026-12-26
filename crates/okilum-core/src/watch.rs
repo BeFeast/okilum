@@ -402,9 +402,13 @@ impl VaultWatcher {
                     self.pending.rescan = true;
                     relevant = true;
                 }
+                // `.okilum-edit-check-*`: the empty probe of the shell's
+                // `check_edit_location`, removed at once (#4373).
                 if crate::vault::service_path(relative)
-                    || p.file_name()
-                        .is_some_and(|name| name.to_string_lossy().starts_with(".okilum-save-"))
+                    || p.file_name().is_some_and(|name| {
+                        let name = name.to_string_lossy();
+                        name.starts_with(".okilum-save-") || name.starts_with(".okilum-edit-check-")
+                    })
                 {
                     continue;
                 }
