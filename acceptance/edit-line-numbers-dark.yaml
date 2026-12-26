@@ -85,8 +85,9 @@ steps:
   - id: live-off
     keys: [e]
     mods: [ctrl, shift]
-    wait: 1.5
-    text: Seventh paragraph
+    wait: 4
+    # Read does not show the front matter in the note.
+    text: ['title: Harbor', Seventh paragraph]
     # The margin left of the text (it starts at x 361) is empty.
     pixels: {region: [300, 100, 48, 620], expression: 'r>0.35 ? 1 : 0', min: 0, max: 0}
   - id: open-settings
@@ -117,8 +118,8 @@ steps:
         note_line_numbers: true
   - id: live-on
     keys: [Escape]
-    wait: 1
-    text: Seventh paragraph
+    wait: 1.5
+    text: ['title: Harbor', Seventh paragraph]
     pixels: {region: [300, 100, 48, 620], expression: 'r>0.35 ? 1 : 0', min: 200, max: 6000}
   - id: live-wrapped-rows
     # Line 6 has three rows: the second and the third have no number.
