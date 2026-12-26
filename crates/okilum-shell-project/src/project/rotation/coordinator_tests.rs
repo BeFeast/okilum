@@ -1,7 +1,6 @@
 use super::*;
 use crate::project::rotation::policy_owner;
 use ::core::prelude::v1::test;
-use okilum_t3::rotation::TzifResolver;
 
 #[gpui::test]
 async fn rotation_policy_1473_actual_coordinator_ack_and_replaced_authority_guard(
@@ -33,7 +32,7 @@ async fn rotation_policy_1473_actual_coordinator_ack_and_replaced_authority_guar
                     before.revision,
                     &canonical,
                     before.through + 22 * 3600,
-                    &TzifResolver::new("/usr/share/zoneinfo"),
+                    &policy_owner::resolver(),
                     None,
                 )
                 .unwrap();
@@ -63,7 +62,7 @@ async fn rotation_policy_1473_actual_coordinator_ack_and_replaced_authority_guar
                     prior.record.sequence,
                     prior.record.configuration.clone(),
                     20759 * 86400,
-                    &TzifResolver::new("/usr/share/zoneinfo"),
+                    &policy_owner::resolver(),
                     || true,
                 )
                 .unwrap();

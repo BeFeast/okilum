@@ -238,7 +238,7 @@ impl LinkedVaultIssue {
 
 /// Linked T3 catalogs supply absolute workspace and tracked paths, but do
 /// not send a vault ID. Match the vault directory name and the entire path
-/// inside it, without trying to open the linked machine's absolute path.
+/// inside it. The absolute path itself counts only inside a known local vault.
 pub fn resolve_linked_vault(
     current_vault: &Path,
     known_vaults: &[PathBuf],
@@ -268,6 +268,7 @@ pub fn resolve_linked_vault(
                     .map(|relative| (root, relative))
             })
             .max_by_key(|(root, _)| root.as_os_str().len())
+            .or_else(|| known_vault_through_symlink(&known, path))
         {
             if let Some(folder) = local_linked_folder(root, relative) {
                 return Ok(Some(ProjectVault {
@@ -323,6 +324,39 @@ pub fn resolve_linked_vault(
         return Err(LinkedVaultIssue::MissingCopy);
     }
     Ok(None)
+}
+
+/// The known vault that `path` enters through a symlink above the vault, and
+/// the rest of `path` inside it. Vault roots are canonical, while T3 keeps the
+/// spelling a project was added with (`/var/…` for `/private/var/…`, #4378).
+///
+/// Only resolves directory names, from the top, and stops at the first one
+/// missing on this machine. A symlink that leaves the vault ends the search
+/// inside it, so it cannot select another vault; [`local_linked_folder`]
+/// then refuses the folder.
+fn known_vault_through_symlink<'k, 'p>(
+    known: &'k [PathBuf],
+    path: &'p Path,
+) -> Option<(&'k PathBuf, &'p Path)> {
+    // Resolving `//server/share` would contact that server on Windows.
+    if !path.is_absolute() || path.to_string_lossy().starts_with("//") {
+        return None;
+    }
+    let mut ancestors: Vec<&Path> = path.ancestors().collect();
+    ancestors.reverse();
+    let mut found: Option<(&PathBuf, &Path)> = None;
+    for ancestor in ancestors {
+        let Ok(real) = ancestor.canonicalize() else {
+            break;
+        };
+        if found.is_some_and(|(root, _)| !inside(root, &real)) {
+            break;
+        }
+        if let Some(root) = known.iter().find(|root| **root == real) {
+            found = Some((root, path.strip_prefix(ancestor).ok()?));
+        }
+    }
+    found
 }
 
 fn local_linked_folder(root: &Path, relative: &Path) -> Option<PathBuf> {
@@ -567,6 +601,59 @@ mod linked_vault_tests {
                 resolve_linked_vault(&vault, &[], &project),
                 Err(LinkedVaultIssue::MissingCopy)
             );
+        }
+    }
+
+    /// The app keeps vault roots canonical, while T3 reports the path as the
+    /// project was added, perhaps through a symlinked parent (#4378).
+    #[cfg(unix)]
+    #[test]
+    fn linked_paths_through_a_symlinked_parent_reach_the_known_vault() {
+        let scratch = tempfile::tempdir().unwrap();
+        let base = scratch.path().canonicalize().unwrap();
+        let vault = base.join("real/grove");
+        std::fs::create_dir_all(vault.join("notes")).unwrap();
+        std::fs::create_dir_all(base.join("real/code")).unwrap();
+        std::fs::create_dir_all(base.join("real/second/notes")).unwrap();
+        let link = |to: &str, at: &str| {
+            std::os::unix::fs::symlink(base.join(to), base.join(at)).unwrap();
+        };
+        link("real", "alias");
+        link("real/code", "real/grove/outside");
+        link("real/second", "real/grove/second");
+        let known = [base.join("real/second")];
+        let resolve = |path: &str| {
+            let project = Project {
+                workspace_root: base.join(path).display().to_string(),
+                ..Default::default()
+            };
+            resolve_linked_vault(&vault, &known, &project)
+                .map(|found| found.map(|found| (found.root, found.folder)))
+        };
+        for spelled in ["real", "alias"] {
+            let at = |tail: &str| resolve(&format!("{spelled}/{tail}"));
+            assert_eq!(
+                at("grove/notes"),
+                Ok(Some((vault.clone(), vault.join("notes")))),
+                "{spelled}"
+            );
+            for unavailable in [
+                "grove/removed",
+                "grove/outside",
+                "grove/outside/deeper",
+                // Another known vault, but reached by leaving this one.
+                "grove/second",
+                "grove/second/notes",
+            ] {
+                assert_eq!(
+                    at(unavailable),
+                    Err(LinkedVaultIssue::MissingCopy),
+                    "{spelled}/{unavailable}"
+                );
+            }
+            // Controls: folders outside every known vault stay unlinked.
+            assert_eq!(at("code"), Ok(None), "{spelled}");
+            assert_eq!(at("removed"), Ok(None), "{spelled}");
         }
     }
 }

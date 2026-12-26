@@ -266,7 +266,7 @@ pub(super) fn calendar_day(day: i64) -> String {
 mod reconciliation_tests {
     use super::*;
     use ::core::prelude::v1::test;
-    use okilum_t3::rotation::{Policy, Recovery, TzifResolver};
+    use okilum_t3::rotation::{Policy, Recovery};
     struct Fixture {
         path: std::path::PathBuf,
         store: PolicyStore,
@@ -285,7 +285,7 @@ mod reconciliation_tests {
                 manager: "manager".into(),
                 revision: 1,
             };
-            let resolver = TzifResolver::new("/usr/share/zoneinfo");
+            let resolver = policy_owner::resolver();
             let start = 20758 * 86400;
             store
                 .configure(
@@ -416,7 +416,7 @@ mod reconciliation_tests {
         let review = f.review(None, authored.clone());
         let now = f.checkpoint.through + 86400;
         let deferred = review.defer(&f.store, &f.owner, now).unwrap();
-        let resolver = TzifResolver::new("/usr/share/zoneinfo");
+        let resolver = policy_owner::resolver();
         assert_eq!(f.store.load().unwrap().unwrap(), deferred);
         assert_eq!(
             deferred.recover(&f.owner, now, &resolver, None).unwrap(),

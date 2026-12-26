@@ -784,10 +784,12 @@ fn executors_segment_uses_real_registry_shows_mismatches_and_retains_rows_and_dr
     .unwrap();
     visual.simulate_click(refresh.center(), Modifiers::default());
     visual.run_until_parked();
+    // The message shows the path with the platform's separator.
+    let manager_row = format!("{}:5", Path::new("ops").join("thread-ids.md").display());
     view.read_with(visual, |v, _| {
         let error = v.executors_error.as_ref().unwrap();
         assert!(
-            error.contains("ops/thread-ids.md:5")
+            error.contains(&manager_row)
                 && error.contains("Manager")
                 && error.contains("`mcp:<id>`"),
             "{error}"
@@ -810,7 +812,7 @@ fn executors_segment_uses_real_registry_shows_mismatches_and_retains_rows_and_dr
             .executors_error
             .as_deref()
             .unwrap()
-            .contains("ops/thread-ids.md:5: Manager row"));
+            .contains(&format!("{manager_row}: Manager row")));
         assert_eq!(
             v.executors.as_ref().unwrap().registered[0].entry.thread_id,
             "mcp:ui"

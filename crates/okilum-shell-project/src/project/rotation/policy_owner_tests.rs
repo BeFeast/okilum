@@ -104,6 +104,23 @@ fn rotation_policy_1473_read_is_noncreating_and_lifecycle_is_not_checkpoint_revi
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_without_a_zone_database_refuses_a_policy_and_writes_none() {
+    let state = tempfile::tempdir().unwrap();
+    let store = Store::new(state.path(), identity()).unwrap();
+    let system = TzifResolver::new(SYSTEM_ZONES);
+    assert!(store
+        .configure(0, configuration(), 20758 * 86400, &system, || true)
+        .is_err());
+    assert!(!store.directory.join("1.owner").exists());
+    assert!(store.load().unwrap().is_none());
+    // Positive control: only the zone database was missing.
+    assert!(store
+        .configure(0, configuration(), 20758 * 86400, &resolver(), || true)
+        .is_ok());
+}
+
 #[test]
 fn rotation_policy_1473_preparing_restart_and_cancellation_never_mint_ready_authority() {
     let state = tempfile::tempdir().unwrap();
