@@ -16,6 +16,9 @@ use std::path::{Path, PathBuf};
 /// The last vault, and whether it can be reopened.
 pub type Restore = (PathBuf, anyhow::Result<OpenIntent>);
 
+/// The vault's `start.note`, only while the sidebar state still holds the
+/// `left_mode: now` of a version whose Now was a sidebar view. Selecting Now
+/// no longer writes that value and selecting Tree replaces it (#4362).
 pub fn now_start_note(directory: &Path, root: &Path) -> Option<String> {
     let saved = reader_sidebar::State::load(&reader_sidebar::State::path(directory, root));
     if saved.now_enabled() && saved.left_mode == reader_sidebar::LeftMode::Now {
