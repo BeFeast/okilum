@@ -280,6 +280,7 @@ fixed pixels, and look at a passing run's screenshots too.
 - Approved (Oleg, 2026-11-24, #3261): `gpui-pre-linux` Wayland `set_client_inset` also sends the new xdg window geometry, so a floating client-decorated window does not keep the old inset's outline after a UI zoom change; see `docs/upstream/gpui-pre-linux-client-inset-geometry.md`.
 - Approved (Oleg, 2026-11-28): defer macOS launch work in `gpui-pre-macos` (keyboard layout, wake observer and pasteboards, plus cached OS version) and move Metal device selection to the existing pipeline thread in `gpui-pre-apple`; see `docs/upstream/gpui-pre-macos-launch-preinit.md`.
 - Approved (Oleg, 2026-12-15, #3904): `gpui-pre-linux` Wayland `wl_keyboard` `Modifiers` and `Key` handlers return early when `keymap_state` is `None` instead of panicking on unwrap; see `docs/upstream/gpui-pre-linux-wayland-keyboard-before-keymap.md`.
+- Approved (owner, 2026-12-26, #4407): `gpui` `paint_line` takes the ends of underlines and strikethroughs from the glyphs they cover in lines with right-to-left letters; other lines are painted as before; see `docs/upstream/gpui-right-to-left-decorations.md`.
 - Keep the patch set small and upstream it to `longbridge/gpui-kit`.
 
 ### Tests and measurements

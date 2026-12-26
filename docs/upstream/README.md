@@ -74,6 +74,14 @@ input/editor rebase plan are in
 [gpui-kit-1.0-live-preview-plan.md](gpui-kit-1.0-live-preview-plan.md)
 (#1814 slice #3939).
 
+### Added on GPUI 0.3.0
+
+| Patch | Approved | Upstream | Note |
+|---|---|---|---|
+| `gpui/0004-right-to-left-decoration-ends` | 2026-12-26 (#4407) | not submitted, needs separate approval | [gpui-right-to-left-decorations.md](gpui-right-to-left-decorations.md) |
+
+Its tests in GPUI Kit are the test-only patch `0229-rtl-underline-tests.diff`.
+
 ## Pending 0008 — rendered-text find
 
 [0008](https://git.oklabs.uk/BeFeast/okilum/src/commit/43abc7c1040b76d3ab9608e2390bd0897c42f808/docs/upstream/0008.md) adds search decorations and shared searchable Custom parts,
