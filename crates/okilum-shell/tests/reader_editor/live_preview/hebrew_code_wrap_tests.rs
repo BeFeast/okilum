@@ -312,12 +312,175 @@ fn selection_matches_the_drawn_rows_in_read() {
                 }
                 read.visual.simulate_keystrokes("ctrl-c");
                 let copied = read.visual.read_from_clipboard().and_then(|c| c.text());
-                let copied = copied.unwrap_or_default();
-                assert!(copied.contains(&whole[from..to]), "copied {copied:?}");
+                assert_eq!(copied.as_deref(), Some(&whole[from..to]), "a copy");
             }
 
             press(read, letter(third(1)), 3);
             assert_eq!(read.selected().trim_end(), whole, "a triple click");
         });
+    }
+}
+
+/// The height of a row of code.
+const ROW: f32 = 21.;
+/// "ab" in Hebrew.
+const HEBREW: &str = "\u{5d0}\u{5d1}";
+
+/// A place in the note: a line of the block with whether it is its start, or
+/// the paragraph before or after the block.
+#[derive(Clone, Copy, Debug)]
+enum Place {
+    Before,
+    /// The outer half of the first letter of a line, or of its last one.
+    Line(usize, bool),
+    After,
+}
+
+/// What is selected and what is copied by a drag between two places after
+/// `clicks` presses at the first one.
+fn dragged(lines: &[String], clicks: usize, from: Place, to: Place) -> (String, Option<String>) {
+    let mut result = Default::default();
+    with_read(&block(lines), |read, recorded| {
+        let area = block_bounds(read);
+        let item = |read: &mut Read, ix: usize| {
+            let reader = read.reader.clone();
+            read.visual
+                .update(|_, cx| reader.content_item_bounds(ix, cx))
+                .expect("the paragraph is drawn")
+        };
+        let mut place = |place: Place| match place {
+            Place::Before => {
+                let paragraph = item(read, 0);
+                point(paragraph.left() + px(1.), paragraph.bottom() - px(30.))
+            }
+            Place::After => {
+                let paragraph = item(read, 2);
+                point(paragraph.left() + px(60.), paragraph.top() + px(14.))
+            }
+            Place::Line(ix, start) => {
+                // Each line takes one row, and a long one the rest of them.
+                let total = ((f32::from(area.size.height) - 45.5) / ROW).round() as usize;
+                let row: usize = lines[..ix]
+                    .iter()
+                    .map(|line| match line.len() {
+                        0..50 => 1,
+                        _ => total + 1 - lines.len(),
+                    })
+                    .sum();
+                let shaped = code(recorded);
+                let shaped = shaped.iter().find(|row| row.text == lines[ix]);
+                let width = shaped.map_or(0., |row| row.width);
+                // On the outer half of the first or the last letter.
+                let x = if start == lines[ix].is_ascii() {
+                    1.
+                } else {
+                    width - 1.
+                };
+                area.origin + point(px(INSET + x), px(INSET + ROW * (row as f32 + 0.5)))
+            }
+        };
+        let (from, to) = (place(from), place(to));
+        let none = Modifiers::default();
+        let (button, first_mouse) = (MouseButton::Left, false);
+        for click_count in 1..=clicks {
+            read.visual.simulate_event(MouseDownEvent {
+                button,
+                position: from,
+                modifiers: none,
+                click_count,
+                first_mouse,
+            });
+            if click_count < clicks {
+                read.visual.simulate_event(MouseUpEvent {
+                    button,
+                    position: from,
+                    modifiers: none,
+                    click_count,
+                });
+            }
+            settle(read.visual);
+        }
+        for part in [0.5, 1.] {
+            let at = from + (to - from) * part;
+            read.visual.simulate_mouse_move(at, button, none);
+            settle(read.visual);
+        }
+        read.visual.simulate_event(MouseUpEvent {
+            button,
+            position: to,
+            modifiers: none,
+            click_count: clicks,
+        });
+        settle(read.visual);
+        let selected = read.selected();
+        read.visual.simulate_keystrokes("ctrl-c");
+        let copied = read.visual.read_from_clipboard().and_then(|c| c.text());
+        result = (selected, copied);
+    });
+    result
+}
+
+/// The gesture takes `expected` from a block with Hebrew, and the same from the
+/// block with Latin letters in their place. The note ends what it selects with a
+/// newline, and Copy leaves out the ones around it.
+fn check_drag(lines: &[&str], clicks: usize, from: Place, to: Place, expected: &str) {
+    for letters in ["ab", HEBREW] {
+        let lines: Vec<_> = lines
+            .iter()
+            .map(|line| line.replace(HEBREW, letters))
+            .collect();
+        let expected = expected.replace(HEBREW, letters);
+        let case = format!("{lines:?}: {clicks} clicks, {from:?} to {to:?}");
+        let (selected, copied) = dragged(&lines, clicks, from, to);
+        assert_eq!(selected, format!("{expected}\n"), "{case}");
+        let written = expected.trim_matches('\n');
+        let written = (!written.is_empty()).then(|| written.to_owned());
+        assert_eq!(copied, written, "{case}: Copy");
+    }
+}
+
+/// A triple click selects the block, and a drag from it adds the paragraph it
+/// goes to: every line of the block stays.
+#[test]
+fn a_drag_from_a_triple_click_keeps_every_line_in_read() {
+    let long = latin(0, 30).join(" ");
+    for (lines, hebrew) in [
+        (vec![HEBREW, "alpha", "beta"], 0),
+        (vec!["alpha", "beta", HEBREW], 2),
+        (vec!["alpha", "beta", HEBREW, "gamma", "delta"], 2),
+        (vec![HEBREW, "alpha", "beta", ""], 0),
+        (vec![HEBREW, ""], 0),
+        (vec!["", "alpha", HEBREW], 2),
+        (vec![HEBREW, &long], 0),
+        (vec![&long, HEBREW], 1),
+    ] {
+        let code = lines.join("\n");
+        let from = Place::Line(hebrew, true);
+        let up = format!("First words\n{code}");
+        check_drag(&lines, 3, from, Place::Before, &up);
+        let down = format!("{code}\nLast words");
+        check_drag(&lines, 3, from, Place::After, &down);
+    }
+}
+
+/// A drag that takes no letter of a line takes the newline before it, or after
+/// it, as it does between Latin lines.
+#[test]
+fn a_drag_takes_the_newlines_between_lines_in_read() {
+    let lines = ["alpha", HEBREW, "", HEBREW, "beta"];
+    for (from, to, expected) in [
+        (Place::Before, Place::Line(1, true), "First words\nalpha\n"),
+        (Place::Line(0, true), Place::Line(1, true), "alpha\n"),
+        (Place::Line(0, false), Place::Line(1, true), "\n"),
+        (Place::Line(1, false), Place::Line(3, true), "\n\n"),
+        (Place::Line(3, false), Place::Line(4, false), "\nbeta"),
+        (
+            Place::Line(3, true),
+            Place::Line(4, true),
+            "\u{5d0}\u{5d1}\n",
+        ),
+    ] {
+        check_drag(&lines, 1, from, to, expected);
+        check_drag(&lines, 1, to, from, expected);
     }
 }
