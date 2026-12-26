@@ -124,19 +124,7 @@ pub fn child_entry() -> Option<i32> {
     if args.next().is_some() || announced != Some(parent) {
         return Some(2);
     }
-    // After `exec`, not in `pre_exec`: helpers are spawned from a worker
-    // thread; parent-death must track the process, not that thread exiting.
-    // SAFETY: `prctl` on the calling process.
-    unsafe {
-        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-    }
-    // No core dump: writing one for this binary keeps a crashed helper (and
-    // the waiting window) alive until the limit. `execve` resets this flag,
-    // so the helper sets it itself.
-    // SAFETY: plain `prctl` on the calling process.
-    unsafe {
-        libc::prctl(libc::PR_SET_DUMPABLE, 0);
-    }
+    set_helper_process_flags();
     std::thread::spawn(|| {
         std::thread::sleep(CHILD_DEADLINE);
         // SAFETY: `_exit` ends the process without running any handlers.
@@ -151,6 +139,24 @@ pub fn child_entry() -> Option<i32> {
     let forced = std::env::var_os("OKILUM_GPU_WARMUP").is_some_and(|value| value == "1");
     diagnostic_println!("{}", warm(forced));
     Some(0)
+}
+
+/// What the helper changes about its own process before it touches a driver.
+fn set_helper_process_flags() {
+    // After `exec`, not in `pre_exec`: helpers are spawned from a worker
+    // thread; parent-death must track the process, not that thread exiting.
+    // SAFETY: `prctl` on the calling process.
+    unsafe {
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+    }
+    // No core dump: the kernel keeps a crashed process, and its open stdout,
+    // until the dump is written or the crash collector (apport,
+    // systemd-coredump) is done, seconds later. The window would wait for it
+    // until the limit. `execve` resets this flag, so the helper sets it itself.
+    // SAFETY: plain `prctl` on the calling process.
+    unsafe {
+        libc::prctl(libc::PR_SET_DUMPABLE, 0);
+    }
 }
 
 /// Start the warm-up. Call once, before GPUI initializes. Only environment
@@ -2220,16 +2226,49 @@ mod tests {
         }
     }
 
-    /// A helper that dies natively releases the window at once.
+    const CRASHING_HELPER_ENV: &str = "OKILUM_TEST_CRASHING_GPU_WARMUP_HELPER";
+
+    /// Not a test of its own: the process `crashed_helper_releases_the_window`
+    /// starts as its helper. It sets itself up like the real one and crashes.
+    #[test]
+    fn crashing_helper_process() {
+        if std::env::var_os(CRASHING_HELPER_ENV).is_none() {
+            return;
+        }
+        set_helper_process_flags();
+        // SAFETY: reads a flag of the calling process.
+        let dumpable = unsafe { libc::prctl(libc::PR_GET_DUMPABLE) };
+        if dumpable != 0 {
+            std::process::exit(7);
+        }
+        std::process::abort();
+    }
+
+    /// A helper that dies natively releases the window by dying: no report,
+    /// no limit, and no crash report to wait for first (#4367). A dumpable
+    /// process is held by the host's crash collector for as long as that
+    /// takes, so the order of events is checked here, not the time.
     #[test]
     fn crashed_helper_releases_the_window() {
-        let session = SuperviseSession::start();
-        let started = Instant::now();
-        assert_eq!(
-            finish(pending(&session, "kill -SEGV $$").0, Duration::from_secs(5)),
-            "failed"
-        );
-        assert!(started.elapsed() < Duration::from_secs(2));
+        let _session = SuperviseSession::start();
+        let (trace, logged) = recorded();
+        // The test runner prints to stdout before the crash, which would count
+        // as a report. The helper holds the pipe as descriptor 3 instead.
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", r#"exec "$0" "$@" 3>&1 >/dev/null"#])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "gpu_warmup::tests::crashing_helper_process"])
+            .env(CRASHING_HELPER_ENV, "1");
+        let pending = supervise(move || Ok(command), trace, Duration::ZERO);
+        // The limit only ends a hang; reaching it is "timeout", a failure.
+        assert_eq!(finish(pending, Duration::from_secs(60)), "failed");
+        let (event, details) = logged.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert_eq!(event, "gpu_pipeline_warmup");
+        assert_eq!(details["error"], "no helper report");
+        // A handled crash report would add "(core dumped)"; exit status 7
+        // means that the helper was left dumpable.
+        assert_eq!(details["exit"], "signal: 6 (SIGABRT)");
     }
 
     #[test]
