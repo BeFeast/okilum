@@ -1,11 +1,13 @@
-"""Every test filter in check-macos.sh and macos-release.yml selects an existing test.
+"""Every test filter in check-macos.sh selects an existing test.
 
 The native suite fails when a filter matches nothing, but only after an hour on a
 hosted Mac. Moving a suite from a crate's `src` to its `tests` harness is enough to
 cause that (#4178), so resolve the filters from the sources here, without Cargo.
-The release workflow calls Cargo directly, where a stale filter passes silently.
-Platform `cfg` gates are not evaluated: a Linux-only test still counts as a match.
+Platform `cfg` gates are not evaluated by `unmatched`: a Linux-only test still counts
+as a match. test_windows_test_filters.py reads this script again, and every workflow,
+with the gates of each platform.
 """
+import functools
 from pathlib import Path
 import re
 import shlex
@@ -15,49 +17,102 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 # rustfmt keeps each of these on its own line, and indentation gives the nesting.
-STARTS = ('#[', 'mod ', 'pub mod ', 'pub(', 'fn ', 'async fn ')
+STARTS = ('#[', '#![cfg(', 'mod ', 'pub mod ', 'pub(', 'fn ', 'async fn ')
 ITEM = re.compile(
     r'#\[path = "(?P<path>[^"]+)"\]'
+    r'|#(?P<file>!?)\[cfg\((?P<cfg>.*)\)\]'
+    r'|(?P<ignored>#\[ignore\b)'
     r'|(?P<test>#\[(?:\w+::)*test\b)'
     r'|(?:pub(?:\([^)]*\))? )?mod (?P<mod>\w+) ?(?P<open>[;{])'
     r'|(?:async )?fn (?P<fn>\w+)')
 
 
-def collect(file, module, directory, names):
-    """Add the full path of every test in `file` and the modules it declares."""
-    path, is_test, stack = None, False, []
+@functools.lru_cache(maxsize=None)
+def holds(cfg, platform, features):
+    """Whether a `cfg` predicate is true in a test build for `platform`."""
+    head, _, body = cfg.partition('(')
+    if head in ('all', 'any', 'not'):
+        parts, depth = [''], 0
+        for char in body[:-1]:
+            depth += (char == '(') - (char == ')')
+            if char == ',' and not depth:
+                parts.append('')
+            else:
+                parts[-1] += char
+        results = [holds(part.strip(), platform, features) for part in parts if part.strip()]
+        return {'all': all(results), 'any': any(results), 'not': not results[0]}[head]
+    key, _, value = cfg.partition(' = ')
+    if key == 'feature':
+        return value.strip('"') in features
+    if key == 'target_os':
+        return value.strip('"') == platform
+    known = {'test': True, 'debug_assertions': True, 'unix': platform != 'windows',
+             'windows': platform == 'windows',
+             'target_pointer_width = "64"': True,
+             'native_manager': True}  # The build scripts set it on all three platforms.
+    if cfg not in known:
+        raise ValueError(f'cannot evaluate cfg({cfg})')
+    return known[cfg]
+
+
+def collect(file, module, directory, names, gates=()):
+    """Add {full path: [gates]} of every test in `file` and the modules it declares.
+
+    The gates are the `cfg` predicates on the way to the test, and 'ignored'.
+    """
+    path, is_test, stack, pending, attribute = None, False, [], [], ''
     for line in file.read_text(encoding='utf-8').splitlines():
         code = line.lstrip(' ')
+        if attribute:
+            attribute += code + (' ' if code.endswith(',') else '')
+            if not code.endswith(']'):
+                continue
+            code, attribute = attribute.replace(', )', ')'), ''
+        elif code.startswith(('#[', '#![cfg(')) and ']' not in code:
+            attribute = code
+            continue
         # The prefix check keeps this fast: the crates hold several hundred thousand lines.
         item = ITEM.match(code) if code.startswith(STARTS) else None
         if not item:
+            if pending and code and not code.startswith(('#', '//')):
+                pending = []
             continue
         if item['path']:
             path = item['path']
             continue
+        if item['cfg']:
+            if item['file']:
+                gates += (item['cfg'],)
+            else:
+                pending.append(item['cfg'])
+            continue
+        if item['ignored']:
+            pending.append('ignored')
+            continue
         if item['test']:
             is_test = True
             continue
-        indent = len(line) - len(code)
+        indent = len(line) - len(line.lstrip(' '))
         while stack and indent <= stack[-1][0]:
             stack.pop()
-        prefix, folder = stack[-1][1:] if stack else (module, directory)
+        prefix, folder, outer = stack[-1][1:] if stack else (module, directory, gates)
+        inner, pending = (*outer, *pending), []
         if item['fn']:
             if is_test:
-                names.add('::'.join(prefix + [item['fn']]))
+                names.setdefault('::'.join(prefix + [item['fn']]), []).append(inner)
         else:
             name = item['mod']
             base = folder if stack else file.parent
             if item['open'] == '{':
-                stack.append((indent, prefix + [name], base / path if path else folder / name))
+                stack.append((indent, prefix + [name], base / path if path else folder / name, inner))
             elif path:
                 child = base / path
                 if child.is_file():
-                    collect(child, prefix + [name], child.parent, names)
+                    collect(child, prefix + [name], child.parent, names, inner)
             else:
                 for child in (folder / (name + '.rs'), folder / name / 'mod.rs'):
                     if child.is_file():
-                        collect(child, prefix + [name], folder / name, names)
+                        collect(child, prefix + [name], folder / name, names, inner)
         path, is_test = None, False
 
 
@@ -69,7 +124,7 @@ def target_tests(root, package, target):
         files = [crate / 'src/lib.rs', *sorted((crate / 'tests').glob('*.rs'))]
     else:
         files = [crate / 'tests' / (target.split('=', 1)[1] + '.rs')]
-    names = set()
+    names = {}
     for file in files:
         if file.is_file():
             collect(file, [], file.parent, names)
@@ -94,29 +149,6 @@ def filters(script):
         yield package, target, name, '--exact' in rest
 
 
-def workflow_filters(workflow):
-    """The same for each direct `cargo test` call in the run blocks of a workflow."""
-    script = expand_loops(re.sub(r'^ {10}', '', workflow, flags=re.M))
-    for call in re.findall(r'^[^#\n]*\bcargo test (.+)$', script, re.M):
-        words = shlex.split(call)
-        end = words.index('--')
-        words, rest = words[:end], words[end + 1:]
-        # Without a target Cargo skips the harnesses behind `required-features`.
-        package, target, names = None, '--lib', []
-        while words:
-            word = words.pop(0)
-            if word == '-p':
-                package = words.pop(0)
-            elif word == '--test':
-                target = '--test=' + words.pop(0)
-            elif word in ('--target', '--features', '--config'):
-                words.pop(0)
-            elif not word.startswith('--'):
-                names.append(word)
-        name, = names
-        yield package, target, name, '--exact' in rest
-
-
 def unmatched(root, calls):
     cache, missing = {}, []
     for package, target, name, exact in calls:
@@ -135,32 +167,6 @@ class MacosTestFilters(unittest.TestCase):
         self.assertGreater(len(calls), 50)
         self.assertFalse([call for call in calls if '$' in call[2]])
         self.assertEqual(unmatched(ROOT, calls), [])
-
-    def test_every_release_workflow_filter_selects_an_existing_test(self):
-        workflow = (ROOT / '.forgejo/workflows/macos-release.yml').read_text(encoding='utf-8')
-        calls = list(workflow_filters(workflow))
-        self.assertGreater(len(calls), 8)
-        self.assertFalse([call for call in calls if '$' in call[2]])
-        self.assertEqual(unmatched(ROOT, calls), [])
-
-    def test_workflow_calls_are_read_with_their_target_and_loops(self):
-        workflow = '''
-      - run: |
-          # cargo test -p demo commented -- --exact
-          for name in \\
-            one \\
-            two; do
-            cargo test --release --target t -p demo --lib "suite::$name" -- --exact
-          done
-          env A="$PWD/b" cargo test -p demo moved::tests -- --test-threads=1 || exit "$?"
-          cargo test --config a.b=true -p demo --features f --test reader moved::tests -- --test-threads=1
-'''
-        self.assertEqual(list(workflow_filters(workflow)), [
-            ('demo', '--lib', 'suite::one', True),
-            ('demo', '--lib', 'suite::two', True),
-            ('demo', '--lib', 'moved::tests', False),
-            ('demo', '--test=reader', 'moved::tests', False),
-        ])
 
     def test_a_suite_moved_out_of_the_library_is_reported(self):
         with tempfile.TemporaryDirectory() as directory:
