@@ -543,7 +543,7 @@ def trim_target(root, lock_pid=None):
             subprocess.check_output(['ps', '-o', 'lstart=', '-p', pid], text=True).strip() != since):
         raise ValueError('Sprint cache cleanup requires an ancestor that owns build.lock')
     try:
-        cap = Decimal(os.environ.get('OKILUM_SPRINT_TARGET_CAP_GIB', '20'))
+        cap = Decimal(os.environ.get('OKILUM_SPRINT_TARGET_CAP_GIB', '16'))
         if not cap.is_finite() or cap <= 0 or cap * 1024**2 < 1:
             raise ValueError('Sprint target cap must be at least 1 KiB')
         cap_kib = int(cap * 1024**2)
