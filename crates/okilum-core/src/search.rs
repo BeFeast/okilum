@@ -7,7 +7,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock};
 use tantivy::collector::{Collector, Count, SegmentCollector, TopDocs};
-use tantivy::query::{Query, QueryParser, Weight};
+use tantivy::query::{
+    AllQuery, BooleanQuery, ConstScoreQuery, Occur, Query, QueryParser, QueryParserError,
+    RangeQuery, Weight,
+};
 use tantivy::schema::{
     Field, FieldType, IndexRecordOption, JsonObjectOptions, Schema, TextFieldIndexing, TextOptions,
     Value, FAST, INDEXED, STORED, STRING, TEXT,
@@ -164,6 +167,8 @@ struct SegmentMeta {
     name_dates: Vec<u32>,
     /// True when every document in this segment is undated (`u32::MAX`).
     all_undated: bool,
+    /// Position of each document's path among all live paths in this snapshot.
+    path_ranks: Vec<u32>,
 }
 
 /// Per-reader-snapshot metadata derived once from the `path_id` inverted index
@@ -258,11 +263,15 @@ impl SnapshotCache {
             segments.push(SegmentMeta {
                 name_dates,
                 all_undated,
+                path_ranks: vec![u32::MAX; max_doc as usize],
             });
         }
 
         if seg_readers.len() > 1 {
             sorted_paths.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        }
+        for (rank, (_, addr)) in sorted_paths.iter().enumerate() {
+            segments[addr.segment_ord as usize].path_ranks[addr.doc_id as usize] = rank as u32;
         }
         let unique_paths = sorted_paths.windows(2).all(|w| w[0].0 != w[1].0);
         let all_live_docs_have_path = total_live_with_path == searcher.num_docs() as usize;
@@ -274,6 +283,19 @@ impl SnapshotCache {
             all_live_docs_have_path,
             unique_paths,
         })
+    }
+
+    /// `(date_rank, path_rank)` of one document: the order of exact score ties.
+    fn tie_rank(&self, addr: DocAddress) -> (u32, u32) {
+        let doc = addr.doc_id as usize;
+        self.segments
+            .get(addr.segment_ord as usize)
+            .map_or((u32::MAX, u32::MAX), |meta| {
+                (
+                    meta.name_dates.get(doc).copied().unwrap_or(u32::MAX),
+                    meta.path_ranks.get(doc).copied().unwrap_or(u32::MAX),
+                )
+            })
     }
 
     fn resolve_path_filter(&self, paths: &[String]) -> PathFilter {
@@ -371,19 +393,23 @@ enum PathFilter {
 struct RankedDoc {
     score: f32,
     date_rank: u32,
+    path_rank: u32,
     addr: DocAddress,
 }
 
 impl RankedDoc {
     /// Best-first total order: higher score first; on exact score ties, higher
     /// `date_rank` first (undated `u32::MAX` before dated, newer `YYYYMMDD`
-    /// before older); on equal `(score, date_rank)`, ascending `DocAddress`.
+    /// before older); then ascending path, as in Quick open. `DocAddress`
+    /// depends on which indexing thread took a note and on later edits (#4387),
+    /// so it only separates two documents with one path.
     #[inline]
     fn cmp_best_first(&self, other: &Self) -> Ordering {
         other
             .score
             .total_cmp(&self.score)
             .then_with(|| other.date_rank.cmp(&self.date_rank))
+            .then_with(|| self.path_rank.cmp(&other.path_rank))
             .then_with(|| self.addr.cmp(&other.addr))
     }
 }
@@ -415,16 +441,9 @@ fn pruning_threshold(worst: &RankedDoc, max_boost: f32) -> Score {
         return Score::MIN;
     }
     if max_boost == 1.0 {
-        if worst.date_rank == u32::MAX {
-            // Within a segment, `doc_id` increases monotonically and `u32::MAX`
-            // is the highest possible `date_rank`, so only a strictly higher
-            // score can displace `worst`.
-            worst.score
-        } else {
-            // Keep exact score ties alive so a later doc with a newer name date
-            // or undated rank can displace `worst`.
-            worst.score.next_down()
-        }
+        // Keep exact score ties alive: a later doc with a newer name date, an
+        // undated name or an earlier path can displace `worst`.
+        worst.score.next_down()
     } else {
         let mut t = (worst.score / max_boost).next_down();
         while t > 0.0 && (t * max_boost).total_cmp(&worst.score).is_ge() {
@@ -480,17 +499,13 @@ impl SegmentCollector for RankedSegmentCollector {
         } else {
             raw_score
         };
-        let date_rank = self
-            .snapshot
-            .segments
-            .get(seg_idx)
-            .filter(|m| !m.all_undated)
-            .and_then(|m| m.name_dates.get(doc as usize).copied())
-            .unwrap_or(u32::MAX);
+        let addr = DocAddress::new(self.segment_ord, doc);
+        let (date_rank, path_rank) = self.snapshot.tie_rank(addr);
         let cand = RankedDoc {
             score,
             date_rank,
-            addr: DocAddress::new(self.segment_ord, doc),
+            path_rank,
+            addr,
         };
         if self.heap.len() < self.limit {
             self.heap.push(cand);
@@ -557,6 +572,7 @@ impl Collector for RankedCollector {
         let alive_bitset = reader.alive_bitset();
         let seg_meta = self.snapshot.segments.get(seg_idx);
         let name_dates = seg_meta.map(|m| m.name_dates.as_slice()).unwrap_or(&[]);
+        let path_ranks = seg_meta.map(|m| m.path_ranks.as_slice()).unwrap_or(&[]);
         let all_undated = seg_meta.is_none_or(|m| m.all_undated);
         let cap = limit.min(reader.num_docs() as usize).min(1024);
         let mut heap: BinaryHeap<RankedDoc> = BinaryHeap::with_capacity(cap);
@@ -588,6 +604,7 @@ impl Collector for RankedCollector {
             let cand = RankedDoc {
                 score,
                 date_rank,
+                path_rank: path_ranks.get(doc as usize).copied().unwrap_or(u32::MAX),
                 addr: DocAddress::new(segment_ord, doc),
             };
             if heap.len() < limit {
@@ -1897,9 +1914,7 @@ impl Searcher {
     /// produced it.
     pub fn explain(&self, query: &str, rel: &str) -> Result<Option<String>> {
         let widened = Self::widen_bare_dates(query);
-        let parsed = self
-            .parser()
-            .parse_query(&widened)
+        let parsed = parse_stable(&self.parser(), &widened)
             .map_err(|e| anyhow::anyhow!("could not parse the query: {e}"))?;
         let searcher = self.committed_searcher()?.searcher;
         // Find the document address for this note by its exact path term.
@@ -2284,7 +2299,7 @@ impl Searcher {
     // phrase behind short notes containing the same words far apart. Existing
     // positional postings support this without rebuilding the index.
     fn with_phrase_preference(&self, parsed: Box<dyn Query>, query: &str) -> Box<dyn Query> {
-        use tantivy::query::{BooleanQuery, ConstScoreQuery, Occur, PhraseQuery};
+        use tantivy::query::PhraseQuery;
         // Field scopes, ranges, quotes, boosts, wildcards and unary/boolean
         // operators are syntax. Interior hyphens/apostrophes are ordinary text
         // and use the same tokenizer as their indexed source.
@@ -2324,7 +2339,7 @@ impl Searcher {
         paths: Option<&[String]>,
     ) -> Result<Vec<SearchHit>> {
         let widened = Self::widen_bare_dates(query);
-        let parsed = match self.parser().parse_query(&widened) {
+        let parsed = match parse_stable(&self.parser(), &widened) {
             Ok(q) => q,
             Err(e) => {
                 let known = self.queryable_fields();
@@ -2408,29 +2423,25 @@ impl Searcher {
             };
             let mut top = ranked_hits(&*scope(ranked))?;
             if top.is_empty() {
-                if let Ok(fuzzy) = self.fuzzy_parser().parse_query(&widened) {
+                if let Ok(fuzzy) = parse_stable(&self.fuzzy_parser(), &widened) {
                     top = ranked_hits(&*scope(fuzzy))?;
                 }
             }
             if top.len() > limit && top[limit - 1].0.total_cmp(&top[limit].0).is_eq() {
                 let cutoff = top[limit - 1].0;
                 let first_tied = top.partition_point(|(s, _)| s.total_cmp(&cutoff).is_gt());
-                let mut tied = Vec::new();
-                for &(score, addr) in &top[first_tied..] {
-                    if !score.total_cmp(&cutoff).is_eq() {
-                        break;
-                    }
-                    let retrieved: TantivyDocument = searcher.doc(addr)?;
-                    let date: Option<Reverse<[u8; 10]>> = retrieved
-                        .get_first(self.f.path_id)
-                        .and_then(|v| v.as_str())
-                        .and_then(crate::quick_open::name_date)
-                        .and_then(|d| d.as_bytes().try_into().ok())
-                        .map(Reverse);
-                    tied.push((date, addr));
-                }
-                tied.sort_by_key(|&(date, _)| date);
-                for (hit, (_, addr)) in top[first_tied..limit].iter_mut().zip(tied) {
+                let snapshot =
+                    self.snapshot_cache(&searcher, cached_snapshot, generation, &meta)?;
+                let mut tied: Vec<_> = top[first_tied..]
+                    .iter()
+                    .take_while(|(score, _)| score.total_cmp(&cutoff).is_eq())
+                    .map(|&(_, addr)| {
+                        let (date, path) = snapshot.tie_rank(addr);
+                        (Reverse(date), path, addr)
+                    })
+                    .collect();
+                tied.sort_unstable();
+                for (hit, (_, _, addr)) in top[first_tied..limit].iter_mut().zip(tied) {
                     hit.1 = addr;
                 }
             }
@@ -2461,7 +2472,7 @@ impl Searcher {
                 // Nothing exact: allow one typo. The exact query is still what the
                 // snippet generator highlights against, so a fuzzy hit shows the
                 // word as written in the note rather than nothing at all.
-                if let Ok(fuzzy) = self.fuzzy_parser().parse_query(&widened) {
+                if let Ok(fuzzy) = parse_stable(&self.fuzzy_parser(), &widened) {
                     top = searcher.search(&*fuzzy, &collector)?;
                 }
             }
@@ -2516,18 +2527,57 @@ impl Searcher {
             });
         }
         if scoped_syntax.is_some() {
-            // Exact score ties only: undated notes keep their place, dated ones
-            // list newest first (#3350). Stable, so everything else keeps engine order.
+            // Exact score ties only: undated notes first, dated ones newest
+            // first (#3350), then by path (#4387).
             hits.sort_by(|a, b| {
                 b.score.total_cmp(&a.score).then_with(|| {
                     crate::quick_open::name_date(&a.path)
                         .map(Reverse)
                         .cmp(&crate::quick_open::name_date(&b.path).map(Reverse))
+                        .then_with(|| a.path.cmp(&b.path))
                 })
             });
         }
         Ok(hits)
     }
+}
+
+/// Parse `text` into a query whose scores do not depend on the index layout.
+fn parse_stable(
+    parser: &QueryParser,
+    text: &str,
+) -> std::result::Result<Box<dyn Query>, QueryParserError> {
+    Ok(keep_constant_scores(&*parser.parse_query(text)?, true))
+}
+
+/// Give range and nested match-all clauses a score Tantivy cannot drop (#4387).
+///
+/// Such a clause adds a constant 1.0. In a segment where it matches every note
+/// Tantivy uses an `AllScorer` for it, and `BooleanWeight` removes that scorer
+/// together with its 1.0. Whether `zephyr date:[a TO b]` scored a note one
+/// point higher thus depended on which notes shared its segment.
+/// `ConstScoreQuery` matches the same notes and always adds the constant.
+/// A query that is only `*` has no clause to lose and stays as it is.
+fn keep_constant_scores(query: &dyn Query, root: bool) -> Box<dyn Query> {
+    if let Some(boolean) = query.downcast_ref::<BooleanQuery>() {
+        let clauses = boolean
+            .clauses()
+            .iter()
+            .map(|(occur, clause)| match occur {
+                // Excluding clauses never score.
+                Occur::MustNot => (*occur, clause.box_clone()),
+                _ => (*occur, keep_constant_scores(&**clause, false)),
+            })
+            .collect();
+        return Box::new(BooleanQuery::with_minimum_required_clauses(
+            clauses,
+            boolean.get_minimum_number_should_match(),
+        ));
+    }
+    if query.is::<RangeQuery>() || (!root && query.is::<AllQuery>()) {
+        return Box::new(ConstScoreQuery::new(query.box_clone(), 1.0));
+    }
+    query.box_clone()
 }
 
 /// Largest share a fresh date adds to a note's score (#3350): enough to lift
@@ -3037,12 +3087,9 @@ mod recency_tests {
             day(400),
             day(-2)
         );
-        let ranged: Vec<_> = engine
-            .search_in_paths(&range, 3, &all)?
-            .into_iter()
-            .map(|hit| hit.path)
-            .collect();
-        assert_eq!(ranged, [older, fresh], "{range}");
+        let ranged = engine.search_in_paths(&range, 3, &all)?;
+        let order: Vec<_> = ranged.iter().map(|hit| hit.path.as_str()).collect();
+        assert_eq!(order, [older, fresh], "{range}: {ranged:?}");
         // A quoted word is syntax in either quote style: no recency, and both
         // spellings rank alike.
         let quoted = |q: &str| -> Result<Vec<String>> {
@@ -3078,6 +3125,156 @@ mod recency_tests {
             .map(|hit| hit.path)
             .collect();
         assert_eq!(order, [best, older, fresh]);
+        Ok(())
+    }
+
+    /// An index holding each inner list as one segment, in that order.
+    fn segmented(dir: &Path, segments: &[Vec<SearchDocument>]) -> Result<Searcher> {
+        Searcher::build_documents(&[], dir)?.finish_build()?;
+        let engine = Searcher::open(dir)?;
+        let mut writer = engine.index.writer_with_num_threads(1, 32_000_000)?;
+        writer.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
+        for segment in segments {
+            for note in segment {
+                writer.add_document(Searcher::document_from_text(
+                    engine.f,
+                    &note.path,
+                    &note.title,
+                    &note.text,
+                ))?;
+            }
+            writer.commit()?;
+        }
+        writer.wait_merging_threads()?;
+        assert_eq!(
+            engine
+                .committed_searcher()?
+                .searcher
+                .segment_readers()
+                .len(),
+            segments.len()
+        );
+        Ok(engine)
+    }
+
+    /// #4387: a full build spreads notes over segments by indexing thread, and
+    /// a save moves a note to another one. Neither may change scores or order.
+    #[test]
+    fn scores_and_order_do_not_depend_on_which_notes_share_a_segment() -> Result<()> {
+        let note = |path: &str, text: &str| SearchDocument {
+            path: path.into(),
+            title: "Report".into(),
+            text: text.into(),
+        };
+        let older = note(
+            "older.md",
+            "---\ncreated: 2026-01-10\n---\nzephyr coverage plan for the month\n",
+        );
+        let fresh = note(
+            "fresh.md",
+            "---\ncreated: 2026-02-10\n---\nzephyr coverage plan for the month ahead now\n",
+        );
+        let undated = note("undated.md", "zephyr zephyr zephyr zephyr");
+        let paths = ["fresh.md", "older.md", "undated.md"].map(String::from);
+        // A segment holding only dated notes is the one the range covers whole.
+        let layouts = [
+            vec![vec![older.clone(), fresh.clone(), undated.clone()]],
+            vec![vec![older.clone()], vec![fresh.clone(), undated.clone()]],
+            vec![vec![fresh.clone()], vec![older.clone(), undated.clone()]],
+            vec![vec![undated.clone()], vec![fresh.clone(), older.clone()]],
+            vec![vec![fresh], vec![undated], vec![older]],
+        ];
+        let cases = [
+            (
+                "zephyr date:[2026-01-01 TO 2026-12-31]",
+                &["older.md", "fresh.md"][..],
+            ),
+            ("date:[2026-01-01 TO 2026-12-31]", &["fresh.md", "older.md"]),
+            (
+                "+zephyr date:[2026-01-01 TO 2026-12-31]",
+                &["older.md", "fresh.md"],
+            ),
+            (
+                "zephyr AND (* OR date:[2026-02-01 TO 2026-12-31])",
+                &["fresh.md", "undated.md", "older.md"],
+            ),
+            ("*", &["fresh.md", "older.md", "undated.md"]),
+        ];
+        let mut scores = HashMap::new();
+        for (at, layout) in layouts.iter().enumerate() {
+            let dir = tempfile::tempdir()?;
+            let engine = segmented(dir.path(), layout)?;
+            for (query, expected) in cases {
+                for scoped in [false, true] {
+                    let hits = if scoped {
+                        engine.search_in_paths(query, 3, &paths)?
+                    } else {
+                        engine.search(query, 3)?
+                    };
+                    let found: Vec<_> = hits.into_iter().map(|hit| (hit.path, hit.score)).collect();
+                    let order: Vec<_> = found.iter().map(|(path, _)| path.as_str()).collect();
+                    let case = format!("{query}, layout {at}, scoped {scoped}");
+                    assert_eq!(order, expected, "{case}: {found:?}");
+                    let first = scores
+                        .entry((query, scoped))
+                        .or_insert_with(|| found.clone());
+                    assert_eq!(&found, first, "{case}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// #4387: exact ties list by path, before the cut, whatever order the
+    /// notes were indexed in.
+    #[test]
+    fn exact_ties_list_by_path_in_any_index_order() -> Result<()> {
+        let names: Vec<_> = (0..40).map(|i| format!("notes/tie-{i:02}.md")).collect();
+        let notes = |paths: &mut dyn Iterator<Item = &String>| -> Vec<SearchDocument> {
+            paths
+                .map(|path| SearchDocument {
+                    path: path.clone(),
+                    title: "Tie".into(),
+                    text: "uniformtiebody exactmatch".into(),
+                })
+                .collect()
+        };
+        let layouts = [
+            vec![notes(&mut names.iter())],
+            vec![notes(&mut names.iter().rev())],
+            vec![
+                notes(&mut names.iter().skip(1).step_by(2)),
+                notes(&mut names.iter().step_by(2)),
+            ],
+        ];
+        for (at, layout) in layouts.iter().enumerate() {
+            let dir = tempfile::tempdir()?;
+            let engine = segmented(dir.path(), layout)?;
+            // Plain text, syntax, match-all and the one-typo fallback.
+            for query in [
+                "uniformtiebody",
+                "body:uniformtiebody",
+                "*",
+                "uniformtiebodx",
+            ] {
+                for limit in [5, 40] {
+                    for scoped in [false, true] {
+                        let hits = if scoped {
+                            engine.search_in_paths(query, limit, &names)?
+                        } else {
+                            engine.search(query, limit)?
+                        };
+                        assert!(hits.iter().all(|hit| hit.score == hits[0].score));
+                        let order: Vec<_> = hits.into_iter().map(|hit| hit.path).collect();
+                        assert_eq!(
+                            order,
+                            names[..limit],
+                            "{query}, layout {at}, limit {limit}, scoped {scoped}"
+                        );
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -3163,7 +3360,7 @@ mod recency_tests {
     }
 
     #[test]
-    fn tied_scores_preserve_exact_name_date_and_doc_address_order_across_segments() -> Result<()> {
+    fn tied_scores_preserve_exact_name_date_and_path_order_across_segments() -> Result<()> {
         let dir = tempfile::tempdir()?;
         Searcher::build_documents(&[], dir.path())?.finish_build()?;
         let engine = Searcher::open(dir.path())?;
