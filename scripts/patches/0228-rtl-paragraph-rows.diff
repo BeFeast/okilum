@@ -1,0 +1,361 @@
+diff --git a/crates/base/src/input/base/element.rs b/crates/base/src/input/base/element.rs
+index f09033ef..ab843b92 100644
+--- a/crates/base/src/input/base/element.rs
++++ b/crates/base/src/input/base/element.rs
+@@ -4590,7 +4590,11 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
+             cursor_bounds: None,
+             painted_cursor: state.cursor(),
+             text_align: state.text_align,
+-            content_width: bounds.size.width,
++            // The text column, without what a gutter or a margin reserves.
++            // In a document, right-aligned rows end where wrapped rows end.
++            content_width: wrap_width
++                .filter(|_| state.paragraph_direction)
++                .unwrap_or(text_width),
+             document_revision: state.document_revision,
+         };
+ 
+diff --git a/crates/base/src/input/base/layout.rs b/crates/base/src/input/base/layout.rs
+index e9a92845..59f8fb17 100644
+--- a/crates/base/src/input/base/layout.rs
++++ b/crates/base/src/input/base/layout.rs
+@@ -134,6 +134,7 @@ pub(super) struct LastLayout {
+     /// The cursor offset this layout placed `cursor_bounds` for (#859).
+     pub(super) painted_cursor: usize,
+     pub(super) text_align: TextAlign,
++    /// The width rows are aligned in: the text box without its reserved sides.
+     pub(super) content_width: Pixels,
+     pub(super) document_revision: u64,
+ }
+@@ -169,6 +170,16 @@ pub(super) struct FrameLines {
+ }
+ 
+ impl LastLayout {
++    /// The width of the text box this layout was made for.
++    pub(super) fn box_width(&self) -> Pixels {
++        let gutter = if self.gutter_side.is_left() {
++            px(0.)
++        } else {
++            self.line_number_width
++        };
++        self.text_width + self.text_origin_x + gutter
++    }
++
+     pub(crate) fn line(&self, row: usize) -> Option<&LineLayout> {
+         let pos = self.visible_buffer_lines.binary_search(&row).ok()?;
+         self.lines.get(pos)
+diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
+index c29dcae6..57a79c9b 100644
+--- a/crates/base/src/input/base/state.rs
++++ b/crates/base/src/input/base/state.rs
+@@ -1048,7 +1048,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+         if layout.document_revision != self.document_revision
+             // input_bounds includes the textarea's padding; last_bounds is
+             // the text box that produced this layout and its wrap width.
+-            || layout.content_width != bounds.size.width
++            || (layout.box_width() - bounds.size.width).abs() > px(0.5)
+         {
+             return false;
+         }
+diff --git a/crates/base/src/input/bidi_geometry.rs b/crates/base/src/input/bidi_geometry.rs
+index 2190a253..5277c4b1 100644
+--- a/crates/base/src/input/bidi_geometry.rs
++++ b/crates/base/src/input/bidi_geometry.rs
+@@ -23,6 +23,16 @@ pub(crate) fn paragraph_is_rtl_chars(chars: impl Iterator<Item = char>) -> bool
+         .is_some_and(|class| matches!(class, R | AL))
+ }
+ 
++/// Whether `text` holds right-to-left script. ASCII, Latin and Cyrillic text
++/// has no byte this high, so it is answered without decoding.
++pub(crate) fn has_rtl_script(text: &str) -> bool {
++    use unicode_bidi::BidiClass::{AL, R};
++    text.bytes().any(|byte| byte >= 0xD6)
++        && text
++            .chars()
++            .any(|c| matches!(unicode_bidi::bidi_class(c), R | AL))
++}
++
+ /// Which neighboring logical grapheme owns the caret. This is independent of
+ /// soft-wrap affinity; one boolean cannot encode both choices.
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+diff --git a/crates/base/src/text/editor_host.rs b/crates/base/src/text/editor_host.rs
+index d65dc5f7..7e09909f 100644
+--- a/crates/base/src/text/editor_host.rs
++++ b/crates/base/src/text/editor_host.rs
+@@ -32,6 +32,8 @@ use gpui::{
+ };
+ use unicode_segmentation::UnicodeSegmentation as _;
+ 
++use crate::input::bidi_geometry::{self, Affinity, Geometry, has_rtl_script};
++
+ use super::{
+     TextViewDefaults, TextViewStyle,
+     caret::{PaintedLines, whole_caret_at, whole_index_at, whole_position_for_caret},
+@@ -351,16 +353,27 @@ struct LayoutSnapshot {
+     line_height: Pixels,
+     text: SharedString,
+     lines: Vec<Arc<WrappedLineLayout>>,
++    /// Where each grapheme is drawn, for a single row with right-to-left text.
++    bidi: Option<Rc<Geometry>>,
+ }
+ 
+ impl LayoutSnapshot {
+     fn new(layout: &TextLayout) -> Self {
++        let text: SharedString = layout.text().into();
++        let lines: Vec<_> = layout.line_layouts().into_iter().collect();
++        let bidi = match lines.as_slice() {
++            [line] if line.wrap_boundaries.is_empty() && has_rtl_script(&text) => Some(Rc::new(
++                Geometry::from_layout(&text, &line.unwrapped_layout),
++            )),
++            _ => None,
++        };
+         Self {
+             bounds: layout.bounds(),
+             len: layout.len(),
+             line_height: layout.line_height(),
+-            text: layout.text().into(),
+-            lines: layout.line_layouts().into_iter().collect(),
++            text,
++            lines,
++            bidi,
+         }
+     }
+ 
+@@ -379,6 +392,14 @@ impl LayoutSnapshot {
+ 
+     fn position_for_index(&self, index: usize) -> Option<Point<Pixels>> {
+         let mut origin = self.bounds.origin;
++        if let Some(bidi) = &self.bidi {
++            // The leading edge of the grapheme at `index`, else the trailing
++            // edge of the one that ends there.
++            let x = [Affinity::Before, Affinity::After]
++                .into_iter()
++                .find_map(|affinity| bidi.position(bidi_geometry::Caret { index, affinity }))?;
++            return Some(origin + point(x, px(0.)));
++        }
+         let mut start = 0;
+         for line in &self.lines {
+             if index <= start + line.len() {
+@@ -593,6 +614,11 @@ impl LeafGeometry {
+         };
+         let index = match piece {
+             Piece::Whole(layout) => whole_index_at(layout, at),
++            Piece::Text { start, layout } if layout.bidi.is_some() => {
++                let x = at.x - layout.bounds.left();
++                let hit = layout.bidi.as_ref().and_then(|bidi| bidi.hit(x));
++                start + hit.map_or(0, |caret| caret.index)
++            }
+             // Fragments are one line: take the caret position nearest to the
+             // point (`closest_index_for_position` rounds up at an exact
+             // boundary inside scaled code text).
+@@ -680,6 +706,51 @@ impl LeafGeometry {
+         }
+     }
+ 
++    /// Whether the leaf holds right-to-left text, whose glyphs do not run from
++    /// the left of a row in text order.
++    pub fn is_bidi(&self) -> bool {
++        self.pieces
++            .iter()
++            .any(|piece| matches!(piece, Piece::Text { layout, .. } if layout.bidi.is_some()))
++    }
++
++    /// Where the text of `range` is drawn, one box per stretch of each row, for
++    /// a leaf with right-to-left text: there the ends of a range are not the
++    /// ends of what it covers. `None` for any other leaf.
++    pub fn bidi_range_bounds(&self, range: &Range<usize>) -> Option<Vec<Bounds<Pixels>>> {
++        if !self.is_bidi() {
++            return None;
++        }
++        let line_height = self.line_height();
++        let mut out = Vec::new();
++        for piece in &self.pieces {
++            let covered = piece.range();
++            let (start, end) = (range.start.max(covered.start), range.end.min(covered.end));
++            if start >= end {
++                continue;
++            }
++            let bounds = piece.bounds();
++            let spans = match piece {
++                Piece::Text { layout, .. } if layout.bidi.is_some() => layout
++                    .bidi
++                    .iter()
++                    .flat_map(|bidi| bidi.selection(start - covered.start..end - covered.start))
++                    .map(|span| bounds.left() + span.start..bounds.left() + span.end)
++                    .collect(),
++                _ => vec![
++                    self.position_in_piece(piece, start).x..self.position_in_piece(piece, end).x,
++                ],
++            };
++            out.extend(spans.into_iter().map(|span| {
++                Bounds::from_corners(
++                    point(span.start, bounds.top()),
++                    point(span.end, bounds.top() + line_height),
++                )
++            }));
++        }
++        Some(out)
++    }
++
+     fn position_in_piece(&self, piece: &Piece, index: usize) -> Point<Pixels> {
+         match piece {
+             Piece::Whole(layout) | Piece::Text { layout, .. } => {
+diff --git a/crates/base/src/text/inline_flow.rs b/crates/base/src/text/inline_flow.rs
+index 3eec7c4c..fac345f6 100644
+--- a/crates/base/src/text/inline_flow.rs
++++ b/crates/base/src/text/inline_flow.rs
+@@ -17,6 +17,7 @@ use gpui::{
+ };
+ 
+ use super::node::VerticalAlign;
++use crate::input::bidi_geometry::{Geometry, has_rtl_script, paragraph_is_rtl_chars};
+ use super::state::ParagraphRows;
+ use crate::text::text_view::{
+     LinkClickHandlerFn, LinkHoverHandlerFn, handle_link_click, linked_image,
+@@ -1376,6 +1377,11 @@ fn layout_measured_flow(
+             window,
+         )
+     };
++    // A right-to-left paragraph places the fragments of a line from the right.
++    let rtl = paragraph_is_rtl_chars(items.iter().flat_map(|item| match item {
++        MeasureItem::Text { text, .. } => text.chars(),
++        _ => "".chars(),
++    }));
+     let mut fragments = Vec::new();
+     let mut lines = Vec::with_capacity(line_ranges.len());
+     let mut empty_lines = Vec::new();
+@@ -1404,6 +1410,9 @@ fn layout_measured_flow(
+         // `top` and `bottom` images align with the whole line box, which is
+         // known only once every other fragment of the line is placed.
+         let mut line_aligned = Vec::new();
++        // The width of the spaces a line ends with where they are drawn left
++        // of its text: they hang out of the line.
++        let mut hanging_left = Pixels::ZERO;
+ 
+         for (item_ix, item, item_range) in flow.over(&line_range) {
+             let (item_start, item_end) = (item_range.start, item_range.end);
+@@ -1467,7 +1476,16 @@ fn layout_measured_flow(
+                         line_descent =
+                             line_descent.max(glyph_size.height - baseline - body_overflow_below);
+                         let trailing = subtext.len() - subtext.trim_end_matches(' ').len();
+-                        line_width += if trailing > 0 && item_start + end == line_range.end {
++                        let ends_line = trailing > 0 && item_start + end == line_range.end;
++                        line_width += if ends_line && (rtl || has_rtl_script(&subtext)) {
++                            let hanging = width_left_of(&shaped_line, subtext.len() - trailing);
++                            if rtl || line_fragments.is_empty() {
++                                hanging_left = hanging;
++                                width - hanging
++                            } else {
++                                width
++                            }
++                        } else if ends_line {
+                             shaped_line.x_for_index(subtext.len() - trailing)
+                                 + insets.left
+                                 + insets.right
+@@ -1568,8 +1586,16 @@ fn layout_measured_flow(
+             ));
+         }
+         lines.push((line_fragments.len(), line_width));
+-        let mut x = Pixels::ZERO;
++        let mut x = -hanging_left;
++        let mut right = x + line_fragments
++            .iter()
++            .map(|fragment| fragment.size.width)
++            .sum::<Pixels>();
+         for mut fragment in line_fragments {
++            if rtl {
++                right -= fragment.size.width;
++                x = right;
++            }
+             // Give a text run's glyph box equal leading on both sides, as
+             // much as the line allows: its glyphs are painted centered in the
+             // box, so this keeps them on the line's baseline, and a body run
+@@ -1649,6 +1675,19 @@ fn layout_measured_flow(
+     }
+ }
+ 
++/// The width of the text from byte `from` on, when it is drawn left of all
++/// other text of `line`, as the end of right-to-left text is; else zero.
++fn width_left_of(line: &ShapedLine, from: usize) -> Pixels {
++    line.runs
++        .iter()
++        .flat_map(|run| &run.glyphs)
++        .filter(|glyph| glyph.index < from)
++        .map(|glyph| glyph.position.x)
++        .reduce(Pixels::min)
++        .unwrap_or(line.width())
++        .max(Pixels::ZERO)
++}
++
+ /// The rounded box behind a code span, relative to the fragment: centered on
+ /// the capital-height body of the text, with the descender room shared
+ /// between both sides instead of added only below. Takes the background
+@@ -2347,7 +2386,8 @@ enum ShapedSpan {
+         range: Range<usize>,
+         line: Box<ShapedLine>,
+         padding: Pixels,
+-        /// Each glyph's byte index and x, when the glyphs are in byte order,
++        /// Each glyph's byte index and x, when the glyphs are in byte order
++        /// (for right-to-left text, the width of the text before each index),
+         /// to find an index's x by binary search: `ShapedLine::x_for_index`
+         /// scans the glyphs from the first.
+         glyphs: Option<Vec<(usize, Pixels)>>,
+@@ -2419,14 +2459,33 @@ fn shaped_spans(
+     ShapedSpans::new(spans)
+ }
+ 
++/// Each grapheme's byte index and the width of the text before it. The x of a
++/// glyph is no measure of that in a line with right-to-left text.
++fn widths_in_text_order(line: &ShapedLine) -> Vec<(usize, Pixels)> {
++    let mut cells = Geometry::new(line).cells;
++    cells.sort_by_key(|cell| cell.source.start);
++    let mut before = Pixels::ZERO;
++    cells
++        .into_iter()
++        .map(|cell| {
++            let at = before;
++            before += cell.right - cell.left;
++            (cell.source.start, at)
++        })
++        .collect()
++}
++
+ impl ShapedSpan {
+     fn text(range: Range<usize>, line: ShapedLine, padding: Pixels) -> Self {
+-        let glyphs = line
+-            .runs
+-            .iter()
+-            .flat_map(|run| &run.glyphs)
+-            .map(|glyph| (glyph.index, glyph.position.x))
+-            .collect::<Vec<_>>();
++        let glyphs = if has_rtl_script(&line.text) {
++            widths_in_text_order(&line)
++        } else {
++            line.runs
++                .iter()
++                .flat_map(|run| &run.glyphs)
++                .map(|glyph| (glyph.index, glyph.position.x))
++                .collect::<Vec<_>>()
++        };
+         Self::Text {
+             range,
+             line: Box::new(line),
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index 6b36b5f7..f75fa159 100644
+--- a/crates/base/src/text/node.rs
++++ b/crates/base/src/text/node.rs
+@@ -4396,7 +4396,14 @@ impl Paragraph {
+         // do, even with nothing between them. The plain path stacks them.
+         // A script mark needs the flow too: a plain `Inline` is one
+         // `StyledText`, and its runs cannot change font size or baseline.
++        // Right-to-left text needs it as well: GPUI wraps a line at the x of its
++        // glyphs, which do not run left to right there. The flow breaks rows
++        // in text order and shapes each one on its own.
+         self.children.iter().any(|child| child.custom.is_some())
++            || self
++                .children
++                .iter()
++                .any(|child| crate::input::bidi_geometry::has_rtl_script(&child.text))
+             || images > 1
+             || (images > 0 && has_text)
+             || self.children.iter().any(|child| {
