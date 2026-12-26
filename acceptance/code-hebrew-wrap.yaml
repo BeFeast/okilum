@@ -35,8 +35,9 @@ steps:
     text: Last words
     pixels: {region: [376, 197, 592, 20], expression: 'r<0.6 ? 1 : 0', min: 900, max: 4000}
   - id: read-mixed-line
-    # The end of the line that starts in Hebrew is on its second row.
-    text: ledger lighthouse
+    # The line that starts in Hebrew ends in Latin on its second row.
+    text: Last words
+    pixels: {region: [376, 326, 130, 20], expression: 'r<0.6 ? 1 : 0', min: 250, max: 900}
   - id: live-first-row
     keys: [e]
     mods: [ctrl, shift]
@@ -48,4 +49,5 @@ steps:
     text: Last words
     pixels: {region: [284, 150, 74, 300], expression: 'r<0.6 ? 1 : 0', min: 0, max: 0}
   - id: live-mixed-line
-    text: ledger lighthouse
+    text: Last words
+    pixels: {region: [376, 301, 130, 20], expression: 'r<0.6 ? 1 : 0', min: 250, max: 900}
