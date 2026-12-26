@@ -4453,6 +4453,14 @@ impl Reader {
         }
         match result {
             Ok(vault) => {
+                // Only the notice of this folder is over, not one shown since (#4396).
+                let listed = |(folder, _): &mut (String, _)| *folder == refresh.folder;
+                if let Some((_, notice)) = self.quick_folder_error.take_if(listed) {
+                    if self.link_notice.as_ref() == Some(&notice) {
+                        self.link_notice = None;
+                        cx.notify();
+                    }
+                }
                 let mut entries: Vec<_> = self
                     .vault
                     .entries
@@ -4491,7 +4499,9 @@ impl Reader {
                 self.publish_quick_folder(updated, cx);
             }
             Err(error) => {
-                self.link_notice = Some(format!("Cannot list folder: {error:#}").into());
+                let notice: reader_toast::Notice = format!("Cannot list folder: {error:#}").into();
+                self.quick_folder_error = Some((refresh.folder, notice.clone()));
+                self.link_notice = Some(notice);
                 cx.notify();
             }
         }
