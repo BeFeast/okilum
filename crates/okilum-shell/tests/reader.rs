@@ -211,6 +211,7 @@ mod reader_editor {
     mod live_preview {
         mod gutter_tests;
         mod heading_jump_tests;
+        mod line_number_tests;
         mod panel_click_tests;
         mod scroll_frame_tests;
         mod tests;

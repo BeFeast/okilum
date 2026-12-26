@@ -190,6 +190,13 @@ only by the user's authored text. Headless fixtures cover rendered mappings and
 the shared mounted editor's Copy/save/history boundary. Native appearance and
 large-vault performance remain separate acceptance.
 
+Settings → Reading and editing → Line numbers in Edit (off by default, #4383) numbers
+the lines of the file beside a note, front matter included, in Live Preview and in Source.
+The numbers are drawn over the left margin; only a pane with a margin too narrow for five
+digits gives them room from the text. A wrapped line has one number, at its first row, and
+a rendered block (a table, an image, a fence) that of its first line. Code and text files
+keep their own gutter whatever the setting.
+
 Typing a third backtick or tilde at a Markdown line start adds its closing
 fence (#1893). The caret stays at the opener for the language; Enter enters the
 empty block. An adjacent empty closer grows with a longer opening fence.

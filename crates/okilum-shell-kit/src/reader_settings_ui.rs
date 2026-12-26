@@ -433,6 +433,21 @@ pub fn editor_section(content: Div, cx: &App) -> AnyElement {
             cx,
         ))
         .child(setting_row(
+            "Line numbers in Edit",
+            "Number the lines of the file beside a note in Edit, in Live Preview and Source. Code and text files always show line numbers.",
+            div()
+                .debug_selector(|| "settings-note-line-numbers-control".into())
+                .child(
+                    Switch::new("settings-note-line-numbers")
+                        .accessibility_label("Line numbers in Edit")
+                        .checked(reader_ui_state::note_line_numbers(cx))
+                        .on_click(|value, _, cx| {
+                            reader_ui_state::set_note_line_numbers(*value, cx)
+                        }),
+                ),
+            cx,
+        ))
+        .child(setting_row(
             "Archive closed scratch drafts",
             "Move empty or inactive scratch drafts to Archived drafts in Recent. Restore them at any time.",
             draft_archive_controls(cx),

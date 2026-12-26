@@ -249,6 +249,20 @@ impl DisplayLines {
         maps
     }
 
+    /// The source bytes on both sides of the start of line `ix`: of the
+    /// newline drawn before it, if any, and of its first shown glyph.
+    fn source_around_start(&self, ix: usize) -> Option<(Option<usize>, usize)> {
+        let start = *self.starts.get(ix)?;
+        let source = |at, bias| match &self.projection {
+            Some(projection) => projection.to_source(ProjectedByte(at), bias).map(|s| s.0),
+            None => Some(at),
+        };
+        let before = start
+            .checked_sub(1)
+            .and_then(|at| source(at, ConcealBias::Left));
+        Some((before, source(start, ConcealBias::Right)?))
+    }
+
     /// Whether line `ix` is drawn as text with a quote mark on it.
     fn is_quote(&self, ix: usize) -> bool {
         let (start, end) = (self.starts[ix], self.starts[ix] + self.lines[ix].len());
@@ -653,6 +667,16 @@ pub(super) fn line_of(key: u64) -> usize {
 }
 
 impl Flow {
+    /// The source line that display line `ix` starts, zero-based. `None` for
+    /// a row that continues one: an inline `<br>` breaks the line drawn, not
+    /// the line of the file.
+    pub fn source_line_at(&self, ix: usize) -> Option<usize> {
+        let (before, start) = self.lines.source_around_start(ix)?;
+        let row = |at: usize| self.source.offset_to_point(at).row;
+        let line = row(start);
+        (before.map(row) != Some(line)).then_some(line)
+    }
+
     /// Forgets what an earlier prepaint of this frame collected.
     pub fn begin_prepaint(&self) {
         self.skipped.borrow_mut().clear();

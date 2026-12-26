@@ -12,6 +12,7 @@ pub mod document_newlines;
 pub mod editor_ext;
 pub use editor_ext::host_os;
 mod line_hits;
+pub mod line_numbers;
 pub mod live_preview_host;
 pub mod projection;
 pub mod reader_editor;

@@ -1952,3 +1952,30 @@ fn issue3107_found_row_belongs_to_one_window(cx: &mut TestAppContext) {
         .debug_bounds("setting-found-Close code fences")
         .is_none());
 }
+
+/// #4383: the search finds the switch, and the switch turns line numbers on.
+#[gpui::test]
+fn issue4383_line_numbers_switch_is_found_and_works(cx: &mut TestAppContext) {
+    let state = tempfile::tempdir().unwrap();
+    cx.update(|cx| {
+        fixture::test_init(cx);
+        okilum_shell_kit::reader_ui_state::install(state.path(), cx);
+    });
+    let (settings, visual) = fixture::add_settings_window_view(None, Some(Section::Appearance), cx);
+    visual.run_until_parked();
+    issue3107_search(visual, "line numbers");
+    visual.simulate_keystrokes("enter");
+    visual.run_until_parked();
+    visual.read(|cx| assert!(settings.section(cx) == Section::Editor));
+    let switch = visual
+        .debug_bounds("settings-note-line-numbers-control")
+        .unwrap();
+    for on in [true, false] {
+        visual.simulate_click(switch.center(), Modifiers::default());
+        visual.run_until_parked();
+        assert_eq!(
+            visual.read(okilum_shell_kit::reader_ui_state::note_line_numbers),
+            on
+        );
+    }
+}

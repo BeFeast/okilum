@@ -6,6 +6,7 @@
 //! find, spelling, recovery, and Edit↔Source mode switches stay exact.
 use crate::editor_ext::EditorSourceExt as _;
 use crate::line_hits::LineHits;
+use crate::line_numbers::{number_right, LineNumbers, NumberedRow};
 use crate::projection::{
     line_hang, line_indent, line_scale, ActiveSource, BlockPressSlot, BlockRenderer, ConcealBias,
     MarkerClick, MarkerKind, ProjectedByte, ProjectionBlock, ProjectionDecorations,
@@ -187,6 +188,9 @@ pub struct LivePreviewHost {
     font_size: Pixels,
     inline_code_style: Option<gpui::StyleRefinement>,
     margins: (Pixels, Pixels),
+    line_numbers: Option<LineNumbers>,
+    /// The line numbers the last frame drew.
+    numbered_rows: Vec<NumberedRow>,
     background_color: Hsla,
     marker_color: Hsla,
     selection_color: Hsla,
@@ -249,6 +253,8 @@ impl LivePreviewHost {
             font_size: px(15.),
             inline_code_style: None,
             margins: (px(0.), px(0.)),
+            line_numbers: None,
+            numbered_rows: Vec::new(),
             background_color: hsla(0., 0., 1., 1.0),
             marker_color: hsla(0., 0., 0.5, 0.55),
             selection_color: hsla(0.6, 0.8, 0.5, 0.28),
@@ -650,6 +656,17 @@ impl LivePreviewHost {
         self.marker_color = marker_color;
         self.selection_color = selection_color;
         self.caret_color = caret_color;
+    }
+
+    /// Draws source line numbers in the left margin (#4383), which has room
+    /// for them ([`LineNumbers::margin`]).
+    pub fn set_line_numbers(&mut self, numbers: Option<LineNumbers>) {
+        self.line_numbers = numbers;
+    }
+
+    /// Where the last frame drew line numbers; empty while they are off.
+    pub fn numbered_rows(&self) -> &[NumberedRow] {
+        &self.numbered_rows
     }
 
     /// Refines inline code over the themed text style, e.g. its padding
@@ -1644,6 +1661,50 @@ fn paint_checkmark(bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
 }
 
 impl HostCanvas {
+    /// The rows in view that start a source line, by line. `text_left` is
+    /// where the note's text column starts.
+    fn numbered_rows(&self, text_left: Pixels) -> Vec<NumberedRow> {
+        let view = self.scroll.bounds();
+        let in_view =
+            |top: Pixels, height: Pixels| top + height > view.top() && top < view.bottom();
+        let geom = self.geometry.borrow();
+        let mut rows = Vec::new();
+        for (key, leaf) in geom.iter().filter(|(key, _)| *key & PREFIX_LEAF == 0) {
+            let bounds = leaf.bounds();
+            let line_height = leaf.line_height();
+            if !in_view(bounds.top(), line_height) {
+                continue;
+            }
+            let Some(line) = self.flow.source_line_at(rows::line_of(*key)) else {
+                continue;
+            };
+            let prefix = geom.get(&(key | PREFIX_LEAF));
+            let row_left = prefix.map_or(bounds.left(), |prefix| {
+                prefix.bounds().left().min(bounds.left())
+            });
+            rows.push(NumberedRow {
+                line,
+                top: bounds.top(),
+                line_height,
+                right: number_right(text_left, row_left),
+                scale: line_height / self.flow.line_height,
+            });
+        }
+        for (source, bounds) in self.block_geometry.borrow().iter() {
+            if in_view(bounds.top(), self.flow.line_height) {
+                rows.push(NumberedRow {
+                    line: self.flow.source.offset_to_point(source.start).row,
+                    top: bounds.top(),
+                    line_height: self.flow.line_height,
+                    right: number_right(text_left, text_left),
+                    scale: 1.,
+                });
+            }
+        }
+        rows.sort_by_key(|row| row.line);
+        rows
+    }
+
     /// Prepaints the flow and settles the scroll. `false` when a row in view
     /// no longer has its kept height: nothing of this attempt is kept, and
     /// the flow must be laid out again.
@@ -2173,6 +2234,19 @@ impl Element for HostCanvas {
                     ));
                 }
             }
+        }
+
+        let host = self.entity.read(cx);
+        if host.line_numbers.is_some() || !host.numbered_rows.is_empty() {
+            let mut rows = Vec::new();
+            if let Some(numbers) = host.line_numbers.clone() {
+                rows = self.numbered_rows(bounds.left());
+                let active = self.flow.source.offset_to_point(self.flow.head).row;
+                let left = self.scroll.bounds().left();
+                numbers.paint(&rows, active, left, window, cx);
+            }
+            // Without a notify: the frame that drew them is this one.
+            self.entity.update(cx, |host, _| host.numbered_rows = rows);
         }
 
         if self.focus.is_focused(window) {
