@@ -831,7 +831,18 @@ fn issue4377_keep_mine_replaces_only_the_version_compare_shows(cx: &mut TestAppC
         );
         assert_eq!(compared(visual, &reader).as_deref(), Some("theirs D\n"));
 
-        // D was shown, so this choice is about D.
+        // #4380: once Compare shows the current version, the notice agrees.
+        look(visual);
+        outside(visual, &reader, dir.path(), rel, "theirs E\n");
+        let notice = visual.read(|cx| reader.link_notice(cx)).unwrap();
+        assert!(notice.contains("changed again"), "control: {notice}");
+        visual.update(|window, cx| reader.toggle_compare(window, cx));
+        assert_eq!(compared(visual, &reader).as_deref(), Some("theirs E\n"));
+        let notice = visual.read(|cx| reader.link_notice(cx)).unwrap();
+        assert!(notice.starts_with(CONFLICT_NOTICE), "{notice}");
+        assert!(!notice.contains("changed again"), "{notice}");
+
+        // E was shown, so this choice is about E.
         look(visual);
         keep_mine(visual, &reader);
         assert_eq!(on_disk(), mine);
