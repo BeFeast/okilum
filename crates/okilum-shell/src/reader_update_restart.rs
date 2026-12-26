@@ -1,5 +1,5 @@
 //! Exact update relaunch targets, independent of the ordinary saved session.
-use crate::{reader_open, reader_startup, Opts};
+use crate::{reader_open, reader_open_windows as list, reader_startup, Opts};
 use gpui::{App, Task};
 use okilum_shell_kit::reader_open_windows::{as_saved, Recorded};
 use serde::{Deserialize, Serialize};
@@ -43,31 +43,28 @@ impl Window {
     }
 }
 
+impl From<Recorded> for Window {
+    fn from(((root, note), single_file): Recorded) -> Self {
+        match single_file {
+            true => Window::Quick { root, note },
+            false => Window::Vault { root, note },
+        }
+    }
+}
+
+/// The open windows. One that still loads shows no note yet: the saved window
+/// it opens stands for it, with its note (#4384).
 pub(crate) fn capture(cx: &App) -> Vec<Window> {
-    let windows = cx.windows();
-    let mut readers = reader_open::readers(cx);
+    let mut windows = list::open_windows(cx);
     // About/Settings may own focus when Restart is clicked. Keep the last
     // focused document in front, as ordinary session restoration does.
     let front = reader_open::opening_source(cx)
         .and_then(|reader| reader.upgrade())
         .map(|reader| reader.read(cx).reader_window);
-    readers.sort_by_key(|reader| Some(reader.read(cx).reader_window) == front);
-    readers
-        .iter()
-        .filter_map(|reader| {
-            let reader = reader.read(cx);
-            // Checkout rules are reopened from their dashboard.
-            if reader.read_only || !windows.contains(&reader.reader_window) {
-                return None;
-            }
-            let root = reader.vault_root.clone();
-            let note = Some(reader.selected_file().to_owned()).filter(|note| !note.is_empty());
-            Some(if reader.single_file {
-                Window::Quick { root, note }
-            } else {
-                Window::Vault { root, note }
-            })
-        })
+    windows.sort_by_key(|(window, _)| Some(*window) == front);
+    windows
+        .into_iter()
+        .map(|(window, shown)| list::standing(window, cx).unwrap_or(shown).into())
         .collect()
 }
 
@@ -117,22 +114,22 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
     base.single_file = false;
     base.reusable_roots.clear();
     base.restore_workspace = true;
-    crate::reader_open_windows::keep_saved(cx);
+    let windows: Vec<_> = windows.into_iter().map(Window::recorded).collect();
+    list::restarting(windows.clone(), cx);
     let attempt = okilum_shell_platform::first_window::attempt();
     cx.spawn(async move |cx| {
         let _attempt = attempt;
         let mut opened = false;
-        let state = base
-            .session_directory
-            .clone()
-            .or_else(|| crate::reader_history::state_directory().ok());
-        let scratch = state
-            .as_deref()
-            .map(okilum_shell_kit::draft_storage::Storage::new);
-        let windows: Vec<_> = (windows.into_iter().map(Window::recorded))
-            .filter(|((root, _), _)| !scratch.as_ref().is_some_and(|s| s.contains(root)))
-            .collect();
-        cx.update(|cx| crate::reader_open_windows::restoring(&windows, cx));
+        let state = base.session_directory.clone();
+        let documents = cx.background_executor().spawn(async move {
+            let state = state.or_else(|| crate::reader_history::state_directory().ok());
+            let scratch = (state.as_deref()).map(okilum_shell_kit::draft_storage::Storage::new);
+            (windows.into_iter())
+                .partition(|((root, _), _)| scratch.as_ref().is_some_and(|s| s.contains(root)))
+        });
+        let (drafts, windows): (Vec<Recorded>, Vec<Recorded>) = documents.await;
+        // Drafts are not reopened, so nothing would take them off the list.
+        cx.update(|cx| (drafts.iter()).for_each(|draft| list::replace(&as_saved(draft), None, cx)));
         for window in windows {
             let saved = as_saved(&window);
             let ((root, note), single_file) = window;

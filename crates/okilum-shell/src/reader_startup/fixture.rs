@@ -89,6 +89,24 @@ impl UpdateRestart {
         Self(crate::reader_update_restart::capture(cx))
     }
 
+    /// A window that did not say its note, as builds before #4384 hand it over.
+    pub fn without_note(root: PathBuf) -> Self {
+        let note = None;
+        Self(vec![crate::reader_update_restart::Window::Vault {
+            root,
+            note,
+        }])
+    }
+
+    /// One single-file window, such as a draft.
+    pub fn quick(root: PathBuf, note: &str) -> Self {
+        let note = Some(note.to_owned());
+        Self(vec![crate::reader_update_restart::Window::Quick {
+            root,
+            note,
+        }])
+    }
+
     pub fn restore(self, state: PathBuf, cx: &mut App) {
         let opts = Opts {
             restart_windows: self.0,

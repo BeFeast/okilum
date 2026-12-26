@@ -878,9 +878,8 @@ fn defer_dashboard_link(cx: &mut App) {
             cx,
         ),
         ColdDashboard::Launch => {
-            cx.set_global(super::reader_startup::Startup::default());
             if let Some(base) = base {
-                super::reader_startup::launch(base, cx);
+                super::reader_startup::launch_again(base, cx);
             }
         }
     }
@@ -1509,6 +1508,9 @@ fn focus_existing(opts: &super::Opts, cx: &mut App) -> bool {
                     && reader.loading.as_ref().is_some_and(|load| !load.active)
                 {
                     reader.start_loading(opts.clone(), window, cx);
+                    if let Some(saved) = opts.saved.clone() {
+                        super::reader_open_windows::stands_for(handle, saved, cx);
+                    }
                 } else if let Some(note) = &note {
                     if reader.document_ready() {
                         match &opts.landing {

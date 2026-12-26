@@ -102,6 +102,13 @@ pub(crate) fn nothing_else(cx: &App) -> bool {
     cx.windows().iter().all(|window| contains(*window, cx))
 }
 
+/// The user closed the last window without waiting for the start screen, which
+/// ends the app everywhere but on macOS. A reopen starts again.
+pub(super) fn all_closed(cx: &App) -> bool {
+    let state = cx.try_global::<Unopened>();
+    cx.windows().is_empty() && state.is_some_and(|state| !state.closing.is_empty())
+}
+
 /// Another window may be up now: close these and let it name their folders.
 pub(crate) fn replace(cx: &mut App) {
     if cx.has_global::<Unopened>() {
@@ -117,15 +124,11 @@ fn replace_now(cx: &mut App) {
     let state = cx.default_global::<Unopened>();
     let mut untold = std::mem::take(&mut state.untold);
     for unopened in std::mem::take(&mut state.windows) {
-        if moved_on(unopened, cx) {
-            let root = reader_in(unopened, cx).map(|reader| reader.read(cx).vault_root.clone());
-            untold.retain(|other| Some(other) != root.as_ref());
-            continue;
-        }
         let Some(reader) = reader_in(unopened, cx) else {
             continue;
         };
-        let _ = unopened.update(cx, |_, window, cx| {
+        let root = reader.read(cx).vault_root.clone();
+        let close = |_: AnyView, window: &mut Window, cx: &mut App| {
             crate::reader_diagnostics::window_close_requested(
                 window,
                 cx,
@@ -135,11 +138,17 @@ fn replace_now(cx: &mut App) {
             let saved = reader.update(cx, |reader, cx| {
                 reader.for_each_pane(cx, |reader, cx| reader.save_source_for_close(cx))
             });
-            if saved.into_iter().all(|saved| saved) {
+            let closes = saved.into_iter().all(|saved| saved);
+            if closes {
                 list::keep(unopened, cx);
                 window.remove_window();
             }
-        });
+            closes
+        };
+        if moved_on(unopened, cx) || matches!(unopened.update(cx, close), Ok(false)) {
+            // It is still up, and says itself what it shows.
+            untold.retain(|other| *other != root);
+        }
     }
     // The start screen says it on the vault's row or above the list.
     let entry = cx.try_global::<Startup>().and_then(Startup::entry_window);
@@ -182,8 +191,7 @@ pub(crate) async fn check(opts: Opts, cx: &mut AsyncApp) -> bool {
 }
 
 /// The check ended after the window had shown something or had been waited for
-/// long enough. If it is the only one, startup goes on to its fallback, also
-/// when the user has closed it meanwhile without having seen a note.
+/// long enough. If it is the only one, startup goes on to its fallback.
 pub(super) async fn failed_late(
     window: AnyWindowHandle,
     opts: Opts,
