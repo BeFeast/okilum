@@ -2,8 +2,7 @@
 use ::core::prelude::v1::test;
 use gpui::Modifiers;
 use okilum_shell::reader_open_fixture::*;
-use okilum_shell_kit::{reader_history, reader_sidebar};
-use std::time::Duration;
+use okilum_shell_kit::reader_history;
 
 #[gpui::test]
 fn name_menu_loads_missing_vault_and_remove_button_does_not_switch_or_touch_files(
@@ -77,6 +76,8 @@ fn name_menu_loads_missing_vault_and_remove_button_does_not_switch_or_touch_file
 #[cfg(unix)]
 #[gpui::test]
 fn recent_hover_previews_inside_notes_only_and_click_opens(cx: &mut gpui::TestAppContext) {
+    use okilum_shell_kit::reader_sidebar;
+    use std::time::Duration;
     let fixture = tempfile::tempdir().unwrap();
     let (root, state) = (fixture.path().join("vault"), fixture.path().join("state"));
     std::fs::create_dir_all(root.join("notes")).unwrap();
