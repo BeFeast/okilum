@@ -7,20 +7,28 @@
 //! Each window retains its explicit vault or single-file mode (#1527).
 use gpui::{App, Global};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use okilum_shell_kit::reader_open_windows::{keep_recorded_windows, write_modes, Unrestored};
 pub(crate) use okilum_shell_kit::reader_open_windows::{
     load_session_windows, read_recorded_windows, Recorded, Unknown, Window,
 };
 
-/// The least time between two attempts to read a list that could not be read.
-const REREAD: std::time::Duration = std::time::Duration::from_secs(5);
+/// The least time between two attempts to read a list that could not be read, or
+/// to save one that was refused.
+const RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
 type Change = Box<dyn Fn(&mut Unrestored)>;
 
 struct State {
     directory: PathBuf,
     written: Option<Vec<Recorded>>,
+    /// The last save failed; [`retry`] repeats it (#4397).
+    refused: bool,
+    retrying: bool,
+    /// The number of the latest save, locked while the file is written: a retry
+    /// must not put an older list over a newer one.
+    saves: Arc<Mutex<u64>>,
     /// The saved list was not read at the start (#4240). Nothing replaces it
     /// until it is read, in the background or once at quit.
     unread: bool,
@@ -85,6 +93,9 @@ pub(crate) fn install(directory: PathBuf, cx: &mut App) {
     cx.set_global(State {
         directory,
         written: None,
+        refused: false,
+        retrying: false,
+        saves: Default::default(),
         unread: false,
         rereading: false,
         reread_after: std::time::Duration::ZERO,
@@ -317,24 +328,90 @@ fn record(cx: &mut App) {
     if state.quitting {
         return;
     }
-    let open = open_windows(cx);
-    let state = cx.global_mut::<State>();
     if state.unread {
         reread(cx);
         return;
     }
-    let windows = (open.into_iter())
-        .filter(|(window, recorded)| !state.still_saved(*window, recorded))
-        .map(|(_, recorded)| recorded);
-    let list: Vec<_> = state.unrestored.iter().cloned().chain(windows).collect();
-    if state.written.as_ref() == Some(&list) {
+    let list = current(cx);
+    let state = cx.global_mut::<State>();
+    if !state.refused && state.written.as_ref() == Some(&list) {
         return;
     }
-    let (windows, modes): (Vec<_>, Vec<_>) = list.iter().cloned().unzip();
-    match write_modes(&state.directory, &windows, &modes) {
+    let saved = {
+        let mut latest = state.saves.lock().unwrap_or_else(PoisonError::into_inner);
+        *latest += 1;
+        write(&state.directory, &list)
+    };
+    state.refused = saved.is_err();
+    match saved {
         Ok(()) => state.written = Some(list),
-        Err(error) => diagnostic_error!("Cannot save the open windows: {error:#}"),
+        Err(error) => {
+            diagnostic_error!("Cannot save the open windows: {error:#}");
+            retry(cx);
+        }
     }
+}
+
+/// The list to save now.
+fn current(cx: &App) -> Vec<Recorded> {
+    let state = cx.global::<State>();
+    let windows = (open_windows(cx).into_iter())
+        .filter(|(window, recorded)| !state.still_saved(*window, recorded))
+        .map(|(_, recorded)| recorded);
+    state.unrestored.iter().cloned().chain(windows).collect()
+}
+
+fn write(directory: &std::path::Path, list: &[Recorded]) -> anyhow::Result<()> {
+    let (windows, modes): (Vec<_>, Vec<_>) = list.iter().cloned().unzip();
+    write_modes(directory, &windows, &modes)
+}
+
+/// Save the refused list again off the UI thread, one attempt at a time, until
+/// it or a newer one is saved: no window may change after space is free (#4397).
+fn retry(cx: &mut App) {
+    if std::mem::replace(&mut cx.global_mut::<State>().retrying, true) {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        let executor = cx.background_executor().clone();
+        loop {
+            executor.timer(RETRY).await;
+            let next = cx.update(|cx| {
+                let state = cx.global_mut::<State>();
+                if state.quitting || !state.refused {
+                    state.retrying = false;
+                    return None;
+                }
+                let (directory, saves) = (state.directory.clone(), state.saves.clone());
+                let number = *saves.lock().unwrap_or_else(PoisonError::into_inner);
+                Some((state.unread, directory, saves, number, current(cx)))
+            });
+            let Some((unread, directory, saves, number, list)) = next else {
+                return;
+            };
+            if unread {
+                // Saves once the list was read.
+                cx.update(reread);
+                continue;
+            }
+            let saved = executor
+                .spawn(async move {
+                    let latest = saves.lock().unwrap_or_else(PoisonError::into_inner);
+                    // Told as refused again, which keeps the disk notice.
+                    (*latest == number && write(&directory, &list).is_ok()).then_some(list)
+                })
+                .await;
+            cx.update(|cx| {
+                let state = cx.global_mut::<State>();
+                let latest = *state.saves.lock().unwrap_or_else(PoisonError::into_inner);
+                if saved.is_some() && latest == number {
+                    state.written = saved;
+                    state.refused = false;
+                }
+            });
+        }
+    })
+    .detach();
 }
 
 /// Read the list again off the UI thread, one attempt at a time and only when
@@ -344,7 +421,7 @@ fn reread(cx: &mut App) {
     if std::mem::replace(&mut state.rereading, true) {
         return;
     }
-    let after = std::mem::replace(&mut state.reread_after, REREAD);
+    let after = std::mem::replace(&mut state.reread_after, RETRY);
     let directory = state.directory.clone();
     cx.spawn(async move |cx| {
         let executor = cx.background_executor().clone();

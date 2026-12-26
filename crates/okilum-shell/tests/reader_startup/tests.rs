@@ -2050,6 +2050,65 @@ fn issue4384_a_list_read_late_takes_what_happened_before(cx: &mut TestAppContext
     assert_eq!(session.saved_notes(), shown, "as the window shows it");
 }
 
+/// #4397: the list could not be saved. Once it can, it is saved without another
+/// change of the windows, and never over a newer list.
+#[cfg(unix)]
+#[gpui::test]
+fn issue4397_a_refused_list_is_saved_again_by_itself(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let session = Issue4346::new(&[1]);
+    for note in ["other.md", "third.md"] {
+        std::fs::write(session.two.join(note), "# Note\n").unwrap();
+    }
+    session.start(cx);
+    let window = cx.windows()[0];
+    let writable = |writable: bool| {
+        let mode = if writable { 0o700 } else { 0o500 };
+        std::fs::set_permissions(&session.state, std::fs::Permissions::from_mode(mode)).unwrap();
+        let probe = std::fs::create_dir(session.state.join("probe"));
+        assert_eq!(probe.is_ok(), writable, "control: not root");
+        let _ = std::fs::remove_dir(session.state.join("probe"));
+    };
+    let show = |note: &str, cx: &mut TestAppContext| {
+        cx.update(|cx| harness::navigate(window, note, cx));
+        cx.run_until_parked();
+        assert_eq!(Issue4346::notes(cx), [note], "control: the window moved on");
+        cx.update(harness::record_open_windows);
+        cx.run_until_parked();
+    };
+    writable(false);
+    show("other.md", cx);
+    issue4240_settle(cx);
+    issue4240_settle(cx);
+    assert_eq!(session.saved_notes(), ["note.md"], "control: it is refused");
+    writable(true);
+    cx.run_until_parked();
+    assert_eq!(session.saved_notes(), ["note.md"], "control: not at once");
+    issue4240_settle(cx);
+    assert_eq!(session.saved_notes(), ["other.md"], "it is not tried again");
+
+    // The user is faster than the next attempt.
+    writable(false);
+    show("third.md", cx);
+    writable(true);
+    show("note.md", cx);
+    assert_eq!(session.saved_notes(), ["note.md"], "control");
+    issue4240_settle(cx);
+    assert_eq!(
+        session.saved_notes(),
+        ["note.md"],
+        "an older list came back"
+    );
+
+    // The app quits before the next attempt: the windows that close then are
+    // not taken off the list.
+    writable(false);
+    show("third.md", cx);
+    writable(true);
+    session.quit(cx);
+    assert_eq!(session.saved_notes(), ["third.md"], "the final list");
+}
+
 /// macOS keeps the app without a window. The user closes the only failed one a
 /// second time while its folder is still checked: no start screen comes up by
 /// itself, and a reopen shows it.
