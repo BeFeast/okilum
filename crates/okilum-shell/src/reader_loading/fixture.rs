@@ -774,6 +774,9 @@ impl ReaderMut<'_> {
     pub fn refresh_quick_open(&mut self, cx: &mut ReaderCx) {
         self.0.refresh_quick_open(cx.0);
     }
+    pub fn set_link_notice(&mut self, notice: &str) {
+        self.0.link_notice = Some(notice.into());
+    }
     pub fn load_quick_folder(&mut self, folder: String, cx: &mut ReaderCx) {
         self.0.load_quick_folder(folder, cx.0);
     }

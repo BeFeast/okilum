@@ -143,6 +143,7 @@ impl Reader {
             watcher: None,
             quick_folders: Default::default(),
             quick_folder_refreshes: Default::default(),
+            quick_folder_error: None,
             watcher_generation: 0,
             open_note_watch: None,
             watcher_poll_active: false,

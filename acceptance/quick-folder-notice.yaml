@@ -1,0 +1,50 @@
+# #4396: a folder window has listed its files and the next listing is refused.
+# The notice about it closes by itself once the folder is listed again.
+appearance: light
+open_state: orchard
+state_files:
+  - path: orchard/acorn.md
+    text: |
+      # Acorn
+
+      Squirrels hide acorns.
+  - path: orchard/birch.md
+    text: |
+      # Birch
+
+      Birch bark is white.
+note: |
+  # Not opened
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+region: &tree [0, 60, 280, 700]
+ready_text: birch
+steps:
+  - id: listed-and-watched
+    # The folder is watched: a new file is listed without an action.
+    hover: [683, 600]
+    state_create: {path: orchard/cedar.md, source: "# Cedar\n"}
+    wait: 3
+    region: *tree
+    text: [acorn, birch, cedar]
+  - id: refused
+    state_chmod: {orchard: '300'}
+    state_create: {path: orchard/maple.md, source: "# Maple\n"}
+    wait: 3
+    region: &notice [960, 560, 400, 170]
+    text: [Cannot list folder, Permission denied]
+  - id: files-stay-listed
+    region: *tree
+    text: [acorn, birch, cedar]
+    text_absent: maple
+  - id: listed-again
+    state_chmod: {orchard: '755'}
+    state_create: {path: orchard/willow.md, source: "# Willow\n"}
+    wait: 3
+    region: *tree
+    text: [acorn, birch, cedar, maple, willow]
+  - id: notice-closed
+    region: *notice
+    text_absent: [Cannot, Permission]

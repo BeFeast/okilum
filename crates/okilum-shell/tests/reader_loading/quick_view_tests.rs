@@ -74,6 +74,52 @@ fn quick_folder_newer_listing_wins_over_old_results_and_errors(cx: &mut TestAppC
     });
 }
 
+/// #4396: the notice about a refused listing ends when that folder is listed.
+#[gpui::test]
+fn issue4396_a_listed_folder_closes_only_its_own_notice(cx: &mut TestAppContext) {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("notes");
+    std::fs::create_dir_all(root.join("child")).unwrap();
+    std::fs::write(root.join("child/inside.md"), "# Inside").unwrap();
+    std::fs::write(root.join("start.md"), "# Start").unwrap();
+    let (reader, visual) = folder_reader(cx, fixture.path());
+    reader.update_in(visual, |r, _, cx| {
+        let refused = "Cannot list folder: Permission denied";
+        let mut publish = |r: &mut ReaderMut, folder: &str, error: Option<&'static str>| {
+            let request = r.begin_quick_folder_refresh(folder.into());
+            let result = match error {
+                Some(error) => Err(anyhow::anyhow!(error)),
+                None => listing(r.vault_root(), folder),
+            };
+            r.publish_quick_folder_refresh(request, result, cx);
+        };
+        publish(r, "", None);
+        publish(r, "child", None);
+        assert_eq!(r.link_notice(), None, "control");
+
+        publish(r, "", Some("Permission denied"));
+        assert_eq!(r.link_notice(), Some(refused), "control");
+        publish(r, "child", None);
+        assert_eq!(r.link_notice(), Some(refused), "another folder was listed");
+        publish(r, "", None);
+        assert_eq!(r.link_notice(), None, "the folder is listed again");
+
+        // The same words, but the folder that is still refused.
+        publish(r, "", Some("Permission denied"));
+        publish(r, "child", Some("Permission denied"));
+        publish(r, "", None);
+        assert_eq!(r.link_notice(), Some(refused), "the child is refused");
+        publish(r, "child", None);
+        assert_eq!(r.link_notice(), None);
+
+        // Another notice took its place meanwhile.
+        publish(r, "", Some("Permission denied"));
+        r.set_link_notice("Something else");
+        publish(r, "", None);
+        assert_eq!(r.link_notice(), Some("Something else"));
+    });
+}
+
 #[gpui::test]
 fn quick_folder_removed_parent_invalidates_old_descendant_listing(cx: &mut TestAppContext) {
     let fixture = tempfile::tempdir().unwrap();
