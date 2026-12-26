@@ -1,0 +1,51 @@
+# #4420: a long line of a code block that starts in Hebrew is broken into rows
+# inside the block, in Read and in Live Preview. It was drawn past the left edge
+# of the block, with one or two letters left inside.
+# The OCR reads English only, so the rows are checked by their pixels.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+note: |
+  Harbor ledger
+
+  ```
+  גבוה** קטן // גבוה** קטן // גבוה** קטן // גבוה** קטן // גבוה** קטן // גבוה** קטן // גבוה** קטן // גבוה** קטן // גבוה
+  ```
+
+  ```
+  let plain = 1;
+  גבוה קטן גבוה קטן גבוה קטן גבוה קטן גבוה קטן harbor ledger harbor ledger harbor ledger lighthouse
+  let last = 2;
+  ```
+
+  ```
+  the harbor ledger keeps every ship that came in and every ship that went out again
+  ```
+
+  Last words
+
+region: [290, 90, 780, 640]
+ready_text: Harbor ledger
+steps:
+  - id: read-first-row
+    # The first row of the first block, from its left edge to its right one.
+    wait: 1
+    text: Last words
+    pixels: {region: [376, 197, 592, 20], expression: 'r<0.6 ? 1 : 0', min: 900, max: 4000}
+  - id: read-mixed-line
+    # The end of the line that starts in Hebrew is on its second row.
+    text: ledger lighthouse
+  - id: live-first-row
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 4
+    text: Last words
+    pixels: {region: [376, 164, 592, 20], expression: 'r<0.6 ? 1 : 0', min: 900, max: 4000}
+  - id: live-left-margin
+    # Nothing is left of the blocks.
+    text: Last words
+    pixels: {region: [284, 150, 74, 300], expression: 'r<0.6 ? 1 : 0', min: 0, max: 0}
+  - id: live-mixed-line
+    text: ledger lighthouse

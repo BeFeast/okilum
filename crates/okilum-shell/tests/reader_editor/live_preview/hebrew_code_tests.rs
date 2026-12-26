@@ -29,7 +29,7 @@ fn themed(visual: &mut VisualTestContext) {
     settle(visual);
 }
 
-fn settle(visual: &mut VisualTestContext) {
+pub(super) fn settle(visual: &mut VisualTestContext) {
     for _ in 0..3 {
         visual.run_until_parked();
         visual.update(|window, cx| {
@@ -60,19 +60,19 @@ fn shaped(body: &str, mode: Mode) -> Vec<Shaped> {
 
 const LETTER: &str = "\u{5d0}";
 
-fn code(recorded: &Recorded) -> Vec<Shaped> {
+pub(super) fn code(recorded: &Recorded) -> Vec<Shaped> {
     let mut lines = recorded.lock().unwrap().clone();
     lines.retain(|line| line.code);
     lines
 }
 
-type Recorded = Arc<Mutex<Vec<Shaped>>>;
+pub(super) type Recorded = Arc<Mutex<Vec<Shaped>>>;
 
 fn page(body: &str) -> String {
     format!("First words\n\n{body}\n\nLast words\n")
 }
 
-fn with_live(body: &str, check: impl FnOnce(&mut Note, &str, &Recorded)) {
+pub(super) fn with_live(body: &str, check: impl FnOnce(&mut Note, &str, &Recorded)) {
     let (mut cx, recorded) = recording_context();
     let text = page(body);
     {
@@ -86,12 +86,12 @@ fn with_live(body: &str, check: impl FnOnce(&mut Note, &str, &Recorded)) {
     cx.quit();
 }
 
-struct Read<'a> {
-    reader: ReadMenuReader,
-    visual: &'a mut VisualTestContext,
+pub(super) struct Read<'a> {
+    pub reader: ReadMenuReader,
+    pub visual: &'a mut VisualTestContext,
 }
 
-fn with_read(body: &str, check: impl FnOnce(&mut Read, &Recorded)) {
+pub(super) fn with_read(body: &str, check: impl FnOnce(&mut Read, &Recorded)) {
     let (mut cx, recorded) = recording_context();
     {
         let files = tempfile::tempdir().unwrap();
@@ -250,7 +250,7 @@ fn latin_code_keeps_its_ligatures() {
 }
 
 /// Where the cells of `range` are in the row.
-fn span(row: &Shaped, range: &Range<usize>) -> Range<f32> {
+pub(super) fn span(row: &Shaped, range: &Range<usize>) -> Range<f32> {
     let mut span = f32::MAX..f32::MIN;
     for (ix, glyph) in row.glyphs.iter().enumerate() {
         if range.contains(&glyph.index) {
@@ -277,7 +277,7 @@ impl Read<'_> {
     }
 
     /// What find paints over `text` in the block `ix` of the note.
-    fn found(&mut self, ix: usize, text: &str) -> Bounds<Pixels> {
+    pub fn found(&mut self, ix: usize, text: &str) -> Bounds<Pixels> {
         self.visual
             .simulate_click(point(px(700.), px(860.)), Modifiers::default());
         settle(self.visual);
@@ -306,7 +306,7 @@ impl Read<'_> {
         marks.iter().fold(first, |all, mark| all.union(mark))
     }
 
-    fn selected(&mut self) -> String {
+    pub fn selected(&mut self) -> String {
         let reader = self.reader.clone();
         self.visual.update(|_, cx| reader.selected_text(cx))
     }
