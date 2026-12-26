@@ -348,10 +348,16 @@ pub fn connect_reopening(
                             if quit::closing_for_update() {
                                 continue; // the updater can still cancel (macOS)
                             }
-                            if publish(&directory, &descriptor).is_ok() {
-                                okilum_shell_kit::storage_failure::saved(ENDPOINT);
-                                break;
-                            }
+                            match publish(&directory, &descriptor) {
+                                Ok(()) => {
+                                    okilum_shell_kit::storage_failure::saved(ENDPOINT);
+                                    break;
+                                }
+                                // Still refused: it keeps the disk notice (#4382).
+                                Err(error) => {
+                                    okilum_shell_kit::storage_failure::report(ENDPOINT, &error)
+                                }
+                            };
                         }
                     })?;
                 owner.retry = Some((running, retry));
@@ -652,6 +658,16 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2), "added wait");
         foreign.assert_heard_nothing_but_can_hear();
         assert!(withdrawn, "the earlier endpoint is still there");
+        // Every refused retry is told, so the disk notice does not take the
+        // endpoint for a file that nobody saves again (#4382).
+        use okilum_shell_kit::storage_failure::{outage, tell_again};
+        let told = outage().expect("control: the start told it");
+        assert!(!tell_again(told, false) && outage().is_none(), "control");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while outage().is_none() {
+            assert!(Instant::now() < deadline, "a refused retry is not told");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         disk.free();
         let deadline = Instant::now() + Duration::from_secs(20);
         while !state.join("reader-instance.json").exists() {
