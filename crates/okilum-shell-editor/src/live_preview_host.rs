@@ -128,6 +128,23 @@ fn column_width(
         + px(1.)
 }
 
+/// The left, right and top of what is painted over `range` of a leaf: one
+/// stretch from its start to its end, or, with right-to-left text, each stretch
+/// it is drawn in.
+fn range_extents(leaf: &LeafGeometry, range: &Range<usize>) -> Vec<(Pixels, Pixels, Pixels)> {
+    match leaf.bidi_range_bounds(range) {
+        Some(parts) => parts
+            .iter()
+            .map(|part| (part.left(), part.right(), part.top()))
+            .collect(),
+        None => {
+            let start = leaf.position_for_index(range.start);
+            let end = leaf.position_for_index(range.end);
+            vec![(start.x, end.x, start.y)]
+        }
+    }
+}
+
 /// Width of a quote bar, as the native editor painted it.
 const QUOTE_BAR_WIDTH: Pixels = px(2.);
 
@@ -596,7 +613,8 @@ impl LivePreviewHost {
                 }
                 // A byte that starts a row inside that padding (inline code
                 // after a soft wrap) reports the row's left edge, where its
-                // box starts, like the rows of plain text around it.
+                // box starts, like the rows of plain text around it. In
+                // right-to-left text the inset is the text itself.
                 let starts_row = index == 0
                     || leaf
                         .position_for_caret(Caret {
@@ -607,6 +625,7 @@ impl LivePreviewHost {
                         < origin.y - line / 2.;
                 let inset = origin.x - leaf.bounds().left();
                 if affinity == CaretAffinity::Downstream
+                    && !leaf.is_bidi()
                     && starts_row
                     && inset > px(0.)
                     && inset <= line / 4.
@@ -2050,24 +2069,18 @@ impl Element for HostCanvas {
                 if let Some(tag) = &deco.slots.tag {
                     for paint in &paints.tags {
                         if let Some(leaf) = geom.get(&paint.leaf_key) {
-                            let start_pt = leaf.position_for_index(paint.leaf_range.start);
-                            let end_pt = leaf.position_for_index(paint.leaf_range.end);
-                            tag.paint(start_pt.x, end_pt.x, start_pt.y, leaf.line_height(), window);
+                            for (left, right, top) in range_extents(leaf, &paint.leaf_range) {
+                                tag.paint(left, right, top, leaf.line_height(), window);
+                            }
                         }
                     }
                 }
                 if let Some(link_marker) = &deco.slots.link_marker {
                     for paint in &paints.links {
                         if let Some(leaf) = geom.get(&paint.leaf_key) {
-                            let start_pt = leaf.position_for_index(paint.leaf_range.start);
-                            let end_pt = leaf.position_for_index(paint.leaf_range.end);
-                            link_marker.paint(
-                                start_pt.x,
-                                end_pt.x,
-                                start_pt.y,
-                                leaf.line_height(),
-                                window,
-                            );
+                            for (left, right, top) in range_extents(leaf, &paint.leaf_range) {
+                                link_marker.paint(left, right, top, leaf.line_height(), window);
+                            }
                         }
                     }
                 }
@@ -2216,22 +2229,29 @@ impl Element for HostCanvas {
             if let Some(rule) = slots.and_then(|s| s.heading_rule) {
                 for &key in &paints.heading_rules {
                     if let Some(leaf) = geom.get(&key) {
+                        // Under the whole column: the rows of right-to-left
+                        // text report only the width of their text.
                         let lb = leaf.bounds();
-                        rule.paint(point(lb.left(), lb.bottom()), lb.size.width, window);
+                        let (left, width) = if leaf.is_bidi() {
+                            (bounds.left(), bounds.size.width)
+                        } else {
+                            (lb.left(), lb.size.width)
+                        };
+                        rule.paint(point(left, lb.bottom()), width, window);
                     }
                 }
             }
 
             for sp in &paints.spelling {
                 if let Some(leaf) = geom.get(&sp.leaf_key) {
-                    let start_pt = leaf.position_for_index(sp.leaf_range.start);
-                    let end_pt = leaf.position_for_index(sp.leaf_range.end);
-                    let width = (end_pt.x - start_pt.x).max(px(4.));
-                    let y = start_pt.y + leaf.line_height() - px(2.5);
-                    window.paint_quad(fill(
-                        Bounds::new(point(start_pt.x, y), size(width, px(2.))),
-                        self.spelling_color,
-                    ));
+                    for (left, right, top) in range_extents(leaf, &sp.leaf_range) {
+                        let width = (right - left).max(px(4.));
+                        let y = top + leaf.line_height() - px(2.5);
+                        window.paint_quad(fill(
+                            Bounds::new(point(left, y), size(width, px(2.))),
+                            self.spelling_color,
+                        ));
+                    }
                 }
             }
         }
