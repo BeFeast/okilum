@@ -39,6 +39,12 @@ lines of the 0.3.0 diff.
 | 14 | [`gpui_platform_windows/0002-external-data-drops`](gpui-0.3.0-proposed-diffs/gpui_platform_windows/0002-external-data-drops.diff) | #1615 | `gpui_platform_windows` | context | +451 −51 | keep, with 2 |
 | 15 | [`gpui_renderer_d3d11/0001-directx-atlas-upload`](gpui-0.3.0-proposed-diffs/gpui_renderer_d3d11/0001-directx-atlas-upload.diff) | 2026-11-12 | `gpui_renderer_d3d11` | rewrite | +227 −31 | keep; upstream PR |
 
+Added after this proposal, directly on 0.3.0:
+
+| # | Patch (0.3.0 file) | Approved | 0.3.0 crate | Kind | Lines | Recommendation |
+|---|---|---|---|---|---|---|
+| 16 | [`gpui/0004-right-to-left-decoration-ends`](gpui-0.3.0-proposed-diffs/gpui/0004-right-to-left-decoration-ends.diff) | #4407 (2026-12-26) | `gpui` | new | +160 −2 | keep; [not submitted](gpui-right-to-left-decorations.md) |
+
 Each diff starts with an upstream-style commit message. The apply order is
 [`series`](gpui-0.3.0-proposed-diffs/series): diffs of one crate apply in that
 order on the pristine crate, as the vendor setup applies them today.
@@ -363,6 +369,15 @@ were taken on 0.3.3.
 - **Alternatives:** keep 0.3.0's `UpdateSubresource` (the stall the exception
   was approved for).
 - **Upstream:** PR with the WARP tests.
+
+### 16. Right-to-left decoration ends (#4407)
+
+- **Changes:** `gpui/src/text_system/line.rs`: in a line with right-to-left
+  letters, underlines and strikethroughs take their ends from the glyphs they
+  cover. Includes a unit test.
+- **Rebase:** none; written for 0.3.0. It never existed on 0.3.3.
+- **Upkeep, alternatives, upstream:**
+  [gpui-right-to-left-decorations.md](gpui-right-to-left-decorations.md).
 
 ## What this slice did not do
 

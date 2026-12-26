@@ -2,7 +2,10 @@
 # Live Preview and in Source: nothing is drawn in either margin, and the right
 # end of the column, where the Hebrew rows start, has text on every row. Read
 # draws the same rows.
-# The OCR reads English only, so Latin words mark the ends of the rows.
+# #4407: in Read the underline of the link is under the link, on both of its
+# rows, and not under the words beside it.
+# The OCR reads English only, so Latin words mark the ends of the rows. In Edit
+# the caret blinks at the "H" of the first line and can hide that word from it.
 appearance: light
 rig:
   persistent_pointer: true
@@ -30,7 +33,7 @@ steps:
     keys: [e]
     mods: [ctrl, shift]
     wait: 4
-    text: [Harbor ledger, Last words]
+    text: [ledger, Last words]
     pixels: {region: [290, 100, 64, 620], expression: 'r<0.75 ? 1 : 0', min: 0, max: 0}
   - id: live-right-margin
     text: Last words
@@ -46,7 +49,7 @@ steps:
     # The Source button of the header.
     click: [934, 70]
     wait: 1.5
-    text: [Harbor ledger, Last words]
+    text: [ledger, Last words]
     pixels: {region: [290, 100, 64, 620], expression: 'r<0.75 ? 1 : 0', min: 0, max: 0}
   - id: source-right-margin
     text: Last words
@@ -67,3 +70,14 @@ steps:
   - id: read-mixed-rows
     region: [355, 255, 63, 50]
     text: [abc 123, xyz end]
+  - id: read-link-underline
+    # Under the two words of the link that end its first row.
+    text: Last words
+    pixels: {region: [388, 388, 45, 3], expression: 'b-r>0.1 ? 1 : 0', min: 40, max: 60}
+  - id: read-link-underline-second-row
+    text: Last words
+    pixels: {region: [984, 415, 14, 3], expression: 'b-r>0.1 ? 1 : 0', min: 12, max: 20}
+  - id: read-beside-link
+    # A few letters reach down to here; an underline would be 552 pixels.
+    text: Last words
+    pixels: {region: [460, 388, 552, 3], expression: 'b-r>0.1 ? 1 : 0', min: 0, max: 20}

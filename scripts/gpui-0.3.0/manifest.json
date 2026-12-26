@@ -19,16 +19,21 @@
         {
           "path": "../patches/gpui/0003-window-ui-scale.diff",
           "sha256": "1dd9ac9cb7153fd4858d441dc05793413467fc98fec9d9884e60d3eb12752beb"
+        },
+        {
+          "path": "../patches/gpui/0004-right-to-left-decoration-ends.diff",
+          "sha256": "f583a8cafa8563e9ccb8687613d995b19d63e8938220693b7fc2dd7938337bf7"
         }
       ],
       "changed_files": [
         "src/interactive.rs",
         "src/platform.rs",
+        "src/text_system/line.rs",
         "src/text_system/line_layout.rs",
         "src/window.rs"
       ],
       "generated_path": "vendor/gpui-0.3.0",
-      "tree_sha256": "a623334aec38197565183d93c9c94a5ddbfb4a8a94f2e8340d556604e9918fa0"
+      "tree_sha256": "ed70354f87dcd7d080002ca4a46f94c64a4bc505f54d1fccd70f112133b4a7c2"
     },
     {
       "package": "gpui_platform_linux",
