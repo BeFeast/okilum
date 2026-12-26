@@ -4,7 +4,7 @@
 //! The files keep their last good contents; writers retry on their own terms.
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -65,8 +65,8 @@ struct Notices {
     /// A writer that failed in this outage has saved since.
     recovered: bool,
     /// Writers whose own last write was refused, whatever the others did since,
-    /// and when that was.
-    refused: BTreeMap<&'static str, Instant>,
+    /// and when that was. One with a file per vault has an entry per file (#4390).
+    refused: BTreeMap<(&'static str, Option<PathBuf>), Instant>,
     /// The outage that was told and is not over.
     current: Option<Outage>,
     last_id: u64,
@@ -86,8 +86,13 @@ impl Notices {
     }
 
     fn fail(&mut self, writer: Option<&'static str>, reason: Reason) {
+        self.fail_file(writer, None, reason);
+    }
+
+    fn fail_file(&mut self, writer: Option<&'static str>, file: Option<&Path>, reason: Reason) {
         self.failed.extend(writer);
-        self.refused.extend(writer.map(|w| (w, Instant::now())));
+        let file = file.map(Path::to_owned);
+        (self.refused).extend(writer.map(|w| ((w, file), Instant::now())));
         if self.current.is_some() {
             return;
         }
@@ -107,7 +112,14 @@ impl Notices {
     }
 
     fn saved_at(&mut self, writer: &'static str, now: Instant) {
-        self.refused.remove(writer);
+        self.saved_file(writer, None, now);
+    }
+
+    /// Ends the refusal of this file, and one reported without a file. Another
+    /// file of the writer stays refused, but the writer has recovered: a closed
+    /// vault, which never tries again, holds the notice for [`RETRY_HOLD`] only.
+    fn saved_file(&mut self, writer: &'static str, file: Option<&Path>, now: Instant) {
+        (self.refused).retain(|(w, f), _| *w != writer || f.is_some() && f.as_deref() != file);
         self.recovered |= self.failed.is_empty() || self.failed.contains(writer);
         let held = (self.refused.values())
             .any(|refused| now.saturating_duration_since(*refused) < RETRY_HOLD);
@@ -246,10 +258,10 @@ fn replace_file_with(
             })
     });
     match &result {
-        Ok(()) => lock(notices).saved(writer),
+        Ok(()) => lock(notices).saved_file(writer, Some(destination), Instant::now()),
         Err(error) => {
             if let Some(reason) = Reason::of(error) {
-                lock(notices).fail(Some(writer), reason);
+                lock(notices).fail_file(Some(writer), Some(destination), reason);
             }
         }
     }
@@ -371,6 +383,47 @@ mod tests {
         notices.saved_at("history", later);
         assert_eq!(notices.current, None, "session has given up");
         assert!(notices.unsettled(), "its next write is still checked");
+    }
+
+    /// #4390: two open vaults, each with its own sidebar file.
+    #[test]
+    fn a_saved_file_does_not_end_the_refusal_of_another_file_of_its_writer() {
+        let directory = tempfile::tempdir().unwrap();
+        let temporary = directory.path().join("state.tmp");
+        let notices = Mutex::new(Notices::new());
+        let save = |vault: &str, refused: bool| {
+            let file = directory.path().join(vault);
+            replace_file_with(
+                &notices,
+                "sidebar",
+                &temporary,
+                &file,
+                b"new",
+                |_| match refused {
+                    true => Err(ErrorKind::StorageFull.into()),
+                    false => Ok(()),
+                },
+            )
+        };
+        let current = || lock(&notices).current;
+        // A failure without a file makes the next writes reach the disk.
+        lock(&notices).fail(Some("sidebar"), Reason::Full);
+        let outage = current();
+        assert!(outage.is_some(), "control");
+        assert!(save("a", true).is_err());
+        save("b", false).unwrap();
+        assert_eq!(current(), outage, "the file of vault a is not saved");
+        save("a", false).unwrap();
+        assert_eq!(current(), None, "both are saved");
+        assert!(!lock(&notices).unsettled());
+
+        // Vault a is closed while its file is refused.
+        lock(&notices).fail(None, Reason::Full);
+        assert!(save("a", true).is_err());
+        save("b", false).unwrap();
+        assert!(current().is_some(), "it may still try");
+        lock(&notices).saved_at("history", Instant::now() + RETRY_HOLD);
+        assert_eq!(current(), None, "it has given up");
     }
 
     #[test]
