@@ -107,7 +107,14 @@ jobs:
             grep -q ': test$' "$RUNNER_TEMP/updater-tests.txt"
             cargo test --locked -p okilum-shell --features reader-test-support --test reader "$filter" -- --nocapture --test-threads=1
           done
-          settings_filters=(issue2755_ issue2770_ window_chrome_settings_about_ about_keeps_each_reader_owner_and_reuses_only_its_own_window owned_settings_center_reuse_escape_and_close_with_owner)
+          # The caption's own tests are in okilum-shell-kit; its mounted test is macOS-only.
+          cargo test --locked -p okilum-shell-kit --lib issue2770_ -- --list | tee "$RUNNER_TEMP/updater-tests.txt"
+          grep -q ': test$' "$RUNNER_TEMP/updater-tests.txt"
+          cargo test --locked -p okilum-shell-kit --lib issue2770_ -- --nocapture --test-threads=1
+          settings_filters=(issue2755_ window_chrome_settings_about_ about_keeps_each_reader_owner_and_reuses_only_its_own_window owned_settings_center_reuse_escape_and_close_with_owner)
+          if [[ "$RUNNER_OS" = macOS ]]; then
+            settings_filters+=(issue2770_)
+          fi
           for filter in "${settings_filters[@]}"; do
             cargo test --locked -p okilum-shell --features reader-test-support --test reader "$filter" -- --list | tee "$RUNNER_TEMP/updater-tests.txt"
             grep -q ': test$' "$RUNNER_TEMP/updater-tests.txt"

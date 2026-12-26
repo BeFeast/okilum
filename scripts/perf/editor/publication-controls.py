@@ -120,7 +120,9 @@ def main():
     # Dependencies stay warm, but these workspace packages must rebuild.
     run('cargo', 'clean', '--offline', '--locked', '-p', 'okilum-core', '-p', 'okilum-shell', env=env)
     # Exact final-head probes on the same host/session. No cross-run timing claims.
-    run('cargo', 'test', '--offline', '--locked', '-p', 'okilum-shell', '--lib', 'issue240', '--', '--nocapture', env=env)
+    # They run from the Reader harness.
+    run('cargo', 'test', '--offline', '--locked', '-p', 'okilum-shell', '--features', 'reader-test-support',
+        '--test', 'reader', 'issue240', '--', '--nocapture', env=env)
 
 
 if __name__ == '__main__':

@@ -13,7 +13,7 @@ TEST = ("reader_editor::code_operations::row_layout_tests::"
         "edit2803_paragraph_direction_does_not_copy_reused_long_note_rows")
 COMMAND = ["cargo", "test", "--locked", "-p", "okilum-shell",
            "--features", "reader-test-support", "--test", "reader"]
-LIB_COMMAND = ["cargo", "test", "--locked", "-p", "okilum-shell", "--lib"]
+LIB_COMMAND = ["cargo", "test", "--locked", "-p", "okilum-shell-kit", "--lib"]
 STATE = Path("vendor/gpui-component/crates/base/src/input/base/state.rs")
 SUPERVISOR = Path(__file__).with_name("test-group.py").resolve()
 
@@ -111,13 +111,13 @@ def controls(evidence):
     # --nocapture puts stage checkpoints between the harness's name and its
     # final 'ok'. All named controls must finish, with none ignored.
     assert "test result: ok. 1 passed; 0 failed; 0 ignored;" in result.stdout, result.stdout
-    lib_binary = compile_binary(evidence, "candidate-lib", LIB_COMMAND, "okilum_shell")
+    lib_binary = compile_binary(evidence, "candidate-lib", LIB_COMMAND, "okilum_shell_kit")
     lib_result = run(evidence, "candidate-lib-test", 120,
                      [lib_binary, "paragraph_direction", "--nocapture", "--test-threads=1"],
-                     cwd="crates/okilum-shell")
+                     cwd="crates/okilum-shell-kit")
     assert lib_result.returncode == 0, "candidate bidi-geometry direction controls failed"
-    for name in ("vendor_bidi_geometry::tests::paragraph_direction_iterator_preserves_first_strong_semantics",
-                 "vendor_bidi_geometry::tests::paragraph_direction_follows_the_first_strong_character"):
+    for name in ("bidi_geometry::tests::paragraph_direction_iterator_preserves_first_strong_semantics",
+                 "bidi_geometry::tests::paragraph_direction_follows_the_first_strong_character"):
         assert f"test {name} ..." in lib_result.stdout, f"missing positive control: {name}"
     assert "test result: ok. 2 passed; 0 failed; 0 ignored;" in lib_result.stdout, lib_result.stdout
     assert STATE.read_bytes() == candidate_bytes, "control left the vendor tree changed"

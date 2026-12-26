@@ -32,7 +32,8 @@ class ParagraphDirectionControls(unittest.TestCase):
         self.state = self.root / STATE
         self.state.parent.mkdir(parents=True)
         self.state.write_text(CANDIDATE)
-        (self.root / "crates/okilum-shell").mkdir(parents=True)
+        for name in ("okilum-shell", "okilum-shell-kit"):
+            (self.root / "crates" / name).mkdir(parents=True)
         bindir = self.root / "bin"
         bindir.mkdir()
         cargo = bindir / "cargo"
@@ -44,8 +45,8 @@ print('FAKE_COMPILER_PROGRESS',flush=True)
 if os.environ.get('FIXTURE_MODE')=='hang-compile':
     signal.signal(signal.SIGTERM,signal.SIG_IGN)
     time.sleep(60)
-target = 'okilum_shell' if '--lib' in sys.argv else 'reader'
-binary = root/('lib-test-binary' if target == 'okilum_shell' else 'test-binary')
+target = 'okilum_shell_kit' if '--lib' in sys.argv else 'reader'
+binary = root/('lib-test-binary' if target == 'okilum_shell_kit' else 'test-binary')
 print(json.dumps({{'reason':'compiler-artifact','executable':str(binary),
                   'profile':{{'test':True}},'target':{{'name':target}}}}),flush=True)
 ''')
@@ -76,11 +77,11 @@ else:
         lib_binary.write_text(f'''#!{sys.executable}
 import os,pathlib
 root=pathlib.Path(os.environ['FIXTURE_ROOT'])
-assert pathlib.Path.cwd()==root/'crates/okilum-shell'
+assert pathlib.Path.cwd()==root/'crates/okilum-shell-kit'
 print('running 2 tests')
 for name in [
-    'vendor_bidi_geometry::tests::paragraph_direction_iterator_preserves_first_strong_semantics',
-    'vendor_bidi_geometry::tests::paragraph_direction_follows_the_first_strong_character']:
+    'bidi_geometry::tests::paragraph_direction_iterator_preserves_first_strong_semantics',
+    'bidi_geometry::tests::paragraph_direction_follows_the_first_strong_character']:
     print('test '+name+' ... ok')
 print('test result: ok. 2 passed; 0 failed; 0 ignored;')
 ''')
