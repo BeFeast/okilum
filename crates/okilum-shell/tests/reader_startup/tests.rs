@@ -1915,6 +1915,9 @@ fn issue4384_a_restart_from_an_older_build_keeps_every_note(cx: &mut TestAppCont
 #[gpui::test]
 fn issue4384_a_draft_of_a_restart_does_not_stay_saved(cx: &mut TestAppContext) {
     let session = Issue4346::new(&[1]);
+    // The app before the update.
+    session.start(cx);
+    session.quit(cx);
     let drafts = okilum_shell_kit::draft_storage::ACTIVE;
     let draft = session.state.join(drafts).join("one");
     std::fs::create_dir_all(&draft).unwrap();
@@ -1932,7 +1935,8 @@ fn issue4384_a_draft_of_a_restart_does_not_stay_saved(cx: &mut TestAppContext) {
     session.restart(restart, cx);
     issue4240_settle(cx);
     session.quit(cx);
-    assert_eq!(session.saved(), std::slice::from_ref(&session.two));
+    let two = std::slice::from_ref(&session.two);
+    assert_eq!(session.saved(), two, "the draft stays saved");
 }
 
 /// The folder of the only window comes back without its note while startup
