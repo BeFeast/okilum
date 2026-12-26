@@ -33,7 +33,7 @@ suite() {
     ran=$((ran + 1))
     if [[ ${1:-} == cargo && ${2:-} == test ]]; then
         case "$group" in
-            appimage|http-updates|sprint-distribution|portable-reader) ;;
+            appimage|appimage-rollback|appimage-recovery|http-updates|sprint-distribution|portable-reader) ;;
             *) set -- "$1" "$2" "${packages[@]}" "${@:3}" ;;
         esac
     fi
@@ -63,7 +63,11 @@ suite web-drawing-editor 60 node --test web/excalidraw-editor/test/session.test.
 suite issue2049 120 cargo test --locked -p okilum-shell -p okilum-shell-sync --lib --test reader --features okilum-shell/reader-test-support issue2049_ -- --nocapture
 # Process fixtures fork with live descriptors. Isolate their lock lifecycle:
 # a sibling test's child can retain another fixture's flock until exec.
-suite appimage 120 cargo test -p okilum-appimage --all-features --no-fail-fast -- --test-threads=1
+# Three groups that together run every test once: one group needed more than its
+# 120 s for compilation and all serial fixtures (#4410). The first one compiles.
+suite appimage 120 cargo test -p okilum-appimage --all-features --no-fail-fast -- --test-threads=1 --skip recovery::
+suite appimage-rollback 120 cargo test -p okilum-appimage --all-features --no-fail-fast recovery::rollback_tests:: -- --test-threads=1
+suite appimage-recovery 120 cargo test -p okilum-appimage --all-features --no-fail-fast recovery:: -- --test-threads=1 --skip recovery::rollback_tests::
 suite http-updates 180 cargo test --locked -p okilum-http --features updates --no-fail-fast
 # #2572: retain a separate non-empty verdict for unified Vaults and log sources.
 suite issue2572 120 cargo test --locked -p okilum-shell --features okilum-shell/reader-test-support --test reader issue2572_ -- --nocapture
