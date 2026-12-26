@@ -12,25 +12,34 @@ read here, on each platform it runs on, without compiling Rust:
 A `cargo test` in the text that was not reached this way is an error, and so is a
 script nothing reads. The lists below name what is left out or read in part, and an
 entry that is no longer needed fails too.
+
+Limits: a shell branch that depends on the tools of the real runner is taken as if every
+tool succeeded and printed nothing, and a script in UNFINISHED is checked after the point
+where it stops only by the names in its text.
 """
 import ast
+import contextlib
 from concurrent.futures import ThreadPoolExecutor
 import functools
 import itertools
 import json
 import os
 from pathlib import Path
+import posixpath
 import queue
 import re
 import shlex
 import shutil
+import signal
 import socketserver
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tomllib
 import unittest
+from unittest import mock
 
 import yaml
 
@@ -41,6 +50,8 @@ from test_macos_test_filters import ROOT, collect, holds
 
 PLATFORMS = ('linux', 'macos', 'windows')
 CARGO_TEST = re.compile(r'''\bcargo(?:['"], *['"]| )(?:\+\S+ )?(?:test|nextest)\b''')
+# Settings of the compiler only; without them the same call is not read again for each.
+COMPILER = re.compile(r'CARGO_(?:PROFILE_|INCREMENTAL$|BUILD_JOBS$)|RUSTFLAGS$')
 # Left out, with the reason.
 EXCEPTIONS = {
     '.github/workflows/windows-native.yml: native: Test the requested package':
@@ -53,7 +64,7 @@ BY_HAND = {'scripts/benchmarks/reader-open.py', 'scripts/ci/shell-test-inventory
            'scripts/maintenance-test-matrix.py', 'scripts/sync-compatibility.sh'}
 # Scripts started in a way that is not followed here: how, platform, arguments, environment.
 STARTED = [
-    ('scripts/arch/PKGBUILD', 'by makepkg', 'linux', [], {'OKILUM_SETTINGS_UI_HARNESS': '1'}),
+    ('scripts/arch/PKGBUILD', 'by makepkg', 'linux', [], {'OKILUM_SETTINGS_UI_HARNESS': '1', 'OKILUM_SOURCE': '.'}),
     ('scripts/ci/pool-linux-gate.sh', 'by pool-dispatch.sh on a build host', 'linux', ['all'],
      {'OKILUM_PUBLICATION_BASELINE': '1'}),
     ('scripts/ci/pool-linux-gate.sh', 'the same, as a benchmark', 'linux', ['all'], {'OKILUM_POOL_BENCHMARK': '1'}),
@@ -76,6 +87,16 @@ UNFINISHED = {
     'scripts/ci/windows-sync-task-check.py': 'signs programs and registers a task',
     'scripts/perf/editor/publication-controls.py': 'unpacks another commit',
 }
+# The least number of different calls, so that a list a script loops over cannot run dry unnoticed.
+LEAST = {
+    '.github/workflows/forgejo-native-core.yml': 20, '.github/workflows/forgejo-native-shell.yml': 20,
+    'scripts/ci/data-view-native.py': 100, 'scripts/ci/header-closing.py': 10, 'scripts/ci/linux-rust-tests.sh': 50,
+    'scripts/ci/live-preview-tests.sh': 8, 'scripts/ci/math-environment-check.py': 4,
+    'scripts/ci/runtime-fixture-diagnostic.sh': 3, 'scripts/ci/windows-main-recovery-check.py': 3,
+    'scripts/ci/windows-manager-check.py': 17,
+}
+# Actions that a workflow downloads into this folder first.
+UPSTREAM_ACTIONS = '.forgejo-local-actions/'
 # Crates generated under `vendor/`; their tests are not in this repository.
 VENDORED = {'gpui_platform_windows', 'gpui-component/Cargo.toml', '/crate/Cargo.toml'}
 
@@ -87,10 +108,15 @@ class Workspace(dict):
     __hash__ = object.__hash__
 
 
+def workspaces(root):
+    """{directory: its Cargo workspace}."""
+    return {'.': workspace(root), 'inbox': workspace(root / 'inbox')}
+
+
 def workspace(root):
     """{package: its test targets with their gated tests, and its features}."""
     packages = Workspace()
-    for manifest in sorted([*root.glob('crates/*/Cargo.toml'), *root.glob('inbox/crates/*/Cargo.toml')]):
+    for manifest in sorted(root.glob('crates/*/Cargo.toml')):
         data, crate = tomllib.loads(manifest.read_text(encoding='utf-8')), manifest.parent
         files = {'--lib': crate / data.get('lib', {}).get('path', 'src/lib.rs')}
         if data['package'].get('autotests', True):
@@ -142,12 +168,15 @@ def enabled(packages, selected, flags, default):
     return done
 
 
-CARGO_VALUES = {'-p', '--package', '--test', '--features', '--exclude', '--config', '--target',
+ALIASES = {'--package': '-p', '-F': '--features', '--all': '--workspace', '-r': '--release'}
+CARGO_VALUES = {'-p', '--package', '--test', '--features', '-F', '--color', '-Z', '--exclude', '--config', '--target',
                 '--manifest-path', '--message-format', '--target-dir', '--profile', '-j', '--jobs'}
 CARGO_FLAGS = {'--lib', '--tests', '--locked', '--offline', '--release', '--no-run', '--workspace',
-               '--no-fail-fast', '--no-default-features', '--all-features'}
-TEST_VALUES = {'--skip', '--test-threads', '--format'}
-TEST_FLAGS = {'--exact', '--ignored', '--include-ignored', '--nocapture', '--list'}
+               '--no-fail-fast', '--no-default-features', '--all-features', '--all', '--all-targets',
+               '-r', '--frozen', '-q', '--quiet', '-v', '-vv', '--verbose', '--timings', '--keep-going'}
+TEST_VALUES = {'--skip', '--test-threads', '--format', '--color', '--logfile', '--shuffle-seed', '-Z'}
+TEST_FLAGS = {'--exact', '--ignored', '--include-ignored', '--nocapture', '--no-capture', '--list',
+              '-q', '--quiet', '--show-output', '--report-time', '--shuffle'}
 
 
 def parse(args):
@@ -160,10 +189,10 @@ def parse(args):
         for word in words:
             flag, equals, value = word.partition('=')
             if flag in values:
-                options.setdefault({'--package': '-p'}.get(flag, flag), []).append(
+                options.setdefault(ALIASES.get(flag, flag), []).append(
                     value if equals else next(words))
             elif word in flags:
-                options[word] = []
+                options[ALIASES.get(word, word)] = []
             elif word.startswith('-'):
                 raise ValueError(f'unknown option {word!r}')
             else:
@@ -172,6 +201,15 @@ def parse(args):
             raise ValueError('Cargo takes one filter before `--`')
         options[''] += names
     return options
+
+
+def located(args, spaces, directory):
+    """The workspace that Cargo uses for a call in `directory`."""
+    manifest = parse(args).get('--manifest-path', ['Cargo.toml'])[-1]
+    home = posixpath.dirname(posixpath.normpath(posixpath.join(directory, manifest))) or '.'
+    if home not in spaces:
+        raise ValueError(f'no workspace in {home}')
+    return spaces[home]
 
 
 def matcher(filters, exact):
@@ -229,10 +267,10 @@ def runs(gates, platform, features, options):
 UNION = ['okilum-write-authority', 'okilum-core', 'okilum-shell', 'okilum-t3']
 
 
-def stale(args, packages, platform):
+def stale(args, spaces, platform, directory='.'):
     """What is wrong with a call: each filter must match in every package and target it names."""
     try:
-        options, selection = select(tuple(args), packages, platform)
+        options, selection = select(tuple(args), located(args, spaces, directory), platform)
     except (ValueError, StopIteration) as error:
         return [f'cannot resolve: cargo {shlex.join(args)}: {error}']
     if not options[''] and '--skip' not in options:
@@ -246,7 +284,7 @@ def stale(args, packages, platform):
                for package, target, names in selection if names is None and package in named]
     everything = {name for *_, names in selection for name in names or ()}
     for name in options[''] or ['']:
-        if '--exact' in options and name in everything and len(named) < 2 and '--test' not in options:
+        if '--exact' in options and name in everything and not named and '--test' not in options:
             continue
         matches = matcher([name], '--exact' in options and name)
         found = {(package, target) for package, target, names in selection if any(map(matches, names or ()))}
@@ -333,6 +371,8 @@ STATEMENT = re.compile(
 def powershell_calls(text, names):
     """('cargo' or 'script', arguments) of every call in the text, whatever its conditions."""
     text = re.sub(r'^ *#.*\n', '', text, flags=re.M).replace('`\n', ' ')
+    if CARGO_TEST.search(text) and re.search(r'\b(?:cd|chdir|sl|Set-Location|Push-Location)\b', text):
+        raise ValueError('changes the directory')
     position = 0
     while match := STATEMENT.search(text, position):
         position = match.end()
@@ -380,7 +420,7 @@ def powershell_calls(text, names):
 # follows the wrapped `cargo`, `bash -c` text or script and otherwise does nothing.
 PRELUDE = r"""
 record() { printf '%s\037' "$@" >> "$CALLS"; printf '\036' >> "$CALLS"; }
-cargo() { record cargo "$@"; }
+cargo() { record cargo "$WHERE" "$@"; }
 start() {
     local shell=
     while (($#)); do
@@ -391,7 +431,8 @@ start() {
             -n) return ;;
             -c | -lc) [[ $shell ]] || return 0; shift; inline "$@"; return ;;
             */test-group.sh | */test-group.py) ;;
-            *.sh | *.py | *.ps1) record script "$@" ;;
+            -C | --chdir*) WHERE=unknown ;;
+            *.sh | *.py | *.ps1) record script "$WHERE" "$@" ;;
         esac
         shift
     done
@@ -400,7 +441,11 @@ inline() { local text=$1; shift; (($#)) && shift; eval "$text"; }
 command_not_found_handle() { start "$@"; }
 exec() { "$@"; }
 exit() { :; }
-cd() { :; }
+cd() { case ${1:--} in -*) WHERE=unknown ;; /*) WHERE=$1 ;; *) WHERE=$WHERE/$1 ;; esac; }
+pushd() { cd "$@"; }
+popd() { cd -; }
+pwd() { printf '%s\n' "$WHERE"; }
+dirname() { case $1 in */*) printf '%s\n' "${1%/*}" ;; *) echo . ;; esac; }
 kill() { :; }
 trap '' PIPE  # A program that reads nothing must not end the one before it.
 trap() { :; }
@@ -410,36 +455,62 @@ uname() { case $RUNNER_OS in macOS) echo Darwin ;; Windows) echo MINGW64_NT ;; *
 """
 
 
-def bash_calls(text, environment, platform, args=()):
-    """('cargo' or 'script', arguments) of every call, and the `cargo` in the text that were not reached."""
+def run_alone(command, **options):
+    """The output of a command, whose process group does not outlive it."""
+    process = subprocess.Popen(command, stdin=subprocess.DEVNULL, text=True, start_new_session=True, **options)
+    try:
+        return process.communicate(timeout=60)[0]
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+
+
+def deep(directory):
+    """A folder from which a few `../` do not lead out of the temporary directory."""
+    return Path(directory, *'abcdefgh')
+
+
+def bash_calls(text, environment, platform, args=(), directory='.', name='step'):
+    """('cargo' or 'script', directory, arguments) of every call, and the `cargo` in the text not reached."""
     text = re.sub(r'^\s*#.*\n', '', text, flags=re.M)
     if re.search(r'>\s*"?/(?!dev/)', text):
         raise ValueError('writes to an absolute path')
+    # `start` handles these, and a program in a variable, when they are not named by their path.
+    text = re.sub(r'(?:/usr)?/bin/(?=(?:env|bash|sh|python3?)\b)', '', text)
+    text = re.sub(r'(\b\w+=["\']?)/(?:usr/)?(?:local/)?s?bin/', r'\1', text)
+    for program in re.findall(r'(?:^|[;&|({!\'"`]|\b(?:if|then|do|else|elif|while|until|exec|eval|time)\b)'
+                              r'[ \t]*(?:\w+=\S*[ \t]+)*["\']?(/[\w./+-]+)', text, re.M):
+        if os.path.isfile(program) and os.access(program, os.X_OK):
+            raise ValueError(f'calls {program}')
     text = re.sub(r'^(\s*)set [-+]\w.*$', r'\1:', text, flags=re.M)
     text = re.sub(r'(^|[;&|(!]|\b(?:if|then|do|else|exec)\b)([ \t]*)(?:\./)?(?=scripts/\S+\.sh\b)',
                   r'\1\2bash ', text, flags=re.M)
     marks = itertools.count()
     text = re.sub(r'\bcargo (?=(?:\+\S+ )?(?:test|nextest)\b|"?\$)', lambda _: f'cargo @{next(marks)} ', text)
-    with tempfile.TemporaryDirectory() as directory:
-        log = Path(directory, 'calls')
+    with tempfile.TemporaryDirectory() as temporary:
+        log, root = Path(temporary, 'calls'), deep(temporary)
         log.touch()
-        Path(directory, 'step').write_text(PRELUDE + text, encoding='utf-8')
-        subprocess.run(
-            [shutil.which('bash'), 'step', *args], cwd=directory, stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60,
-            env={'GITHUB_SHA': '0' * 40, 'GITHUB_REF': 'refs/heads/main', **environment,
-                 'PATH': '/nonexistent', 'CALLS': str(log), 'HOME': directory, 'TMPDIR': directory,
-                 'RUNNER_TEMP': directory, 'GITHUB_ENV': f'{directory}/env', 'GITHUB_OUTPUT': f'{directory}/output',
-                 'RUNNER_OS': {'linux': 'Linux', 'macos': 'macOS', 'windows': 'Windows'}[platform]})
+        (root / name).parent.mkdir(parents=True)
+        (root / name).write_text(f'WHERE=$PWD/{shlex.quote(directory)}\n' + PRELUDE + text, encoding='utf-8')
+        run_alone([shutil.which('bash'), str(root / name), *args], cwd=root,
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={
+                      'GITHUB_SHA': '0' * 40, 'GITHUB_REF': 'refs/heads/main', **environment,
+                      'PATH': '/nonexistent', 'CALLS': str(log), 'HOME': temporary, 'TMPDIR': temporary,
+                      'RUNNER_TEMP': temporary, 'GITHUB_WORKSPACE': str(root), 'GITHUB_ENV': f'{temporary}/env',
+                      'GITHUB_OUTPUT': f'{temporary}/output',
+                      'RUNNER_OS': {'linux': 'Linux', 'macos': 'macOS', 'windows': 'Windows'}[platform]})
         calls, reached = [], set()
-        for entry in log.read_text(encoding='utf-8').split('\036')[:-1]:
-            kind, *words = entry.split('\037')[:-1]
+        for entry in log.read_text(encoding='utf-8').replace(str(root), '.').split('\036')[:-1]:
+            kind, where, *words = entry.split('\037')[:-1]
             if kind == 'cargo' and words and words[0].startswith('@'):
                 reached.add(int(words.pop(0)[1:]))
             if kind == 'cargo' and words and words[0].startswith('+'):
                 words.pop(0)
+            if kind == 'cargo' and words and words[0].startswith('-') and 'test' in words:
+                raise ValueError(f'options before `test`: {shlex.join(words)}')
             if kind == 'script' or words and words[0] in ('test', 'nextest'):
-                calls.append((kind, words))
+                calls.append((kind, posixpath.normpath(where), words))
     return calls, set(range(next(marks))) - reached
 
 
@@ -461,7 +532,7 @@ with open(os.environ['FILTER_STATE'] + '/scripts', 'a') as log:
 # times faster than Python, and the scripts make several hundred calls.
 CLIENT = r"""#!/bin/bash
 exec 3<>/dev/tcp/127.0.0.1/PORT
-printf '%s\037' "${0##*/}" "$@" >&3
+printf '%s\037' "${0##*/}" "$PWD" "$@" >&3
 printf '\036' >&3
 read -r code <&3
 /bin/cat <&3
@@ -473,21 +544,24 @@ class Cargo(socketserver.ThreadingTCPServer):
     """Answers for `cargo`, and for the test binaries it built, during one script."""
     daemon_threads = True
 
-    def __init__(self, state, packages, platform):
-        self.state, self.packages, self.platform = state, packages, platform
+    def __init__(self, state, tree, spaces, platform):
+        self.state, self.tree, self.spaces, self.platform = state, tree, spaces, platform
         self.calls, self.marks, self.binaries = [], set(), {}
         super().__init__(('127.0.0.1', 0), Answer)
 
-    def answer(self, name, args):
+    def answer(self, name, directory, args):
+        directory = os.path.relpath(directory, self.tree)
         if name != 'cargo':
-            args = [*self.binaries[name], '--', *args]
+            directory, built = self.binaries[name]
+            args = [*built, '--', *args]
         elif args[0].startswith('@'):
             self.marks.add(args.pop(0))
         if args[0] != 'test':
             return 0, '{"packages": [], "resolve": {"nodes": []}}'  # For `cargo metadata`.
-        self.calls.append(('cargo', args))
+        self.calls.append(('cargo', directory, args))
         try:
-            options, selection = select(tuple(args), self.packages, self.platform)
+            space = located(args, self.spaces, directory)
+            options, selection = select(tuple(args), space, self.platform)
         except (ValueError, StopIteration) as error:
             return 101, f'error: {error}\n'
         lines = []
@@ -495,8 +569,9 @@ class Cargo(socketserver.ThreadingTCPServer):
             stem = package.replace('-', '_') if target == '--lib' else target.split('=')[1]
             if '--no-run' in options:
                 binary = self.state / f'{package}@{stem}'
-                self.binaries[binary.name] = [
-                    'test', '-p', package, *(['--lib'] if target == '--lib' else ['--test', stem]),
+                self.binaries[binary.name] = directory, [
+                    'test', *(f'--manifest-path={value}' for value in options.get('--manifest-path', ())),
+                    '-p', package, *(['--lib'] if target == '--lib' else ['--test', stem]),
                     *(word for value in options.get('--features', ()) for word in ('--features', value))]
                 if not binary.exists():
                     binary.symlink_to('cargo')
@@ -514,8 +589,8 @@ class Answer(socketserver.StreamRequestHandler):
         request = b''
         while not request.endswith(b'\036'):
             request += self.request.recv(1 << 16)
-        name, *args = request.decode().split('\037')[:-1]
-        code, text = self.server.answer(name, args)
+        name, directory, *args = request.decode().split('\037')[:-1]
+        code, text = self.server.answer(name, directory, args)
         self.wfile.write(f'{code}\n{text}'.encode())
 
 
@@ -544,6 +619,7 @@ def copy_sources(root, tree):
     for name in ('crates', 'scripts', 'inbox/deploy'):
         if (root / name).is_dir():
             shutil.copytree(root / name, tree / name, ignore=shutil.ignore_patterns('fixtures', 'assets'))
+    (tree / 'inbox').mkdir(exist_ok=True)
     (tree / 'scripts/pdfium-setup.py').write_text('')  # Downloads a library.
     marks = {}
     for file in (*tree.glob('scripts/**/*.py'), *tree.glob('inbox/**/*.py')):
@@ -558,12 +634,12 @@ def copy_sources(root, tree):
     return marks
 
 
-def python_calls(tree, packages, platform, script, args, environment):
+def python_calls(tree, spaces, platform, script, args, environment, directory='.'):
     """The calls of a run of `script` in `tree`, the marks it reached, and why it stopped, if it did."""
-    with tempfile.TemporaryDirectory() as directory:
-        state = Path(directory)
+    with tempfile.TemporaryDirectory() as temporary:
+        state = Path(temporary)
         (state / 'sitecustomize.py').write_text(SITECUSTOMIZE)
-        with Cargo(state, packages, platform) as cargo:
+        with Cargo(state, tree, spaces, platform) as cargo:
             for name, text in {
                     'cargo': CLIENT.replace('PORT', str(cargo.server_address[1])), 'rustc': '#!/bin/sh\n',
                     # A file of another commit only has to exist.
@@ -571,19 +647,26 @@ def python_calls(tree, packages, platform, script, args, environment):
                 (state / name).write_text(text)
                 (state / name).chmod(0o755)
             threading.Thread(target=cargo.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True).start()
-            result = subprocess.run(
-                [sys.executable, script, *args], cwd=tree, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, text=True, timeout=60,
-                env={'GITHUB_SHA': '0' * 40, **environment, 'PATH': directory, 'PYTHONPATH': directory,
-                     'HOME': directory, 'TMPDIR': directory, 'RUNNER_TEMP': directory, 'FILTER_STATE': directory,
+            output = run_alone(
+                [sys.executable, str(tree / script), *args], cwd=tree / directory, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                env={'GITHUB_SHA': '0' * 40, **environment, 'PATH': temporary, 'PYTHONPATH': temporary,
+                     'HOME': temporary, 'TMPDIR': temporary, 'RUNNER_TEMP': temporary, 'FILTER_STATE': temporary,
                      'FILTER_PLATFORM': platform, 'PYTHONDONTWRITEBYTECODE': '1'})
             cargo.shutdown()
         calls = cargo.calls
         for line in (state / 'scripts').read_text().splitlines():
-            words = json.loads(line)[1:]
-            calls += [('script', words[index:]) for index, word in enumerate(words) if word.endswith('.py')][:1]
-        crash = re.search(r'^Traceback .*', result.stdout, re.M | re.S)
+            words = [word.removeprefix(f'{tree}/') for word in json.loads(line)[1:]]
+            calls += [('script', directory, words[index:])
+                      for index, word in enumerate(words) if word.endswith('.py')][:1]
+        crash = re.search(r'^Traceback .*', output, re.M | re.S)
         return calls, cargo.marks, crash and crash[0].strip().splitlines()[-1]
+
+
+def changed(tree, root):
+    """The sources that a script edited and did not restore."""
+    return [name.as_posix() for file in (tree / 'crates').rglob('*') if file.is_file()
+            and file.read_bytes() != (root / (name := file.relative_to(tree))).read_bytes()]
 
 
 def literals(script):
@@ -616,7 +699,7 @@ def combinations(matrix):
 
 
 def steps(workflow):
-    """(name, whether its `if` holds, shell, platform, environment, text) of every `run` step of every job."""
+    """(name, whether its `if` holds, shell, directory, platform, environment, text) of every `run` step."""
     data = yaml.safe_load(workflow)
     for job_name, job in data.get('jobs', {}).items():
         for values in combinations(job.get('strategy', {}).get('matrix')):
@@ -637,36 +720,56 @@ def steps(workflow):
                 applies = '||' in condition or all(
                     (left == right) == (sign == '==') for left, sign, right in literal)
                 environment = {key: re.sub(r'\$\{\{.*?\}\}', '__expression__', fill(item))
-                               for scope in (data, job, step) for key, item in (scope.get('env') or {}).items()}
-                shell = step.get('shell') or next(
-                    (scope['defaults']['run']['shell'] for scope in (job, data)
-                     if scope.get('defaults', {}).get('run', {}).get('shell')),
-                    'pwsh' if platform == 'windows' else 'bash')
-                yield (f'{job_name}: {step.get("name", index)}', applies, shell, platform, environment,
+                               for scope in (data, job, step) for key, item in (scope.get('env') or {}).items()
+                               if not COMPILER.match(key)}
+                settings = {'shell': 'pwsh' if platform == 'windows' else 'bash', 'working-directory': '.',
+                            **data.get('defaults', {}).get('run', {}), **job.get('defaults', {}).get('run', {}), **step}
+                yield (f'{job_name}: {step.get("name", index)}', applies, settings['shell'],
+                       fill(settings['working-directory']), platform, environment,
                        re.sub(r'\$\{\{.*?\}\}', '__expression__', fill(step['run']), flags=re.S))
+
+
+def local_uses(root, name, workflow, workflows):
+    """What is wrong with the `uses: ./…` of a workflow: an action that tests is reported, not read."""
+    def tests(file):
+        text = file.read_text(encoding='utf-8', errors='ignore') if file.is_file() else ''
+        return CARGO_TEST.search(text) or file.suffix in ('.js', '.yml', '.yaml') and any(
+            tests(root / script) for script in re.findall(r'\bscripts/[\w./-]+\.(?:sh|py|ps1)\b', text))
+    for path in sorted(set(re.findall(r'^[ -]*uses: *["\']?\./([^\s"\'#]+)', workflow, re.M))):
+        files = [file for file in (root / path).rglob('*') if file.is_file()] if (root / path).is_dir() else []
+        if any(map(tests, files)):
+            yield f'{name}: cannot read the local action {path}, which starts a `cargo test`'
+        elif not files and path not in workflows and not path.startswith(UPSTREAM_ACTIONS):
+            yield f'{name}: cannot find {path}'
 
 
 class Reading:
     """Everything that the workflows and STARTED run, and the `problems` found on the way."""
 
-    def __init__(self, workflows, packages, root=ROOT, started=()):
-        self.root, self.packages, self.lock = root, packages, threading.Lock()
+    def __init__(self, workflows, spaces, root=ROOT, started=()):
+        self.root, self.spaces, self.lock = root, spaces, threading.Lock()
         self.problems, self.vendored, self.checked, self.excepted = [], set(), set(), set()
-        self.scripts, self.jobs, self.unreached, self.unfinished, self.waiting = set(), set(), {}, {}, []
+        self.scripts, self.jobs, self.counts, self.waiting = set(), set(), {}, []
+        self.unreached, self.unfinished = {}, {}
+        self.problems += [problem for name, text in workflows.items()
+                          for problem in local_uses(root, name, text, workflows)]
         jobs = [(f'{workflow}: {name}', *step) for workflow, text in workflows.items()
                 for name, *step in steps(text)]
         with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(os.cpu_count()) as pool:
             list(pool.map(lambda job: self.step(*job), jobs))
             self.found = set(self.scripts)
             for path, _, platform, args, environment in started:
-                self.script([path, *args], platform, environment)
+                self.script('.', [path, *args], platform, environment)
             self.trees = queue.Queue()
             for index in range(os.cpu_count()):
-                self.trees.put(Path(directory, str(index)))
+                self.trees.put(deep(Path(directory, str(index))))
             self.marks, self.reached = {}, set()
             while self.waiting:
                 waiting, self.waiting = self.waiting, []
                 list(pool.map(lambda job: self.python(*job), waiting))
+            self.problems += [f'a Python script leaves {file} changed'
+                              for files in pool.map(lambda tree: changed(tree, root), self.trees.queue)
+                              for file in files]
         for path in self.scripts & set(self.marks):
             if self.marks[path] - self.reached:
                 self.unfinished.setdefault(path, 'a `cargo test` in the text was not reached')
@@ -676,23 +779,24 @@ class Reading:
                           for where, marks in self.unreached.items() if not marks or set.intersection(*marks)]
         self.problems = sorted(set(self.problems))
 
-    def step(self, where, applies, shell, platform, environment, text):
+    def step(self, where, applies, shell, directory, platform, environment, text):
         if CARGO_TEST.search(text):
             self.unreached.setdefault(where, [])
         if applies:
-            self.read(where, shell, text, platform, environment)
+            self.read(where, shell, text, platform, environment, directory=directory)
 
-    def read(self, where, shell, text, platform, environment, args=()):
+    def read(self, where, shell, text, platform, environment, args=(), directory='.', name='step'):
         if not re.search(r'\bcargo\b|\b(?:scripts|inbox)/', text):
             return
         unreached = set()
         try:
             if 'pwsh' in shell or 'powershell' in shell:
-                calls = list(powershell_calls(text, {'env:' + key: item for key, item in environment.items()}))
+                names = {'env:' + key: item for key, item in environment.items()}
+                calls = [(kind, directory, words) for kind, words in powershell_calls(text, names)]
             else:
-                calls, unreached = bash_calls(text, environment, platform, args)
+                calls, unreached = bash_calls(text, environment, platform, args, directory, name)
         except (ValueError, KeyError, subprocess.TimeoutExpired) as error:
-            if CARGO_TEST.search(text):
+            if re.search(r'\bcargo\b.*\btest\b', text):
                 self.problems.append(f'{where}: {error}')
                 self.unreached.setdefault(where, []).append(set())
             return
@@ -700,26 +804,29 @@ class Reading:
         self.take(where, calls, platform, environment)
 
     def take(self, where, calls, platform, environment):
-        for kind, words in calls:
+        for kind, directory, words in calls:
             if kind == 'script':
-                self.script(words, platform, environment)
+                self.script(directory, words, platform, environment)
                 continue
             if vendored := {name for name in VENDORED for word in words if word.endswith(name)}:
                 self.vendored |= vendored
                 continue
-            self.checked.add((platform, *words))
-            self.problems += [f'{where}: {platform}: {text}' for text in stale(words, self.packages, platform)]
+            self.checked.add((platform, directory, *words))
+            self.counts.setdefault(where.split(': ')[0], set()).add((platform, directory, *words))
+            self.problems += [f'{where}: {platform}: {text}' for text in stale(words, self.spaces, platform, directory)]
 
-    def script(self, words, platform, environment):
+    def script(self, directory, words, platform, environment):
         match = re.search(r'\b(?:scripts|inbox)/.*', words[0])
-        path = match[0] if match else ''
+        path = posixpath.normpath(posixpath.join(directory, words[0]))
+        if not (self.root / path).is_file():
+            path = match[0] if match else ''
         if not (self.root / path).is_file() or Path(path).name.startswith('test_'):
             return
         if path in EXCEPTIONS:
             self.excepted.add(path)
             return
         python = path.endswith('.py')
-        job = path, tuple(words[1:]), platform, None if python else tuple(sorted(environment.items()))
+        job = path, directory, tuple(words[1:]), platform, tuple(sorted(environment.items()))
         with self.lock:
             if job in self.jobs:
                 return
@@ -728,18 +835,19 @@ class Reading:
         text = (self.root / path).read_text(encoding='utf-8')
         if python:
             if CARGO_TEST.search(text):
-                self.waiting.append((path, words[1:], platform, environment))
+                self.waiting.append((path, words[1:], platform, environment, directory))
             return
         if path.endswith('PKGBUILD'):
             text += '\nbuild\n'
-        self.read(path, 'pwsh' if path.endswith('.ps1') else 'bash', text, platform, environment, words[1:])
+        self.read(path, 'pwsh' if path.endswith('.ps1') else 'bash', text, platform, environment, words[1:],
+                  directory, path)
 
-    def python(self, path, args, platform, environment):
+    def python(self, path, args, platform, environment, directory):
         tree = self.trees.get()
         try:
             if not tree.exists():
                 self.marks = copy_sources(self.root, tree)
-            calls, reached, crash = python_calls(tree, self.packages, platform, path, args, environment)
+            calls, reached, crash = python_calls(tree, self.spaces, platform, path, args, environment, directory)
             self.take(path, calls, platform, environment)
             self.reached |= reached
             if crash:
@@ -756,10 +864,11 @@ class Reading:
                  for words, index in written_calls(ast.parse(text))]
         complete = [args for args in calls if all(isinstance(word, str) for word in args)]
         for args in complete:
-            failures = [stale(args, self.packages, platform) for platform in PLATFORMS]
+            failures = [stale(args, {'.': space}, platform) for platform in PLATFORMS for space in self.spaces.values()]
             self.problems += [] if [] in failures else [f'{path}: {failures[0][0]}']
         if len(complete) < len(calls):
-            tests = [test for name, package in self.packages.items() if re.search(rf'[\'"]{name}[\'"]', text)
+            tests = [test for space in self.spaces.values() for name, package in space.items()
+                     if re.search(rf'[\'"]{name}[\'"]', text)
                      for names in package['targets'].values() for test in names]
             self.problems += [f'{path}: no test {name}' for name in literals(text)
                               if not any(name in test for test in tests)]
@@ -779,12 +888,16 @@ class WorkflowTestFilters(unittest.TestCase):
     def setUpClass(cls):
         workflows = {file.relative_to(ROOT).as_posix(): file.read_text(encoding='utf-8')
                      for folder in ('.forgejo', '.github') for file in (ROOT / folder / 'workflows').glob('*.y*ml')}
-        cls.reading = Reading(workflows, workspace(ROOT), started=STARTED)
+        cls.reading = Reading(workflows, workspaces(ROOT), started=STARTED)
 
     def test_every_filter_selects_an_existing_test(self):
         self.assertGreater(len(self.reading.checked), 1000)
         self.assertEqual([problem for problem in self.reading.problems
                           if not problem.startswith(tuple(EXCEPTIONS))], [])
+
+    def test_no_list_of_calls_ran_dry(self):
+        self.assertEqual({name: len(self.reading.counts.get(name, ())) for name, least in LEAST.items()
+                          if len(self.reading.counts.get(name, ())) < least}, {})
 
     def test_every_script_with_a_cargo_test_is_read(self):
         self.assertEqual(unread(ROOT, self.reading.scripts | BY_HAND | set(EXCEPTIONS)), [])
@@ -833,6 +946,8 @@ mod kept {
 """,
     'crates/demo/tests/reader.rs': 'mod moved;\n',
     'crates/demo/tests/moved.rs': '#[test]\nfn works() {}\n',
+    'inbox/crates/mail/Cargo.toml': '[package]\nname = "mail"\n',
+    'inbox/crates/mail/src/lib.rs': '#[test]\nfn delivered() {}\n',
     'crates/other/Cargo.toml': '[package]\nname = "other"\n',
     'crates/other/src/lib.rs': '#[test]\nfn elsewhere() {}\n',
 }
@@ -842,16 +957,17 @@ mod kept {
 class NewWorkflow(unittest.TestCase):
     """What a workflow nobody listed here is told about its filters."""
 
-    def read(self, run, runner='ubuntu-24.04', matrix=None, scripts=None, **step):
+    def read(self, run, runner='ubuntu-24.04', matrix=None, scripts=None, top=None, job=None, **step):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for name, text in {'scripts/ci/none.sh': '', **DEMO, **(scripts or {})}.items():
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
                 (root / name).write_text(text)
-            job = {'runs-on': runner, 'steps': [{'name': 'step', 'run': run, **step}]}
+            job = {'runs-on': runner, 'steps': [{'name': 'step', 'run': run, **step}], **(job or {})}
             if matrix:
                 job['strategy'] = {'matrix': matrix}
-            reading = Reading({'new.yml': yaml.safe_dump({'jobs': {'job': job}})}, workspace(root), root)
+            workflow = yaml.safe_dump({'jobs': {'job': job}, **(top or {})})
+            reading = Reading({'new.yml': workflow}, workspaces(root), root)
             return [problem.removeprefix('new.yml: job: step: ') for problem in reading.problems]
 
     def test_filters_are_checked_in_the_target_they_name(self):
@@ -896,6 +1012,88 @@ class NewWorkflow(unittest.TestCase):
         self.assertIn('cannot resolve: $unknown', self.read('cargo test -p demo $unknown', 'windows-2022')[0])
         self.assertIn('was not reached', self.read(
             'cargo test -p demo kept::', **{'if': "runner.os == 'macOS'"})[0])
+
+    def test_a_call_belongs_to_the_workspace_of_its_directory(self):
+        main, mail = 'cargo test --workspace kept::', 'cargo test --workspace delivered'
+        manifest = 'cargo test --manifest-path inbox/Cargo.toml'
+        inbox, defaults = {'working-directory': 'inbox'}, {'defaults': {'run': {'working-directory': 'inbox'}}}
+        for run, options, problems in (
+                (mail, {}, ['linux: delivered']), (mail, inbox, []), (main, inbox, ['linux: kept::']),
+                (main, {'top': defaults}, ['linux: kept::']), (main, {'job': defaults}, ['linux: kept::']),
+                (main, {'job': defaults, 'working-directory': '.'}, []),
+                (f'cd inbox && {main}', {}, ['linux: kept::']), (f'(cd inbox && {mail}); {main}', {}, []),
+                (f'cd "$GITHUB_WORKSPACE/inbox"\n{mail}\ncd ..\n{main}', {}, []),
+                (f'{manifest} delivered', {}, []), (f'{manifest} kept::', {}, ['linux: kept::'])):
+            with self.subTest(run, options=options):
+                self.assertEqual(self.read(run, **options), problems)
+        for run, options in ((f'cd "$(git rev-parse --show-prefix)"\n{main}', {}), (f'cd web\n{main}', {}),
+                             (f'env -C inbox {main}', {}), ('cargo -C inbox test kept::', {}),
+                             (f'Set-Location inbox; {main}', {'runner': 'windows-2022'}),
+                             (main, {'working-directory': '${{ inputs.folder }}'})):
+            with self.subTest(run, options=options):
+                self.assertRegex('\n'.join(self.read(run, **options)), 'no workspace|changes the dir|options before')
+        scripts = {'scripts/ci/mail.py': "import subprocess\n"
+                   "subprocess.run(['cargo', 'test', '--workspace', 'kept::'], cwd='inbox')\n"}
+        self.assertEqual(self.read('python3 scripts/ci/mail.py', scripts=scripts),
+                         ['scripts/ci/mail.py: linux: kept::'])
+
+    def test_the_package_after_the_union_has_the_test_itself(self):
+        def package(*names):
+            return {'targets': {'--lib': {name: [()] for name in names}}, 'features': {}, 'dependencies': [],
+                    'required': {}}
+        spaces = {'.': Workspace({name: package() for name in UNION} | {
+            'okilum-core': package('core::a', 'both::b'), 'okilum-shell': package('both::b')})}
+        union = ['test', *(word for name in UNION for word in ('-p', name))]
+        for call, problems in ((['-p', 'okilum-shell', '--lib', '--', '--exact', 'core::a'], ['okilum-shell core::a']),
+                               (['-p', 'okilum-shell', '--lib', 'core::'], ['okilum-shell core::']),
+                               (['-p', 'okilum-shell', '--lib', '--', '--exact', 'both::b'], []),
+                               (['--lib', '--', '--exact', 'core::a'], []), (['--lib', 'gone::'], ['gone::'])):
+            with self.subTest(call):
+                self.assertEqual(stale([*union, *call], spaces, 'linux'), problems)
+
+    def test_ordinary_options_are_known(self):
+        for call in ('-q -p demo --lib kept::', '--quiet --all kept:: -- -q --show-output',
+                     '-v --frozen --color always -r -p demo -F support --all-targets kept:: -- --color=never'):
+            with self.subTest(call):
+                self.assertEqual(self.read(f'cargo test {call}'), [])
+
+    def test_a_script_is_read_for_each_environment(self):
+        scripts = {'scripts/ci/env.py': "import os, subprocess\n"
+                   "subprocess.run(['cargo', 'test', '-p', 'demo', '--lib', os.environ['FILTER']])\n"}
+        steps = [{'run': 'python3 scripts/ci/env.py', 'env': {'FILTER': name}} for name in ('kept::', 'x::', 'y::')]
+        self.assertEqual(self.read('true', job={'steps': steps}, scripts=scripts),
+                         [f'scripts/ci/env.py: linux: demo {name}::' for name in 'xy'])
+
+    def test_a_step_stays_in_its_directory_and_ends_with_its_processes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch.object(tempfile, 'tempdir', directory):
+                self.assertEqual(self.read('echo x > ../../../escaped; cargo test -p demo --lib kept::'), [])
+            self.assertEqual(os.listdir(directory), [])
+            child = int(run_alone(['bash', '-c', 'sleep 300 > /dev/null & echo $!'], stdout=subprocess.PIPE))
+            state, end = Path(f'/proc/{child}/stat'), time.monotonic() + 10
+            while state.exists() and state.read_text().split()[2] != 'Z':  # Z: dead, but not reaped yet.
+                self.assertLess(time.monotonic(), end, 'a process outlived its step')
+        for run in ('/usr/bin/touch x', 'A=1 /usr/bin/touch x', "bash -c '/usr/bin/touch x'"):
+            with self.subTest(run):
+                self.assertIn('calls /usr/bin/touch', '\n'.join(self.read(f'{run}\ncargo test -p demo --lib kept::')))
+        self.assertEqual(self.read('CC=/usr/bin/env; $CC x; /bin/bash -c "cargo test -p demo --lib x::"'),
+                         ['linux: demo x::'])
+
+    def test_a_script_that_leaves_an_edit_is_reported(self):
+        scripts = {'scripts/ci/edit.py': "import subprocess\nopen('crates/demo/src/lib.rs', 'a').write('//')\n"
+                   "subprocess.run(['cargo', 'test', '-p', 'demo', '--lib', 'kept::'])\n"}
+        self.assertEqual(self.read('python3 scripts/ci/edit.py', scripts=scripts),
+                         ['a Python script leaves crates/demo/src/lib.rs changed'])
+
+    def test_local_actions_and_workflows_are_not_lost(self):
+        steps = {'steps': [{'uses': './.github/actions/check'}]}
+        action = '.github/actions/check/action.yml'
+        self.assertIn('cannot read', self.read('', job=steps, scripts={action: 'run: cargo test x'})[0])
+        self.assertIn('cannot read', self.read('', job=steps, scripts={
+            action: 'run: bash scripts/ci/x.sh', 'scripts/ci/x.sh': 'cargo test x'})[0])
+        self.assertEqual(self.read('', job=steps, scripts={action: 'run: echo x'}), [])
+        self.assertIn('cannot find', self.read('', job=steps)[0])
+        self.assertIn('cannot find', self.read('', job={'uses': './.github/workflows/gone.yml', 'steps': []})[0])
 
     def test_bash_is_followed(self):
         self.assertEqual(self.read("""
