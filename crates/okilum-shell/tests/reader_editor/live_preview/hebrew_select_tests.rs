@@ -355,6 +355,37 @@ impl Page<'_> {
         }
     }
 
+    /// Press `count` times on the letter at `on`, drag to the letter at `to` and
+    /// release: `expected` is selected.
+    fn click_drag(
+        &mut self,
+        name: &str,
+        (block, on): (usize, usize),
+        count: usize,
+        (to_block, to): (usize, usize),
+        expected: &[Place],
+    ) {
+        self.deselect();
+        let before = self.quads();
+        let from = self.middle(block, on);
+        let to = self.middle(to_block, to);
+        self.drag(from, to, count);
+        self.expect(name, &before, expected);
+    }
+
+    fn middle(&mut self, block: usize, offset: usize) -> Point<Pixels> {
+        let letters = self.letters(block);
+        let letter = letters.iter().find(|letter| letter.at.contains(&offset));
+        letter.expect("a letter").cell.center()
+    }
+
+    /// Where the letters of a row start and end in the paragraph.
+    fn row(&mut self, block: usize, row: usize) -> Range<usize> {
+        let mut letters = self.letters(block);
+        letters.retain(|letter| letter.row == row);
+        letters[0].at.start..letters.last().unwrap().at.end
+    }
+
     /// Two or three clicks on the first letter of `on` select `expected`.
     fn clicks(&mut self, name: &str, block: usize, on: &str, count: usize, expected: &str) {
         self.deselect();
@@ -569,6 +600,153 @@ fn drags_select_links_in_mixed_paragraphs() {
             }
         });
     }
+}
+
+/// Control: a word that breaks across two rows can end left of its start.
+#[test]
+fn a_drag_from_a_latin_word_on_two_rows_extends_it() {
+    let word = "lighthouse".repeat(6);
+    let text = format!("harbor.ledger.coast.tower.quiet.bay.{word} by the quiet bay");
+    let other = "A small harbor on the coast";
+    plain(&[&text, other], |page| {
+        let word = page.find(0, &word);
+        let letters = page.letters(0);
+        let at = |offset: usize| letters.iter().find(|l| l.at.start == offset).unwrap();
+        let (first, last) = (at(word.start), at(word.end - 1));
+        assert!(first.row < last.row && first.cell.left() > last.cell.right() + px(40.));
+        let quiet = page.find(0, "quiet bay").start..page.find(0, "quiet bay").start + 5;
+        for (place, on) in [("first", word.start + 2), ("second", word.end - 2)] {
+            page.click_drag(
+                &format!("latin word, from its {place} row right"),
+                (0, on),
+                2,
+                (0, quiet.start + 2),
+                &[(0, word.start..quiet.end)],
+            );
+            page.click_drag(
+                &format!("latin word, from its {place} row down"),
+                (0, on),
+                2,
+                (1, 3),
+                &[(0, word.start..text.len()), (1, 0..7)],
+            );
+            page.click_drag(
+                &format!("latin word, from its {place} row left"),
+                (0, on),
+                2,
+                (0, 9),
+                &[(0, 7..word.end)],
+            );
+        }
+    });
+}
+
+#[test]
+fn drags_from_clicks_extend_hebrew_by_words_and_rows() {
+    let text = long();
+    plain(&[&text, &text, &text], |page| {
+        // The second row of the middle paragraph, by words.
+        let row = page.row(1, 1);
+        let words: Vec<_> = text[row.clone()]
+            .split(' ')
+            .scan(row.start, |at, word| {
+                let start = *at;
+                *at += word.len() + 1;
+                Some(start..start + word.len())
+            })
+            .collect();
+        let (before, word, after) = (&words[1], &words[3], &words[5]);
+        for (name, to, expected) in [
+            ("on", after.start + 2, word.start..after.end),
+            ("back", before.start + 2, before.start..word.end),
+        ] {
+            page.click_drag(
+                &format!("hebrew double click, {name}"),
+                (1, word.start + 2),
+                2,
+                (1, to),
+                &[(1, expected)],
+            );
+        }
+        page.click_drag(
+            "hebrew double click, down",
+            (1, word.start + 2),
+            2,
+            (2, words[3].start + 2),
+            &[(1, word.start..text.len()), (2, 0..word.end)],
+        );
+        page.click_drag(
+            "hebrew double click, up",
+            (1, word.start + 2),
+            2,
+            (0, words[3].start + 2),
+            &[(0, word.start..text.len()), (1, 0..word.end)],
+        );
+        // A triple click takes the paragraph, and a drag from it whole rows.
+        page.click_drag(
+            "hebrew triple click, down",
+            (1, word.start + 2),
+            3,
+            (2, word.start + 2),
+            &[(1, 0..text.len()), (2, 0..row.end)],
+        );
+        page.click_drag(
+            "hebrew triple click, up",
+            (1, word.start + 2),
+            3,
+            (0, word.start + 2),
+            &[(0, row.start..text.len()), (1, 0..text.len())],
+        );
+        for to in [words[0].start, words[5].start] {
+            page.click_drag(
+                "hebrew triple click, inside",
+                (1, word.start + 2),
+                3,
+                (1, to),
+                &[(1, 0..text.len())],
+            );
+        }
+    });
+}
+
+#[test]
+fn drags_from_clicks_keep_a_word_of_the_other_direction() {
+    let hebrew_first = format!("{HARBOR} old harbor {TOWER}");
+    let latin_first = format!("The old {HARBOR} by the bay");
+    plain(&[&hebrew_first, &latin_first], |page| {
+        for (block, phrase) in [(0, "old harbor"), (1, HARBOR)] {
+            let phrase = page.find(block, phrase);
+            let text = page.shown[block].clone();
+            let first = text[phrase.clone()].split(' ').next().unwrap().len();
+            let last = text[phrase.clone()].rsplit(' ').next().unwrap().len();
+            for word in [
+                phrase.start..phrase.start + first,
+                phrase.end - last..phrase.end,
+            ] {
+                // The whole phrase is between the word and the other text on one
+                // of its sides, as it is drawn.
+                let end = text.len();
+                for (to, expected) in [(end - 1, phrase.start..end), (0, 0..phrase.end)] {
+                    page.deselect();
+                    let from = page.middle(block, word.start);
+                    let to = page.middle(block, to);
+                    page.drag(from, to, 2);
+                    let reader = page.reader.clone();
+                    let selected = page.visual.update(|_, cx| reader.selected_text(cx));
+                    let kept = selected.contains(&text[word.clone()]);
+                    let inside = words(&text[expected.clone()]).contains(&words(&selected));
+                    let result = format!(
+                        "{block}: {:?} to {expected:?}: {selected:?}",
+                        &text[word.clone()]
+                    );
+                    println!("CASE mixed click drag {kept} {inside} {result}");
+                    if !(kept && inside) {
+                        page.failures.push(result);
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// Control: the same drags in Latin paragraphs.

@@ -1,5 +1,5 @@
 diff --git a/crates/base/src/input/bidi_geometry.rs b/crates/base/src/input/bidi_geometry.rs
-index 5277c4b1..c14418da 100644
+index 5277c4b1..03907fa3 100644
 --- a/crates/base/src/input/bidi_geometry.rs
 +++ b/crates/base/src/input/bidi_geometry.rs
 @@ -1,7 +1,7 @@
@@ -12,7 +12,7 @@ index 5277c4b1..c14418da 100644
  use unicode_bidi::BidiInfo;
  use unicode_segmentation::UnicodeSegmentation;
  
-@@ -145,6 +145,121 @@ impl Geometry {
+@@ -145,6 +145,85 @@ impl Geometry {
          Self { cells }
      }
  
@@ -42,14 +42,13 @@ index 5277c4b1..c14418da 100644
 +        Err(nearest.map_or(0, |cell| cell.source.start))
 +    }
 +
-+    /// Where reading enters the first letter of `range` and leaves the last.
++    /// The two sides of the letters of `range`, first the one a paragraph,
++    /// `rtl` or not, reads first.
 +    #[allow(dead_code)]
-+    pub(crate) fn ends(&self, range: &Range<usize>) -> Option<(Pixels, Pixels)> {
-+        let caret = |index, affinity| self.position(Caret { index, affinity });
-+        Some((
-+            caret(range.start, Affinity::Before)?,
-+            caret(range.end, Affinity::After)?,
-+        ))
++    pub(crate) fn sides(&self, range: &Range<usize>, rtl: bool) -> Option<(Pixels, Pixels)> {
++        let spans = self.selection(range.clone());
++        let (left, right) = (spans.first()?.start, spans.last()?.end);
++        Some(if rtl { (right, left) } else { (left, right) })
 +    }
 +
 +    fn left(&self) -> Pixels {
@@ -60,14 +59,10 @@ index 5277c4b1..c14418da 100644
 +        self.cells.last().map_or(Pixels::ZERO, |cell| cell.right)
 +    }
 +
-+    /// The text that a drag covering this row from `left` to `right` selects:
-+    /// all that is read between its two ends. Without an end on a side, or with
-+    /// one past the text, it takes in what the paragraph, `rtl` or not, reads
-+    /// on that side.
-+    ///
-+    /// Where the direction changes, one x is the end of two letters that are
-+    /// apart in the text. Of the ranges the two ends can mean, this is the one
-+    /// drawn where the pointer went.
++    /// The text that a drag over this row from `left` to `right` selects: from
++    /// the first to the last letter it covers in text order. Without an end on
++    /// a side, or with one past the text, the paragraph, `rtl` or not, goes on
++    /// there, and so the text is taken up to its end on that side.
 +    #[allow(dead_code)]
 +    pub(crate) fn drag_range(
 +        &self,
@@ -75,66 +70,35 @@ index 5277c4b1..c14418da 100644
 +        right: Option<Pixels>,
 +        rtl: bool,
 +    ) -> Range<usize> {
-+        let len = self.cells.iter().map(|cell| cell.source.end).max();
-+        let len = len.unwrap_or_default();
-+        let (first, last) = if rtl { (len, 0) } else { (0, len) };
-+        // Where on the row an end is, and the offsets it can mean.
-+        let end = |x: Option<Pixels>, outside: (Pixels, usize)| {
-+            let Some(x) = x else {
-+                return (outside.0, vec![outside.1]);
-+            };
-+            if x < self.left() {
-+                return (self.left(), vec![first]);
-+            }
-+            if x > self.right() {
-+                return (self.right(), vec![last]);
-+            }
-+            let hit = self.hit(x);
-+            let Some((hit, edge)) = hit.and_then(|hit| Some((hit.index, self.position(hit)?)))
-+            else {
-+                return (outside.0, vec![outside.1]);
-+            };
-+            let mut offsets = vec![hit];
-+            offsets.extend(self.edge_carets(x).iter().map(|(caret, _)| caret.index));
-+            if edge == self.left() {
-+                offsets.push(first);
-+            }
-+            if edge == self.right() {
-+                offsets.push(last);
-+            }
-+            (edge, offsets)
++        let from = left.filter(|x| *x >= self.left());
++        let to = right.filter(|x| *x <= self.right());
++        let edge = |x| self.hit(x).and_then(|hit| self.position(hit));
++        let (from_x, to_x) = (
++            from.and_then(edge).unwrap_or(self.left()),
++            to.and_then(edge).unwrap_or(self.right()),
++        );
++        let covered = self
++            .cells
++            .iter()
++            .filter(|cell| cell.left >= from_x && cell.right <= to_x)
++            .map(|cell| cell.source.clone())
++            .reduce(|a, b| a.start.min(b.start)..a.end.max(b.end));
++        let Some(mut range) = covered else {
++            return 0..0;
 +        };
-+        let (from, starts) = end(left, (self.left(), first));
-+        let (to, ends) = end(right, (self.right(), last));
-+        let mut best: Option<(Pixels, Range<usize>)> = None;
-+        for &start in &starts {
-+            for &end in &ends {
-+                let range = start.min(end)..start.max(end);
-+                let wrong = self
-+                    .cells
-+                    .iter()
-+                    .filter(|cell| {
-+                        let selected =
-+                            cell.source.start < range.end && cell.source.end > range.start;
-+                        selected != (cell.left >= from && cell.right <= to)
-+                    })
-+                    .map(|cell| cell.right - cell.left)
-+                    .sum::<Pixels>();
-+                if best
-+                    .as_ref()
-+                    .is_none_or(|(least, _)| wrong + gpui::px(0.01) < *least)
-+                {
-+                    best = Some((wrong, range));
-+                }
-+            }
++        if (if rtl { to } else { from }).is_none() {
++            range.start = 0;
 +        }
-+        best.map_or(0..0, |(_, range)| range)
++        if (if rtl { from } else { to }).is_none() {
++            range.end = self.cells.iter().map(|cell| cell.source.end).max().unwrap_or(range.end);
++        }
++        range
 +    }
 +
      pub(crate) fn position(&self, caret: Caret) -> Option<Pixels> {
          self.cells.iter().find_map(|cell| match caret.affinity {
              Affinity::Before if cell.source.start == caret.index => Some(cell.leading()),
-@@ -431,6 +546,55 @@ mod tests {
+@@ -431,6 +510,60 @@ mod tests {
          assert_eq!(map.selection(0..2), vec![px(0.)..px(15.)]);
          assert_eq!(map.selection(0..8), vec![px(0.)..px(50.)]);
      }
@@ -156,10 +120,12 @@ index 5277c4b1..c14418da 100644
 +        assert_eq!(drag(1., 49.), 0..8);
 +        assert!(drag(16., 17.).is_empty());
 +        // Past the text, and from the row above to the row below.
-+        assert_eq!(drag(-20., -10.), 0..0);
-+        assert_eq!(drag(60., 70.), 8..8);
++        assert!(drag(-20., -10.).is_empty());
++        assert!(drag(60., 70.).is_empty());
 +        assert_eq!(map.drag_range(Some(px(36.)), None, false), 6..8);
-+        assert_eq!(map.drag_range(None, Some(px(26.)), false), 0..4);
++        assert_eq!(map.drag_range(None, Some(px(26.)), false), 0..6);
++        // From the left end of the first Hebrew letter to the last one.
++        assert_eq!(drag(24., 49.), 2..8);
 +    }
 +
 +    #[test]
@@ -179,10 +145,13 @@ index 5277c4b1..c14418da 100644
 +        assert_eq!(map.drag_range(None, Some(px(21.)), true), 2..6);
 +        assert_eq!(map.drag_range(Some(px(19.)), None, true), 0..2);
 +        assert_eq!(map.drag_range(Some(px(-5.)), Some(px(21.)), true), 2..6);
-+        // In a left-to-right one these letters are a word in a line.
-+        assert_eq!(map.drag_range(None, Some(px(21.)), false), 0..2);
++        // In a left-to-right one these letters are a word in a line, which goes
++        // on from both of its ends: the word is taken whole.
++        assert_eq!(map.drag_range(None, Some(px(21.)), false), 0..6);
++        assert_eq!(map.drag_range(Some(px(9.)), Some(px(21.)), false), 2..4);
 +        assert_eq!(map.drag_range(Some(px(-5.)), Some(px(29.)), false), 0..6);
-+        assert_eq!(map.ends(&(0..2)), Some((px(30.), px(20.))));
++        assert_eq!(map.sides(&(0..4), true), Some((px(30.), px(10.))));
++        assert_eq!(map.sides(&(0..4), false), Some((px(10.), px(30.))));
 +        assert_eq!(map.grapheme_at(px(12.)), Ok(2));
 +        assert_eq!(map.grapheme_at(px(-1.)), Err(4));
 +        assert_eq!(map.grapheme_at(px(31.)), Err(0));
@@ -218,7 +187,7 @@ index 7e09909f..d791cb34 100644
              bounds: layout.bounds(),
              len: layout.len(),
 diff --git a/crates/base/src/text/inline.rs b/crates/base/src/text/inline.rs
-index 788adfc0..92b315c1 100644
+index 788adfc0..1d9ff300 100644
 --- a/crates/base/src/text/inline.rs
 +++ b/crates/base/src/text/inline.rs
 @@ -1,6 +1,7 @@
@@ -264,7 +233,13 @@ index 788adfc0..92b315c1 100644
              ),
          )
      }
-@@ -1690,17 +1698,7 @@ impl Inline {
+@@ -1685,22 +1693,13 @@ impl Inline {
+         selection: &Selection,
+         text_layout: &TextLayout,
+         align: TextAlign,
++        rtl: bool,
+     ) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
+         let (start, end) = (
              selection.start.min(selection.end),
              selection.start.max(selection.end),
          );
@@ -279,11 +254,25 @@ index 788adfc0..92b315c1 100644
 -                line_height,
 -            ),
 -        ))
-+        range_carets(text_layout, align, &(start..end), None)
++        range_carets(text_layout, align, &(start..end), None, rtl)
      }
  
      /// Paint each range highlight behind the text of its range.
-@@ -2185,7 +2183,7 @@ impl Element for Inline {
+@@ -2120,7 +2119,12 @@ impl Element for Inline {
+                 &mut state.selection_rows,
+                 |rect| window.paint_quad(gpui::fill(rect, color)),
+             );
+-            if let Some((start, end)) = Self::selection_edges(&selection, &text_layout, align)
++            if let Some((start, end)) = Self::selection_edges(
++                &selection,
++                &text_layout,
++                align,
++                self.is_in_rtl_paragraph(),
++            )
+                 && let Some(text_view_state) = GlobalState::global(cx).text_view_state()
+             {
+                 text_view_state
+@@ -2185,7 +2189,7 @@ impl Element for Inline {
                          text_layout.clone(),
                          hitbox.bounds,
                      )
@@ -292,7 +281,7 @@ index 788adfc0..92b315c1 100644
                  );
              }
              let (source, range) = self
-@@ -2200,6 +2198,7 @@ impl Element for Inline {
+@@ -2200,6 +2204,7 @@ impl Element for Inline {
                      text: self.text.clone(),
                      layout: copy_layout,
                      selection_bounds: self.selection_bounds,
@@ -300,7 +289,7 @@ index 788adfc0..92b315c1 100644
                  }),
                  cx,
              );
-@@ -2235,6 +2234,7 @@ impl Element for Inline {
+@@ -2235,6 +2240,7 @@ impl Element for Inline {
                  let text = self.text.clone();
                  let inline = self.state.clone();
                  let selection_bounds = self.selection_bounds;
@@ -308,7 +297,7 @@ index 788adfc0..92b315c1 100644
                  let selection_source = self.selection_source.clone();
                  window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
                      if !phase.capture() || event.button != MouseButton::Left {
-@@ -2251,8 +2251,15 @@ impl Element for Inline {
+@@ -2251,8 +2257,15 @@ impl Element for Inline {
                      else {
                          return;
                      };
@@ -326,7 +315,25 @@ index 788adfc0..92b315c1 100644
                      if let Ok(mut state) = inline.lock() {
                          state.selection = selection;
                      }
-@@ -2577,14 +2584,33 @@ struct GlyphBox {
+@@ -2325,7 +2338,8 @@ impl Element for Inline {
+                     ) else {
+                         return;
+                     };
+-                    let Some(carets) = range_carets(&text_layout, align, &range, line_bounds)
++                    let rtl = paragraph_rows.is_some_and(|rows| rows.rtl);
++                    let Some(carets) = range_carets(&text_layout, align, &range, line_bounds, rtl)
+                     else {
+                         return;
+                     };
+@@ -2346,6 +2360,7 @@ impl Element for Inline {
+                                 kind,
+                                 selected_text,
+                                 carets,
++                                rtl,
+                                 cx,
+                             );
+                         });
+@@ -2577,14 +2592,33 @@ struct GlyphBox {
  /// the way GPUI paints it: every row aligned in `align_width` by `align`,
  /// and a glyph reaching to the next one on its row, or to the row's end.
  ///
@@ -362,15 +369,17 @@ index 788adfc0..92b315c1 100644
          let glyphs = layout
              .runs
              .iter()
-@@ -2843,17 +2869,33 @@ fn range_carets(
+@@ -2842,18 +2876,35 @@ fn range_carets(
+     align: TextAlign,
      range: &Range<usize>,
      row: Option<Bounds<Pixels>>,
++    rtl: bool,
  ) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
 -    let caret = |index| {
 -        let position = aligned_position_for_index(text_layout, align, index)?;
 -        Some(match row {
 +    let bidi = Geometry::of_bidi_row(&text_layout.text(), &text_layout.line_layouts())
-+        .and_then(|bidi| bidi.ends(range));
++        .and_then(|bidi| bidi.sides(range, rtl));
 +    let (start, end) = match bidi {
 +        Some((start, end)) => {
 +            let bounds = text_layout.bounds();
@@ -401,7 +410,7 @@ index 788adfc0..92b315c1 100644
  }
  
  trait SelectionGeometry {
-@@ -2910,6 +2952,7 @@ fn project_selection(
+@@ -2910,6 +2961,7 @@ fn project_selection(
      selection_bounds: Option<Bounds<Pixels>>,
      selection_start: Point<Pixels>,
      selection_end: Point<Pixels>,
@@ -409,7 +418,7 @@ index 788adfc0..92b315c1 100644
  ) -> Option<Selection> {
      text_layout
          .with_lines(|lines| {
-@@ -2923,6 +2966,7 @@ fn project_selection(
+@@ -2923,6 +2975,7 @@ fn project_selection(
                      align,
                      align_width: text_layout.align_width(),
                      selection_bounds,
@@ -417,7 +426,7 @@ index 788adfc0..92b315c1 100644
                  },
                  selection_start,
                  selection_end,
-@@ -3278,8 +3322,8 @@ mod row_selection_tests {
+@@ -3278,8 +3331,8 @@ mod row_selection_tests {
                          let expected = text[range].trim_end_matches('\n');
                          for (start, end) in [(before, after), (after, before)] {
                              for selection in [
@@ -428,7 +437,7 @@ index 788adfc0..92b315c1 100644
                              ] {
                                  let selection = selection.expect("the row is selected");
                                  let selected = &text[selection.start..selection.end];
-@@ -3463,6 +3507,7 @@ mod row_selection_tests {
+@@ -3463,6 +3516,7 @@ mod row_selection_tests {
                                  selection_bounds,
                                  start,
                                  end,
@@ -436,7 +445,7 @@ index 788adfc0..92b315c1 100644
                              );
                              let actual_painted = project_selection(
                                  text,
-@@ -3471,6 +3516,7 @@ mod row_selection_tests {
+@@ -3471,6 +3525,7 @@ mod row_selection_tests {
                                  selection_bounds,
                                  start,
                                  end,
@@ -495,7 +504,7 @@ index fac345f6..9406f289 100644
          empty_lines,
          size: size(max_width, y),
 diff --git a/crates/base/src/text/inline_object.rs b/crates/base/src/text/inline_object.rs
-index d1e22d5d..0be30dd7 100644
+index d1e22d5d..18844cbc 100644
 --- a/crates/base/src/text/inline_object.rs
 +++ b/crates/base/src/text/inline_object.rs
 @@ -151,6 +151,7 @@ impl MeasuredInlineObject {
@@ -557,7 +566,7 @@ index d1e22d5d..0be30dd7 100644
                      },
                  ),
                  cx,
-@@ -453,16 +472,18 @@ impl Element for InlineObject {
+@@ -453,17 +472,20 @@ impl Element for InlineObject {
                          if event.click_count == 3 {
                              state.set_multi_click_line(line_bounds, cx);
                          } else {
@@ -579,9 +588,11 @@ index d1e22d5d..0be30dd7 100644
 +                                    caret_line_box(start, object_bounds.size.height),
 +                                    caret_line_box(end, object_bounds.size.height),
                                  ),
++                                line_bounds.rtl,
                                  cx,
                              );
-@@ -529,6 +550,18 @@ mod tests {
+                         }
+@@ -529,6 +551,18 @@ mod tests {
          });
      }
  
@@ -600,11 +611,54 @@ index d1e22d5d..0be30dd7 100644
      #[test]
      fn atomic_wrapper_does_not_mislabel_native_controls_as_images() {
          let mut app = gpui::TestApp::new();
+diff --git a/crates/base/src/text/selection_adapter.rs b/crates/base/src/text/selection_adapter.rs
+index b5b51a31..0bd4e96b 100644
+--- a/crates/base/src/text/selection_adapter.rs
++++ b/crates/base/src/text/selection_adapter.rs
+@@ -511,9 +511,11 @@ impl TextViewSelectionAdapter {
+         start: Bounds<Pixels>,
+         end: Bounds<Pixels>,
+         click_count: usize,
++        rtl: bool,
+         cx: &mut App,
+     ) {
+-        self.selection.hold_multi_click(start, end, click_count, cx);
++        self.selection
++            .hold_multi_click(start, end, click_count, rtl, cx);
+     }
+ 
+     pub(super) fn is_part_of_window_selection(&self, cx: &App) -> bool {
 diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
-index 8f552f00..337abab5 100644
+index 8f552f00..da44a70d 100644
 --- a/crates/base/src/text/state.rs
 +++ b/crates/base/src/text/state.rs
-@@ -1775,14 +1775,19 @@ impl TextViewState {
+@@ -1729,13 +1729,15 @@ impl TextViewState {
+ 
+     /// Selects what a multi-click at `pos` selected, from the caret `start`
+     /// to the caret `end` in window coordinates. A drag from the click
+-    /// extends it by the same unit.
++    /// extends it by the same unit. `rtl` says whether its paragraph is read
++    /// from the right.
+     pub(crate) fn set_multi_click_selection(
+         &mut self,
+         pos: Point<Pixels>,
+         kind: TextViewMultiClickKind,
+         selected_text: String,
+         (start, end): (Bounds<Pixels>, Bounds<Pixels>),
++        rtl: bool,
+         cx: &mut App,
+     ) {
+         self.preserve_inline_selection = false;
+@@ -1758,7 +1760,7 @@ impl TextViewState {
+             TextViewMultiClickKind::Paragraph | TextViewMultiClickKind::Line => 3,
+         };
+         self.selection_adapter
+-            .hold_multi_click(start, end, click_count, cx);
++            .hold_multi_click(start, end, click_count, rtl, cx);
+     }
+ 
+     /// Hands a multi-click selection over to the window selection, which a
+@@ -1775,17 +1777,23 @@ impl TextViewState {
      /// row to the end of its last row.
      pub(crate) fn set_multi_click_line(&mut self, rows: ParagraphRows, cx: &mut App) {
          let bounds = rows.bounds;
@@ -626,7 +680,11 @@ index 8f552f00..337abab5 100644
                      rows.last_row_height,
                  ),
              ),
-@@ -1945,6 +1950,8 @@ pub(crate) struct ParagraphRows {
++            rows.rtl,
+             cx,
+         );
+         self.selected_text_override = None;
+@@ -1945,6 +1953,8 @@ pub(crate) struct ParagraphRows {
      pub(crate) bounds: Bounds<Pixels>,
      pub(crate) first_row_height: Pixels,
      pub(crate) last_row_height: Pixels,
@@ -635,7 +693,7 @@ index 8f552f00..337abab5 100644
  }
  
  impl ParagraphRows {
-@@ -1954,6 +1961,7 @@ impl ParagraphRows {
+@@ -1954,6 +1964,7 @@ impl ParagraphRows {
              bounds,
              first_row_height: bounds.size.height,
              last_row_height: bounds.size.height,
@@ -644,7 +702,7 @@ index 8f552f00..337abab5 100644
      }
  }
 diff --git a/crates/base/src/text_selection.rs b/crates/base/src/text_selection.rs
-index 749f53ba..ef52020a 100644
+index 749f53ba..3221ddbd 100644
 --- a/crates/base/src/text_selection.rs
 +++ b/crates/base/src/text_selection.rs
 @@ -19,6 +19,7 @@ use gpui::{
@@ -655,17 +713,24 @@ index 749f53ba..ef52020a 100644
  use crate::text_boundary::{line_range_at, word_range_at};
  use crate::touch_selection::{
      EdgeDrag, SelectionEdge, TouchHandle, TouchSelectionSnapshot, caret_in_view, caret_line_box,
-@@ -391,7 +392,8 @@ pub struct TextSelectionRun {
- enum TripleClickSelection {
-     LogicalLine,
-     Paragraph,
--    Row(Bounds<Pixels>),
-+    /// The row, and whether it is read from the right.
-+    Row(Bounds<Pixels>, bool),
+@@ -385,6 +386,8 @@ pub struct TextSelectionRun {
+     bounds: Bounds<Pixels>,
+     /// The boundary a triple-click drag snaps to in this run.
+     triple_click: TripleClickSelection,
++    /// Whether the paragraph of this run is read from the right.
++    rtl: bool,
  }
  
- impl TextSelectionRun {
-@@ -413,10 +415,11 @@ impl TextSelectionRun {
+ #[derive(Clone, Copy)]
+@@ -403,6 +406,7 @@ impl TextSelectionRun {
+             layout,
+             bounds,
+             triple_click: TripleClickSelection::LogicalLine,
++            rtl: false,
+         }
+     }
+ 
+@@ -413,12 +417,14 @@ impl TextSelectionRun {
      }
  
      /// Uses TextView's triple-click boundary: the whole paragraph, or the
@@ -675,12 +740,14 @@ index 749f53ba..ef52020a 100644
 +    /// says is read from the right.
 +    pub(crate) const fn with_paragraph(mut self, row: Option<Bounds<Pixels>>, rtl: bool) -> Self {
          self.triple_click = match row {
--            Some(row) => TripleClickSelection::Row(row),
-+            Some(row) => TripleClickSelection::Row(row, rtl),
+             Some(row) => TripleClickSelection::Row(row),
              None => TripleClickSelection::Paragraph,
          };
++        self.rtl = rtl;
          self
-@@ -441,6 +444,18 @@ impl TextSelectionRun {
+     }
+ 
+@@ -441,6 +447,18 @@ impl TextSelectionRun {
      pub const fn bounds(&self) -> Bounds<Pixels> {
          self.bounds
      }
@@ -699,7 +766,7 @@ index 749f53ba..ef52020a 100644
  }
  
  /// Selection projected onto a participant's laid-out text runs.
-@@ -515,6 +530,7 @@ fn selection_range_for_run(
+@@ -515,6 +533,7 @@ fn selection_range_for_run(
              align: gpui::TextAlign::Left,
              align_width: run.layout.bounds().size.width,
              selection_bounds: None,
@@ -707,7 +774,7 @@ index 749f53ba..ef52020a 100644
          },
          selection_start,
          selection_end,
-@@ -531,6 +547,8 @@ pub(crate) struct SelectionLayout<'a> {
+@@ -531,6 +550,8 @@ pub(crate) struct SelectionLayout<'a> {
      pub(crate) align: gpui::TextAlign,
      pub(crate) align_width: Pixels,
      pub(crate) selection_bounds: Option<Bounds<Pixels>>,
@@ -716,7 +783,7 @@ index 749f53ba..ef52020a 100644
  }
  
  #[derive(Clone, Copy, Debug, PartialEq)]
-@@ -548,6 +566,7 @@ fn classify_row(
+@@ -548,6 +569,7 @@ fn classify_row(
      row_height: Pixels,
      selection_start: Point<Pixels>,
      selection_end: Point<Pixels>,
@@ -724,7 +791,7 @@ index 749f53ba..ef52020a 100644
  ) -> RowSelection {
      let top = selection_start.y.min(selection_end.y);
      let bottom = selection_start.y.max(selection_end.y);
-@@ -568,18 +587,22 @@ fn classify_row(
+@@ -568,18 +590,22 @@ fn classify_row(
      } else {
          (selection_end, selection_start)
      };
@@ -759,7 +826,7 @@ index 749f53ba..ef52020a 100644
      }
  }
  
-@@ -778,9 +801,18 @@ struct RowGeometry<'a> {
+@@ -778,9 +804,18 @@ struct RowGeometry<'a> {
      has_newline: bool,
      origin_x: Pixels,
      line_height: Pixels,
@@ -778,7 +845,7 @@ index 749f53ba..ef52020a 100644
      fn start_local(&self) -> usize {
          self.start
              .and_then(|b| boundary_glyph(self.unwrapped, b))
-@@ -877,7 +909,15 @@ impl<'a> RowGeometry<'a> {
+@@ -877,7 +912,15 @@ impl<'a> RowGeometry<'a> {
              && self.text.is_char_boundary(row_end_byte)
              && cursor_is_monotonic(cursor, row_start_local, row_end_local);
  
@@ -795,7 +862,7 @@ index 749f53ba..ef52020a 100644
              let row_text = &self.text[row_start_byte..row_end_byte];
              let mut cur_x = cursor.x_for_index(row_start_local);
              for (rel_offset, ch) in row_text.char_indices() {
-@@ -965,6 +1005,7 @@ pub(crate) fn project_selection_lines(
+@@ -965,6 +1008,7 @@ pub(crate) fn project_selection_lines(
              bounds.size.height,
              selection_start,
              selection_end,
@@ -803,7 +870,7 @@ index 749f53ba..ef52020a 100644
          )
      });
      if fixed_row_selection == Some(RowSelection::None) {
-@@ -1026,6 +1067,7 @@ pub(crate) fn project_selection_lines(
+@@ -1026,6 +1070,7 @@ pub(crate) fn project_selection_lines(
              has_newline,
              origin_x: layout.origin.x + row_offset(row_ix),
              line_height: layout.line_height,
@@ -811,7 +878,7 @@ index 749f53ba..ef52020a 100644
          };
  
          if let Some(fixed) = fixed_row_selection {
-@@ -1075,7 +1117,13 @@ pub(crate) fn project_selection_lines(
+@@ -1075,7 +1120,13 @@ pub(crate) fn project_selection_lines(
  
          for row_ix in first_row..last_row_excl {
              let row_y = line_origin_y + row_ix as f32 * layout.line_height;
@@ -826,22 +893,38 @@ index 749f53ba..ef52020a 100644
                  RowSelection::None => {}
                  RowSelection::All => make_row(row_ix).project_all(&mut selection),
                  RowSelection::Range { min_x, max_x } => {
-@@ -1139,7 +1187,7 @@ fn carets_for_multi_click(
-     if run.text.len() != run.layout.len() {
-         return None;
-     }
+@@ -1135,11 +1186,8 @@ fn carets_for_multi_click(
+     position: Point<Pixels>,
+     click_count: usize,
+ ) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
+-    let run = runs.iter().find(|run| run.bounds.contains(&position))?;
+-    if run.text.len() != run.layout.len() {
+-        return None;
+-    }
 -    let offset = match run.layout.index_for_position(position) {
++    let run = run_at(runs, position)?;
 +    let offset = match run.index_for_position(position) {
          Ok(offset) => offset,
          // Beside a line, as after a short last one: three clicks still mean that line.
          Err(nearest) if click_count >= 3 => nearest,
-@@ -1160,10 +1208,15 @@ fn unit_carets(
-         3.. => match run.triple_click {
+@@ -1148,6 +1196,12 @@ fn carets_for_multi_click(
+     unit_carets(run, offset, click_count)
+ }
+ 
++fn run_at(runs: &[TextSelectionRun], position: Point<Pixels>) -> Option<&TextSelectionRun> {
++    runs.iter()
++        .find(|run| run.bounds.contains(&position))
++        .filter(|run| run.text.len() == run.layout.len())
++}
++
+ /// The carets at the two ends of the word (`click_count` 2) or the run's
+ /// triple-click boundary (3 or more) at the byte `offset` of `run`.
+ fn unit_carets(
+@@ -1161,9 +1215,14 @@ fn unit_carets(
              TripleClickSelection::LogicalLine => line_range_at(&run.text, offset),
              TripleClickSelection::Paragraph => 0..run.text.len(),
--            TripleClickSelection::Row(row) => {
-+            TripleClickSelection::Row(row, rtl) => {
-+                let (start, end) = if rtl {
+             TripleClickSelection::Row(row) => {
++                let (start, end) = if run.rtl {
 +                    (row.top_right(), row.origin)
 +                } else {
 +                    (row.origin, row.top_right())
@@ -854,12 +937,12 @@ index 749f53ba..ef52020a 100644
                  ));
              }
          },
-@@ -1173,6 +1226,14 @@ fn unit_carets(
+@@ -1173,6 +1232,14 @@ fn unit_carets(
          return None;
      }
      let line_height = run.layout.line_height();
 +    if let Some(row) = run.bidi_row() {
-+        let (start, end) = row.ends(&range)?;
++        let (start, end) = row.sides(&range, run.rtl)?;
 +        let origin = run.layout.bounds().origin;
 +        return Some((
 +            caret_line_box(origin + point(start, px(0.)), line_height),
@@ -869,32 +952,104 @@ index 749f53ba..ef52020a 100644
      Some((
          caret_line_box(run.layout.position_for_index(range.start)?, line_height),
          caret_line_box(run.layout.position_for_index(range.end)?, line_height),
-@@ -2908,9 +2969,13 @@ impl WindowSelectionState {
+@@ -1562,19 +1629,21 @@ impl TextSelectionHandle {
+     /// Lets a drag from a double or triple click that this participant
+     /// selected for itself, from the caret `start` to the caret `end` in
+     /// window coordinates, extend the selection by the same unit through the
+-    /// window selection, as a shift-click after it does.
++    /// window selection, as a shift-click after it does. `rtl` says whether
++    /// their paragraph is read from the right.
+     pub(crate) fn hold_multi_click(
+         &self,
+         start: Bounds<Pixels>,
+         end: Bounds<Pixels>,
+         click_count: usize,
++        rtl: bool,
+         cx: &mut App,
+     ) {
+         let Some(state) = self.window_selection(cx) else {
+             return;
+         };
+         state.update(cx, |state, cx| {
+-            if let Some(unit) = state.unit_of(&self.0, start, end, click_count, cx) {
++            if let Some(unit) = state.unit_of(&self.0, start, end, click_count, rtl, cx) {
+                 state.hold_unit(unit, cx);
+             }
+         });
+@@ -1811,6 +1880,8 @@ struct SelectionUnit {
+     end: SelectionEndpoint,
+     /// The heights of the rows the unit starts and ends on.
+     row_heights: (Pixels, Pixels),
++    /// Whether its paragraph is read from the right.
++    rtl: bool,
+ }
+ 
+ /// What a long press left behind: the handles and the edit menu.
+@@ -2825,9 +2896,12 @@ impl WindowSelectionState {
+             return None;
+         }
+         let participant = hit.participant?.upgrade()?;
+-        let (start, end) =
+-            carets_for_multi_click(&participant.read(cx).runs.borrow(), position, click_count)?;
+-        let unit = self.unit_of(&participant, start, end, click_count, cx)?;
++        let (start, end, rtl) = {
++            let runs = participant.read(cx).runs.borrow();
++            let (start, end) = carets_for_multi_click(&runs, position, click_count)?;
++            (start, end, run_at(&runs, position)?.rtl)
++        };
++        let unit = self.unit_of(&participant, start, end, click_count, rtl, cx)?;
+         self.anchor = Some(unit.start.clone());
+         self.cursor = Some(unit.end.clone());
+         self.drag_containment = None;
+@@ -2846,6 +2920,7 @@ impl WindowSelectionState {
+         start: Bounds<Pixels>,
+         end: Bounds<Pixels>,
+         click_count: usize,
++        rtl: bool,
+         cx: &App,
+     ) -> Option<SelectionUnit> {
+         let registration = self
+@@ -2873,6 +2948,7 @@ impl WindowSelectionState {
+             start: to_endpoint(start.origin),
+             end: to_endpoint(end.origin),
+             row_heights: (start.size.height, end.size.height),
++            rtl,
+         })
+     }
+ 
+@@ -2908,9 +2984,13 @@ impl WindowSelectionState {
              return;
          };
          let (start_height, end_height) = unit.row_heights;
 -        let before =
 -            position.y < start.y || (position.y < start.y + start_height && position.x < start.x);
 -        let after = position.y >= end.y + end_height || (position.y >= end.y && position.x > end.x);
-+        // Text read from the right starts right of where it ends; other text
-+        // never does, whichever way its rows are aligned.
-+        let left_of = |a: Pixels, b: Pixels| if start.x > end.x { a > b } else { a < b };
++        // Not told from where the unit starts and ends: a word broken across
++        // two rows of left-to-right text can end left of its start.
++        let read_before = |a: Pixels, b: Pixels| if unit.rtl { a > b } else { a < b };
 +        let before = position.y < start.y
-+            || (position.y < start.y + start_height && left_of(position.x, start.x));
++            || (position.y < start.y + start_height && read_before(position.x, start.x));
 +        let after = position.y >= end.y + end_height
-+            || (position.y >= end.y && left_of(end.x, position.x));
++            || (position.y >= end.y && read_before(end.x, position.x));
          if !before && !after {
              // A participant's own multi-click selection stands until the
              // pointer leaves it.
-@@ -2952,7 +3017,6 @@ impl WindowSelectionState {
+@@ -2946,13 +3026,9 @@ impl WindowSelectionState {
          }
+         let participant = endpoint.participant.as_ref()?.upgrade()?;
+         let runs = participant.read(cx).runs.borrow();
+-        let run = runs.iter().find(|run| run.bounds.contains(&position))?;
+-        if run.text.len() != run.layout.len() {
+-            return None;
+-        }
++        let run = run_at(&runs, position)?;
          // Past the end of a row, the pointer takes the character closest to it.
          let offset = run
 -            .layout
              .index_for_position(position)
              .unwrap_or_else(|closest| closest);
          let (start, end) = unit_carets(run, offset, click_count)?;
-@@ -5431,6 +5495,7 @@ mod tests {
+@@ -5431,6 +5507,7 @@ mod tests {
              align: gpui::TextAlign::Left,
              align_width: px(100.),
              selection_bounds: None,
