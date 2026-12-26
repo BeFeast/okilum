@@ -65,8 +65,7 @@ BY_HAND = {'scripts/benchmarks/reader-open.py', 'scripts/ci/shell-test-inventory
 # Scripts started in a way that is not followed here: how, platform, arguments, environment.
 STARTED = [
     ('scripts/arch/PKGBUILD', 'by makepkg', 'linux', [], {'OKILUM_SETTINGS_UI_HARNESS': '1', 'OKILUM_SOURCE': '.'}),
-    ('scripts/ci/pool-linux-gate.sh', 'by pool-dispatch.sh on a build host', 'linux', ['all'],
-     {'OKILUM_PUBLICATION_BASELINE': '1'}),
+    ('scripts/ci/pool-linux-gate.sh', 'by pool-dispatch.sh on a build host', 'linux', ['all'], {}),
     ('scripts/ci/pool-linux-gate.sh', 'the same, as a benchmark', 'linux', ['all'], {'OKILUM_POOL_BENCHMARK': '1'}),
     ('scripts/ci/live-preview-tests.sh', 'by fast.sh on request', 'linux', [], {}),
     ('scripts/ci/runtime-fixture-diagnostic.sh', 'by hand', 'linux', [], {}),
@@ -85,7 +84,6 @@ UNFINISHED = {
     'scripts/ci/windows-historical-update.py': 'downloads published packages',
     'scripts/ci/windows-sync-identity-check.py': 'downloads the Sync client',
     'scripts/ci/windows-sync-task-check.py': 'signs programs and registers a task',
-    'scripts/perf/editor/publication-controls.py': 'unpacks another commit',
 }
 # The least number of different calls, so that a list a script loops over cannot run dry unnoticed.
 LEAST = {

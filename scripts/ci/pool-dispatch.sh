@@ -105,9 +105,6 @@ dispatch() {
     if [[ ${GITHUB_REF:-} == refs/heads/agent-checks-benchmark/* ]]; then
         args+=(--env OKILUM_POOL_BENCHMARK=1)
     fi
-    if [[ -n ${PUBLICATION_BASELINE:-} ]]; then
-        args+=(--env "OKILUM_PUBLICATION_BASELINE=${PUBLICATION_BASELINE}")
-    fi
     set +e
     build-slot "${args[@]}" "${source_args[@]}" -- "${script[@]}" > "$dir/log" 2>&1
     local rc=$?
