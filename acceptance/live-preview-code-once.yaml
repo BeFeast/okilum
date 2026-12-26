@@ -1,5 +1,6 @@
 # #4419: a code block opened in Live Preview drew its lines again as prose
 # behind the code. A word is on screen once, and a click types where it points.
+# #4422: each space of an indent took a row of its own; a line is one row.
 appearance: light
 rig:
   persistent_pointer: true
@@ -11,7 +12,9 @@ note: |-
   ```rust
   let name = "tower"; // comment
   fn evening(boats: usize) -> usize {
-  return boats + 1234;
+      if boats > 3 {
+          return boats + 1234;
+      }
   }
   ```
 
@@ -25,15 +28,18 @@ steps:
     wait: 3
     text: Last words
   - id: open-block
-    click_word: boats
+    click_word: name
     wait: 2
     text: Last words
     # Right of the code the page is empty.
     pixels: &beside
-      region: [665, 145, 350, 200]
+      region: [665, 145, 350, 240]
       expression: 'r<0.75 ? 1 : 0'
       min: 0
       max: 0
+    # The block's eight lines take eight rows.
+    layout:
+      - {a: Harbor, b: Last, min: 246, max: 260}
   - id: type-in-a-word
     click_word: {word: return, offset: [2, 0]}
     type: X
@@ -49,11 +55,17 @@ steps:
     mods: [ctrl]
   - id: new-line
     keys: [End, Return]
+  # Enter keeps the indent of the line: the pasted line brings its own.
+  - id: select-new-indent
+    keys: [Home]
+    mods: [shift]
   - id: paste
     keys: [v]
     mods: [ctrl]
     wait: 1
     pixels: *beside
+    layout:
+      - {a: Harbor, b: Last, min: 269, max: 283}
   - id: save
     keys: [s]
     mods: [ctrl]
@@ -65,8 +77,10 @@ steps:
         ```rust
         let name = "tower"; // comment
         fn evening(boats: usize) -> usize {
-        retXurn boats + 1234;
-        retXurn boats + 1234;
+            if boats > 3 {
+                retXurn boats + 1234;
+                retXurn boats + 1234;
+            }
         }
         ```
 
