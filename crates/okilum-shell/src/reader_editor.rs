@@ -138,6 +138,7 @@ pub(super) static SOURCE_READER_RENDERS: std::sync::atomic::AtomicU64 =
 /// How every conflict notice starts, so a conflict that went away takes its
 /// notice with it and leaves any other notice alone (#1376).
 const CONFLICT_NOTICE: &str = "This file changed outside Okilum.";
+const CHANGED_AGAIN: &str = "It changed again after you opened Compare.";
 
 fn conflict_copy_rel(current_rel: &str) -> String {
     let path = Path::new(current_rel);
@@ -717,7 +718,7 @@ impl Editing {
 
     fn conflict_notice(&self) -> String {
         let what = if self.conflict.is_outdated() {
-            "It changed again after you opened Compare."
+            CHANGED_AGAIN
         } else {
             "Reload, keep your version, or compare before saving."
         };
@@ -3260,6 +3261,11 @@ impl Reader {
         if let Some(editing) = &mut self.pane.editing {
             editing.conflict.found(editing.store.current().ok(), cx);
             editing.conflict.toggle(window, cx);
+            let notice = self.link_notice.as_deref();
+            if notice.is_some_and(|n| n.contains(CHANGED_AGAIN)) {
+                self.link_notice = Some(editing.conflict_notice().into());
+                self.describe_source_conflict(cx);
+            }
         }
         cx.notify();
     }
