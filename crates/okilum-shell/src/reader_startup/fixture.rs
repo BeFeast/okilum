@@ -74,6 +74,13 @@ pub fn quit_open_windows(cx: &mut App) {
     crate::reader_open_windows::quit(cx);
 }
 
+/// Closes ask for their folder only once the sender is dropped.
+pub fn hold_close_checks(cx: &mut App) -> async_channel::Sender<()> {
+    let (release, hold) = async_channel::bounded(1);
+    cx.set_global(unopened::CloseCheckHold(hold));
+    release
+}
+
 /// The windows an update restart reopens, and the restart with them.
 pub struct UpdateRestart(Vec<crate::reader_update_restart::Window>);
 

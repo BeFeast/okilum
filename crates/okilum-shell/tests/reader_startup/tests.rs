@@ -1602,6 +1602,91 @@ fn issue4346_a_window_closed_while_it_loads_is_given_up(cx: &mut TestAppContext)
     }
 }
 
+/// The note opens before the folder check of the close answers, and the user
+/// types in it: the late answer does not take the text away.
+#[gpui::test]
+fn issue4346_a_late_close_keeps_what_was_typed(cx: &mut TestAppContext) {
+    let session = Issue4346::new(&[1]);
+    let note = session.two.join("note.md");
+    let release = session.start_held(cx);
+    let window = cx.windows()[0];
+    let checked = cx.update(harness::hold_close_checks);
+    assert!(!Issue4346::close(window, cx), "control: the close waits");
+    release.try_send(()).unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let reader = okilum_shell::reader_open_fixture::reader_of(&session.two, cx).unwrap();
+        let reader = reader.upgrade().unwrap();
+        assert!(reader.read(cx).document_ready(), "control: the note opened");
+        window
+            .update(cx, |_, window, cx| {
+                reader.update_in(window, cx, |reader| {
+                    if !reader.editing() {
+                        reader.toggle_source();
+                    }
+                    assert!(reader.editing(), "control: the editor is open");
+                    reader.set_editor_value("# Note\ntypedlate\n");
+                })
+            })
+            .unwrap();
+    });
+    cx.run_until_parked();
+    let text = || std::fs::read_to_string(&note).unwrap();
+    assert!(!text().contains("typedlate"), "control: not saved yet");
+    drop(checked);
+    cx.run_until_parked();
+    let open = cx.windows().contains(&window);
+    if open {
+        assert!(Issue4346::close(window, cx), "an ordinary close");
+    }
+    issue4240_settle(cx);
+    assert!(text().contains("typedlate"), "the text is lost");
+    assert!(open, "the window stays with fresh edits");
+}
+
+/// The user closes the failed window and presses Retry before the folder check
+/// answers: that answer is about a close that no longer counts.
+#[gpui::test]
+fn issue4346_retry_ends_a_pending_close(cx: &mut TestAppContext) {
+    let session = Issue4346::new(&[1]);
+    let two = std::slice::from_ref(&session.two);
+    let release = session.start_held(cx);
+    let window = cx.windows()[0];
+    let away = Issue4346::move_away(&session.two);
+    release.try_send(()).unwrap();
+    cx.run_until_parked();
+    assert!(Issue4346::load_ended(cx), "control: the load failed");
+    std::fs::rename(away, &session.two).unwrap();
+    let checked = cx.update(harness::hold_close_checks);
+    assert!(!Issue4346::close(window, cx), "control: the close waits");
+    cx.update(|cx| harness::retry_loading(&session.two, cx));
+    drop(checked);
+    issue4240_settle(cx);
+    assert_eq!(cx.windows(), [window], "Retry keeps the window");
+    assert!(!Issue4346::load_ended(cx), "control: Retry still loads");
+    session.quit(cx);
+    assert_eq!(session.saved(), two, "a quit during Retry keeps it");
+}
+
+/// The saved target passes its check, then its folder goes away, and the user
+/// closes the window while startup is still running.
+#[gpui::test]
+fn issue4346_a_close_during_startup_leads_to_the_start_screen(cx: &mut TestAppContext) {
+    let session = Issue4346::new(&[1]);
+    let release = session.start_held(cx);
+    let window = cx.windows()[0];
+    Issue4346::move_away(&session.two);
+    release.try_send(()).unwrap();
+    cx.run_until_parked();
+    assert!(Issue4346::load_ended(cx), "control: the load failed");
+    assert!(!Issue4346::close(window, cx), "control: the close waits");
+    issue4240_settle(cx);
+    assert!(!cx.windows().is_empty(), "the app ended without a word");
+    Issue4346::only_start_screen(&session.two, "Folder was moved or deleted", cx);
+    session.quit(cx);
+    assert_eq!(session.saved(), std::slice::from_ref(&session.two));
+}
+
 /// Controls: the app quits, or the folder is away, while the window loads.
 #[gpui::test]
 fn issue4346_a_quit_or_a_missing_folder_keeps_a_loading_window(cx: &mut TestAppContext) {

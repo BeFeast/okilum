@@ -135,6 +135,7 @@ pub(crate) fn reopen(cx: &mut App) {
         return;
     };
     cx.set_global(Startup::default());
+    unopened::reset(cx);
     launch(base, cx);
 }
 
@@ -580,17 +581,13 @@ fn restore_session_windows(
                     cx.spawn(async move |cx| {
                         if validating.await {
                             unopened::failed_late(handle, open_opts, base, cx).await;
-                        } else {
-                            cx.update(|cx| unopened::close_if_asked(handle, cx));
                         }
                     })
                     .detach();
                     continue;
                 }
             };
-            if !failed {
-                cx.update(|cx| unopened::close_if_asked(handle, cx));
-            } else {
+            if failed {
                 // The next saved window opens in front instead.
                 let folder_away = unopened::check(open_opts, cx).await;
                 cx.update(|cx| unopened::add(handle, cx));

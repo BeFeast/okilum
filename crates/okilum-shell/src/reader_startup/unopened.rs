@@ -11,10 +11,30 @@ struct Unopened {
     untold: Vec<PathBuf>,
     /// Windows that loaded again, by Retry or for another request.
     again: Vec<AnyWindowHandle>,
-    /// Windows the user has closed; they go when another one is up.
-    closing: Vec<AnyWindowHandle>,
+    /// The one pending close request of a window, by number. Retry or a note
+    /// that has opened ends it, and a late answer to it changes nothing.
+    closing: Vec<(AnyWindowHandle, usize)>,
+    requests: usize,
 }
 impl Global for Unopened {}
+
+/// Holds back the folder check of a close, as a dead disk does.
+#[cfg(any(test, feature = "reader-test-support"))]
+pub(crate) struct CloseCheckHold(pub async_channel::Receiver<()>);
+#[cfg(any(test, feature = "reader-test-support"))]
+impl Global for CloseCheckHold {}
+
+/// The user's close request that this window still waits with.
+fn asked(window: AnyWindowHandle, cx: &App) -> Option<usize> {
+    let closing = &cx.try_global::<Unopened>()?.closing;
+    let found = closing.iter().find(|(other, _)| *other == window);
+    found.map(|(_, id)| *id)
+}
+
+/// A macOS reopen starts over; nothing asked before it counts.
+pub(super) fn reset(cx: &mut App) {
+    cx.set_global(Unopened::default());
+}
 
 /// The window's preparation ended without a note.
 pub(super) fn ended_empty(window: AnyWindowHandle, cx: &App) -> bool {
@@ -26,9 +46,17 @@ pub(super) fn ended_empty(window: AnyWindowHandle, cx: &App) -> bool {
 
 pub(crate) fn loads_again(window: AnyWindowHandle, cx: &mut App) {
     let state = cx.default_global::<Unopened>();
-    state.closing.retain(|other| *other != window);
+    state.closing.retain(|(other, _)| *other != window);
     if !state.again.contains(&window) {
         state.again.push(window);
+    }
+}
+
+/// The window shows its folder: one that was to close stays, for the user may
+/// have typed in it.
+pub(crate) fn has_opened(window: AnyWindowHandle, cx: &mut App) {
+    if asked(window, cx).is_some() {
+        loads_again(window, cx);
     }
 }
 
@@ -36,17 +64,26 @@ pub(crate) fn loads_again(window: AnyWindowHandle, cx: &mut App) {
 /// since, or is loading one.
 pub(super) fn moved_on(window: AnyWindowHandle, cx: &App) -> bool {
     cx.try_global::<Unopened>()
-        .is_some_and(|state| state.again.contains(&window) && !state.closing.contains(&window))
+        .is_some_and(|state| state.again.contains(&window))
+        && asked(window, cx).is_none()
         && reader_in(window, cx).is_some()
         && !ended_empty(window, cx)
 }
 
 pub(super) fn add(window: AnyWindowHandle, cx: &mut App) {
-    cx.default_global::<Unopened>().windows.push(window);
+    let windows = &mut cx.default_global::<Unopened>().windows;
+    if !windows.contains(&window) {
+        windows.push(window);
+    }
 }
 
 pub(super) fn tell(roots: Vec<PathBuf>, cx: &mut App) {
-    cx.default_global::<Unopened>().untold.extend(roots);
+    let untold = &mut cx.default_global::<Unopened>().untold;
+    for root in roots {
+        if !untold.contains(&root) {
+            untold.push(root);
+        }
+    }
 }
 
 pub(super) fn untold(cx: &App) -> &[PathBuf] {
@@ -85,14 +122,23 @@ fn replace_now(cx: &mut App) {
             untold.retain(|other| Some(other) != root.as_ref());
             continue;
         }
-        list::keep(unopened, cx);
+        let Some(reader) = reader_in(unopened, cx) else {
+            continue;
+        };
         let _ = unopened.update(cx, |_, window, cx| {
             crate::reader_diagnostics::window_close_requested(
                 window,
                 cx,
                 "saved target validation failed",
             );
-            window.remove_window();
+            // It stays if it holds text that cannot be saved or protected.
+            let saved = reader.update(cx, |reader, cx| {
+                reader.for_each_pane(cx, |reader, cx| reader.save_source_for_close(cx))
+            });
+            if saved.into_iter().all(|saved| saved) {
+                list::keep(unopened, cx);
+                window.remove_window();
+            }
         });
     }
     // The start screen says it on the vault's row or above the list.
@@ -164,33 +210,87 @@ pub(super) async fn failed_late(
     }
 }
 
-/// The user closed this window while its check was still running.
-pub(super) fn close_if_asked(window: AnyWindowHandle, cx: &mut App) {
-    let state = cx.try_global::<Unopened>();
-    if state.is_some_and(|state| state.closing.contains(&window)) {
-        let _ = window.update(cx, |_, window, _| window.remove_window());
+/// Answers close request `id`. If the folder is there now, the saved window is
+/// given up and closes. If not, it stays saved, and the only window goes on to
+/// the start screen, once startup itself has opened what it could.
+async fn answer_close(
+    (window, id): (AnyWindowHandle, usize),
+    saved: list::Recorded,
+    alone: bool,
+    base: Opts,
+    cx: &mut AsyncApp,
+) {
+    #[cfg(any(test, feature = "reader-test-support"))]
+    if let Some(hold) = cx.update(|cx| cx.try_global::<CloseCheckHold>().map(|h| h.0.clone())) {
+        let _ = hold.recv().await;
     }
+    loop {
+        let root = saved.0 .0.clone();
+        let reading =
+            (cx.background_executor()).spawn(async move { std::fs::read_dir(root).is_ok() });
+        let there = reading.await;
+        let launching = cx.update(|cx| {
+            if asked(window, cx) != Some(id) || !(there || alone) {
+                return None;
+            }
+            if there {
+                give_up(window, &saved, cx);
+                return None;
+            }
+            if cx.try_global::<Startup>().is_some_and(Startup::launching) {
+                return Some(true);
+            }
+            if cx.windows().contains(&window) {
+                add(window, cx);
+            } else if !nothing_else(cx) {
+                return None;
+            }
+            tell(vec![saved.0 .0.clone()], cx);
+            replace(cx);
+            nothing_else(cx).then_some(false)
+        });
+        match launching {
+            None => return,
+            Some(false) => return fall_back(base, cx).await,
+            Some(true) => {
+                let pause = std::time::Duration::from_millis(100);
+                cx.background_executor().timer(pause).await;
+            }
+        }
+    }
+}
+
+/// Closes the window like the user does, with the save guard, and forgets it.
+fn give_up(window: AnyWindowHandle, saved: &list::Recorded, cx: &mut App) {
+    let Some(reader) = reader_in(window, cx).map(|reader| reader.downgrade()) else {
+        return list::replace(saved, None, cx);
+    };
+    let _ = window.update(cx, |_, window, cx| {
+        if reader_open::request_reader_close(&reader, "closed while opening", window, cx) {
+            list::replace(saved, None, cx);
+            window.remove_window();
+        }
+    });
 }
 
 impl crate::Reader {
     /// The user closes a restored window that is still opening, or did not open.
-    /// If its folder is there, the saved window is given up. If not, it stays
-    /// saved, and the only window waits for the start screen, which says why; a
-    /// second close is not held back. A quit does not come here.
+    /// The only window waits for [`answer_close`]; a second close is not held
+    /// back. A quit does not come here.
     pub(crate) fn close_waits_for_startup(&self, cx: &mut App) -> bool {
         let window = self.reader_window;
         let Some(saved) = list::standing(window, cx) else {
             return false;
         };
-        let mut others = cx.windows().into_iter().filter(|other| *other != window);
-        let alone = others.all(|other| contains(other, cx));
-        let closing = &mut cx.default_global::<Unopened>().closing;
-        if closing.contains(&window) {
+        if asked(window, cx).is_some() {
             return false;
         }
-        if alone {
-            closing.push(window);
-        }
+        let mut others = cx.windows().into_iter().filter(|other| *other != window);
+        let alone = others.all(|other| contains(other, cx));
+        let state = cx.default_global::<Unopened>();
+        state.requests += 1;
+        let request = (window, state.requests);
+        state.closing.push(request);
         let base = Opts {
             session_directory: self.session_directory.clone(),
             #[cfg(any(test, feature = "reader-test-support"))]
@@ -199,30 +299,8 @@ impl crate::Reader {
             restore_workspace: true,
             ..Default::default()
         };
-        let launching = cx.try_global::<Startup>().is_some_and(Startup::launching);
-        let root = saved.0 .0.clone();
-        let reading = (cx.background_executor())
-            .spawn(async move { std::fs::read_dir(root.as_path()).is_ok() });
-        cx.spawn(async move |cx| {
-            let there = reading.await;
-            cx.update(|cx| {
-                // Unless it has opened meanwhile and stands for itself.
-                let opening = list::standing(window, cx).is_some();
-                if there && (opening || !cx.windows().contains(&window)) {
-                    list::replace(&saved, None, cx);
-                }
-                if there {
-                    close_if_asked(window, cx);
-                } else if alone && !launching {
-                    add(window, cx);
-                    tell(vec![saved.0 .0], cx);
-                }
-            });
-            if !there && alone && !launching {
-                fall_back(base, cx).await;
-            }
-        })
-        .detach();
+        cx.spawn(async move |cx| answer_close(request, saved, alone, base, cx).await)
+            .detach();
         alone
     }
 }

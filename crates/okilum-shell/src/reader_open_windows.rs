@@ -141,7 +141,8 @@ fn opened(window: gpui::AnyWindowHandle, recorded: Option<Recorded>, up: bool, c
     let standing = state.standing.iter().position(|(w, _)| *w == window);
     let saved = standing.map(|index| state.standing.remove(index).1);
     let saved = saved.filter(|_| up);
-    if saved.is_some() {
+    let up = saved.is_some();
+    if up {
         state.opened.retain(|(other, _)| *other != window);
     } else if state.opened.iter().any(|(other, _)| *other == window) {
         return;
@@ -153,6 +154,9 @@ fn opened(window: gpui::AnyWindowHandle, recorded: Option<Recorded>, up: bool, c
     }
     state.opened.push((window, recorded));
     record_soon(cx);
+    if up {
+        super::reader_startup::unopened::has_opened(window, cx);
+    }
 }
 
 /// These saved windows are about to open. Each stays in the list until its
