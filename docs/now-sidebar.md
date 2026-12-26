@@ -56,6 +56,16 @@ Vaults may still show the remembered contextual offer after opening a note
 directly. The Vault settings switch opens or closes Now without clearing its
 section state.
 
+`start.note` in `.okilum/vault.json` belongs to the older sidebar Now and is
+kept only for vaults whose sidebar state still has that `left_mode: now`.
+Opening such a vault by its root, without a requested note, puts the start note
+in the pane under the feed instead of the last note; selecting **Tree** shows
+it. A restart does the same for a vault window without a note of its own in the
+saved layout, as when the vault had several windows. Selecting **Tree** also
+replaces the saved value, and selecting **Now** does not write it again, so from
+then on, as in every other vault, `start.note` has no effect. A missing or
+invalid target is ignored. Okilum never changes the field (#4362).
+
 Now keeps the In progress, Changes and Pinned section headers visible, with
 counts and collapse controls. In a vault with a lifecycle layout summary in
 `.okilum/vault.json`, In progress groups compact context rows by the

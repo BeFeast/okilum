@@ -3678,6 +3678,64 @@ fn root_open_uses_start_note_only_in_saved_now_mode() {
     opens(&opts, "Other.md", true);
 }
 
+/// The sidebar files are the bytes older versions wrote, not a state built
+/// here: they are the only way left to reach `start.note` (#4362).
+#[test]
+fn start_note_works_only_until_tree_replaces_the_now_saved_by_an_older_version() {
+    let fixture = tempfile::tempdir().unwrap();
+    let state = fixture.path().join("state");
+    let root = fixture.path().join("vault");
+    std::fs::create_dir_all(root.join(".okilum")).unwrap();
+    let root = root.canonicalize().unwrap();
+    let descriptor = okilum_core::vault_descriptor::path(&root);
+    let declared = r#"{"start":{"note":"Feed.md"}}"#;
+    std::fs::write(&descriptor, declared).unwrap();
+    std::fs::write(root.join("Feed.md"), "# Feed").unwrap();
+    std::fs::write(root.join("Other.md"), "# Other").unwrap();
+    let sidebar_path = reader_sidebar::State::path(&state, &root);
+    std::fs::create_dir_all(sidebar_path.parent().unwrap()).unwrap();
+    let opts = Opts {
+        vault: Some(root.clone()),
+        session_directory: Some(state),
+        ..Default::default()
+    };
+    let opened = || {
+        let Event::First { document, .. } =
+            prepare_first_with_last_document(&opts, &Cancellation::default(), |_| {
+                Ok(Some("Other.md".into()))
+            })
+            .unwrap()
+        else {
+            panic!("first document expected");
+        };
+        document.unwrap().0
+    };
+
+    // Selecting Now today enables it and leaves the saved tab alone.
+    let mut current = reader_sidebar::State::default();
+    current.set_now_enabled(true);
+    current.save(&sidebar_path).unwrap();
+    assert_eq!(opened(), "Other.md");
+
+    for older in [
+        r#"{"left_mode":"now"}"#,
+        r#"{"left_mode":"now","now_enabled":true}"#,
+    ] {
+        std::fs::write(&sidebar_path, older).unwrap();
+        assert_eq!(opened(), "Feed.md", "{older}");
+        assert_eq!(opened(), "Feed.md", "opening alone keeps it: {older}");
+
+        let mut chosen = reader_sidebar::State::load(&sidebar_path);
+        chosen.select_left_mode(reader_sidebar::LeftMode::Tree);
+        chosen.save(&sidebar_path).unwrap();
+        assert_eq!(opened(), "Other.md", "{older}");
+        chosen.set_now_enabled(true);
+        chosen.save(&sidebar_path).unwrap();
+        assert_eq!(opened(), "Other.md", "{older}");
+    }
+    assert_eq!(std::fs::read_to_string(&descriptor).unwrap(), declared);
+}
+
 #[test]
 fn root_bound_last_document_hint_is_validated_and_missing_hint_falls_back() {
     let root = std::env::temp_dir().join(format!("okilum-last-hint-{}", uuid::Uuid::new_v4()));
