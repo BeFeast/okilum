@@ -276,3 +276,204 @@ fn crlf_is_found_across_chunks() {
         assert_eq!(chunks.concat().contains("\r\n"), found);
     }
 }
+
+/// Bytes of a line, and whether they are bold, italic, struck and code.
+type Piece = (Range<usize>, [bool; 4]);
+
+const PLAIN: [bool; 4] = [false; 4];
+const BOLD: [bool; 4] = [true, false, false, false];
+const ITALIC: [bool; 4] = [false, true, false, false];
+const STRUCK: [bool; 4] = [false, false, true, false];
+const CODE: [bool; 4] = [false, false, false, true];
+
+/// The leaf of `text`, one line, with these styles in this order. The colour of
+/// each style is a lightness: the first is 0, the next 0.01.
+fn styled_leaf(text: &str, styles: &[Piece]) -> Box<ProjectedLeaf> {
+    let (mut shown, _) = shown(1);
+    shown.source.text = SourceText::from(text);
+    shown.markers.clear();
+    shown.indents.clear();
+    shown.decorations = ProjectionDecorations::default();
+    shown.styles = styles
+        .iter()
+        .enumerate()
+        .map(
+            |(index, (range, [bold, italic, strikethrough, code]))| ProjectionStyle {
+                range: ProjectedByte(range.start)..ProjectedByte(range.end),
+                font_family: code.then(|| "Mono".to_owned()),
+                color: Some(gpui::hsla(0., 0., index as f32 / 100., 1.)),
+                bold: *bold,
+                italic: *italic,
+                strikethrough: *strikethrough,
+            },
+        )
+        .collect();
+    let rope = shown.source.text.rope().clone();
+    DisplayLines::new(&rope, Some(Arc::new(shown)), false, gpui::white(), &[]).leaf(0)
+}
+
+/// The leaf's paragraph built from these pieces.
+fn paragraph(text: &str, pieces: &[Piece]) -> String {
+    let mut paragraph = Paragraph::default();
+    for (range, flags) in pieces {
+        let node = InlineNode::new(text[range.clone()].to_owned());
+        let [bold, italic, strikethrough, code] = *flags;
+        let mark = TextMark {
+            bold,
+            italic,
+            strikethrough,
+            code,
+            ..Default::default()
+        };
+        paragraph.push(if *flags == PLAIN {
+            node
+        } else {
+            node.marks(vec![(0..range.len(), mark)])
+        });
+    }
+    format!("{:?}", BlockNode::Paragraph(paragraph.with_leaf_key(1)))
+}
+
+/// #4419: styles over each other drew their text once per style.
+#[test]
+fn a_line_is_drawn_once_with_all_its_styles() {
+    let text = "let name = \"tower\"; // \u{5de}\u{5d2}";
+    let end = text.len();
+    let both = |a: [bool; 4], b: [bool; 4]| ::core::array::from_fn(|at| a[at] || b[at]);
+    let code_bold = both(CODE, BOLD);
+    let code_italic = both(CODE, ITALIC);
+    let cases: [(&str, Vec<Piece>, Vec<Piece>); 9] = [
+        (
+            "apart: as they are listed",
+            vec![(0..3, BOLD), (3..8, BOLD), (11..18, ITALIC)],
+            vec![
+                (0..3, BOLD),
+                (3..8, BOLD),
+                (8..11, PLAIN),
+                (11..18, ITALIC),
+                (18..end, PLAIN),
+            ],
+        ),
+        (
+            "syntax over code",
+            vec![
+                (0..end, CODE),
+                (0..3, BOLD),
+                (4..8, PLAIN),
+                (20..end, ITALIC),
+            ],
+            vec![(0..3, code_bold), (3..20, CODE), (20..end, code_italic)],
+        ),
+        (
+            "colours only over code",
+            vec![(0..end, CODE), (0..3, PLAIN), (4..8, PLAIN)],
+            vec![(0..end, CODE)],
+        ),
+        (
+            "equal",
+            vec![(4..8, CODE), (4..8, BOLD), (4..8, STRUCK)],
+            vec![
+                (0..4, PLAIN),
+                (4..8, both(code_bold, STRUCK)),
+                (8..end, PLAIN),
+            ],
+        ),
+        (
+            "nested, the inner first",
+            vec![(4..8, BOLD), (0..18, ITALIC)],
+            vec![
+                (0..4, ITALIC),
+                (4..8, both(BOLD, ITALIC)),
+                (8..18, ITALIC),
+                (18..end, PLAIN),
+            ],
+        ),
+        (
+            "nested three deep",
+            vec![(0..end, CODE), (4..18, BOLD), (11..17, ITALIC)],
+            vec![
+                (0..4, CODE),
+                (4..11, code_bold),
+                (11..17, both(code_bold, ITALIC)),
+                (17..18, code_bold),
+                (18..end, CODE),
+            ],
+        ),
+        (
+            "half over each other",
+            vec![(0..8, BOLD), (4..11, STRUCK)],
+            vec![
+                (0..4, BOLD),
+                (4..8, both(BOLD, STRUCK)),
+                (8..11, STRUCK),
+                (11..end, PLAIN),
+            ],
+        ),
+        (
+            "half over each other, the last first",
+            vec![(4..11, STRUCK), (0..8, BOLD)],
+            vec![
+                (0..4, BOLD),
+                (4..8, both(BOLD, STRUCK)),
+                (8..11, STRUCK),
+                (11..end, PLAIN),
+            ],
+        ),
+        (
+            "apart but unsorted, as a formula",
+            vec![(11..18, BOLD), (4..8, ITALIC)],
+            vec![
+                (0..4, PLAIN),
+                (4..8, ITALIC),
+                (8..11, PLAIN),
+                (11..18, BOLD),
+                (18..end, PLAIN),
+            ],
+        ),
+    ];
+    for (name, styles, pieces) in cases {
+        let leaf = styled_leaf(text, &styles);
+        assert_eq!(
+            format!("{:?}", leaf.block),
+            paragraph(text, &pieces),
+            "{name}"
+        );
+        // The colours keep the order of the styles: a later one wins.
+        let colours: Vec<_> = leaf.markers.iter().map(|(r, c)| (r.clone(), c.l)).collect();
+        let listed: Vec<_> = styles
+            .iter()
+            .enumerate()
+            .map(|(index, (range, _))| (range.clone(), index as f32 / 100.))
+            .collect();
+        assert_eq!(colours, listed, "{name}");
+    }
+}
+
+/// Every three ranges of a short line, in every order.
+#[test]
+fn any_three_styles_draw_each_letter_once_with_its_marks() {
+    let text = "abcd";
+    let ranges: Vec<_> = (0..text.len())
+        .flat_map(|start| (start + 1..=text.len()).map(move |end| start..end))
+        .collect();
+    for a in &ranges {
+        for b in &ranges {
+            for c in &ranges {
+                let styles = [(a.clone(), CODE), (b.clone(), BOLD), (c.clone(), ITALIC)];
+                let block = format!("{:?}", styled_leaf(text, &styles).block);
+                let mut drawn = Vec::new();
+                for node in block.split("InlineNode { text: \"").skip(1) {
+                    let shown = &node[..node.find('"').unwrap()];
+                    let has = |mark: &str| node.contains(&format!("{mark}: true"));
+                    let marks = [has("code"), has("bold"), has("italic")];
+                    drawn.extend(shown.chars().map(|letter| (letter, marks)));
+                }
+                let expected: Vec<_> = text
+                    .char_indices()
+                    .map(|(at, letter)| (letter, [a, b, c].map(|range| range.contains(&at))))
+                    .collect();
+                assert_eq!(drawn, expected, "{a:?} {b:?} {c:?}");
+            }
+        }
+    }
+}

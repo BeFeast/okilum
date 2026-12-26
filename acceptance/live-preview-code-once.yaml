@@ -1,0 +1,73 @@
+# #4419: a code block opened in Live Preview drew its lines again as prose
+# behind the code. A word is on screen once, and a click types where it points.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+note: |-
+  Harbor ledger
+
+  ```rust
+  let name = "tower"; // comment
+  fn evening(boats: usize) -> usize {
+  return boats + 1234;
+  }
+  ```
+
+  Last words
+region: [290, 90, 780, 640]
+ready_text: Harbor ledger
+steps:
+  - id: live
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 3
+    text: Last words
+  - id: open-block
+    click_word: boats
+    wait: 2
+    text: Last words
+    # Right of the code the page is empty.
+    pixels: &beside
+      region: [665, 145, 350, 200]
+      expression: 'r<0.75 ? 1 : 0'
+      min: 0
+      max: 0
+  - id: type-in-a-word
+    click_word: {word: return, offset: [2, 0]}
+    type: X
+    wait: 1
+    pixels: *beside
+  - id: line-start
+    keys: [Home]
+  - id: select-line
+    keys: [End]
+    mods: [shift]
+  - id: copy
+    keys: [c]
+    mods: [ctrl]
+  - id: new-line
+    keys: [End, Return]
+  - id: paste
+    keys: [v]
+    mods: [ctrl]
+    wait: 1
+    pixels: *beside
+  - id: save
+    keys: [s]
+    mods: [ctrl]
+    wait: 1.5
+    vault_text:
+      scenario.md: |-
+        Harbor ledger
+
+        ```rust
+        let name = "tower"; // comment
+        fn evening(boats: usize) -> usize {
+        retXurn boats + 1234;
+        retXurn boats + 1234;
+        }
+        ```
+
+        Last words
