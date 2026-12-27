@@ -397,6 +397,74 @@ impl PaneReader {
         });
     }
 
+    /// Rename or move, as the tree and the move dialog do.
+    pub fn move_note(&self, visual: &mut VisualTestContext, from: &str, to: &str) {
+        self.entity.update_in(visual, |r, window, cx| {
+            let moved = r.start_move_preview(&r.vault_root.join(to), from, None, window, cx);
+            if let Err(error) = moved {
+                r.link_notice = Some(format!("{error:#}").into());
+            }
+        });
+    }
+
+    /// A file that is not a note, shown over the note of the active pane.
+    pub fn show_file(&self, visual: &mut VisualTestContext, rel: &str) {
+        self.entity
+            .update_in(visual, |r, window, cx| r.preview_file(rel, window, cx));
+    }
+
+    pub fn selected_file(&self, visual: &mut VisualTestContext) -> String {
+        self.entity
+            .read_with(visual, |r, _| r.selected_file().to_owned())
+    }
+
+    pub fn moving(&self, visual: &mut VisualTestContext) -> (bool, bool) {
+        self.entity
+            .read_with(visual, |r, _| (r.note_move_pending, r.move_applying))
+    }
+
+    /// The panes change places as soon as the files are being moved.
+    pub fn switch_during_move(&self, visual: &mut VisualTestContext) {
+        let mut switched = false;
+        self.entity.update_in(visual, |_, window, cx| {
+            cx.observe_in(&cx.entity(), window, move |r, _, window, cx| {
+                if r.move_applying && !std::mem::replace(&mut switched, true) {
+                    r.focus_other_pane(window, cx);
+                }
+            })
+            .detach();
+        });
+    }
+
+    /// The other actions that ask about unsaved editors: undo of the last
+    /// move, and a version of the active note from its history.
+    pub fn undo_move(&self, visual: &mut VisualTestContext) -> anyhow::Result<()> {
+        self.entity.update_in(visual, |r, window, cx| {
+            let state = r.session_directory.clone().unwrap();
+            let moves = okilum_core::link_rewrite::Operation::list(&state, &r.vault_root)?;
+            r.revert_link_move(&moves.operations[0], &state, window, cx)
+        })
+    }
+
+    pub fn restore(&self, visual: &mut VisualTestContext, bytes: bool) -> anyhow::Result<()> {
+        self.entity.update_in(visual, |r, window, cx| {
+            let now = std::fs::read_to_string(r.vault_root.join(&r.pane.current_rel))?;
+            if bytes {
+                return r.restore_source_bytes(now.as_bytes(), b"old", window, cx);
+            }
+            r.restore_source_version(&now, "old", window, cx)
+        })
+    }
+
+    pub fn type_text(&self, visual: &mut VisualTestContext, typed: &str) {
+        self.entity.update_in(visual, |r, window, cx| {
+            let input = r.pane.editing.as_ref().expect("an editor").input().clone();
+            input.update(cx, |input, cx| {
+                input.replace_text_in_range(Some(0..0), typed, window, cx)
+            });
+        });
+    }
+
     /// The listing of the vault's folder is answered: refused, or in order.
     pub fn list_folder(&self, visual: &mut VisualTestContext, refused: bool) {
         self.entity

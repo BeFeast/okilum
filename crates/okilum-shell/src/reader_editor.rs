@@ -24,6 +24,7 @@ pub use link_complete::fixture as link_complete_fixture;
 mod lists;
 mod live_preview;
 pub(crate) mod math_preview;
+mod move_editors;
 /// Entry points for the note open mode integration harness (#3981, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod note_open_mode_fixture;
@@ -80,6 +81,7 @@ use okilum_shell_editor::projection::{
 };
 use okilum_shell_platform::reader_editor_latency as latency;
 use okilum_shell_text::block_context::{self, BlockNote};
+use okilum_shell_text::reader_tasks::{caret_task_toggle, task_toggle};
 pub(crate) use writing_modes::{toggle_focus_mode, toggle_typewriter_mode};
 
 /// The editor «Open block in …» names (#1993).
@@ -523,6 +525,12 @@ impl Editing {
             || self.input.read(cx).source_stamp() != self.draft_stamp
             || self.conflict_detected
             || self.protecting
+    }
+
+    /// A table cell holds text that is not in the note; its grid says so.
+    fn table_pending(&self, cx: &mut App) -> bool {
+        self.table_grid
+            .update(cx, |grid, cx| grid.retain_pending_cells(cx))
     }
 
     /// The file this editor owns through its FileEditor (#773 ownership).
@@ -2537,11 +2545,8 @@ impl Reader {
     }
 
     fn save_source_outcome(&mut self, cx: &mut Context<Self>) -> (bool, bool) {
-        if self.pane.editing.as_ref().is_some_and(|editing| {
-            editing
-                .table_grid
-                .update(cx, |grid, cx| grid.retain_pending_cells(cx))
-        }) {
+        let editing = self.pane.editing.as_ref();
+        if editing.is_some_and(|editing| editing.table_pending(cx)) {
             return (false, false);
         }
         if self.move_applying {
@@ -2573,7 +2578,7 @@ impl Reader {
         // This save checks the disk itself, so a deferred refresh is moot.
         editing.refresh_deferred = false;
         editing.autosaving = None;
-        let asked = std::mem::take(&mut editing.explicit_save) != Default::default();
+        let asked = std::mem::take(&mut editing.explicit_save).wants_copy();
         // Lifecycle commands may run before SourceMutation subscribers. Capture
         // the canonical native revision directly, even in that same UI turn.
         let snapshot = editing.input.read(cx).source_snapshot();
@@ -4310,41 +4315,6 @@ fn direction_exempt_lines(source: &str) -> Vec<std::ops::Range<usize>> {
     lines
 }
 
-/// The task toggle for the line holding `caret`: a bullet or ordered task,
-/// possibly indented or quoted (#1051). The same edit as a click on its box.
-fn caret_task_toggle(source: &str, caret: usize) -> Option<(std::ops::Range<usize>, &'static str)> {
-    let caret = caret.min(source.len());
-    let start = source.get(..caret)?.rfind('\n').map_or(0, |at| at + 1);
-    let end = source[start..]
-        .find('\n')
-        .map_or(source.len(), |at| start + at);
-    let line = &source[start..end];
-    let mut at = 0;
-    let bytes = line.as_bytes();
-    // Indentation and quote markers.
-    while at < bytes.len() && matches!(bytes[at], b' ' | b'\t' | b'>') {
-        at += 1;
-    }
-    let marker = at;
-    let digits = bytes[at..]
-        .iter()
-        .take_while(|b| b.is_ascii_digit())
-        .count();
-    at += match bytes.get(at) {
-        Some(b'-' | b'+' | b'*') => 1,
-        Some(b'0'..=b'9') if matches!(bytes.get(at + digits), Some(b'.' | b')')) => digits + 1,
-        _ => return None,
-    };
-    let gap = bytes[at..]
-        .iter()
-        .take_while(|b| matches!(b, b' ' | b'\t'))
-        .count();
-    if gap == 0 || bytes.get(at + gap) != Some(&b'[') {
-        return None;
-    }
-    task_toggle(source, start + marker..start + at + gap + 3)
-}
-
 impl Reader {
     /// «Toggle task» (⌘L / Ctrl+L): flips the checkbox of the caret's task
     /// line, one source edit and one undo step, like a click on the box.
@@ -4366,182 +4336,12 @@ impl Reader {
     }
 }
 
-/// The edit that toggles the task checkbox whose marker (`- [ ]`) is at
-/// `marker`: the byte between the brackets becomes `x` or a space.
-fn task_toggle(
-    source: &str,
-    marker: std::ops::Range<usize>,
-) -> Option<(std::ops::Range<usize>, &'static str)> {
-    let text = source.get(marker.clone())?;
-    let open = text.find('[')?;
-    let at = marker.start + open + 1;
-    if source.as_bytes().get(at + 1) != Some(&b']') {
-        return None;
-    }
-    match source.as_bytes()[at] {
-        b' ' => Some((at..at + 1, "x")),
-        b'x' | b'X' => Some((at..at + 1, " ")),
-        _ => None,
-    }
-}
-
-fn same_move_root(a: &Path, b: &Path) -> bool {
-    a == b
-        || a.canonicalize()
-            .ok()
-            .zip(b.canonicalize().ok())
-            .is_some_and(|(a, b)| a == b)
-}
 impl Reader {
-    pub(super) fn revert_link_move(
-        &mut self,
-        path: &Path,
-        state: &Path,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.read_only, "This vault is read-only.");
-        let operation = okilum_core::link_rewrite::Operation::load(path)?;
-        anyhow::ensure!(
-            same_move_root(&operation.root, &self.vault_root),
-            "Recovery belongs to a different folder"
-        );
-        let paths: Vec<_> = operation
-            .files
-            .keys()
-            .flat_map(|p| {
-                [
-                    p.clone(),
-                    okilum_core::link_rewrite::moved_path(p, &operation.from, &operation.to),
-                ]
-            })
-            .chain([operation.from.clone(), operation.to.clone()])
-            .collect();
-        self.check_move_editors(&paths, cx)?;
-        let self_affected = paths.iter().any(|p| {
-            self.pane.current_rel == *p || self.pane.current_rel.starts_with(&format!("{p}/"))
-        });
-        let self_editing = if self_affected {
-            self.pane.editing.take().is_some()
-        } else {
-            false
-        };
-        let readers = cx.default_global::<Editors>().0.clone();
-        let mut parked = vec![];
-        for (reader, owner) in readers {
-            if reader.entity_id() == cx.entity_id() {
-                continue;
-            }
-            if let Ok(Some(was_editing)) = reader.update(cx, |r, _| {
-                if same_move_root(&r.vault_root, &operation.root)
-                    && paths.iter().any(|p| {
-                        r.pane.current_rel == *p || r.pane.current_rel.starts_with(&format!("{p}/"))
-                    })
-                {
-                    Some(r.pane.editing.take().is_some())
-                } else {
-                    None
-                }
-            }) {
-                parked.push((reader, owner, was_editing));
-            }
-        }
-        let result = okilum_core::link_rewrite::Operation::revert(path, state);
-        for (reader, owner, was_editing) in parked {
-            let _ = owner.update(cx, |_, window, cx| {
-                reader.update(cx, |r, cx| {
-                    if result.is_ok() {
-                        r.pane.current_rel = okilum_core::link_rewrite::moved_path(
-                            &r.pane.current_rel,
-                            &operation.to,
-                            &operation.from,
-                        );
-                        for p in &mut r.pane.navigation.history {
-                            *p = okilum_core::link_rewrite::moved_path(
-                                p,
-                                &operation.to,
-                                &operation.from,
-                            );
-                        }
-                    }
-                    let rel = r.pane.current_rel.clone();
-                    r.prepare_document(&rel, None, None, window, cx);
-                    if was_editing {
-                        r.toggle_source(window, cx);
-                    }
-                    cx.notify();
-                })
-            });
-        }
-        if self_affected {
-            if result.is_ok() {
-                self.pane.current_rel = okilum_core::link_rewrite::moved_path(
-                    &self.pane.current_rel,
-                    &operation.to,
-                    &operation.from,
-                );
-                for p in &mut self.pane.navigation.history {
-                    *p = okilum_core::link_rewrite::moved_path(p, &operation.to, &operation.from);
-                }
-            }
-            let rel = self.pane.current_rel.clone();
-            self.prepare_document(&rel, None, None, window, cx);
-            if self_editing {
-                self.toggle_source(window, cx);
-            }
-        }
-        if result.is_ok() && same_move_root(&self.vault_root, &operation.root) {
-            if let Some(opened) = self.inbox_opened.as_mut() {
-                opened.undo_move(&operation.root, &operation.from, &operation.to);
-            }
-            self.tree.note_moved(&operation.to, &operation.from);
-            self.remap_move_sidebar(&operation.to, &operation.from, cx);
-            // Pinned/recent paths also belong to readers displaying unrelated notes.
-            for (reader, _) in cx.default_global::<Editors>().0.clone() {
-                if reader.entity_id() != cx.entity_id() {
-                    let _ = reader.update(cx, |r, cx| {
-                        if same_move_root(&r.vault_root, &operation.root) {
-                            r.tree.note_moved(&operation.to, &operation.from);
-                            r.remap_move_sidebar(&operation.to, &operation.from, cx);
-                            cx.notify();
-                        }
-                    });
-                }
-            }
-            let mut changes = okilum_core::Changes {
-                changed: operation.files.keys().cloned().collect(),
-                removed: std::collections::BTreeSet::from([operation.to.clone()]),
-                ..Default::default()
-            };
-            if operation.directory.is_some() {
-                changes
-                    .directories
-                    .extend([operation.from.clone(), operation.to.clone()]);
-            }
-            changes.changed.insert(operation.from);
-            self.queue_vault_mutation(changes, cx);
-        }
-        result
-    }
     pub(super) fn sync_move_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(e) = self.pane.editing.as_mut() {
             e.sync_input_to_store(window, cx);
         }
         self.resume_live_preview(cx);
-    }
-    pub(super) fn source_has_other_editor(&self, cx: &mut Context<Self>) -> bool {
-        let readers = cx.default_global::<Editors>().0.clone();
-        readers
-            .into_iter()
-            .filter(|(r, _)| r.entity_id() != cx.entity_id())
-            .any(|(r, _)| {
-                r.upgrade().is_some_and(|r| {
-                    let r = r.read(cx);
-                    same_move_root(&r.vault_root, &self.vault_root)
-                        && r.pane.current_rel == self.pane.current_rel
-                        && r.pane.editing.is_some()
-                })
-            })
     }
     /// Reuse exact status facts while only selection/presentation changes.
     /// This cache paints the dot and Save affordance; action guards deliberately
@@ -4599,219 +4399,6 @@ impl Reader {
     pub(super) fn source_is_dirty(&self, cx: &App) -> bool {
         self.pane.editing.as_ref().is_some_and(|e| e.is_dirty(cx))
     }
-    pub(super) fn check_move_editors(
-        &self,
-        paths: &[String],
-        cx: &mut Context<Self>,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !self.move_applying,
-            "A move is already being applied in this window"
-        );
-        anyhow::ensure!(
-            !paths.iter().any(|p| self.pane.current_rel == *p
-                || self.pane.current_rel.starts_with(&format!("{p}/")))
-                || !self.source_is_dirty(cx),
-            "Save or discard this note's unsaved edits before moving"
-        );
-        let readers = cx.default_global::<Editors>().0.clone();
-        for (reader, _) in readers {
-            if reader.entity_id() == cx.entity_id() {
-                continue;
-            }
-            if let Some(reader) = reader.upgrade() {
-                let reader = reader.read(cx);
-                anyhow::ensure!(
-                    !same_move_root(&reader.vault_root, &self.vault_root)
-                        || !paths.iter().any(|p| reader.pane.current_rel == *p
-                            || reader.pane.current_rel.starts_with(&format!("{p}/")))
-                        || (!reader.source_is_dirty(cx) && !reader.move_applying),
-                    "{} has unsaved edits in another window; save or discard them first",
-                    reader.pane.current_rel
-                );
-            }
-        }
-        Ok(())
-    }
-    pub(super) fn finish_move_editor(&mut self, cx: &mut Context<Self>) {
-        self.move_applying = false;
-        if let Some(editing) = &self.pane.editing {
-            editing
-                .input
-                .update(cx, |input, cx| input.set_disabled(false, cx));
-        }
-        self.resume_live_preview(cx);
-        self.resume_saving_in_every_pane(cx);
-    }
-
-    pub(super) fn apply_link_move(
-        &mut self,
-        preview: &okilum_core::link_rewrite::Preview,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> anyhow::Result<Task<anyhow::Result<okilum_core::link_rewrite::Applied>>> {
-        let paths = preview.editor_paths();
-        self.check_move_editors(&paths, cx)?;
-        let state = self
-            .session_directory
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("No recovery storage"))?;
-        let readers = cx.default_global::<Editors>().0.clone();
-        let mut parked = vec![];
-        for (reader, window) in readers {
-            if reader.entity_id() == cx.entity_id() {
-                continue;
-            }
-            if let Ok(Some((path, editing))) = reader.update(cx, |r, cx| {
-                if same_move_root(&r.vault_root, &self.vault_root)
-                    && (paths.contains(&r.pane.current_rel)
-                        || okilum_core::link_rewrite::moved_path(
-                            r.selected_file(),
-                            &preview.from,
-                            &preview.to,
-                        ) != r.selected_file())
-                {
-                    r.move_applying = true;
-                    r.pane.navigation.preparation_generation =
-                        r.pane.navigation.preparation_generation.wrapping_add(1);
-                    cx.notify();
-                    Some((r.pane.current_rel.clone(), r.pane.editing.take()))
-                } else {
-                    None
-                }
-            }) {
-                parked.push((reader, window, path, editing));
-            }
-        }
-        let root = self.vault_root.clone();
-        let preview = preview.clone();
-        let park_own = paths.contains(&self.pane.current_rel);
-        let editing = if park_own {
-            self.pane.editing.take()
-        } else {
-            None
-        };
-        let (own_store, own_ui) = match editing {
-            Some(editing) => {
-                let (store, ui) = editing.park(cx);
-                (Some(store), Some(ui))
-            }
-            None => (None, None),
-        };
-        let mut stores = vec![(self.pane.current_rel.clone(), own_store)];
-        let parked: Vec<_> = parked
-            .into_iter()
-            .map(|(reader, window, path, editing)| {
-                let ui = editing.map(|editing| {
-                    let (store, ui) = editing.park(cx);
-                    stores.push((path.clone(), Some(store)));
-                    ui
-                });
-                if ui.is_none() {
-                    stores.push((path.clone(), None));
-                }
-                (reader, window, path, ui)
-            })
-            .collect();
-        self.move_applying = true;
-        self.pane.navigation.preparation_generation =
-            self.pane.navigation.preparation_generation.wrapping_add(1);
-        let worker_preview = preview.clone();
-        let worker = cx.background_executor().spawn(async move {
-            let result = (|| -> anyhow::Result<_> {
-                let mut open = std::collections::BTreeMap::new();
-                for (path, store) in &mut stores {
-                    if let Some(store) = store {
-                        anyhow::ensure!(open.insert(path.clone(), store).is_none(), "{path} is open in multiple source editors; close duplicate editors before moving");
-                    }
-                }
-                open.values_mut().try_for_each(|store| store.refresh_from_disk().map(|_| ()))?;
-                worker_preview.apply(&root, &state, &mut open)
-            })();
-            (result, stores)
-        });
-        Ok(cx.spawn_in(window, async move |this, cx| {
-            let (result, stores) = worker.await;
-            let mut stores = stores.into_iter();
-            let own_editing = own_ui
-                .zip(stores.next().and_then(|(_, s)| s))
-                .map(|(ui, store)| ui(store));
-            let moved = result.as_ref().is_ok_and(|a| a.moved);
-            let _ = this.update_in_own_window(cx, |this, _, cx| {
-                // Keep the initiating window frozen until complete_move has
-                // replaced the old source path and synchronized its input.
-                if park_own {
-                    this.pane.editing = own_editing;
-                }
-                cx.notify();
-            });
-            for ((reader, window, path, ui), (_, store)) in parked.into_iter().zip(stores) {
-                let editing = ui.zip(store).map(|(ui, store)| ui(store));
-                let _ = window.update(cx, |_, window, cx| {
-                    reader.update(cx, |r, cx| {
-                        r.move_applying = false;
-                        let was_editing = editing.is_some();
-                        if let Some(editing) = &editing {
-                            editing
-                                .input
-                                .update(cx, |input, cx| input.set_disabled(false, cx));
-                        }
-                        r.pane.editing = editing;
-                        if moved {
-                            r.tree.note_moved(&preview.from, &preview.to);
-                            r.remap_move_sidebar(&preview.from, &preview.to, cx);
-                        }
-                        let next_path = okilum_core::link_rewrite::moved_path(
-                            &path,
-                            &preview.from,
-                            &preview.to,
-                        );
-                        if moved && next_path != path {
-                            r.pane.editing = None;
-                            r.pane.current_rel = next_path;
-                            for p in &mut r.pane.navigation.history {
-                                *p = okilum_core::link_rewrite::moved_path(
-                                    p,
-                                    &preview.from,
-                                    &preview.to,
-                                );
-                            }
-                        }
-                        if let Some(file) = &r.pane.file_preview {
-                            let next = okilum_core::link_rewrite::moved_path(
-                                &file.rel,
-                                &preview.from,
-                                &preview.to,
-                            );
-                            if moved && next != file.rel {
-                                r.preview_file(&next, window, cx);
-                            }
-                        } else if let Some(e) = r.pane.editing.as_mut() {
-                            e.sync_input_to_store(window, cx);
-                        } else {
-                            let rel = r.pane.current_rel.clone();
-                            r.prepare_document(&rel, None, None, window, cx);
-                            if moved
-                                && okilum_core::link_rewrite::moved_path(
-                                    &path,
-                                    &preview.from,
-                                    &preview.to,
-                                ) != path
-                                && was_editing
-                                && result.as_ref().is_ok_and(|a| a.warning.is_none())
-                            {
-                                r.toggle_source(window, cx);
-                            }
-                        }
-                        r.resume_live_preview(cx);
-                        r.resume_saving_in_every_pane(cx);
-                        cx.notify();
-                    })
-                });
-            }
-            result
-        }))
-    }
 }
 
 impl Reader {
@@ -4826,7 +4413,8 @@ impl Reader {
             !self.source_is_dirty(cx),
             "Save or discard unsaved edits before restoring a version"
         );
-        self.check_move_editors(std::slice::from_ref(&self.pane.current_rel), cx)?;
+        let rel = self.pane.current_rel.clone();
+        self.check_move_editors(std::slice::from_ref(&rel), cx)?;
         let state = self
             .session_directory
             .as_ref()
@@ -4904,50 +4492,6 @@ mod tests {
             super::direction_exempt_lines("```\nx\n`````\ny"),
             vec![std::ops::Range { start: 0, end: 3 }],
             "longer close fence"
-        );
-    }
-
-    #[test]
-    fn task_toggle_flips_only_the_box_byte() {
-        let source = "- [ ] open\n* [x] done\n+\t[X] tab\n- [y] odd\n";
-        assert_eq!(super::task_toggle(source, 0..5), Some((3..4, "x")));
-        assert_eq!(super::task_toggle(source, 11..16), Some((14..15, " ")));
-        assert_eq!(super::task_toggle(source, 22..27), Some((25..26, " ")));
-        assert_eq!(super::task_toggle(source, 32..37), None, "not a task box");
-        assert_eq!(super::task_toggle(source, 0..99), None, "stale range");
-    }
-
-    #[test]
-    fn caret_task_toggle_finds_the_box_on_the_caret_line() {
-        let source = "# Plan\n- [ ] one\n  1. [x] two\n> 3) [ ] quoted\nplain line\n- [ ]tight\n";
-        let at = |needle: &str| source.find(needle).unwrap();
-        // Anywhere on the line, including inside the task text.
-        assert_eq!(
-            super::caret_task_toggle(source, at("one") + 2),
-            Some((10..11, "x"))
-        );
-        assert_eq!(
-            super::caret_task_toggle(source, at("- [ ] one")),
-            Some((10..11, "x"))
-        );
-        // Ordered and indented, and inside a quote.
-        let two = at("[x] two") + 1;
-        assert_eq!(
-            super::caret_task_toggle(source, at("two")),
-            Some((two..two + 1, " "))
-        );
-        let quoted = at("[ ] quoted") + 1;
-        assert_eq!(
-            super::caret_task_toggle(source, at("quoted")),
-            Some((quoted..quoted + 1, "x"))
-        );
-        // Positive controls: not a task line.
-        assert_eq!(super::caret_task_toggle(source, at("plain")), None);
-        assert_eq!(super::caret_task_toggle(source, at("# Plan")), None);
-        assert_eq!(
-            super::caret_task_toggle(source, source.len()),
-            None,
-            "end of text"
         );
     }
 

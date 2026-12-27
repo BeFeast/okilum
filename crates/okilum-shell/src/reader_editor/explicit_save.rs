@@ -18,6 +18,15 @@ pub(super) enum ExplicitSave {
     Next,
     /// Asked for inside an input method composition; starts after it.
     Composing,
+    /// Not asked for: a move of the note waits for the save on the worker.
+    Move,
+}
+
+impl ExplicitSave {
+    /// A Save that meets a conflict keeps both versions; a move is refused.
+    pub(super) fn wants_copy(self) -> bool {
+        !matches!(self, Self::None | Self::Move)
+    }
 }
 
 /// How often a waiting Save looks whether the composition has ended. An input
@@ -89,9 +98,8 @@ impl Reader {
             self.save_source_explicit(cx);
             return;
         }
-        let grid = editing.table_grid.clone();
         // The grid shows why its cell text cannot be saved.
-        if grid.update(cx, |grid, cx| grid.retain_pending_cells(cx)) {
+        if editing.table_pending(cx) {
             return;
         }
         // A refused owner returns to Read with its notice.
@@ -139,7 +147,7 @@ impl Reader {
         let Some(editing) = self.pane.editing.as_mut() else {
             return;
         };
-        if conflict && editing.explicit_save != ExplicitSave::None {
+        if conflict && editing.explicit_save.wants_copy() {
             // The copy now, also inside a composition: it is not the note, and
             // Reload may come next. The note itself is not tried again here,
             // and a Save still in its short delay keeps its turn.
@@ -160,7 +168,7 @@ impl Reader {
                 editing.explicit_save = ExplicitSave::Composing;
                 return;
             }
-            ExplicitSave::Writing => {}
+            ExplicitSave::Writing | ExplicitSave::Move => {}
             ExplicitSave::Next => self.save_explicit(cx),
         }
         let waiting = self
@@ -298,7 +306,7 @@ impl Reader {
                     let notice = match editing.explicit_save {
                         ExplicitSave::Writing | ExplicitSave::Next => SLOW_SAVE_NOTICE,
                         ExplicitSave::Composing if pause == COMPOSITION_PAUSE => COMPOSITION_NOTICE,
-                        ExplicitSave::Composing | ExplicitSave::None => return,
+                        _ => return,
                     };
                     // A conflict or an error already says that it is not saved.
                     let told = editing.conflict_detected || editing.save_failed;

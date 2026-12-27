@@ -73,7 +73,8 @@ impl Reader {
             !self.source_is_dirty(cx),
             "Save or discard unsaved edits before restoring a version"
         );
-        self.check_move_editors(std::slice::from_ref(&self.pane.current_rel), cx)?;
+        let rel = self.pane.current_rel.clone();
+        self.check_move_editors(std::slice::from_ref(&rel), cx)?;
         if self.pane.editing.is_some() {
             anyhow::ensure!(
                 self.leave_source(cx),
@@ -95,7 +96,6 @@ impl Reader {
             "The note changed after preview; open History again"
         );
         self.queue_saved_source(cx);
-        let rel = self.pane.current_rel.clone();
         self.prepare_document(&rel, None, None, window, cx);
         Ok(())
     }
