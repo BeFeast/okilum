@@ -34,7 +34,8 @@ pub fn application() -> gpui::Application {
 }
 
 /// The platform's shaper as the cache sees it: on Windows with the
-/// right-to-left repair applied, on Linux with color-emoji resolution.
+/// right-to-left repair applied, on Linux with color-emoji resolution
+/// and the numbers that cosmic-text leaves out before right-to-left text.
 pub fn shaper(platform: Arc<dyn PlatformTextSystem>) -> Arc<dyn PlatformTextSystem> {
     #[cfg(windows)]
     let platform: Arc<dyn PlatformTextSystem> =

@@ -154,7 +154,9 @@ pub(super) fn real_text_context() -> TestAppContext {
     TestAppContext::build_with_text_system(
         TestDispatcher::new(0),
         None,
-        gpui_platform::current_platform(true).text_system(),
+        okilum_shell_platform::platform::text_platform::shaper(
+            gpui_platform::current_platform(true).text_system(),
+        ),
     )
 }
 

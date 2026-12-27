@@ -15,6 +15,8 @@ static NATIVE_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod brand {
     pub const SANS_FONT: &str = "Noto Sans";
 }
+#[path = "../../okilum-shell-platform/src/platform/linux_bidi.rs"]
+mod linux_bidi;
 #[path = "../../okilum-shell-platform/src/platform/linux_emoji.rs"]
 mod linux_emoji;
 #[path = "../../okilum-shell-platform/src/platform/text_diagnostics.rs"]
