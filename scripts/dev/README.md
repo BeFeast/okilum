@@ -107,12 +107,21 @@ What it does:
    before it opens an Okilum that it closed.
    The old bundle's Sync helper
    (`okilum-sync-supervisor`, a launchd agent that outlives the app) gets
-   SIGTERM after the replacement, never SIGKILL, and `launchctl kickstart`
-   starts it from the new bundle; a failed kickstart is logged as a warning
-   with its exit code. A running New draft shortcut helper
-   (`okilum-draft-shortcut`) is not restarted: it keeps the shortcut and opens
-   the app at the same path, but runs its old code until the next login or until
-   the shortcut is turned off and on in Settings.
+   SIGTERM, never SIGKILL, and `launchctl kickstart` starts it from the new
+   bundle; a failed kickstart is logged as a warning with its exit code. This
+   is the last step, after the startup gate (7) confirmed or deferred the
+   launch: a failed check restores the previous bundle, whose helper was then
+   never touched. Nothing in this step fails the Sprint. Sprint finds that helper by the kernel's path of its
+   program (`proc_pidpath`), because `ps` shows a launchd agent only as
+   `Contents/MacOS/okilum-sync-supervisor`. A helper that still runs from the
+   kept `previous-Okilum.app` counts too; one of another installed copy does not.
+   Sprint notes the helper before it asks Okilum to quit and again before the
+   swap, because a prepared Sparkle update can replace the bundle in between.
+   The log then names the helper that runs from the new bundle, or says
+   `unknown` when the process could not be identified. A running New draft
+   shortcut helper (`okilum-draft-shortcut`) is not restarted: it keeps the
+   shortcut and opens the app at the same path, but runs its old code until the
+   next login or until the shortcut is turned off and on in Settings.
 5. **One registered app:** the staged and previous bundles live in
    `staging.noindex`, which Spotlight does not index, and are unregistered from
    LaunchServices. Any other registered `com.befeast.okilum` bundle (copies left

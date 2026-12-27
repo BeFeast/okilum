@@ -49,6 +49,7 @@ cat > "$reporter" <<'SPRINT_REPORTER'
 #!/usr/bin/env python3
 """Bounded Sprint diagnostics; no clipboard API, no credentials, no retries."""
 import argparse
+import contextlib
 import ctypes
 from decimal import Decimal, InvalidOperation
 import errno
@@ -60,6 +61,7 @@ import plistlib
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -375,6 +377,312 @@ def atomic_swap(first, second):
         raise OSError(err, os.strerror(err), first, None, second)
 
 
+class KernelProcesses:
+    """Processes as the kernel reports them: libproc on macOS, /proc on Linux (tests).
+    `ps` cannot name a launchd agent's program: launchd starts a BundleProgram
+    with its bundle-relative path as argv[0], and macOS ps prints that (#4340)."""
+    PROC_UID_ONLY, PROC_PIDTBSDINFO, ZOMBIE = 4, 3, 5
+    BSD_INFO = struct.Struct('=12I16s32s5Ii2Q')  # struct proc_bsdinfo, <sys/proc_info.h>
+
+    def __init__(self):
+        self.libproc = None
+        if sys.platform == 'darwin':
+            self.libproc = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True)
+            self.libproc.proc_listpids.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
+            self.libproc.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+                                                  ctypes.c_void_p, ctypes.c_int]
+            self.libproc.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        elif not sys.platform.startswith('linux'):
+            raise OSError(errno.ENOSYS, 'no kernel process paths on this platform')
+
+    def call(self, function, *arguments):
+        ctypes.set_errno(0)
+        result = function(*arguments)
+        if result <= 0:
+            code = ctypes.get_errno() or errno.EIO
+            raise OSError(code, os.strerror(code))  # ESRCH and ENOENT get their own exception types
+        return result
+
+    def pids(self, uid):
+        """Every process of this user."""
+        if not self.libproc:
+            found = []
+            for name in filter(str.isdigit, os.listdir('/proc')):
+                try:
+                    if os.stat(f'/proc/{name}').st_uid == uid:
+                        found.append(int(name))
+                except (FileNotFoundError, ProcessLookupError):
+                    pass
+            return found
+        buffer = (ctypes.c_int * 65536)()
+        size = self.call(self.libproc.proc_listpids, self.PROC_UID_ONLY, uid, buffer, ctypes.sizeof(buffer))
+        if size >= ctypes.sizeof(buffer):
+            raise OSError(errno.EOVERFLOW, 'process list incomplete')
+        return [pid for pid in buffer[:size // ctypes.sizeof(ctypes.c_int)] if pid > 1]
+
+    def process(self, pid):
+        """(uid, start time, name) of a live process; None when it is gone or a zombie."""
+        try:
+            if not self.libproc:
+                uid = os.stat(f'/proc/{pid}').st_uid
+                name, fields = Path(f'/proc/{pid}/stat').read_text().split('(', 1)[1].rsplit(')', 1)
+                fields = fields.split()
+                return None if fields[0] in 'ZX' else (uid, fields[19], name)
+            buffer = ctypes.create_string_buffer(self.BSD_INFO.size)
+            size = self.call(self.libproc.proc_pidinfo, pid, self.PROC_PIDTBSDINFO, 0, buffer, len(buffer))
+        except (FileNotFoundError, ProcessLookupError):
+            return None
+        if size != self.BSD_INFO.size:
+            raise OSError(errno.EIO, 'process information incomplete')
+        info = self.BSD_INFO.unpack(buffer.raw)
+        if info[1] == self.ZOMBIE or info[3] != pid:
+            return None
+        name = (info[13].split(b'\0', 1)[0] or info[12].split(b'\0', 1)[0]).decode(errors='replace')
+        return info[5], f'{info[20]}.{info[21]:06d}', name
+
+    def path(self, pid):
+        """Where the program file is now: it follows renames. FileNotFoundError once it was deleted."""
+        if not self.libproc:
+            path = os.readlink(f'/proc/{pid}/exe')
+            if path.endswith(' (deleted)'):
+                raise FileNotFoundError(errno.ENOENT, 'program file deleted')
+            return path
+        buffer = ctypes.create_string_buffer(4096)
+        self.call(self.libproc.proc_pidpath, pid, buffer, len(buffer))
+        path = os.fsdecode(buffer.value)
+        # macOS can go on naming the last path of a deleted file.
+        try:
+            os.lstat(path)
+        except NotADirectoryError as error:
+            raise FileNotFoundError(errno.ENOENT, 'program file deleted') from error
+        except PermissionError:
+            pass
+        return path
+
+
+def same_program(path, executable):
+    """Same file name in the same folder, whatever the spelling (/var, letter case)."""
+    if path == os.path.realpath(executable):
+        return True
+    try:
+        return (os.path.basename(path) == os.path.basename(executable)
+                and os.path.samefile(os.path.dirname(path), os.path.dirname(executable)))
+    except OSError:
+        return False
+
+
+class SyncHelpers:
+    """The Sync helpers started from `executables`: the installed bundle and the
+    copies this Sprint keeps of it. A process belongs here only by the kernel's
+    path and its owner. A name alone makes the answer unknown, never a match."""
+
+    def __init__(self, kernel, uid, executables):
+        self.kernel, self.uid, self.executables = kernel, uid, executables
+        self.name = os.path.basename(executables[0])
+
+    def named_like_helper(self, name):
+        # The kernel may cut a name: 15 characters on Linux, 16 in pbi_comm.
+        return name == self.name or (len(name) >= 15 and self.name.startswith(name))
+
+    def inspect(self, pid):
+        """None when it is gone or not ours, else (start, path, problem, name)."""
+        before = self.kernel.process(pid)
+        if before is None or before[0] != self.uid:
+            return None
+        path = problem = None
+        try:
+            path = self.kernel.path(pid)
+        except ProcessLookupError:
+            return None
+        except FileNotFoundError:
+            # On Linux also a process that ended just now: the check below decides.
+            problem = 'deleted'
+        except OSError as error:
+            problem = str(error)
+        after = self.kernel.process(pid)
+        if after is None or after[:2] != before[:2]:
+            return None
+        return before[1], path, problem, after[2]
+
+    def find(self, known=()):
+        """`helper PID START PATH`, or `unknown REASON [PID START]`. `known`: helpers of an
+        earlier find(). The same process still counts after its file was moved or deleted."""
+        known = {(pid, start): path for kind, pid, start, path in
+                 (entry for entry in known if entry[0] == 'helper')}
+        found = []
+        for pid in sorted(set(self.kernel.pids(self.uid))):
+            try:
+                seen = self.inspect(pid)
+            except OSError as error:
+                found.append(('unknown', f'process {pid} could not be read: {error}'))
+                continue
+            if seen is None:
+                continue
+            start, path, problem, name = seen
+            before = known.get((str(pid), start))
+            if before and self.named_like_helper(name) and (path or problem == 'deleted'):
+                found.append(('helper', str(pid), start, path or before))
+            elif path is None:
+                if self.named_like_helper(name):
+                    found.append(('unknown', f'pid {pid} has the name of the helper, its program path is {problem}',
+                                  str(pid), start))
+            elif any(same_program(path, executable) for executable in self.executables):
+                found.append(('helper', str(pid), start, path))
+        return found
+
+    def state(self, pid, start):
+        """A process from an earlier find(): gone, running, or why it is left alone."""
+        try:
+            seen = self.inspect(pid)
+        except OSError as error:
+            return f'it could not be read: {error}'
+        if seen is None or seen[0] != start:
+            return 'gone'
+        _, path, problem, name = seen
+        if path is None:
+            # Same process as before. The Sprint deletes the older kept bundle at the swap.
+            if problem == 'deleted' and self.named_like_helper(name):
+                return 'running'
+            return f'its program path is {problem}'
+        if any(same_program(path, executable) for executable in self.executables):
+            return 'running'
+        return f'it now runs {path}'
+
+    def stop(self, captured, wait):
+        """SIGTERM exactly the captured processes, never SIGKILL. True once all are gone."""
+        left = False
+        signalled = []
+        for pid, start in captured:
+            state = self.state(pid, start)
+            if state == 'running':
+                print(f'Sync helper (pid {pid}) still runs the replaced binary; '
+                      'SIGTERM so launchd restarts it from the new bundle.', flush=True)
+                # Checked again right before the signal: a reused pid is never signalled.
+                state = self.state(pid, start)
+            if state == 'running':
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    continue
+                except OSError as error:
+                    state = f'SIGTERM failed: {error}'
+                else:
+                    signalled.append((pid, start))
+                    continue
+            if state != 'gone':
+                left = True
+                print(f'WARNING: Sync helper (pid {pid}): unknown whether it is still the replaced one; '
+                      f'not signalled ({state}).')
+        deadline = time.monotonic() + wait
+        while True:
+            signalled = [entry for entry in signalled if self.state(*entry) != 'gone']
+            if not signalled or time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
+        for pid, _ in signalled:
+            left = True
+            print(f'WARNING: Sync helper (pid {pid}) still runs {wait}s after SIGTERM; '
+                  'left running, no SIGKILL (it would orphan its Sync runtime).')
+        return not left
+
+    def restart(self, snapshot, target, stop_wait, confirm_wait):
+        """After the swap: replace the helpers of the snapshot with one of the new bundle."""
+        entries = parse_helpers(snapshot)
+        captured = [(int(entry[1]), entry[2]) for entry in entries if entry[0] == 'helper']
+        ended = False
+        for entry in entries:
+            if entry[0] != 'unknown':
+                continue
+            if len(entry) == 4 and self.state(int(entry[2]), entry[3]) == 'gone':
+                ended = True
+                continue
+            print('WARNING: Sync helper: unknown whether one runs from the replaced bundle; '
+                  f'nothing was signalled for it: {entry[1]}.')
+        if not entries:
+            print('Sync helper: none ran from the replaced bundle.')
+        if captured:
+            ended = ended or all(self.state(*entry) == 'gone' for entry in captured)
+            if not self.stop(captured, stop_wait):
+                return
+        elif not ended:
+            return
+        if ended:
+            print('Sync helper: the replaced one had already ended.')
+        # The app or launchd may have started the new one already. Otherwise start it
+        # now rather than after launchd's 30 s throttle.
+        if self.report_new(captured):
+            return
+        if captured and not kickstart(target):
+            return
+        self.confirm(captured, confirm_wait)
+
+    def report_new(self, captured):
+        for kind, pid, start, path in (entry for entry in self.find() if entry[0] == 'helper'):
+            if (int(pid), start) not in captured and same_program(path, self.executables[0]):
+                print(f'Sync helper: pid {pid} runs from the new bundle ({path}).')
+                return True
+        return False
+
+    def confirm(self, captured, wait):
+        """Report which helper runs after the restart. `executables[0]` is the installed one."""
+        deadline = time.monotonic() + wait
+        while not self.report_new(captured):
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
+        else:
+            return
+        seen = '; '.join(f'pid {entry[1]} runs {entry[3]}' for entry in self.find()
+                         if entry[0] == 'helper' and (int(entry[1]), entry[2]) not in captured)
+        print(f'WARNING: Sync helper: none seen running from the new bundle within {wait}s'
+              f'{" (" + seen + ")" if seen else ""}; launchd may still start it.')
+
+
+def parse_helpers(snapshot):
+    return [line.split('\t') for line in snapshot.splitlines() if line]
+
+
+def kickstart(target, wait=5):
+    """Ask launchd to start the agent now. True unless launchctl reported a failure.
+    launchctl can hang and ignore SIGTERM, so only this command itself is killed."""
+    command = f'launchctl kickstart {target}'
+    try:
+        process = subprocess.Popen(['launchctl', 'kickstart', target], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
+    except OSError as error:
+        print(f'WARNING: Sync helper restart request failed: {command}: {error}')
+        return False
+    try:
+        output, _ = process.communicate(timeout=wait)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=1)
+        print(f"WARNING: {command} did not answer within {wait} s; "
+              "the Sync helper may start only after launchd's 30 s throttle.")
+        return True
+    if process.returncode != 0:
+        print(f'WARNING: Sync helper restart request failed: {command} exit {process.returncode}: '
+              + ' '.join(output.split()))
+        return False
+    print(f'Sync helper: {command} exit 0.')
+    return True
+
+
+def sync_helper(action, *arguments):
+    if action == 'find':
+        known, *executables = arguments
+        for entry in SyncHelpers(KernelProcesses(), os.getuid(), executables).find(parse_helpers(known)):
+            print(*entry, sep='\t')
+        return 0
+    if action == 'restart':
+        snapshot, target, stop_wait, confirm_wait, *executables = arguments
+        SyncHelpers(KernelProcesses(), os.getuid(), executables).restart(
+            snapshot, target, int(stop_wait), int(confirm_wait))
+        return 0
+    raise ValueError(f'unknown Sync helper action: {action}')
+
+
 def confirm_launch(app_path, expected_build=None, timeout=30):
     """Verify the installed bundle launches and reports the expected build."""
     executable = Path(app_path) / 'Contents/MacOS/okilum'
@@ -678,7 +986,12 @@ def main():
                         metavar=('RESULT', 'PROBE', 'APP', 'BUILD', 'LIMIT'))
     parser.add_argument('--confirm-launch', nargs=2, metavar=('APP', 'BUILD'))
     parser.add_argument('--app-activity', metavar='BUNDLE_ID')
+    parser.add_argument('--sync-helper', nargs='+', metavar='ACTION',
+                        help='find SNAPSHOT EXECUTABLE... | '
+                             'restart SNAPSHOT TARGET STOP_SECONDS CONFIRM_SECONDS EXECUTABLE...')
     args = parser.parse_args()
+    if args.sync_helper:
+        raise SystemExit(sync_helper(*args.sync_helper))
     if args.app_activity:
         print(app_activity(args.app_activity))
         return
@@ -1551,6 +1864,8 @@ quit_not_before=0
 SYNC_HELPER=okilum-sync-supervisor
 SYNC_HELPER_LABEL=com.befeast.okilum.sync
 SYNC_HELPER_WAIT=${OKILUM_SPRINT_SYNC_HELPER_WAIT:-15}
+SYNC_HELPER_CONFIRM_WAIT=${OKILUM_SPRINT_SYNC_HELPER_CONFIRM_WAIT:-10}
+old_sync_helper=      # snapshot_sync_helper
 CLOSED_BY_SPRINT=0    # stays 1 until Okilum is open again: reopen_closed_app
 APP_ACTIVITY=unknown
 APP_IDLE=0
@@ -1583,8 +1898,9 @@ sprint_no_launch() {
     [[ ${OKILUM_SPRINT_NO_LAUNCH:-0} == 1 ]]
 }
 # "pid start-time" of this user's processes running exactly
-# $app/Contents/MacOS/$1 (macOS ps prints the full executable path): never a QA
-# or staged copy, another executable of the bundle, or another user's session.
+# $app/Contents/MacOS/$1: never a QA or staged copy, another executable of the
+# bundle, or another user's session. macOS ps prints the path the process was
+# started with: the full one for Okilum itself, not for a launchd agent.
 bundle_processes() {
     local executable="$app/Contents/MacOS/$1" uid processes pid owner day month date time year command
     uid=$(id -u)
@@ -1699,6 +2015,8 @@ stop_installed_app() {
     if ((WAIT_FOR_CLOSE)); then step=1; fi
     for ((attempt=0; ; attempt+=step)); do
         if ((attempt % 5 == 0)); then remember_sparkle_installer || return $?; fi
+        # This wait can last for hours, and the user may quit at any time.
+        if ((attempt && attempt % 60 == 0)); then snapshot_sync_helper; fi
         if ! live=$(live_identities "$captured" okilum); then
             echo 'Sprint deferred: process list unavailable; Okilum was not sent Quit.'
             return "$SPRINT_DEFERRED"
@@ -1715,6 +2033,7 @@ stop_installed_app() {
     done
     printf 'Okilum activity: %s, idle %ss; asking Okilum to quit.\n' "$APP_ACTIVITY" "$APP_IDLE"
     CLOSED_BY_SPRINT=1
+    snapshot_sync_helper
     # The path form targets this bundle, not a QA copy with the same bundle ID.
     if ! reply=$(osascript -e "if application \"$app\" is running then" \
             -e 'with timeout of 10 seconds' -e "tell application \"$app\" to quit" \
@@ -1765,52 +2084,50 @@ close_for_replacement() {
 }
 # The Sync helper is a launchd agent (SMAppService, KeepAlive on failure) that
 # survives the app: after a bundle replacement it keeps running the replaced
-# binary (14.11: one running since 13.11 15:56). Snapshot this user's helper of
-# the installed bundle BEFORE the replacement; afterwards SIGTERM exactly those
-# processes (same pid and start time). Its TERM handler flushes and exits for
-# a restart (reader_settings_sync/health.rs restarts it the same way), and
+# binary (14.11: one running since 13.11 15:56). Snapshot this user's helpers of
+# this target BEFORE the replacement; afterwards SIGTERM exactly those processes
+# (same pid, owner and start time). The TERM handler flushes and exits for a
+# restart (reader_settings_sync/health.rs restarts it the same way), and
 # launchd starts it again from the new bundle. Never SIGKILL: that orphans its
 # Sync runtime, which the helper lease then refuses.
-restart_old_sync_helper() {
-    local old=$1 live attempt pid rc output
-    if [[ -z $old ]]; then echo 'Sync helper: none ran from the replaced bundle.'; return 0; fi
-    if ! live=$(live_identities "$old" "$SYNC_HELPER"); then
-        echo 'WARNING: process list unavailable while checking Sync helper; skipping SIGTERM.'
-        return 0
-    fi
-    if [[ -n $live ]]; then
-        printf 'Sync helper (pid %s) still runs the replaced binary; SIGTERM so launchd restarts it from the new bundle.\n' \
-            "$(identity_pids "$live")"
-        # shellcheck disable=SC2046 # one word per pid
-        kill -TERM $(identity_pids "$live") 2>/dev/null || true
-        if ! wait_for_identities "$live" "$SYNC_HELPER" "$SYNC_HELPER_WAIT"; then
-            printf 'WARNING: Sync helper (pid %s) still runs %ss after SIGTERM; left running, no SIGKILL (it would orphan its Sync runtime).\n' \
-                "$(identity_pids "$(live_identities "$live" "$SYNC_HELPER")")" "$SYNC_HELPER_WAIT"
-            return 0
-        fi
-    fi
-    # Start it now rather than after launchd's 30 s throttle. launchctl can
-    # hang, so the request is bounded; its real exit status is reported.
-    output=$(mktemp "${TMPDIR:-/tmp}/okilum-launchctl.XXXXXX")
-    launchctl kickstart "gui/$(id -u)/$SYNC_HELPER_LABEL" >"$output" 2>&1 &
-    pid=$!
-    for ((attempt=0; attempt<5; attempt++)); do
-        kill -0 "$pid" 2>/dev/null || break
-        sleep 1
+# They are found by the kernel's program path, not by ps, which shows only
+# "Contents/MacOS/okilum-sync-supervisor" for a launchd agent: from 19.11 to
+# 27.12 every Sprint logged "none" (#4340). The path follows a renamed bundle,
+# so the kept previous bundle counts too, also when an earlier Sprint left its
+# helper running. The app never restarts such a helper: its file still exists.
+# The restart waits until the launch outcome is settled. Before that a failed
+# check brings the previous bundle back, and its helper must still be running:
+# one restarted from the rejected build would go on running a deleted file.
+sync_helper_executables() {
+    local bundle
+    for bundle in "$app" "${backup:-}" "${staged_next:-}"; do
+        if [[ -n $bundle ]]; then printf '%s\n' "$bundle/Contents/MacOS/$SYNC_HELPER"; fi
     done
-    if kill -0 "$pid" 2>/dev/null; then
-        kill "$pid" 2>/dev/null || true
-        wait "$pid" 2>/dev/null || true
-        printf 'WARNING: launchctl kickstart gui/%s/%s did not answer within 5 s; the Sync helper may start only after launchd'"'"'s 30 s throttle.\n' \
-            "$(id -u)" "$SYNC_HELPER_LABEL"
-    elif wait "$pid"; then
-        printf 'Sync helper: launchctl kickstart gui/%s/%s exit 0.\n' "$(id -u)" "$SYNC_HELPER_LABEL"
-    else
-        rc=$?
-        printf 'WARNING: Sync helper restart request failed: launchctl kickstart gui/%s/%s exit %s: %s\n' \
-            "$(id -u)" "$SYNC_HELPER_LABEL" "$rc" "$(tr '\n' ' ' < "$output")"
+}
+# $1 = find with the snapshot so far, or restart with a snapshot (see the reporter).
+sync_helper() {
+    local executables=() line
+    while IFS= read -r line; do executables+=("$line"); done < <(sync_helper_executables)
+    python3 "$reporter" --sync-helper "$@" ${executables[@]+"${executables[@]}"}
+}
+# Taken before Okilum is asked to quit and again right before the swap, because
+# a prepared Sparkle update replaces the bundle in between and deletes the
+# helper's file (27.12). A helper of the last snapshot stays in the new one only
+# as the same live process, so the snapshot can be renewed any number of times:
+# what ended is dropped, and what the app started since is found by its path.
+# An unreadable process list is no reason to keep the old Okilum, but it is not
+# "none". What was known stays: every process is checked again before a signal.
+snapshot_sync_helper() {
+    local found newline=$'\n' unreadable=$'unknown\tthe process list could not be read'
+    if found=$(sync_helper find "$old_sync_helper"); then
+        old_sync_helper=$found
+    elif [[ $old_sync_helper != *"$unreadable"* ]]; then
+        old_sync_helper="${old_sync_helper:+$old_sync_helper$newline}$unreadable"
     fi
-    rm -f "$output"
+}
+restart_old_sync_helper() {
+    sync_helper restart "$1" "gui/$(id -u)/$SYNC_HELPER_LABEL" "$SYNC_HELPER_WAIT" "$SYNC_HELPER_CONFIRM_WAIT" ||
+        echo 'WARNING: Sync helper: unknown whether one runs from the replaced bundle; the check failed.'
 }
 finish_heavy_build() {
     if ((heavy_build_active)); then
@@ -2207,6 +2524,7 @@ fi
 # every step checks its own status.
 prepare_replacement() {
     local other_rc closed remaining
+    snapshot_sync_helper
     # Recheck for any other running Okilum instance (including a relocated copy started during the build).
     other_rc=0; check_no_other_running_instances || other_rc=$?
     if ((other_rc == SPRINT_DEFERRED)); then return "$SPRINT_DEFERRED"; fi
@@ -2236,11 +2554,8 @@ prepare_replacement() {
     other_rc=0; check_no_other_running_instances || other_rc=$?
     if ((other_rc == SPRINT_DEFERRED)); then return "$SPRINT_DEFERRED"; fi
     ((other_rc == 0)) || return "$other_rc"
-    # Snapshot the running Sync helper before publishing the atomic swap.
-    if ! old_sync_helper=$(bundle_processes "$SYNC_HELPER"); then
-        echo 'Sprint deferred: process list unavailable before Sync helper snapshot.'
-        return "$SPRINT_DEFERRED"
-    fi
+    # Renew the snapshot of the running Sync helper before publishing the atomic swap.
+    snapshot_sync_helper
     if ! python3 "$reporter" --sparkle-quiet "$app"; then
         echo 'Sprint deferred: Sparkle installer appeared before the swap or process list is unavailable.'
         return "$SPRINT_DEFERRED"
@@ -2282,7 +2597,6 @@ if [[ $legacy_app != "$app" && -e $legacy_app/Contents/MacOS/$SYNC_HELPER ]]; th
     printf 'WARNING: another Okilum copy exists at %s (left untouched); Sync may stay with it until removed.\n' "$legacy_app"
 fi
 keep_one_registration
-restart_old_sync_helper "$old_sync_helper"
 if sprint_no_launch; then
     start_result="start skipped · NO_LAUNCH"
     echo 'Sprint startup: skipped (OKILUM_SPRINT_NO_LAUNCH=1); windowless install complete.'
@@ -2319,6 +2633,10 @@ else
     fi
     finalize_sprint_launch "$launch_outcome"
 fi
+# Only now: rollback is disarmed. || also keeps set -e out of it, so nothing in
+# here can fail a Sprint that is already installed.
+restart_old_sync_helper "$old_sync_helper" ||
+    echo 'WARNING: Sync helper: the restart did not finish; Okilum stays installed.'
 write_context
 cp "$context" "$root/sprint-context.json"
 printf 'Sprint ready: %s %s · Okilum 0.1.%s (build %s) · %ss · %s · %s\n' \

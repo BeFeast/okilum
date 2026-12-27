@@ -39,7 +39,7 @@ suite() {
     fi
     printf '\nLinux suite: %s\n' "$*"
     case "$group" in
-        reader-editor-live-preview|issue2486|file-editor-network-save-tests|issue1588) account=(--isolated-writer-account) ;;
+        reader-editor-live-preview|reader-editor-live-preview-hebrew|issue2486|file-editor-network-save-tests|issue1588) account=(--isolated-writer-account) ;;
     esac
     bash scripts/ci/test-group.sh "${account[@]}" "$group" "$limit" "$@" || failed=1
 }
@@ -94,7 +94,9 @@ suite issue2486 120 env TZ=Pacific/Auckland cargo test --locked "${packages[@]}"
 suite direct-origin-tests 120 cargo test --locked -p okilum-sync-controller --lib direct::origin::tests:: -- --nocapture
 suite source-presentation 120 cargo test --locked -p okilum-shell-text --lib source_presentation:: -- --nocapture
 # Match hosted concurrency rather than starting a native fixture per heavy CPU.
-suite reader-editor-live-preview 120 cargo test --locked -p okilum-shell --features okilum-shell/reader-test-support --test reader reader_editor::live_preview:: -- --nocapture --test-threads=4
+# These two groups together run every test once: one was stopped after its 120 s.
+suite reader-editor-live-preview 120 cargo test --locked -p okilum-shell --features okilum-shell/reader-test-support --test reader reader_editor::live_preview:: -- --nocapture --test-threads=4 --skip reader_editor::live_preview::hebrew_
+suite reader-editor-live-preview-hebrew 120 cargo test --locked -p okilum-shell --features okilum-shell/reader-test-support --test reader reader_editor::live_preview::hebrew_ -- --nocapture --test-threads=4
 suite input-anchor-tests 120 cargo test --locked -p okilum-shell-text --lib input_anchor_tests:: -- --nocapture
 suite reader-editor-tables-grid 120 cargo test --locked -p okilum-shell --lib reader_editor::tables::grid:: -- --nocapture
 suite reader-editor-lists-key-tests 120 cargo test --locked -p okilum-shell --features reader-test-support --test reader reader_editor::lists::key_tests:: -- --nocapture

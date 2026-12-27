@@ -338,3 +338,48 @@ fn carets_match_wrapped_hebrew_in_live_preview() {
 fn carets_match_wrapped_hebrew_in_source() {
     carets_match(false);
 }
+
+/// #4432: a number that starts a Hebrew line is drawn at its right end, and a
+/// click lands on the digit under the pointer.
+fn a_number_starts_the_line(live: bool) {
+    for number in ["2026", "12:30"] {
+        with_real_text(|cx| {
+            let text = format!("{number} {}", WORDS.trim_end());
+            let mut checked = checked(&text, live, cx);
+            assert_eq!(checked.rows.len(), 1);
+            let row = checked.rows.remove(0);
+            let (range, column) = (checked.range.clone(), checked.column.clone());
+            let digits = &row.carets[..number.len()];
+            let hebrew = row.carets[number.len() + 2].1;
+            for pair in digits.windows(2) {
+                let ((offset, left), (_, right)) = (pair[0], pair[1]);
+                let place = |x| format!("live={live}: {x:?} of {:?}", row.carets);
+                assert!(
+                    right > left + px(2.),
+                    "a digit has a width, {}",
+                    place(offset)
+                );
+                assert!(left > hebrew && right < column.end, "{}", place(offset));
+                let at = point(left + (right - left) / 4., row.top + px(8.));
+                checked.note.visual.simulate_click(at, Modifiers::default());
+                assert_eq!(selected(&checked.note), offset..offset, "a click");
+                checked.note.place_caret(0);
+            }
+            assert!(
+                column.end - digits.last().unwrap().1 < px(16.),
+                "at the right end"
+            );
+            assert_eq!(digits[0].0, range.start);
+        });
+    }
+}
+
+#[test]
+fn a_number_starts_a_hebrew_line_in_live_preview() {
+    a_number_starts_the_line(true);
+}
+
+#[test]
+fn a_number_starts_a_hebrew_line_in_source() {
+    a_number_starts_the_line(false);
+}

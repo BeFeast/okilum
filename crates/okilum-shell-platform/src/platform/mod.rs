@@ -15,6 +15,9 @@ pub mod rich_clipboard;
 /// Right-to-left glyph order for the Windows text system (#1121).
 #[cfg(any(windows, test, feature = "test-support"))]
 pub mod bidi_layout;
+/// A number before right-to-left text on Linux (#4432).
+#[cfg(target_os = "linux")]
+pub mod linux_bidi;
 #[cfg(target_os = "linux")]
 pub mod linux_emoji;
 pub mod reveal;

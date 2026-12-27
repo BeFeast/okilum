@@ -1111,12 +1111,14 @@ class HelperFlowTests(unittest.TestCase):
                 self.assertEqual(result.returncode, int(fail), result.stdout + result.stderr)
                 calls = log.read_text().splitlines()
                 self.assertCountEqual(accounts.read_text().splitlines(),
-                                      ['reader-editor-live-preview', 'issue2486',
+                                      ['reader-editor-live-preview',
+                                       'reader-editor-live-preview-hebrew', 'issue2486',
                                        'file-editor-network-save-tests', 'issue1588'])
                 self.assertGreater(len(calls), 20)  # positive control: the full list fired
                 for selection in ('direct::existing::tests::', 'reader_settings_sync::',
                                   'reader_feedback::ui_tests::feedback2749_',
-                                  'reader_editor::live_preview::', 'issue2486_'):
+                                  'reader_editor::live_preview:: --',
+                                  'reader_editor::live_preview::hebrew_ --', 'issue2486_'):
                     selected = [call for call in calls if selection in call]
                     self.assertEqual(len(selected), 1, selection)
                     for package in ('okilum-write-authority', 'okilum-core',

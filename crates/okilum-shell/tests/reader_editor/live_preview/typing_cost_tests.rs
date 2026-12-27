@@ -154,7 +154,9 @@ pub(super) fn real_text_context() -> TestAppContext {
     TestAppContext::build_with_text_system(
         TestDispatcher::new(0),
         None,
-        gpui_platform::current_platform(true).text_system(),
+        okilum_shell_platform::platform::text_platform::shaper(
+            gpui_platform::current_platform(true).text_system(),
+        ),
     )
 }
 
@@ -221,13 +223,17 @@ const UNDO: &str = "ctrl-z";
 impl Note<'_> {
     fn draw(&mut self) {
         for _ in 0..2 {
-            self.visual.run_until_parked();
-            self.visual.update(|window, cx| {
-                window.simulate_next_frame(cx);
-                window.refresh();
-                window.draw(cx).clear(cx);
-            });
+            self.draw_once();
         }
+    }
+
+    fn draw_once(&mut self) {
+        self.visual.run_until_parked();
+        self.visual.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
     }
 
     /// Where every seventh byte is drawn at the top, in the middle and at
@@ -237,19 +243,25 @@ impl Note<'_> {
         let mut drawn = Vec::new();
         for y in [0., -900., -1_000_000.] {
             viewport::set_scroll_offset(&self.reader, self.visual, point(px(0.), px(y)));
-            self.draw();
+            self.draw_once();
             drawn.extend(self.view());
         }
         viewport::set_scroll_offset(&self.reader, self.visual, kept);
-        self.draw();
         drawn
     }
 
     /// Where every seventh byte in view is drawn.
     fn view(&mut self) -> Vec<(usize, Bounds<Pixels>)> {
         let text = self.text();
-        (0..text.len())
+        // Only the lines around the ones in view: a long note has many more.
+        let rows = viewport::visible_row_range(&self.reader, self.visual).expect("rows in view");
+        let ends = text.match_indices('\n').map(|(at, _)| at + 1);
+        let starts: Vec<_> = [0].into_iter().chain(ends).collect();
+        let from = starts[rows.start.saturating_sub(6)];
+        let to = starts.get(rows.end + 6).copied().unwrap_or(text.len());
+        (0..to)
             .step_by(7)
+            .filter(|at| *at >= from)
             .filter(|at| text.is_char_boundary(*at))
             .filter_map(|at| {
                 viewport::range_to_bounds(&self.reader, self.visual, &(at..at))
