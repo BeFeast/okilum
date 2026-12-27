@@ -768,6 +768,23 @@ def quit_block():
     return 'SPRINT_DEFERRED=' + script.split('\nSPRINT_DEFERRED=', 1)[1].split('\nsprint_exit() {', 1)[0]
 
 
+def own_processes(source):
+    """Limit the kernel's process list to this fixture. The suite runs in parallel parts, and a
+    helper of another part whose file was deleted would rightly be reported as unknown."""
+    entry = "\nif __name__ == '__main__':\n"
+    if source.count(entry) != 1:
+        raise ValueError('The reporter entry point moved')
+    return source.replace(entry, '''
+def fixture_pids(self, uid, listed=KernelProcesses.pids):
+    records = [Path.home() / name for name in ('fixture-pids', 'launchd-pids')]
+    own = {int(pid) for record in records if record.exists() for pid in record.read_text().split()}
+    return [pid for pid in listed(self, uid) if pid in own]
+
+
+KernelProcesses.pids = fixture_pids
+''' + entry)
+
+
 def post_install_block():
     """Everything between the registration and the final receipt: launch check and helper restart."""
     return script_source().split('\nkeep_one_registration\n', 1)[1].split('\nwrite_context\n', 1)[0]
@@ -828,6 +845,8 @@ class ProcessFixtures:
             waiter = threading.Thread(target=process.wait)
             waiter.start()
             processes.append((process, waiter))
+            with (state / 'fixture-pids').open('a') as record:
+                record.write(f'{process.pid}\n')
             return process
 
         try:
@@ -1267,7 +1286,7 @@ class SyncHelperTests(ProcessFixtures, unittest.TestCase):
             state = Path(directory).resolve()
             app = state / 'Applications/Okilum.app'
             kept = state / 'Applications/kept.noindex/previous-Okilum.app'
-            (state / 'reporter.py').write_text(SOURCE)
+            (state / 'reporter.py').write_text(own_processes(SOURCE))
             tools = state / 'bin'
             tools.mkdir()
             (tools / 'launchctl').write_text(LAUNCHCTL)
@@ -1500,7 +1519,7 @@ class SprintTargetAndSwapTests(ProcessFixtures, unittest.TestCase):
     def run_helpers(self, state, body, env=None, mocks=None):
         tools = state / 'bin'
         tools.mkdir(exist_ok=True)
-        (state / 'reporter.py').write_text(stub_absolute_tools(SOURCE, state, tools))
+        (state / 'reporter.py').write_text(stub_absolute_tools(own_processes(SOURCE), state, tools))
         mocks = {
             'ps': '#!/bin/bash\ncase "$*" in -axo*|"-ww -axo command=") exit 0;; esac\nexec /bin/ps "$@"\n',
             **(mocks or {}),
@@ -1742,7 +1761,7 @@ exec {shlex.quote(sys.executable)} "$@"
                 '            events.write("heavy-free\\n")\n'
             )
             script = home / 'sprint.sh'
-            source = script_source().replace(MODULE['ENDPOINT'], url)
+            source = own_processes(script_source()).replace(MODULE['ENDPOINT'], url)
             source = re.sub(r'^origin_pattern=.*$', "origin_pattern='^SprintFixture$'", source, flags=re.M)
             script.write_text(sprint_fixture_script(source, home, tools))
             env = fixture_env(home, tools, OKILUM_SPRINT_HOME=str(root),
