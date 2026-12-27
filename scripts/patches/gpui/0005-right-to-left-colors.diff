@@ -1,0 +1,161 @@
+gpui: Take colors of right-to-left text from its own runs
+
+`paint_line` walks the glyphs in the order the shaper lists them and its style
+runs only forwards. Beside right-to-left letters a glyph can be earlier in the
+text than the one before it. Its run is then behind, and it got the color of a
+later one. Look the run up again when a glyph goes back.
+
+`paint_line_background` has the same walk, and took the ends of a background
+from the wrong glyphs. In a line with right-to-left letters, place backgrounds
+over the glyphs they cover, as underlines are.
+
+--- a/src/text_system/line.rs
++++ b/src/text_system/line.rs
+@@ -170,6 +170,7 @@
+         }
+         paint_line_background(
+             origin,
++            &self.text,
+             &self.layout,
+             line_height,
+             align,
+@@ -430,6 +431,7 @@
+         }
+         paint_line_background(
+             origin,
++            "",
+             self,
+             line_height,
+             align,
+@@ -509,6 +511,7 @@
+         }
+         paint_line_background(
+             origin,
++            &self.text,
+             &self.layout.unwrapped_layout,
+             line_height,
+             align,
+@@ -554,6 +557,7 @@
+         let all_decoration_runs = decoration_runs;
+         let mut decoration_runs = decoration_runs.iter();
+         let mut wraps = wrap_boundaries.iter().peekable();
++        let mut run_start = 0;
+         let mut run_end = 0;
+         let mut color = black();
+         let mut current_underline: Option<(Point<Pixels>, UnderlineStyle, Range<usize>)> = None;
+@@ -642,6 +646,11 @@
+                 let mut finished_underline: Option<(Point<Pixels>, UnderlineStyle, Range<usize>)> =
+                     None;
+                 let mut finished_strikethrough: Option<(Point<Pixels>, StrikethroughStyle)> = None;
++                // Beside right-to-left letters the glyphs can go back in the text.
++                if glyph.index < run_start {
++                    decoration_runs = all_decoration_runs.iter();
++                    run_end = 0;
++                }
+                 if glyph.index >= run_end {
+                     let mut style_run = decoration_runs.next();
+ 
+@@ -698,6 +707,7 @@
+                             ));
+                         }
+ 
++                        run_start = run_end;
+                         run_end += style_run.len as usize;
+                         color = style_run.color;
+                     } else {
+@@ -888,6 +898,7 @@
+ 
+ fn paint_line_background(
+     origin: Point<Pixels>,
++    text: &str,
+     layout: &LineLayout,
+     line_height: Pixels,
+     align: TextAlign,
+@@ -897,6 +908,9 @@
+     window: &mut Window,
+ ) -> Result<()> {
+     window.paint_layer(|window| {
++        // As the strokes in `paint_line`: placed when all glyphs are.
++        let mut placed_glyphs = has_right_to_left_letters(text).then(Vec::new);
++        let all_decoration_runs = decoration_runs;
+         let mut decoration_runs = decoration_runs.iter();
+         let mut wraps = wrap_boundaries.iter().peekable();
+         let mut run_end = 0;
+@@ -959,6 +973,11 @@
+                     anchor_position = glyph.position.x;
+                 }
+ 
++                if let Some(placed_glyphs) = &mut placed_glyphs {
++                    placed_glyphs.push((glyph.index, glyph.position.x, glyph_origin));
++                    continue;
++                }
++
+                 let mut finished_background: Option<(Point<Pixels>, Hsla)> = None;
+                 if glyph.index >= run_end {
+                     let mut style_run = decoration_runs.next();
+@@ -1003,6 +1022,15 @@
+                         },
+                         background_color,
+                     ));
++                }
++            }
++        }
++
++        if let Some(glyphs) = placed_glyphs {
++            let stretches = strokes_over_glyphs(glyphs, layout.width, all_decoration_runs);
++            for (_, run, origin, width) in stretches {
++                if let Some(color) = run.background_color {
++                    window.paint_quad(fill(Bounds::new(origin, size(width, line_height)), color));
+                 }
+             }
+         }
+@@ -1247,6 +1275,49 @@
+     }
+ 
+     #[gpui::test]
++    fn test_backgrounds_cover_right_to_left_glyphs(cx: &mut TestAppContext) {
++        // As in `test_strokes_cover_right_to_left_glyphs`, and Latin text as the control.
++        let from_right = [(0, 32.), (2, 24.), (4, 16.), (5, 8.), (7, 0.)];
++        let mut from_left = from_right;
++        from_left.reverse();
++        let latin = [(0, 0.), (1, 8.), (2, 16.), (3, 24.), (4, 32.)];
++        test_underline_handler_at_scales(cx, move |window, cx| {
++            let run = |len, background_color| DecorationRun {
++                len,
++                color: black(),
++                background_color,
++                underline: None,
++                strikethrough: None,
++            };
++            let color = Some(hsla(0.5, 1., 0.5, 1.));
++            let hebrew = "\u{5d0}\u{5d1} \u{5d2}\u{5d3}";
++            for (text, glyphs, runs, left) in [
++                (hebrew, from_right, [run(4, color), run(5, None)], 24.),
++                (hebrew, from_left, [run(4, color), run(5, None)], 24.),
++                (hebrew, from_right, [run(5, None), run(4, color)], 0.),
++                (hebrew, from_left, [run(5, None), run(4, color)], 0.),
++                ("ab cd", latin, [run(2, color), run(3, None)], 0.),
++                ("ab cd", latin, [run(3, None), run(2, color)], 24.),
++            ] {
++                let line = make_shaped_line(text, &glyphs, 40., &runs);
++                window.next_frame.scene.clear();
++                let origin = point(px(10.), px(10.));
++                line.paint_background(origin, px(20.), TextAlign::Left, None, window, cx)
++                    .unwrap();
++                let scale = window.scale_factor();
++                let quads = &window.next_frame.scene.quads;
++                assert_eq!(quads.len(), 1, "{text:?}");
++                let (from, to) = (quads[0].bounds.left().0, quads[0].bounds.right().0);
++                // The ends are put on whole device pixels.
++                let wanted = (10. + left) * scale;
++                assert!((from - wanted).abs() <= 1., "{text:?}: {from}");
++                let wanted = (26. + left) * scale;
++                assert!((to - wanted).abs() <= 1., "{text:?}: {to}");
++            }
++        });
++    }
++
++    #[gpui::test]
+     fn test_strokes_cover_right_to_left_glyphs(cx: &mut TestAppContext) {
+         // Two Hebrew words of two letters around a space, each letter 8 px wide: the first word
+         // is drawn at the right. Shapers list the glyphs from the right or from the left.

@@ -44,6 +44,7 @@ Added after this proposal, directly on 0.3.0:
 | # | Patch (0.3.0 file) | Approved | 0.3.0 crate | Kind | Lines | Recommendation |
 |---|---|---|---|---|---|---|
 | 16 | [`gpui/0004-right-to-left-decoration-ends`](gpui-0.3.0-proposed-diffs/gpui/0004-right-to-left-decoration-ends.diff) | #4407 (2026-12-26) | `gpui` | new | +160 −2 | keep; [not submitted](gpui-right-to-left-decorations.md) |
+| 17 | [`gpui/0005-right-to-left-colors`](gpui-0.3.0-proposed-diffs/gpui/0005-right-to-left-colors.diff) | #4442 (2026-12-27) | `gpui` | new | +71 −0 | keep until a release has `87398e7bc`, then re-check; [not submitted](gpui-right-to-left-colors.md) |
 
 Each diff starts with an upstream-style commit message. The apply order is
 [`series`](gpui-0.3.0-proposed-diffs/series): diffs of one crate apply in that
@@ -378,6 +379,16 @@ were taken on 0.3.3.
 - **Rebase:** none; written for 0.3.0. It never existed on 0.3.3.
 - **Upkeep, alternatives, upstream:**
   [gpui-right-to-left-decorations.md](gpui-right-to-left-decorations.md).
+
+### 17. Right-to-left colors (#4442)
+
+- **Changes:** `gpui/src/text_system/line.rs`: a glyph takes the color of its
+  own style run also when the glyphs do not follow the text, and in a line with
+  right-to-left letters a background is behind the glyphs it covers. Includes a
+  unit test.
+- **Rebase:** none; written for 0.3.0, on top of 16. It never existed on 0.3.3.
+- **Upkeep, alternatives, upstream:**
+  [gpui-right-to-left-colors.md](gpui-right-to-left-colors.md).
 
 ## What this slice did not do
 

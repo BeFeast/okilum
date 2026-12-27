@@ -36,8 +36,9 @@ run of a link in the middle is skipped.
 Neither GPUI Kit nor Okilum calls it.
 
 Not changed, because the approval covers only the ends of these lines: the color
-of the glyphs and the background of a run (`paint_line_background`) are still
-chosen while walking the glyphs in the listed order.
+of the glyphs and the background of a run (`paint_line_background`). The next
+patch does that, see
+[gpui-right-to-left-colors.md](gpui-right-to-left-colors.md).
 
 ## Alternatives
 

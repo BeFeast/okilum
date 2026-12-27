@@ -6,6 +6,7 @@ gpui gpui/0001-copy-shaped-glyphs.diff 6ff68ae384739c36b93be1ed47214d47d8e423cf1
 gpui gpui/0002-external-data-drops.diff 9780a5ff078742077899127542c1b0a89c0acb1b4d09c481ea761bcb3577595c scripts/patches/gpui-pre/0002-external-data-drops.diff
 gpui gpui/0003-window-ui-scale.diff 1dd9ac9cb7153fd4858d441dc05793413467fc98fec9d9884e60d3eb12752beb scripts/patches/gpui-pre/0003-window-ui-scale.diff
 gpui gpui/0004-right-to-left-decoration-ends.diff f583a8cafa8563e9ccb8687613d995b19d63e8938220693b7fc2dd7938337bf7 none
+gpui gpui/0005-right-to-left-colors.diff 2bdc71878d1d4a1d6a5de54106d4a4aaa65ae487666dc6f883ef97729f74de23 none
 gpui_platform_linux gpui_platform_linux/0001-external-data-drops.diff 8cea2e3643ef57da3795819ab29991a25af2f08f53e5a0cdddaf64500567d30d scripts/patches/gpui-pre-linux/0001-external-data-drops.diff
 gpui_platform_linux gpui_platform_linux/0002-wayland-client-inset-window-geometry.diff ea4d5ab4bc739a80a8e5047924734e36216140b5a63a7c0b24a635174bebe17d scripts/patches/gpui-pre-linux/0002-wayland-client-inset-window-geometry.diff
 gpui_platform_linux gpui_platform_linux/0003-x11-frame-after-input.diff 73fae7a86ae8bb2249169dbf08bffe8dec9b9d7c7f1a689389ee52ca5c53e196 scripts/patches/gpui-pre-linux/0003-x11-frame-after-input.diff
