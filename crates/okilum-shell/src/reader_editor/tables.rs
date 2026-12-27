@@ -199,6 +199,9 @@ impl Reader {
             .all(|(range, replacement)| text.get(range.clone()) == Some(replacement.as_str()))
         {
             input.update(cx, |state, cx| state.set_selected_range(edit.selection, cx));
+            if let Some(editing) = &self.pane.editing {
+                editing.reveal_caret(cx);
+            }
             cx.stop_propagation();
         } else if self.apply_list_edit(&input, edit, window, cx) {
             let state = input.read(cx);

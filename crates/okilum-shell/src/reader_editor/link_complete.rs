@@ -724,6 +724,9 @@ impl Reader {
                     input_entity.update(cx, |state, cx| {
                         state.replace_source_edits(&edits, caret..caret, window, cx);
                     });
+                    if let Some(editing) = &reader.pane.editing {
+                        editing.reveal_caret(cx);
+                    }
                     cx.notify();
                 });
             }));
@@ -734,6 +737,9 @@ impl Reader {
         input.update(cx, |state, cx| {
             state.replace_source_edits(&edits, caret..caret, window, cx)
         });
+        if let Some(editing) = &self.pane.editing {
+            editing.reveal_caret(cx);
+        }
         cx.notify();
     }
 

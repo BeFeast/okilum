@@ -556,7 +556,7 @@ impl TableGrid {
         // The only write path: the same atomic source edit transaction as
         // list commands. The existing editor owns save/conflict/recovery.
         let applied = reader.update(cx, |reader, cx| {
-            reader.apply_list_edit(
+            reader.apply_edit_out_of_view(
                 &input,
                 ListEdit {
                     edits: vec![(range.clone(), change.source)],

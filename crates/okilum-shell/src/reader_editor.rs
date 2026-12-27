@@ -4263,6 +4263,9 @@ impl Reader {
                 state.replace_source_range(range, text, window, cx);
             }
         });
+        if let Some(editing) = &self.pane.editing {
+            editing.reveal_caret(cx);
+        }
     }
 }
 

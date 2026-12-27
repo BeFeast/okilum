@@ -25,6 +25,7 @@ use gpui::{
 use gpui_base::actions::{
     SelectDown, SelectLeft, SelectPageDown, SelectPageUp, SelectRight, SelectUp,
 };
+use gpui_base::input::clipboard::ClipboardPasteEvent;
 use gpui_base::input::{
     self, Backspace, Copy, Cut, Delete, EditorState, Enter, MoveDown, MoveEnd, MoveHome, MoveLeft,
     MovePageDown, MovePageUp, MoveRight, MoveToEnd, MoveToEndOfLine, MoveToNextWord,
@@ -214,6 +215,7 @@ pub struct LivePreviewHost {
     selection_color: Hsla,
     caret_color: Hsla,
     _input_obs: Subscription,
+    _input_pastes: Subscription,
 }
 
 impl EventEmitter<SourceClick> for LivePreviewHost {}
@@ -229,6 +231,12 @@ impl LivePreviewHost {
     pub fn new(input: Entity<EditorState>, cx: &mut Context<Self>) -> Self {
         crate::editor_ext::track_source_lineage(&input, cx);
         let obs = cx.observe(&input, |_, _, cx| cx.notify());
+        // The clipboard may answer after the frame that followed the key.
+        let pastes = cx.subscribe(&input, |this, _, event: &ClipboardPasteEvent, cx| {
+            if matches!(event, ClipboardPasteEvent::Applied { .. }) {
+                this.reveal_caret(cx);
+            }
+        });
         let focus = input.read(cx).focus_handle(cx);
         Self {
             input,
@@ -278,6 +286,7 @@ impl LivePreviewHost {
             selection_color: hsla(0.6, 0.8, 0.5, 0.28),
             caret_color: hsla(0., 0., 0.1, 1.0),
             _input_obs: obs,
+            _input_pastes: pastes,
         }
     }
 
@@ -439,6 +448,15 @@ impl LivePreviewHost {
         });
         let height = leaf.caret_height().max(px(14.));
         Some(Bounds::new(origin, size(px(2.), height)))
+    }
+
+    /// The next frame scrolls to the caret, as the native input does for every
+    /// edit and move. Call it for a user's edit or move made on the input
+    /// itself: the host cannot tell it from one the user did not ask for,
+    /// which must not take the view back (#4276).
+    pub fn reveal_caret(&mut self, cx: &mut Context<Self>) {
+        self.scroll_caret_into_view.set(true);
+        cx.notify();
     }
 
     /// Match [`gpui_base::input::EditorState::input_bounds`]: the host viewport.
@@ -1503,7 +1521,10 @@ struct HostCanvas {
     typewriter: Rc<RefCell<Typewriter>>,
     caret_row: Option<CaretRow>,
     task_hitboxes: TaskHitboxes,
+    /// Where the caret is, also while it blinks out: the view follows it then
+    /// too (#4276).
     caret: Option<(u64, Caret)>,
+    caret_visible: bool,
     caret_color: Hsla,
     marker_color: Hsla,
     flow: Rc<Flow>,
@@ -2271,7 +2292,7 @@ impl Element for HostCanvas {
         }
 
         if self.focus.is_focused(window) {
-            if let Some((key, caret)) = self.caret {
+            if let Some((key, caret)) = self.caret.filter(|_| self.caret_visible) {
                 if let Some(leaf) = self.geometry.borrow().get(&key) {
                     let origin = leaf.position_for_caret(caret);
                     let height = leaf.caret_height().max(px(14.));
@@ -2354,25 +2375,16 @@ impl Render for LivePreviewHost {
             }
         }
 
-        let caret = if self.caret_visible {
-            self.leaf_of(head).map(|(key, idx)| {
-                (
-                    key,
-                    Caret {
-                        index: idx,
-                        affinity: self.caret_affinity,
-                    },
-                )
-            })
-        } else {
-            None
-        };
+        let caret_leaf = self.leaf_of(head);
+        let caret = caret_leaf.map(|(key, index)| {
+            let affinity = self.caret_affinity;
+            (key, Caret { index, affinity })
+        });
 
         let base_line_height = self.font_size * LINE_HEIGHT_RATIO;
         // Typewriter: the caret's row, a text leaf or the rendered block
         // drawing it, and room below the last line to bring it to the middle.
         let typewriter = self.typewriter.borrow().on;
-        let caret_leaf = self.leaf_of(head);
         // The last frame's first visible row, held by a frame of the same
         // source revision, or of a new revision that changed nothing before
         // it (#4016: a clean reload's first frame is drawn before the new
@@ -2457,6 +2469,7 @@ impl Render for LivePreviewHost {
             caret_row: content.caret_row,
             task_hitboxes: self.task_hitboxes.clone(),
             caret,
+            caret_visible: self.caret_visible,
             caret_color: self.caret_color,
             marker_color: self.marker_color,
             flow,

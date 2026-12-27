@@ -237,6 +237,9 @@ impl Reader {
         input.update(cx, |state, cx| {
             state.replace_source_range(sel, &fitted, window, cx);
         });
+        if let Some(editing) = &self.pane.editing {
+            editing.reveal_caret(cx);
+        }
     }
 
     /// Files dropped onto the note: the same router as a paste of their

@@ -66,6 +66,14 @@ impl Editing {
         }
     }
 
+    /// After a user's edit or move on `input` itself. The native input has
+    /// scrolled to its caret by then; Live Preview has to be told (#4276).
+    pub(crate) fn reveal_caret(&self, cx: &mut App) {
+        if self.live_host_painted() {
+            self.live_host.update(cx, |host, cx| host.reveal_caret(cx));
+        }
+    }
+
     pub(crate) fn scroll_line_to_top(&self, line: usize, cx: &mut App) {
         if self.live_host_painted() {
             self.live_host
