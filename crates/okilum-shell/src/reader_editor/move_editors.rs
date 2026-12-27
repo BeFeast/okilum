@@ -4,7 +4,7 @@
 use super::*;
 use explicit_save::ExplicitSave;
 use okilum_core::link_rewrite::{moved_path, Applied, Operation, Preview};
-use okilum_shell_text::reader_move::{same_move_root, touches, unsaved_edits};
+use okilum_shell_text::reader_move::{display_name, same_move_root, touches, unsaved_edits};
 
 struct MovePane<R> {
     reader: WeakEntity<Reader>,
@@ -53,8 +53,7 @@ impl Reader {
         editing.is_some_and(|editing| editing.is_dirty(cx) || editing.table_pending(cx))
     }
 
-    /// The note being edited here is not saved for the person: the text may be
-    /// a draft that was just brought back.
+    /// Not saved for the person here: it may be a draft just brought back.
     pub(crate) fn check_active_editor(
         &self,
         from: &str,
@@ -210,7 +209,10 @@ impl Reader {
         }
         let note = to(&self.pane.current_rel);
         if note != self.pane.current_rel {
-            self.pane.current_title = self.vault.note_title(&note);
+            // A title from the text stays; the index does not know the path yet.
+            if self.pane.current_title == display_name(&self.pane.current_rel) {
+                self.pane.current_title = display_name(&note);
+            }
             self.pane.current_rel = note;
         }
         let next = to(shown);
@@ -284,8 +286,7 @@ impl Reader {
             let result = (|| -> anyhow::Result<_> {
                 let mut open = std::collections::BTreeMap::new();
                 for (path, store) in &mut stores {
-                    // An editor opened by default owns nothing until it is
-                    // typed in: the move takes the note itself.
+                    // One opened by default owns nothing until it is typed in.
                     if let Some(store) = store.as_mut().filter(|store| store.owns_lock()) {
                         anyhow::ensure!(open.insert(path.clone(), store).is_none(), "{path} is open in multiple source editors; close duplicate editors before moving");
                     }
@@ -323,8 +324,7 @@ impl Reader {
                     reader.update(cx, |r, cx| {
                         let mine = cx.entity_id() == own.0;
                         if mine && pane == own.1 && r.is_active_pane(pane) {
-                            // Stays frozen until complete_move has replaced the
-                            // old source path and synchronized its input.
+                            // Stays frozen until complete_move has replaced it.
                             r.pane.editing = editing;
                             cx.notify();
                             return;

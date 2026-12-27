@@ -54,6 +54,10 @@ steps:
     vault_files:
       scenario.md: 0
       Renamed.md: 1
+  - id: left-title
+    wait: 1
+    region: [285, 55, 380, 32]
+    text: Harbor notes
   - id: focus-left-again
     click: [480, 420]
     wait: 1
