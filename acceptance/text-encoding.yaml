@@ -17,7 +17,7 @@ steps:
   - id: attempt-edit-markdown
     keys: [e]
     mods: [ctrl]
-    region: [970, 680, 385, 60]
+    region: [970, 646, 385, 60]
     text: Save it as UTF-8 to edit
   - id: big-endian-markdown
     reopen: Big.md

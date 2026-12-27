@@ -62,13 +62,13 @@ steps:
     click_word: Remove
     click_region: [936, 90, 145, 31]
     wait: 0.8
-    region: [975, 692, 145, 25]
+    region: [975, 650, 170, 40]
     text: Removed from Inbox
     vault_file_bytes:
       inbox/Field capture.md: inbox/Field capture.md
   - id: undo-removal
     click_word: Undo
-    click_region: [1265, 693, 65, 28]
+    click_region: [1277, 663, 43, 16]
     wait: 0.8
     region: [936, 90, 145, 31]
     text: Remove from Inbox
@@ -94,7 +94,7 @@ steps:
     click_word: Remove
     click_region: [936, 90, 145, 31]
     wait: 0.8
-    region: [975, 692, 145, 25]
+    region: [975, 650, 170, 40]
     text: Removed from Inbox
   - id: removed-item-inbox-menu
     click: [1312, 22]

@@ -36,8 +36,8 @@ steps:
       Linked.md: still
   - id: confirm-rename
     keys: [Return]
-    wait: 6
-    region: [820, 620, 545, 148]
+    wait: 0.8
+    region: [975, 650, 160, 42]
     text: Renamed to Renamed
     vault_files:
       Linked.md: 0
@@ -48,8 +48,7 @@ steps:
       Real.md: Real.md
       Renamed.md: Real.md
   - id: undo-rename
-    click_word: Undo
-    click_region: [970, 665, 395, 70]
+    click: [1309, 668]
     wait: 3
     text: The linked fox reads the target sentence
     vault_files:
