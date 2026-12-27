@@ -2045,6 +2045,8 @@ mod tests {
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture"])
             .env(CHILD, name)
+            // A sibling test may have it set right now, under a lock of this process.
+            .env_remove("OKILUM_TEST_UNPACK_ROOT")
             .stdin(Stdio::inherit())
             .stderr(Stdio::inherit())
             .output()
