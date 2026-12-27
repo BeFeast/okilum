@@ -46,6 +46,21 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let applied = self.apply_edit_out_of_view(input, edit, window, cx);
+        if let Some(editing) = self.pane.editing.as_ref().filter(|_| applied) {
+            editing.reveal_caret(cx);
+        }
+        applied
+    }
+
+    /// The same for an edit the user did not make at the caret: the view stays.
+    pub(super) fn apply_edit_out_of_view(
+        &mut self,
+        input: &Entity<EditorState>,
+        edit: ListEdit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let applied = input.update(cx, |state, cx| {
             state.replace_source_edits(&edit.edits, edit.selection.clone(), window, cx)
         });

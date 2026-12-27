@@ -721,9 +721,12 @@ impl Reader {
                         return;
                     }
                     let (edits, caret) = completion(&state.value(), &query, &target);
-                    input_entity.update(cx, |state, cx| {
-                        state.replace_source_edits(&edits, caret..caret, window, cx);
+                    let applied = input_entity.update(cx, |state, cx| {
+                        state.replace_source_edits(&edits, caret..caret, window, cx)
                     });
+                    if let Some(editing) = reader.pane.editing.as_ref().filter(|_| applied) {
+                        editing.reveal_caret(cx);
+                    }
                     cx.notify();
                 });
             }));
@@ -731,9 +734,12 @@ impl Reader {
             return;
         }
         let (edits, caret) = completion(&text, &open.query, &item.target);
-        input.update(cx, |state, cx| {
+        let applied = input.update(cx, |state, cx| {
             state.replace_source_edits(&edits, caret..caret, window, cx)
         });
+        if let Some(editing) = self.pane.editing.as_ref().filter(|_| applied) {
+            editing.reveal_caret(cx);
+        }
         cx.notify();
     }
 

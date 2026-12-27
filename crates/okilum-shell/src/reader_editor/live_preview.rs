@@ -454,6 +454,7 @@ impl Reader {
             input.lsp_mut().hover_provider = source_hover;
         });
         live_host.update(cx, |host, cx| {
+            host.forget_reveal();
             host.set_projection_provider(provider, cx);
         });
         self.schedule_live_preview(cx);
