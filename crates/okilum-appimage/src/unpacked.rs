@@ -1152,6 +1152,11 @@ mod tests {
 
     #[test]
     fn promote_squashfs_extract_sh_posix_relative_root() {
+        if crate::tests::run_in_child(
+            "unpacked::tests::promote_squashfs_extract_sh_posix_relative_root",
+        ) {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("unpacked-next");
         let nested = root.join("squashfs-root");
@@ -1341,6 +1346,9 @@ mod tests {
     /// The APPLY helper unpacks through `low_priority_sh` (#4018).
     #[test]
     fn shell_unpack_runs_the_image_niced() {
+        if crate::tests::run_in_child("unpacked::tests::shell_unpack_runs_the_image_niced") {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let image = home.path().join("fake.AppImage");
         fs::write(

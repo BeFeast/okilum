@@ -1323,6 +1323,11 @@ fn a_manual_restore_ignores_the_same_receipts_in_shell_and_rust() {
 /// A tree that cannot be replaced stays where it was.
 #[test]
 fn a_failed_replacement_puts_the_old_tree_back() {
+    if crate::tests::run_in_child(
+        "recovery::rollback_tests::a_failed_replacement_puts_the_old_tree_back",
+    ) {
+        return;
+    }
     let _env = crate::unpacked::test_support::unpack_env_lock();
     let install = Install::new(RECORDED);
     fs::remove_file(install.tree(OLD).join("usr/lib/okilum/helper")).unwrap();
@@ -1528,6 +1533,11 @@ fn launcher_is_current(install: &Install) -> bool {
 /// confirms, with the published launcher installed.
 #[test]
 fn confirming_under_the_old_helpers_lock_refreshes_its_launcher() {
+    if crate::tests::run_in_child(
+        "recovery::rollback_tests::confirming_under_the_old_helpers_lock_refreshes_its_launcher",
+    ) {
+        return;
+    }
     const NAME: &str =
         "recovery::rollback_tests::confirming_under_the_old_helpers_lock_refreshes_its_launcher";
     if std::env::var_os("OKILUM_TEST_CONFIRM").is_some() {

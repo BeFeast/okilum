@@ -1160,6 +1160,12 @@ mod tests {
 
     #[test]
     fn uninstall_removes_completed_updates_but_refuses_an_active_transaction() {
+        if crate::tests::run_in_child(concat!(
+            "installation::tests::",
+            "uninstall_removes_completed_updates_but_refuses_an_active_transaction"
+        )) {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let download = home.path().join("download.AppImage");
         executable(&download, b"old");
@@ -1331,6 +1337,11 @@ mod tests {
 
     #[test]
     fn active_self_update_blocks_external_replacement() {
+        if crate::tests::run_in_child(
+            "installation::tests::active_self_update_blocks_external_replacement",
+        ) {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let external = home.path().join("AppImages/okilum.appimage");
         executable(&external, b"7538");
@@ -1753,6 +1764,11 @@ mod tests {
     }
     #[test]
     fn next_command_launch_after_helper_sigkill_restores_previous_image() {
+        if crate::tests::run_in_child(
+            "installation::tests::next_command_launch_after_helper_sigkill_restores_previous_image",
+        ) {
+            return;
+        }
         use std::os::fd::AsRawFd;
         use std::os::unix::process::ExitStatusExt;
 
@@ -1875,6 +1891,12 @@ if [ "${2-}" = "$UPDATE_TARGET" ]; then kill -KILL "$PPID"; fi
 
     #[test]
     fn record_running_does_not_overwrite_different_recorded_build_or_active_update() {
+        if crate::tests::run_in_child(concat!(
+            "installation::tests::",
+            "record_running_does_not_overwrite_different_recorded_build_or_active_update"
+        )) {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let v1 = home.path().join("Downloads/v1.AppImage");
         executable(&v1, b"v1-7600");

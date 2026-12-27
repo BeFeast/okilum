@@ -2330,6 +2330,12 @@ mod tests {
 
     #[test]
     fn killed_helper_after_rename_recovers_and_launches_previous_via_launcher_and_rust() {
+        if crate::tests::run_in_child(concat!(
+            "recovery::tests::",
+            "killed_helper_after_rename_recovers_and_launches_previous_via_launcher_and_rust"
+        )) {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let receipt = home.path().join("launched-v1.txt");
         let v1_script = format!(
@@ -3133,6 +3139,11 @@ exit 23
     /// app that still has an earlier rollback notice in its environment.
     #[test]
     fn apply_reports_a_restoration_only_after_a_real_rollback() {
+        if crate::tests::run_in_child(
+            "recovery::tests::apply_reports_a_restoration_only_after_a_real_rollback",
+        ) {
+            return;
+        }
         use std::os::fd::AsRawFd;
         const TEST: &str =
             "recovery::tests::apply_reports_a_restoration_only_after_a_real_rollback";
@@ -3196,6 +3207,11 @@ exit 23
 
     #[test]
     fn apply_early_exit_restores_and_relaunches_previous_automatically() {
+        if crate::tests::run_in_child(
+            "recovery::tests::apply_early_exit_restores_and_relaunches_previous_automatically",
+        ) {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("Okilum with spaces.AppImage");
         let launched = dir.path().join("relaunch-v1.txt");
@@ -3249,6 +3265,11 @@ exit 23
 
     #[test]
     fn apply_timeout_and_live_probe_offer_way_back_and_restore_on_choice() {
+        if crate::tests::run_in_child(
+            "recovery::tests::apply_timeout_and_live_probe_offer_way_back_and_restore_on_choice",
+        ) {
+            return;
+        }
         // Part 1: user clicks Keep waiting on timeout -> live probe & backup stay,
         // phase=timed_out written, lock released; then launcher prompts and restores.
         let dir = tempfile::tempdir().unwrap();
@@ -3536,6 +3557,11 @@ exit 23
 
     #[test]
     fn confirmed_update_never_rolls_back_and_late_confirm_clears_state() {
+        if crate::tests::run_in_child(
+            "recovery::tests::confirmed_update_never_rolls_back_and_late_confirm_clears_state",
+        ) {
+            return;
+        }
         const NAME: &str =
             "recovery::tests::confirmed_update_never_rolls_back_and_late_confirm_clears_state";
         if std::env::var_os("OKILUM_TEST_LATE_CONFIRM").is_some() {
@@ -3627,6 +3653,11 @@ exit 23
 
     #[test]
     fn foreign_owned_appimage_can_enter_managed_startup_without_apply_state() {
+        if crate::tests::run_in_child(
+            "recovery::tests::foreign_owned_appimage_can_enter_managed_startup_without_apply_state",
+        ) {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let mut source = fs::canonicalize("/bin/true").unwrap();
         let euid = unsafe { libc::geteuid() };
@@ -3927,6 +3958,12 @@ exit 23
 
     #[test]
     fn managed_install_upgrades_old_symlink_and_gio_desktop_recovers_interrupted_update() {
+        if crate::tests::run_in_child(concat!(
+            "recovery::tests::",
+            "managed_install_upgrades_old_symlink_and_gio_desktop_recovers_interrupted_update"
+        )) {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let (image, command) = crate::installation::paths(home.path()).unwrap();
         fs::create_dir_all(image.parent().unwrap()).unwrap();
@@ -4043,6 +4080,9 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
 
     #[test]
     fn explicit_restore_of_completed_update_updates_metadata_while_older_download_stays_blocked() {
+        if crate::tests::run_in_child(concat!("recovery::tests::", "explicit_restore_of_completed_update_updates_metadata_while_older_download_stays_blocked")) {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let v1_receipt = home.path().join("v1-launched");
         let v1_bytes = format!(
@@ -4458,24 +4498,31 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
 
     #[test]
     fn enter_managed_refresh_caches_skips_unchanged_and_runs_async_on_change() {
+        if crate::tests::run_in_child(concat!(
+            "recovery::tests::",
+            "enter_managed_refresh_caches_skips_unchanged_and_runs_async_on_change"
+        )) {
+            return;
+        }
         const TEST: &str =
             "recovery::tests::enter_managed_refresh_caches_skips_unchanged_and_runs_async_on_change";
         if let Some(case) = std::env::var_os("OKILUM_TEST_CACHE_REFRESH_CASE") {
             let home = PathBuf::from(std::env::var_os("HOME").unwrap());
             let (target, _) = crate::installation::paths(&home).unwrap();
-            let started = Instant::now();
             let outcome = enter_managed(&home, &target, 2, None);
-            let elapsed = started.elapsed();
             assert!(
                 matches!(outcome, EnterManaged::Continue(None)),
                 "unexpected outcome for {case:?}"
             );
             if case == "changed" {
-                assert!(
-                    elapsed < Duration::from_millis(200),
-                    "enter_managed blocked synchronously on refresh_caches ({elapsed:?})"
-                );
+                // The fake refresher writes only after the gate opens (or 30 s
+                // later), so an entry here means enter_managed waited for it.
                 let probe = PathBuf::from(std::env::var_os("OKILUM_FAKE_REFRESH_PROBE").unwrap());
+                assert!(
+                    !probe.exists(),
+                    "enter_managed blocked synchronously on refresh_caches"
+                );
+                fs::write(std::env::var_os("OKILUM_FAKE_REFRESH_GATE").unwrap(), b"").unwrap();
                 let deadline = Instant::now() + Duration::from_secs(3);
                 loop {
                     let text = fs::read_to_string(&probe).unwrap_or_default();
@@ -4502,7 +4549,7 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
         fs::create_dir_all(&fake_bin).unwrap();
         executable(
             &fake_bin.join("update-desktop-database"),
-            b"#!/bin/sh\n[ -n \"${OKILUM_FAKE_REFRESH_SLEEP:-}\" ] && sleep \"$OKILUM_FAKE_REFRESH_SLEEP\"\nprintf 'desktop\\n' >> \"$OKILUM_FAKE_REFRESH_PROBE\"\n",
+            b"#!/bin/sh\nn=0\nwhile [ -n \"${OKILUM_FAKE_REFRESH_GATE:-}\" ] && [ ! -e \"$OKILUM_FAKE_REFRESH_GATE\" ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done\nprintf 'desktop\\n' >> \"$OKILUM_FAKE_REFRESH_PROBE\"\n",
         );
         executable(
             &fake_bin.join("gtk-update-icon-cache"),
@@ -4557,7 +4604,10 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
             .env("HOME", &home)
             .env("PATH", &path_env)
             .env("OKILUM_TEST_CACHE_REFRESH_CASE", "changed")
-            .env("OKILUM_FAKE_REFRESH_SLEEP", "0.25")
+            .env(
+                "OKILUM_FAKE_REFRESH_GATE",
+                sandbox.path().join("refresh-gate"),
+            )
             .env("OKILUM_FAKE_REFRESH_PROBE", &probe_changed)
             .env_remove("XDG_DATA_HOME")
             .output()
@@ -4664,6 +4714,11 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
 
     #[test]
     fn launcher_rollback_to_unpacked_previous_exports_managed_appimage_path() {
+        if crate::tests::run_in_child(
+            "recovery::tests::launcher_rollback_to_unpacked_previous_exports_managed_appimage_path",
+        ) {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let receipt = home.path().join("unpacked-env.txt");
         let v1_script = b"#!/bin/sh\nexit 41\n";
@@ -4767,6 +4822,11 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
 
     #[test]
     fn managed_launch_from_unpacked_build_continues_without_reexec() {
+        if crate::tests::run_in_child(
+            "recovery::tests::managed_launch_from_unpacked_build_continues_without_reexec",
+        ) {
+            return;
+        }
         // What the unpacked build now sees: APPIMAGE = the managed image, with
         // an active unpacked tree for this build. enter_managed must continue
         // in-process (an exec here would replace the test runner).
@@ -4860,6 +4920,11 @@ mod f5_launcher_refresh_tests {
 
     #[test]
     fn receipt_confirmation_refreshes_pre_f1_unpacked_launcher() {
+        if crate::tests::run_in_child(
+            "recovery::f5_launcher_refresh_tests::receipt_confirmation_refreshes_pre_f1_unpacked_launcher",
+        ) {
+            return;
+        }
         const MODE: &str = "OKILUM_F5_RECEIPT_CONFIRM_TEST";
         const NAME: &str =
             "recovery::f5_launcher_refresh_tests::receipt_confirmation_refreshes_pre_f1_unpacked_launcher";

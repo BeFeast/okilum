@@ -2072,6 +2072,9 @@ mod tests {
     }
     #[test]
     fn cancelled_stream_drops_unarmed_stage_releases_lock_and_can_retry() {
+        if run_in_child("tests::cancelled_stream_drops_unarmed_stage_releases_lock_and_can_retry") {
+            return;
+        }
         use std::sync::atomic::{AtomicBool, Ordering};
         let dir = tempfile::tempdir().unwrap();
         let original = dir.path().join("Okilum.AppImage");
@@ -2278,6 +2281,9 @@ mod tests {
 
     #[test]
     fn abandoned_link_recovery_requires_private_stage_and_free_lock() {
+        if run_in_child("tests::abandoned_link_recovery_requires_private_stage_and_free_lock") {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("Okilum.AppImage");
         let digest = StageTarget::for_target(&target).unwrap().name_sha256;
