@@ -27,6 +27,7 @@ pub(super) struct NativeAscii {
 thread_local! {
     /// Bytes given to line-break analysis on this thread (#2803 regression).
     pub(super) static WORD_SCAN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static REPLAY_CHECK_TIME: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
 }
 
 fn count_scan(_bytes: usize) {
@@ -236,6 +237,7 @@ impl NativeAscii {
         size: Pixels,
         font: FontId,
     ) {
+        let start = std::time::Instant::now();
         let mut pairs = Pairs {
             known: self.pairs.clone(),
             shaper,
@@ -265,6 +267,7 @@ impl NativeAscii {
         copy.width = gpui::px(width);
         assert!(exact_geometry(&copy, layout), "partial replay geometry");
         assert_eq!(&*self.widths, widths.as_slice(), "running word widths");
+        REPLAY_CHECK_TIME.with(|total| total.set(total.get() + start.elapsed()));
     }
 
     pub(super) fn bytes(&self) -> usize {
