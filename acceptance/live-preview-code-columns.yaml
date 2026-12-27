@@ -1,0 +1,55 @@
+# #4425: in a code block opened in Live Preview an indent was a box of its own,
+# and its padding moved the code after it 8 px to the right. Each block has two
+# words in one column, the first on a line without an indent. The click is on a
+# third word: the pointer hides what it points at.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+note: |-
+  Harbor ledger
+
+  ```text
+  0123 tower and dock
+       timber
+       {
+         tide
+  ```
+
+  - Meadow
+
+    ```text
+    0123 market and pier
+         mirror
+    ```
+
+  > ```text
+  > 0123 basket and quay
+  >      bridge
+  > ```
+
+  Last words
+region: [290, 90, 780, 640]
+ready_text: Harbor ledger
+steps:
+  - id: live
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 3
+    text: Last words
+  - id: plain-block
+    click_word: dock
+    wait: 2
+    layout:
+      - {a: Harbor, b: timber, axis: x, more_than: {a: Harbor, b: tower, axis: x, by: -3}, less_than: {a: Harbor, b: tower, axis: x, by: 3}}
+  - id: block-in-a-list
+    click_word: pier
+    wait: 2
+    layout:
+      - {a: Harbor, b: mirror, axis: x, more_than: {a: Harbor, b: market, axis: x, by: -3}, less_than: {a: Harbor, b: market, axis: x, by: 3}}
+  - id: block-in-a-quote
+    click_word: quay
+    wait: 2
+    layout:
+      - {a: Harbor, b: bridge, axis: x, more_than: {a: Harbor, b: basket, axis: x, by: -3}, less_than: {a: Harbor, b: basket, axis: x, by: 3}}

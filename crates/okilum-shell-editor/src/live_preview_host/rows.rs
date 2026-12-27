@@ -7,7 +7,8 @@
 //! of what all rows share ([`RowEnv`]), so an unchanged line keeps it when
 //! the lines above it move.
 use super::*;
-use gpui::{prelude::FluentBuilder as _, size, AvailableSpace, Style};
+use crate::text_boundary::is_right_to_left;
+use gpui::{prelude::FluentBuilder as _, size, AvailableSpace, Style, StyleRefinement};
 use gpui_base::text::{LetterGradient, TextViewStyle};
 use std::cell::OnceCell;
 use std::hash::{Hash as _, Hasher as _};
@@ -378,9 +379,15 @@ impl DisplayLines {
         }
         let mut pos = 0usize;
         let has_code = marked.iter().any(|(_, mark)| mark.code);
+        let mut code_from = 0usize;
         for (range, mark) in disjoint_marks(marked) {
             if range.start > pos {
                 paragraph.push(InlineNode::new(line[pos..range.start].to_owned()));
+            }
+            if !mark.code {
+                code_from = range.end;
+            } else if range.start > pos {
+                code_from = range.start;
             }
             pos = range.end;
             let run = line[range].to_owned();
@@ -389,6 +396,7 @@ impl DisplayLines {
         }
         if pos < line.len() {
             paragraph.push(InlineNode::new(line[pos..].to_owned()));
+            code_from = line.len();
         }
         if line.is_empty() {
             paragraph.push(InlineNode::new(String::new()));
@@ -462,6 +470,11 @@ impl DisplayLines {
             String::new()
         };
 
+        // Right-to-left code goes on from its other side.
+        let joins_prefix = code_from == 0
+            && prefix.as_deref().is_some_and(|prefix| prefix.ends_in_code)
+            && !line.chars().any(is_right_to_left);
+
         ProjectedLeaf {
             key,
             block: BlockNode::Paragraph(paragraph.with_leaf_key(key)),
@@ -476,6 +489,8 @@ impl DisplayLines {
             heading_rule,
             prefix,
             column_text: (key & PREFIX_LEAF != 0 && !has_code).then(|| line.to_owned()),
+            ends_in_code: code_from < line.len(),
+            joins_prefix,
         }
     }
 }
@@ -941,16 +956,33 @@ impl Flow {
                 window,
             ))
         });
-        let mut render_leaf = |leaf: &ProjectedLeaf| {
+        // An indent of code and the code after it are drawn as one box: the
+        // padding and the corners between them would move the text off the
+        // columns of the lines without an indent (#4425).
+        let joined = leaf.joins_prefix.then(|| {
+            let without = |inner: fn(StyleRefinement) -> StyleRefinement| {
+                let style = rcx.style().clone();
+                let code = inner(style.inline_code_style().clone());
+                rcx.clone().with_style(style.with_inline_code_style(code))
+            };
+            (
+                without(|code| code.pr_0().rounded_r_none()),
+                without(|code| code.pl_0().rounded_l_none()),
+            )
+        });
+        let (prefix_rcx, body_rcx) = joined
+            .as_ref()
+            .map_or((&rcx, &rcx), |(prefix, body)| (prefix, body));
+        let mut render_leaf = |leaf: &ProjectedLeaf, rcx: &RenderContext| {
             let single = [&leaf.block];
             let pos = FlowPosition::at(&single, 0, true);
             leaf.block
-                .render_with_id(ElementId::Integer(leaf.key), pos, &rcx, window, cx)
+                .render_with_id(ElementId::Integer(leaf.key), pos, rcx, window, cx)
         };
         let rendered = match leaf.prefix.as_deref() {
             Some(prefix) => {
-                let prefix_el = render_leaf(prefix);
-                let body_el = render_leaf(&leaf);
+                let prefix_el = render_leaf(prefix, prefix_rcx);
+                let body_el = render_leaf(&leaf, body_rcx);
                 // Up to half the text width; deeper nesting hangs left of
                 // the text column, as the native editor did (#1641).
                 div()
@@ -973,7 +1005,7 @@ impl Flow {
                     .child(div().flex_1().min_w_0().child(body_el))
                     .into_any_element()
             }
-            None => render_leaf(&leaf),
+            None => render_leaf(&leaf, &rcx),
         };
         let mut row = div()
             .w_full()
