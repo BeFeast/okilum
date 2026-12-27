@@ -888,3 +888,630 @@ fn a_failed_autosave_keeps_the_text_and_says_so(cx: &mut TestAppContext) {
     wait(visual, 3000);
     assert_eq!(on_disk(&f), "original", "no retry loop until the next edit");
 }
+
+/// Ctrl+S and its short delay, with every worker it starts run to the end.
+fn press_save(f: &Fixture, visual: &mut VisualTestContext) {
+    f.reader.update(visual, |r| r.request_source_save());
+    visual.run_until_parked();
+    wait(visual, 40);
+}
+
+fn press(visual: &mut VisualTestContext, key: &str) {
+    let modifier = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    visual.simulate_keystrokes(&format!("{modifier}-{key}"));
+    visual.run_until_parked();
+}
+
+fn text(f: &Fixture, visual: &mut VisualTestContext) -> String {
+    input(f, visual).read_with(visual, |v, _| v.value().to_string())
+}
+
+/// #4430: Save must not write on the UI thread. There it waits for the disk,
+/// and for a running autosave, with the window frozen.
+#[gpui::test]
+fn issue4430_save_leaves_the_writing_to_a_worker(cx: &mut TestAppContext) {
+    let (f, visual) = open(cx, "original");
+    type_at_start(&f, visual, "a");
+    f.reader.update(visual, |r| r.request_source_save());
+    visual.run_until_parked();
+    // The file as it is whenever the window is told to paint. A save on the UI
+    // thread is over by its first notification, one on a worker is not.
+    let painted = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (seen, file) = (painted.clone(), f.file.clone());
+    let _painted = f.reader.observe(visual, move || {
+        seen.borrow_mut()
+            .push(std::fs::read_to_string(&file).unwrap())
+    });
+    wait(visual, 40);
+    assert_eq!(
+        painted.borrow().first().map(String::as_str),
+        Some("original"),
+        "the window wrote the file itself"
+    );
+    assert_eq!(on_disk(&f), "aoriginal");
+    f.reader.read_with(visual, |r| {
+        assert!(!r.source_is_dirty());
+        assert!(r.link_notice().is_none(), "{:?}", r.link_notice());
+    });
+}
+
+/// #4430: Undo, save, Redo, and Save while the automatic save of the redone
+/// text is still on the disk. Save waits for it without a second writer and
+/// then runs at once: no key and no pause is needed.
+#[gpui::test]
+fn issue4430_save_after_redo_during_an_autosave_runs_right_after_it(cx: &mut TestAppContext) {
+    let (f, visual) = open(cx, "original");
+    type_at_start(&f, visual, "a");
+    wait(visual, 1200);
+    press(visual, "z");
+    press_save(&f, visual);
+    assert_eq!(on_disk(&f), "original");
+    press(visual, "y");
+    assert_eq!(text(&f, visual), "aoriginal");
+    let input_id = input(&f, visual).entity_id();
+    let saves = f.reader.update(visual, |r| r.set_autosaving("aoriginal"));
+    type_at_start(&f, visual, "b");
+    press_save(&f, visual);
+    assert_eq!(on_disk(&f), "original", "one writer at a time");
+    f.reader.read_with(visual, |r| assert!(r.source_is_dirty()));
+    std::fs::write(&f.file, "aoriginal").unwrap();
+    f.reader.update(visual, |r| {
+        r.autosaved(input_id, saves, "aoriginal".into(), Ok(Save::Saved), None)
+    });
+    visual.run_until_parked();
+    assert_eq!(on_disk(&f), "baoriginal", "no key and no pause needed");
+    f.reader.read_with(visual, |r| {
+        assert!(!r.conflict_detected() && !r.source_is_dirty())
+    });
+}
+
+/// #4430: a Save asked for during a save that fails is still tried.
+#[gpui::test]
+fn issue4430_save_during_a_failing_autosave_is_tried(cx: &mut TestAppContext) {
+    let (f, visual) = open(cx, "original");
+    type_at_start(&f, visual, "a");
+    let input_id = input(&f, visual).entity_id();
+    let saves = f.reader.update(visual, |r| r.set_autosaving("aoriginal"));
+    press_save(&f, visual);
+    assert_eq!(on_disk(&f), "original");
+    f.reader.update(visual, |r| {
+        let failed = Err(anyhow::anyhow!("injected"));
+        r.autosaved(input_id, saves, "aoriginal".into(), failed, None)
+    });
+    visual.run_until_parked();
+    assert_eq!(on_disk(&f), "aoriginal");
+    f.reader.read_with(visual, |r| assert!(!r.save_failed()));
+}
+
+#[gpui::test]
+fn issue4430_two_quick_saves_and_an_edit_in_the_same_turn(cx: &mut TestAppContext) {
+    let (f, visual) = open(cx, "original");
+    type_at_start(&f, visual, "a");
+    f.reader.update(visual, |r| r.request_source_save());
+    f.reader.update(visual, |r| r.request_source_save());
+    wait(visual, 40);
+    assert_eq!(on_disk(&f), "aoriginal");
+    // Save, and an edit before the save has run: the save takes it along.
+    let input = input(&f, visual);
+    f.reader.update(visual, |r| r.request_source_save());
+    visual.update(|window, cx| {
+        input.update(cx, |input, cx| {
+            input.replace_text_in_range(Some(0..0), "b", window, cx)
+        })
+    });
+    wait(visual, 40);
+    assert_eq!(on_disk(&f), "baoriginal");
+    f.reader.read_with(visual, |r| {
+        assert!(!r.conflict_detected() && !r.source_is_dirty());
+    });
+}
+
+/// #4430: an outside change stays, whichever save meets it, and Save keeps
+/// both versions.
+#[gpui::test]
+fn issue4430_an_outside_change_before_a_waiting_save_stays(cx: &mut TestAppContext) {
+    for during_autosave in [false, true] {
+        let (f, visual) = open(cx, "original");
+        type_at_start(&f, visual, "a");
+        if during_autosave {
+            let input_id = input(&f, visual).entity_id();
+            let saves = f.reader.update(visual, |r| r.set_autosaving("aoriginal"));
+            press_save(&f, visual);
+            std::fs::write(&f.file, "theirs").unwrap();
+            f.reader.update(visual, |r| {
+                r.autosaved(
+                    input_id,
+                    saves,
+                    "aoriginal".into(),
+                    Ok(Save::Conflict),
+                    None,
+                )
+            });
+            visual.run_until_parked();
+        } else {
+            std::fs::write(&f.file, "theirs").unwrap();
+            press_save(&f, visual);
+        }
+        assert_eq!(on_disk(&f), "theirs", "never written over");
+        f.reader.read_with(visual, |r| {
+            assert!(r.conflict_detected());
+            assert!(r.link_notice().is_some());
+            assert_eq!(r.input().read(r.cx()).value().as_ref(), "aoriginal");
+        });
+        let copies: Vec<_> = std::fs::read_dir(f.file.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| *p != f.file && p.extension().is_some_and(|e| e == "md"))
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .collect();
+        assert_eq!(copies, ["aoriginal"], "Save keeps both versions");
+        visual.update(|window, _| window.remove_window());
+    }
+}
+
+/// #4430: Save with nothing to write looks at the file, not only at what the
+/// editor remembers of it.
+#[gpui::test]
+fn issue4430_a_clean_save_checks_the_file(cx: &mut TestAppContext) {
+    let (f, visual) = open(cx, "original");
+    type_at_start(&f, visual, "a");
+    press_save(&f, visual);
+    assert_eq!(on_disk(&f), "aoriginal");
+    std::fs::write(&f.file, "theirs").unwrap();
+    press_save(&f, visual);
+    assert_eq!(on_disk(&f), "theirs");
+    assert_eq!(text(&f, visual), "theirs", "the window shows the file");
+}
+
+/// #4430: a Save the disk does not answer says so, and the notice goes with
+/// the answer. The recovery draft holds the newest text meanwhile.
+#[gpui::test]
+fn issue4430_a_stuck_save_says_why_and_the_draft_has_the_text(cx: &mut TestAppContext) {
+    for answered in [true, false] {
+        let (f, visual) = open(cx, "original");
+        type_at_start(&f, visual, "a");
+        let input_id = input(&f, visual).entity_id();
+        let saves = f.reader.update(visual, |r| r.set_autosaving("aoriginal"));
+        type_at_start(&f, visual, "b");
+        press_save(&f, visual);
+        wait(visual, 1000);
+        f.reader
+            .read_with(visual, |r| assert!(r.link_notice().is_none()));
+        wait(visual, 1200);
+        f.reader.read_with(visual, |r| {
+            let notice = r.link_notice().expect("a visible reason");
+            assert!(notice.starts_with("Still saving"), "{notice}");
+        });
+        if answered {
+            std::fs::write(&f.file, "aoriginal").unwrap();
+            f.reader.update(visual, |r| {
+                r.autosaved(input_id, saves, "aoriginal".into(), Ok(Save::Saved), None)
+            });
+            visual.run_until_parked();
+            assert_eq!(on_disk(&f), "baoriginal");
+            f.reader
+                .read_with(visual, |r| assert!(r.link_notice().is_none()));
+        } else {
+            // The app dies before the disk answers.
+            f.reader.update(visual, |r| r.drop_editing());
+            visual.run_until_parked();
+            let drafts = f._temp.path().join("state/editor-drafts");
+            let recovered = FileEditor::open(&f.file, &drafts).unwrap();
+            assert_eq!(recovered.text(), "baoriginal");
+        }
+        visual.update(|window, _| window.remove_window());
+    }
+}
+
+/// #4430: a Save that can write neither the note nor the recovery copy says
+/// the stronger of the two.
+#[cfg(unix)]
+#[gpui::test]
+fn issue4430_a_save_without_a_recovery_copy_says_so(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let (f, visual) = open(cx, "original");
+    type_at_start(&f, visual, "a");
+    let drafts = f._temp.path().join("state/editor-drafts");
+    let set =
+        |mode| std::fs::set_permissions(&drafts, std::fs::Permissions::from_mode(mode)).unwrap();
+    set(0o555);
+    let refused = std::fs::write(drafts.join("probe"), "").is_err();
+    press_save(&f, visual);
+    set(0o755);
+    if !refused {
+        // Running as a user that ignores directory permissions.
+        return;
+    }
+    assert_eq!(on_disk(&f), "original");
+    f.reader.read_with(visual, |r| {
+        assert!(r.save_failed());
+        assert_eq!(r.link_notice().as_deref(), Some(DRAFT_WRITE_NOTICE));
+    });
+    // The next Save works again and takes the notice away.
+    press_save(&f, visual);
+    assert_eq!(on_disk(&f), "aoriginal");
+    f.reader
+        .read_with(visual, |r| assert!(r.link_notice().is_none()));
+}
+
+fn copies(f: &Fixture) -> Vec<String> {
+    std::fs::read_dir(f.file.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| *p != f.file && p.extension().is_some_and(|e| e == "md"))
+        .map(|p| std::fs::read_to_string(p).unwrap())
+        .collect()
+}
+
+/// #4430: the key itself, long before the automatic save is due.
+#[gpui::test]
+fn issue4430_the_save_key_writes_the_note(cx: &mut TestAppContext) {
+    let (f, visual) = open(cx, "original");
+    type_at_start(&f, visual, "a");
+    let entity = input(&f, visual);
+    visual.update(|window, cx| entity.focus_handle(cx).focus(window, cx));
+    visual.run_until_parked();
+    assert_eq!(on_disk(&f), "original");
+    press(visual, "s");
+    wait(visual, 40);
+    assert_eq!(on_disk(&f), "aoriginal");
+}
+
+/// #4430 review: a Save meets an outside change, and Read or another save on
+/// the UI thread comes before the worker's answer. The copy is still made, so
+/// Reload cannot take the text away.
+#[gpui::test]
+fn issue4430_a_save_overtaken_by_another_still_keeps_both(cx: &mut TestAppContext) {
+    for waiting in [false, true] {
+        for read in [false, true] {
+            let (f, visual) = open(cx, "original");
+            type_at_start(&f, visual, "a");
+            std::fs::write(&f.file, "theirs").unwrap();
+            f.reader.update_in(visual, |r, window| {
+                r.save_explicit();
+                if waiting {
+                    r.save_explicit();
+                }
+                if read {
+                    r.toggle_source(window);
+                } else {
+                    assert!(!r.save_source());
+                }
+            });
+            visual.run_until_parked();
+            assert_eq!(on_disk(&f), "theirs");
+            assert_eq!(copies(&f), ["aoriginal"], "waiting {waiting}, read {read}");
+            f.reader
+                .update_in(visual, |r, window| r.resolve_source(true, window));
+            visual.run_until_parked();
+            assert_eq!(text(&f, visual), "theirs");
+            assert_eq!(copies(&f), ["aoriginal"]);
+            visual.update(|window, _| window.remove_window());
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    Commit,
+    CancelWithAnEdit,
+    /// The input method lets go of the text and reports nothing.
+    CancelSilently,
+}
+
+/// #4430 review: unfinished input method text stays out of the file, for a
+/// Save that waits for another one and for one pressed inside the composition.
+/// The Save runs once the composition is over, however it ends.
+#[gpui::test]
+fn issue4430_a_save_waits_for_the_composition(cx: &mut TestAppContext) {
+    for live in [false, true] {
+        for waiting in [true, false] {
+            for end in [End::Commit, End::CancelWithAnEdit, End::CancelSilently] {
+                let case = format!("live {live}, waiting {waiting}, {end:?}");
+                let (f, visual) = open(cx, "original");
+                if live {
+                    f.reader
+                        .update_in(visual, |r, window| r.set_live_preview(true, window));
+                    visual.run_until_parked();
+                }
+                type_at_start(&f, visual, "a");
+                let entity = input(&f, visual);
+                f.reader.update_in(visual, |r, window| {
+                    let host = r.live_host();
+                    if waiting {
+                        r.save_explicit();
+                    }
+                    if live {
+                        host.update(r.cx(), |h, cx| {
+                            h.replace_and_mark_text_in_range(Some(0..0), "か", None, window, cx)
+                        });
+                    } else {
+                        entity.update(r.cx(), |i, cx| {
+                            i.replace_and_mark_text_in_range(Some(0..0), "か", None, window, cx)
+                        });
+                    }
+                    r.save_explicit();
+                });
+                visual.run_until_parked();
+                // Long enough for the automatic save as well.
+                wait(visual, 2500);
+                let before = if waiting { "aoriginal" } else { "original" };
+                assert_eq!(on_disk(&f), before, "{case}: not the unfinished text");
+                f.reader.update_in(visual, |r, window| {
+                    let host = r.live_host();
+                    let finish = |i: &mut dyn FnMut(&str)| match end {
+                        End::Commit => i("漢"),
+                        _ => i(""),
+                    };
+                    if end == End::CancelSilently {
+                        if live {
+                            host.update(r.cx(), |h, cx| h.unmark_text(window, cx));
+                        } else {
+                            entity.update(r.cx(), |i, cx| i.unmark_text(window, cx));
+                        }
+                    } else if live {
+                        host.update(r.cx(), |h, cx| {
+                            finish(&mut |t| h.replace_text_in_range(None, t, window, cx))
+                        });
+                    } else {
+                        entity.update(r.cx(), |i, cx| {
+                            finish(&mut |t| i.replace_text_in_range(None, t, window, cx))
+                        });
+                    }
+                });
+                visual.run_until_parked();
+                // Before the automatic save can be due.
+                wait(visual, 150);
+                let after = match end {
+                    End::Commit => "漢aoriginal",
+                    End::CancelWithAnEdit => "aoriginal",
+                    End::CancelSilently => "かaoriginal",
+                };
+                assert_eq!(text(&f, visual), after, "{case}: control");
+                assert_eq!(on_disk(&f), after, "{case}: the Save was kept");
+                visual.update(|window, _| window.remove_window());
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Leave {
+    /// To Source from Live Preview, or the other way round.
+    Mode,
+    Find,
+    AnotherPanel,
+}
+
+/// #4430, second review: an editor that is no longer the input never hears how
+/// its composition ended. A Save asked for before or after that is written, and
+/// so is the text without any Save.
+#[gpui::test]
+fn issue4430_a_composition_ends_with_the_editor(cx: &mut TestAppContext) {
+    let mut wrong = Vec::new();
+    for live in [true, false] {
+        for leave in [Leave::Mode, Leave::Find, Leave::AnotherPanel] {
+            for save in ["before", "after", "none"] {
+                let (f, visual) = open(cx, "original");
+                visual.update(|window, _| window.activate_window());
+                f.reader
+                    .update_in(visual, |r, window| r.set_live_preview(live, window));
+                let entity = input(&f, visual);
+                visual.update(|window, cx| entity.focus_handle(cx).focus(window, cx));
+                visual.run_until_parked();
+                f.reader.compose(visual, live, "か");
+                visual.run_until_parked();
+                if save == "before" {
+                    f.reader.update(visual, |r| r.save_explicit());
+                }
+                f.reader.update_in(visual, |r, window| match leave {
+                    Leave::Mode => r.set_live_preview(!live, window),
+                    Leave::Find => r.open_source_find(),
+                    Leave::AnotherPanel => r.focus_tree(window),
+                });
+                visual.run_until_parked();
+                if save == "after" {
+                    f.reader.update(visual, |r| r.save_explicit());
+                    visual.run_until_parked();
+                }
+                // A Save is due at once; the automatic save has its second.
+                wait(visual, if save == "none" { 2200 } else { 150 });
+                assert_eq!(text(&f, visual), "かoriginal", "control");
+                if on_disk(&f) != "かoriginal" {
+                    wrong.push(format!("live {live}, {leave:?}, save {save}"));
+                }
+                visual.update(|window, _| window.remove_window());
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "not in the file: {wrong:#?}");
+}
+
+/// #4430, second review: a Save inside a composition that goes on says why it
+/// waits, writes nothing unfinished, and runs in the end.
+#[gpui::test]
+fn issue4430_a_long_composition_is_told(cx: &mut TestAppContext) {
+    let (f, visual) = open(cx, "original");
+    f.reader.compose(visual, false, "か");
+    press_save(&f, visual);
+    wait(visual, 4000);
+    f.reader
+        .read_with(visual, |r| assert!(r.link_notice().is_none()));
+    wait(visual, 1200);
+    f.reader.read_with(visual, |r| {
+        let notice = r.link_notice().expect("a visible reason");
+        assert!(notice.contains("composing"), "{notice}");
+    });
+    assert_eq!(on_disk(&f), "original");
+    let entity = input(&f, visual);
+    visual.update(|window, cx| {
+        entity.update(cx, |i, cx| i.replace_text_in_range(None, "漢", window, cx))
+    });
+    wait(visual, 150);
+    assert_eq!(on_disk(&f), "漢original");
+    f.reader
+        .read_with(visual, |r| assert!(r.link_notice().is_none()));
+}
+
+/// #4430, third review: the answer to a Save is a conflict and a composition
+/// is open. The copy is made at once, so Reload loses nothing, and the
+/// unfinished text stays out of the note.
+#[gpui::test]
+fn issue4430_a_conflict_inside_a_composition_makes_the_copy(cx: &mut TestAppContext) {
+    for live in [true, false] {
+        for waiting in [false, true] {
+            let case = format!("live {live}, waiting {waiting}");
+            let (f, visual) = open(cx, "original");
+            f.reader
+                .update_in(visual, |r, window| r.set_live_preview(live, window));
+            type_at_start(&f, visual, "a");
+            std::fs::write(&f.file, "theirs").unwrap();
+            f.reader.update(visual, |r| {
+                r.save_explicit();
+                if waiting {
+                    r.save_explicit();
+                }
+            });
+            // Real worker; the composition starts before its answer is taken.
+            f.reader.compose(visual, live, "か");
+            visual.run_until_parked();
+            assert_eq!(on_disk(&f), "theirs", "{case}");
+            assert!(
+                copies(&f).iter().any(|c| c.ends_with("aoriginal")),
+                "{case}: no copy"
+            );
+            f.reader
+                .update_in(visual, |r, window| r.resolve_source(true, window));
+            visual.run_until_parked();
+            assert_eq!(text(&f, visual), "theirs", "{case}");
+            assert!(
+                copies(&f).iter().any(|c| c.ends_with("aoriginal")),
+                "{case}"
+            );
+            visual.update(|window, _| window.remove_window());
+        }
+    }
+}
+
+/// The outside change is gone again when the answer comes: the unfinished text
+/// is not written then either.
+#[gpui::test]
+fn issue4430_a_past_conflict_writes_no_unfinished_text(cx: &mut TestAppContext) {
+    let (f, visual) = open(cx, "original");
+    type_at_start(&f, visual, "a");
+    f.reader.update(visual, |r| r.save_explicit());
+    // Everything below happens before the real worker's own answer.
+    let entity = input(&f, visual);
+    let seen = f.reader.update_in(visual, |r, window| {
+        entity.update(r.cx(), |i, cx| {
+            i.replace_and_mark_text_in_range(Some(0..0), "か", None, window, cx)
+        });
+        r.save_met_a_conflict("theirs");
+        std::fs::read_to_string(&f.file).unwrap()
+    });
+    assert!(!seen.contains('か'), "{seen}");
+    assert_eq!(copies(&f), ["かaoriginal"]);
+}
+
+/// Ctrl+S pressed just before the answer keeps its turn: what is typed in its
+/// short delay is in a copy too.
+#[gpui::test]
+fn issue4430_a_conflict_keeps_the_save_in_its_delay(cx: &mut TestAppContext) {
+    let (f, visual) = open(cx, "original");
+    type_at_start(&f, visual, "a");
+    std::fs::write(&f.file, "theirs").unwrap();
+    f.reader.update(visual, |r| {
+        r.save_explicit();
+        r.request_source_save();
+    });
+    visual.run_until_parked();
+    assert_eq!(copies(&f), ["aoriginal"]);
+    type_at_start(&f, visual, "b");
+    wait(visual, 40);
+    let mut copies = copies(&f);
+    copies.sort();
+    assert_eq!(copies, ["aoriginal", "baoriginal"]);
+}
+
+/// A conflict found while a Save waits for a composition, and Reload at once.
+#[gpui::test]
+fn issue4430_reload_during_a_waiting_save_makes_the_copy(cx: &mut TestAppContext) {
+    for live in [true, false] {
+        let (f, visual) = open(cx, "original");
+        f.reader
+            .update_in(visual, |r, window| r.set_live_preview(live, window));
+        type_at_start(&f, visual, "a");
+        f.reader.compose(visual, live, "か");
+        f.reader.update(visual, |r| r.save_explicit());
+        std::fs::write(&f.file, "theirs").unwrap();
+        refresh(&f, visual);
+        f.reader
+            .read_with(visual, |r| assert!(r.conflict_detected(), "control"));
+        f.reader
+            .update_in(visual, |r, window| r.resolve_source(true, window));
+        visual.run_until_parked();
+        assert_eq!(text(&f, visual), "theirs");
+        assert_eq!(copies(&f), ["かaoriginal"], "live {live}");
+        visual.update(|window, _| window.remove_window());
+    }
+}
+
+/// #4430, third review: only the window becomes inactive. The input method may
+/// still finish in this editor and its text must be there once. If the window
+/// comes back with another panel focused, the text counts as typed.
+#[gpui::test]
+fn issue4430_an_inactive_window_keeps_the_composition(cx: &mut TestAppContext) {
+    for live in [true, false] {
+        for finish in [true, false] {
+            let case = format!("live {live}, finish {finish}");
+            let (f, visual) = open(cx, "original");
+            visual.update(|window, _| window.activate_window());
+            f.reader
+                .update_in(visual, |r, window| r.set_live_preview(live, window));
+            let entity = input(&f, visual);
+            visual.update(|window, cx| entity.focus_handle(cx).focus(window, cx));
+            visual.run_until_parked();
+            f.reader.compose(visual, live, "か");
+            visual.run_until_parked();
+            visual.deactivate_window();
+            visual.update(|window, _| assert!(!window.is_window_active(), "control"));
+            f.reader.update(visual, |r| r.save_explicit());
+            wait(visual, 5200);
+            assert_eq!(on_disk(&f), "original", "{case}: unfinished");
+            f.reader.read_with(visual, |r| {
+                let notice = r.link_notice().expect("a visible reason");
+                assert!(notice.contains("composing"), "{notice}");
+            });
+            let after = if finish {
+                f.reader.update_in(visual, |r, window| {
+                    let host = r.live_host();
+                    if live {
+                        host.update(r.cx(), |h, cx| {
+                            h.replace_text_in_range(None, "漢", window, cx)
+                        });
+                    } else {
+                        entity.update(r.cx(), |i, cx| {
+                            i.replace_text_in_range(None, "漢", window, cx)
+                        });
+                    }
+                });
+                "漢original"
+            } else {
+                f.reader.update_in(visual, |r, window| {
+                    r.focus_tree(window);
+                    window.activate_window();
+                });
+                visual.run_until_parked();
+                "かoriginal"
+            };
+            wait(visual, 150);
+            assert_eq!(text(&f, visual), after, "{case}: once");
+            assert_eq!(on_disk(&f), after, "{case}: saved");
+            visual.update(|window, _| window.remove_window());
+        }
+    }
+}

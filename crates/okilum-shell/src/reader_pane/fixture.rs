@@ -228,6 +228,30 @@ impl PaneReader {
         });
     }
 
+    /// Save, type `typed`, Save again and go to the other pane, all before the
+    /// worker of the first Save has run.
+    pub fn save_type_save_and_leave(&self, visual: &mut VisualTestContext, typed: Option<&str>) {
+        self.entity.update_in(visual, |r, window, cx| {
+            r.save_explicit(cx);
+            if let Some(typed) = typed {
+                let input = r.pane.editing.as_ref().unwrap().input().clone();
+                input.update(cx, |input, cx| {
+                    input.replace_text_in_range(Some(0..0), typed, window, cx)
+                });
+                r.save_explicit(cx);
+            }
+            r.focus_other_pane(window, cx);
+        });
+    }
+
+    /// The other pane's note is shown as saved, with nothing left to protect.
+    pub fn other_is_clean(&self, visual: &mut VisualTestContext) -> bool {
+        self.entity.read_with(visual, |r, cx| {
+            let other = &r.split.as_ref().unwrap().other;
+            !other.editing.as_ref().unwrap().is_dirty(cx)
+        })
+    }
+
     pub fn leave_source(&self, visual: &mut VisualTestContext) -> bool {
         self.entity.update(visual, |r, cx| r.leave_source(cx))
     }
@@ -348,6 +372,53 @@ impl PaneReader {
         self.entity.read_with(visual, |r, _| {
             r.split.as_ref().unwrap().other.deferred.is_empty()
         })
+    }
+
+    /// What the window shows, both panes together.
+    pub fn shown_notice(&self, visual: &mut VisualTestContext) -> Option<String> {
+        self.entity.read_with(visual, |r, _| {
+            reader_toast::notice_text(&[
+                r.link_notice.clone(),
+                r.split
+                    .as_ref()
+                    .and_then(|split| split.other.notice.clone()),
+            ])
+        })
+    }
+
+    /// A move of another note of this window runs, or is over.
+    pub fn set_moving(&self, visual: &mut VisualTestContext, moving: bool) {
+        self.entity.update(visual, |r, cx| {
+            if moving {
+                r.move_applying = true;
+            } else {
+                r.finish_move_editor(cx);
+            }
+        });
+    }
+
+    /// The listing of the vault's folder is answered: refused, or in order.
+    pub fn list_folder(&self, visual: &mut VisualTestContext, refused: bool) {
+        self.entity
+            .update(visual, |r, cx| r.answer_root_listing(refused, cx));
+    }
+
+    pub fn set_notice(&self, visual: &mut VisualTestContext, notice: &str) {
+        self.entity.update(visual, |r, cx| {
+            r.link_notice = Some(notice.into());
+            cx.notify();
+        });
+    }
+
+    pub fn request_save(&self, visual: &mut VisualTestContext) {
+        self.entity.update(visual, |r, cx| r.save_explicit(cx));
+    }
+
+    /// Starts an input method composition in the active pane's editor.
+    pub fn compose(&self, visual: &mut VisualTestContext, live: bool, text: &str) {
+        self.entity.update_in(visual, |r, window, cx| {
+            r.editing_compose(live, text, window, cx);
+        });
     }
 
     pub fn link_notice(&self, visual: &mut VisualTestContext) -> Option<String> {

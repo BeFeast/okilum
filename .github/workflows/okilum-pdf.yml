@@ -15,6 +15,7 @@ on:
       - 'scripts/pdfium-setup.py'
       - 'scripts/windows/pack.sh'
       - 'crates/okilum-pdf*/**'
+      - 'crates/okilum-text-platform/**'
   workflow_dispatch:
   # okilum-pdf-beta.yml runs this matrix for one exact main source (unsigned beta).
   workflow_call:

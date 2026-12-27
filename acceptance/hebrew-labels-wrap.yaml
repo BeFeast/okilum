@@ -1,0 +1,67 @@
+# #4446: labels that start in Hebrew wrap in their box, from the right, and lose
+# no text: the excerpts of "Linked from" and the details of a log record.
+appearance: light
+preferences:
+  note_open_mode: read
+note: |
+  Harbor ledger
+
+  Last words
+generate:
+  - path: Hebrew.md
+    kind: text
+    text: |
+      נמל קטן על החוף ומגדלור גבוה שמאיר את הים בלילה [[scenario]] לכל הספינות החוזרות הביתה אחרי מסע ארוך מאוד
+  - path: Mixed.md
+    kind: text
+    text: |
+      Boats at the harbor נמל קטן על החוף ומגדלור גבוה שמאיר [[scenario]] את הים בלילה and home again
+  - path: English.md
+    kind: text
+    text: |
+      A small harbor on the coast and a tall lighthouse that lights the sea at night [[scenario]] for all the ships
+  - path: app.log
+    kind: text
+    text: |
+      {"time":"2026-12-27T08:00:00Z","level":"info","message":"נמל קטן על החוף ומגדלור גבוה שמאיר את הים בלילה לכל הספינות החוזרות הביתה אחרי מסע ארוך מאוד בין האיים הרחוקים של הים הגדול והעמוק src/harbor.rs:12"}
+      {"time":"2026-12-27T08:00:01Z","level":"info","message":"A small harbor on the coast and a tall lighthouse that lights the sea at night for all the ships that come home src/harbor.rs:12"}
+region: [290, 90, 780, 640]
+ready_text: Harbor ledger
+rig:
+  persistent_pointer: true
+steps:
+  - id: hebrew-excerpt-starts-right
+    wait: 4
+    text: Harbor ledger
+    pixels: {region: [1312, 282, 40, 16], expression: 'r<0.6 && b<0.65 ? 1 : 0', min: 25, max: 200}
+  - id: name-of-the-note-is-marked
+    region: [1088, 214, 270, 330]
+    text: [scenario, for all the ships]
+    pixels: {region: [1240, 298, 60, 18], expression: 'b-r>0.1 ? 1 : 0', min: 600, max: 1000}
+  - id: third-row
+    region: [1088, 214, 270, 330]
+    text: and home again
+    pixels: {region: [1246, 318, 108, 16], expression: 'r<0.6 && b<0.65 ? 1 : 0', min: 50, max: 400}
+  - id: click-opens-the-source
+    click: [1330, 307]
+    wait: 2
+    region: [380, 56, 130, 30]
+    text: Hebrew
+    # The place it opens at is marked for a moment.
+    pixels: {region: [662, 140, 350, 24], expression: 'r>0.9 && b<0.6 ? 1 : 0', min: 4000, max: 8400}
+  - id: log
+    click_word: app.log
+    click_region: [0, 120, 279, 300]
+    wait: 3
+    text: Message
+  - id: whole-message
+    click: [700, 211]
+    wait: 2
+    text: Record 1 of 2
+    pixels: {region: [296, 540, 780, 14], expression: 'r<0.6 && b<0.65 ? 1 : 0', min: 400, max: 3000}
+  - id: value-of-the-field
+    text: Record 1 of 2
+    pixels: {region: [480, 637, 540, 14], expression: 'r<0.6 && b<0.65 ? 1 : 0', min: 300, max: 3000}
+  - id: link-in-the-value
+    text: Record 1 of 2
+    pixels: {region: [705, 656, 100, 16], expression: 'b-r>0.45 ? 1 : 0', min: 60, max: 700}

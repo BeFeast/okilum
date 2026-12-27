@@ -10,6 +10,7 @@ pub(crate) use link_complete::ShowCodeLanguages;
 mod context_menu;
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use context_menu::fixture as context_menu_fixture;
+mod explicit_save;
 mod external_edit;
 /// Entry points for the autosave and mode navigation integration harnesses (#4093, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
@@ -240,6 +241,7 @@ pub(super) struct Editing {
     recovery_task: Option<Task<()>>,
     recovery_pending: Option<recovery::Pending>,
     save_pending: bool,
+    explicit_save: explicit_save::ExplicitSave,
     /// The text an autosave is writing on a worker (#1353).
     autosaving: Option<DraftText>,
     autosave_schedule: AutosaveSchedule,
@@ -650,6 +652,7 @@ impl Editing {
             recovery_task,
             recovery_pending,
             save_pending,
+            explicit_save,
             autosaving,
             autosave_schedule,
             focus_save_pending,
@@ -692,6 +695,7 @@ impl Editing {
             recovery_task,
             recovery_pending,
             save_pending,
+            explicit_save,
             autosaving,
             autosave_schedule,
             focus_save_pending,
@@ -802,6 +806,7 @@ impl Reader {
                 .markdown
                 .then(|| reader_image_actions::source_hover(cx.entity().downgrade()));
             editing.live_host.update(cx, |host, cx| {
+                host.end_composition(cx);
                 host.set_projection_provider(None, cx);
             });
             editing.input.update(cx, |input, cx| {
@@ -1671,11 +1676,18 @@ impl Reader {
             },
         );
         let blurred = input.entity_id();
-        let blur = cx.on_blur(&input.focus_handle(cx), window, move |this, window, cx| {
+        let focus = input.focus_handle(cx);
+        let blur = cx.on_blur(&focus.clone(), window, move |this, window, cx| {
+            // Only the window became inactive: the input method may still
+            // finish here, and would insert its text a second time.
+            let still_input = !window.is_window_active() && focus.is_focused(window);
             // History is a read-only detour; preserve a dirty live buffer.
             // Focus moving to the other pane swaps first: save the pane whose
             // editor lost focus, not the one that gained it (#773).
             this.with_pane_of_input(blurred, cx, |this, cx| {
+                if let Some(editing) = this.pane.editing.as_ref().filter(|_| !still_input) {
+                    editing.end_composition(window, cx);
+                }
                 if this.active_timeline().is_none() {
                     this.save_source_in_background(window, cx);
                 }
@@ -1861,6 +1873,7 @@ impl Reader {
             recovery_task: None,
             recovery_pending: None,
             save_pending: false,
+            explicit_save: Default::default(),
             autosaving: None,
             autosave_schedule: Default::default(),
             focus_save_pending: false,
@@ -1975,14 +1988,11 @@ impl Reader {
                 .timer(std::time::Duration::from_millis(32))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this
-                    .pane
-                    .editing
-                    .as_ref()
-                    .is_some_and(|e| e.input.entity_id() == input_id && e.save_pending)
-                {
-                    this.save_source_explicit(cx);
-                }
+                this.for_editor(input_id, cx, |this, cx| {
+                    if this.pane.editing.as_ref().is_some_and(|e| e.save_pending) {
+                        this.save_explicit(cx);
+                    }
+                });
             });
         })
         .detach();
@@ -2196,8 +2206,20 @@ impl Reader {
                             || editing.save_failed != was_save_failed
                             || editing.conflict.is_open() != was_compare;
                         if result == Save::Conflict {
+                            // The same version again: what is said about it,
+                            // such as the name of the copy, stays (#4430).
+                            let told = was_conflict
+                                && conflict
+                                    .as_deref()
+                                    .is_some_and(|disk| editing.conflict.is_noticed(disk))
+                                && had_notice
+                                    .as_deref()
+                                    .is_some_and(|n| n.starts_with(CONFLICT_NOTICE));
                             editing.conflict.found(conflict, cx);
-                            this.link_notice = Some(editing.conflict_notice().into());
+                            if !told {
+                                this.link_notice = Some(editing.conflict_notice().into());
+                                editing.conflict.noticed();
+                            }
                             this.describe_source_conflict(cx);
                         }
                         // In a conflict, the disk may hold a newer version than before.
@@ -2302,6 +2324,7 @@ impl Reader {
                 editing.conflict_detected = true;
                 editing.conflict.found(editing.store.current().ok(), cx);
                 self.link_notice = Some(editing.conflict_notice().into());
+                editing.conflict.noticed();
             }
             Ok(Save::Saved) => {
                 if editing.conflict_detected && editing.store.text() == text {
@@ -2490,6 +2513,11 @@ impl Reader {
         if self.read_only {
             return false;
         }
+        if self.move_applying && self.pane.editing.is_some() {
+            // Runs, with the copy, as soon as the move is over.
+            self.save_explicit(cx);
+            return false;
+        }
         if let Some(editing) = &mut self.pane.editing {
             editing.save_pending = false;
         }
@@ -2545,6 +2573,7 @@ impl Reader {
         // This save checks the disk itself, so a deferred refresh is moot.
         editing.refresh_deferred = false;
         editing.autosaving = None;
+        let asked = std::mem::take(&mut editing.explicit_save) != Default::default();
         // Lifecycle commands may run before SourceMutation subscribers. Capture
         // the canonical native revision directly, even in that same UI turn.
         let snapshot = editing.input.read(cx).source_snapshot();
@@ -2587,7 +2616,12 @@ impl Reader {
                 editing.protecting = false;
                 if matches!(
                     self.link_notice.as_deref(),
-                    Some(DRAFT_WRITE_NOTICE | AUTOSAVE_START_NOTICE)
+                    Some(
+                        DRAFT_WRITE_NOTICE
+                            | AUTOSAVE_START_NOTICE
+                            | explicit_save::SLOW_SAVE_NOTICE
+                            | explicit_save::COMPOSITION_NOTICE
+                    )
                 ) {
                     self.link_notice = None;
                 }
@@ -2605,6 +2639,7 @@ impl Reader {
                 editing.conflict_detected = true;
                 editing.conflict.found(editing.store.current().ok(), cx);
                 self.link_notice = Some(editing.conflict_notice().into());
+                editing.conflict.noticed();
                 cx.notify();
                 false
             }
@@ -2634,6 +2669,20 @@ impl Reader {
             // A blur/deactivate between the Save request and its next-frame
             // callback only protected the draft. It must not consume Save.
             self.pane.editing.as_mut().unwrap().save_pending = true;
+        }
+        // The worker's answer to a Save is ignored after this one, so what it
+        // would have done with a conflict is done here (#4430).
+        if !saved
+            && protected
+            && asked
+            && self.pane.deleted_note.is_none()
+            && self
+                .pane
+                .editing
+                .as_ref()
+                .is_some_and(|e| e.conflict_detected && e.conflict.disk().is_some())
+        {
+            self.keep_both_source(cx);
         }
         if !saved {
             self.describe_source_conflict(cx);
@@ -2692,7 +2741,6 @@ impl Reader {
         {
             return;
         }
-        let rules_scope = self.editing_in_rules_scope(cx);
         let Some(editing) = &mut self.pane.editing else {
             return;
         };
@@ -2703,19 +2751,31 @@ impl Reader {
         {
             return;
         }
-        // Mid-composition text is not what the person typed yet; the commit
-        // is an edit of its own and schedules the next autosave.
-        if editing
+        // Mid-composition text is not what the person typed yet. The commit is
+        // an edit of its own, but a composition can also end without one.
+        // Live Preview keeps its own mark, which the input does not know.
+        let marked = editing
             .input
-            .update(cx, |input, cx| input.marked_text_range(window, cx))
-            .is_some()
-        {
+            .update(cx, |input, cx| input.marked_text_range(window, cx));
+        if marked.is_some() || editing.live_host.read(cx).composing(cx) {
+            editing.autosave_schedule.deadline = None;
+            self.schedule_autosave(input_id, epoch, cx);
             return;
         }
         if !editing.store.has_pending_revision() {
             editing.focus_save_pending = false;
             return;
         }
+        self.start_save(input_id, cx);
+    }
+
+    /// Write the store's text on a worker. The caller has checked that no
+    /// other save is running and that there is something to write.
+    fn start_save(&mut self, input_id: EntityId, cx: &mut Context<Self>) {
+        let rules_scope = self.editing_in_rules_scope(cx);
+        let Some(editing) = &mut self.pane.editing else {
+            return;
+        };
         editing.focus_save_pending = false;
         editing.autosave_schedule.deadline = None;
         let text = editing.store.snapshot();
@@ -2730,6 +2790,7 @@ impl Reader {
         let copy = match copy {
             Ok(copy) => copy,
             Err(error) => {
+                editing.explicit_save = Default::default();
                 editing.save_failed = true;
                 self.link_notice = Some(AUTOSAVE_START_NOTICE.into());
                 diagnostic_error!("Autosave could not start: {error:#}");
@@ -2739,6 +2800,7 @@ impl Reader {
         };
         editing.autosaving = Some(text.clone());
         let saves = editing.saves;
+        let asked = editing.explicit_save != explicit_save::ExplicitSave::None;
         // Only SaveStatus displays autosaving; avoid invalidating cached SidePanels/Header.
         editing.save_status.update(cx, |_, cx| cx.notify());
         let worker = cx.background_executor().spawn(async move {
@@ -2749,15 +2811,23 @@ impl Reader {
             let conflict = matches!(result, Ok(Save::Conflict))
                 .then(|| copy.current().ok())
                 .flatten();
-            (result, copy.disk_stamp(), rules_revision, conflict)
+            // A Save asked for says when not even the recovery copy is safe.
+            let protected = !asked || result.is_ok() || copy.flush_draft().is_ok();
+            (
+                result,
+                copy.disk_stamp(),
+                rules_revision,
+                conflict,
+                protected,
+            )
         });
-        // The autosave belongs to this pane's editor even if another pane is
+        // The save belongs to this pane's editor even if another pane is
         // active when it finishes (#773).
         let pane = self.pane.id();
         cx.spawn(async move |this, cx| {
-            let (result, stamp, rules_revision, conflict) = worker.await;
+            let (result, stamp, rules_revision, conflict, protected) = worker.await;
             let _ = this.update(cx, move |this, cx| {
-                this.run_for_pane_without_window(pane, cx, move |this, cx| {
+                this.for_saved_editor(pane, input_id, cx, move |this, cx| {
                     let accepted = matches!(&result, Ok(Save::Saved))
                         && this.pane.editing.as_ref().is_some_and(|editing| {
                             editing.input.entity_id() == input_id
@@ -2765,6 +2835,13 @@ impl Reader {
                                 && editing.autosaving.as_ref() == Some(&text)
                         });
                     this.autosaved_observed(input_id, saves, text, result, stamp, conflict, cx);
+                    let failed = this.pane.editing.as_ref().is_some_and(|e| {
+                        e.input.entity_id() == input_id && e.saves == saves && e.save_failed
+                    });
+                    if !protected && failed {
+                        this.link_notice = Some(DRAFT_WRITE_NOTICE.into());
+                        cx.notify();
+                    }
                     if accepted {
                         if let Some((absolute_path, saved_revision)) = rules_revision {
                             this.agents_rules_saved(&absolute_path, &saved_revision, cx);
@@ -2792,7 +2869,12 @@ impl Reader {
         let Some(editing) = &mut self.pane.editing else {
             return;
         };
-        if editing.input.entity_id() != input_id || editing.autosaving.as_ref() != Some(&text) {
+        // A save on the UI thread came after this one started: it decided, and
+        // a save running now is a newer one.
+        if editing.input.entity_id() != input_id
+            || editing.saves != saves
+            || editing.autosaving.as_ref() != Some(&text)
+        {
             return;
         }
         editing.autosaving = None;
@@ -2804,12 +2886,7 @@ impl Reader {
         let had_save_failed = editing.save_failed;
         let had_conflict = editing.conflict_detected;
         let had_notice = self.link_notice.clone();
-        // A save on the UI thread came after this one started; it decided.
         editing.source_status.set(None);
-        if editing.saves != saves {
-            cx.notify();
-            return;
-        }
         match result {
             Ok(Save::Saved) => {
                 // The recovery copy of a large note is written off the UI thread too.
@@ -2825,23 +2902,28 @@ impl Reader {
                         .spawn(async move { write.persist() })
                         .await;
                     let _ = this.update(cx, |this, cx| {
-                        let Some(editing) = this.pane.editing.as_mut().filter(|e| {
-                            e.input.entity_id() == input_id && e.recovery_epoch == epoch
-                        }) else {
-                            return;
-                        };
-                        editing.protecting = false;
-                        editing.save_status.update(cx, |_, cx| cx.notify());
-                        if let Err(error) = result {
-                            editing.save_failed = true;
-                            diagnostic_error!(
-                                "Autosaved, but recovery acknowledgement failed: {error:#}"
-                            );
-                            this.link_notice = Some(DRAFT_WRITE_NOTICE.into());
-                            cx.notify();
-                        } else if this.panels.notes && this.has_open_vault_notes() {
-                            cx.notify();
-                        }
+                        this.for_editor(input_id, cx, |this, cx| {
+                            let Some(editing) = this
+                                .pane
+                                .editing
+                                .as_mut()
+                                .filter(|e| e.recovery_epoch == epoch)
+                            else {
+                                return;
+                            };
+                            editing.protecting = false;
+                            editing.save_status.update(cx, |_, cx| cx.notify());
+                            if let Err(error) = result {
+                                editing.save_failed = true;
+                                diagnostic_error!(
+                                    "Autosaved, but recovery acknowledgement failed: {error:#}"
+                                );
+                                this.link_notice = Some(DRAFT_WRITE_NOTICE.into());
+                                cx.notify();
+                            } else if this.panels.notes && this.has_open_vault_notes() {
+                                cx.notify();
+                            }
+                        });
                     });
                 })
                 .detach();
@@ -2852,7 +2934,12 @@ impl Reader {
                 editing.save_failed = false;
                 if matches!(
                     self.link_notice.as_deref(),
-                    Some(DRAFT_WRITE_NOTICE | AUTOSAVE_START_NOTICE)
+                    Some(
+                        DRAFT_WRITE_NOTICE
+                            | AUTOSAVE_START_NOTICE
+                            | explicit_save::SLOW_SAVE_NOTICE
+                            | explicit_save::COMPOSITION_NOTICE
+                    )
                 ) {
                     self.link_notice = None;
                 }
@@ -2874,6 +2961,7 @@ impl Reader {
                 editing.conflict_detected = true;
                 editing.conflict.found(conflict, cx);
                 self.link_notice = Some(editing.conflict_notice().into());
+                editing.conflict.noticed();
             }
             Err(ref error) => {
                 editing.save_failed = true;
@@ -2895,15 +2983,21 @@ impl Reader {
         } else if let Some(editing) = &self.pane.editing {
             editing.save_status.update(cx, |_, cx| cx.notify());
         }
+        self.finish_explicit_save(matches!(result, Ok(Save::Conflict)), cx);
     }
 
     /// Run the refresh that came while an autosave was writing, after the
     /// result has updated the store (#1376).
     fn refresh_after_autosave(&mut self, cx: &mut Context<Self>) {
         let handle = self.reader_window;
+        let pane = self.pane.id();
         cx.spawn(async move |this, cx| {
             let _ = handle.update(cx, |_, window, cx| {
-                let _ = this.update(cx, |this, cx| this.refresh_source_in_background(window, cx));
+                let _ = this.update(cx, |this, cx| {
+                    this.run_for_pane(pane, window, cx, |this, window, cx| {
+                        this.refresh_source_in_background(window, cx)
+                    })
+                });
             });
         })
         .detach();
@@ -3187,12 +3281,11 @@ impl Reader {
         // Keep both promises preservation. A later Reload must not throw away
         // typing since that copy (even before mutation subscribers have run).
         // Revalidate the copy's bytes too: it may have been changed or removed.
+        // A Save that still waits has been promised a copy as well (#4430).
         if reload
-            && self
-                .pane
-                .editing
-                .as_ref()
-                .is_some_and(|e| e.conflict_detected && e.conflict_copy.is_some())
+            && self.pane.editing.as_ref().is_some_and(|e| {
+                e.conflict_detected && (e.conflict_copy.is_some() || e.save_asked())
+            })
         {
             let (_, protected) = self.save_source_outcome(cx);
             if !protected || !self.keep_both_source(cx) {
@@ -3269,6 +3362,7 @@ impl Reader {
             let notice = self.link_notice.as_deref();
             if notice.is_some_and(|n| n.contains(CHANGED_AGAIN)) {
                 self.link_notice = Some(editing.conflict_notice().into());
+                editing.conflict.noticed();
                 self.describe_source_conflict(cx);
             }
         }
@@ -3386,6 +3480,7 @@ impl Reader {
         match result {
             Ok(()) => {
                 editing.conflict_copy = Some((stamp, rel.clone()));
+                editing.conflict.noticed();
                 editing.save_failed = false;
                 self.link_notice = Some(format!("{CONFLICT_NOTICE} Both versions are kept. A local snapshot was saved as {rel}. The incoming file is unchanged. Reload keeps any later edits in another copy before loading the incoming file.").into());
                 self.queue_vault_mutation(
@@ -4546,6 +4641,7 @@ impl Reader {
                 .update(cx, |input, cx| input.set_disabled(false, cx));
         }
         self.resume_live_preview(cx);
+        self.resume_saving_in_every_pane(cx);
     }
 
     pub(super) fn apply_link_move(
@@ -4708,6 +4804,7 @@ impl Reader {
                             }
                         }
                         r.resume_live_preview(cx);
+                        r.resume_saving_in_every_pane(cx);
                         cx.notify();
                     })
                 });

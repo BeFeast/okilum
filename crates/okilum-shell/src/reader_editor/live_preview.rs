@@ -407,6 +407,8 @@ impl Reader {
             return;
         };
         editing.live_preview.restore_after_find = false;
+        // Both editors share one focus handle, so no blur tells them.
+        editing.end_composition(window, cx);
         editing.live_preview.colors.set(Some(colors));
         editing.live_preview.enabled = !editing.live_preview.enabled;
         let input = editing.input.clone();

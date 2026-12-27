@@ -410,7 +410,7 @@ impl ReaderView<'_> {
     }
 
     pub fn has_displayed_notice(&self) -> bool {
-        self.reader.displayed_notice.is_some()
+        self.reader.displayed_notice != [None, None]
     }
 
     pub fn outline_block(&self, heading: &str) -> Option<usize> {

@@ -1,0 +1,50 @@
+# #4430: every flush to disk takes 300 ms, so one save takes seconds. Ctrl+S
+# must not stop the window meanwhile: an Undo right after it shows at once,
+# and the text after the Undo reaches the file.
+appearance: light
+preferences:
+  note_open_mode: read
+slow_fsync_ms: 300
+note: |-
+  # Slow disk
+
+  Kilo lima mike
+region: [300, 60, 900, 640]
+ready_text: Kilo lima mike
+steps:
+  - id: enter-edit
+    keys: [e]
+    mods: [ctrl, shift]
+    text: Slow disk
+  - id: go-to-end
+    keys: [End]
+    mods: [ctrl]
+  - id: type
+    type: ' november'
+    text: Kilo lima mike november
+  - id: select-word
+    keys: [Left]
+    mods: [ctrl, shift]
+  - id: replace-selection
+    type: oscar
+    text: Kilo lima mike oscar
+    text_absent: november
+  - id: save
+    keys: [s]
+    mods: [ctrl]
+    wait: 0.2
+  - id: undo-while-saving
+    keys: [z]
+    mods: [ctrl]
+    # The caret at the word's start hides its first letter from the OCR.
+    text: ovember
+    max_ms: 1500
+  - id: saved
+    keys: [s]
+    mods: [ctrl]
+    vault_text_within: 40
+    vault_text:
+      scenario.md: |-
+        # Slow disk
+
+        Kilo lima mike november

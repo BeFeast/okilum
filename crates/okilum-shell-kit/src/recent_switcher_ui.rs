@@ -4,7 +4,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::v_flex;
 
-use crate::brand;
+use crate::{brand, wrapped_label::wrapped_label};
 
 /// One switcher row: the title and, when known, its location under it.
 pub fn row(
@@ -21,14 +21,19 @@ pub fn row(
         .py_1()
         .rounded(px(6.))
         .when(selected, |row| row.bg(palette.selected))
-        .child(div().text_sm().whitespace_normal().child(title))
+        .child(
+            div()
+                .text_sm()
+                .whitespace_normal()
+                .child(wrapped_label("recent-switcher-title", title)),
+        )
         .when_some(location, |row, location| {
             row.child(
                 div()
                     .text_size(px(12.))
                     .text_color(palette.text_muted)
                     .whitespace_normal()
-                    .child(location),
+                    .child(wrapped_label("recent-switcher-location", location)),
             )
         })
 }

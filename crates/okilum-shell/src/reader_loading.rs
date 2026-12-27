@@ -4221,7 +4221,7 @@ impl Reader {
                         }
                         Err(error) => {
                             this.link_notice =
-                                Some(format!("Cannot list folder: {error:#}").into());
+                                Some(format!("{}{error:#}", reader_toast::FOLDER_NOTICE).into());
                         }
                     }
                 }
@@ -4456,8 +4456,7 @@ impl Reader {
                 // Only the notice of this folder is over, not one shown since (#4396).
                 let listed = |(folder, _): &mut (String, _)| *folder == refresh.folder;
                 if let Some((_, notice)) = self.quick_folder_error.take_if(listed) {
-                    if self.link_notice.as_ref() == Some(&notice) {
-                        self.link_notice = None;
+                    if self.clear_window_notice(|shown| *shown == notice) {
                         cx.notify();
                     }
                 }
@@ -4499,7 +4498,8 @@ impl Reader {
                 self.publish_quick_folder(updated, cx);
             }
             Err(error) => {
-                let notice: reader_toast::Notice = format!("Cannot list folder: {error:#}").into();
+                let notice: reader_toast::Notice =
+                    format!("{}{error:#}", reader_toast::FOLDER_NOTICE).into();
                 self.quick_folder_error = Some((refresh.folder, notice.clone()));
                 self.link_notice = Some(notice);
                 cx.notify();

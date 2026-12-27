@@ -974,3 +974,200 @@ fn split4350_a_link_without_the_focus_only_takes_the_focus(cx: &mut gpui::TestAp
         "control: it was the link"
     );
 }
+
+/// #4430 review: a second Save waits for the first one, and the other pane is
+/// made active before the worker answers. Both texts reach the file with the
+/// pane still inactive, and the active pane is not touched.
+#[gpui::test]
+fn issue4430_a_waiting_save_runs_in_the_inactive_pane(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    let a = note_path(&reader, visual, "A.md");
+    let b = note_path(&reader, visual, "B.md");
+    reader.open_beside(visual, "B.md");
+    settle(visual);
+    reader.focus_other_pane(visual);
+    settle(visual);
+    assert_eq!(reader.current_rel(visual), "A.md");
+    start_editing(&reader, visual, "one ");
+    reader.save_type_save_and_leave(visual, Some("two "));
+    visual.run_until_parked();
+    assert_eq!(reader.current_rel(visual), "B.md", "A is not active");
+    assert_eq!(
+        std::fs::read_to_string(&a).unwrap(),
+        "two one # A\n\nBody A.\n"
+    );
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "# B\n\nBody B.\n");
+    assert!(reader.editing_value(visual).is_none(), "B is not edited");
+    assert_eq!(reader.link_notice(visual), None);
+    assert!(
+        reader.other_is_clean(visual),
+        "nothing left over that would block a move"
+    );
+}
+
+/// The same with an outside change: the copy is made and the window says so,
+/// with the pane named. The notice becomes the pane's own when it is active.
+#[gpui::test]
+fn issue4430_a_conflict_of_the_inactive_pane_is_told(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    let a = note_path(&reader, visual, "A.md");
+    reader.open_beside(visual, "B.md");
+    settle(visual);
+    reader.focus_other_pane(visual);
+    settle(visual);
+    start_editing(&reader, visual, "mine ");
+    std::fs::write(&a, "theirs").unwrap();
+    reader.save_type_save_and_leave(visual, None);
+    visual.run_until_parked();
+    assert_eq!(reader.current_rel(visual), "B.md");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "theirs");
+    let copies = std::fs::read_dir(a.parent().unwrap())
+        .unwrap()
+        .filter(|e| {
+            let text = std::fs::read_to_string(e.as_ref().unwrap().path()).unwrap_or_default();
+            text.starts_with("mine ")
+        })
+        .count();
+    assert_eq!(copies, 1);
+    assert_eq!(reader.link_notice(visual), None, "not about B");
+    let notice = reader.shown_notice(visual).expect("a visible notice");
+    assert!(notice.starts_with("In the other pane: "), "{notice}");
+    assert!(notice.contains("Both versions are kept"), "{notice}");
+    reader.focus_other_pane(visual);
+    visual.run_until_parked();
+    let own = reader.link_notice(visual).expect("still told");
+    assert_eq!(format!("In the other pane: {own}"), notice, "with the copy");
+    assert_eq!(reader.shown_notice(visual), Some(own));
+}
+
+/// A.md is active and edited on the left, B.md is open on the right.
+fn two_panes(reader: &PaneReader, visual: &mut gpui::VisualTestContext, typed: &str) -> PathBuf {
+    reader.open_beside(visual, "B.md");
+    settle(visual);
+    reader.focus_other_pane(visual);
+    settle(visual);
+    start_editing(reader, visual, typed);
+    settle(visual);
+    assert_eq!(reader.current_rel(visual), "A.md");
+    note_path(reader, visual, "A.md")
+}
+
+/// #4430, second review: the other pane takes the focus in the middle of a
+/// composition, in both editors, with a Save asked for or without.
+#[gpui::test]
+fn issue4430_a_composition_ends_with_the_pane(cx: &mut gpui::TestAppContext) {
+    let mut wrong = Vec::new();
+    for live in [true, false] {
+        for save in ["before", "after", "none"] {
+            let (reader, visual, _dir) = fixture(cx);
+            reader.set_live_preview(visual, live);
+            let a = two_panes(&reader, visual, "one ");
+            reader.compose(visual, live, "か");
+            visual.run_until_parked();
+            if save == "before" {
+                reader.request_save(visual);
+            }
+            reader.focus_other_pane(visual);
+            visual.run_until_parked();
+            if save == "after" {
+                reader.request_save(visual);
+            }
+            visual.executor().advance_clock(Duration::from_millis(150));
+            visual.run_until_parked();
+            assert_eq!(reader.current_rel(visual), "B.md");
+            let text = std::fs::read_to_string(&a).unwrap();
+            if text != "かone # A\n\nBody A.\n" {
+                wrong.push(format!("live {live}, save {save}: {text:?}"));
+            }
+            visual.update(|window, _| window.remove_window());
+        }
+    }
+    assert!(wrong.is_empty(), "not in the file: {wrong:#?}");
+}
+
+/// #4430, second review: a Save asked for during a move waits. The move ends
+/// while its pane is not active.
+#[gpui::test]
+fn issue4430_a_save_of_the_inactive_pane_runs_after_a_move(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    let a = two_panes(&reader, visual, "one ");
+    reader.set_moving(visual, true);
+    reader.request_save(visual);
+    reader.focus_other_pane(visual);
+    settle(visual);
+    assert_eq!(
+        std::fs::read_to_string(&a).unwrap(),
+        "# A\n\nBody A.\n",
+        "nothing is written during the move"
+    );
+    visual.executor().advance_clock(Duration::from_secs(2));
+    visual.run_until_parked();
+    assert!(reader
+        .shown_notice(visual)
+        .expect("told while it waits")
+        .starts_with("In the other pane: Still saving"));
+    reader.set_moving(visual, false);
+    visual.run_until_parked();
+    assert_eq!(reader.current_rel(visual), "B.md");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "one # A\n\nBody A.\n");
+    assert_eq!(reader.shown_notice(visual), None);
+}
+
+/// #4430, second review: every notice stays with its pane, there and back,
+/// and both are on screen the whole time.
+#[gpui::test]
+fn issue4430_each_pane_keeps_its_notice(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    let a = two_panes(&reader, visual, "mine ");
+    std::fs::write(&a, "theirs").unwrap();
+    reader.save_type_save_and_leave(visual, None);
+    settle(visual);
+    let about_a = reader
+        .shown_notice(visual)
+        .unwrap()
+        .replace("In the other pane: ", "");
+    assert!(about_a.contains("Both versions are kept"), "{about_a}");
+    reader.set_notice(visual, "Cannot edit: B");
+    for _ in 0..2 {
+        settle(visual);
+        assert_eq!(
+            reader.shown_notice(visual).unwrap(),
+            format!("Cannot edit: B\n\nIn the other pane: {about_a}")
+        );
+        reader.focus_other_pane(visual);
+        settle(visual);
+        assert_eq!(reader.current_rel(visual), "A.md");
+        assert_eq!(
+            reader.shown_notice(visual).unwrap(),
+            format!("{about_a}\n\nIn the other pane: Cannot edit: B")
+        );
+        reader.focus_other_pane(visual);
+    }
+    assert_eq!(reader.unsplit(visual), Err(PaneExit::Refused));
+}
+
+/// #4430, third review: a notice about the window is over in whichever pane it
+/// is, and is not said to be about a note.
+#[gpui::test]
+fn issue4430_a_window_notice_ends_in_either_pane(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    reader.open_beside(visual, "B.md");
+    settle(visual);
+    reader.list_folder(visual, true);
+    let refused = "Cannot list folder: Permission denied";
+    assert_eq!(reader.shown_notice(visual).as_deref(), Some(refused));
+    reader.focus_other_pane(visual);
+    settle(visual);
+    let shown = reader.shown_notice(visual).expect("still refused");
+    assert!(shown.contains(refused), "{shown}");
+    reader.list_folder(visual, false);
+    assert_eq!(reader.shown_notice(visual), None, "the folder is listed");
+    reader.focus_other_pane(visual);
+    settle(visual);
+    assert_eq!(reader.shown_notice(visual), None, "it does not come back");
+    reader.list_folder(visual, true);
+    reader.focus_other_pane(visual);
+    settle(visual);
+    let shown = reader.shown_notice(visual);
+    assert_eq!(shown.as_deref(), Some(refused), "without a pane's name");
+}

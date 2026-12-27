@@ -292,6 +292,8 @@ mod reader_har {
 }
 
 mod reader_hover {
+    #[cfg(target_os = "linux")]
+    mod hebrew_label_tests;
     mod tests;
 }
 

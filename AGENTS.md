@@ -172,6 +172,13 @@ Full disk and refused folders (#4347, #4348):
 - `hold_panel_widths: true` keeps the app between showing a folder and listing it again, until a
   step has `release_panel_widths: true` (`acceptance/quick-folder-retry.yaml`).
 
+Slow disk (#4430):
+
+- `slow_fsync_ms: N` (1 to 2000) delays every `fsync` of the app by that time
+  (`acceptance/save-slow-disk.yaml`).
+- `vault_text_within: seconds` repeats a step's `vault_text` check for that long; the time it took
+  is `vault_text_ms`. Use it after a save: a loaded rig disk can hold one `fsync` for seconds.
+
 Kibana sources (#3538):
 
 - `kibana: {scenario, source: {name, pattern, time_field, columns, from, to, sort}}` builds the

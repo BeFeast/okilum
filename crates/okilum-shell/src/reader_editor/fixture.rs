@@ -216,6 +216,13 @@ impl EditorReader {
             .update(visual, |reader, cx| f(&mut EditorMut { reader, cx }))
     }
 
+    /// Starts an input method composition at the start of the note.
+    pub fn compose(&self, visual: &mut VisualTestContext, live: bool, text: &str) {
+        self.entity.update_in(visual, |reader, window, cx| {
+            reader.editing_compose(live, text, window, cx)
+        });
+    }
+
     /// Calls `f` on every notification of the Reader entity.
     pub fn observe(
         &self,
@@ -474,6 +481,25 @@ impl EditorMut<'_, '_> {
         self.reader.save_source(self.cx)
     }
 
+    /// What Ctrl+S does after its short delay. The worker it starts has not
+    /// run yet when this returns.
+    pub fn save_explicit(&mut self) {
+        self.reader.save_explicit(self.cx);
+    }
+
+    pub fn resolve_source(&mut self, reload: bool, window: &mut Window) {
+        self.reader.resolve_source(reload, window, self.cx);
+    }
+
+    pub fn live_host(&self) -> Entity<okilum_shell_editor::live_preview_host::LivePreviewHost> {
+        self.reader.pane.editing.as_ref().unwrap().live_host.clone()
+    }
+
+    /// Ctrl+S / ⌘S.
+    pub fn request_source_save(&mut self) {
+        self.reader.request_source_save(self.cx);
+    }
+
     pub fn save_source_in_background(&mut self, window: &mut Window) {
         self.reader.save_source_in_background(window, self.cx);
     }
@@ -502,6 +528,22 @@ impl EditorMut<'_, '_> {
     ) {
         self.reader
             .autosaved_observed(input_id, saves, text, result, stamp, None, self.cx);
+    }
+
+    /// The answer to the save that runs now: `disk` is in the file instead.
+    pub fn save_met_a_conflict(&mut self, disk: &str) {
+        let editing = self.editing_mut();
+        let (input, saves) = (editing.input.entity_id(), editing.saves);
+        let text = editing.autosaving.clone().expect("a running save");
+        self.reader.autosaved_observed(
+            input,
+            saves,
+            text,
+            Ok(Save::Conflict),
+            None,
+            Some(disk.into()),
+            self.cx,
+        );
     }
 
     pub fn focus_tree(&mut self, window: &mut Window) {
@@ -907,3 +949,26 @@ impl EditorMut<'_, '_> {
 }
 
 mod reader_views;
+
+impl Reader {
+    /// Starts an input method composition at the start of the note.
+    pub(crate) fn editing_compose(
+        &mut self,
+        live: bool,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editing = self.pane.editing.as_ref().unwrap();
+        let (host, input) = (editing.live_host.clone(), editing.input.clone());
+        if live {
+            host.update(cx, |h, cx| {
+                h.replace_and_mark_text_in_range(Some(0..0), text, None, window, cx)
+            });
+        } else {
+            input.update(cx, |i, cx| {
+                i.replace_and_mark_text_in_range(Some(0..0), text, None, window, cx)
+            });
+        }
+    }
+}
