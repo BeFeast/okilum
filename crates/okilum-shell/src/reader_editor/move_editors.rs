@@ -53,6 +53,12 @@ impl Reader {
         touches(paths, self.selected_file()) || touches(paths, &self.pane.current_rel)
     }
 
+    /// The editor of another file shown over a moved note stays as it is.
+    fn take_moved_editor(&mut self, paths: &[String]) -> Option<Editing> {
+        let moved = touches(paths, self.selected_file());
+        self.pane.editing.take_if(|_| moved)
+    }
+
     fn editor_unsaved(&self, cx: &mut Context<Self>) -> bool {
         let editing = self.pane.editing.as_ref();
         editing.is_some_and(|editing| editing.is_dirty(cx) || editing.table_pending(cx))
@@ -221,9 +227,15 @@ impl Reader {
             self.pane.current_rel = note;
         }
         let next = to(shown);
-        self.pane.editing = editing.filter(|_| next == shown);
+        let parked = editing.is_some();
+        if parked {
+            self.pane.editing = editing.filter(|_| next == shown);
+        }
         let file = self.pane.file_preview.is_some();
-        if let Some(editing) = self.pane.editing.as_mut() {
+        if let Some(file) = self.pane.file_preview.as_mut() {
+            file.rel.clone_from(&next); // The next move looks for it there.
+        }
+        if let Some(editing) = self.pane.editing.as_mut().filter(|_| parked) {
             let input = editing.input.clone();
             input.update(cx, |input, cx| input.set_disabled(false, cx));
             editing.sync_input_to_store(window, cx);
@@ -237,9 +249,11 @@ impl Reader {
         }
         if open {
             self.run_for_pane(pane, window, cx, move |r, window, cx| {
-                if file {
+                if r.selected_file() != next {
+                    // Moved again, or replaced, before the pane was active.
+                } else if file {
                     r.preview_file(&next, window, cx);
-                } else if r.pane.editing.is_none() && r.pane.current_rel == next {
+                } else if r.pane.editing.is_none() {
                     r.toggle_source(window, cx);
                     r.set_live_preview(reopen.unwrap_or_default(), window, cx);
                 }
@@ -273,7 +287,7 @@ impl Reader {
                 r.pane.navigation.preparation_generation.wrapping_add(1);
             cx.notify();
             let shown = r.selected_file().to_owned();
-            let (store, ui) = r.pane.editing.take().map(|e| e.park(cx)).unzip();
+            let (store, ui) = r.take_moved_editor(&paths).map(|e| e.park(cx)).unzip();
             stores.push((shown.clone(), store));
             Some((shown, ui))
         });
@@ -326,7 +340,7 @@ impl Reader {
                         let mine = cx.entity_id() == own.0;
                         if mine && pane == own.1 && r.is_active_pane(pane) {
                             // Stays frozen until complete_move has replaced it.
-                            r.pane.editing = editing;
+                            r.pane.editing = editing.or(r.pane.editing.take());
                             cx.notify();
                             return;
                         }
@@ -373,7 +387,7 @@ impl Reader {
         // The files are reopened by the undo, so their editors let go of them.
         let closed = self.for_each_vault_pane(cx, |r, _| {
             r.shows_moved(&paths).then(|| {
-                let mode = r.pane.editing.take().as_ref().and_then(mode);
+                let mode = r.take_moved_editor(&paths).as_ref().and_then(mode);
                 (r.selected_file().to_owned(), mode)
             })
         });

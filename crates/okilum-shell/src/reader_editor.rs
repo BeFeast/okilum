@@ -81,6 +81,7 @@ use okilum_shell_editor::projection::{
 };
 use okilum_shell_platform::reader_editor_latency as latency;
 use okilum_shell_text::block_context::{self, BlockNote};
+use okilum_shell_text::reader_tasks::{caret_task_toggle, task_toggle};
 pub(crate) use writing_modes::{toggle_focus_mode, toggle_typewriter_mode};
 
 /// The editor «Open block in …» names (#1993).
@@ -4314,41 +4315,6 @@ fn direction_exempt_lines(source: &str) -> Vec<std::ops::Range<usize>> {
     lines
 }
 
-/// The task toggle for the line holding `caret`: a bullet or ordered task,
-/// possibly indented or quoted (#1051). The same edit as a click on its box.
-fn caret_task_toggle(source: &str, caret: usize) -> Option<(std::ops::Range<usize>, &'static str)> {
-    let caret = caret.min(source.len());
-    let start = source.get(..caret)?.rfind('\n').map_or(0, |at| at + 1);
-    let end = source[start..]
-        .find('\n')
-        .map_or(source.len(), |at| start + at);
-    let line = &source[start..end];
-    let mut at = 0;
-    let bytes = line.as_bytes();
-    // Indentation and quote markers.
-    while at < bytes.len() && matches!(bytes[at], b' ' | b'\t' | b'>') {
-        at += 1;
-    }
-    let marker = at;
-    let digits = bytes[at..]
-        .iter()
-        .take_while(|b| b.is_ascii_digit())
-        .count();
-    at += match bytes.get(at) {
-        Some(b'-' | b'+' | b'*') => 1,
-        Some(b'0'..=b'9') if matches!(bytes.get(at + digits), Some(b'.' | b')')) => digits + 1,
-        _ => return None,
-    };
-    let gap = bytes[at..]
-        .iter()
-        .take_while(|b| matches!(b, b' ' | b'\t'))
-        .count();
-    if gap == 0 || bytes.get(at + gap) != Some(&b'[') {
-        return None;
-    }
-    task_toggle(source, start + marker..start + at + gap + 3)
-}
-
 impl Reader {
     /// «Toggle task» (⌘L / Ctrl+L): flips the checkbox of the caret's task
     /// line, one source edit and one undo step, like a click on the box.
@@ -4367,25 +4333,6 @@ impl Reader {
         if let Some(editing) = self.pane.editing.as_ref().filter(|_| toggled) {
             editing.reveal_caret(cx);
         }
-    }
-}
-
-/// The edit that toggles the task checkbox whose marker (`- [ ]`) is at
-/// `marker`: the byte between the brackets becomes `x` or a space.
-fn task_toggle(
-    source: &str,
-    marker: std::ops::Range<usize>,
-) -> Option<(std::ops::Range<usize>, &'static str)> {
-    let text = source.get(marker.clone())?;
-    let open = text.find('[')?;
-    let at = marker.start + open + 1;
-    if source.as_bytes().get(at + 1) != Some(&b']') {
-        return None;
-    }
-    match source.as_bytes()[at] {
-        b' ' => Some((at..at + 1, "x")),
-        b'x' | b'X' => Some((at..at + 1, " ")),
-        _ => None,
     }
 }
 
@@ -4545,50 +4492,6 @@ mod tests {
             super::direction_exempt_lines("```\nx\n`````\ny"),
             vec![std::ops::Range { start: 0, end: 3 }],
             "longer close fence"
-        );
-    }
-
-    #[test]
-    fn task_toggle_flips_only_the_box_byte() {
-        let source = "- [ ] open\n* [x] done\n+\t[X] tab\n- [y] odd\n";
-        assert_eq!(super::task_toggle(source, 0..5), Some((3..4, "x")));
-        assert_eq!(super::task_toggle(source, 11..16), Some((14..15, " ")));
-        assert_eq!(super::task_toggle(source, 22..27), Some((25..26, " ")));
-        assert_eq!(super::task_toggle(source, 32..37), None, "not a task box");
-        assert_eq!(super::task_toggle(source, 0..99), None, "stale range");
-    }
-
-    #[test]
-    fn caret_task_toggle_finds_the_box_on_the_caret_line() {
-        let source = "# Plan\n- [ ] one\n  1. [x] two\n> 3) [ ] quoted\nplain line\n- [ ]tight\n";
-        let at = |needle: &str| source.find(needle).unwrap();
-        // Anywhere on the line, including inside the task text.
-        assert_eq!(
-            super::caret_task_toggle(source, at("one") + 2),
-            Some((10..11, "x"))
-        );
-        assert_eq!(
-            super::caret_task_toggle(source, at("- [ ] one")),
-            Some((10..11, "x"))
-        );
-        // Ordered and indented, and inside a quote.
-        let two = at("[x] two") + 1;
-        assert_eq!(
-            super::caret_task_toggle(source, at("two")),
-            Some((two..two + 1, " "))
-        );
-        let quoted = at("[ ] quoted") + 1;
-        assert_eq!(
-            super::caret_task_toggle(source, at("quoted")),
-            Some((quoted..quoted + 1, "x"))
-        );
-        // Positive controls: not a task line.
-        assert_eq!(super::caret_task_toggle(source, at("plain")), None);
-        assert_eq!(super::caret_task_toggle(source, at("# Plan")), None);
-        assert_eq!(
-            super::caret_task_toggle(source, source.len()),
-            None,
-            "end of text"
         );
     }
 

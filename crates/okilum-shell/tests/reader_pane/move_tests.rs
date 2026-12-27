@@ -351,7 +351,7 @@ fn issue4440_text_typed_while_the_move_is_prepared_stops_it(cx: &mut TestAppCont
 #[cfg(unix)]
 #[gpui::test]
 fn issue4440_a_move_refused_half_way_leaves_the_other_pane_as_it_was(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let case = Case::new();
     let locked = case.root.join("Locked");
     std::fs::create_dir(&locked).unwrap();
@@ -362,11 +362,14 @@ fn issue4440_a_move_refused_half_way_leaves_the_other_pane_as_it_was(cx: &mut Te
     if std::fs::write(locked.join("probe"), "").is_ok() {
         return; // Permissions do not bind this account.
     }
+    let inode = || std::fs::metadata(case.root.join("Ref.md")).unwrap().ino();
+    let before = inode();
     reader.move_note(visual, "A.md", "Locked/Moved.md");
     settle(visual);
     std::fs::set_permissions(&locked, PermissionsExt::from_mode(0o755)).unwrap();
     let trace = case.trace(&reader, visual, ["Ref.md", "Locked/Moved.md"]);
     let text = "one See [[A]].\n";
+    assert_ne!(inode(), before, "control: rewritten and restored: {trace}");
     assert_eq!(reader.moving(visual), (false, false), "{trace}");
     assert!(reader.shown_notice(visual).is_some(), "{trace}");
     assert_eq!(case.file("A.md").as_deref(), Some(A), "{trace}");
@@ -429,4 +432,77 @@ fn issue4440_history_and_undo_name_the_edited_note(cx: &mut TestAppContext) {
     settle(visual);
     assert_eq!(case.file("Moved.md"), Some(format!("one {A}")));
     assert!(!Path::new(&case.root.join("A.md")).exists());
+}
+
+/// A code file is shown and edited over the moved note. Undo of the move does
+/// not touch that file, so its editor and the text in it stay.
+#[gpui::test]
+fn issue4440_undo_keeps_the_editor_of_a_file_shown_over_the_note(cx: &mut TestAppContext) {
+    for inactive in [false, true] {
+        let case = Case::new();
+        std::fs::write(case.root.join("X.rs"), "fn x() {}\n").unwrap();
+        let (reader, visual) = case.window(cx, "B.md", "A.md");
+        reader.move_note(visual, "A.md", "Moved.md");
+        settle(visual);
+        assert_eq!(reader.current_rel(visual), "Moved.md", "control");
+        reader.show_file(visual, "X.rs");
+        settle(visual);
+        reader.start_editing(visual, "// one\n");
+        let text = "// one\nfn x() {}\n";
+        if inactive {
+            reader.focus_other_pane(visual);
+        }
+        assert_eq!(
+            case.file("X.rs").as_deref(),
+            Some("fn x() {}\n"),
+            "control: not saved yet"
+        );
+        reader.undo_move(visual).unwrap();
+        if inactive {
+            let value = reader.other_editing_value(visual);
+            assert_eq!(value.as_deref(), Some(text), "the other pane");
+            assert_eq!(reader.other_rel(visual), "A.md");
+            reader.focus_other_pane(visual);
+        }
+        assert_eq!(reader.editing_value(visual).as_deref(), Some(text));
+        assert_eq!(reader.selected_file(visual), "X.rs");
+        assert_eq!(reader.current_rel(visual), "A.md");
+        settle(visual);
+        settle(visual);
+        assert_eq!(case.file("X.rs").as_deref(), Some(text));
+        assert_eq!(case.file("A.md").as_deref(), Some(A));
+        visual.update(|window, _| window.remove_window());
+    }
+}
+
+/// The folder of a file shown in the inactive pane moves twice before that
+/// pane is active again, and another file takes the place in between.
+#[gpui::test]
+fn issue4440_a_file_view_follows_two_moves_of_its_folder(cx: &mut TestAppContext) {
+    let case = Case::new();
+    std::fs::write(case.root.join("F/X.rs"), "fn x() {}\n").unwrap();
+    let (reader, visual) = case.window(cx, "A.md", "B.md");
+    reader.focus_other_pane(visual);
+    settle(visual);
+    reader.show_file(visual, "F/X.rs");
+    settle(visual);
+    reader.focus_other_pane(visual);
+    settle(visual);
+    for (from, to) in [("F", "G"), ("G", "H")] {
+        reader.move_note(visual, from, to);
+        settle(visual);
+        assert_eq!(reader.shown_notice(visual), None, "{from} to {to}");
+    }
+    assert!(case.file("H/X.rs").is_some(), "control: moved twice");
+    std::fs::create_dir(case.root.join("G")).unwrap();
+    std::fs::write(case.root.join("G/X.rs"), "fn other() {}\n").unwrap();
+    reader.focus_other_pane(visual);
+    settle(visual);
+    assert_eq!(reader.selected_file(visual), "H/X.rs");
+    reader.start_editing(visual, "// one\n");
+    settle(visual);
+    settle(visual);
+    let text = "// one\nfn x() {}\n";
+    assert_eq!(case.file("H/X.rs").as_deref(), Some(text));
+    assert_eq!(case.file("G/X.rs").as_deref(), Some("fn other() {}\n"));
 }

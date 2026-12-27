@@ -407,6 +407,17 @@ impl PaneReader {
         });
     }
 
+    /// A file that is not a note, shown over the note of the active pane.
+    pub fn show_file(&self, visual: &mut VisualTestContext, rel: &str) {
+        self.entity
+            .update_in(visual, |r, window, cx| r.preview_file(rel, window, cx));
+    }
+
+    pub fn selected_file(&self, visual: &mut VisualTestContext) -> String {
+        self.entity
+            .read_with(visual, |r, _| r.selected_file().to_owned())
+    }
+
     pub fn moving(&self, visual: &mut VisualTestContext) -> (bool, bool) {
         self.entity
             .read_with(visual, |r, _| (r.note_move_pending, r.move_applying))
