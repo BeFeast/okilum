@@ -242,8 +242,6 @@ pub(super) struct Editing {
     recovery_pending: Option<recovery::Pending>,
     save_pending: bool,
     explicit_save: explicit_save::ExplicitSave,
-    /// The notice about this note while its pane is not active (#4430).
-    away_notice: Option<reader_toast::Notice>,
     /// The text an autosave is writing on a worker (#1353).
     autosaving: Option<DraftText>,
     autosave_schedule: AutosaveSchedule,
@@ -655,7 +653,6 @@ impl Editing {
             recovery_pending,
             save_pending,
             explicit_save,
-            away_notice,
             autosaving,
             autosave_schedule,
             focus_save_pending,
@@ -699,7 +696,6 @@ impl Editing {
             recovery_pending,
             save_pending,
             explicit_save,
-            away_notice,
             autosaving,
             autosave_schedule,
             focus_save_pending,
@@ -810,6 +806,7 @@ impl Reader {
                 .markdown
                 .then(|| reader_image_actions::source_hover(cx.entity().downgrade()));
             editing.live_host.update(cx, |host, cx| {
+                host.end_composition(cx);
                 host.set_projection_provider(None, cx);
             });
             editing.input.update(cx, |input, cx| {
@@ -1684,6 +1681,9 @@ impl Reader {
             // Focus moving to the other pane swaps first: save the pane whose
             // editor lost focus, not the one that gained it (#773).
             this.with_pane_of_input(blurred, cx, |this, cx| {
+                if let Some(editing) = &this.pane.editing {
+                    editing.end_composition(window, cx);
+                }
                 if this.active_timeline().is_none() {
                     this.save_source_in_background(window, cx);
                 }
@@ -1870,7 +1870,6 @@ impl Reader {
             recovery_pending: None,
             save_pending: false,
             explicit_save: Default::default(),
-            away_notice: None,
             autosaving: None,
             autosave_schedule: Default::default(),
             focus_save_pending: false,
@@ -2203,8 +2202,18 @@ impl Reader {
                             || editing.save_failed != was_save_failed
                             || editing.conflict.is_open() != was_compare;
                         if result == Save::Conflict {
+                            // The same version again: what is said about it,
+                            // such as the name of the copy, stays (#4430).
+                            let told = was_conflict
+                                && conflict.is_some()
+                                && editing.conflict.disk() == conflict.as_deref()
+                                && had_notice
+                                    .as_deref()
+                                    .is_some_and(|n| n.starts_with(CONFLICT_NOTICE));
                             editing.conflict.found(conflict, cx);
-                            this.link_notice = Some(editing.conflict_notice().into());
+                            if !told {
+                                this.link_notice = Some(editing.conflict_notice().into());
+                            }
                             this.describe_source_conflict(cx);
                         }
                         // In a conflict, the disk may hold a newer version than before.
@@ -2497,6 +2506,11 @@ impl Reader {
         if self.read_only {
             return false;
         }
+        if self.move_applying && self.pane.editing.is_some() {
+            // Runs, with the copy, as soon as the move is over.
+            self.save_explicit(cx);
+            return false;
+        }
         if let Some(editing) = &mut self.pane.editing {
             editing.save_pending = false;
         }
@@ -2599,6 +2613,7 @@ impl Reader {
                         DRAFT_WRITE_NOTICE
                             | AUTOSAVE_START_NOTICE
                             | explicit_save::SLOW_SAVE_NOTICE
+                            | explicit_save::COMPOSITION_NOTICE
                     )
                 ) {
                     self.link_notice = None;
@@ -2915,6 +2930,7 @@ impl Reader {
                         DRAFT_WRITE_NOTICE
                             | AUTOSAVE_START_NOTICE
                             | explicit_save::SLOW_SAVE_NOTICE
+                            | explicit_save::COMPOSITION_NOTICE
                     )
                 ) {
                     self.link_notice = None;
@@ -4615,7 +4631,7 @@ impl Reader {
                 .update(cx, |input, cx| input.set_disabled(false, cx));
         }
         self.resume_live_preview(cx);
-        self.resume_saving(cx);
+        self.resume_saving_in_every_pane(cx);
     }
 
     pub(super) fn apply_link_move(
@@ -4778,6 +4794,7 @@ impl Reader {
                             }
                         }
                         r.resume_live_preview(cx);
+                        r.resume_saving_in_every_pane(cx);
                         cx.notify();
                     })
                 });

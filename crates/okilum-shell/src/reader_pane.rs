@@ -69,6 +69,9 @@ pub(super) struct Surface {
 
     // Link preparation for the displayed source.
     pub link_choices: Vec<(String, Option<String>)>,
+    /// This pane's notice while it is not the active one. The active pane's is
+    /// `Reader::link_notice`; `swap_panes` exchanges them.
+    pub notice: Option<reader_toast::Notice>,
     pub prepared_links: prepared_links::States,
     /// Last verified appearance for this exact displayed source. Pending action
     /// evidence is cleared separately during same-document verification.
@@ -175,6 +178,7 @@ impl Surface {
             find_input,
             find_open: false,
             link_choices: Vec::new(),
+            notice: None,
             prepared_links: Arc::default(),
             link_presentations: Arc::default(),
             link_preparation_generation: 0,
@@ -367,7 +371,6 @@ impl Reader {
     /// Replays what the now-active pane finished while it was inactive, then
     /// publishes its pending first document.
     pub(super) fn resume_active_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.exchange_save_notices(cx);
         for work in std::mem::take(&mut self.pane.deferred) {
             work(self, window, cx);
         }
@@ -479,7 +482,6 @@ impl Reader {
             self.pane_activated(window, cx);
         } else {
             self.split = None;
-            self.show_away_notice(cx);
         }
         cx.notify();
         Ok(())
@@ -608,6 +610,8 @@ impl Reader {
     pub(super) fn swap_panes(&mut self) {
         if let Some(split) = &mut self.split {
             std::mem::swap(&mut self.pane, &mut split.other);
+            split.other.notice = self.link_notice.take();
+            self.link_notice = self.pane.notice.take();
             split.active_left = !split.active_left;
         }
     }

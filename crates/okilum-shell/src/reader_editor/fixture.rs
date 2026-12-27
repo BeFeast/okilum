@@ -216,6 +216,13 @@ impl EditorReader {
             .update(visual, |reader, cx| f(&mut EditorMut { reader, cx }))
     }
 
+    /// Starts an input method composition at the start of the note.
+    pub fn compose(&self, visual: &mut VisualTestContext, live: bool, text: &str) {
+        self.entity.update_in(visual, |reader, window, cx| {
+            reader.editing_compose(live, text, window, cx)
+        });
+    }
+
     /// Calls `f` on every notification of the Reader entity.
     pub fn observe(
         &self,
@@ -926,3 +933,26 @@ impl EditorMut<'_, '_> {
 }
 
 mod reader_views;
+
+impl Reader {
+    /// Starts an input method composition at the start of the note.
+    pub(crate) fn editing_compose(
+        &mut self,
+        live: bool,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editing = self.pane.editing.as_ref().unwrap();
+        let (host, input) = (editing.live_host.clone(), editing.input.clone());
+        if live {
+            host.update(cx, |h, cx| {
+                h.replace_and_mark_text_in_range(Some(0..0), text, None, window, cx)
+            });
+        } else {
+            input.update(cx, |i, cx| {
+                i.replace_and_mark_text_in_range(Some(0..0), text, None, window, cx)
+            });
+        }
+    }
+}

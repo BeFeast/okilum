@@ -374,6 +374,47 @@ impl PaneReader {
         })
     }
 
+    /// What the window shows, both panes together.
+    pub fn shown_notice(&self, visual: &mut VisualTestContext) -> Option<String> {
+        self.entity.read_with(visual, |r, _| {
+            reader_toast::notice_text(&[
+                r.link_notice.clone(),
+                r.split
+                    .as_ref()
+                    .and_then(|split| split.other.notice.clone()),
+            ])
+        })
+    }
+
+    /// A move of another note of this window runs, or is over.
+    pub fn set_moving(&self, visual: &mut VisualTestContext, moving: bool) {
+        self.entity.update(visual, |r, cx| {
+            if moving {
+                r.move_applying = true;
+            } else {
+                r.finish_move_editor(cx);
+            }
+        });
+    }
+
+    pub fn set_notice(&self, visual: &mut VisualTestContext, notice: &str) {
+        self.entity.update(visual, |r, cx| {
+            r.link_notice = Some(notice.into());
+            cx.notify();
+        });
+    }
+
+    pub fn request_save(&self, visual: &mut VisualTestContext) {
+        self.entity.update(visual, |r, cx| r.save_explicit(cx));
+    }
+
+    /// Starts an input method composition in the active pane's editor.
+    pub fn compose(&self, visual: &mut VisualTestContext, live: bool, text: &str) {
+        self.entity.update_in(visual, |r, window, cx| {
+            r.editing_compose(live, text, window, cx);
+        });
+    }
+
     pub fn link_notice(&self, visual: &mut VisualTestContext) -> Option<String> {
         self.entity
             .read_with(visual, |r, _| r.link_notice.as_deref().map(str::to_owned))

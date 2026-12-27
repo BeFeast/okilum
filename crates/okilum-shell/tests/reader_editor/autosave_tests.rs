@@ -1278,3 +1278,81 @@ fn issue4430_a_save_waits_for_the_composition(cx: &mut TestAppContext) {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Leave {
+    /// To Source from Live Preview, or the other way round.
+    Mode,
+    Find,
+    AnotherPanel,
+}
+
+/// #4430, second review: an editor that is no longer the input never hears how
+/// its composition ended. A Save asked for before or after that is written, and
+/// so is the text without any Save.
+#[gpui::test]
+fn issue4430_a_composition_ends_with_the_editor(cx: &mut TestAppContext) {
+    let mut wrong = Vec::new();
+    for live in [true, false] {
+        for leave in [Leave::Mode, Leave::Find, Leave::AnotherPanel] {
+            for save in ["before", "after", "none"] {
+                let (f, visual) = open(cx, "original");
+                visual.update(|window, _| window.activate_window());
+                f.reader
+                    .update_in(visual, |r, window| r.set_live_preview(live, window));
+                let entity = input(&f, visual);
+                visual.update(|window, cx| entity.focus_handle(cx).focus(window, cx));
+                visual.run_until_parked();
+                f.reader.compose(visual, live, "か");
+                visual.run_until_parked();
+                if save == "before" {
+                    f.reader.update(visual, |r| r.save_explicit());
+                }
+                f.reader.update_in(visual, |r, window| match leave {
+                    Leave::Mode => r.set_live_preview(!live, window),
+                    Leave::Find => r.open_source_find(),
+                    Leave::AnotherPanel => r.focus_tree(window),
+                });
+                visual.run_until_parked();
+                if save == "after" {
+                    f.reader.update(visual, |r| r.save_explicit());
+                    visual.run_until_parked();
+                }
+                // A Save is due at once; the automatic save has its second.
+                wait(visual, if save == "none" { 2200 } else { 150 });
+                assert_eq!(text(&f, visual), "かoriginal", "control");
+                if on_disk(&f) != "かoriginal" {
+                    wrong.push(format!("live {live}, {leave:?}, save {save}"));
+                }
+                visual.update(|window, _| window.remove_window());
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "not in the file: {wrong:#?}");
+}
+
+/// #4430, second review: a Save inside a composition that goes on says why it
+/// waits, writes nothing unfinished, and runs in the end.
+#[gpui::test]
+fn issue4430_a_long_composition_is_told(cx: &mut TestAppContext) {
+    let (f, visual) = open(cx, "original");
+    f.reader.compose(visual, false, "か");
+    press_save(&f, visual);
+    wait(visual, 4000);
+    f.reader
+        .read_with(visual, |r| assert!(r.link_notice().is_none()));
+    wait(visual, 1200);
+    f.reader.read_with(visual, |r| {
+        let notice = r.link_notice().expect("a visible reason");
+        assert!(notice.contains("composing"), "{notice}");
+    });
+    assert_eq!(on_disk(&f), "original");
+    let entity = input(&f, visual);
+    visual.update(|window, cx| {
+        entity.update(cx, |i, cx| i.replace_text_in_range(None, "漢", window, cx))
+    });
+    wait(visual, 150);
+    assert_eq!(on_disk(&f), "漢original");
+    f.reader
+        .read_with(visual, |r| assert!(r.link_notice().is_none()));
+}

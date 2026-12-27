@@ -1029,11 +1029,119 @@ fn issue4430_a_conflict_of_the_inactive_pane_is_told(cx: &mut gpui::TestAppConte
         })
         .count();
     assert_eq!(copies, 1);
-    let notice = reader.link_notice(visual).expect("a visible notice");
+    assert_eq!(reader.link_notice(visual), None, "not about B");
+    let notice = reader.shown_notice(visual).expect("a visible notice");
     assert!(notice.starts_with("In the other pane: "), "{notice}");
     assert!(notice.contains("Both versions are kept"), "{notice}");
     reader.focus_other_pane(visual);
     visual.run_until_parked();
     let own = reader.link_notice(visual).expect("still told");
-    assert!(own.starts_with("This file changed outside"), "{own}");
+    assert_eq!(format!("In the other pane: {own}"), notice, "with the copy");
+    assert_eq!(reader.shown_notice(visual), Some(own));
+}
+
+/// A.md is active and edited on the left, B.md is open on the right.
+fn two_panes(reader: &PaneReader, visual: &mut gpui::VisualTestContext, typed: &str) -> PathBuf {
+    reader.open_beside(visual, "B.md");
+    settle(visual);
+    reader.focus_other_pane(visual);
+    settle(visual);
+    start_editing(reader, visual, typed);
+    settle(visual);
+    assert_eq!(reader.current_rel(visual), "A.md");
+    note_path(reader, visual, "A.md")
+}
+
+/// #4430, second review: the other pane takes the focus in the middle of a
+/// composition, in both editors, with a Save asked for or without.
+#[gpui::test]
+fn issue4430_a_composition_ends_with_the_pane(cx: &mut gpui::TestAppContext) {
+    let mut wrong = Vec::new();
+    for live in [true, false] {
+        for save in ["before", "after", "none"] {
+            let (reader, visual, _dir) = fixture(cx);
+            reader.set_live_preview(visual, live);
+            let a = two_panes(&reader, visual, "one ");
+            reader.compose(visual, live, "か");
+            visual.run_until_parked();
+            if save == "before" {
+                reader.request_save(visual);
+            }
+            reader.focus_other_pane(visual);
+            visual.run_until_parked();
+            if save == "after" {
+                reader.request_save(visual);
+            }
+            visual.executor().advance_clock(Duration::from_millis(150));
+            visual.run_until_parked();
+            assert_eq!(reader.current_rel(visual), "B.md");
+            let text = std::fs::read_to_string(&a).unwrap();
+            if text != "かone # A\n\nBody A.\n" {
+                wrong.push(format!("live {live}, save {save}: {text:?}"));
+            }
+            visual.update(|window, _| window.remove_window());
+        }
+    }
+    assert!(wrong.is_empty(), "not in the file: {wrong:#?}");
+}
+
+/// #4430, second review: a Save asked for during a move waits. The move ends
+/// while its pane is not active.
+#[gpui::test]
+fn issue4430_a_save_of_the_inactive_pane_runs_after_a_move(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    let a = two_panes(&reader, visual, "one ");
+    reader.set_moving(visual, true);
+    reader.request_save(visual);
+    reader.focus_other_pane(visual);
+    settle(visual);
+    assert_eq!(
+        std::fs::read_to_string(&a).unwrap(),
+        "# A\n\nBody A.\n",
+        "nothing is written during the move"
+    );
+    visual.executor().advance_clock(Duration::from_secs(2));
+    visual.run_until_parked();
+    assert!(reader
+        .shown_notice(visual)
+        .expect("told while it waits")
+        .starts_with("In the other pane: Still saving"));
+    reader.set_moving(visual, false);
+    visual.run_until_parked();
+    assert_eq!(reader.current_rel(visual), "B.md");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "one # A\n\nBody A.\n");
+    assert_eq!(reader.shown_notice(visual), None);
+}
+
+/// #4430, second review: every notice stays with its pane, there and back,
+/// and both are on screen the whole time.
+#[gpui::test]
+fn issue4430_each_pane_keeps_its_notice(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    let a = two_panes(&reader, visual, "mine ");
+    std::fs::write(&a, "theirs").unwrap();
+    reader.save_type_save_and_leave(visual, None);
+    settle(visual);
+    let about_a = reader
+        .shown_notice(visual)
+        .unwrap()
+        .replace("In the other pane: ", "");
+    assert!(about_a.contains("Both versions are kept"), "{about_a}");
+    reader.set_notice(visual, "Cannot edit: B");
+    for _ in 0..2 {
+        settle(visual);
+        assert_eq!(
+            reader.shown_notice(visual).unwrap(),
+            format!("Cannot edit: B\n\nIn the other pane: {about_a}")
+        );
+        reader.focus_other_pane(visual);
+        settle(visual);
+        assert_eq!(reader.current_rel(visual), "A.md");
+        assert_eq!(
+            reader.shown_notice(visual).unwrap(),
+            format!("{about_a}\n\nIn the other pane: Cannot edit: B")
+        );
+        reader.focus_other_pane(visual);
+    }
+    assert_eq!(reader.unsplit(visual), Err(PaneExit::Refused));
 }

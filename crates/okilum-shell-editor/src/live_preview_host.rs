@@ -782,6 +782,14 @@ impl LivePreviewHost {
         self.marked_range(cx).is_some()
     }
 
+    /// The host stops being the input: its input method cannot finish here any
+    /// more. The text composed so far stays and counts as typed.
+    pub fn end_composition(&mut self, cx: &mut Context<Self>) {
+        if self.marked.take().is_some() {
+            cx.notify();
+        }
+    }
+
     fn current_active(&self, cx: &App) -> ActiveSource {
         let (anchor, head) = self.selection_endpoints(cx);
         let composition = self

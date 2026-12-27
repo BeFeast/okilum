@@ -704,7 +704,8 @@ struct Reader {
     deleted_notice_generation: u64,
     /// «Save the deleted note?» is open; a second navigation does not stack another.
     deleted_note_asking: bool,
-    displayed_notice: Option<reader_toast::Notice>,
+    /// The active pane's notice and the other pane's, as last shown.
+    displayed_notice: [Option<reader_toast::Notice>; 2],
     displayed_choices: Vec<(String, Option<String>)>,
     displayed_recovery: Option<(String, u64)>,
     /// The «Restore unsaved edits» notice on screen, removed as soon as the

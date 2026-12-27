@@ -24,13 +24,29 @@ pub(super) enum ExplicitSave {
 /// method may end one without an edit or any other event.
 const COMPOSITION_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// Put before the notice of a note in the pane that is not active.
-const OTHER_PANE: &str = "In the other pane: ";
+/// How long before a Save that waits for a composition says so. It is not
+/// written after this: a long clause can take longer, and the file must not
+/// have half of it.
+const COMPOSITION_PAUSE: std::time::Duration = std::time::Duration::from_secs(5);
+pub(super) const COMPOSITION_NOTICE: &str =
+    "Not saved yet. Finish or cancel the text you are composing, then it is saved.";
 
 impl Editing {
     /// An input method composition is open. Live Preview keeps its own mark.
     pub(super) fn composing(&self, cx: &App) -> bool {
         self.input.read(cx).ime_composing() || self.live_host.read(cx).composing(cx)
+    }
+
+    /// The editor on screen changes or loses the focus, and neither editor
+    /// notices by itself: both keep their mark until the next input. The text
+    /// composed so far counts as typed.
+    pub(super) fn end_composition(&self, window: &mut Window, cx: &mut App) {
+        self.live_host
+            .update(cx, |host, cx| host.end_composition(cx));
+        if self.input.read(cx).ime_composing() {
+            self.input
+                .update(cx, |input, cx| input.unmark_text(window, cx));
+        }
     }
 }
 
@@ -46,7 +62,7 @@ impl Reader {
         if moving || editing.autosaving.is_some() {
             // One writer at a time. The newest text is taken when it is back.
             editing.explicit_save = ExplicitSave::Next;
-            self.explain_slow_save(cx);
+            self.explain_waiting(SLOW_SAVE_PAUSE, cx);
             return;
         }
         if editing.composing(cx) {
@@ -54,10 +70,15 @@ impl Reader {
             if editing.explicit_save != ExplicitSave::Composing {
                 editing.explicit_save = ExplicitSave::Composing;
                 self.save_after_composition(cx);
+                self.explain_waiting(COMPOSITION_PAUSE, cx);
             }
             return;
         }
         editing.explicit_save = ExplicitSave::None;
+        if self.link_notice.as_deref() == Some(COMPOSITION_NOTICE) {
+            self.link_notice = None;
+            cx.notify();
+        }
         // Both need a decision or a copy, which the synchronous save makes.
         if editing.conflict_detected || self.pane.deleted_note.is_some() {
             self.save_source_explicit(cx);
@@ -104,7 +125,7 @@ impl Reader {
         editing.explicit_save = ExplicitSave::Writing;
         let input_id = editing.input.entity_id();
         self.start_save(input_id, cx);
-        self.explain_slow_save(cx);
+        self.explain_waiting(SLOW_SAVE_PAUSE, cx);
         cx.notify();
     }
 
@@ -166,8 +187,12 @@ impl Reader {
                         .editing
                         .as_mut()
                         .filter(|e| e.explicit_save == ExplicitSave::Composing);
-                    if let Some(editing) = waiting {
-                        editing.explicit_save = ExplicitSave::None;
+                    let Some(editing) = waiting else {
+                        return;
+                    };
+                    if editing.composing(cx) && !this.move_applying {
+                        this.save_after_composition(cx);
+                    } else {
                         this.save_explicit(cx);
                     }
                 });
@@ -201,111 +226,63 @@ impl Reader {
     }
 
     /// Runs `f` for the editor with `input`, in whichever pane it is. A pane
-    /// that is not active is swapped in for the call, so the active one is not
-    /// touched. The notice line belongs to the window: what `f` says about the
-    /// other pane is shown as such, and as its own once that pane is active.
+    /// that is not active is swapped in for the call, with its notice, so the
+    /// active one is not touched.
     pub(super) fn for_editor(
         &mut self,
         input: EntityId,
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut Self, &mut Context<Self>),
     ) {
-        let active = self
-            .pane
-            .editing
-            .as_ref()
-            .is_some_and(|e| e.input.entity_id() == input);
-        if active {
-            f(self, cx);
-            return;
+        let other = |this: &Self| this.split.as_ref().and_then(|s| s.other.notice.clone());
+        let before = other(self);
+        self.with_pane_of_input(input, cx, f);
+        if other(self) != before {
+            cx.notify();
         }
-        let shown = self.link_notice.take();
-        self.with_pane_of_input(input, cx, |this, cx| {
-            this.link_notice = this
-                .pane
-                .editing
-                .as_mut()
-                .and_then(|e| e.away_notice.take());
-            f(this, cx);
-            let notice = this.link_notice.take();
-            if let Some(editing) = this.pane.editing.as_mut() {
-                editing.away_notice = notice;
-            }
-        });
-        self.link_notice = shown;
-        self.show_away_notice(cx);
     }
 
-    /// The other pane's notice, unless this one has a save problem of its own.
-    pub(crate) fn show_away_notice(&mut self, cx: &mut Context<Self>) {
-        let away = self
-            .split
-            .as_ref()
-            .and_then(|split| split.other.editing.as_ref())
-            .and_then(|e| e.away_notice.as_deref())
-            .map(|notice| format!("{OTHER_PANE}{notice}"));
-        let old = self
-            .link_notice
-            .as_deref()
-            .is_some_and(|n| n.starts_with(OTHER_PANE));
-        let own_problem = self
-            .pane
-            .editing
-            .as_ref()
-            .is_some_and(|e| e.conflict_detected || e.save_failed);
-        if self.link_notice.as_deref() == away.as_deref()
-            || (away.is_none() && !old)
-            || (own_problem && !old && self.link_notice.is_some())
-        {
-            return;
-        }
-        self.link_notice = away.map(Into::into);
-        cx.notify();
-    }
-
-    /// The panes were exchanged for good: each notice about a save goes with
-    /// its note.
-    pub(crate) fn exchange_save_notices(&mut self, cx: &mut Context<Self>) {
-        if self.link_notice.as_deref() == Some(SLOW_SAVE_NOTICE) {
-            let left = self
-                .split
-                .as_mut()
-                .and_then(|split| split.other.editing.as_mut())
-                .filter(|e| e.explicit_save != ExplicitSave::None);
-            let notice = self.link_notice.take();
-            if let Some(editing) = left {
-                editing.away_notice = notice;
-            }
-        }
-        let own = self
-            .pane
-            .editing
-            .as_mut()
-            .and_then(|e| e.away_notice.take());
-        if own.is_some() {
-            self.link_notice = own;
-        }
-        self.show_away_notice(cx);
-    }
-
-    fn explain_slow_save(&mut self, cx: &mut Context<Self>) {
+    /// Says why a requested Save has not reached the file after `pause`.
+    fn explain_waiting(&mut self, pause: std::time::Duration, cx: &mut Context<Self>) {
         let Some(input) = self.pane.editing.as_ref().map(|e| e.input.entity_id()) else {
             return;
         };
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SLOW_SAVE_PAUSE).await;
+            cx.background_executor().timer(pause).await;
             let _ = this.update(cx, |this, cx| {
                 this.for_editor(input, cx, |this, cx| {
-                    let waiting = this.pane.editing.as_ref().is_some_and(|e| {
-                        matches!(e.explicit_save, ExplicitSave::Writing | ExplicitSave::Next)
-                    });
-                    if waiting && this.link_notice.is_none() {
-                        this.link_notice = Some(SLOW_SAVE_NOTICE.into());
-                        cx.notify();
+                    let Some(editing) = this.pane.editing.as_ref() else {
+                        return;
+                    };
+                    let notice = match editing.explicit_save {
+                        ExplicitSave::Writing | ExplicitSave::Next => SLOW_SAVE_NOTICE,
+                        ExplicitSave::Composing if pause == COMPOSITION_PAUSE => COMPOSITION_NOTICE,
+                        ExplicitSave::Composing | ExplicitSave::None => return,
+                    };
+                    // A conflict or an error already says that it is not saved.
+                    let told = editing.conflict_detected || editing.save_failed;
+                    if (told && this.link_notice.is_some())
+                        || this.link_notice.as_deref() == Some(notice)
+                    {
+                        return;
                     }
+                    this.link_notice = Some(notice.into());
+                    cx.notify();
                 });
             });
         })
         .detach();
+    }
+
+    /// A move is over: every pane may save again.
+    pub(super) fn resume_saving_in_every_pane(&mut self, cx: &mut Context<Self>) {
+        let inputs: Vec<_> = self
+            .surfaces()
+            .filter_map(|surface| surface.editing.as_ref())
+            .map(|editing| editing.input.entity_id())
+            .collect();
+        for input in inputs {
+            self.for_editor(input, cx, |this, cx| this.resume_saving(cx));
+        }
     }
 }
