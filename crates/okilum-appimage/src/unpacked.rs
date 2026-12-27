@@ -1311,6 +1311,9 @@ mod tests {
     /// The real `extract_appimage` path (no test override) uses that child.
     #[test]
     fn extract_appimage_runs_the_image_niced() {
+        if crate::tests::run_in_child("unpacked::tests::extract_appimage_runs_the_image_niced") {
+            return;
+        }
         let _lock = unpack_env_lock();
         let home = tempfile::tempdir().unwrap();
         let image = home.path().join("fake.AppImage");

@@ -3601,6 +3601,11 @@ trace_stage shell-start
 
     #[test]
     fn side_by_side_images_preserve_each_others_stages_backups_and_unproven_stages() {
+        if run_in_child(
+            "tests::side_by_side_images_preserve_each_others_stages_backups_and_unproven_stages",
+        ) {
+            return;
+        }
         use std::os::unix::ffi::OsStringExt;
 
         let dir = tempfile::tempdir().unwrap();

@@ -3769,6 +3769,11 @@ exit 23
 
     #[test]
     fn active_helper_does_not_stall_pre_rename_startup_or_offer_restore() {
+        if crate::tests::run_in_child(
+            "recovery::tests::active_helper_does_not_stall_pre_rename_startup_or_offer_restore",
+        ) {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("Okilum.AppImage");
         executable(&target, b"#!/bin/sh\nprintf 'original started'");
@@ -4185,6 +4190,12 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
 
     #[test]
     fn completed_restore_fails_closed_without_checksum_receipts_and_avoids_temp_symlinks() {
+        if crate::tests::run_in_child(concat!(
+            "recovery::tests::",
+            "completed_restore_fails_closed_without_checksum_receipts_and_avoids_temp_symlinks"
+        )) {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let v1_bytes = b"#!/bin/sh\nprintf 'v1'\n";
         let v2_bytes = b"#!/bin/sh\nprintf 'v2'\n";
@@ -4262,6 +4273,12 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
 
     #[test]
     fn completed_restore_r2_receipt_parity_identity_drift_lock_order_and_stderr() {
+        if crate::tests::run_in_child(concat!(
+            "recovery::tests::",
+            "completed_restore_r2_receipt_parity_identity_drift_lock_order_and_stderr"
+        )) {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let v1_bytes = b"#!/bin/sh\nprintf 'restored-stderr\\n' >&2\nprintf 'v1'\n";
         let v2_bytes = b"#!/bin/sh\nprintf 'v2'\n";
@@ -4587,6 +4604,11 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
 
     #[test]
     fn unpacked_launchers_export_managed_appimage_path() {
+        if crate::tests::run_in_child(
+            "recovery::tests::unpacked_launchers_export_managed_appimage_path",
+        ) {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let receipt = home.path().join("unpacked-env.txt");
         let download = home.path().join("download.AppImage");
