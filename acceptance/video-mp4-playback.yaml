@@ -10,79 +10,75 @@ open: Prism.mp4
 appearance: light
 rig:
   persistent_pointer: true
-region: [314, 130, 380, 55]
+region: [290, 696, 235, 39]
 ready_text: "0:07"
 wait_for_vault: 20
 steps:
   - id: explicit-play
-    text: Play
-    region: [314, 190, 520, 36]
+    wait: 1
+    # The red first frame is already visible. The white Play glyph disappears on start.
     pixels:
-      region: [322, 234, 460, 260]
-      expression: 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
-      min: 0
-      max: 0
+      region: [668, 387, 30, 30]
+      expression: 'min(r,min(g,b))>0.85 ? 1 : 0'
+      min: 30
+      max: 500
   - id: red-frame
-    click_word: Play
-    click_region: [314, 190, 200, 36]
+    click: [683, 402]
     wait: 1
-    text: No audio track
-    region: [314, 190, 520, 36]
-    pixels:
-      region: [322, 234, 460, 260]
+    pixels: &red
+      region: [633, 332, 100, 140]
       expression: 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
-      min: 10000
-      max: 119600
+      min: 13500
+      max: 14000
+  # The speaker is disabled for video-only files.
+  - id: no-audio-track
+    hover: [510, 300]
+    wait: 0.2
+    pixels:
+      region: [802, 648, 20, 18]
+      expression: 'min(r,min(g,b))>0.16 && max(r,max(g,b))<0.33 ? 1 : 0'
+      min: 30
+      max: 65
+  # Freeze the green segment before measuring it. The clip ends at seven seconds.
+  - id: let-picture-advance
+    wait: 2.2
   - id: green-frame
-    wait: 3
-    pixels:
-      region: [322, 234, 460, 260]
+    keys: [space]
+    pixels: &green
+      <<: *red
       expression: 'g>0.85 && r<0.15 && b<0.15 ? 1 : 0'
-      min: 10000
-      max: 119600
   - id: stop
-    click_word: Stop
-    click_region: [314, 190, 260, 36]
-    text: Play
-    region: [314, 190, 520, 36]
-    pixels:
-      region: [322, 234, 460, 260]
-      expression: 'g>0.85 && r<0.15 && b<0.15 ? 1 : 0'
-      min: 0
-      max: 0
+    keys: [Left, Left]
+    wait: 0.6
+    region: [350, 646, 95, 24]
+    text: "0:00"
+    pixels: *red
   - id: system-player
-    text: Open with default app
-    region: [314, 232, 520, 36]
-  - id: replay-from-start
-    click_word: Play
-    click_region: [314, 190, 200, 36]
+    hover: [890, 70]
     wait: 1
-    pixels:
-      region: [322, 234, 460, 260]
-      expression: 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
-      min: 10000
-      max: 119600
-  - id: quick-open
-    keys: [k]
-    mods: [ctrl]
-  - id: find-broken-file
-    type: Broken.mp4
-  - id: open-broken-file
+    text: Open with default app
+    region: [800, 15, 185, 32]
+  - id: replay-from-start
+    keys: [space]
+    wait: 1
+    pixels: *red
+  - id: replay-advances
+    wait: 3
+    pixels: *green
+  - {id: find-broken, keys: [k], mods: [ctrl]}
+  - {id: type-broken, type: Broken.mp4}
+  - id: open-broken
     keys: [Return]
     wait: 1
-    text: Play
-    region: [314, 190, 520, 36]
-    pixels:
-      region: [322, 234, 460, 260]
-      expression: 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
-      min: 0
-      max: 0
+    text: Broken
+    pixels: {<<: *red, min: 0, max: 0}
+    region: [387, 52, 280, 36]
+  # A broken file fails during poster decoding, before Play is enabled.
   - id: decode-error
-    click_word: Play
-    click_region: [314, 190, 200, 36]
-    wait: 0.7
-    text: FFmpeg could not play this video
-    region: [314, 229, 430, 28]
+    text: FFmpeg could not read a poster from this video
+    region: [295, 704, 450, 24]
   - id: fallback-after-error
+    hover: [890, 70]
+    wait: 1
     text: Open with default app
-    region: [314, 256, 520, 43]
+    region: [800, 15, 185, 32]

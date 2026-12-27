@@ -5,7 +5,7 @@
 # own clock: its green half must be on screen about 3 s after its timestamp. FFmpeg
 # without x86 assembly decodes it at about a quarter of real time and still
 # shows red there; with assembly it stays ahead even on a loaded rig.
-# An AV1 MP4, which the bundle cannot decode, shows the reason under Play
+# An AV1 MP4, which the bundle cannot decode, shows the reason below the stage
 # and keeps the system-player action.
 appimage: true
 generate:
@@ -18,80 +18,85 @@ appearance: light
 rig:
   persistent_pointer: true
   audio_sink: true
-region: [314, 130, 380, 55]
+region: [290, 696, 235, 39]
 ready_text: "0:48"
 wait_for_vault: 20
 steps:
-  - id: large-ready
-    text: Play
-    region: &controls [314, 190, 520, 36]
+  - &ready
+    id: large-ready
+    hover: [500, 300]
+    wait: 1
+    # The red first frame is already visible. The white Play glyph disappears on start.
+    pixels:
+      region: [668, 387, 30, 30]
+      expression: 'min(r,min(g,b))>0.85 ? 1 : 0'
+      min: 30
+      max: 500
+  # The viewer defaults to 80%. Use the full signal for the RMS check.
+  - &volume {id: full-volume, click: [906, 657]}
   - &play
     id: large-play
-    click_word: Play
-    click_region: &play_button [314, 190, 200, 36]
+    click: [683, 402]
     wait: 1
-    text: Playing
     appimage_decoder: true
-    region: *controls
     pixels:
-      region: &center [540, 260, 100, 140]
-      expression: &red 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
-      min: 10000
+      region: &center [633, 332, 100, 140]
+      expression: 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
+      min: 13500
       max: 14000
     audio: {duration: 0.6, min_rms: 0.05, tone_hz: 440, min_tone_ratio: 0.5}
   - &advance
     id: large-green
     wait: 24
-    text: Playing
-    region: *controls
     pixels:
       region: *center
       expression: 'g>0.85 && r<0.15 && b<0.15 ? 1 : 0'
-      min: 10000
+      min: 13500
       max: 14000
+  # Pause and seek back in five-second steps until the clock reaches zero.
   - &stop
     id: large-stop
-    click_word: Stop
-    click_region: [314, 190, 260, 36]
-    wait: 0.4
-    text: Play
-    region: *controls
+    keys: [space, Left, Left, Left, Left, Left, Left, Left]
+    wait: 0.6
+    region: [350, 646, 95, 24]
+    text: "0:00"
     audio: {duration: 0.4, max_rms: 0.01}
   - {id: find-hevc, keys: [k], mods: [ctrl]}
   - {id: type-hevc, type: Phone.mp4}
   - id: open-hevc
     keys: [Return]
     wait: 0.8
-    text: Play
-    region: *controls
+    <<: *ready
+  - {<<: *volume, id: hevc-volume}
   - {<<: *play, id: hevc-play}
   - {<<: *advance, id: hevc-green, wait: 4}
-  - {<<: *stop, id: hevc-stop}
+  - {<<: *stop, id: hevc-stop, keys: [space, Left, Left]}
   - {id: find-camera, keys: [k], mods: [ctrl]}
   - {id: type-camera, type: Camera60.mp4}
   - id: open-camera
     keys: [Return]
     wait: 0.8
-    text: Play
-    region: *controls
+    <<: *ready
+  - {<<: *volume, id: camera-volume}
   - {<<: *play, id: camera-play}
-  # Green spans 0:06-0:12. With camera-play (1 s wait plus capture and OCR),
+  # Green spans 0:06-0:12. With camera-play (1 s wait plus picture and tone checks),
   # this step lands about 9 s after Play: 3 s past the green start, 3 s before the end.
   - {<<: *advance, id: camera-green-on-time, wait: 7}
-  - {<<: *stop, id: camera-stop}
+  - {<<: *stop, id: camera-stop, keys: [space, Left, Left, Left]}
   - {id: find-av1, keys: [k], mods: [ctrl]}
   - {id: type-av1, type: Web.mp4}
   - id: open-av1
     keys: [Return]
     wait: 0.8
-    text: Play
-    region: *controls
+    text: Web
+    region: [387, 52, 280, 36]
+  # An unsupported file fails during poster decoding, before Play is enabled.
   - id: av1-reason
-    click_word: Play
-    click_region: *play_button
-    wait: 1
+    gate: unsupported-codec
     text: does not support the video codec
-    region: [314, 229, 520, 28]
+    region: [295, 704, 450, 24]
   - id: av1-fallback
+    hover: [890, 70]
+    wait: 1
     text: Open with default app
-    region: [314, 256, 520, 43]
+    region: [800, 15, 185, 32]
