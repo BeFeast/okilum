@@ -152,7 +152,7 @@ index bcf56983..689315be 100644
  mod markdown_ext;
  mod node;
 diff --git a/crates/base/src/text/selection_adapter.rs b/crates/base/src/text/selection_adapter.rs
-index 10516dc9..a89600b3 100644
+index 10516dc9..6108c3f8 100644
 --- a/crates/base/src/text/selection_adapter.rs
 +++ b/crates/base/src/text/selection_adapter.rs
 @@ -505,6 +505,16 @@ impl TextViewSelectionAdapter {
@@ -172,7 +172,7 @@ index 10516dc9..a89600b3 100644
      /// See [`TextSelectionHandle::hold_multi_click`].
      pub(super) fn hold_multi_click(
          &self,
-@@ -529,6 +539,11 @@ impl TextViewSelectionAdapter {
+@@ -529,6 +539,20 @@ impl TextViewSelectionAdapter {
          self.selection.snapshot(cx).is_some()
      }
  
@@ -181,15 +181,24 @@ index 10516dc9..a89600b3 100644
 +        self.frame.borrow().text_runs.clone()
 +    }
 +
++    /// Forgets the painted runs `keep` is false for, as if they had not painted.
++    #[cfg(test)]
++    pub(super) fn keep_runs(&self, keep: impl Fn(usize) -> bool, cx: &mut App) {
++        let runs = &mut self.frame.borrow_mut().text_runs;
++        let mut ix = 0..;
++        runs.retain(|_| ix.next().is_some_and(&keep));
++        self.selection.set_hit_test_runs(runs, cx);
++    }
++
      #[cfg(test)]
      pub(super) fn text_bounds(&self) -> Vec<Bounds<Pixels>> {
          self.frame.borrow().text_bounds.clone()
 diff --git a/crates/base/src/text/split_word_tests.rs b/crates/base/src/text/split_word_tests.rs
 new file mode 100644
-index 00000000..078385b9
+index 00000000..43991274
 --- /dev/null
 +++ b/crates/base/src/text/split_word_tests.rs
-@@ -0,0 +1,363 @@
+@@ -0,0 +1,548 @@
 +//! A double click takes the whole word when it is drawn in several pieces: on
 +//! two or three rows, or around inline code or a link. Shaped with the
 +//! platform's fonts: the test shaper has no visual order.
@@ -214,7 +223,8 @@ index 00000000..078385b9
 +        .collect()
 +}
 +
-+struct Root(Entity<TextViewState>);
++/// The note, in a scrolled view of the given height if there is one.
++struct Root(Entity<TextViewState>, Option<Pixels>);
 +
 +impl Render for Root {
 +    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -223,7 +233,15 @@ index 00000000..078385b9
 +        div()
 +            .size_full()
 +            .child(crate::TextSelectionLayer)
-+            .child(div().w(px(420.)).text_size(px(16.)).child(view))
++            .child(match self.1 {
++                Some(height) => div()
++                    .w(px(420.))
++                    .h(height)
++                    .overflow_hidden()
++                    .text_size(px(16.))
++                    .child(view.scrollable(true)),
++                None => div().w(px(420.)).text_size(px(16.)).child(view),
++            })
 +    }
 +}
 +
@@ -309,6 +327,63 @@ index 00000000..078385b9
 +        letters.iter().map(|letter| letter.at.start).collect()
 +    }
 +
++    fn press(&mut self, at: Point<Pixels>, click_count: usize) {
++        self.cx.simulate_event(MouseDownEvent {
++            button: MouseButton::Left,
++            position: at,
++            modifiers: Modifiers::default(),
++            click_count,
++            first_mouse: false,
++        });
++    }
++
++    fn release(&mut self, at: Point<Pixels>, click_count: usize) {
++        self.cx.simulate_event(MouseUpEvent {
++            button: MouseButton::Left,
++            position: at,
++            modifiers: Modifiers::default(),
++            click_count,
++        });
++        self.draw();
++    }
++
++    /// The second press of a double click at `at`, while the piece with the
++    /// character at `lost` is not among the painted ones.
++    fn double_press(&mut self, at: Point<Pixels>, lost: Option<Place>) {
++        self.press(at, 1);
++        self.release(at, 1);
++        if let Some(lost) = lost {
++            self.lose(lost);
++        }
++        self.press(at, 2);
++    }
++
++    /// Forgets the painted piece with the character at `lost`, until the next
++    /// frame.
++    fn lose(&mut self, (block, byte): Place) {
++        let letters = self.letters();
++        let letter = letters
++            .iter()
++            .find(|letter| letter.block == block && letter.at.contains(&byte));
++        let lost = letter.expect("the letter is drawn").piece;
++        let state = self.state.clone();
++        self.cx.update(|_, cx| {
++            let adapter = state.read(cx).selection_adapter.clone();
++            adapter.keep_runs(|piece| piece != lost, cx);
++        });
++    }
++
++    fn selected(&mut self) -> String {
++        let text = self.cx.update(crate::TextSelection::selected_text);
++        text.trim_end_matches('\n').to_owned()
++    }
++
++    fn clear(&mut self) {
++        self.cx
++            .simulate_click(point(px(700.), px(700.)), Modifiers::default());
++        self.draw();
++    }
++
 +    /// Double click at `from` and drag to `to`, then check that the text from
 +    /// `start` to `end` is selected, copied and highlighted, and nothing else.
 +    fn check(&mut self, from: Place, to: Option<Place>, start: Place, end: Place) {
@@ -386,6 +461,15 @@ index 00000000..078385b9
 +
 +/// `note` shown as the blocks `shown`.
 +fn with_page(note: &str, shown: &[&str], check: impl FnOnce(&mut Page)) {
++    with_height(note, shown, None, check);
++}
++
++fn with_height(
++    note: &str,
++    shown: &[&str],
++    height: Option<Pixels>,
++    check: impl FnOnce(&mut Page),
++) {
 +    let mut cx = TestAppContext::build_with_text_system(
 +        TestDispatcher::new(0),
 +        None,
@@ -394,7 +478,9 @@ index 00000000..078385b9
 +    cx.update(crate::init);
 +    {
 +        let (root, cx) =
-+            cx.add_window_view(|_, cx| Root(cx.new(|cx| TextViewState::markdown(note, cx))));
++            cx.add_window_view(|_, cx| {
++                Root(cx.new(|cx| TextViewState::markdown(note, cx)), height)
++            });
 +        cx.simulate_resize(gpui::size(px(1000.), px(900.)));
 +        let state = root.read_with(cx, |root, _| root.0.clone());
 +        let shown = shown.iter().map(|text| text.to_string()).collect();
@@ -553,6 +639,114 @@ index 00000000..078385b9
 +        check_word(page, 1, first, 1, &to[1..4]);
 +    });
 +}
++
++/// A word whose first or last piece is not painted is taken by the piece under
++/// the pointer, by a double click and by a drag from an ordinary word above or
++/// below it.
++#[test]
++fn a_word_with_an_unpainted_end_is_taken_by_its_part() {
++    let word = word(112);
++    let text = format!("{HARBOR} {word} {HARBOR}");
++    let note = format!("{HARBOR}\n\n{text}\n\n{HARBOR}\n");
++    let near = HARBOR.find(' ').unwrap() + 1;
++    let near_end = near + HARBOR[near..].find(' ').unwrap();
++    with_page(&note, &[HARBOR, &text, HARBOR], |page| {
++        let word = page.find(1, &word);
++        let parts = page.pieces(1, &word);
++        assert_eq!(parts.len(), 3);
++        let part = parts[1]..parts[2];
++        let at = page.middle((1, part.start + 10));
++        for lost in [parts[0], parts[2]] {
++            page.double_press(at, Some((1, lost)));
++            page.draw();
++            assert_eq!(page.selected(), text[part.clone()], "without {lost}");
++            page.release(at, 2);
++            page.clear();
++            let down = format!("{}\n{}", &HARBOR[near..], &text[..part.end]);
++            let up = format!("{}\n{}", &text[part.start..], &HARBOR[..near_end]);
++            for (block, wanted) in [(0, down), (2, up)] {
++                let from = page.middle((block, near));
++                page.double_press(from, None);
++                page.draw();
++                page.lose((1, lost));
++                page.cx
++                    .simulate_mouse_move(at, MouseButton::Left, Modifiers::default());
++                assert_eq!(page.selected(), wanted, "from block {block} without {lost}");
++                page.draw();
++                page.release(at, 2);
++                page.clear();
++            }
++        }
++    });
++}
++
++/// A view shows two rows of the word: one is out of it above or below.
++fn scrolled(check: impl Fn(&mut Page, &str, Range<usize>, Vec<usize>, bool)) {
++    for above in [true, false] {
++        let word = word(112);
++        let text = format!("{HARBOR} {word} {HARBOR}");
++        with_height(&format!("{text}\n"), &[&text], Some(px(60.)), |page| {
++            let word = page.find(0, &word);
++            let parts = page.pieces(0, &word);
++            assert_eq!(parts.len(), 3);
++            // The middle row of the word at the top of the view, or at its bottom.
++            let row = page.middle((0, parts[1])).y;
++            let to = if above { px(15.) } else { px(45.) };
++            page.scroll(row - to);
++            let lost = page.middle((0, parts[if above { 0 } else { 2 }])).y;
++            assert!(lost < px(0.) || lost > px(60.), "a row is out of the view: {lost:?}");
++            check(page, &text, word, parts, above);
++        });
++    }
++}
++
++impl Page<'_> {
++    fn scroll(&mut self, by: Pixels) {
++        self.state.update(self.cx, |state, cx| {
++            state.list_state().scroll_by(by);
++            cx.notify();
++        });
++        self.draw();
++    }
++}
++
++#[test]
++fn a_word_with_a_row_out_of_the_view_is_selected_whole() {
++    scrolled(|page, text, word, parts, _| {
++        let at = page.middle((0, parts[1] + 10));
++        page.double_press(at, None);
++        page.draw();
++        assert_eq!(page.selected(), text[word]);
++        page.release(at, 2);
++    });
++}
++
++/// What was selected of a word stays selected when the view scrolls and the
++/// drag goes on away from the part that was not painted.
++#[test]
++fn a_part_of_a_word_stays_selected_after_scrolling() {
++    scrolled(|page, text, _, parts, above| {
++        let at = page.middle((0, parts[1] + 10));
++        page.double_press(at, Some((0, parts[if above { 0 } else { 2 }])));
++        page.draw();
++        let part = &text[parts[1]..parts[2]];
++        let selected = page.selected();
++        assert!(selected.contains(part), "{selected:?}");
++        let last = text.rfind(' ').unwrap() + 1;
++        let (to, by) = if above { (last, px(40.)) } else { (0, px(-40.)) };
++        page.scroll(by);
++        assert!(page.selected().contains(part));
++        let to = page.middle((0, to));
++        assert!((px(0.)..px(60.)).contains(&to.y), "the word is in the view: {to:?}");
++        page.cx
++            .simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
++        page.draw();
++        let wanted = if above { &text[parts[1]..] } else { &text[..parts[2]] };
++        assert_eq!(page.selected(), wanted);
++        page.release(to, 2);
++        assert_eq!(page.selected(), wanted);
++    });
++}
 diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
 index 11793df4..e3111b0a 100644
 --- a/crates/base/src/text/state.rs
@@ -598,7 +792,7 @@ index 11793df4..e3111b0a 100644
  
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 diff --git a/crates/base/src/text_selection.rs b/crates/base/src/text_selection.rs
-index 2082529d..02ffb2df 100644
+index 2082529d..645ba912 100644
 --- a/crates/base/src/text_selection.rs
 +++ b/crates/base/src/text_selection.rs
 @@ -388,6 +388,18 @@ pub struct TextSelectionRun {
@@ -660,7 +854,7 @@ index 2082529d..02ffb2df 100644
  }
  
  fn run_at(runs: &[TextSelectionRun], position: Point<Pixels>) -> Option<&TextSelectionRun> {
-@@ -1219,12 +1243,23 @@ fn run_at(runs: &[TextSelectionRun], position: Point<Pixels>) -> Option<&TextSel
+@@ -1219,12 +1243,28 @@ fn run_at(runs: &[TextSelectionRun], position: Point<Pixels>) -> Option<&TextSel
  /// The carets at the two ends of the word (`click_count` 2) or the run's
  /// triple-click boundary (3 or more) at the byte `offset` of `run`.
  fn unit_carets(
@@ -675,18 +869,23 @@ index 2082529d..02ffb2df 100644
 -        2 => word_range_at(&run.text, offset)?,
 +        2 => {
 +            let word = word_range_at(&run.text, offset)?;
-+            if let Some(piece) = &run.piece {
++            // The part under the pointer stands for the word when the piece the
++            // word starts or ends in is not among the painted ones.
++            let carets = run.piece.as_ref().and_then(|piece| {
 +                let whole = word_range_at(&piece.text, piece.start + word.start)?;
-+                if whole.len() > word.len() {
-+                    return piece_carets(runs, piece.source, &whole);
-+                }
++                (whole.len() > word.len())
++                    .then(|| piece_carets(runs, piece.source, &whole))
++                    .flatten()
++            });
++            if carets.is_some() {
++                return carets;
 +            }
 +            word
 +        }
          3.. => match run.triple_click {
              TripleClickSelection::LogicalLine => line_range_at(&run.text, offset),
              TripleClickSelection::Paragraph => 0..run.text.len(),
-@@ -1234,10 +1269,11 @@ fn unit_carets(
+@@ -1234,10 +1274,11 @@ fn unit_carets(
                  } else {
                      (row.origin, row.top_right())
                  };
@@ -700,7 +899,7 @@ index 2082529d..02ffb2df 100644
              }
          },
          _ => return None,
-@@ -1253,9 +1289,54 @@ fn unit_carets(
+@@ -1253,9 +1294,54 @@ fn unit_carets(
          run.rtl,
          |index| run.layout.position_for_index(index),
      )?;
@@ -756,7 +955,7 @@ index 2082529d..02ffb2df 100644
      ))
  }
  
-@@ -2929,12 +3010,11 @@ impl WindowSelectionState {
+@@ -2929,12 +3015,11 @@ impl WindowSelectionState {
              return None;
          }
          let participant = hit.participant?.upgrade()?;
@@ -772,7 +971,7 @@ index 2082529d..02ffb2df 100644
          self.anchor = Some(unit.start.clone());
          self.cursor = Some(unit.end.clone());
          self.drag_containment = None;
-@@ -3064,7 +3144,7 @@ impl WindowSelectionState {
+@@ -3064,7 +3149,7 @@ impl WindowSelectionState {
          let offset = run
              .index_for_position(position)
              .unwrap_or_else(|closest| closest);
@@ -781,7 +980,7 @@ index 2082529d..02ffb2df 100644
          let caret = match edge {
              SelectionEdge::Start => start,
              SelectionEdge::End => end,
-@@ -5268,7 +5348,7 @@ mod tests {
+@@ -5268,12 +5353,40 @@ mod tests {
          let click = layout.position_for_index(6).unwrap();
  
          let (anchor, cursor) =
@@ -790,7 +989,40 @@ index 2082529d..02ffb2df 100644
          let states = project_ranges(Some(plain_snapshot(anchor.origin, cursor.origin)), &[run]);
  
          assert_eq!(states.ranges(), &[Some(4..9)]);
-@@ -5285,7 +5365,7 @@ mod tests {
+     }
+ 
++    #[gpui::test]
++    fn double_click_takes_the_painted_part_of_a_word_without_the_rest(cx: &mut TestAppContext) {
++        let runs: Vec<_> = laid_out_runs(&["a light", "house b"], cx)
++            .into_iter()
++            .zip([0, 7])
++            .map(|((text, layout), start)| {
++                text_run(0, text, layout).with_piece(1, "a lighthouse b".into(), start)
++            })
++            .collect();
++        let selected = |runs: &[TextSelectionRun], ix: usize, whole: &str| {
++            let click = runs[ix].layout().position_for_index(3).unwrap();
++            let carets = carets_for_multi_click(runs, click, 2);
++            let (start, end) = carets.unwrap_or_else(|| panic!("nothing in {whole:?}")).0;
++            let states = project_ranges(Some(plain_snapshot(start.origin, end.origin)), runs);
++            let parts = runs.iter().zip(states.ranges());
++            let parts = parts.filter_map(|(run, range)| Some(&run.text[range.clone()?]));
++            assert_eq!(parts.collect::<String>(), whole);
++        };
++        selected(&runs, 0, "lighthouse");
++        selected(&runs, 1, "lighthouse");
++        // The last piece is not painted, then the first one.
++        selected(&runs[..1], 0, "light");
++        selected(&runs[1..], 0, "house");
++        // The text is gone.
++        let stale = [runs[1].clone().with_piece(1, "".into(), 0)];
++        selected(&stale, 0, "house");
++    }
++
+     #[gpui::test]
+     fn multi_click_uses_text_layout_window_coordinates_at_a_nonzero_origin(
+         cx: &mut TestAppContext,
+@@ -5285,7 +5398,7 @@ mod tests {
          let click = layout.position_for_index(7).unwrap();
  
          let (anchor, cursor) =
@@ -799,7 +1031,7 @@ index 2082529d..02ffb2df 100644
          let projection = project_ranges(Some(plain_snapshot(anchor.origin, cursor.origin)), &[run]);
  
          assert_eq!(projection.ranges(), &[Some(6..10)]);
-@@ -5303,7 +5383,7 @@ mod tests {
+@@ -5303,7 +5416,7 @@ mod tests {
          assert!(layout.index_for_position(beside).is_err());
  
          let (anchor, cursor) =
@@ -808,7 +1040,7 @@ index 2082529d..02ffb2df 100644
          let states = project_ranges(
              Some(plain_snapshot(anchor.origin, cursor.origin)),
              std::slice::from_ref(&run),
-@@ -5320,7 +5400,7 @@ mod tests {
+@@ -5320,7 +5433,7 @@ mod tests {
          let click = layout.position_for_index(4).unwrap();
  
          let (anchor, cursor) =
