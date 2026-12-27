@@ -54,7 +54,10 @@ def receipt():
                 "Run native Windows atlas upload controls",
                 "Run native Windows terminal console controls",
                 "Run native Windows Kubernetes transport controls",
-                "Run native Windows okilum-cored CLI and MCP suites")]}]}
+                "Run native Windows okilum-cored CLI and MCP suites")]},
+        {"name": "linux-workspace", "conclusion": "success", "steps": [
+            {"name": n, "conclusion": "success"} for n in (
+                "Prepare and verify pinned vendor and comrak", "Run Linux Rust workspace census offline")]}]}
 
 
 
@@ -317,6 +320,8 @@ class VerdictTests(unittest.TestCase):
         info['jobs'][0]['steps'] += [dict(name=n, conclusion='success') for n in (
             'Warm build Linux desktop offline', 'Warm complete okilum-core suite offline',
             'Warm Linux Rust suites offline')]
+        self.assertEqual(helper.verdict(info, SHA, benchmark=True), 75, 'the census has a warm pass too')
+        info['jobs'][2]['steps'].append(dict(name='Warm Linux Rust workspace census offline', conclusion='success'))
         self.assertEqual(helper.verdict(info, SHA, benchmark=True), 0)
 
     def test_native_mac_sync_is_required_only_when_requested(self):
@@ -341,6 +346,47 @@ class VerdictTests(unittest.TestCase):
             data = receipt()
             data["jobs"][0]["steps"].pop(index)
             self.assertEqual(helper.verdict(data, SHA), 75)
+
+    def test_a_lost_skipped_or_cancelled_census_job_is_never_green(self):
+        self.assertEqual(helper.verdict(receipt(), SHA), 0)
+        lost = receipt()
+        lost["jobs"].pop(2)
+        self.assertEqual(helper.verdict(lost, SHA), 75)
+        for conclusion in ("skipped", "cancelled", "timed_out", "failure", None):
+            # Even if GitHub called the whole run a success.
+            data = receipt()
+            data["jobs"][2]["conclusion"] = conclusion
+            self.assertEqual(helper.verdict(data, SHA), 75, conclusion)
+        for index in range(len(receipt()["jobs"][2]["steps"])):
+            data = receipt()
+            data["jobs"][2]["steps"].pop(index)
+            self.assertEqual(helper.verdict(data, SHA), 75)
+        red = receipt()
+        red["conclusion"] = red["jobs"][2]["conclusion"] = "failure"
+        red["jobs"][2]["steps"][1]["conclusion"] = "failure"
+        self.assertEqual(helper.verdict(red, SHA), 1)
+
+    def test_the_two_hosted_linux_jobs_run_every_rust_group_between_them(self):
+        jobs = yaml.safe_load((ROOT / ".github/workflows/agent-checks.yml").read_text())["jobs"]
+        linux, census = jobs["linux"], jobs["linux-workspace"]
+        parts = {name: [step["run"].split("linux-rust-tests.sh", 1)[1].strip() for step in jobs[name]["steps"]
+                        if "linux-rust-tests.sh" in step.get("run", "")] for name in jobs}
+        # Ordinary and warm (benchmark) pass; the parts are the disjoint halves
+        # of test_linux_suite_parts_split_the_full_list_into_two_disjoint_halves.
+        self.assertEqual({name: found for name, found in parts.items() if found},
+                         {"linux": ["checks"] * 2, "linux-workspace": ["workspace"] * 2})
+        # Whatever starts `linux` starts the census too, with the same build.
+        self.assertEqual(census["if"], linux["if"])
+        self.assertEqual(census["env"], linux["env"])
+        self.assertNotIn("needs", census)
+        self.assertNotIn("continue-on-error", yaml.dump(census))
+        step = next(s for s in census["steps"] if s.get("name") == "Run Linux Rust workspace census offline")
+        self.assertNotIn("if", step)
+        # The group limit must fire before the job limit: a job that reaches its
+        # own limit ends as `cancelled`, not as a failure.
+        limit = int(re.search(r"agent-linux-workspace (\d+) ", step["run"])[1])
+        self.assertGreater(limit, workspace.LIMIT)
+        self.assertGreaterEqual(census["timeout-minutes"] * 60, limit + 25 * 60)
 
     def test_failure_vs_infrastructure_and_cancelled(self):
         for name, expected in (("Lint every workspace target offline", 1),
@@ -451,7 +497,7 @@ class VerdictTests(unittest.TestCase):
             self.assertEqual(step["if"], "${{ always() && steps.pool.outputs.kind == 'verdict' }}")
         self.assertEqual({f"pre-merge-part ({leg['part']})" for leg in
                           jobs["pre-merge-part"]["strategy"]["matrix"]["include"]}, helper.FAST_PARTS)
-        for name in ("linux", "windows-recovery"):
+        for name in ("linux", "linux-workspace", "windows-recovery"):
             self.assertEqual(jobs[name]["if"], "${{ !" + fast + " }}")
         # The pool Linux gate never runs on a fast or push ref and never fails the run.
         self.assertEqual(jobs["linux-pool"]["if"],
@@ -912,7 +958,7 @@ class HelperFlowTests(unittest.TestCase):
                         "bash scripts/ci/vendor-tests.sh",
                         "cargo test -p okilum-core --no-default-features --test portable_reader"):
             self.assertIn(command, suites)
-        self.assertIn("suite workspace-full 1320 python3 scripts/ci/workspace-rust-tests.py", suites)
+        self.assertIn(f"suite workspace-full {workspace.LIMIT} python3 scripts/ci/workspace-rust-tests.py", suites)
         self.assertEqual(workspace.COMMAND[:3], ["cargo", "test", "--locked"])
         self.assertEqual([workspace.COMMAND[i + 1] for i, arg in enumerate(workspace.COMMAND)
                           if arg == "-p"],
@@ -969,6 +1015,40 @@ class HelperFlowTests(unittest.TestCase):
                         contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(workspace.main(), int(failed is not None))
                 self.assertEqual(completed, {"ordinary-0", "ordinary-1", "logs", "reveal"})
+
+    def test_workspace_shaper_case_leaves_its_shard_and_follows_the_log_cases(self):
+        names = ['ordinary::case0', 'ordinary::case2', 'reader_log::case',
+                 'platform::reveal::tests::case', workspace.SHAPER, workspace.SHAPER + '_too']
+        inventory = subprocess.CompletedProcess([], 0, stdout=''.join(
+            name + ': test\n' for name in names), stderr='')
+        for failed in (None, 'logs', 'shaper'):
+            with self.subTest(failed=failed):
+                seen, order = [], []
+                lock = threading.Lock()
+
+                def execute(name, arguments, expected):
+                    selected = [item for item in names if
+                                (item in arguments if '--exact' in arguments else arguments[0] in item)]
+                    self.assertEqual(len(selected), expected)
+                    if name == 'shaper':
+                        self.assertEqual(selected, [workspace.SHAPER])
+                        self.assertIn('--test-threads=1', arguments)
+                        with lock:
+                            self.assertIn('logs', order)
+                    with lock:
+                        seen.extend(selected)
+                        order.append(name)
+                    return name != failed
+
+                with patch.object(workspace.subprocess, 'run', return_value=inventory), \
+                        patch.object(workspace, 'run', side_effect=execute), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(workspace.main(), int(failed is not None))
+                self.assertCountEqual(seen, names)
+                self.assertEqual(order[-1], 'reveal')
+        # A renamed test would silently return to its shard's tail.
+        source = (ROOT / 'crates/okilum-shell-platform/src/platform/shaped_line_cache.rs').read_text()
+        self.assertIn(f"fn {workspace.SHAPER.rsplit('::', 1)[1]}()", source)
 
     def test_workspace_exact_shards_preserve_duplicate_and_prefix_names_once(self):
         names = ['ordinary::case0', 'ordinary::case2', 'ordinary::case0',
@@ -1027,7 +1107,7 @@ class HelperFlowTests(unittest.TestCase):
                     calls = []
                     lock = threading.Lock()
 
-                    def execute(name, arguments, expected, *, command=None, limit=1320):
+                    def execute(name, arguments, expected, *, command=None, limit=workspace.LIMIT):
                         with lock:
                             calls.append((name, arguments, expected, command, limit))
                         if name != 'doctests':
@@ -1045,7 +1125,7 @@ class HelperFlowTests(unittest.TestCase):
                     self.assertNotIn('--exact', arguments)
                     self.assertEqual(arguments[:2], ['--nocapture', '--test-threads=1'])
                     self.assertEqual(command[-2:], ['--doc', '--'])
-                    self.assertEqual(limit, 3600 if shared else 1320)
+                    self.assertEqual(limit, 3600 if shared else workspace.LIMIT)
                     if shared:
                         self.assertEqual(arguments[2:], ['--skip', 'platform::', '--skip', 'reader_log'])
                         self.assertEqual(command[:-2], ['cargo', 'test', '--workspace', '--locked', '--no-fail-fast'])

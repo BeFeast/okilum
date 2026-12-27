@@ -17,11 +17,17 @@ LOG = "reader_log"
 REVEAL = "platform::reveal::tests::"
 NATIVE_FRAME = "reader_editor::code_operations::tests::edit2803_unwrapped_popup_frames_reuse_shapes_and_invalidate_on_edit"
 FIRST_CONTENT = "reader_code_file::review_tests::code2809_first_text_precedes_full_parse_and_format_on_three_point_five_mb"
+# One thread for ~170 s on an ordinary hosted runner: inside its ordinary shard it
+# kept the group waiting ~120 s after every other test of that target was done.
+SHAPER = "platform::shaped_line_cache::tests::edit2803_incremental_ascii_geometry_matches_the_real_platform_shaper"
+# The complete census, compiled beforehand in the `workspace` part. A slow hosted
+# runner needs about 1.9 times the ordinary one; docs/agent-checks.md has the times.
+LIMIT = 1800
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 SUMMARY = re.compile(r"^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;")
 
 
-def run(name, arguments, expected, *, command=None, limit=1320):
+def run(name, arguments, expected, *, command=None, limit=LIMIT):
     print(f"WORKSPACE_CENSUS_START part={name} expected={expected}", flush=True)
     # Unrelated fixture shards must not serialize against, or repeatedly scan,
     # the same ever-growing account-wide authority registry. All descendants
@@ -126,12 +132,13 @@ def main(*, shared=False):
     reveals = sum(REVEAL in name for name in names)
     frames = names.count(NATIVE_FRAME)
     first_content = names.count(FIRST_CONTENT)
+    shaper = names.count(SHAPER)
     # A duplicate full name in another target belongs to this same exact
     # partition too; every occurrence still runs once with the same packages.
     serial = sum(name in serial_names for name in names)
     assert not any(LOG in name or REVEAL in name for name in serial_names)
     assert not any(LOG in name or REVEAL in name for name in doc_tests)
-    ordinary = len(names) - logs - reveals - serial - frames - first_content
+    ordinary = len(names) - logs - reveals - serial - frames - first_content - shaper
     assert ordinary > 0, "ordinary inventory must fire"
     if shared:
         assert logs == reveals == 0, "shared excludes platform and separately runs Log"
@@ -140,7 +147,7 @@ def main(*, shared=False):
         assert logs > 0 and reveals > 0, "every measured group must fire"
     shards = [[] for _ in range(shard_count)]
     for name in names:
-        if LOG not in name and REVEAL not in name and name not in serial_names and name not in (NATIVE_FRAME, FIRST_CONTENT):
+        if LOG not in name and REVEAL not in name and name not in serial_names and name not in (NATIVE_FRAME, FIRST_CONTENT, SHAPER):
             # Identical names in different targets must stay in one shard;
             # libtest exact matching runs every occurrence there, once only.
             shards[hashlib.sha256(name.encode()).digest()[0] % shard_count].append(name)
@@ -157,7 +164,7 @@ def main(*, shared=False):
             ("logs", [LOG, "--nocapture", "--test-threads=1"], logs),
             ("reveal", [REVEAL, "--nocapture", "--test-threads=1"], reveals),
         ]
-    print(f"WORKSPACE_CENSUS total={len(names) + len(doc_tests)} ordinary={ordinary} logs={logs} reveal={reveals} serial={serial} doctests={len(doc_tests)} native_frames={frames} first_content={first_content}",
+    print(f"WORKSPACE_CENSUS total={len(names) + len(doc_tests)} ordinary={ordinary} logs={logs} reveal={reveals} serial={serial} doctests={len(doc_tests)} native_frames={frames} first_content={first_content} shaper={shaper}",
           flush=True)
     # Separate processes retain separate Log pools. Hosted keeps four ordinary
     # threads; the existing heavy resource class can run eight. Overlap serial
@@ -165,8 +172,17 @@ def main(*, shared=False):
     # Reveal stays alone so its real D-Bus deadlines do not compete with either.
     concurrent = parts if shared else parts[:-1]
     execute = (lambda part: run(*part, command=command, limit=3600)) if shared else (lambda part: run(*part))
-    with ThreadPoolExecutor(max_workers=len(concurrent)) as pool:
-        results = list(pool.map(execute, concurrent))
+    lanes = [[part] for part in concurrent]
+    if shaper:
+        # The long shaper comparison follows the serial Log cases in their lane,
+        # so the census never runs more test threads than it did with it inside
+        # a shard. Shared skips `platform::` and never has it.
+        assert not shared
+        lanes[-1].append(("shaper", ["--nocapture", "--test-threads=1", "--exact", SHAPER], shaper))
+    with ThreadPoolExecutor(max_workers=len(lanes)) as pool:
+        # A list, not a generator: a red part never hides the next one.
+        results = [passed for lane in pool.map(lambda lane: [execute(part) for part in lane], lanes)
+                   for passed in lane]
     if doc_tests:
         # rustdoc splits each --test-args value on whitespace, so --exact
         # cannot match doctest names ("path - item (line N)"). Run all
@@ -175,19 +191,19 @@ def main(*, shared=False):
         doc_command = [*command[:-1], "--doc", "--"]
         results.append(run("doctests", ["--nocapture", "--test-threads=1", *skips],
                            len(doc_tests), command=doc_command,
-                           limit=3600 if shared else 1320))
+                           limit=3600 if shared else LIMIT))
     if first_content:
         # Keep the actual first-text/parser-ordering control outside unrelated
         # concurrent fixture work. Its original 1000 ms assertion stays intact.
         results.append(run('first-content', ['--nocapture', '--test-threads=1', '--exact',
                                              FIRST_CONTENT, *skips], first_content, command=command,
-                           limit=3600 if shared else 1320))
+                           limit=3600 if shared else LIMIT))
     if frames:
         # Keep the actual 300 ms frame assertion, without concurrent fixture
         # work in the same census consuming its CPU scheduling interval.
         results.append(run('native-frame', ['--nocapture', '--test-threads=1', '--exact',
                                             NATIVE_FRAME, *skips], frames, command=command,
-                           limit=3600 if shared else 1320))
+                           limit=3600 if shared else LIMIT))
     if not shared:
         results.append(run(*parts[-1]))
     passed = all(results)

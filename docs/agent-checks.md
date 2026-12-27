@@ -40,8 +40,8 @@ signed, so a part trusts whatever a workflow run on `main` or on the same
 `agent-checks-fast/**` ref saved under that key, and only our own sessions can
 push to those refs.
 
-The full verdict stays on the hosted Ubuntu `linux` job (`ubuntu-24.04`, the
-job as it was before #3186) until a pool run is green in ≤ 20 minutes
+The full verdict stays on the hosted Ubuntu jobs `linux` and `linux-workspace`
+(`ubuntu-24.04`, the gate as it was before #3186) until a pool run is green in ≤ 20 minutes
 (Oleg 21.11). The sharded pool gate (`pool-linux-gate.sh`) runs as the
 separate job `linux-pool`, only in a dispatched run with `pool_linux`
 (`gh-check.sh --dispatch --pool-linux`) and with `continue-on-error`.
@@ -145,7 +145,7 @@ macOS jobs are unchanged. Who merges and when is the merge gate in
 - **Caches** (#2880, #2881): only runs on `main` save Cargo caches; branch
   runs restore main's and save nothing, so they cannot evict main's caches
   from the 10 GB repository quota. A daily scheduled `agent-checks` run on
-  `main` (22:30 UTC) runs `pre-merge`, `linux` and `windows-recovery` only to
+  `main` (22:30 UTC) runs `pre-merge`, `linux`, `linux-workspace` and `windows-recovery` only to
   warm those caches; it gates nothing.
 
 ## The full set
@@ -480,13 +480,35 @@ measurements. The jobs retain both measurements, all calibration modes, the
 both unpatched binaries on one runner. Artifacts are `perf-linux-<sha>` for A/B
 and `perf-scroll-<sha>` for scroll, with the trace binary/checksum under `trace/`.
 
+### The workspace census job
+
+`linux-workspace` runs `linux-rust-tests.sh workspace` beside `linux`, which runs
+`checks` (the split of #3198). It compiles the census selection before the
+census deadline starts. `gh_check.py` gives no green verdict unless the job
+is there, succeeded and passed its census step; its group limit fires before the
+job limit, so a hang is a failure and not a cancelled job.
+
+In one job (hosted runs of 27 December) the group compiled inside its deadline
+and the job reached its own 100 minutes:
+
+| Runner | `agent-core` | Group total | Compile and inventory | Shards |
+|---|---|---|---|---|
+| ordinary, run 52092439882 | 168 s | 1087 s | 334 s | 709 s, 561 s |
+| slow, run 52080973228 (two attempts) | 232 s, 224 s | stopped at 1320 s | 441 s, 422 s | unfinished |
+
+One single-threaded test, the comparison of multi-megabyte lines with the
+platform shaper, took about 173 s and kept the longer shard waiting for about
+120 s with nothing else to run in that target. It now follows the serial Log
+cases as its own partition `shaper`: still one run, still counted, and never
+more test threads at once than before.
+
 The complete workspace invocation isolates Reader Log and private reveal-bus cases
 in separate serial processes; ordinary cases run with four test threads.
 They share the product's process-wide log memory pool and async runtime: an
 unrelated case retaining snapshots can correctly cause another small Follow
 fixture to fail admission, and resource contention can leave the D-Bus timeout
 control without its required receipt. This isolates scenarios without changing
-the production pool, test inventory, assertions, operation deadlines or 1320 s
+the production pool, test inventory, assertions, operation deadlines or
 group deadline. Explicit concurrency within individual tests and the separate
 20-run reveal stress/negative controls remain enabled. Hosted attempts of
 `42373775429` recorded these two failures; the exact cause of the missing D-Bus
@@ -497,7 +519,8 @@ verdict.
 same four packages. Its four disjoint selections must report exactly that
 inventory in their completed/ignored counts. Every Cargo invocation keeps all
 four packages for the same feature unification and test environment. One
-1320 s deadline covers the complete census and all four selections together.
+1800 s deadline covers the complete census and all selections together
+(1320 s until 27 December; see "The workspace census job" below).
 After inventory compilation, two ordinary shards and the serial Log cases
 execute concurrently in separate processes. Stable SHA-256 assignment of full
 test names and libtest `--exact` filters keep both ordinary shards disjoint,
@@ -631,7 +654,7 @@ Initial sizing uses the timestamps from hosted run `41825902192` (4 vCPU), with
 compilation included: core 206 s -> 480 s; local-writer 347 s -> 900 s;
 AppImage 26 s -> 120 s; HTTP 32 s -> 180 s; web 3 s -> 60 s;
 filtered groups up to 35 s -> 120 s. The full workspace group did **not** finish
-in that run, so its last output is not a passing runtime sample. Its 1320 s
+in that run, so its last output is not a passing runtime sample. Its former 1320 s
 policy also reserves compilation/core overhead around the separate shell
 execution policy from #2510 (990 s, including margin above its measured baldr
 805 s execution). These are conservative deadline policies, not fleet percentiles
