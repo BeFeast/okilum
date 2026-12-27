@@ -1,0 +1,161 @@
+# #4276: Enter on the last list row in view put the caret on a row below the
+# view, and Live Preview stayed there until the next key.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+note: |-
+  1. ledger row
+  2. ledger row
+  3. ledger row
+  4. ledger row
+  5. ledger row
+  6. ledger row
+  7. ledger row
+  8. ledger row
+  9. ledger row
+  10. ledger row
+  11. ledger row
+  12. ledger row
+  13. ledger row
+  14. ledger row
+  15. ledger row
+  16. ledger row
+  17. ledger row
+  18. ledger row
+  19. ledger row
+  20. ledger row
+  21. ledger row
+  22. ledger row
+  23. ledger row
+  24. ledger row
+  25. ledger row
+  26. ledger row
+  27. ledger row
+  28. ledger row
+  29. ledger row
+  30. ledger row
+  31. ledger row
+  32. ledger row
+  33. ledger row
+  34. ledger row
+  35. ledger row
+  36. ledger row
+  37. ledger row
+  38. ledger row
+  39. ledger row
+  40. ledger row
+  41. ledger row
+  42. ledger row
+  43. ledger row
+  44. ledger row
+  45. ledger row
+  46. ledger row
+  47. ledger row
+  48. ledger row
+  49. ledger row
+  50. ledger row
+  51. ledger row
+  52. ledger row
+  53. ledger row
+  54. ledger row
+  55. ledger row
+  56. ledger row
+  57. ledger row
+  58. ledger row
+  59. ledger row
+  60. ledger row
+region: [290, 90, 780, 640]
+ready_text: ledger row
+steps:
+  - id: live
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 3
+    text: ledger row
+  - id: note-start
+    keys: [Home]
+    mods: [ctrl]
+  - id: row-36-is-last
+    keys: [Down, Down, Down, Down, Down, Down, Down, Down, Down, Down, Down, Down, Down, Down, Down, Down, Down, Down, Down, Down, Down, Down, Down, Down, Down, Down, Down, Down, Down, Down, Down, Down, Down, Down, Down, End]
+    wait: 1
+    text: "36."
+    text_absent: "37."
+  # The new row is empty: only its number shows that it is in view.
+  - id: enter
+    keys: [Return]
+    wait: 1
+    text: "37."
+    text_absent: "38."
+  - id: type-and-save
+    type: harbor
+    wait: 0.5
+    text: 37. harbor
+  - id: save
+    keys: [s]
+    mods: [ctrl]
+    wait: 1.5
+    vault_text:
+      scenario.md: |-
+        1. ledger row
+        2. ledger row
+        3. ledger row
+        4. ledger row
+        5. ledger row
+        6. ledger row
+        7. ledger row
+        8. ledger row
+        9. ledger row
+        10. ledger row
+        11. ledger row
+        12. ledger row
+        13. ledger row
+        14. ledger row
+        15. ledger row
+        16. ledger row
+        17. ledger row
+        18. ledger row
+        19. ledger row
+        20. ledger row
+        21. ledger row
+        22. ledger row
+        23. ledger row
+        24. ledger row
+        25. ledger row
+        26. ledger row
+        27. ledger row
+        28. ledger row
+        29. ledger row
+        30. ledger row
+        31. ledger row
+        32. ledger row
+        33. ledger row
+        34. ledger row
+        35. ledger row
+        36. ledger row
+        37. harbor
+        38. ledger row
+        39. ledger row
+        40. ledger row
+        41. ledger row
+        42. ledger row
+        43. ledger row
+        44. ledger row
+        45. ledger row
+        46. ledger row
+        47. ledger row
+        48. ledger row
+        49. ledger row
+        50. ledger row
+        51. ledger row
+        52. ledger row
+        53. ledger row
+        54. ledger row
+        55. ledger row
+        56. ledger row
+        57. ledger row
+        58. ledger row
+        59. ledger row
+        60. ledger row
+        61. ledger row

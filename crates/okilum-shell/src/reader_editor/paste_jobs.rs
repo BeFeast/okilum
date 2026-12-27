@@ -234,9 +234,12 @@ impl Reader {
         };
         let fitted =
             crate::note_paste::context::fit_markdown(&converted, block, &source, sel.clone());
-        input.update(cx, |state, cx| {
-            state.replace_source_range(sel, &fitted, window, cx);
+        let pasted = input.update(cx, |state, cx| {
+            state.replace_source_range(sel, &fitted, window, cx)
         });
+        if let Some(editing) = self.pane.editing.as_ref().filter(|_| pasted) {
+            editing.reveal_caret(cx);
+        }
     }
 
     /// Files dropped onto the note: the same router as a paste of their

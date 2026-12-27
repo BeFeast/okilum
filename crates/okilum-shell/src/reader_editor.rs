@@ -1778,6 +1778,9 @@ impl Reader {
                             editing
                                 .table_grid
                                 .update(cx, |grid, cx| grid.claim_paste_edit(stamp, window, cx));
+                            // The clipboard may answer after the frame that
+                            // followed the key.
+                            editing.reveal_caret(cx);
                         }
                         this.suppress_pasted_completion(cx);
                         diagnostic_error!("Paste: inserted {bytes} bytes");
@@ -4257,12 +4260,14 @@ impl Reader {
         let Some(input) = self.source_input() else {
             return;
         };
-        input.update(cx, |state, cx| {
+        let toggled = input.update(cx, |state, cx| {
             let source = state.value().to_string();
-            if let Some((range, text)) = caret_task_toggle(&source, state.cursor()) {
-                state.replace_source_range(range, text, window, cx);
-            }
+            caret_task_toggle(&source, state.cursor())
+                .is_some_and(|(range, text)| state.replace_source_range(range, text, window, cx))
         });
+        if let Some(editing) = self.pane.editing.as_ref().filter(|_| toggled) {
+            editing.reveal_caret(cx);
+        }
     }
 }
 
