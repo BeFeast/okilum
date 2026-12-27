@@ -834,8 +834,35 @@ fn still_frame_from_file(
     let diagnostics = diagnostics
         .join()
         .map_err(|_| anyhow::anyhow!("Poster worker failed."))??;
-    anyhow::ensure!(success, "FFmpeg could not read a poster from this video.");
-    poster_from_output(pixels, &String::from_utf8_lossy(&diagnostics))
+    poster_from_process(success, pixels, &String::from_utf8_lossy(&diagnostics))
+}
+
+const UNSUPPORTED_VIDEO_CODEC: &str = "This FFmpeg build does not support the video codec.";
+
+fn is_unsupported_video_codec(diagnostics: &str) -> bool {
+    diagnostics.contains("no decoder found for")
+        || diagnostics.contains("Decoder (codec ")
+        || diagnostics.contains("Decoder not found")
+}
+
+fn poster_from_process(
+    success: bool,
+    pixels: Vec<u8>,
+    diagnostics: &str,
+) -> anyhow::Result<Poster> {
+    if !success {
+        if is_unsupported_video_codec(diagnostics) {
+            anyhow::bail!("{UNSUPPORTED_VIDEO_CODEC}");
+        }
+        anyhow::bail!("FFmpeg could not read a poster from this video.");
+    }
+    poster_from_output(pixels, diagnostics).map_err(|error| {
+        if is_unsupported_video_codec(diagnostics) {
+            anyhow::anyhow!("{UNSUPPORTED_VIDEO_CODEC}")
+        } else {
+            error
+        }
+    })
 }
 
 fn poster_from_output(pixels: Vec<u8>, diagnostics: &str) -> anyhow::Result<Poster> {
@@ -1432,11 +1459,8 @@ fn decode_with(
         return Ok(());
     }
     let diagnostic = String::from_utf8_lossy(&diagnostics);
-    if diagnostic.contains("no decoder found for")
-        || diagnostic.contains("Decoder (codec ")
-        || diagnostic.contains("Decoder not found")
-    {
-        anyhow::bail!("This FFmpeg build does not support the video codec.");
+    if is_unsupported_video_codec(&diagnostic) {
+        anyhow::bail!("{UNSUPPORTED_VIDEO_CODEC}");
     }
     anyhow::bail!("FFmpeg could not play this video.")
 }
@@ -1582,6 +1606,50 @@ Output #0, rawvideo, to 'pipe:1':
         let diagnostics = "  Stream #0:0: Video: h264, yuv420p, 1920x1080";
         let error = poster_from_output(Vec::new(), diagnostics).err().unwrap();
         assert_eq!(error.to_string(), "FFmpeg did not report the poster size.");
+    }
+
+    #[test]
+    fn poster_reports_unsupported_video_codec() {
+        let av1_stderr = "\
+Input #0, mov,mp4,m4a,3gp,3g2,mj2, from '/proc/self/fd/0':
+  Stream #0:0[0x1](und): Video: av1 (av01 / 0x31307661), none(progressive), 640x360, 4 kb/s, 24 fps, 24 tbr
+[vist#0:0/av1 @ 0x619357f44800] Decoding requested, but no decoder found for: av1
+Error opening output file pipe:1.
+Error opening output files: Invalid argument";
+        for diagnostics in [
+            av1_stderr,
+            "Decoder (codec av1) not found for input stream #0:0",
+            "Decoder not found",
+        ] {
+            let error = poster_from_process(false, Vec::new(), diagnostics)
+                .err()
+                .unwrap();
+            assert_eq!(
+                error.to_string(),
+                "This FFmpeg build does not support the video codec."
+            );
+            let error = poster_from_process(true, Vec::new(), diagnostics)
+                .err()
+                .unwrap();
+            assert_eq!(
+                error.to_string(),
+                "This FFmpeg build does not support the video codec."
+            );
+        }
+
+        let damaged_stderr = "\
+Truncating packet of size 10611 to 24
+[in#0 @ 0x5839277bacc0] EBML header parsing failed
+[in#0 @ 0x5839277ba980] Error opening input: Invalid data found when processing input
+Error opening input file /proc/self/fd/0.
+Error opening input files: Invalid data found when processing input";
+        let error = poster_from_process(false, Vec::new(), damaged_stderr)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "FFmpeg could not read a poster from this video."
+        );
     }
 
     #[test]
