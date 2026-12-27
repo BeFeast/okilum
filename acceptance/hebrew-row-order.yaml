@@ -14,6 +14,8 @@ note: |
 
   נמל a ((harbor) נמל) נמל ⟨tower⟩ 「shore」 נמל
 
+  נמל **copper** [bridge](Tower.md) #harbor `silver` sunset נמל
+
   Last words
 
 region: [290, 90, 780, 640]
@@ -23,6 +25,7 @@ steps:
     wait: 1
     text: Last words
     layout:
+      - {a: copper, b: sunset, axis: x, min: 100, max: 280}
       - {a: '@origin', b: lighthouse, axis: x, min: 920, max: 955}
       - {a: '@origin', b: morning, axis: x, min: 430, max: 505}
   - id: live
@@ -31,6 +34,7 @@ steps:
     wait: 4
     text: Last words
     layout:
+      - {a: copper, b: sunset, axis: x, min: 100, max: 280}
       - {a: '@origin', b: lighthouse, axis: x, min: 920, max: 955}
       - {a: '@origin', b: morning, axis: x, min: 430, max: 505}
   - id: source

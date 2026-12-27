@@ -485,3 +485,177 @@ fn opposite_start_source_hebrew() {
 fn opposite_start_source_latin() {
     opposite_start(false, false);
 }
+
+/// Walk each glyph in visual order. A soft wrap has two distinct painted
+/// positions at one byte, and a hard break takes one press between paragraphs.
+fn paragraph_walk(live: bool) {
+    with_real_text(|cx| {
+        let text = format!("{}אבג\nאבג foo דהו\nbay אבג\n\nend", "מממ ".repeat(26));
+        let mut note = open_note(&text, live, cx);
+        note.place_caret(0);
+        draw(&mut note);
+        let input = note.reader.read_with(note.visual, |r, _| r.editing_input());
+        let host = note
+            .reader
+            .read_with(note.visual, |r, _| r.editing_live_host());
+        let mut rows = Vec::new();
+        let mut base = 0;
+        for line in text.split('\n') {
+            let rtl = unicode_bidi::get_base_direction(line) == unicode_bidi::Direction::Rtl;
+            let mut start = 0;
+            for (ix, _) in line.char_indices().skip(1) {
+                if (at(&note, base + ix).top() - at(&note, base + start).top()).abs() > px(8.) {
+                    rows.push((base + start, base + ix, rtl));
+                    start = ix;
+                }
+            }
+            rows.push((base + start, base + line.len(), rtl));
+            base += line.len() + 1;
+        }
+        assert!(rows.len() > 5, "Hebrew wraps");
+        for backwards in [false, true] {
+            if backwards {
+                rows.reverse();
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            let mut visit = |note: &Note, row: usize, key: &str| {
+                let pos = if live {
+                    host.read_with(note.visual, |host, cx| {
+                        host.caret_bounds(cx).unwrap().origin
+                    })
+                } else {
+                    input.read_with(note.visual, |input, _| {
+                        input.cursor_layout().unwrap().0.origin
+                    })
+                };
+                assert!(
+                    seen.insert((pos.x, pos.y)),
+                    "revisited {pos:?} in row {row}, {key}"
+                );
+            };
+            let mut passed = 0;
+            for (i, &(start, end, rtl)) in rows.iter().enumerate() {
+                let right = rtl == backwards;
+                let key = if right { "right" } else { "left" };
+                let part = &text[start..end];
+                let bidi = unicode_bidi::BidiInfo::new(part, None);
+                let letters: Vec<_> = part.char_indices().collect();
+                let levels: Vec<_> = letters.iter().map(|(at, _)| bidi.levels[*at]).collect();
+                let mut order = unicode_bidi::BidiInfo::reorder_visual(&levels);
+                if !right {
+                    order.reverse();
+                }
+                let edge = |ix: usize, after: bool| {
+                    let (at, c) = letters[ix];
+                    start
+                        + at
+                        + if (right != levels[ix].is_rtl()) == after {
+                            c.len_utf8()
+                        } else {
+                            0
+                        }
+                };
+                let first = order.first().map_or(start, |&ix| edge(ix, false));
+                assert_eq!(selected(&note), first..first, "entry row {i}, {key}");
+                visit(&note, i, key);
+                for ix in order {
+                    let want = edge(ix, true);
+                    note.visual.simulate_keystrokes(key);
+                    assert_eq!(selected(&note), want..want, "{key} row {i} letter {ix}");
+                    visit(&note, i, key);
+                    passed += 1;
+                }
+                if i + 1 < rows.len() {
+                    note.visual.simulate_keystrokes(key);
+                }
+            }
+            assert_eq!(passed, text.chars().filter(|c| *c != '\n').count());
+            let limit = if backwards { 0 } else { text.len() };
+            assert_eq!(selected(&note), limit..limit);
+        }
+        assert_eq!(note.text(), text);
+    });
+}
+
+#[test]
+fn paragraph_walk_live() {
+    paragraph_walk(true);
+}
+#[test]
+fn paragraph_walk_source() {
+    paragraph_walk(false);
+}
+
+#[test]
+fn styled_latin_phrase_live() {
+    for markup in ["**harbor**", "[harbor](Tower.md)", "#harbor", "`harbor`"] {
+        with_real_text(|cx| {
+            let text = format!("נמל {markup} morning נמל");
+            let mut page = checked(&text, true, cx);
+            let base = page.range.start;
+            let note = &mut page.note;
+            let original = note.text();
+            let inside = |word: &str| {
+                let ix = base + text.find(word).unwrap() + 1;
+                let pos = at(note, ix);
+                (ix, point(pos.left() + px(1.), pos.center().y))
+            };
+            let (a, from) = inside("harbor");
+            let (b, to) = inside("morning");
+            assert!(from.x < to.x, "{markup}: {from:?} before {to:?}");
+            note.visual
+                .simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+            assert_eq!(selected(note), a..a, "press {markup}");
+            note.visual
+                .simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+            note.visual
+                .simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+            assert_eq!(selected(note), a..b, "drag {markup}");
+            assert_eq!(note.text(), original);
+        });
+    }
+}
+
+fn shift_across_edges(live: bool) {
+    with_real_text(|cx| {
+        let text = format!("abc\n{}אבג\nend", "מממ ".repeat(26));
+        let mut note = open_note(&text, live, cx);
+        let start = 4;
+        let end = text.rfind('\n').unwrap();
+        note.place_caret(start);
+        draw(&mut note);
+        let wrap = (start..end)
+            .filter(|&i| text.is_char_boundary(i))
+            .find(|&i| at(&note, i).top() > at(&note, start).top() + px(8.))
+            .unwrap();
+        for (offset, key, want) in [
+            (start, "shift-right", start - 1..start),
+            (end, "shift-left", end..end + 1),
+            (
+                wrap - 1,
+                "shift-left shift-left shift-left",
+                wrap - 1..wrap + 2,
+            ),
+            (
+                wrap + 2,
+                "shift-right shift-right shift-right",
+                wrap - 1..wrap + 2,
+            ),
+        ] {
+            note.place_caret(offset);
+            draw(&mut note);
+            note.visual.simulate_keystrokes(key);
+            assert_eq!(selected(&note), want, "{key} at {offset}, wrap {wrap}");
+        }
+        assert_eq!(note.text(), text);
+    });
+}
+
+#[test]
+fn paragraph_walk_shift_live() {
+    shift_across_edges(true);
+}
+#[test]
+fn paragraph_walk_shift_source() {
+    shift_across_edges(false);
+}

@@ -961,16 +961,46 @@ impl LivePreviewHost {
     fn visual_step(&self, key: u64, index: usize, right: bool) -> Option<(usize, Caret)> {
         let geometry = self.geometry.borrow();
         let leaf = geometry.get(&key)?;
-        let (origin, mut next) = leaf.bidi_step(
-            Caret {
-                index,
-                affinity: self.caret_affinity,
-            },
-            right,
-        )?;
         let map = self.leaf_map(key)?;
-        next.index = *map.get(next.index)?;
-        Some((*map.get(origin)?, next))
+        let caret = Caret {
+            index,
+            affinity: self.caret_affinity,
+        };
+        if let Some((origin, mut next)) = leaf.bidi_step(caret, right) {
+            next.index = *map.get(next.index)?;
+            return Some((*map.get(origin)?, next));
+        }
+        // Beyond the last cell, direction belongs to the paragraph, not
+        // the cell. Enter the adjacent paragraph at its own reading edge.
+        let forward = right != leaf.paragraph_rtl();
+        let edge = if forward { leaf.len() } else { 0 };
+        if !leaf.is_bidi() && index != edge {
+            return None;
+        }
+        let boundary = *map.get(edge)?;
+        let target = if forward {
+            boundary.checked_add(1)
+        } else {
+            boundary.checked_sub(1)
+        };
+        if let Some((next_key, _)) = target.and_then(|offset| self.leaf_of(offset)) {
+            let next_leaf = geometry.get(&next_key)?;
+            if next_key != key && (leaf.is_bidi() || next_leaf.is_bidi()) {
+                let mut next = next_leaf.reading_edge(!forward);
+                next.index = *self.leaf_map(next_key)?.get(next.index)?;
+                return Some((boundary, next));
+            }
+        }
+        // At the document boundary keep the visual edge, even when its
+        // byte offset lies inside the paragraph's final opposite run.
+        let offset = *map.get(index)?;
+        leaf.is_bidi().then_some((
+            offset,
+            Caret {
+                index: offset,
+                ..caret
+            },
+        ))
     }
 
     fn move_horizontal(&mut self, forward: bool, select: bool, cx: &mut Context<Self>) {

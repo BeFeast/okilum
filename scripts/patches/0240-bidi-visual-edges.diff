@@ -1,0 +1,910 @@
+diff --git a/crates/base/src/input/base/element.rs b/crates/base/src/input/base/element.rs
+index b7769b5c..76a88bdf 100644
+--- a/crates/base/src/input/base/element.rs
++++ b/crates/base/src/input/base/element.rs
+@@ -5892,7 +5892,15 @@ fn shape_paragraph_row(
+     rtl: bool,
+     window: &mut Window,
+ ) {
+-    let pieces = row_pieces(&line.text, levels, rtl);
++    // No second resolution or split for a row of plain RTL letters:
++    // the native line already has its paragraph's single level.
++    if rtl && levels.iter().all(|level| *level == unicode_bidi::Level::rtl())
++        && line.text.chars().all(|c| matches!(c, 'א'..='ת' | ' '))
++        && paragraph_is_rtl(&line.text)
++    {
++        return;
++    }
++    let pieces = row_pieces(&line.text, levels, rtl, true);
+     if pieces.is_empty() || line.text.is_empty() {
+         return;
+     }
+diff --git a/crates/base/src/input/base/movement.rs b/crates/base/src/input/base/movement.rs
+index ca80d0ec..2f6dabcb 100644
+--- a/crates/base/src/input/base/movement.rs
++++ b/crates/base/src/input/base/movement.rs
+@@ -381,6 +381,19 @@ impl<M: InputModeKind> InputBaseState<M> {
+             .enumerate()
+         {
+             if cursor >= start && cursor <= start + line.len() {
++                let forward = right != (line.start_align() == gpui::TextAlign::Right);
++                let adjacent = || {
++                    if forward {
++                        vi.checked_add(1).filter(|&i| i < last.lines.len())
++                    } else {
++                        vi.checked_sub(1)
++                    }
++                };
++                let enter = |i: usize| {
++                    last.lines[i].reading_edge(!forward).map(|(index, wrap, affinity)| {
++                        (last.visible_line_byte_offsets[i] + index, wrap, affinity)
++                    })
++                };
+                 if let Some(step) = line.visual_step(
+                     cursor - start,
+                     self.cursor_bidi_affinity,
+@@ -399,17 +412,13 @@ impl<M: InputModeKind> InputBaseState<M> {
+                     target = if let Some((index, wrap, affinity)) = step {
+                         Some((start + index, wrap, affinity))
+                     } else {
+-                        let next_vi = if right {
+-                            vi.checked_add(1).filter(|&i| i < last.lines.len())
+-                        } else {
+-                            vi.checked_sub(1)
+-                        };
+-                        next_vi.and_then(|i| {
+-                            last.lines[i].visual_edge(!right).map(|(index, wrap, affinity)| {
+-                                (last.visible_line_byte_offsets[i] + index, wrap, affinity)
+-                            })
+-                        })
++                        adjacent().and_then(enter)
+                     };
++                } else if cursor == start + (if forward { line.len() } else { 0 })
++                    && let Some(i) = adjacent().filter(|&i| last.lines[i].has_bidi())
++                {
++                    target = enter(i);
++                    handled = target.is_some();
+                 }
+                 break;
+             }
+diff --git a/crates/base/src/input/bidi_geometry.rs b/crates/base/src/input/bidi_geometry.rs
+index ec04c18c..820e7f17 100644
+--- a/crates/base/src/input/bidi_geometry.rs
++++ b/crates/base/src/input/bidi_geometry.rs
+@@ -88,6 +88,42 @@ impl Geometry {
+         Self::from_levels(text, line, &BidiInfo::new(text, None).levels)
+     }
+
++    /// A wrapped editor row usually has one glyph per grapheme. Index
++    /// their positions directly, retaining the general cluster path for
++    /// ligatures, repeated glyphs, marks and missing glyphs.
++    pub(crate) fn wrapped_row(line: &ShapedLine, levels: &[unicode_bidi::Level]) -> Self {
++        Self::individual_cells(&line.text, line, levels)
++            .unwrap_or_else(|| Self::from_levels(&line.text, line, levels))
++    }
++
++    fn individual_cells(text: &str, line: &gpui::LineLayout, levels: &[unicode_bidi::Level]) -> Option<Self> {
++        let mut positions = vec![None; text.len()];
++        let mut count = 0;
++        for glyph in line.runs.iter().flat_map(|run| &run.glyphs) {
++            if positions.get_mut(glyph.index)?.replace(glyph.position.x).is_some() {
++                return None;
++            }
++            count += 1;
++        }
++        let mut cells = Vec::with_capacity(count);
++        for (start, grapheme) in text.grapheme_indices(true) {
++            cells.push(Cell {
++                source: start..start + grapheme.len(),
++                left: positions[start]?,
++                right: line.width,
++                rtl: levels[start].is_rtl(),
++            });
++        }
++        if cells.len() != count {
++            return None;
++        }
++        cells.sort_by_key(|cell| cell.left);
++        for i in 1..cells.len() {
++            cells[i - 1].right = cells[i].left;
++        }
++        Some(Self { cells })
++    }
++
+     pub(crate) fn from_levels(text: &str, line: &gpui::LineLayout, levels: &[unicode_bidi::Level]) -> Self {
+         let boundaries: Vec<_> = text
+             .grapheme_indices(true)
+@@ -850,6 +886,19 @@ mod boundary_search_tests {
+         }
+     }
+
++    #[test]
++    fn wrapped_cells_preserve_hits_and_fall_back_for_clusters() {
++        let text = "abc אבג";
++        let levels = BidiInfo::new(text, None).levels;
++        let line = layout(text, false);
++        let cells = Geometry::individual_cells(text, &line, &levels).unwrap();
++        assert_geometry(&cells, &reference_from_layout(text, &line), text, &line);
++        assert!(Geometry::individual_cells(text, &layout(text, true), &levels).is_none());
++        let marked = "a\u{301} אבג";
++        let marked_levels = BidiInfo::new(marked, None).levels;
++        assert!(Geometry::individual_cells(marked, &layout(marked, false), &marked_levels).is_none());
++    }
++
+     #[test]
+     fn edit2803_boundary_search_preserves_full_filter_geometry() {
+         for text in [
+diff --git a/crates/base/src/input/editor/display_map/text_wrapper.rs b/crates/base/src/input/editor/display_map/text_wrapper.rs
+index 61be15e4..5db49669 100644
+--- a/crates/base/src/input/editor/display_map/text_wrapper.rs
++++ b/crates/base/src/input/editor/display_map/text_wrapper.rs
+@@ -1962,7 +1962,7 @@ impl LineLayout {
+             start += line.len;
+             let shaped = line.as_shaped()?;
+             if let Some(levels) = levels {
+-                Some(Geometry::from_levels(&shaped.text, shaped, &levels[offset..start]))
++                Some(Geometry::wrapped_row(shaped, &levels[offset..start]))
+             } else {
+                 has_rtl.then(|| Geometry::new(shaped))
+             }
+@@ -2252,7 +2252,7 @@ impl LineLayout {
+                         next.affinity,
+                     )));
+                 }
+-                let next_row = if right {
++                let next_row = if right != (self.start_align() == TextAlign::Right) {
+                     i.checked_add(1).filter(|&n| n < self.wrapped_lines.len())
+                 } else {
+                     i.checked_sub(1)
+@@ -2284,14 +2284,14 @@ impl LineLayout {
+         ))
+     }
+
+-    pub(crate) fn visual_edge(&self, right: bool) -> Option<(usize, bool, Affinity)> {
++    pub(crate) fn reading_edge(&self, end: bool) -> Option<(usize, bool, Affinity)> {
+         self.visual_row_edge(
+-            if right {
++            if end {
+                 self.wrapped_lines.len().checked_sub(1)?
+             } else {
+                 0
+             },
+-            right,
++            end != (self.start_align() == TextAlign::Right),
+         )
+     }
+
+diff --git a/crates/base/src/input/paragraph_rows.rs b/crates/base/src/input/paragraph_rows.rs
+index 678c7701..ee632cc3 100644
+--- a/crates/base/src/input/paragraph_rows.rs
++++ b/crates/base/src/input/paragraph_rows.rs
+@@ -8,9 +8,62 @@ use unicode_segmentation::UnicodeSegmentation;
+
+ use super::bidi_geometry::paragraph_is_rtl;
+
++/// With just strong letters and ordinary spaces, N1/N2 give spaces the
++/// surrounding direction if both neighbours agree, otherwise the base.
++/// I1/I2 then raise only the opposite runs by one. Fill these ranges
++/// directly instead of building several per-byte arrays on every edit.
++/// Leave numbers, brackets, combining marks and controls to unicode-bidi.
++fn strong_levels(text: &str, base: Level) -> Option<Vec<Level>> {
++    let opposite = Level::new(base.number() + 1).ok()?;
++    let mut levels = vec![base; text.len()];
++    let mut first = None;
++    let mut end = 0;
++    for (i, c) in text.char_indices() {
++        let rtl = match c {
++            ' ' => continue,
++            'a'..='z' | 'A'..='Z' => false,
++            'א'..='ת' => true,
++            _ => match bidi_class(c) {
++                BidiClass::L => false,
++                BidiClass::R | BidiClass::AL => true,
++                _ => return None,
++            },
++        };
++        if rtl != base.is_rtl() {
++            first.get_or_insert(i);
++            end = i + c.len_utf8();
++        } else if let Some(start) = first.take() {
++            levels[start..end].fill(opposite);
++        }
++    }
++    if let Some(start) = first {
++        levels[start..end].fill(opposite);
++    }
++    Some(levels)
++}
++
++#[test]
++fn strong_runs_match_the_unicode_resolver() {
++    for base in [Level::ltr(), Level::rtl()] {
++        for mut n in 0..3usize.pow(6) {
++            let text: String = (0..6).map(|_| {
++                let c = [' ', 'א', 'x'][n % 3];
++                n /= 3;
++                c
++            }).collect();
++            assert_eq!(strong_levels(&text, base).unwrap(),
++                BidiInfo::new(&text, Some(base)).levels, "{text:?}, {base:?}");
++        }
++        for text in ["a 7", "a (b)", "א\u{5b0}", "a\u{2067}"] {
++            assert!(strong_levels(text, base).is_none());
++        }
++    }
++}
++
+ pub(crate) fn paragraph_levels(text: &str, rtl: bool, rows: &[Range<usize>]) -> Vec<Level> {
+     let base = if rtl { Level::rtl() } else { Level::ltr() };
+-    let mut levels = BidiInfo::new(text, Some(base)).levels;
++    let mut levels = strong_levels(text, base)
++        .unwrap_or_else(|| BidiInfo::new(text, Some(base)).levels);
+     // UAX #9 L1: a soft break changes the level of trailing spaces. Avoid
+     // copying the whole paragraph for every call to reordered_levels.
+     for row in rows {
+@@ -26,19 +79,28 @@ pub(crate) fn paragraph_levels(text: &str, rtl: bool, rows: &[Range<usize>]) ->
+
+ /// Keep the platform's shaping intact when it already gives the paragraph's
+ /// levels. Otherwise each piece can be shaped independently in its own direction.
+-pub(crate) fn row_pieces(text: &str, levels: &[Level], rtl: bool) -> Vec<Range<usize>> {
+-    // A leading number in a native RTL line can disappear on Linux (#4432).
+-    // Keep that run separate even when the native direction is correct.
+-    if (!rtl || levels.first().is_some_and(|level| level.is_rtl()))
+-        && paragraph_is_rtl(text) == rtl
+-        && BidiInfo::new(text, None).levels == levels
+-    {
+-        return std::iter::once(0..text.len()).collect();
+-    }
++pub(crate) fn row_pieces(text: &str, levels: &[Level], rtl: bool, whole_row: bool) -> Vec<Range<usize>> {
++    let base = if rtl { Level::rtl() } else { Level::ltr() };
+     let mut pieces = Vec::new();
+     let mut start = 0;
++    let mut try_native = whole_row;
+     while start < text.len() {
+         let level = levels[start];
++        // Once the leading opposite run ends, keep the rest of the row
++        // together if the platform will give it exactly the same levels.
++        // Try only once per row. A styled fragment could still need L2
++        // reordering with its neighbours, so never join across those cuts.
++        if try_native && level == base {
++            try_native = false;
++            let rest = &text[start..];
++            if paragraph_is_rtl(rest) == rtl
++                && strong_levels(rest, base).unwrap_or_else(|| BidiInfo::new(rest, None).levels)
++                    == levels[start..]
++            {
++                pieces.push(start..text.len());
++                break;
++            }
++        }
+         let end = start + levels[start..].iter().take_while(|next| **next == level).count();
+         let run = &text[start..end];
+         if level.is_rtl() && !paragraph_is_rtl(run) {
+diff --git a/crates/base/src/text/editor_host.rs b/crates/base/src/text/editor_host.rs
+index 0c071ebc..b7ec70ab 100644
+--- a/crates/base/src/text/editor_host.rs
++++ b/crates/base/src/text/editor_host.rs
+@@ -288,17 +288,13 @@ pub fn collect_leaf_geometry<R>(
+         decorations,
+     });
+     let result = editor_seam::with_sink(collector.clone(), f);
+-    let mut pieces = collector.pieces.take();
+-    pieces.retain(|_, pieces| !pieces.is_empty());
+-    let leaves = pieces
+-        .into_iter()
+-        .map(|(key, pieces)| (key, LeafGeometry { pieces }))
+-        .collect();
++    let mut leaves = collector.pieces.take();
++    leaves.retain(|_, leaf| !leaf.pieces.is_empty());
+     (result, leaves)
+ }
+
+ struct Collector {
+-    pieces: RefCell<HashMap<u64, Vec<Piece>>>,
++    pieces: RefCell<HashMap<u64, LeafGeometry>>,
+     decorations: HashMap<u64, Vec<(Range<usize>, Hsla)>>,
+ }
+
+@@ -306,32 +302,29 @@ impl EditorSink for Collector {
+     fn report(&self, key: u64, layout: &TextLayout) {
+         self.pieces
+             .borrow_mut()
+-            .insert(key, vec![Piece::Whole(LayoutSnapshot::new(layout))]);
++            .insert(key, LeafGeometry { pieces: vec![Piece::Whole(LayoutSnapshot::new(layout))], rtl: false });
+     }
+
+-    fn begin_pieces(&self, key: u64) {
+-        self.pieces.borrow_mut().insert(key, Vec::new());
++    fn begin_pieces(&self, key: u64, rtl: bool) {
++        self.pieces.borrow_mut().insert(key, LeafGeometry { pieces: Vec::new(), rtl });
+     }
+
+     fn report_text_piece(&self, key: u64, start: usize, layout: &TextLayout, level: Option<unicode_bidi::Level>) {
+         let mut layout = LayoutSnapshot::new(layout);
+-        // Also retain the cells of Latin pieces and neutral signs in a
+-        // mixed paragraph. A detached space has no native strong direction.
+-        if let Some(level) = level && layout.bidi.is_none()
+-            && let [line] = layout.lines.as_slice()
+-        {
+-            layout.bidi = Some(Rc::new(Geometry::from_levels(
+-                &layout.text, &line.unwrapped_layout, &vec![level; layout.len],
+-            )));
++        // A detached space has no native strong direction. Give the
++        // other pieces of a mixed row the paragraph's resolved level.
++        if let Some(level) = level && layout.bidi.is_none() && layout.lines.len() == 1 {
++            layout.bidi = Some(Rc::default());
++            layout.uniform_level = Some(level);
+         }
+-        self.pieces.borrow_mut().entry(key).or_default().push(Piece::Text { start, layout });
++        self.pieces.borrow_mut().entry(key).or_default().pieces.push(Piece::Text { start, layout });
+     }
+
+     fn report_box_piece(&self, key: u64, range: Range<usize>, bounds: Bounds<Pixels>) {
+         self.pieces
+             .borrow_mut()
+             .entry(key)
+-            .or_default()
++            .or_default().pieces
+             .push(Piece::Atom { range, bounds });
+     }
+
+@@ -339,7 +332,7 @@ impl EditorSink for Collector {
+         self.pieces
+             .borrow_mut()
+             .entry(key)
+-            .or_default()
++            .or_default().pieces
+             .push(Piece::Empty { start, bounds });
+     }
+
+@@ -356,15 +349,18 @@ struct LayoutSnapshot {
+     line_height: Pixels,
+     text: SharedString,
+     lines: Vec<Arc<WrappedLineLayout>>,
+-    /// Where each grapheme is drawn, for a single row with right-to-left text.
+-    bidi: Option<Rc<Geometry>>,
++    /// Most rows need no hit test during a frame. Derive cells on demand
++    /// from this snapshot's immutable shaped line, even after a new layout.
++    bidi: Option<Rc<std::cell::OnceCell<Geometry>>>,
++    uniform_level: Option<unicode_bidi::Level>,
+ }
+
+ impl LayoutSnapshot {
+     fn new(layout: &TextLayout) -> Self {
+         let text: SharedString = layout.text().into();
+         let lines: Vec<_> = layout.line_layouts().into_iter().collect();
+-        let bidi = Geometry::of_bidi_row(&text, &lines).map(Rc::new);
++        let bidi = matches!(lines.as_slice(), [line] if line.wrap_boundaries.is_empty()
++            && bidi_geometry::has_rtl_script(&text)).then(Rc::default);
+         Self {
+             bounds: layout.bounds(),
+             len: layout.len(),
+@@ -372,9 +368,20 @@ impl LayoutSnapshot {
+             text,
+             lines,
+             bidi,
++            uniform_level: None,
+         }
+     }
+
++    fn cells(&self) -> Option<&Geometry> {
++        Some(self.bidi.as_ref()?.get_or_init(|| {
++            let line = &self.lines[0].unwrapped_layout;
++            match self.uniform_level {
++                Some(level) => Geometry::from_levels(&self.text, line, &vec![level; self.len]),
++                None => Geometry::from_layout(&self.text, line),
++            }
++        }))
++    }
++
+     fn bounds(&self) -> Bounds<Pixels> {
+         self.bounds
+     }
+@@ -390,7 +397,7 @@ impl LayoutSnapshot {
+
+     fn position_for_index(&self, index: usize) -> Option<Point<Pixels>> {
+         let mut origin = self.bounds.origin;
+-        if let Some(bidi) = &self.bidi {
++        if let Some(bidi) = self.cells() {
+             // The leading edge of the grapheme at `index`, else the trailing
+             // edge of the one that ends there.
+             let x = [Affinity::Before, Affinity::After]
+@@ -514,8 +521,9 @@ impl Caret {
+ /// handle: it owns its bounds and shares immutable shaped lines, never the
+ /// renderer's mutable layout state. Later frames do not mutate this snapshot.
+ /// The host must replace it after content, width, typography or scrolling changes.
+-#[derive(Clone)]
++#[derive(Clone, Default)]
+ pub struct LeafGeometry {
++    rtl: bool,
+     pieces: Vec<Piece>,
+ }
+
+@@ -614,7 +622,7 @@ impl LeafGeometry {
+             Piece::Whole(layout) => whole_index_at(layout, at),
+             Piece::Text { start, layout } if layout.bidi.is_some() => {
+                 let x = at.x - layout.bounds.left();
+-                let hit = layout.bidi.as_ref().and_then(|bidi| bidi.hit(x));
++                let hit = layout.cells().and_then(|bidi| bidi.hit(x));
+                 start + hit.map_or(0, |caret| caret.index)
+             }
+             // Fragments are one line: take the caret position nearest to the
+@@ -640,7 +648,7 @@ impl LeafGeometry {
+             }
+             Piece::Empty { start, .. } => *start,
+             Piece::Atom { range, bounds } => {
+-                if at.x < bounds.center().x {
++                if (at.x < bounds.center().x) != self.rtl {
+                     range.start
+                 } else {
+                     range.end
+@@ -658,7 +666,7 @@ impl LeafGeometry {
+             return whole_caret_at(layout, at);
+         }
+         if let Some(Piece::Text { start, layout }) = self.hit_piece(at)
+-            && let Some(map) = &layout.bidi
++            && let Some(map) = layout.cells()
+             && let Some(hit) = map.hit(at.x - layout.bounds.left())
+         {
+             return if hit.affinity == Affinity::After {
+@@ -705,7 +713,7 @@ impl LeafGeometry {
+                 for piece in &self.pieces {
+                     if let Piece::Text { start, layout } = piece
+                         && *start < index && index <= *start + layout.len
+-                        && let Some(map) = &layout.bidi
++                        && let Some(map) = layout.cells()
+                         && let Some(x) = map.position(bidi_geometry::Caret {
+                             index: index - start, affinity: Affinity::After,
+                         })
+@@ -725,37 +733,75 @@ impl LeafGeometry {
+         }
+     }
+
+-    /// The two edges of the next visual cell on this row. The starting
+-    /// edge can differ from the current offset at a directional boundary.
++    /// Direction of the paragraph, including rows starting in the other script.
++    pub fn paragraph_rtl(&self) -> bool {
++        self.rtl
++    }
++
++    /// First or last caret in reading order, including the other side of
++    /// a directional boundary when the final run is embedded.
++    pub fn reading_edge(&self, end: bool) -> Caret {
++        if !self.is_bidi() {
++            return if end { Caret::upstream(self.len()) } else { Caret::new(0) };
++        }
++        let bounds = self.bounds();
++        let y = if end { bounds.bottom() - self.line_height() / 2. }
++            else { bounds.top() + self.line_height() / 2. };
++        self.row_edge(y, end != self.rtl)
++    }
++
++    fn row_edge(&self, y: Pixels, right: bool) -> Caret {
++        let bounds = self.bounds();
++        let x = if right { bounds.right() + px(1.) } else { bounds.left() - px(1.) };
++        self.caret_for_position(point(x, y))
++    }
++
++    /// The two edges of the crossed cell. A wrap crosses no glyph and
++    /// changes rows even when the two carets share a source byte.
+     pub fn bidi_step(&self, caret: Caret, right: bool) -> Option<(usize, Caret)> {
+         if !self.is_bidi() {
+             return None;
+         }
+         let at = self.position_for_caret(caret);
+         let mut nearest = None;
++        let mut consider = |left: Pixels, end: Pixels, range: Range<usize>, rtl: bool| {
++            let distance = if right { end - at.x } else { at.x - left };
++            if distance <= px(0.01) || nearest.is_some_and(|(best, _)| distance >= best) {
++                return;
++            }
++            let step = if right == rtl {
++                (range.end, Caret::new(range.start))
++            } else {
++                (range.start, Caret::upstream(range.end))
++            };
++            nearest = Some((distance, step));
++        };
++        let height = self.line_height();
++        let middle = at.y + height / 2.;
+         for piece in &self.pieces {
+-            let Piece::Text { start, layout } = piece else { continue };
+-            let Some(map) = &layout.bidi else { continue };
+-            if (layout.bounds.top() - at.y).abs() > layout.line_height / 2. {
++            let bounds = piece.bounds();
++            if middle < bounds.top() || middle >= bounds.bottom() {
+                 continue;
+             }
+-            for cell in &map.cells {
+-                let edge = layout.bounds.left() + if right { cell.right } else { cell.left };
+-                let distance = if right { edge - at.x } else { at.x - edge };
+-                if distance <= px(0.01) || nearest.is_some_and(|(best, _)| distance >= best) {
+-                    continue;
++            match piece {
++                Piece::Text { start, layout } => {
++                    let Some(map) = layout.cells() else { continue };
++                    for cell in &map.cells {
++                        consider(bounds.left() + cell.left, bounds.left() + cell.right,
++                            start + cell.source.start..start + cell.source.end, cell.rtl);
++                    }
+                 }
+-                let first = start + cell.source.start;
+-                let last = start + cell.source.end;
+-                let step = if right == cell.rtl {
+-                    (last, Caret::new(first))
+-                } else {
+-                    (first, Caret::upstream(last))
+-                };
+-                nearest = Some((distance, step));
++                Piece::Atom { range, .. } => consider(bounds.left(), bounds.right(), range.clone(), self.rtl),
++                _ => {}
+             }
+         }
+-        nearest.map(|(_, step)| step)
++        if let Some((_, step)) = nearest {
++            return Some(step);
++        }
++        let next_y = if right != self.rtl { middle + height } else { middle - height };
++        let bounds = self.bounds();
++        (next_y >= bounds.top() && next_y < bounds.bottom())
++            .then(|| (caret.index, self.row_edge(next_y, !right)))
+     }
+
+     /// Whether the leaf holds right-to-left text, whose glyphs do not run from
+@@ -784,8 +830,8 @@ impl LeafGeometry {
+             let bounds = piece.bounds();
+             let spans = match piece {
+                 Piece::Text { layout, .. } if layout.bidi.is_some() => layout
+-                    .bidi
+-                    .iter()
++                    .cells()
++                    .into_iter()
+                     .flat_map(|bidi| bidi.selection(start - covered.start..end - covered.start))
+                     .map(|span| bounds.left() + span.start..bounds.left() + span.end)
+                     .collect(),
+@@ -813,7 +859,7 @@ impl LeafGeometry {
+             }
+             Piece::Empty { bounds, .. } => bounds.origin,
+             Piece::Atom { range, bounds } => {
+-                let x = if index >= range.end {
++                let x = if (index >= range.end) != self.rtl {
+                     bounds.right()
+                 } else {
+                     bounds.left()
+@@ -1251,6 +1297,26 @@ mod tests {
+         assert_carets_keep_their_line(leaf);
+     }
+
++    #[gpui::test]
++    fn bidi_arrows_stop_on_both_sides_of_an_atom(cx: &mut TestAppContext) {
++        let mut paragraph = plain("אב");
++        paragraph.push(atom());
++        paragraph.push(InlineNode::new("גד"));
++        let blocks = vec![BlockNode::Paragraph(paragraph.with_leaf_key(1))];
++        let leaves = draw(cx, blocks, HashMap::new(), atom_plugin(), px(300.));
++        let leaf = &leaves[&1];
++        let before = Caret::new("אב".len());
++        let after = Caret::upstream(before.index + '\u{fffc}'.len_utf8());
++        let a = leaf.position_for_caret(before);
++        let b = leaf.position_for_caret(after);
++        assert!(a.x > b.x, "the atom occupies a cell between Hebrew letters");
++        assert_eq!(leaf.bidi_step(before, false), Some((before.index, after)));
++        assert_eq!(leaf.bidi_step(after, true), Some((after.index, before)));
++        let y = a.y + leaf.line_height() / 2.;
++        assert_eq!(leaf.index_for_position(point(a.x - px(1.), y)), before.index);
++        assert_eq!(leaf.index_for_position(point(b.x + px(1.), y)), after.index);
++    }
++
+     #[gpui::test]
+     fn mixed_text_and_atoms_report_boxes(cx: &mut TestAppContext) {
+         let mut paragraph = Paragraph::default();
+@@ -1518,7 +1584,7 @@ mod tests {
+
+     impl EditorSink for Recorder {
+         fn report(&self, _: u64, _: &TextLayout) {}
+-        fn begin_pieces(&self, _: u64) {}
++        fn begin_pieces(&self, _: u64, _: bool) {}
+         fn report_text_piece(&self, _: u64, _: usize, _: &TextLayout, _: Option<unicode_bidi::Level>) {}
+         fn report_box_piece(&self, _: u64, _: Range<usize>, _: Bounds<Pixels>) {}
+         fn report_empty_piece(&self, _: u64, _: usize, _: Bounds<Pixels>) {}
+diff --git a/crates/base/src/text/editor_seam.rs b/crates/base/src/text/editor_seam.rs
+index 065155ed..e1e7c707 100644
+--- a/crates/base/src/text/editor_seam.rs
++++ b/crates/base/src/text/editor_seam.rs
+@@ -20,7 +20,7 @@ pub(crate) trait EditorSink {
+     /// The leaf `key` is laid out in pieces this frame (a mixed text /
+     /// image / custom-inline paragraph rendered by `InlineFlow`); drops
+     /// pieces reported for it earlier in the frame.
+-    fn begin_pieces(&self, key: u64);
++    fn begin_pieces(&self, key: u64, rtl: bool);
+     /// One single-line text fragment of `key`, whose index 0 is the leaf's
+     /// byte `start`.
+     fn report_text_piece(&self, key: u64, start: usize, layout: &TextLayout, level: Option<unicode_bidi::Level>);
+@@ -63,7 +63,7 @@ mod tests {
+     struct Nop;
+     impl EditorSink for Nop {
+         fn report(&self, _: u64, _: &TextLayout) {}
+-        fn begin_pieces(&self, _: u64) {}
++        fn begin_pieces(&self, _: u64, _: bool) {}
+         fn report_text_piece(&self, _: u64, _: usize, _: &TextLayout, _: Option<unicode_bidi::Level>) {}
+         fn report_box_piece(&self, _: u64, _: Range<usize>, _: Bounds<Pixels>) {}
+         fn report_empty_piece(&self, _: u64, _: usize, _: Bounds<Pixels>) {}
+diff --git a/crates/base/src/text/inline.rs b/crates/base/src/text/inline.rs
+index eb74f364..e77ff934 100644
+--- a/crates/base/src/text/inline.rs
++++ b/crates/base/src/text/inline.rs
+@@ -319,7 +319,7 @@ pub(super) fn text_runs(
+             continue;
+         }
+         if ix < range.start {
+-            runs.push(default_style.clone().to_run(range.start - ix));
++            runs.push(default_style.to_run(range.start - ix));
+         }
+         let mut style = default_style.clone().highlight(highlight.style);
+         if let Some(code) = &highlight.code_style {
+@@ -749,6 +749,7 @@ pub(super) struct Inline {
+     text: SharedString,
+     /// What is drawn for `text`, of the same length in bytes, when it differs.
+     drawn: Option<SharedString>,
++    phrase: Option<(Pixels, Pixels)>,
+     links: Rc<Vec<(Range<usize>, LinkMark)>>,
+     tags: Vec<Range<usize>>,
+     highlights: Vec<(Range<usize>, InlineHighlight)>,
+@@ -1276,6 +1277,7 @@ impl Inline {
+             code_block: false,
+             text: text.clone(),
+             drawn: None,
++            phrase: None,
+             styled_text: StyledText::new(text),
+             text_style: None,
+             paint_origin: None,
+@@ -1363,6 +1365,11 @@ impl Inline {
+         self
+     }
+
++    pub(super) fn phrase(mut self, span: Option<(Pixels, Pixels)>) -> Self {
++        self.phrase = span;
++        self
++    }
++
+     /// Draws `drawn` in place of the text, of the same length in bytes.
+     pub(super) fn drawn_as(mut self, drawn: Option<SharedString>) -> Self {
+         debug_assert!(drawn.as_ref().is_none_or(|drawn| drawn.len() == self.text.len()));
+@@ -1598,6 +1605,7 @@ impl Inline {
+     fn reading(&self) -> Reading {
+         Reading {
+             rtl: self.is_in_rtl_paragraph(),
++            phrase: self.phrase,
+             newline_after: self.newline_after,
+         }
+     }
+@@ -3079,6 +3087,7 @@ impl SelectionGeometry for PaintedSelectionLayout {
+ /// How a text is read as a piece of its paragraph.
+ #[derive(Clone, Copy, Default)]
+ struct Reading {
++    phrase: Option<(Pixels, Pixels)>,
+     /// It is read from the right.
+     rtl: bool,
+     /// The source goes on with a newline after it, which no other piece holds.
+@@ -3102,6 +3111,31 @@ fn project_selection(
+     selection_end: Point<Pixels>,
+     reading: Reading,
+ ) -> Option<Selection> {
++    // A range wholly inside one embedded phrase is measured from the
++    // left, even across a code box. A gesture continuing outside the
++    // phrase includes the intervening text in logical order, just like
++    // Geometry::drag_range for the same words without markup.
++    let (mut selection_start, mut selection_end) = (selection_start, selection_end);
++    let mut rtl = reading.rtl;
++    if let (Some((left, right)), Some(row)) = (reading.phrase, selection_bounds) {
++        let inside = |p: Point<Pixels>| {
++            p.y >= row.top() && p.y < row.bottom() && p.x >= left && p.x <= right
++        };
++        let extend = |p: &mut Point<Pixels>, other: Point<Pixels>| {
++            let toward_left = other.y >= row.bottom() || (other.y >= row.top() && other.x < left);
++            if toward_left && p.x > left {
++                p.x = right;
++            } else if !toward_left && p.x < right {
++                p.x = left;
++            }
++        };
++        match (inside(selection_start), inside(selection_end)) {
++            (true, true) => rtl = false,
++            (true, false) => extend(&mut selection_start, selection_end),
++            (false, true) => extend(&mut selection_end, selection_start),
++            _ => {}
++        }
++    }
+     text_layout
+         .with_lines(|lines| {
+             project_selection_lines(
+@@ -3114,7 +3148,7 @@ fn project_selection(
+                     align,
+                     align_width: text_layout.align_width(),
+                     selection_bounds,
+-                    rtl: reading.rtl,
++                    rtl,
+                     newline_after: reading.newline_after,
+                 },
+                 selection_start,
+diff --git a/crates/base/src/text/inline_flow.rs b/crates/base/src/text/inline_flow.rs
+index bf1cab4b..dd7dbdc6 100644
+--- a/crates/base/src/text/inline_flow.rs
++++ b/crates/base/src/text/inline_flow.rs
+@@ -247,6 +247,7 @@ enum PositionedFragment {
+         size: Size<Pixels>,
+         source_range: Range<usize>,
+         font_size: Pixels,
++        phrase: Option<(Pixels, Pixels)>,
+         drawn: Option<SharedString>,
+         level: Option<unicode_bidi::Level>,
+         text: SharedString,
+@@ -826,7 +827,7 @@ impl Element for InlineFlow {
+         let editor = self.editor_key.zip(super::editor_seam::current());
+         // Ordinary TextViews do not allocate editor bookkeeping.
+         let item_starts: Vec<usize> = if let Some((key, sink)) = &editor {
+-            sink.begin_pieces(*key);
++            sink.begin_pieces(*key, layout.rtl);
+             let mut at = 0;
+             self.items
+                 .iter()
+@@ -965,6 +966,7 @@ impl Element for InlineFlow {
+                     font_size,
+                     text,
+                     drawn,
++                    phrase,
+                     level,
+                     links,
+                     highlights,
+@@ -1020,6 +1022,7 @@ impl Element for InlineFlow {
+                             (Some(*rtl), *newline_after)
+                         }
+                     };
++                    let refinement = fragment_style.subtract(&Default::default());
+                     let element = Inline::new(
+                         state,
+                         links.clone(),
+@@ -1046,7 +1049,7 @@ impl Element for InlineFlow {
+                     )
+                     .tags(slice_plain_ranges(tags, source_range.start, source_range.end))
+                     .decorations(self.decorations)
+-                    .text_style(fragment_style.clone());
++                    .text_style(fragment_style);
+                     let element = element.editor_piece(
+                         editor
+                             .as_ref()
+@@ -1054,6 +1057,7 @@ impl Element for InlineFlow {
+                     );
+                     let mut element = element
+                         .drawn_as(drawn.clone())
++                        .phrase(phrase.map(|(left, right)| (flow_origin.x + left, flow_origin.x + right)))
+                         .when(!whole_lines, |element| {
+                             element.selection_bounds(Bounds::new(
+                                 point(bounds.left(), bounds.top() + selection_bounds.top()),
+@@ -1070,7 +1074,7 @@ impl Element for InlineFlow {
+                     // the fragment's style is pushed for the layout.
+                     window.with_rem_size(Some(typography.rem_size), |window| {
+                         window.with_text_style(
+-                            Some(fragment_style.subtract(&Default::default())),
++                            Some(refinement),
+                             |window| {
+                                 element.prepaint_as_root(
+                                     flow_origin + origin + point(insets.left, insets.top),
+@@ -1560,7 +1564,12 @@ fn layout_measured_flow(
+                         let pieces = if start >= end {
+                             Vec::new()
+                         } else if let Some(levels) = &levels && !is_code() {
+-                            row_pieces(&text[start..end], &levels[item_start + start..item_start + end], rtl)
++                            row_pieces(
++                                &text[start..end],
++                                &levels[item_start + start..item_start + end],
++                                rtl,
++                                item_start + start == line_range.start && item_start + end == line_range.end,
++                            )
+                         } else {
+                             vec![0..end - start]
+                         };
+@@ -1738,16 +1747,32 @@ fn layout_measured_flow(
+         lines.push((line_fragments.len(), line_width));
+         // Preserve source order for selection and the editor. Only the x
+         // positions follow L2, including a number inside an embedded RTL run.
+-        let positions = levels.as_ref().filter(|_| !rtl && line_fragments.len() > 1).map(|levels| {
++        let positions = levels.as_ref().filter(|_| line_fragments.len() > 1).map(|levels| {
+             let order: Vec<_> = line_fragments.iter().map(|fragment| {
+                 levels[flow.starts[fragment.item_ix] + fragment.source_range.start]
+             }).collect();
+-            let mut positions = vec![Pixels::ZERO; order.len()];
++            let mut positions = vec![(Pixels::ZERO, None); order.len()];
+             let mut left = -hanging_left;
+             for index in unicode_bidi::BidiInfo::reorder_visual(&order) {
+-                positions[index] = left;
++                positions[index].0 = left;
+                 left += line_fragments[index].size.width;
+             }
++            // A change of typography inside a Latin phrase does not
++            // change where a drag can enter or leave its directional run.
++            if rtl {
++                let mut start = 0;
++                for run in order.chunk_by(|a, b| a == b) {
++                    let end = start + run.len();
++                    if run.len() > 1 && !run[0].is_rtl() {
++                        let left = positions[start].0;
++                        let right = positions[end - 1].0 + line_fragments[end - 1].size.width;
++                        for (_, phrase) in &mut positions[start..end] {
++                            *phrase = Some((left, right));
++                        }
++                    }
++                    start = end;
++                }
++            }
+             positions
+         });
+         let mut x = -hanging_left;
+@@ -1757,7 +1782,7 @@ fn layout_measured_flow(
+             .sum::<Pixels>();
+         for (index, mut fragment) in line_fragments.into_iter().enumerate() {
+             if let Some(positions) = &positions {
+-                x = positions[index];
++                x = positions[index].0;
+             } else if rtl {
+                 right -= fragment.size.width;
+                 x = right;
+@@ -1812,6 +1837,7 @@ fn layout_measured_flow(
+                     origin,
+                     size: fragment.size,
+                     source_range: fragment.source_range,
++                    phrase: positions.as_ref().and_then(|p| p[index].1),
+                     selection_bounds,
+                     font_size,
+                     text,
+@@ -1952,6 +1978,7 @@ fn push_code_lines(
+         font_size,
+         text,
+         drawn: None,
++        phrase: None,
+         level: None,
+         links: Vec::new(),
+         highlights,
+diff --git a/crates/base/src/text/rtl_paragraph_rows_tests.rs b/crates/base/src/text/rtl_paragraph_rows_tests.rs
+index 8d5a3fb2..d77fbfb2 100644
+--- a/crates/base/src/text/rtl_paragraph_rows_tests.rs
++++ b/crates/base/src/text/rtl_paragraph_rows_tests.rs
+@@ -97,7 +97,7 @@ fn a_row_that_starts_in_latin_is_read_from_the_right() {
+                 // The row starts at the right edge of the column and ends inside it.
+                 let edge = right(row.clone());
+                 // Inline code has room around it.
+-                let room = if markdown.starts_with('`') { px(4.) } else { px(0.) };
++                let room = if markdown.ends_with('`') { px(4.) } else { px(0.) };
+                 assert!((edge + room - px(420.)).abs() < px(1.5), "{markdown:?}: {edge:?}");
+                 assert!(left(hebrew) >= px(-1.), "{markdown:?}");
+                 // Signs around the Latin are on the side they are read on.
+@@ -175,7 +175,7 @@ fn a_drag_by_words_along_a_row_that_starts_in_latin_takes_whole_words() {
+                     .find(|c: char| !c.is_alphanumeric())
+                     .unwrap_or(start.len() - (first - row.start));
+             let latin_end = match start.find(" light") {
+-                Some(at) if !markdown.contains('`') => row.start + at + " light".len(),
++                Some(at) => row.start + at + " light".len(),
+                 _ => first_end,
+             };
+             let mut middle = |place: Place| {
+@@ -299,3 +299,20 @@ fn paragraph_order_wrapped_pair() {
+     }
+     panic!("no wrap before c)");
+ }
++
++#[test]
++fn styled_latin_phrase_read() {
++    for markup in ["**harbor**", "[harbor](Tower.md)", "#harbor", "`harbor`"] {
++        let note = format!("נמל {markup} morning נמל");
++        let tag = if markup.starts_with('#') { "#" } else { "" };
++        let text = format!("נמל {tag}harbor morning נמל");
++        with_page(&note, &[&text], |page| {
++            let a = text.find("harbor").unwrap() + 1;
++            let b = text.find("morning").unwrap() + 1;
++            let from = side(page, (0, a), false, true);
++            let to = side(page, (0, b), false, true);
++            assert!(from.x < to.x, "{markup}: {from:?} before {to:?}");
++            page.gesture(1, from, Some(to), (0, a), (0, b), markup);
++        });
++    }
++}
