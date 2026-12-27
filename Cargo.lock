@@ -6242,11 +6242,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-channel",
- "gpui_platform",
  "image",
  "okilum-gpui",
  "okilum-pdf",
  "okilum-safe-write",
+ "okilum-text-platform",
  "rustix",
  "secrecy",
  "serde_json",
@@ -6320,6 +6320,7 @@ dependencies = [
  "okilum-shell-viewers",
  "okilum-sync-controller",
  "okilum-t3",
+ "okilum-text-platform",
  "okilum-write-authority",
  "oklabs-feedback-client",
  "percent-encoding",
@@ -6533,6 +6534,7 @@ dependencies = [
  "okilum-shell-feedback",
  "okilum-shell-kit",
  "okilum-t3",
+ "okilum-text-platform",
  "okilum-write-authority",
  "oklabs-feedback-client",
  "percent-encoding",
@@ -6545,7 +6547,6 @@ dependencies = [
  "sha2 0.10.9",
  "shell-words",
  "signal-hook-registry",
- "smallvec",
  "sysinfo",
  "tempfile",
  "time",
@@ -6810,6 +6811,18 @@ dependencies = [
  "tungstenite",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "okilum-text-platform"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures",
+ "gpui_platform",
+ "okilum-gpui",
+ "smallvec",
+ "unicode-bidi",
 ]
 
 [[package]]

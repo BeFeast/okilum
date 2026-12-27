@@ -12,21 +12,30 @@ pub mod windows_note_clipboard;
 pub mod labels;
 pub mod rich_clipboard;
 
-/// Right-to-left glyph order for the Windows text system (#1121).
-#[cfg(any(windows, test, feature = "test-support"))]
-pub mod bidi_layout;
-/// A number before right-to-left text on Linux (#4432).
-#[cfg(target_os = "linux")]
-pub mod linux_bidi;
-#[cfg(target_os = "linux")]
-pub mod linux_emoji;
+// Tests of `okilum-text-platform`, here because CI runs this crate's tests and
+// the emoji fonts and text system they need are here.
+#[cfg(test)]
+mod bidi_layout {
+    use gpui::{px, LineLayout};
+    use okilum_text_platform::bidi_layout::*;
+    use unicode_bidi::{bidi_class, BidiClass};
+    mod tests;
+}
+#[cfg(all(test, target_os = "linux"))]
+mod linux_bidi {
+    use gpui::{FontRun, LineLayout, PlatformTextSystem};
+    use okilum_text_platform::linux_bidi::*;
+    mod tests;
+}
+#[cfg(all(test, target_os = "linux"))]
+mod linux_emoji {
+    mod tests;
+}
 pub mod reveal;
 /// The shaped-line cache in front of the platform shaper (#1312).
 pub mod shaped_line_cache;
 /// GPUI's platform with Okilum's text system (#1121, #1312).
 pub mod text_platform;
-#[cfg(windows)]
-pub mod windows_bidi;
 
 use gpui::Global;
 use gpui_component::input::clipboard::ExactClipboardProvider;

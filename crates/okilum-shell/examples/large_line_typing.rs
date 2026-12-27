@@ -12,27 +12,13 @@
 #[global_allocator]
 static NATIVE_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-mod brand {
-    pub const SANS_FONT: &str = "Noto Sans";
-}
-#[path = "../../okilum-shell-platform/src/platform/linux_bidi.rs"]
-mod linux_bidi;
-#[path = "../../okilum-shell-platform/src/platform/linux_emoji.rs"]
-mod linux_emoji;
 #[path = "../../okilum-shell-platform/src/platform/text_diagnostics.rs"]
 mod text_diagnostics;
 mod text_platform {
     pub fn shaper(
         inner: std::sync::Arc<dyn gpui::PlatformTextSystem>,
     ) -> std::sync::Arc<dyn gpui::PlatformTextSystem> {
-        #[cfg(target_os = "linux")]
-        {
-            std::sync::Arc::new(super::linux_emoji::EmojiTextSystem::new(inner))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            inner
-        }
+        okilum_text_platform::shaper(inner, "Noto Sans")
     }
 }
 #[path = "../../okilum-shell-platform/src/platform/shaped_line_cache.rs"]

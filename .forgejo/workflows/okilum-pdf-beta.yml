@@ -20,6 +20,7 @@ on:
       - 'scripts/pdfium-setup.py'
       - 'scripts/windows/pack.sh'
       - 'crates/okilum-pdf*/**'
+      - 'crates/okilum-text-platform/**'
 concurrency:
   # One beta at a time, oldest push first; nothing cancels a running beta. Builds
   # therefore reach the feed in order, and the conditional manifest write still

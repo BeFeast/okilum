@@ -1,0 +1,32 @@
+# #4443: on Linux Okilum PDF shows the number that a file name starts with when
+# Hebrew follows it, wherever it shows the name.
+app: okilum-pdf
+rig:
+  persistent_pointer: true
+open: ["2026 נמל.pdf", "1984 מגדל.pdf", "3021 ים.png"]
+generate:
+  - {path: "2026 נמל.pdf", kind: pdf, variant: plain-two-pages}
+  - {path: "1984 מגדל.pdf", kind: pdf, variant: plain-two-pages}
+  - {path: "3021 ים.png", kind: png, color: "#f06040"}
+region: [250, 50, 770, 710]
+ready_text: Okilum sample page 1
+steps:
+  - id: file-list
+    region: [0, 44, 240, 200]
+    text: ['2026', '1984']
+  - id: toolbar
+    region: [240, 0, 786, 44]
+    text: ['2026', Page 1 of 2]
+  - id: create-list
+    click: [1316, 103]
+    region: [1026, 120, 340, 400]
+    text: '3021'
+  - id: merge
+    click: [1133, 103]
+    region: [1026, 44, 340, 500]
+    text: 2 PDFs in sidebar order
+  - id: merged-file
+    click: [1196, 408]
+    wait: 1
+    region: [1026, 432, 340, 110]
+    text: ["2026", 4 pages]

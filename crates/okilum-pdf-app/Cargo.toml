@@ -15,9 +15,9 @@ path = "src/main.rs"
 anyhow.workspace = true
 async-channel = "2"
 gpui = { package = "okilum-gpui", path = "../okilum-gpui" }
-gpui_platform.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 okilum-pdf = { path = "../okilum-pdf" }
+okilum-text-platform = { path = "../okilum-text-platform" }
 secrecy = "0.10"
 serde_json.workspace = true
 tempfile = "3"
