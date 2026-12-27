@@ -115,6 +115,7 @@ pub mod ui_zoom_diagnostics;
 pub mod vault_name;
 pub mod vault_switcher;
 pub mod window_state;
+pub mod wrapped_label;
 
 #[cfg(test)]
 mod hidden_files_shortcut_tests;
