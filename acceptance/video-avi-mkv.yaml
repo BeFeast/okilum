@@ -23,119 +23,80 @@ appearance: light
 rig:
   persistent_pointer: true
   audio_sink: true
-region: [314, 130, 380, 55]
+region: [387, 52, 280, 36]
 ready_text: "Clip.avi"
 wait_for_vault: 20
 steps:
-  - id: avi-explicit-play
-    text: Play
-    region: [314, 190, 520, 36]
+  - &ready
+    id: avi-explicit-play
+    hover: [500, 300]
+    wait: 1
+    # The red first frame is already visible. The white Play glyph disappears on start.
     pixels:
-      region: [322, 234, 460, 260]
-      expression: 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
-      min: 0
-      max: 0
-    audio:
-      duration: 0.4
-      max_rms: 0.01
-  - id: avi-red-with-tone
-    click_word: Play
-    click_region: [314, 190, 200, 36]
+      region: [668, 387, 30, 30]
+      expression: 'min(r,min(g,b))>0.85 ? 1 : 0'
+      min: 30
+      max: 500
+    audio: {duration: 0.4, max_rms: 0.01}
+  # The viewer defaults to 80%. Use the full signal for the RMS check.
+  - &volume {id: full-volume, click: [906, 657]}
+  - &play
+    id: avi-red-with-tone
+    click: [683, 402]
     wait: 0.6
-    text: Playing
-    region: [314, 190, 520, 36]
-    pixels:
-      region: [322, 234, 460, 260]
+    pixels: &red
+      region: [453, 272, 460, 260]
       expression: 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
-      min: 10000
+      min: 118000
       max: 119600
-    audio:
-      duration: 0.6
-      min_rms: 0.05
-      tone_hz: 440
-      min_tone_ratio: 0.5
-  - id: avi-green-motion
-    wait: 3.5
+    audio: {duration: 0.6, min_rms: 0.05, tone_hz: 440, min_tone_ratio: 0.5}
+  - &advance
+    id: avi-green-motion
+    wait: 6
     pixels:
-      region: [322, 234, 460, 260]
+      <<: *red
       expression: 'g>0.85 && r<0.15 && b<0.15 ? 1 : 0'
-      min: 10000
-      max: 119600
+  # AVI has no seekable duration here. Check the transport's Play triangle and silence.
   - id: avi-stop
-    click_word: Stop
-    click_region: [314, 190, 260, 36]
-    wait: 0.4
-    text: Play
-    region: [314, 190, 520, 36]
-    audio:
-      duration: 0.4
-      max_rms: 0.01
-  - id: quick-open-mkv
-    keys: [k]
-    mods: [ctrl]
-  - id: find-mkv
-    type: Clip.mkv
+    keys: [space]
+    wait: 0.6
+    pixels:
+      region: [335, 651, 10, 12]
+      expression: 'min(r,min(g,b))>0.85 ? 1 : 0'
+      min: 12
+      max: 23
+    audio: {duration: 0.4, max_rms: 0.01}
+  - {id: find-mkv, keys: [k], mods: [ctrl]}
+  - {id: type-mkv, type: Clip.mkv}
   - id: open-mkv
     keys: [Return]
-    wait: 0.8
-    text: Play
-    region: [314, 190, 520, 36]
-    pixels:
-      region: [322, 234, 460, 260]
-      expression: 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
-      min: 0
-      max: 0
-    audio:
-      duration: 0.4
-      max_rms: 0.01
-  - id: mkv-red-with-tone
-    click_word: Play
-    click_region: [314, 190, 200, 36]
-    wait: 0.6
-    text: Playing
-    region: [314, 190, 520, 36]
-    pixels:
-      region: [322, 234, 460, 260]
-      expression: 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
-      min: 10000
-      max: 119600
-    audio:
-      duration: 0.6
-      min_rms: 0.05
-      tone_hz: 440
-      min_tone_ratio: 0.5
-  - id: mkv-green-motion
-    wait: 3.5
-    pixels:
-      region: [322, 234, 460, 260]
-      expression: 'g>0.85 && r<0.15 && b<0.15 ? 1 : 0'
-      min: 10000
-      max: 119600
+    wait: 1
+    <<: *ready
+    text: Clip.mkv
+    region: [387, 52, 280, 36]
+  - {<<: *volume, id: mkv-volume}
+  - {<<: *play, id: mkv-red-with-tone}
+  - {<<: *advance, id: mkv-green-motion}
+  # Pause and seek back in five-second steps until the clock reaches zero.
   - id: mkv-stop
-    click_word: Stop
-    click_region: [314, 190, 260, 36]
-    wait: 0.4
-    text: Play
-    region: [314, 190, 520, 36]
-    audio:
-      duration: 0.4
-      max_rms: 0.01
-  - id: quick-open-broken
-    keys: [k]
-    mods: [ctrl]
-  - id: find-broken-mkv
-    type: Broken.mkv
-  - id: open-broken-mkv
+    keys: [space, Left, Left, Left]
+    wait: 0.6
+    region: [350, 646, 95, 24]
+    text: "0:00"
+    audio: {duration: 0.4, max_rms: 0.01}
+  - {id: find-broken, keys: [k], mods: [ctrl]}
+  - {id: type-broken, type: Broken.mkv}
+  - id: open-broken
     keys: [Return]
-    wait: 0.8
-    text: Play
-    region: [314, 190, 520, 36]
-  - id: broken-mkv-error
-    click_word: Play
-    click_region: [314, 190, 200, 36]
-    wait: 0.8
-    text: FFmpeg could not play this video
-    region: [314, 229, 430, 28]
-  - id: broken-mkv-fallback
+    wait: 1
+    text: Broken
+    region: [387, 52, 280, 36]
+  # A broken file fails during poster decoding, before Play is enabled.
+  - id: decode-error
+    text: FFmpeg could not read a poster from this video
+    region: [295, 704, 450, 24]
+  - id: fallback-after-error
+    hover: [890, 70]
+    wait: 1
     text: Open with default app
-    region: [314, 256, 520, 43]
+    region: [800, 15, 185, 32]
