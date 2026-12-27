@@ -114,10 +114,10 @@ What it does:
    `Contents/MacOS/okilum-sync-supervisor`. A helper that still runs from the
    kept `previous-Okilum.app` counts too; one of another installed copy does not.
    The log then names the helper that runs from the new bundle, or says
-   `unknown` when the process could not be identified. A running New draft shortcut helper
-   (`okilum-draft-shortcut`) is not restarted: it keeps the shortcut and opens
-   the app at the same path, but runs its old code until the next login or until
-   the shortcut is turned off and on in Settings.
+   `unknown` when the process could not be identified. A running New draft
+   shortcut helper (`okilum-draft-shortcut`) is not restarted: it keeps the
+   shortcut and opens the app at the same path, but runs its old code until the
+   next login or until the shortcut is turned off and on in Settings.
 5. **One registered app:** the staged and previous bundles live in
    `staging.noindex`, which Spotlight does not index, and are unregistered from
    LaunchServices. Any other registered `com.befeast.okilum` bundle (copies left
