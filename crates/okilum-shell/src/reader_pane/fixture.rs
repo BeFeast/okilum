@@ -397,6 +397,12 @@ impl PaneReader {
         });
     }
 
+    /// The listing of the vault's folder is answered: refused, or in order.
+    pub fn list_folder(&self, visual: &mut VisualTestContext, refused: bool) {
+        self.entity
+            .update(visual, |r, cx| r.answer_root_listing(refused, cx));
+    }
+
     pub fn set_notice(&self, visual: &mut VisualTestContext, notice: &str) {
         self.entity.update(visual, |r, cx| {
             r.link_notice = Some(notice.into());

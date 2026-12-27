@@ -37,6 +37,11 @@ impl Editing {
         self.input.read(cx).ime_composing() || self.live_host.read(cx).composing(cx)
     }
 
+    /// A Save was asked for and is not in the file yet.
+    pub(super) fn save_asked(&self) -> bool {
+        self.save_pending || self.explicit_save != ExplicitSave::None
+    }
+
     /// The editor on screen changes or loses the focus, and neither editor
     /// notices by itself: both keep their mark until the next input. The text
     /// composed so far counts as typed.
@@ -134,14 +139,26 @@ impl Reader {
         let Some(editing) = self.pane.editing.as_mut() else {
             return;
         };
+        if conflict && editing.explicit_save != ExplicitSave::None {
+            // The copy now, also inside a composition: it is not the note, and
+            // Reload may come next. The note itself is not tried again here,
+            // and a Save still in its short delay keeps its turn.
+            editing.explicit_save = ExplicitSave::None;
+            if editing.conflict.disk().is_none() {
+                // The worker met the change but could not read it.
+                editing.conflict.found(editing.store.current().ok(), cx);
+            }
+            if editing.conflict.disk().is_some() && self.pane.deleted_note.is_none() {
+                self.keep_both_source(cx);
+            }
+            cx.notify();
+            return;
+        }
         match std::mem::take(&mut editing.explicit_save) {
             ExplicitSave::None => return,
             ExplicitSave::Composing => {
                 editing.explicit_save = ExplicitSave::Composing;
                 return;
-            }
-            ExplicitSave::Writing if conflict => {
-                self.save_source_explicit(cx);
             }
             ExplicitSave::Writing => {}
             ExplicitSave::Next => self.save_explicit(cx),
@@ -171,6 +188,33 @@ impl Reader {
         } else if editing.store.has_pending_revision() {
             let (input, epoch) = (editing.input.entity_id(), editing.recovery_epoch);
             self.schedule_autosave(input, epoch, cx);
+        }
+    }
+
+    /// A composition outlives the window being inactive, and the focus may move
+    /// before the window is active again: then no blur tells the editor.
+    pub(crate) fn end_left_compositions(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.is_window_active() {
+            return;
+        }
+        let left: Vec<_> = self
+            .surfaces()
+            .filter_map(|surface| surface.editing.as_ref())
+            .filter(|e| e.composing(cx) && !e.input.focus_handle(cx).is_focused(window))
+            .map(|e| e.input.entity_id())
+            .collect();
+        for input in left {
+            let reader = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                let _ = reader.update(cx, |this, cx| {
+                    this.for_editor(input, cx, |this, cx| {
+                        if let Some(editing) = &this.pane.editing {
+                            editing.end_composition(window, cx);
+                        }
+                        this.save_source_in_background(window, cx);
+                    });
+                });
+            });
         }
     }
 
@@ -214,10 +258,7 @@ impl Reader {
         let asked = self
             .surfaces()
             .filter_map(|surface| surface.editing.as_ref())
-            .any(|e| {
-                e.input.entity_id() == input
-                    && (e.save_pending || e.explicit_save != ExplicitSave::None)
-            });
+            .any(|e| e.input.entity_id() == input && e.save_asked());
         if asked {
             self.for_editor(input, cx, f);
         } else {

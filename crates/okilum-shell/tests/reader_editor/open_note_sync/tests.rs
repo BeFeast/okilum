@@ -997,3 +997,21 @@ fn issue4380_overlapping_lookups_name_the_computer_once(cx: &mut TestAppContext)
     let notice = visual.read(|cx| reader.link_notice(cx)).unwrap();
     assert_eq!(notice.matches(arrived).count(), 1, "{notice}");
 }
+
+/// #4430, third review: Compare read a newer version before the file watcher.
+/// What was said about the older one, such as its copy, is not kept for it.
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn issue4430_a_notice_about_an_older_version_is_replaced(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let (reader, visual) = conflicted(cx, &base, 0, "note.md", "theirs B\n");
+    visual.update(|_, cx| reader.save_source_explicit(cx));
+    let about_b = visual.read(|cx| reader.link_notice(cx)).unwrap();
+    assert!(about_b.contains("Both versions are kept"), "{about_b}");
+    std::fs::write(base.join("vault/note.md"), "theirs C\n").unwrap();
+    visual.update(|window, cx| reader.toggle_compare(window, cx));
+    settle(visual, &reader, "a notice about version C", |r, cx| {
+        r.link_notice(cx).is_some_and(|n| n != about_b)
+    });
+}

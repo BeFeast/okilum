@@ -1145,3 +1145,29 @@ fn issue4430_each_pane_keeps_its_notice(cx: &mut gpui::TestAppContext) {
     }
     assert_eq!(reader.unsplit(visual), Err(PaneExit::Refused));
 }
+
+/// #4430, third review: a notice about the window is over in whichever pane it
+/// is, and is not said to be about a note.
+#[gpui::test]
+fn issue4430_a_window_notice_ends_in_either_pane(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    reader.open_beside(visual, "B.md");
+    settle(visual);
+    reader.list_folder(visual, true);
+    let refused = "Cannot list folder: Permission denied";
+    assert_eq!(reader.shown_notice(visual).as_deref(), Some(refused));
+    reader.focus_other_pane(visual);
+    settle(visual);
+    let shown = reader.shown_notice(visual).expect("still refused");
+    assert!(shown.contains(refused), "{shown}");
+    reader.list_folder(visual, false);
+    assert_eq!(reader.shown_notice(visual), None, "the folder is listed");
+    reader.focus_other_pane(visual);
+    settle(visual);
+    assert_eq!(reader.shown_notice(visual), None, "it does not come back");
+    reader.list_folder(visual, true);
+    reader.focus_other_pane(visual);
+    settle(visual);
+    let shown = reader.shown_notice(visual);
+    assert_eq!(shown.as_deref(), Some(refused), "without a pane's name");
+}

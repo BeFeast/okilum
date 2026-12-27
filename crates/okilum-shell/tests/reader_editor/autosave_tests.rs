@@ -1356,3 +1356,162 @@ fn issue4430_a_long_composition_is_told(cx: &mut TestAppContext) {
     f.reader
         .read_with(visual, |r| assert!(r.link_notice().is_none()));
 }
+
+/// #4430, third review: the answer to a Save is a conflict and a composition
+/// is open. The copy is made at once, so Reload loses nothing, and the
+/// unfinished text stays out of the note.
+#[gpui::test]
+fn issue4430_a_conflict_inside_a_composition_makes_the_copy(cx: &mut TestAppContext) {
+    for live in [true, false] {
+        for waiting in [false, true] {
+            let case = format!("live {live}, waiting {waiting}");
+            let (f, visual) = open(cx, "original");
+            f.reader
+                .update_in(visual, |r, window| r.set_live_preview(live, window));
+            type_at_start(&f, visual, "a");
+            std::fs::write(&f.file, "theirs").unwrap();
+            f.reader.update(visual, |r| {
+                r.save_explicit();
+                if waiting {
+                    r.save_explicit();
+                }
+            });
+            // Real worker; the composition starts before its answer is taken.
+            f.reader.compose(visual, live, "か");
+            visual.run_until_parked();
+            assert_eq!(on_disk(&f), "theirs", "{case}");
+            assert!(
+                copies(&f).iter().any(|c| c.ends_with("aoriginal")),
+                "{case}: no copy"
+            );
+            f.reader
+                .update_in(visual, |r, window| r.resolve_source(true, window));
+            visual.run_until_parked();
+            assert_eq!(text(&f, visual), "theirs", "{case}");
+            assert!(
+                copies(&f).iter().any(|c| c.ends_with("aoriginal")),
+                "{case}"
+            );
+            visual.update(|window, _| window.remove_window());
+        }
+    }
+}
+
+/// The outside change is gone again when the answer comes: the unfinished text
+/// is not written then either.
+#[gpui::test]
+fn issue4430_a_past_conflict_writes_no_unfinished_text(cx: &mut TestAppContext) {
+    let (f, visual) = open(cx, "original");
+    type_at_start(&f, visual, "a");
+    f.reader.update(visual, |r| r.save_explicit());
+    // Everything below happens before the real worker's own answer.
+    let entity = input(&f, visual);
+    let seen = f.reader.update_in(visual, |r, window| {
+        entity.update(r.cx(), |i, cx| {
+            i.replace_and_mark_text_in_range(Some(0..0), "か", None, window, cx)
+        });
+        r.save_met_a_conflict("theirs");
+        std::fs::read_to_string(&f.file).unwrap()
+    });
+    assert!(!seen.contains('か'), "{seen}");
+    assert_eq!(copies(&f), ["かaoriginal"]);
+}
+
+/// Ctrl+S pressed just before the answer keeps its turn: what is typed in its
+/// short delay is in a copy too.
+#[gpui::test]
+fn issue4430_a_conflict_keeps_the_save_in_its_delay(cx: &mut TestAppContext) {
+    let (f, visual) = open(cx, "original");
+    type_at_start(&f, visual, "a");
+    std::fs::write(&f.file, "theirs").unwrap();
+    f.reader.update(visual, |r| {
+        r.save_explicit();
+        r.request_source_save();
+    });
+    visual.run_until_parked();
+    assert_eq!(copies(&f), ["aoriginal"]);
+    type_at_start(&f, visual, "b");
+    wait(visual, 40);
+    let mut copies = copies(&f);
+    copies.sort();
+    assert_eq!(copies, ["aoriginal", "baoriginal"]);
+}
+
+/// A conflict found while a Save waits for a composition, and Reload at once.
+#[gpui::test]
+fn issue4430_reload_during_a_waiting_save_makes_the_copy(cx: &mut TestAppContext) {
+    for live in [true, false] {
+        let (f, visual) = open(cx, "original");
+        f.reader
+            .update_in(visual, |r, window| r.set_live_preview(live, window));
+        type_at_start(&f, visual, "a");
+        f.reader.compose(visual, live, "か");
+        f.reader.update(visual, |r| r.save_explicit());
+        std::fs::write(&f.file, "theirs").unwrap();
+        refresh(&f, visual);
+        f.reader
+            .read_with(visual, |r| assert!(r.conflict_detected(), "control"));
+        f.reader
+            .update_in(visual, |r, window| r.resolve_source(true, window));
+        visual.run_until_parked();
+        assert_eq!(text(&f, visual), "theirs");
+        assert_eq!(copies(&f), ["かaoriginal"], "live {live}");
+        visual.update(|window, _| window.remove_window());
+    }
+}
+
+/// #4430, third review: only the window becomes inactive. The input method may
+/// still finish in this editor and its text must be there once. If the window
+/// comes back with another panel focused, the text counts as typed.
+#[gpui::test]
+fn issue4430_an_inactive_window_keeps_the_composition(cx: &mut TestAppContext) {
+    for live in [true, false] {
+        for finish in [true, false] {
+            let case = format!("live {live}, finish {finish}");
+            let (f, visual) = open(cx, "original");
+            visual.update(|window, _| window.activate_window());
+            f.reader
+                .update_in(visual, |r, window| r.set_live_preview(live, window));
+            let entity = input(&f, visual);
+            visual.update(|window, cx| entity.focus_handle(cx).focus(window, cx));
+            visual.run_until_parked();
+            f.reader.compose(visual, live, "か");
+            visual.run_until_parked();
+            visual.deactivate_window();
+            visual.update(|window, _| assert!(!window.is_window_active(), "control"));
+            f.reader.update(visual, |r| r.save_explicit());
+            wait(visual, 5200);
+            assert_eq!(on_disk(&f), "original", "{case}: unfinished");
+            f.reader.read_with(visual, |r| {
+                let notice = r.link_notice().expect("a visible reason");
+                assert!(notice.contains("composing"), "{notice}");
+            });
+            let after = if finish {
+                f.reader.update_in(visual, |r, window| {
+                    let host = r.live_host();
+                    if live {
+                        host.update(r.cx(), |h, cx| {
+                            h.replace_text_in_range(None, "漢", window, cx)
+                        });
+                    } else {
+                        entity.update(r.cx(), |i, cx| {
+                            i.replace_text_in_range(None, "漢", window, cx)
+                        });
+                    }
+                });
+                "漢original"
+            } else {
+                f.reader.update_in(visual, |r, window| {
+                    r.focus_tree(window);
+                    window.activate_window();
+                });
+                visual.run_until_parked();
+                "かoriginal"
+            };
+            wait(visual, 150);
+            assert_eq!(text(&f, visual), after, "{case}: once");
+            assert_eq!(on_disk(&f), after, "{case}: saved");
+            visual.update(|window, _| window.remove_window());
+        }
+    }
+}

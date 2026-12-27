@@ -39,10 +39,12 @@ pub(super) fn bottom_space(window: &mut Window, cx: &mut App) -> Pixels {
     )
 }
 
-/// Search data follows the window, whichever pane was active at the time.
 pub(super) const SEARCH_NOTICE: &str = "Updating search data…";
-/// The start of the watcher's notice, also about the window.
 pub(super) const WATCHER_NOTICE: &str = "Automatic folder updates unavailable: ";
+pub(super) const FOLDER_NOTICE: &str = "Cannot list folder: ";
+/// How the notices about the window begin, whichever pane was active when they
+/// came. They are shown without the name of a pane.
+const WINDOW_NOTICES: [&str; 3] = [SEARCH_NOTICE, WATCHER_NOTICE, FOLDER_NOTICE];
 
 /// What the window shows: the active pane's notice, then the other pane's.
 pub(super) fn notice_text([own, other]: &[Option<Notice>; 2]) -> Option<String> {
@@ -50,7 +52,7 @@ pub(super) fn notice_text([own, other]: &[Option<Notice>; 2]) -> Option<String> 
         .as_deref()
         .filter(|text| own.as_deref() != Some(*text))
         .map(|text| {
-            if text == SEARCH_NOTICE || text.starts_with(WATCHER_NOTICE) {
+            if WINDOW_NOTICES.iter().any(|start| text.starts_with(start)) {
                 text.to_owned()
             } else {
                 format!("In the other pane: {text}")
@@ -190,11 +192,11 @@ impl Reader {
     }
 
     /// Clears a notice about the window from whichever pane has it.
-    pub(super) fn clear_window_notice(&mut self, text: &str) -> bool {
+    pub(super) fn clear_window_notice(&mut self, is: impl Fn(&Notice) -> bool) -> bool {
         let mut cleared = false;
         let other = self.split.as_mut().map(|split| &mut split.other.notice);
         for notice in std::iter::once(&mut self.link_notice).chain(other) {
-            if notice.as_deref() == Some(text) {
+            if notice.as_ref().is_some_and(&is) {
                 *notice = None;
                 cleared = true;
             }
@@ -204,6 +206,7 @@ impl Reader {
 
     /// Existing error producers retain their state; presentation never takes a layout row.
     pub(super) fn sync_notice_toast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_left_compositions(window, cx);
         crate::updater::ready_notice(window, cx);
         self.sync_recovery_toast(window, cx);
         self.sync_deleted_notice(window, cx);

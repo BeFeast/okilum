@@ -1676,12 +1676,16 @@ impl Reader {
             },
         );
         let blurred = input.entity_id();
-        let blur = cx.on_blur(&input.focus_handle(cx), window, move |this, window, cx| {
+        let focus = input.focus_handle(cx);
+        let blur = cx.on_blur(&focus.clone(), window, move |this, window, cx| {
+            // Only the window became inactive: the input method may still
+            // finish here, and would insert its text a second time.
+            let still_input = !window.is_window_active() && focus.is_focused(window);
             // History is a read-only detour; preserve a dirty live buffer.
             // Focus moving to the other pane swaps first: save the pane whose
             // editor lost focus, not the one that gained it (#773).
             this.with_pane_of_input(blurred, cx, |this, cx| {
-                if let Some(editing) = &this.pane.editing {
+                if let Some(editing) = this.pane.editing.as_ref().filter(|_| !still_input) {
                     editing.end_composition(window, cx);
                 }
                 if this.active_timeline().is_none() {
@@ -2205,14 +2209,16 @@ impl Reader {
                             // The same version again: what is said about it,
                             // such as the name of the copy, stays (#4430).
                             let told = was_conflict
-                                && conflict.is_some()
-                                && editing.conflict.disk() == conflict.as_deref()
+                                && conflict
+                                    .as_deref()
+                                    .is_some_and(|disk| editing.conflict.is_noticed(disk))
                                 && had_notice
                                     .as_deref()
                                     .is_some_and(|n| n.starts_with(CONFLICT_NOTICE));
                             editing.conflict.found(conflict, cx);
                             if !told {
                                 this.link_notice = Some(editing.conflict_notice().into());
+                                editing.conflict.noticed();
                             }
                             this.describe_source_conflict(cx);
                         }
@@ -2318,6 +2324,7 @@ impl Reader {
                 editing.conflict_detected = true;
                 editing.conflict.found(editing.store.current().ok(), cx);
                 self.link_notice = Some(editing.conflict_notice().into());
+                editing.conflict.noticed();
             }
             Ok(Save::Saved) => {
                 if editing.conflict_detected && editing.store.text() == text {
@@ -2632,6 +2639,7 @@ impl Reader {
                 editing.conflict_detected = true;
                 editing.conflict.found(editing.store.current().ok(), cx);
                 self.link_notice = Some(editing.conflict_notice().into());
+                editing.conflict.noticed();
                 cx.notify();
                 false
             }
@@ -2953,6 +2961,7 @@ impl Reader {
                 editing.conflict_detected = true;
                 editing.conflict.found(conflict, cx);
                 self.link_notice = Some(editing.conflict_notice().into());
+                editing.conflict.noticed();
             }
             Err(ref error) => {
                 editing.save_failed = true;
@@ -3272,12 +3281,11 @@ impl Reader {
         // Keep both promises preservation. A later Reload must not throw away
         // typing since that copy (even before mutation subscribers have run).
         // Revalidate the copy's bytes too: it may have been changed or removed.
+        // A Save that still waits has been promised a copy as well (#4430).
         if reload
-            && self
-                .pane
-                .editing
-                .as_ref()
-                .is_some_and(|e| e.conflict_detected && e.conflict_copy.is_some())
+            && self.pane.editing.as_ref().is_some_and(|e| {
+                e.conflict_detected && (e.conflict_copy.is_some() || e.save_asked())
+            })
         {
             let (_, protected) = self.save_source_outcome(cx);
             if !protected || !self.keep_both_source(cx) {
@@ -3354,6 +3362,7 @@ impl Reader {
             let notice = self.link_notice.as_deref();
             if notice.is_some_and(|n| n.contains(CHANGED_AGAIN)) {
                 self.link_notice = Some(editing.conflict_notice().into());
+                editing.conflict.noticed();
                 self.describe_source_conflict(cx);
             }
         }
@@ -3471,6 +3480,7 @@ impl Reader {
         match result {
             Ok(()) => {
                 editing.conflict_copy = Some((stamp, rel.clone()));
+                editing.conflict.noticed();
                 editing.save_failed = false;
                 self.link_notice = Some(format!("{CONFLICT_NOTICE} Both versions are kept. A local snapshot was saved as {rel}. The incoming file is unchanged. Reload keeps any later edits in another copy before loading the incoming file.").into());
                 self.queue_vault_mutation(

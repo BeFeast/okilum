@@ -530,6 +530,22 @@ impl EditorMut<'_, '_> {
             .autosaved_observed(input_id, saves, text, result, stamp, None, self.cx);
     }
 
+    /// The answer to the save that runs now: `disk` is in the file instead.
+    pub fn save_met_a_conflict(&mut self, disk: &str) {
+        let editing = self.editing_mut();
+        let (input, saves) = (editing.input.entity_id(), editing.saves);
+        let text = editing.autosaving.clone().expect("a running save");
+        self.reader.autosaved_observed(
+            input,
+            saves,
+            text,
+            Ok(Save::Conflict),
+            None,
+            Some(disk.into()),
+            self.cx,
+        );
+    }
+
     pub fn focus_tree(&mut self, window: &mut Window) {
         self.reader.tree_focus.focus(window, self.cx);
     }
