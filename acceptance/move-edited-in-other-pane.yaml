@@ -55,8 +55,7 @@ steps:
       scenario.md: 0
       Renamed.md: 1
   - id: focus-left-again
-    keys: [Left]
-    mods: [ctrl, alt]
+    click: [480, 420]
     wait: 1
   - id: go-to-end-again
     keys: [End]
