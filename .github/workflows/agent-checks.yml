@@ -505,12 +505,13 @@ jobs:
           for _ in $(seq 1 200); do test -S "$runtime/bus" && break; sleep 0.1; done
           XDG_RUNTIME_DIR="$runtime" timeout 60 systemctl --user is-system-running --wait || true
           XDG_RUNTIME_DIR="$runtime" systemctl --user --version | head -1
+      # Every group except the workspace census, which `linux-workspace` runs.
       - name: Run Linux Rust suites offline
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
           CARGO_NET_OFFLINE: 'true'
           OKILUM_REQUIRE_SYSTEMD_USER: '1'
-        run: tini -s -- bash scripts/ci/test-group.sh agent-linux-rust 3000 bash scripts/ci/linux-rust-tests.sh
+        run: tini -s -- bash scripts/ci/test-group.sh agent-linux-rust 3000 bash scripts/ci/linux-rust-tests.sh checks
       # Explicit benchmark refs repeat on this SAME VM: cross-host timings are
       # not a controlled comparison. Ordinary worker checks pay for one pass.
       - name: Warm build Linux desktop offline
@@ -523,7 +524,7 @@ jobs:
         if: ${{ !startsWith(github.ref, 'refs/heads/agent-checks-benchmark/') }}
         run: python3 scripts/ci/at-vault-regression-control.py
       # #2988: no workflow called this, so its source moved unnoticed (#4357).
-      # Bounded: this job already uses up to 82 of its 100 minutes.
+      # Bounded: this job took up to 98 of its 100 minutes with the census in it.
       - name: Verify sidebar keyboard controls
         timeout-minutes: 15
         if: ${{ !cancelled() && steps.build.outcome == 'success' && !startsWith(github.ref, 'refs/heads/agent-checks-benchmark/') }}
@@ -539,7 +540,7 @@ jobs:
         if: ${{ !cancelled() && steps.warm-build.outcome == 'success' }}
         env:
           CARGO_NET_OFFLINE: 'true'
-        run: tini -s -- bash scripts/ci/test-group.sh agent-linux-rust 3000 bash scripts/ci/linux-rust-tests.sh
+        run: tini -s -- bash scripts/ci/test-group.sh agent-linux-rust 3000 bash scripts/ci/linux-rust-tests.sh checks
       - name: Save Rust downloads and target cache
         if: ${{ (!cancelled() && steps.cache.outputs.cache-hit != 'true') && github.ref == 'refs/heads/main' }}
         uses: actions/cache/save@v4
@@ -551,8 +552,81 @@ jobs:
             vendor/gpui-component/
             vendor/comrak-0.47.0/
           key: ${{ steps.cache.outputs.cache-primary-key }}
-  # Hosted Ubuntu `linux` above decides the full verdict until a pool run is
-  # green in <= 20 min (Oleg 21.11). The sharded pool gate keeps running here
+  # The workspace census on a runner of its own. Inside `linux` it shared that
+  # job's 100 minutes and compiled inside its own deadline, so a slow runner was
+  # stopped with thousands of tests not run. gh_check.py requires this job.
+  linux-workspace:
+    if: ${{ !startsWith(github.ref, 'refs/heads/agent-checks-fast/') }}
+    runs-on: ubuntu-24.04
+    # Above setup plus the 50 min group limit below, so a hang ends as a red
+    # step; a job that reaches its own limit is only `cancelled`. A benchmark ref
+    # runs the group twice.
+    timeout-minutes: ${{ startsWith(github.ref, 'refs/heads/agent-checks-benchmark/') && 130 || 80 }}
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '4'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
+      OKILUM_SOURCE_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Record exact source and runner
+        run: |
+          test "$(git rev-parse HEAD)" = "$OKILUM_SOURCE_COMMIT"
+          printf 'source=%s\ncpus=%s\n' "$OKILUM_SOURCE_COMMIT" "$(nproc)"
+          printf 'TMPDIR=%s\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          lscpu
+          free -h
+          df -h /
+      - name: Reclaim unused hosted SDKs for Rust artifacts
+        run: bash scripts/ci/reclaim-hosted-disk.sh 40
+      - name: Install system libraries
+        timeout-minutes: 10
+        run: |
+          sudo bash scripts/ci/hosted-ubuntu-apt.sh \
+            build-essential cmake pkg-config curl git mold zstd python3-venv gnupg gpgv tini ffmpeg libheif-examples libheif-plugin-libde265 \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libfontconfig-dev libfreetype-dev libxcb1-dev libasound2-dev squashfs-tools
+      - name: Verify pinned Rust toolchain
+        run: |
+          rustc -Vv
+          cargo clippy --version
+          cargo fmt --version
+      - name: Restore Rust downloads and target cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/
+            ~/.cargo/git/
+            target/
+            vendor/gpui-component/
+            vendor/comrak-0.47.0/
+          key: agent-v1-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'scripts/vendor-setup.sh', 'scripts/patches/*.diff', 'scripts/comrak/**', '.github/workflows/agent-checks.yml') }}-${{ github.sha }}
+          restore-keys: |
+            agent-v1-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'scripts/vendor-setup.sh', 'scripts/patches/*.diff', 'scripts/comrak/**', '.github/workflows/agent-checks.yml') }}-
+      - name: Prepare and verify pinned vendor and comrak
+        run: |
+          bash scripts/vendor-setup.sh
+          bash scripts/vendor-setup.sh --verify
+          python3 scripts/ci/check-vendor-generation.py
+      - name: Fetch locked public dependencies
+        run: cargo fetch --locked
+      # Compiles the census selection first, then starts its 1800 s deadline.
+      - name: Run Linux Rust workspace census offline
+        id: census
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: tini -s -- bash scripts/ci/test-group.sh agent-linux-workspace 3000 bash scripts/ci/linux-rust-tests.sh workspace
+      - name: Warm Linux Rust workspace census offline
+        if: ${{ !cancelled() && steps.census.outcome == 'success' && startsWith(github.ref, 'refs/heads/agent-checks-benchmark/') }}
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: tini -s -- bash scripts/ci/test-group.sh agent-linux-workspace 3000 bash scripts/ci/linux-rust-tests.sh workspace
+  # Hosted Ubuntu `linux` and `linux-workspace` above decide the full verdict
+  # until a pool run is green in <= 20 min (Oleg 21.11). The sharded pool gate keeps running here
   # for that work, only on request (`gh-check.sh --dispatch --pool-linux`),
   # and never fails the run: gh-check.sh ignores this job.
   linux-pool:
