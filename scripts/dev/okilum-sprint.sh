@@ -449,7 +449,15 @@ class KernelProcesses:
             return path
         buffer = ctypes.create_string_buffer(4096)
         self.call(self.libproc.proc_pidpath, pid, buffer, len(buffer))
-        return os.fsdecode(buffer.value)
+        path = os.fsdecode(buffer.value)
+        # macOS can go on naming the last path of a deleted file.
+        try:
+            os.lstat(path)
+        except NotADirectoryError as error:
+            raise FileNotFoundError(errno.ENOENT, 'program file deleted') from error
+        except PermissionError:
+            pass
+        return path
 
 
 def same_program(path, executable):
@@ -496,8 +504,11 @@ class SyncHelpers:
             return None
         return before[1], path, problem, after[2]
 
-    def find(self):
-        """Tab-separated: `helper PID START PATH`, or `unknown REASON`."""
+    def find(self, known=()):
+        """`helper PID START PATH`, or `unknown REASON [PID START]`. `known`: helpers of an
+        earlier find(). The same process still counts after its file was moved or deleted."""
+        known = {(pid, start): path for kind, pid, start, path in
+                 (entry for entry in known if entry[0] == 'helper')}
         found = []
         for pid in sorted(set(self.kernel.pids(self.uid))):
             try:
@@ -508,9 +519,13 @@ class SyncHelpers:
             if seen is None:
                 continue
             start, path, problem, name = seen
-            if path is None:
+            before = known.get((str(pid), start))
+            if before and self.named_like_helper(name) and (path or problem == 'deleted'):
+                found.append(('helper', str(pid), start, path or before))
+            elif path is None:
                 if self.named_like_helper(name):
-                    found.append(('unknown', f'pid {pid} has the name of the helper, its program path is {problem}'))
+                    found.append(('unknown', f'pid {pid} has the name of the helper, its program path is {problem}',
+                                  str(pid), start))
             elif any(same_program(path, executable) for executable in self.executables):
                 found.append(('helper', str(pid), start, path))
         return found
@@ -570,22 +585,61 @@ class SyncHelpers:
                   'left running, no SIGKILL (it would orphan its Sync runtime).')
         return not left
 
+    def restart(self, snapshot, target, stop_wait, confirm_wait):
+        """After the swap: replace the helpers of the snapshot with one of the new bundle."""
+        entries = parse_helpers(snapshot)
+        captured = [(int(entry[1]), entry[2]) for entry in entries if entry[0] == 'helper']
+        ended = False
+        for entry in entries:
+            if entry[0] != 'unknown':
+                continue
+            if len(entry) == 4 and self.state(int(entry[2]), entry[3]) == 'gone':
+                ended = True
+                continue
+            print('WARNING: Sync helper: unknown whether one runs from the replaced bundle; '
+                  f'nothing was signalled for it: {entry[1]}.')
+        if not entries:
+            print('Sync helper: none ran from the replaced bundle.')
+        if captured:
+            ended = ended or all(self.state(*entry) == 'gone' for entry in captured)
+            if not self.stop(captured, stop_wait):
+                return
+        elif not ended:
+            return
+        if ended:
+            print('Sync helper: the replaced one had already ended.')
+        # The app or launchd may have started the new one already. Otherwise start it
+        # now rather than after launchd's 30 s throttle.
+        if self.report_new(captured):
+            return
+        if captured and not kickstart(target):
+            return
+        self.confirm(captured, confirm_wait)
+
+    def report_new(self, captured):
+        for kind, pid, start, path in (entry for entry in self.find() if entry[0] == 'helper'):
+            if (int(pid), start) not in captured and same_program(path, self.executables[0]):
+                print(f'Sync helper: pid {pid} runs from the new bundle ({path}).')
+                return True
+        return False
+
     def confirm(self, captured, wait):
         """Report which helper runs after the restart. `executables[0]` is the installed one."""
         deadline = time.monotonic() + wait
-        while True:
-            running = [entry for entry in self.find()
-                       if entry[0] == 'helper' and (int(entry[1]), entry[2]) not in captured]
-            for _, pid, _, path in running:
-                if same_program(path, self.executables[0]):
-                    print(f'Sync helper: pid {pid} runs from the new bundle ({path}).')
-                    return
+        while not self.report_new(captured):
             if time.monotonic() >= deadline:
                 break
             time.sleep(0.2)
-        seen = '; '.join(f'pid {pid} runs {path}' for _, pid, _, path in running)
+        else:
+            return
+        seen = '; '.join(f'pid {entry[1]} runs {entry[3]}' for entry in self.find()
+                         if entry[0] == 'helper' and (int(entry[1]), entry[2]) not in captured)
         print(f'WARNING: Sync helper: none seen running from the new bundle within {wait}s'
               f'{" (" + seen + ")" if seen else ""}; launchd may still start it.')
+
+
+def parse_helpers(snapshot):
+    return [line.split('\t') for line in snapshot.splitlines() if line]
 
 
 def kickstart(target, wait=5):
@@ -617,19 +671,14 @@ def kickstart(target, wait=5):
 
 def sync_helper(action, *arguments):
     if action == 'find':
-        for entry in SyncHelpers(KernelProcesses(), os.getuid(), arguments).find():
+        known, *executables = arguments
+        for entry in SyncHelpers(KernelProcesses(), os.getuid(), executables).find(parse_helpers(known)):
             print(*entry, sep='\t')
         return 0
-    if action == 'kickstart':
-        return 0 if kickstart(arguments[0]) else 3
-    snapshot, wait, *executables = arguments
-    captured = [(int(fields[1]), fields[2]) for fields in (line.split('\t') for line in snapshot.splitlines())
-                if fields[0] == 'helper']
-    helpers = SyncHelpers(KernelProcesses(), os.getuid(), executables)
-    if action == 'stop':
-        return 0 if helpers.stop(captured, int(wait)) else 3
-    if action == 'confirm':
-        helpers.confirm(captured, int(wait))
+    if action == 'restart':
+        snapshot, target, stop_wait, confirm_wait, *executables = arguments
+        SyncHelpers(KernelProcesses(), os.getuid(), executables).restart(
+            snapshot, target, int(stop_wait), int(confirm_wait))
         return 0
     raise ValueError(f'unknown Sync helper action: {action}')
 
@@ -938,7 +987,8 @@ def main():
     parser.add_argument('--confirm-launch', nargs=2, metavar=('APP', 'BUILD'))
     parser.add_argument('--app-activity', metavar='BUNDLE_ID')
     parser.add_argument('--sync-helper', nargs='+', metavar='ACTION',
-                        help='find EXECUTABLE... | stop|confirm SNAPSHOT SECONDS EXECUTABLE... | kickstart TARGET')
+                        help='find SNAPSHOT EXECUTABLE... | '
+                             'restart SNAPSHOT TARGET STOP_SECONDS CONFIRM_SECONDS EXECUTABLE...')
     args = parser.parse_args()
     if args.sync_helper:
         raise SystemExit(sync_helper(*args.sync_helper))
@@ -1965,6 +2015,8 @@ stop_installed_app() {
     if ((WAIT_FOR_CLOSE)); then step=1; fi
     for ((attempt=0; ; attempt+=step)); do
         if ((attempt % 5 == 0)); then remember_sparkle_installer || return $?; fi
+        # This wait can last for hours, and the user may quit at any time.
+        if ((attempt && attempt % 60 == 0)); then snapshot_sync_helper; fi
         if ! live=$(live_identities "$captured" okilum); then
             echo 'Sprint deferred: process list unavailable; Okilum was not sent Quit.'
             return "$SPRINT_DEFERRED"
@@ -1981,6 +2033,7 @@ stop_installed_app() {
     done
     printf 'Okilum activity: %s, idle %ss; asking Okilum to quit.\n' "$APP_ACTIVITY" "$APP_IDLE"
     CLOSED_BY_SPRINT=1
+    snapshot_sync_helper
     # The path form targets this bundle, not a QA copy with the same bundle ID.
     if ! reply=$(osascript -e "if application \"$app\" is running then" \
             -e 'with timeout of 10 seconds' -e "tell application \"$app\" to quit" \
@@ -2051,43 +2104,30 @@ sync_helper_executables() {
         if [[ -n $bundle ]]; then printf '%s\n' "$bundle/Contents/MacOS/$SYNC_HELPER"; fi
     done
 }
-# $1 = find, stop/confirm with a snapshot and a number of seconds, or kickstart.
+# $1 = find with the snapshot so far, or restart with a snapshot (see the reporter).
 sync_helper() {
     local executables=() line
     while IFS= read -r line; do executables+=("$line"); done < <(sync_helper_executables)
     python3 "$reporter" --sync-helper "$@" ${executables[@]+"${executables[@]}"}
 }
-# An unreadable process list is no reason to keep the old Okilum, but it is not "none".
+# Taken before Okilum is asked to quit and again right before the swap, because
+# a prepared Sparkle update replaces the bundle in between and deletes the
+# helper's file (27.12). A helper of the last snapshot stays in the new one only
+# as the same live process, so the snapshot can be renewed any number of times:
+# what ended is dropped, and what the app started since is found by its path.
+# An unreadable process list is no reason to keep the old Okilum, but it is not
+# "none". What was known stays: every process is checked again before a signal.
 snapshot_sync_helper() {
-    if ! old_sync_helper=$(sync_helper find); then
-        old_sync_helper=$'unknown\tthe process list could not be read'
+    local found newline=$'\n' unreadable=$'unknown\tthe process list could not be read'
+    if found=$(sync_helper find "$old_sync_helper"); then
+        old_sync_helper=$found
+    elif [[ $old_sync_helper != *"$unreadable"* ]]; then
+        old_sync_helper="${old_sync_helper:+$old_sync_helper$newline}$unreadable"
     fi
 }
 restart_old_sync_helper() {
-    local old=$1 rc kind reason captured=0 unknown=0
-    while IFS=$'\t' read -r kind reason; do
-        case $kind in
-            helper) captured=1 ;;
-            unknown)
-                unknown=1
-                printf 'WARNING: Sync helper: unknown whether one runs from the replaced bundle; nothing was signalled for it: %s.\n' "$reason" ;;
-        esac
-    done < <(printf '%s\n' "$old")  # <<< needs a temporary file; without one this would read as "none"
-    if ((! captured)); then
-        ((unknown)) || echo 'Sync helper: none ran from the replaced bundle.'
-        return 0
-    fi
-    rc=0; sync_helper stop "$old" "$SYNC_HELPER_WAIT" || rc=$?
-    if ((rc != 0)); then
-        # 3: it said why. Anything else is a failure of the check itself.
-        ((rc == 3)) || echo 'WARNING: Sync helper: unknown whether the replaced one still runs; the check failed.'
-        return 0
-    fi
-    # Start it now rather than after launchd's 30 s throttle. No effect on a
-    # helper that launchd or the app has started again in the meantime.
-    sync_helper kickstart "gui/$(id -u)/$SYNC_HELPER_LABEL" || return 0
-    sync_helper confirm "$old" "$SYNC_HELPER_CONFIRM_WAIT" ||
-        echo 'WARNING: Sync helper: unknown whether it runs from the new bundle; the check failed.'
+    sync_helper restart "$1" "gui/$(id -u)/$SYNC_HELPER_LABEL" "$SYNC_HELPER_WAIT" "$SYNC_HELPER_CONFIRM_WAIT" ||
+        echo 'WARNING: Sync helper: unknown whether one runs from the replaced bundle; the check failed.'
 }
 finish_heavy_build() {
     if ((heavy_build_active)); then
@@ -2484,6 +2524,7 @@ fi
 # every step checks its own status.
 prepare_replacement() {
     local other_rc closed remaining
+    snapshot_sync_helper
     # Recheck for any other running Okilum instance (including a relocated copy started during the build).
     other_rc=0; check_no_other_running_instances || other_rc=$?
     if ((other_rc == SPRINT_DEFERRED)); then return "$SPRINT_DEFERRED"; fi
@@ -2513,7 +2554,7 @@ prepare_replacement() {
     other_rc=0; check_no_other_running_instances || other_rc=$?
     if ((other_rc == SPRINT_DEFERRED)); then return "$SPRINT_DEFERRED"; fi
     ((other_rc == 0)) || return "$other_rc"
-    # Snapshot the running Sync helper before publishing the atomic swap.
+    # Renew the snapshot of the running Sync helper before publishing the atomic swap.
     snapshot_sync_helper
     if ! python3 "$reporter" --sparkle-quiet "$app"; then
         echo 'Sprint deferred: Sparkle installer appeared before the swap or process list is unavailable.'

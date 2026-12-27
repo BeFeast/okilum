@@ -768,6 +768,23 @@ def quit_block():
     return 'SPRINT_DEFERRED=' + script.split('\nSPRINT_DEFERRED=', 1)[1].split('\nsprint_exit() {', 1)[0]
 
 
+def own_processes(source):
+    """Limit the kernel's process list to this fixture. The suite runs in parallel parts, and a
+    helper of another part whose file was deleted would rightly be reported as unknown."""
+    entry = "\nif __name__ == '__main__':\n"
+    if source.count(entry) != 1:
+        raise ValueError('The reporter entry point moved')
+    return source.replace(entry, '''
+def fixture_pids(self, uid, listed=KernelProcesses.pids):
+    records = [Path.home() / name for name in ('fixture-pids', 'launchd-pids')]
+    own = {int(pid) for record in records if record.exists() for pid in record.read_text().split()}
+    return [pid for pid in listed(self, uid) if pid in own]
+
+
+KernelProcesses.pids = fixture_pids
+''' + entry)
+
+
 def post_install_block():
     """Everything between the registration and the final receipt: launch check and helper restart."""
     return script_source().split('\nkeep_one_registration\n', 1)[1].split('\nwrite_context\n', 1)[0]
@@ -828,6 +845,8 @@ class ProcessFixtures:
             waiter = threading.Thread(target=process.wait)
             waiter.start()
             processes.append((process, waiter))
+            with (state / 'fixture-pids').open('a') as record:
+                record.write(f'{process.pid}\n')
             return process
 
         try:
@@ -1122,7 +1141,9 @@ exit {result}
         writable = script.index('check_target_writable "$app" || exit 1\n    stage_next_bundle')
         close = script.index('closed=0; close_for_replacement || closed=$?')
         installer = script.index('--wait-for-sparkle "$app" "$sparkle_seen"')
-        snapshot = script.index('\n    snapshot_sync_helper\n')
+        snapshot = script.index('swap.\n    snapshot_sync_helper\n')
+        first = script.index('prepare_replacement() {\n    local other_rc closed remaining\n    snapshot_sync_helper\n')
+        self.assertLess(first, close)
         swap = script.index('swap_sprint_bundle\nprintf')
         restart = script.index('fi\n# Only now: rollback is disarmed.')
         self.assertEqual(script.count('restart_old_sync_helper "$old_sync_helper"'), 1)
@@ -1265,7 +1286,7 @@ class SyncHelperTests(ProcessFixtures, unittest.TestCase):
             state = Path(directory).resolve()
             app = state / 'Applications/Okilum.app'
             kept = state / 'Applications/kept.noindex/previous-Okilum.app'
-            (state / 'reporter.py').write_text(SOURCE)
+            (state / 'reporter.py').write_text(own_processes(SOURCE))
             tools = state / 'bin'
             tools.mkdir()
             (tools / 'launchctl').write_text(LAUNCHCTL)
@@ -1380,6 +1401,79 @@ class SyncHelperTests(ProcessFixtures, unittest.TestCase):
             self.assertEqual(old.wait(timeout=5), -signal.SIGTERM)
             self.assertIn('runs from the new bundle', output)
 
+    # Sparkle's part: the old bundle is moved away and deleted, a new one is at the same path.
+    SPARKLE = ('mv "$app" "$HOME/trash"; rm -rf "$HOME/trash"; mkdir -p "$app/Contents/MacOS"; '
+               'cp "$HOME/sleeper" "$app/Contents/MacOS/$SYNC_HELPER"\n')
+
+    def test_repeated_snapshots_follow_the_process_and_never_go_stale(self):
+        with self.fixture() as (state, app, kept, start, run):
+            old = start(app / LAUNCHD_NAME, LAUNCHD_NAME)
+            show = 'printf "[%s]\\n" "$old_sync_helper"\n'
+            # Try 1 is blocked after Sparkle replaced the bundle; the helper is still known in try 2.
+            # Then the app restarts the helper before try 3, which has to take the new one only.
+            output = run('snapshot_sync_helper\n' + self.SPARKLE + 'snapshot_sync_helper\nsnapshot_sync_helper\n' + show
+                         + f'kill -KILL {old.pid}; while kill -0 {old.pid} 2>/dev/null; do sleep 0.1; done\n'
+                         'launchctl by-the-app\nsleep 0.5\nsnapshot_sync_helper\n' + show
+                         + self.SWAP + 'restart_old_sync_helper "$old_sync_helper"')
+            second, first = (state / 'launchd-pids').read_text().split()[::-1]
+            self.assertRegex(output, rf'(?m)^\[helper\t{old.pid}\t[\d.]+\t\S+\]$')
+            self.assertRegex(output, rf'(?m)^\[helper\t{first}\t[\d.]+\t\S+\]$')
+            self.assertIn(f'Sync helper (pid {first}) still runs the replaced binary', output)
+            self.assertNotIn(f'(pid {old.pid})', output)
+            self.assertIn(f'Sync helper: pid {second} runs from the new bundle', output)
+            self.assertNotIn('WARNING', output)
+
+    def test_unknown_process_that_the_app_replaced_is_no_warning(self):
+        with self.fixture() as (state, app, kept, start, run):
+            old = start(app / LAUNCHD_NAME, LAUNCHD_NAME)
+            replaced = self.SPARKLE + 'snapshot_sync_helper\n' + self.SWAP
+            output = run(replaced + 'restart_old_sync_helper "$old_sync_helper"')
+            self.assertIn(f'WARNING: Sync helper: unknown whether one runs from the replaced bundle; '
+                          f'nothing was signalled for it: pid {old.pid} ', output)
+            self.assertIsNone(old.poll(), 'seen only without a path: never signalled')
+            self.assertFalse((state / 'launchctl-calls').exists())
+            output = run(replaced + f'kill -KILL {old.pid}; while kill -0 {old.pid} 2>/dev/null; do sleep 0.1; done\n'
+                         'launchctl by-the-app\nrestart_old_sync_helper "$old_sync_helper"')
+            new = (state / 'launchd-pids').read_text().strip()
+            self.assertIn(f'Sync helper: pid {new} runs from the new bundle', output)
+            self.assertNotIn('WARNING', output)
+
+    def test_a_failed_listing_keeps_the_known_helper_and_is_logged(self):
+        with self.fixture() as (state, app, kept, start, run):
+            old = start(app / LAUNCHD_NAME, LAUNCHD_NAME)
+            output = run('snapshot_sync_helper\nworking=$reporter; reporter=/nonexistent\n'
+                         'snapshot_sync_helper\nsnapshot_sync_helper\nreporter=$working\n'
+                         + self.SWAP + 'restart_old_sync_helper "$old_sync_helper"')
+            self.assertEqual(output.count('the process list could not be read'), 1, output)
+            self.assertEqual(old.wait(timeout=5), -signal.SIGTERM)
+
+    def test_a_deleted_program_has_no_path(self):
+        with self.fixture() as (state, app, kept, start, run):
+            old = start(app / LAUNCHD_NAME, LAUNCHD_NAME)
+            kernel = MODULE['KernelProcesses']()
+            self.assertEqual(kernel.path(old.pid), str(app / LAUNCHD_NAME))
+            app.rename(state / 'trash')
+            self.assertEqual(kernel.path(old.pid), str(state / 'trash' / LAUNCHD_NAME))
+            shutil.rmtree(state / 'trash')
+            with self.assertRaises(FileNotFoundError):
+                kernel.path(old.pid)
+
+    def test_a_known_process_counts_only_as_the_same_helper(self):
+        gone = FileNotFoundError(2, 'gone')
+        known = [('helper', '11', '1.0', self.APP)]
+        moved = '/fixture/Trash/Okilum.app/' + LAUNCHD_NAME
+        for entry, expected in (
+            ([501, '1.0', self.NAME, gone], ['helper']),
+            ([501, '1.0', self.NAME, moved], ['helper']),        # stop() decides once its file is settled
+            ([501, '1.0', 'other-program', gone], []),
+            ([501, '1.0', self.NAME, PermissionError(1, 'denied')], ['unknown']),
+            ([501, '9.0', self.NAME, gone], ['unknown']),        # reused pid
+            ([501, '9.0', self.NAME, moved], []),
+            ([502, '1.0', self.NAME, gone], []),
+        ):
+            with self.subTest(entry=entry):
+                self.assertEqual([found[0] for found in self.helpers({11: entry}).find(known)], expected)
+
     def test_one_pid_listed_twice_is_one_helper(self):
         helpers = self.helpers({11: [501, '1.0', self.NAME, self.APP]})
         with patch.object(helpers.kernel, 'pids', return_value=[11, 11]):
@@ -1436,7 +1530,7 @@ class SprintTargetAndSwapTests(ProcessFixtures, unittest.TestCase):
     def run_helpers(self, state, body, env=None, mocks=None):
         tools = state / 'bin'
         tools.mkdir(exist_ok=True)
-        (state / 'reporter.py').write_text(stub_absolute_tools(SOURCE, state, tools))
+        (state / 'reporter.py').write_text(stub_absolute_tools(own_processes(SOURCE), state, tools))
         mocks = {
             'ps': '#!/bin/bash\ncase "$*" in -axo*|"-ww -axo command=") exit 0;; esac\nexec /bin/ps "$@"\n',
             **(mocks or {}),
@@ -1678,7 +1772,7 @@ exec {shlex.quote(sys.executable)} "$@"
                 '            events.write("heavy-free\\n")\n'
             )
             script = home / 'sprint.sh'
-            source = script_source().replace(MODULE['ENDPOINT'], url)
+            source = own_processes(script_source()).replace(MODULE['ENDPOINT'], url)
             source = re.sub(r'^origin_pattern=.*$', "origin_pattern='^SprintFixture$'", source, flags=re.M)
             script.write_text(sprint_fixture_script(source, home, tools))
             env = fixture_env(home, tools, OKILUM_SPRINT_HOME=str(root),
@@ -1726,6 +1820,32 @@ exec {shlex.quote(sys.executable)} "$@"
             self.assertEqual(old.wait(timeout=5), -signal.SIGTERM)
             new = (home / 'launchd-pids').read_text().strip()
             self.assertIn(f'Sync helper: pid {new} runs from the new bundle ({app / LAUNCHD_NAME}).', output)
+
+    def test_sync_helper_of_a_bundle_that_sparkle_replaces_at_quit(self):
+        # 27.12, build 50293: Quit let a prepared update install, so the helper's file was
+        # gone before the swap. The app may restart that helper before the Sprint does.
+        for restarted_by_app in (False, True):
+            with self.subTest(restarted_by_app=restarted_by_app), self.sprint_flow() as (home, app, _, run), \
+                    self.native_processes(home) as start:
+                (home / 'allow-quit').touch()
+                (home / 'bin/launchctl').write_text(LAUNCHCTL)
+                old = start(app / LAUNCHD_NAME, LAUNCHD_NAME)
+                with (home / 'bin/osascript').open('a') as quit_stub:
+                    quit_stub.write('mv "$OKILUM_SPRINT_APP/' + LAUNCHD_NAME + '" "$HOME/trash"; rm "$HOME/trash"\n'
+                                    'cp "$HOME/sleeper" "$OKILUM_SPRINT_APP/' + LAUNCHD_NAME + '"\n')
+                if restarted_by_app:
+                    # The first check of the new bundle stands for the moment the app starts.
+                    with (home / 'bin/spctl').open('w') as probe:
+                        probe.write(f'#!/bin/bash\nkill -KILL {old.pid}\nlaunchctl by-the-app\nsleep 0.5\n')
+                result = run()
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, output)
+                self.assertIn('Okilum quit.', output)
+                self.assertNotIn('WARNING: Sync helper', output)
+                self.assertEqual(old.wait(timeout=5), -(signal.SIGKILL if restarted_by_app else signal.SIGTERM), output)
+                new = (home / 'launchd-pids').read_text().strip()
+                self.assertIn(f'Sync helper: pid {new} runs from the new bundle ({app / LAUNCHD_NAME}).', output)
+                self.assertEqual((home / 'launchctl-calls').read_text().count('kickstart'), 0 if restarted_by_app else 1)
 
     def test_failed_launch_check_rolls_back_without_touching_the_sync_helper(self):
         with self.sprint_flow() as (home, app, _, run), self.native_processes(home) as start:
