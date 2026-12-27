@@ -703,3 +703,33 @@ fn folder_keys_rename_without_toggling_and_move_updates_descendant_links(cx: &mu
         );
     }
 }
+
+#[gpui::test]
+fn issue4464_rename_does_not_take_focus_back_from_the_tree(cx: &mut TestAppContext) {
+    cx.update(harness::test_init_and_bind_keys);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("notes");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("start.md"), "Original bytes").unwrap();
+    let (reader, visual) = MoveReader::open(
+        cx,
+        root.clone(),
+        root.join("start.md"),
+        dir.path().join("index"),
+        dir.path().join("state"),
+    );
+    visual.simulate_resize(size(px(1400.), px(860.)));
+    visual.run_until_parked();
+    reader.update(visual, |r| {
+        r.toggle_source();
+        r.reveal_in_tree("start.md");
+        r.rename_note_title();
+        r.set_rename_value("End");
+        r.commit_rename();
+        assert!(r.note_move_pending());
+        r.focus_tree();
+    });
+    visual.run_until_parked();
+    assert!(root.join("End.md").is_file());
+    reader.update(visual, |r| assert!(r.tree_focused()));
+}

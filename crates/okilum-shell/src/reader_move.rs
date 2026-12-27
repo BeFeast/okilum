@@ -56,28 +56,34 @@ pub(super) struct Renaming {
 }
 
 impl Reader {
-    fn enable_rename(&mut self, cx: &mut Context<Self>) {
+    fn set_rename_disabled(&self, disabled: bool, cx: &mut Context<Self>) {
         if let Some(rename) = &self.renaming {
             rename
                 .input
-                .update(cx, |input, cx| input.set_disabled(false, cx));
+                .update(cx, |input, cx| input.set_disabled(disabled, cx));
         }
     }
 
-    fn rename_error(&mut self, message: String, cx: &mut Context<Self>) {
-        self.complete_batch_item(Err(message.clone()));
-        let operation = if self.renaming.is_some() {
-            "rename"
-        } else {
-            "move"
-        };
-        let path = self
+    fn focus_after_header_rename(&self, window: &mut Window, cx: &mut App) {
+        if self
             .renaming
             .as_ref()
-            .map_or(self.pane.current_rel.as_str(), |r| r.path.as_str());
+            .is_some_and(|r| r.in_header && r.input.focus_handle(cx).is_focused(window))
+        {
+            self.focus_document(window, cx);
+        }
+    }
+
+    fn rename_error(&mut self, message: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_after_header_rename(window, cx);
+        self.complete_batch_item(Err(message.clone()));
+        let (operation, path) = match &self.renaming {
+            Some(r) => ("rename", r.path.as_str()),
+            None => ("move", self.pane.current_rel.as_str()),
+        };
         self.trace_file_operation(operation, "failed", path, Some(&message), cx);
         let message = refusal(&message, self.renaming.is_some());
-        self.enable_rename(cx);
+        self.set_rename_disabled(false, cx);
         if let Some(rename) = self.renaming.as_mut() {
             rename.error_input = Some(rename.input.read(cx).value().to_string());
             rename.error = Some(message);
@@ -339,14 +345,12 @@ impl Reader {
             );
             return;
         }
-        let in_header = self.renaming.as_ref().is_some_and(|r| r.in_header);
-        self.renaming = None;
+        self.focus_after_header_rename(window, cx);
+        let tree = self.renaming.take().is_some_and(|r| !r.in_header);
         // Ending an inline rename is not document navigation. Keep the selected
         // folder's expansion instead of revealing its open descendant again.
         self.tree_revealed = self.selected_file().to_owned();
-        if in_header {
-            self.focus_handle.focus(window, cx);
-        } else {
+        if tree {
             self.tree_focus.focus(window, cx);
         }
         cx.notify();
@@ -368,6 +372,7 @@ impl Reader {
         let from = rename.path.clone();
         let value = rename.input.read(cx).value().to_string();
         if value.trim().is_empty() {
+            self.focus_after_header_rename(window, cx);
             if let Some(rename) = self.renaming.as_mut() {
                 rename.error = Some("Enter a name.".into());
                 rename.error_input = Some(value);
@@ -386,16 +391,8 @@ impl Reader {
             self.start_move_preview(&self.vault_root.join(&destination), &from, None, window, cx)
         };
         match result {
-            Ok(()) => {
-                if let Some(rename) = &self.renaming {
-                    rename
-                        .input
-                        .update(cx, |input, cx| input.set_disabled(true, cx));
-                }
-            }
-            Err(error) => {
-                self.rename_error(format!("{error:#}"), cx);
-            }
+            Ok(()) => self.set_rename_disabled(true, cx),
+            Err(error) => self.rename_error(format!("{error:#}"), window, cx),
         }
         cx.notify();
     }
@@ -450,7 +447,7 @@ impl Reader {
                     Err(anyhow::anyhow!("The open vault changed; start again"))
                 };
                 if let Err(error) = result {
-                    this.rename_error(format!("{error:#}"), cx);
+                    this.rename_error(format!("{error:#}"), window, cx);
                 }
                 cx.notify();
             });
@@ -562,7 +559,8 @@ impl Reader {
                     if cancel.check().is_err() {
                         this.complete_batch_item(Err("Move cancelled.".into()));
                         this.note_move_pending = false;
-                        this.enable_rename(cx);
+                        this.focus_after_header_rename(window, cx);
+                        this.set_rename_disabled(false, cx);
                         cx.notify();
                         return None;
                     }
@@ -596,7 +594,7 @@ impl Reader {
                         }
                         Err(error) => {
                             this.note_move_pending = false;
-                            this.rename_error(format!("{error:#}"), cx);
+                            this.rename_error(format!("{error:#}"), window, cx);
 
                             cx.notify();
                             None
@@ -613,7 +611,7 @@ impl Reader {
                         this.finish_move(pending, update, window, cx);
                     } else {
                         this.complete_batch_item(Err("Move cancelled.".into()));
-                        this.enable_rename(cx);
+                        this.set_rename_disabled(false, cx);
                     }
                     cx.notify();
                 });
@@ -667,7 +665,7 @@ impl Reader {
             Ok(task) => task,
             Err(error) => {
                 self.note_move_pending = false;
-                self.rename_error(format!("{error:#}"), cx);
+                self.rename_error(format!("{error:#}"), window, cx);
 
                 cx.notify();
                 return;
@@ -707,12 +705,20 @@ impl Reader {
         match result {
             Err(error) => {
                 self.sync_move_input(window, cx);
-                self.rename_error(format!("{error:#}"), cx);
+                self.rename_error(format!("{error:#}"), window, cx);
             }
             Ok(moved) => {
                 self.complete_batch_item(Ok(()));
                 self.trace_file_operation("move", "finished", &pending.to, None, cx);
-                self.renaming = None;
+                // The replacement document inherits focus from the old one.
+                // Reopening an editor also focuses it, even if the user has
+                // moved on to another field while the worker was running.
+                self.focus_after_header_rename(window, cx);
+                let header = self.renaming.take().is_some_and(|r| r.in_header);
+                let editor = self.source_input().map(|input| input.focus_handle(cx));
+                let keep_focus = window
+                    .focused(cx)
+                    .filter(|f| header && Some(f) != editor.as_ref());
                 let journal = moved.journal.clone();
                 let mut changes = okilum_core::Changes {
                     changed: std::collections::BTreeSet::from([pending.to.clone()]),
@@ -825,6 +831,9 @@ impl Reader {
                 );
                 if pending.was_editing && moved.warning.is_none() {
                     self.toggle_source(window, cx);
+                    if let Some(focus) = keep_focus {
+                        focus.focus(window, cx);
+                    }
                 }
                 if let Some(warning) = moved.warning {
                     self.link_notice = Some(match self.link_notice.take() {

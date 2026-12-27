@@ -506,3 +506,49 @@ fn issue4440_a_file_view_follows_two_moves_of_its_folder(cx: &mut TestAppContext
     assert_eq!(case.file("H/X.rs").as_deref(), Some(text));
     assert_eq!(case.file("G/X.rs").as_deref(), Some("fn other() {}\n"));
 }
+
+#[gpui::test]
+fn issue4464_header_rename_returns_the_pane_shortcut(cx: &mut TestAppContext) {
+    let case = Case::new();
+    let (reader, visual) = case.window(cx, "B.md", "C.md");
+    visual.simulate_keystrokes("f2");
+    visual.simulate_input("Renamed");
+    visual.simulate_keystrokes("enter");
+    settle(visual);
+    assert_eq!(reader.current_rel(visual), "Renamed.md");
+    visual.simulate_keystrokes("ctrl-alt-left");
+    assert_eq!(reader.current_rel(visual), "B.md");
+}
+
+#[gpui::test]
+fn issue4464_header_cancel_and_refusal_return_typing_to_the_editor(cx: &mut TestAppContext) {
+    for (name, key) in [
+        ("Unused", "escape"),
+        ("B", "enter"),
+        ("C", "enter"),
+        ("New", "enter"),
+    ] {
+        let case = Case::new();
+        let (reader, visual) = case.window(cx, "B.md", "C.md");
+        reader.start_editing(visual, "before ");
+        settle(visual);
+        visual.simulate_keystrokes("f2");
+        visual.simulate_input(name);
+        visual.simulate_keystrokes(key);
+        settle(visual);
+        let expected = if name == "New" { "New.md" } else { "C.md" };
+        assert_eq!(reader.current_rel(visual), expected);
+        assert_eq!(
+            reader.editing_value(visual).as_deref(),
+            Some("before # C\n\nBody C.\n")
+        );
+        visual.simulate_input("after");
+        settle(visual);
+        assert!(
+            reader.editing_value(visual).unwrap().contains("after"),
+            "{name}"
+        );
+        assert_eq!(case.file("B.md").unwrap(), "# B\n\nBody B.\n");
+        visual.update(|window, _| window.remove_window());
+    }
+}
