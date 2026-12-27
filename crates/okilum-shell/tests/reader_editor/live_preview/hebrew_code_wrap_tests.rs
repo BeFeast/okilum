@@ -336,10 +336,12 @@ enum Place {
     After,
 }
 
-/// What is selected and what is copied by a drag between two places after
-/// `clicks` presses at the first one.
-fn dragged(lines: &[String], clicks: usize, from: Place, to: Place) -> (String, Option<String>) {
-    let mut result = Default::default();
+/// A drag between two places, and the text it takes.
+type Drag<'a> = (Place, Place, &'a str);
+
+/// What is selected and what is copied by each of `drags`, in one window.
+fn dragged(lines: &[String], clicks: usize, drags: &[Drag]) -> Vec<(String, Option<String>)> {
+    let mut results = Vec::new();
     with_read(&block(lines), |read, recorded| {
         let area = block_bounds(read);
         let item = |read: &mut Read, ix: usize| {
@@ -348,7 +350,7 @@ fn dragged(lines: &[String], clicks: usize, from: Place, to: Place) -> (String, 
                 .update(|_, cx| reader.content_item_bounds(ix, cx))
                 .expect("the paragraph is drawn")
         };
-        let mut place = |place: Place| match place {
+        let place = |read: &mut Read, place: Place| match place {
             Place::Before => {
                 let paragraph = item(read, 0);
                 point(paragraph.left() + px(1.), paragraph.bottom() - px(30.))
@@ -379,63 +381,73 @@ fn dragged(lines: &[String], clicks: usize, from: Place, to: Place) -> (String, 
                 area.origin + point(px(INSET + x), px(INSET + ROW * (row as f32 + 0.5)))
             }
         };
-        let (from, to) = (place(from), place(to));
-        let none = Modifiers::default();
-        let (button, first_mouse) = (MouseButton::Left, false);
-        for click_count in 1..=clicks {
-            read.visual.simulate_event(MouseDownEvent {
-                button,
-                position: from,
-                modifiers: none,
-                click_count,
-                first_mouse,
-            });
-            if click_count < clicks {
-                read.visual.simulate_event(MouseUpEvent {
+        for (from, to, _) in drags {
+            let (from, to) = (place(read, *from), place(read, *to));
+            let none = Modifiers::default();
+            let (button, first_mouse) = (MouseButton::Left, false);
+            // Nothing is left of the drag before.
+            press(read, from, 1);
+            assert_eq!(read.selected(), "", "control: a click");
+            read.visual
+                .write_to_clipboard(ClipboardItem::new_string(String::new()));
+            for click_count in 1..=clicks {
+                read.visual.simulate_event(MouseDownEvent {
                     button,
                     position: from,
                     modifiers: none,
                     click_count,
+                    first_mouse,
                 });
+                if click_count < clicks {
+                    read.visual.simulate_event(MouseUpEvent {
+                        button,
+                        position: from,
+                        modifiers: none,
+                        click_count,
+                    });
+                }
+                settle(read.visual);
             }
+            for part in [0.5, 1.] {
+                let at = from + (to - from) * part;
+                read.visual.simulate_mouse_move(at, button, none);
+                settle(read.visual);
+            }
+            read.visual.simulate_event(MouseUpEvent {
+                button,
+                position: to,
+                modifiers: none,
+                click_count: clicks,
+            });
             settle(read.visual);
+            let selected = read.selected();
+            read.visual.simulate_keystrokes("ctrl-c");
+            let copied = read.visual.read_from_clipboard().and_then(|c| c.text());
+            results.push((selected, copied.filter(|text| !text.is_empty())));
         }
-        for part in [0.5, 1.] {
-            let at = from + (to - from) * part;
-            read.visual.simulate_mouse_move(at, button, none);
-            settle(read.visual);
-        }
-        read.visual.simulate_event(MouseUpEvent {
-            button,
-            position: to,
-            modifiers: none,
-            click_count: clicks,
-        });
-        settle(read.visual);
-        let selected = read.selected();
-        read.visual.simulate_keystrokes("ctrl-c");
-        let copied = read.visual.read_from_clipboard().and_then(|c| c.text());
-        result = (selected, copied);
     });
-    result
+    results
 }
 
-/// The gesture takes `expected` from a block with Hebrew, and the same from the
-/// block with Latin letters in their place. The note ends what it selects with a
-/// newline, and Copy leaves out the ones around it.
-fn check_drag(lines: &[&str], clicks: usize, from: Place, to: Place, expected: &str) {
+/// Each gesture takes the text given with it from a block with Hebrew, and the
+/// same from the block with Latin letters in their place. The note ends what it
+/// selects with a newline, and Copy leaves out the ones around it.
+fn check_drags(lines: &[&str], clicks: usize, drags: &[Drag]) {
     for letters in ["ab", HEBREW] {
         let lines: Vec<_> = lines
             .iter()
             .map(|line| line.replace(HEBREW, letters))
             .collect();
-        let expected = expected.replace(HEBREW, letters);
-        let case = format!("{lines:?}: {clicks} clicks, {from:?} to {to:?}");
-        let (selected, copied) = dragged(&lines, clicks, from, to);
-        assert_eq!(selected, format!("{expected}\n"), "{case}");
-        let written = expected.trim_matches('\n');
-        let written = (!written.is_empty()).then(|| written.to_owned());
-        assert_eq!(copied, written, "{case}: Copy");
+        let results = dragged(&lines, clicks, drags);
+        assert_eq!(results.len(), drags.len());
+        for ((from, to, expected), (selected, copied)) in drags.iter().zip(results) {
+            let expected = expected.replace(HEBREW, letters);
+            let case = format!("{lines:?}: {clicks} clicks, {from:?} to {to:?}");
+            assert_eq!(selected, format!("{expected}\n"), "{case}");
+            let written = expected.trim_matches('\n');
+            let written = (!written.is_empty()).then(|| written.to_owned());
+            assert_eq!(copied, written, "{case}: Copy");
+        }
     }
 }
 
@@ -457,9 +469,9 @@ fn a_drag_from_a_triple_click_keeps_every_line_in_read() {
         let code = lines.join("\n");
         let from = Place::Line(hebrew, true);
         let up = format!("First words\n{code}");
-        check_drag(&lines, 3, from, Place::Before, &up);
         let down = format!("{code}\nLast words");
-        check_drag(&lines, 3, from, Place::After, &down);
+        let drags = [(from, Place::Before, &*up), (from, Place::After, &*down)];
+        check_drags(&lines, 3, &drags);
     }
 }
 
@@ -468,7 +480,7 @@ fn a_drag_from_a_triple_click_keeps_every_line_in_read() {
 #[test]
 fn a_drag_takes_the_newlines_between_lines_in_read() {
     let lines = ["alpha", HEBREW, "", HEBREW, "beta"];
-    for (from, to, expected) in [
+    let drags = [
         (Place::Before, Place::Line(1, true), "First words\nalpha\n"),
         (Place::Line(0, true), Place::Line(1, true), "alpha\n"),
         (Place::Line(0, false), Place::Line(1, true), "\n"),
@@ -479,10 +491,9 @@ fn a_drag_takes_the_newlines_between_lines_in_read() {
             Place::Line(4, true),
             "\u{5d0}\u{5d1}\n",
         ),
-    ] {
-        check_drag(&lines, 1, from, to, expected);
-        check_drag(&lines, 1, to, from, expected);
-    }
+    ];
+    let back = drags.map(|(from, to, expected)| (to, from, expected));
+    check_drags(&lines, 1, &[drags, back].concat());
 }
 
 /// #4426: a double click on either row of a word that breaks across two takes
