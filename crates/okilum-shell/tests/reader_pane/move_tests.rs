@@ -552,3 +552,64 @@ fn issue4464_header_cancel_and_refusal_return_typing_to_the_editor(cx: &mut Test
         visual.update(|window, _| window.remove_window());
     }
 }
+
+#[gpui::test]
+fn issue4465_listed_note_follows_a_move_and_later_typing(cx: &mut TestAppContext) {
+    let case = Case::new();
+    let (reader, visual) = case.window(cx, "A.md", "B.md");
+    edit_other(&reader, visual, "one ");
+    settle(visual);
+    assert_eq!(reader.listed_notes(visual), ["A.md"]);
+    reader.move_note(visual, "A.md", "Moved.md");
+    settle(visual);
+    case.assert_followed(&reader, visual, ["A.md", "Moved.md"], &format!("one {A}"));
+    assert_eq!(reader.listed_notes(visual), ["Moved.md"]);
+}
+
+#[gpui::test]
+fn issue4465_folder_move_and_undo_follow_only_listed_files_in_another_window(
+    cx: &mut TestAppContext,
+) {
+    let case = Case::new();
+    let mut second = cx.clone();
+    for name in ["E", "Missing"] {
+        std::fs::write(case.root.join(format!("F/{name}.md")), format!("# {name}")).unwrap();
+    }
+    let (reader, visual) = case.window(cx, "B.md", "F/D.md");
+    for next in ["F/E.md", "F/Missing.md", "C.md"] {
+        reader.start_editing(visual, "typed ");
+        settle(visual);
+        reader.toggle_source(visual);
+        settle(visual);
+        reader.open_note(visual, next);
+        settle(visual);
+    }
+    let original = ["F/Missing.md", "F/E.md", "F/D.md"];
+    assert_eq!(reader.listed_notes(visual), original);
+    let missing = case.root.join("F/Missing.md");
+    let drafts = case.dir.path().join("state/editor-drafts");
+    {
+        let mut draft = FileEditor::open(&missing, &drafts).unwrap();
+        draft.set_text("only surviving copy".into()).unwrap();
+    }
+    std::fs::remove_file(&missing).unwrap();
+    let recovery = || {
+        FileEditor::waiting_draft_text(&missing, &drafts)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(recovery(), "only surviving copy");
+    let (mover, other) = case.window(&mut second, "A.md", "B.md");
+    mover.move_note(other, "F", "G");
+    settle(other);
+    assert!(case.root.join("G/D.md").is_file());
+    assert_eq!(
+        reader.listed_notes(visual),
+        ["F/Missing.md", "G/E.md", "G/D.md"]
+    );
+    assert_eq!(recovery(), "only surviving copy");
+    mover.undo_move(other).unwrap();
+    settle(other);
+    assert_eq!(reader.listed_notes(visual), original);
+    assert_eq!(recovery(), "only surviving copy");
+}

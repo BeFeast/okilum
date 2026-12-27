@@ -709,4 +709,8 @@ impl PaneReader {
     pub fn document_ready(&self, visual: &mut VisualTestContext) -> bool {
         self.entity.read_with(visual, |r, _| r.document_ready())
     }
+
+    pub fn listed_notes(&self, visual: &mut VisualTestContext) -> Vec<String> {
+        self.entity.update(visual, |r, cx| r.listed_notes(cx))
+    }
 }

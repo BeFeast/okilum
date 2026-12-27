@@ -81,3 +81,10 @@ steps:
     vault_files:
       scenario.md: 0
       Renamed.md: 1
+  - id: one-listed-note
+    wait: .6
+    region: [0, 38, 280, 280]
+    text_order: [Open / Drafts, Harbor notes, Vault Index]
+    # One 28 px row between the two headers. A duplicate adds another 28 px.
+    layout:
+      - {a: Open, b: Vault, min: 45, max: 70}

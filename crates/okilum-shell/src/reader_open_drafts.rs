@@ -290,9 +290,9 @@ impl Reader {
         self.open_drafts.vault.clear();
     }
 
-    pub(super) fn remap_open_vault_notes(&mut self, plan: &reader_path_moves::Plan) {
+    pub(super) fn remap_open_vault_notes(&mut self, remap: impl Fn(&mut String)) {
         for note in &mut self.open_drafts.vault {
-            plan.remap(&mut note.path);
+            remap(&mut note.path);
         }
         let mut paths = HashSet::new();
         self.open_drafts
@@ -434,6 +434,17 @@ impl Reader {
                 })
             }))
         .then_some(draft)
+    }
+
+    #[cfg(all(feature = "reader-test-support", not(test)))]
+    pub(super) fn listed_notes(&self, cx: &Context<Self>) -> Vec<String> {
+        self.open_draft_rows(cx.entity_id(), cx)
+            .into_iter()
+            .filter_map(|row| match row.item {
+                Item::Note(path) => Some(path),
+                Item::Scratch(_) => None,
+            })
+            .collect()
     }
 
     fn open_draft_rows(&self, reader_id: EntityId, cx: &App) -> Vec<Row> {
