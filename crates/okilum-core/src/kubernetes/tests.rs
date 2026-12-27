@@ -1302,7 +1302,7 @@ fn reads_leave_no_threads_or_pipes_behind_a_helper_holding_stderr() {
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            output.status.success() && stdout.contains("completed 40 reads"),
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
             "{}\n{stdout}{}",
             output.status,
             String::from_utf8_lossy(&output.stderr)
@@ -1324,7 +1324,6 @@ fn reads_leave_no_threads_or_pipes_behind_a_helper_holding_stderr() {
     let (threads_after, fds_after) = threads_and_fds();
     assert_eq!(threads_after, threads, "leaked reader threads");
     assert_eq!(fds_after, fds, "leaked pipe descriptors");
-    println!("completed 40 reads");
 }
 
 // ---------- Ported from #3015 (feat/kubernetes-discovery-3009, 1f2f6a5c2) ----------
