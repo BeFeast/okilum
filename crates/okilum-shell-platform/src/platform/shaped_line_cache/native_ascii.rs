@@ -16,6 +16,7 @@ const SAFE_SCAN: usize = 4096;
 #[derive(Clone)]
 pub(super) struct NativeAscii {
     pub(super) boundaries: Vec<usize>,
+    fixed: Option<f32>,
     /// The line width after each word, summed in native order: `widths[k]`
     /// covers the words ending at `boundaries[1..=k]`; `widths[0]` is zero.
     widths: Vec<f32>,
@@ -33,6 +34,26 @@ thread_local! {
 fn count_scan(_bytes: usize) {
     #[cfg(test)]
     WORD_SCAN_BYTES.with(|n| n.set(n.get() + _bytes));
+}
+
+fn fixed_position(index: usize, advance: f32) -> Pixels {
+    gpui::px((index as f64 * f64::from(advance)) as f32)
+}
+
+fn fixed_advance(layout: &LineLayout, advances: &[f32]) -> Option<f32> {
+    let [run] = layout.runs.as_slice() else {
+        return None;
+    };
+    let step = advances[run.glyphs.first()?.id.0 as usize];
+    (step > 0.
+        && run.glyphs.len() == layout.len
+        && run.glyphs.iter().enumerate().all(|(index, glyph)| {
+            glyph.index == index
+                && !glyph.is_emoji
+                && glyph.position.y == Pixels::ZERO
+                && advances[glyph.id.0 as usize] == step
+        }))
+    .then_some(step)
 }
 
 impl NativeAscii {
@@ -63,6 +84,7 @@ impl NativeAscii {
             .map(|r| std::mem::take(&mut r.glyphs).into_vec())
             .collect();
         let width = replay(
+            None,
             &advances,
             &boundaries,
             0,
@@ -76,12 +98,35 @@ impl NativeAscii {
         copy.width = gpui::px(width);
         // This admission check covers font-specific kerning, offsets, glyph
         // ordering, native word boundaries and the platform's accumulation.
-        exact_geometry(&copy, layout).then(|| Self {
+        let accumulated = exact_geometry(&copy, layout);
+        let fixed =
+            if previous.is_none() && (cfg!(target_os = "macos") || (cfg!(test) && !accumulated)) {
+                fixed_advance(layout, &advances).filter(|&step| {
+                    layout.width == fixed_position(layout.len, step)
+                        && layout.runs[0]
+                            .glyphs
+                            .iter()
+                            .all(|glyph| glyph.position.x == fixed_position(glyph.index, step))
+                })
+            } else {
+                None
+            };
+        if let Some(step) = fixed {
+            for (width, &end) in widths.iter_mut().zip(&boundaries) {
+                *width = f32::from(fixed_position(end, step));
+            }
+        }
+        (accumulated || fixed.is_some()).then(|| Self {
             boundaries,
+            fixed,
             widths,
             advances: advances.into(),
             pairs: pairs.known,
         })
+    }
+
+    pub(super) fn accepts_piece(&self, middle: &Self, layout: &LineLayout) -> bool {
+        self.fixed.is_none() || fixed_advance(layout, &middle.advances) == self.fixed
     }
 
     /// Adds the advances of the glyphs in `layout`.
@@ -186,6 +231,7 @@ impl NativeAscii {
                 glyph
             });
             let result = replay(
+                self.fixed,
                 &middle.advances,
                 &self.boundaries,
                 from,
@@ -210,6 +256,7 @@ impl NativeAscii {
                     glyph
                 });
             let result = replay(
+                self.fixed,
                 &middle.advances,
                 &self.boundaries,
                 from,
@@ -254,6 +301,7 @@ impl NativeAscii {
             .map(|r| std::mem::take(&mut r.glyphs).into_vec())
             .collect();
         let width = replay(
+            self.fixed,
             &self.advances,
             &full,
             0,
@@ -551,6 +599,7 @@ fn splice_word_ends(
 /// `glyphs` (those from that end on, in order), each running width pushed to
 /// `widths`, and the final width. `pen_width` holds both sums at that end.
 fn replay<'a>(
+    fixed: Option<f32>,
     advances: &[f32],
     ends: &[usize],
     from: usize,
@@ -558,6 +607,17 @@ fn replay<'a>(
     glyphs: impl Iterator<Item = &'a mut ShapedGlyph>,
     widths: &mut Vec<f32>,
 ) -> f32 {
+    if let Some(step) = fixed {
+        for glyph in glyphs {
+            glyph.position.x = fixed_position(glyph.index, step);
+        }
+        widths.extend(
+            ends[from + 1..]
+                .iter()
+                .map(|&end| f32::from(fixed_position(end, step))),
+        );
+        return f32::from(fixed_position(ends[ends.len() - 1], step));
+    }
     let mut glyphs = glyphs.peekable();
     for &end in &ends[from + 1..] {
         let mut word_width = 0f32;
