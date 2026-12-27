@@ -104,6 +104,13 @@ fn log_first_frame(window: &Window) {
     }
 }
 
+/// GPUI with the text repairs of the Okilum app, and nothing else of it.
+fn application() -> gpui::Application {
+    okilum_text_platform::application(Default::default(), |platform| {
+        okilum_text_platform::shaper(platform, ".SystemUIFont")
+    })
+}
+
 fn main() {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if args.iter().any(|arg| arg == "-h" || arg == "--help") {
@@ -131,7 +138,7 @@ fn main() {
 
     let _ = configure_library_location(LibraryLocation::new("okilum-pdf"));
 
-    gpui_platform::application().run(move |cx: &mut App| {
+    application().run(move |cx: &mut App| {
         install_app_menu(cx);
         let bounds = Bounds::centered(None, size(px(1366.), px(768.)), cx);
         let options = WindowOptions {

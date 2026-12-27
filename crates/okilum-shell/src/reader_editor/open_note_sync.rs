@@ -208,10 +208,10 @@ impl Reader {
                                         cx.notify();
                                     }
                                 } else if changed {
-                                    if reader.link_notice.as_deref().is_some_and(|n| {
+                                    // The window has one such watch.
+                                    if reader.clear_window_notice(|n| {
                                         n.starts_with("Automatic note updates unavailable:")
                                     }) {
-                                        reader.link_notice = None;
                                         cx.notify();
                                     }
                                     reader.reconcile_published_document(window, cx);

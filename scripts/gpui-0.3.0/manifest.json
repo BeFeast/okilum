@@ -23,6 +23,10 @@
         {
           "path": "../patches/gpui/0004-right-to-left-decoration-ends.diff",
           "sha256": "f583a8cafa8563e9ccb8687613d995b19d63e8938220693b7fc2dd7938337bf7"
+        },
+        {
+          "path": "../patches/gpui/0005-right-to-left-colors.diff",
+          "sha256": "2bdc71878d1d4a1d6a5de54106d4a4aaa65ae487666dc6f883ef97729f74de23"
         }
       ],
       "changed_files": [
@@ -33,7 +37,7 @@
         "src/window.rs"
       ],
       "generated_path": "vendor/gpui-0.3.0",
-      "tree_sha256": "ed70354f87dcd7d080002ca4a46f94c64a4bc505f54d1fccd70f112133b4a7c2"
+      "tree_sha256": "4ce644d17333a6788ceced5db385991726557f960fcb1359d60f40fdd996b6a2"
     },
     {
       "package": "gpui_platform_linux",

@@ -96,7 +96,7 @@ impl Reader {
                     && this.incremental_epoch == epoch
                     && this.link_notice.is_none()
                 {
-                    this.link_notice = Some("Updating search data…".into());
+                    this.link_notice = Some(reader_toast::SEARCH_NOTICE.into());
                     cx.notify();
                 }
             });
@@ -298,11 +298,7 @@ impl Reader {
                             // even when aliases/backlink contexts are unchanged.
                             this.refresh_link_preparation(cx);
                             if graph_changed { this.refresh_link_complete(window, cx); }
-                            let notice_cleared =
-                                this.link_notice.as_deref() == Some("Updating search data…");
-                            if notice_cleared {
-                                this.link_notice = None;
-                            }
+                            let notice_cleared = this.clear_window_notice(|n| n.text == reader_toast::SEARCH_NOTICE);
                             if let Some(trace) = &publish_trace {
                                 trace.event("incremental_ui_publish", serde_json::json!({"duration_ms":publish_started.elapsed().as_secs_f64()*1000.,"queued_duration_ms":requested.elapsed().as_secs_f64()*1000.,"epoch":epoch}));
                             }
@@ -341,9 +337,7 @@ impl Reader {
                             // search remain available during a fresh background reconcile.
                             this.incremental_active = false;
                             this.incremental_cancel = None;
-                            if this.link_notice.as_deref() == Some("Updating search data…") {
-                                this.link_notice = None;
-                            }
+                            this.clear_window_notice(|n| n.text == reader_toast::SEARCH_NOTICE);
                             this.refresh_inventory(changes.clone(), window, cx);
                             cx.notify();
                             None

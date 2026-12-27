@@ -20,6 +20,8 @@ pub struct ConflictCompare {
     /// The latest version read from disk, not necessarily shown.
     disk: Option<String>,
     outdated: bool,
+    /// The notice on screen is about the version in `disk`.
+    noticed: bool,
 }
 
 impl ConflictCompare {
@@ -29,6 +31,7 @@ impl ConflictCompare {
             shown: None,
             disk: None,
             outdated: false,
+            noticed: false,
         }
     }
 
@@ -64,7 +67,18 @@ impl ConflictCompare {
             return;
         };
         self.outdated = self.is_open() && self.view.read(cx).value().as_ref() != disk;
+        self.noticed &= self.disk.as_deref() == Some(disk.as_str());
         self.disk = Some(disk);
+    }
+
+    /// A notice about the version read last is on screen now.
+    pub fn noticed(&mut self) {
+        self.noticed = true;
+    }
+
+    /// The last notice was about this very version.
+    pub fn is_noticed(&self, disk: &str) -> bool {
+        self.noticed && self.disk() == Some(disk)
     }
 
     /// The conflict is over.
@@ -72,6 +86,7 @@ impl ConflictCompare {
         self.shown = None;
         self.disk = None;
         self.outdated = false;
+        self.noticed = false;
     }
 
     /// Shows the latest version. A text already on screen stays untouched, with

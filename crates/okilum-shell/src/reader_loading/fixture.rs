@@ -879,3 +879,19 @@ impl ReaderMut<'_> {
         self.0.reveal_in_tree(path, window, cx.0);
     }
 }
+
+impl crate::Reader {
+    /// The folder's listing is answered: refused, or in order. Only a window
+    /// opened on one file lists folders this way.
+    pub(crate) fn answer_root_listing(&mut self, refused: bool, cx: &mut gpui::Context<Self>) {
+        let single_file = std::mem::replace(&mut self.single_file, true);
+        let request = QuickFolderRefresh::begin(self, String::new());
+        let result = if refused {
+            Err(anyhow::anyhow!("Permission denied"))
+        } else {
+            super::quick_folder(&self.vault_root, "", &[], &Cancellation::default())
+        };
+        self.publish_quick_folder_refresh(request, result, cx);
+        self.single_file = single_file;
+    }
+}

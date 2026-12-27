@@ -133,6 +133,7 @@ impl Reader {
             t.selection = uuid::Uuid::new_v4();
         }
         self.focus_handle.focus(window, cx);
+        self.resume_saving(cx);
         cx.notify();
     }
 
@@ -439,6 +440,7 @@ impl Reader {
             Rc::new(move |window, cx| {
                 let _ = close_reader.update(cx, |r, cx| {
                     r.pane.timeline = None;
+                    r.resume_saving(cx);
                     if r.panels.right_panel == Some(reader_layout::DockPanelId::NoteHistory) {
                         r.panels.right_panel = Some(reader_layout::DockPanelId::OnThisPage);
                     }

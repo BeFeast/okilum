@@ -172,6 +172,13 @@ Full disk and refused folders (#4347, #4348):
 - `hold_panel_widths: true` keeps the app between showing a folder and listing it again, until a
   step has `release_panel_widths: true` (`acceptance/quick-folder-retry.yaml`).
 
+Slow disk (#4430):
+
+- `slow_fsync_ms: N` (1 to 2000) delays every `fsync` of the app by that time
+  (`acceptance/save-slow-disk.yaml`).
+- `vault_text_within: seconds` repeats a step's `vault_text` check for that long; the time it took
+  is `vault_text_ms`. Use it after a save: a loaded rig disk can hold one `fsync` for seconds.
+
 Kibana sources (#3538):
 
 - `kibana: {scenario, source: {name, pattern, time_field, columns, from, to, sort}}` builds the
@@ -281,6 +288,7 @@ fixed pixels, and look at a passing run's screenshots too.
 - Approved (Oleg, 2026-11-28): defer macOS launch work in `gpui-pre-macos` (keyboard layout, wake observer and pasteboards, plus cached OS version) and move Metal device selection to the existing pipeline thread in `gpui-pre-apple`; see `docs/upstream/gpui-pre-macos-launch-preinit.md`.
 - Approved (Oleg, 2026-12-15, #3904): `gpui-pre-linux` Wayland `wl_keyboard` `Modifiers` and `Key` handlers return early when `keymap_state` is `None` instead of panicking on unwrap; see `docs/upstream/gpui-pre-linux-wayland-keyboard-before-keymap.md`.
 - Approved (owner, 2026-12-26, #4407): `gpui` `paint_line` takes the ends of underlines and strikethroughs from the glyphs they cover in lines with right-to-left letters; other lines are painted as before; see `docs/upstream/gpui-right-to-left-decorations.md`.
+- Approved (owner, 2026-12-27, #4442): `gpui` `paint_line` gives each glyph the color of its own style run also when the glyphs do not follow the text, and `paint_line_background` places backgrounds over the glyphs they cover in lines with right-to-left letters; other lines are painted as before; see `docs/upstream/gpui-right-to-left-colors.md`.
 - Keep the patch set small and upstream it to `longbridge/gpui-kit`.
 
 ### Tests and measurements

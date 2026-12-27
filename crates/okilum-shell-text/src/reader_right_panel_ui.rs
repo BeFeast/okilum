@@ -9,6 +9,7 @@ use okilum_core::vault::Backlink;
 use okilum_shell_kit::{
     quick_open::NavEntry,
     reader_right_panel::{contents_empty, linked_from_empty, NO_NOTE},
+    wrapped_label::wrapped_label,
 };
 
 pub const OUTLINE_ROW_HEIGHT: f32 = 27.;
@@ -293,14 +294,12 @@ pub fn render_backlink_group<H: RightPanelHost>(
             }));
             highlights.sort_by_key(|(range, _)| range.start);
             let ranges = external.iter().map(|(range, _)| range.clone()).collect();
-            let text = InteractiveText::new(
-                ("bl-context", lx),
-                StyledText::new(context).with_highlights(highlights),
-            )
-            .on_click(ranges, move |ix, _, cx| {
-                cx.stop_propagation();
-                cx.open_url(&external[ix].1);
-            });
+            let text = wrapped_label(("bl-context", lx), context)
+                .highlights(highlights)
+                .on_click(ranges, move |ix, _, cx| {
+                    cx.stop_propagation();
+                    cx.open_url(&external[ix].1);
+                });
             div()
                 .id(SharedString::from(format!("bl-{gx}-{lx}")))
                 .debug_selector(move || format!("backlink-place-{gx}-{lx}"))

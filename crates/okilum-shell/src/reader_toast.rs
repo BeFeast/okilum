@@ -39,6 +39,31 @@ pub(super) fn bottom_space(window: &mut Window, cx: &mut App) -> Pixels {
     )
 }
 
+pub(super) const SEARCH_NOTICE: &str = "Updating search data…";
+pub(super) const WATCHER_NOTICE: &str = "Automatic folder updates unavailable: ";
+pub(super) const FOLDER_NOTICE: &str = "Cannot list folder: ";
+/// How the notices about the window begin, whichever pane was active when they
+/// came. They are shown without the name of a pane.
+const WINDOW_NOTICES: [&str; 3] = [SEARCH_NOTICE, WATCHER_NOTICE, FOLDER_NOTICE];
+
+/// What the window shows: the active pane's notice, then the other pane's.
+pub(super) fn notice_text([own, other]: &[Option<Notice>; 2]) -> Option<String> {
+    let other = other
+        .as_deref()
+        .filter(|text| own.as_deref() != Some(*text))
+        .map(|text| {
+            if WINDOW_NOTICES.iter().any(|start| text.starts_with(start)) {
+                text.to_owned()
+            } else {
+                format!("In the other pane: {text}")
+            }
+        });
+    match (own.as_deref().map(str::to_owned), other) {
+        (Some(own), Some(other)) => Some(format!("{own}\n\n{other}")),
+        (own, other) => own.or(other),
+    }
+}
+
 impl Reader {
     fn sync_recovery_toast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let recovery = (self.pane.recovery_offer
@@ -166,17 +191,37 @@ impl Reader {
         }
     }
 
+    /// Clears a notice about the window from whichever pane has it.
+    pub(super) fn clear_window_notice(&mut self, is: impl Fn(&Notice) -> bool) -> bool {
+        let mut cleared = false;
+        let other = self.split.as_mut().map(|split| &mut split.other.notice);
+        for notice in std::iter::once(&mut self.link_notice).chain(other) {
+            if notice.as_ref().is_some_and(&is) {
+                *notice = None;
+                cleared = true;
+            }
+        }
+        cleared
+    }
+
     /// Existing error producers retain their state; presentation never takes a layout row.
     pub(super) fn sync_notice_toast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_left_compositions(window, cx);
         crate::updater::ready_notice(window, cx);
         self.sync_recovery_toast(window, cx);
         self.sync_deleted_notice(window, cx);
         // File conflicts already have actions in the bottom line. A second,
         // persistent toast can cover Close, keeping draft in a narrow pane.
-        let notice = self
+        let own = self
             .link_notice
             .clone()
             .filter(|notice| !self.file_conflict_in_status(notice));
+        // Each notice belongs to its pane (#4430); this one is not active.
+        let other = self
+            .split
+            .as_ref()
+            .and_then(|split| split.other.notice.clone());
+        let notice = [own, other];
         let choices = self.pane.link_choices.clone();
         if notice == self.displayed_notice && choices == self.displayed_choices {
             return;
@@ -192,14 +237,14 @@ impl Reader {
                     return;
                 }
                 window.remove_notification::<LinkNotice>(cx);
-                if let Some(message) = notice {
+                if let Some(message) = notice_text(&notice) {
                     let reader = cx.weak_entity();
-                    let dismissed = message.clone();
+                    let dismissed = notice.clone();
                     let actions_reader = reader.clone();
                     window.push_notification(
                         Notification::new()
                             .id::<LinkNotice>()
-                            .message(message.text)
+                            .message(message)
                             .content(move |_, _, _| {
                                 let reader = actions_reader.clone();
                                 v_flex()
@@ -234,12 +279,20 @@ impl Reader {
                             .autohide(false)
                             .on_close(move |_, cx| {
                                 let _ = reader.update(cx, |this, cx| {
-                                    if this.notice_generation == generation
-                                        && this.link_notice.as_ref() == Some(&dismissed)
-                                    {
+                                    if this.notice_generation != generation {
+                                        return;
+                                    }
+                                    let [own, other] = &dismissed;
+                                    if own.is_some() && this.link_notice == *own {
                                         this.link_notice = None;
                                         this.pane.link_choices.clear();
                                         cx.notify();
+                                    }
+                                    if let Some(split) = this.split.as_mut() {
+                                        if other.is_some() && split.other.notice == *other {
+                                            split.other.notice = None;
+                                            cx.notify();
+                                        }
                                     }
                                 });
                             }),

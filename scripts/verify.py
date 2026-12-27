@@ -1048,6 +1048,21 @@ def check_file_text(root, expected):
     return sorted(checked)
 
 
+def wait_file_text(root, expected, seconds):
+    """`check_file_text`, tried again for `seconds`: a loaded disk may take that long to save."""
+    require(type(seconds) in (int, float) and 0 <= seconds <= 60,
+            'vault_text_within must be 0 to 60 seconds')
+    start = time.monotonic()
+    while True:
+        try:
+            checked = check_file_text(root, expected)
+            return checked, round((time.monotonic() - start) * 1000)
+        except AssertionError:
+            if time.monotonic() - start >= seconds:
+                raise
+            time.sleep(0.05)
+
+
 def check_feedback_export(path, rule, previous_report_dir=None, previous_diagnostics_log=None):
     """Local Feedback report bundle (#3803): manifest lists report.md, diagnostics.json,
     and any attachments written beside them in the per-report folder."""
@@ -2132,12 +2147,16 @@ def run_app(args, scenario, output, result):
             require(app == 'okilum-pdf', 'Slow file fixture requires the PDF app')
         if (
                 {'slow_metadata', 'slow_pdf_output', 'slow_recent_validation',
-                 'slow_saved_target_validation'} & scenario.keys()
+                 'slow_saved_target_validation', 'slow_fsync_ms'} & scenario.keys()
         ):
             library = root / 'slow-metadata.so'
             command('gcc', '-shared', '-fPIC', str(ROOT / 'scripts/qa/slow-metadata.c'),
                     '-o', str(library), '-ldl')
             slow_io_env['LD_PRELOAD'] = str(library)
+        if 'slow_fsync_ms' in scenario:
+            delay = scenario['slow_fsync_ms']
+            require(type(delay) is int and 0 < delay <= 2000, 'slow_fsync_ms must be 1 to 2000')
+            slow_io_env['OKILUM_VERIFY_SLOW_FSYNC_MS'] = str(delay)
         if 'slow_metadata' in scenario:
             target = (vault / scenario['slow_metadata']).resolve()
             require(target.is_relative_to(vault), 'Slow metadata path must stay inside the vault')
@@ -3096,7 +3115,9 @@ def run_app(args, scenario, output, result):
                                     request = t3.manager_creates[-1]['clientRequestId']
                                 expected = {path: source.replace('{t3_created_manager}', f'created-{request}')
                                             for path, source in expected.items()}
-                            check['vault_text'] = check_file_text(vault, expected)
+                            seconds = step.get('vault_text_within', 0)
+                            check['vault_text'], check['vault_text_ms'] = wait_file_text(
+                                vault, expected, seconds)
                         if 'vault_text_contains' in step:
                             check['vault_text_contains'] = {}
                             for pattern, needle in step['vault_text_contains'].items():

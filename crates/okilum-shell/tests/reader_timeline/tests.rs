@@ -197,7 +197,7 @@ fn timeline_preview_keyboard_restore_and_stale_guard(cx: &mut TestAppContext) {
     visual.update(|w, cx| w.draw(cx).clear(cx));
     assert!(visual.debug_bounds("source-save").is_none());
     reader.update_visual(visual, |r| r.request_source_save());
-    visual.executor().advance_clock(Duration::from_millis(50));
+    visual.executor().advance_clock(Duration::from_millis(2500));
     visual.run_until_parked();
     reader.update_visual(visual, |r| {
         assert_eq!(
@@ -213,7 +213,11 @@ fn timeline_preview_keyboard_restore_and_stale_guard(cx: &mut TestAppContext) {
             .unwrap()
             .contains("Cannot restore"));
         r.back_from_timeline();
-        assert!(r.save_source());
+    });
+    // Its autosave timer ran while the old version was on screen (#4430).
+    visual.executor().advance_clock(Duration::from_millis(1200));
+    visual.run_until_parked();
+    reader.update_visual(visual, |r| {
         assert!(std::fs::read_to_string(root.join("note.md"))
             .unwrap()
             .contains("dirty "));

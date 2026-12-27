@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Recreate/verify the checksum-pinned GPUI 0.3.0 crates with their 16 approved patches (#3938, #3957, #4407).
+"""Recreate/verify the checksum-pinned GPUI 0.3.0 crates with their 17 approved patches (#3938, #3957, #4407, #4442).
 
 Each crate is extracted from its exact crates.io archive (verified by sha256 and
 .cargo_vcs_info.json sha1), the patches in scripts/gpui-0.3.0/manifest.json are
