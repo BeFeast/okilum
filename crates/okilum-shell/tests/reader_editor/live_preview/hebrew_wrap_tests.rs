@@ -116,7 +116,7 @@ fn checked<'a>(paragraph: &str, live: bool, cx: &'a mut TestAppContext) -> Check
     }
 }
 
-fn with_real_text(check: impl Fn(&mut TestAppContext)) {
+fn with_real_text(check: impl FnOnce(&mut TestAppContext)) {
     let mut cx = real_text_context();
     check(&mut cx);
     cx.executor().forbid_parking();
@@ -382,4 +382,106 @@ fn a_number_starts_a_hebrew_line_in_live_preview() {
 #[test]
 fn a_number_starts_a_hebrew_line_in_source() {
     a_number_starts_the_line(false);
+}
+
+/// Measure a full row in this mode's font and replace the next row with
+/// two words whose first strong letter would reverse the row in isolation.
+fn opposite_start(live: bool, rtl: bool) {
+    let (unit, first, second) = if rtl {
+        ("נמל ", "lighthouse", "מגדלור")
+    } else {
+        ("bay ", "מגדלור", "lighthouse")
+    };
+    let mut count = 0;
+    with_real_text(|cx| {
+        let sample = checked(&unit.repeat(80), live, cx);
+        count = (sample.rows[1].carets[0].0 - sample.range.start) / unit.len();
+    });
+    with_real_text(|cx| {
+        let before = unit.repeat(count);
+        let text = format!("{before}{first} {second}");
+        let mut page = checked(&text, live, cx);
+        let start = page.range.start + before.len();
+        let row = &page.rows[1];
+        assert_eq!(row.carets[0].0, start, "wrap before {first}");
+        let note = &mut page.note;
+        let original = note.text();
+        assert_eq!(&original[page.range.clone()], text);
+        let inside = |word: &str, base| {
+            let mut letters = word.char_indices().skip(1);
+            let offset = base + letters.next().unwrap().0;
+            let x = at(note, offset).left();
+            let next = at(note, base + letters.next().unwrap().0).left();
+            (offset, point(x + (next - x) / 4., row.top + px(8.)))
+        };
+        let (a, from) = inside(first, start);
+        let (b, to) = inside(second, start + first.len() + 1);
+        assert_eq!(
+            from.x > to.x,
+            rtl,
+            "{first} at {from:?}, {second} at {to:?}"
+        );
+        for (offset, place) in [(a, from), (b, to)] {
+            note.visual.simulate_click(place, Modifiers::default());
+            assert_eq!(selected(note), offset..offset);
+            note.place_caret(0);
+        }
+        note.visual
+            .simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        note.visual
+            .simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+        note.visual
+            .simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        assert_eq!(selected(note), a..b);
+        // Traverse the first letter, the intervening space, and the first
+        // letter of the other run. On the way back the same x has a different
+        // owner at each change of direction.
+        note.place_caret(a);
+        draw(note);
+        let (forward, back) = if rtl {
+            ("left", "right")
+        } else {
+            ("right", "left")
+        };
+        let space = start + first.len();
+        for (key, offsets) in [
+            (forward, [start, space + 1, b]),
+            (back, [space + 1, space, a]),
+        ] {
+            for offset in offsets {
+                note.visual.simulate_keystrokes(key);
+                draw(note);
+                assert_eq!(
+                    selected(note),
+                    offset..offset,
+                    "{key} at the change of direction"
+                );
+            }
+        }
+        // Shift takes only the cell crossed, even though the starting
+        // edge of the space also belongs to the first letter.
+        note.visual.simulate_keystrokes(forward);
+        draw(note);
+        note.visual.simulate_keystrokes(&format!("shift-{forward}"));
+        draw(note);
+        assert_eq!(selected(note), space..space + 1);
+        assert_eq!(note.text(), original);
+    });
+}
+
+#[test]
+fn opposite_start_live_hebrew() {
+    opposite_start(true, true);
+}
+#[test]
+fn opposite_start_live_latin() {
+    opposite_start(true, false);
+}
+#[test]
+fn opposite_start_source_hebrew() {
+    opposite_start(false, true);
+}
+#[test]
+fn opposite_start_source_latin() {
+    opposite_start(false, false);
 }

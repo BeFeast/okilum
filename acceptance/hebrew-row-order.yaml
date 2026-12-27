@@ -1,0 +1,43 @@
+# #4433. The first Latin word after wrapping stays at the right of the
+# Hebrew row. The Latin paragraph below has the opposite transition.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+note: |
+  Harbor ledger
+
+  נמל קטן על החוף ומגדלור גבוה שמאיר את הים בלילה לכל הספינות החוזרות הביתה אחרי מסע lighthouse נמל קטן על החוף ומגדלור גבוה שמאיר את הים בלילה
+
+  Harbor ledger along the coast under a bright summer sun and under a very blue sky נמל קטן על החוף morning
+
+  נמל a ((harbor) נמל) נמל ⟨tower⟩ 「shore」 נמל
+
+  Last words
+
+region: [290, 90, 780, 640]
+ready_text: Harbor ledger
+steps:
+  - id: read
+    wait: 1
+    text: Last words
+    layout:
+      - {a: '@origin', b: lighthouse, axis: x, min: 920, max: 955}
+      - {a: '@origin', b: morning, axis: x, min: 430, max: 505}
+  - id: live
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 4
+    text: Last words
+    layout:
+      - {a: '@origin', b: lighthouse, axis: x, min: 920, max: 955}
+      - {a: '@origin', b: morning, axis: x, min: 430, max: 505}
+  - id: source
+    click: [934, 70]
+    wait: 2
+    text: Last words
+    # Tesseract reads the initial lowercase l as L in the Source font.
+    layout:
+      - {a: '@origin', b: Lighthouse, axis: x, min: 920, max: 955}
+      - {a: '@origin', b: morning, axis: x, min: 430, max: 505}

@@ -760,6 +760,7 @@ impl LivePreviewHost {
     }
 
     fn set_selection_endpoints(&mut self, anchor: usize, head: usize, cx: &mut Context<Self>) {
+        self.caret_affinity = CaretAffinity::Downstream;
         let reversed = head < anchor;
         let range = anchor.min(head)..anchor.max(head);
         self.input.update(cx, |state, cx| {
@@ -855,6 +856,10 @@ impl LivePreviewHost {
     }
 
     fn source_hit(&self, at: Point<Pixels>) -> Option<SourceHit> {
+        self.source_caret(at).map(|(hit, _)| hit)
+    }
+
+    fn source_caret(&self, at: Point<Pixels>) -> Option<(SourceHit, CaretAffinity)> {
         // A collapsed block owns its whole row. The nearest text leaf may
         // otherwise belong to front matter above it or a paragraph below.
         if let Some((range, _)) = self
@@ -863,7 +868,7 @@ impl LivePreviewHost {
             .iter()
             .find(|(_, bounds)| bounds.contains(&at))
         {
-            return Some(SourceHit::Block(range.start));
+            return Some((SourceHit::Block(range.start), CaretAffinity::Downstream));
         }
         let geometry = self.geometry.borrow();
         // A hanging prefix leaf and its text leaf share the first row's y
@@ -894,12 +899,20 @@ impl LivePreviewHost {
                 .then_with(|| (a.0 & PREFIX_LEAF).cmp(&(b.0 & PREFIX_LEAF)))
                 .then_with(|| a.0.cmp(b.0))
         })?;
-        let index = leaf.index_for_position(at);
+        let caret = if leaf.is_bidi() {
+            leaf.caret_for_position(at)
+        } else {
+            Caret::new(leaf.index_for_position(at))
+        };
         let map = self.leaf_map(*key)?;
-        map.get(index)
-            .or_else(|| map.last())
-            .copied()
-            .map(SourceHit::Text)
+        let offset = *map.get(caret.index).or_else(|| map.last())?;
+        Some((SourceHit::Text(offset), caret.affinity))
+    }
+
+    fn pointer_caret(&self, at: Point<Pixels>) -> Option<(usize, CaretAffinity)> {
+        let (SourceHit::Text(offset) | SourceHit::Block(offset), affinity) =
+            self.source_caret(at)?;
+        Some((offset, affinity))
     }
 
     /// The leaf and leaf index where source byte `source` is painted. Bytes
@@ -930,8 +943,41 @@ impl LivePreviewHost {
             .map(LeafMap::map)
     }
 
+    /// Map both edges of the crossed glyph back to the source. When two
+    /// offsets share an x, a new Shift selection starts on that glyph's edge.
+    fn visual_step(&self, key: u64, index: usize, right: bool) -> Option<(usize, Caret)> {
+        let geometry = self.geometry.borrow();
+        let leaf = geometry.get(&key)?;
+        let (origin, mut next) = leaf.bidi_step(
+            Caret {
+                index,
+                affinity: self.caret_affinity,
+            },
+            right,
+        )?;
+        let map = self.leaf_map(key)?;
+        next.index = *map.get(next.index)?;
+        Some((*map.get(origin)?, next))
+    }
+
     fn move_horizontal(&mut self, forward: bool, select: bool, cx: &mut Context<Self>) {
         let (anchor, head) = self.selection_endpoints(cx);
+        if let Some((origin, next)) = (select || anchor == head)
+            .then(|| self.leaf_of(head))
+            .flatten()
+            .and_then(|(key, index)| self.visual_step(key, index, forward))
+        {
+            let anchor = if !select {
+                next.index
+            } else if anchor == head {
+                origin
+            } else {
+                anchor
+            };
+            self.set_selection_endpoints(anchor, next.index, cx);
+            self.caret_affinity = next.affinity;
+            return;
+        }
         let rope = self.input.read(cx).text().clone();
         let next = if !select && anchor != head {
             if forward {
@@ -2038,7 +2084,10 @@ impl Element for HostCanvas {
                     }
                 }
                 this.dragging = true;
-                if let Some(at) = block_press_offset.or_else(|| this.source_at(event.position)) {
+                if let Some((at, affinity)) = block_press_offset
+                    .map(|at| (at, CaretAffinity::Downstream))
+                    .or_else(|| this.pointer_caret(event.position))
+                {
                     let stamp = this.input.read(cx).source_stamp();
                     cx.emit(SourceClick {
                         stamp,
@@ -2051,6 +2100,7 @@ impl Element for HostCanvas {
                         at
                     };
                     this.set_selection_endpoints(anchor, at, cx);
+                    this.caret_affinity = affinity;
                 }
             });
         });
@@ -2064,9 +2114,10 @@ impl Element for HostCanvas {
             }
             move_entity.update(cx, |this, cx| {
                 if this.dragging {
-                    if let Some(at) = this.source_at(event.position) {
+                    if let Some((at, affinity)) = this.pointer_caret(event.position) {
                         let anchor = this.selection_endpoints(cx).0;
                         this.set_selection_endpoints(anchor, at, cx);
+                        this.caret_affinity = affinity;
                     }
                 }
             });
@@ -2490,10 +2541,11 @@ impl Render for LivePreviewHost {
                 MouseButton::Right,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     this.focus.focus(window, cx);
-                    if let Some(at) = this.source_at(event.position) {
+                    if let Some((at, affinity)) = this.pointer_caret(event.position) {
                         let sel = this.input.read(cx).selected_range();
                         if sel.is_empty() || at < sel.start || at > sel.end {
                             this.set_selection_endpoints(at, at, cx);
+                            this.caret_affinity = affinity;
                         }
                     }
                     if this.context_menu.is_some() {

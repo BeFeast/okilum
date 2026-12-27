@@ -37,11 +37,11 @@ steps:
     text: Last words
     pixels: {region: [427, 146, 8, 14], expression: 'r<0.75 ? 1 : 0', min: 8, max: 60}
   - id: link-slashes
-    # The end of the row where the link breaks, after "https:".
+    # The URL continues on the next row, so // stays to the right of https:.
     text: Last words
-    pixels: {region: [418, 166, 16, 14], expression: 'r<0.75 ? 1 : 0', min: 15, max: 120}
+    pixels: {region: [466, 166, 16, 14], expression: 'r<0.75 ? 1 : 0', min: 15, max: 120}
   - id: link-scheme
-    region: [440, 162, 48, 22]
+    region: [416, 162, 46, 22]
     text: https
   - id: mixed-bold-end
     text: Last words

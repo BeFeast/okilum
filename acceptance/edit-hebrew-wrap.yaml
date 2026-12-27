@@ -43,8 +43,12 @@ steps:
     text: Last words
     pixels: {region: [940, 150, 84, 46], expression: 'r<0.75 ? 1 : 0', min: 300, max: 2500}
   - id: live-mixed-rows
-    region: [355, 215, 70, 50]
+    # The second row starts in Hebrew. Its Latin ending follows that run.
+    region: [355, 215, 330, 50]
     text: [abc 123, xyz end]
+    layout:
+      - {a: '@origin', b: '123', axis: x, min: 380, max: 410}
+      - {a: '@origin', b: xyz, axis: x, min: 500, max: 620}
   - id: source-left-margin
     # The Source button of the header.
     click: [934, 70]
@@ -59,8 +63,12 @@ steps:
     pixels: {region: [930, 143, 84, 40], expression: 'r<0.75 ? 1 : 0', min: 300, max: 2500}
   - id: source-mixed-rows
     # The OCR reads "abc" as "abe" in the code font.
-    region: [355, 202, 63, 42]
+    # The second row starts in Hebrew. Its Latin ending follows that run.
+    region: [355, 202, 330, 42]
     text: ['123', xyz end]
+    layout:
+      - {a: '@origin', b: '123', axis: x, min: 380, max: 410}
+      - {a: '@origin', b: xyz, axis: x, min: 500, max: 620}
   - id: read-first-row
     # The Read button of the header.
     click: [903, 70]
@@ -68,8 +76,12 @@ steps:
     text: [Harbor ledger, Last words]
     pixels: {region: [930, 184, 84, 24], expression: 'r<0.75 ? 1 : 0', min: 100, max: 2000}
   - id: read-mixed-rows
-    region: [355, 255, 63, 50]
+    # The second row starts in Hebrew. Its Latin ending follows that run.
+    region: [355, 255, 330, 50]
     text: [abc 123, xyz end]
+    layout:
+      - {a: '@origin', b: '123', axis: x, min: 380, max: 410}
+      - {a: '@origin', b: xyz, axis: x, min: 500, max: 620}
   - id: read-link-underline
     # Under the two words of the link that end its first row.
     text: Last words
