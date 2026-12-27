@@ -109,7 +109,12 @@ What it does:
    (`okilum-sync-supervisor`, a launchd agent that outlives the app) gets
    SIGTERM after the replacement, never SIGKILL, and `launchctl kickstart`
    starts it from the new bundle; a failed kickstart is logged as a warning
-   with its exit code. A running New draft shortcut helper
+   with its exit code. Sprint finds that helper by the kernel's path of its
+   program (`proc_pidpath`), because `ps` shows a launchd agent only as
+   `Contents/MacOS/okilum-sync-supervisor`. A helper that still runs from the
+   kept `previous-Okilum.app` counts too; one of another installed copy does not.
+   The log then names the helper that runs from the new bundle, or says
+   `unknown` when the process could not be identified. A running New draft shortcut helper
    (`okilum-draft-shortcut`) is not restarted: it keeps the shortcut and opens
    the app at the same path, but runs its old code until the next login or until
    the shortcut is turned off and on in Settings.
