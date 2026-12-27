@@ -3020,6 +3020,7 @@ dependencies = [
  "sys-locale",
  "tracing",
  "unicode-bidi",
+ "unicode-bidi-mirroring",
  "unicode-linebreak",
  "unicode-properties",
  "unicode-segmentation",

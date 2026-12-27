@@ -760,6 +760,7 @@ impl LivePreviewHost {
     }
 
     fn set_selection_endpoints(&mut self, anchor: usize, head: usize, cx: &mut Context<Self>) {
+        self.caret_affinity = CaretAffinity::Downstream;
         let reversed = head < anchor;
         let range = anchor.min(head)..anchor.max(head);
         self.input.update(cx, |state, cx| {
@@ -868,6 +869,10 @@ impl LivePreviewHost {
     }
 
     fn source_hit(&self, at: Point<Pixels>) -> Option<SourceHit> {
+        self.source_caret(at).map(|(hit, _)| hit)
+    }
+
+    fn source_caret(&self, at: Point<Pixels>) -> Option<(SourceHit, CaretAffinity)> {
         // A collapsed block owns its whole row. The nearest text leaf may
         // otherwise belong to front matter above it or a paragraph below.
         if let Some((range, _)) = self
@@ -876,7 +881,7 @@ impl LivePreviewHost {
             .iter()
             .find(|(_, bounds)| bounds.contains(&at))
         {
-            return Some(SourceHit::Block(range.start));
+            return Some((SourceHit::Block(range.start), CaretAffinity::Downstream));
         }
         let geometry = self.geometry.borrow();
         // A hanging prefix leaf and its text leaf share the first row's y
@@ -907,12 +912,20 @@ impl LivePreviewHost {
                 .then_with(|| (a.0 & PREFIX_LEAF).cmp(&(b.0 & PREFIX_LEAF)))
                 .then_with(|| a.0.cmp(b.0))
         })?;
-        let index = leaf.index_for_position(at);
+        let caret = if leaf.is_bidi() {
+            leaf.caret_for_position(at)
+        } else {
+            Caret::new(leaf.index_for_position(at))
+        };
         let map = self.leaf_map(*key)?;
-        map.get(index)
-            .or_else(|| map.last())
-            .copied()
-            .map(SourceHit::Text)
+        let offset = *map.get(caret.index).or_else(|| map.last())?;
+        Some((SourceHit::Text(offset), caret.affinity))
+    }
+
+    fn pointer_caret(&self, at: Point<Pixels>) -> Option<(usize, CaretAffinity)> {
+        let (SourceHit::Text(offset) | SourceHit::Block(offset), affinity) =
+            self.source_caret(at)?;
+        Some((offset, affinity))
     }
 
     /// The leaf and leaf index where source byte `source` is painted. Bytes
@@ -943,9 +956,117 @@ impl LivePreviewHost {
             .map(LeafMap::map)
     }
 
+    /// Map both edges of the crossed glyph back to the source. When two
+    /// offsets share an x, a new Shift selection starts on that glyph's edge.
+    fn visual_step(&self, input: &EditorState, head: usize, right: bool) -> Option<(usize, Caret)> {
+        let rope = input.text();
+        let source_step = |at, forward| {
+            if forward {
+                next_grapheme(rope, at)
+            } else {
+                prev_grapheme(rope, at)
+            }
+        };
+        let geometry = self.geometry.borrow();
+        // A range from an earlier revision is not a safe slice of this rope.
+        let current = self
+            .snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.stamp == input.source_stamp())
+            .and_then(|_| self.leaf_of(head))
+            .and_then(|(key, index)| Some((key, index, geometry.get(&key)?)));
+        let Some((key, index, leaf)) = current else {
+            // Shift can leave the caret in concealed trailing syntax. Use
+            // the source line's direction until there is a painted leaf.
+            use unicode_bidi::{bidi_class, BidiClass};
+            let row = rope.offset_to_point(head).row;
+            let rtl = rope
+                .slice_line(row)
+                .chars()
+                .map(bidi_class)
+                .find(|class| matches!(class, BidiClass::L | BidiClass::R | BidiClass::AL))
+                .is_some_and(|class| class != BidiClass::L);
+            return Some((head, Caret::new(source_step(head, right != rtl))));
+        };
+        let bidi = leaf.is_bidi();
+        let caret = Caret {
+            index,
+            affinity: self.caret_affinity,
+        };
+        // A hanging prefix shares the direction of its text. The junction
+        // of the two leaves is one source position, not a hard break.
+        let paragraph = geometry.get(&(key & !PREFIX_LEAF)).unwrap_or(leaf);
+        let forward = right != paragraph.paragraph_rtl();
+        let edge = if forward { leaf.len() } else { 0 };
+        let boundary = if bidi {
+            let mapping = self.leaf_maps.iter().find(|m| m.key == key)?;
+            let map = mapping.map();
+            // Hidden syntax has two source edges at one displayed index.
+            // Cross its graphemes before taking the next visible cell.
+            if (forward && head < *mapping.place().get(index)?)
+                || (!forward && head > *map.get(index)?)
+            {
+                return Some((head, Caret::new(source_step(head, forward))));
+            }
+            if let Some((origin, mut next)) = leaf.bidi_step(caret, right) {
+                let (from, to) = if next.affinity == CaretAffinity::Downstream {
+                    (map, mapping.place())
+                } else {
+                    (mapping.place(), map)
+                };
+                next.index = *to.get(next.index)?;
+                return Some((*from.get(origin)?, next));
+            }
+            *map.get(edge)?
+        } else if index == edge || paragraph.paragraph_rtl() {
+            head
+        } else {
+            return None;
+        };
+        // Use the same source step as plain text. Markup, a rendered block
+        // and a CRLF can all separate the two painted leaves. Entering that
+        // source lets the normal projection reveal it on the next frame.
+        let target = source_step(boundary, forward);
+        if target == boundary {
+            return Some((
+                head,
+                Caret {
+                    index: head,
+                    ..caret
+                },
+            ));
+        }
+        let neighbour = self
+            .leaf_of(target)
+            .filter(|(next, _)| rows::line_of(*next) != rows::line_of(key))
+            .and_then(|(next, _)| Some((next, geometry.get(&next)?)))
+            .filter(|(_, leaf)| leaf.is_bidi());
+        if let Some((next_key, next_leaf)) = neighbour {
+            let mut next = next_leaf.reading_edge(!forward);
+            next.index = *self.leaf_map(next_key)?.get(next.index)?;
+            return Some((boundary, next));
+        }
+        Some((boundary, Caret::new(target)))
+    }
+
     fn move_horizontal(&mut self, forward: bool, select: bool, cx: &mut Context<Self>) {
         let (anchor, head) = self.selection_endpoints(cx);
-        let rope = self.input.read(cx).text().clone();
+        if let Some((origin, next)) = (select || anchor == head)
+            .then(|| self.visual_step(self.input.read(cx), head, forward))
+            .flatten()
+        {
+            let anchor = if !select {
+                next.index
+            } else if anchor == head {
+                origin
+            } else {
+                anchor
+            };
+            self.set_selection_endpoints(anchor, next.index, cx);
+            self.caret_affinity = next.affinity;
+            return;
+        }
+        let rope = self.input.read(cx).text();
         let next = if !select && anchor != head {
             if forward {
                 anchor.max(head)
@@ -953,9 +1074,9 @@ impl LivePreviewHost {
                 anchor.min(head)
             }
         } else if forward {
-            next_grapheme(&rope, head)
+            next_grapheme(rope, head)
         } else {
-            prev_grapheme(&rope, head)
+            prev_grapheme(rope, head)
         };
         let new_anchor = if select { anchor } else { next };
         self.set_selection_endpoints(new_anchor, next, cx);
@@ -2051,7 +2172,10 @@ impl Element for HostCanvas {
                     }
                 }
                 this.dragging = true;
-                if let Some(at) = block_press_offset.or_else(|| this.source_at(event.position)) {
+                if let Some((at, affinity)) = block_press_offset
+                    .map(|at| (at, CaretAffinity::Downstream))
+                    .or_else(|| this.pointer_caret(event.position))
+                {
                     let stamp = this.input.read(cx).source_stamp();
                     cx.emit(SourceClick {
                         stamp,
@@ -2064,6 +2188,7 @@ impl Element for HostCanvas {
                         at
                     };
                     this.set_selection_endpoints(anchor, at, cx);
+                    this.caret_affinity = affinity;
                 }
             });
         });
@@ -2077,9 +2202,10 @@ impl Element for HostCanvas {
             }
             move_entity.update(cx, |this, cx| {
                 if this.dragging {
-                    if let Some(at) = this.source_at(event.position) {
+                    if let Some((at, affinity)) = this.pointer_caret(event.position) {
                         let anchor = this.selection_endpoints(cx).0;
                         this.set_selection_endpoints(anchor, at, cx);
+                        this.caret_affinity = affinity;
                     }
                 }
             });
@@ -2503,10 +2629,11 @@ impl Render for LivePreviewHost {
                 MouseButton::Right,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     this.focus.focus(window, cx);
-                    if let Some(at) = this.source_at(event.position) {
+                    if let Some((at, affinity)) = this.pointer_caret(event.position) {
                         let sel = this.input.read(cx).selected_range();
                         if sel.is_empty() || at < sel.start || at > sel.end {
                             this.set_selection_endpoints(at, at, cx);
+                            this.caret_affinity = affinity;
                         }
                     }
                     if this.context_menu.is_some() {

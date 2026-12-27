@@ -50,7 +50,6 @@ steps:
     keys: [c]
     mods: [ctrl]
   - id: edit
-    # Live Preview is not changed: such a row runs from the left there.
     keys: [e]
     mods: [ctrl]
     wait: 2
