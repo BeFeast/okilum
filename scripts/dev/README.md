@@ -115,6 +115,8 @@ What it does:
    program (`proc_pidpath`), because `ps` shows a launchd agent only as
    `Contents/MacOS/okilum-sync-supervisor`. A helper that still runs from the
    kept `previous-Okilum.app` counts too; one of another installed copy does not.
+   Sprint notes the helper before it asks Okilum to quit and again before the
+   swap, because a prepared Sparkle update can replace the bundle in between.
    The log then names the helper that runs from the new bundle, or says
    `unknown` when the process could not be identified. A running New draft
    shortcut helper (`okilum-draft-shortcut`) is not restarted: it keeps the
