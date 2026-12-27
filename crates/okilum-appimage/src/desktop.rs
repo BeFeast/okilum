@@ -701,6 +701,11 @@ assert gio.g_file_get_path(gio.g_file_icon_get_file(icon)) == sys.argv[2].encode
     // the oracle. This runs only a disposable script in the hosted Linux gate.
     #[test]
     fn gio_launch_preserves_literal_executable_path() {
+        if crate::tests::run_in_child(
+            "desktop::tests::gio_launch_preserves_literal_executable_path",
+        ) {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let image = home.path().join("space \\\"`$HOME; & %.AppImage");
         let receipt = home.path().join("launched");
@@ -751,6 +756,11 @@ assert receipt.read_text().splitlines() == [sys.argv[3], '0'], 'Executable path 
     /// cannot masquerade as a successful open.
     #[test]
     fn gio_folder_open_and_action_preserve_selected_path() {
+        if crate::tests::run_in_child(
+            "desktop::tests::gio_folder_open_and_action_preserve_selected_path",
+        ) {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let image = home.path().join("Okilum $ percent%.AppImage");
         let folder = home.path().join("Vault space Заметки % #");
@@ -859,6 +869,11 @@ for section, target, expected in cases:
 
     #[test]
     fn xdg_open_generic_dispatches_okilum_scheme_url() {
+        if crate::tests::run_in_child(
+            "desktop::tests::xdg_open_generic_dispatches_okilum_scheme_url",
+        ) {
+            return;
+        }
         // Reproduce #4134: on generic desktops (Hyprland/Sway/X-Generic),
         // xdg-open splits Exec with shell word splitting without unquoting.
         // A quoted launcher path fails with `env: '"..."': No such file`.
@@ -1007,6 +1022,11 @@ env "$cmd" "$@"
 
     #[test]
     fn stable_launcher_survives_a_move_and_falls_back_to_the_managed_install() {
+        if crate::tests::run_in_child(
+            "desktop::tests::stable_launcher_survives_a_move_and_falls_back_to_the_managed_install",
+        ) {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let chosen = home.path().join("download $image.AppImage");
         let receipt = home.path().join("launched");
