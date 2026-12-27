@@ -18,6 +18,8 @@ const MARK: Hsla = Hsla {
 struct Page {
     text: String,
     links: Vec<Range<usize>>,
+    /// What is styled, when it is not the links: bold letters move the others.
+    styled: Option<Vec<Range<usize>>>,
     clicked: Rc<RefCell<Vec<usize>>>,
     tipped: Rc<RefCell<Vec<usize>>>,
 }
@@ -43,7 +45,8 @@ impl Render for Page {
             }),
             ..Default::default()
         };
-        let highlights = self.links.iter().map(|link| (link.clone(), style));
+        let styled = self.styled.as_ref().unwrap_or(&self.links);
+        let highlights = styled.iter().map(|link| (link.clone(), style));
         div().pl(px(LEFT)).pt(px(40.)).child(
             div()
                 .w(px(WIDTH))
@@ -95,6 +98,7 @@ fn with_label(
         let page = Page {
             text: text.into(),
             links: links.collect(),
+            styled: None,
             clicked: clicked.clone(),
             tipped: Rc::default(),
         };
@@ -301,6 +305,7 @@ fn the_tooltip_belongs_to_the_link_under_the_pointer() {
             let page = Page {
                 text: text.clone(),
                 links: std::iter::once(start..start + link.len()).collect(),
+                styled: None,
                 clicked: Rc::default(),
                 tipped: tipped.clone(),
             };
@@ -328,6 +333,96 @@ fn the_tooltip_belongs_to_the_link_under_the_pointer() {
         cx.executor().forbid_parking();
         cx.quit();
     }
+}
+
+/// A record of the log viewer can give its place to another one while the
+/// pointer rests: the new text has fewer links.
+#[test]
+fn the_tooltip_never_gets_a_link_of_the_text_shown_before() {
+    let (first, second) = ("harbor light", "old lighthouse");
+    let text = format!("{HEBREW} {first} {HEBREW} {second}");
+    let range = |link: &str| {
+        let start = text.find(link).unwrap();
+        start..start + link.len()
+    };
+    let tipped = Rc::new(RefCell::new(Vec::new()));
+    let mut cx = TestAppContext::build_with_text_system(
+        TestDispatcher::new(0),
+        None,
+        std::sync::Arc::new(gpui_wgpu::CosmicTextSystem::new("DejaVu Sans")),
+    );
+    {
+        let page = Page {
+            text: text.clone(),
+            links: vec![range(first), range(second)],
+            styled: Some(vec![range(second)]),
+            clicked: Rc::default(),
+            tipped: tipped.clone(),
+        };
+        let (page, cx) = cx.add_window_view(|_, _| page);
+        cx.run_until_parked();
+        let line = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            logical(window.painted_underlines()[0].bounds, window.scale_factor())
+        });
+        let on = point(line.center().x, line.center().y - px(5.));
+        // One move: the link is known as hovered, its tooltip is not yet asked for.
+        cx.simulate_mouse_move(on, None, Modifiers::default());
+        cx.run_until_parked();
+        assert!(tipped.borrow().is_empty());
+        page.update(cx, |page, cx| {
+            page.links = vec![range(second)];
+            cx.notify();
+        });
+        cx.run_until_parked();
+        for by in [1., 0.] {
+            cx.simulate_mouse_move(on + point(px(by), px(0.)), None, Modifiers::default());
+            cx.run_until_parked();
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(2));
+            cx.run_until_parked();
+        }
+        let tipped = tipped.borrow();
+        assert!(
+            !tipped.is_empty() && tipped.iter().all(|ix| *ix == 0),
+            "{tipped:?}"
+        );
+    }
+    cx.executor().forbid_parking();
+    cx.quit();
+}
+
+#[test]
+fn only_the_left_button_opens_a_link() {
+    let text = format!("{HEBREW} harbor light {HEBREW}");
+    with_label(&text, &["harbor light"], |drawn, cx, clicked| {
+        let line = drawn.underlines[0];
+        let at = point(line.center().x, line.center().y - px(5.));
+        for button in [MouseButton::Right, MouseButton::Middle] {
+            cx.simulate_mouse_down(at, button, Modifiers::default());
+            cx.simulate_mouse_up(at, button, Modifiers::default());
+            assert!(clicked.borrow().is_empty(), "{button:?}");
+        }
+        cx.simulate_click(at, Modifiers::default());
+        assert_eq!(*clicked.borrow(), [0]);
+    });
+}
+
+#[test]
+fn a_click_is_kept_when_the_tooltip_starts_between_press_and_release() {
+    let text = format!("{HEBREW} harbor light {HEBREW}");
+    with_label(&text, &["harbor light"], |drawn, cx, clicked| {
+        let line = drawn.underlines[0];
+        let at = point(line.center().x, line.center().y - px(5.));
+        // No move before the press: the pointer counts as over the link, and the
+        // tooltip is added, only at the move after it.
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+        let moved = at + point(px(1.), px(0.));
+        cx.simulate_mouse_move(moved, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_mouse_up(moved, MouseButton::Left, Modifiers::default());
+        assert_eq!(*clicked.borrow(), [0]);
+    });
 }
 
 /// Prints the time to break a long value into rows. Run by hand.

@@ -12,7 +12,7 @@
 use crate::vendor_bidi_geometry::{paragraph_is_rtl, Geometry};
 use gpui::{prelude::FluentBuilder as _, *};
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, RefCell, RefMut},
     ops::Range,
     rc::Rc,
 };
@@ -75,6 +75,7 @@ impl RenderOnce for WrappedLabel {
         if has_rtl_letters(&self.text) {
             let kept = window.use_keyed_state(self.id.clone(), cx, |_, _| Kept::default());
             let kept = kept.read(cx).clone();
+            kept.forget_pointer_on_change(&self);
             let tooltip = self.tooltip.clone();
             let hovered = kept.hovered.get().zip(tooltip);
             let label = BidiLabel {
@@ -84,7 +85,7 @@ impl RenderOnce for WrappedLabel {
             };
             return match hovered {
                 Some((ix, tooltip)) => div()
-                    .id("wrapped-label-tooltip")
+                    .id(("wrapped-label-tooltip", ix))
                     .tooltip(move |window, cx| tooltip(ix, window, cx))
                     .child(label)
                     .into_any_element(),
@@ -130,8 +131,12 @@ struct BidiLabel {
 #[derive(Clone, Default)]
 struct Kept {
     rows: Rc<RefCell<Rows>>,
+    /// The text and links that `hovered` and `pressed` count in.
+    links: Rc<RefCell<(SharedString, Vec<Range<usize>>)>>,
     /// The link under the pointer, for its tooltip.
     hovered: Rc<Cell<Option<usize>>>,
+    /// The link that was pressed and not yet released.
+    pressed: Rc<Cell<Option<usize>>>,
 }
 
 #[derive(Default)]
@@ -144,15 +149,20 @@ struct Rows {
 }
 
 impl Kept {
-    fn layout(
-        &self,
-        label: &WrappedLabel,
-        style: &TextStyle,
-        width: Option<Pixels>,
-        window: &Window,
-    ) -> Rc<Layout> {
+    /// Another text under the same id has other links: an index into the old
+    /// ones must not reach its callbacks.
+    fn forget_pointer_on_change(&self, label: &WrappedLabel) {
+        let mut links = self.links.borrow_mut();
+        if links.0 != label.text || links.1 != label.links {
+            *links = (label.text.clone(), label.links.clone());
+            self.hovered.set(None);
+            self.pressed.set(None);
+        }
+    }
+
+    /// The rows kept for this text and style, without those of another.
+    fn rows(&self, label: &WrappedLabel, style: &TextStyle, rem_size: Pixels) -> RefMut<'_, Rows> {
         let mut kept = self.rows.borrow_mut();
-        let rem_size = window.rem_size();
         let same_style = kept
             .style
             .as_ref()
@@ -165,6 +175,17 @@ impl Kept {
                 layouts: Vec::new(),
             };
         }
+        kept
+    }
+
+    fn layout(
+        &self,
+        label: &WrappedLabel,
+        style: &TextStyle,
+        width: Option<Pixels>,
+        window: &Window,
+    ) -> Rc<Layout> {
+        let mut kept = self.rows(label, style, window.rem_size());
         if let Some(layout) = kept.layouts.iter().find(|layout| layout.width == width) {
             return layout.clone();
         }
@@ -355,10 +376,6 @@ fn link_at(
         .position(|link| row.spans(link).iter().any(|span| span.contains(&x)))
 }
 
-/// The link that was pressed and not yet released.
-#[derive(Clone, Default)]
-struct Pressed(Rc<Cell<Option<usize>>>);
-
 impl Element for BidiLabel {
     type RequestLayoutState = TextStyle;
     type PrepaintState = Hitbox;
@@ -428,7 +445,9 @@ impl Element for BidiLabel {
             layout.width.is_none_or(|measured| measured >= width)
                 && layout.rows.iter().all(|row| row.line.width() <= width)
         };
-        let measured = self.kept.rows.borrow().layouts.last().filter(fits).cloned();
+        let kept = self.kept.rows(&self.label, style, window.rem_size());
+        let measured = kept.layouts.last().filter(fits).cloned();
+        drop(kept);
         self.shown =
             measured.unwrap_or_else(|| self.kept.layout(&self.label, style, Some(width), window));
         window.insert_hitbox(bounds, HitboxBehavior::Normal)
@@ -436,7 +455,7 @@ impl Element for BidiLabel {
 
     fn paint(
         &mut self,
-        id: Option<&GlobalElementId>,
+        _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         style: &mut TextStyle,
@@ -479,11 +498,7 @@ impl Element for BidiLabel {
         if link(window.mouse_position()).is_some() {
             window.set_cursor_style(CursorStyle::PointingHand, hitbox);
         }
-        let Some(id) = id else { return };
-        let pressed = window.with_element_state(id, |state: Option<Pressed>, _| {
-            let state = state.unwrap_or_default();
-            (state.clone(), state)
-        });
+        let pressed = self.kept.pressed.clone();
         let link = Rc::new(link);
         if self.label.tooltip.is_some() {
             let (hitbox, link) = (hitbox.clone(), link.clone());
@@ -501,16 +516,17 @@ impl Element for BidiLabel {
         window.on_mouse_event({
             let (hitbox, link, pressed) = (hitbox.clone(), link.clone(), pressed.clone());
             move |event: &MouseDownEvent, phase, window, _| {
-                if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
-                    pressed.0.set(link(event.position));
+                let left = event.button == MouseButton::Left;
+                if left && phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                    pressed.set(link(event.position));
                 }
             }
         });
         window.on_mouse_event({
             let hitbox = hitbox.clone();
             move |event: &MouseUpEvent, phase, window, cx| {
-                if phase == DispatchPhase::Bubble {
-                    let down = pressed.0.take();
+                if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+                    let down = pressed.take();
                     if let Some(ix) = down.filter(|_| hitbox.is_hovered(window)) {
                         if link(event.position) == Some(ix) {
                             on_click(ix, window, cx);
