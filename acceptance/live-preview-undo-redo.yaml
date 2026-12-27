@@ -1,7 +1,8 @@
 # #3941, #4259: typing, typing over a selection, Undo twice and Redo twice in
 # Live Preview. Typing over a selection is one step. The text on screen is read
 # by OCR, which misses a single letter, so every Undo and Redo is also saved and
-# the file is compared exactly.
+# the file is compared exactly. The rig host's disk can hold one save for
+# seconds (#4430), hence `vault_text_within`; `vault_text_ms` says how long.
 appearance: light
 preferences:
   note_open_mode: read
@@ -38,6 +39,7 @@ steps:
     keys: [s]
     mods: [ctrl]
     wait: 1.5
+    vault_text_within: 20
     vault_text:
       scenario.md: |-
         # Undo redo
@@ -52,6 +54,7 @@ steps:
     keys: [s]
     mods: [ctrl]
     wait: 1.5
+    vault_text_within: 20
     vault_text:
       scenario.md: |-
         # Undo redo
@@ -65,6 +68,7 @@ steps:
     keys: [s]
     mods: [ctrl]
     wait: 1.5
+    vault_text_within: 20
     vault_text:
       scenario.md: |-
         # Undo redo
@@ -79,6 +83,7 @@ steps:
     keys: [s]
     mods: [ctrl]
     wait: 1.5
+    vault_text_within: 20
     vault_text:
       scenario.md: |-
         # Undo redo

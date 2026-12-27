@@ -888,3 +888,252 @@ fn a_failed_autosave_keeps_the_text_and_says_so(cx: &mut TestAppContext) {
     wait(visual, 3000);
     assert_eq!(on_disk(&f), "original", "no retry loop until the next edit");
 }
+
+/// Ctrl+S and its short delay, with every worker it starts run to the end.
+fn press_save(f: &Fixture, visual: &mut VisualTestContext) {
+    f.reader.update(visual, |r| r.request_source_save());
+    visual.run_until_parked();
+    wait(visual, 40);
+}
+
+fn press(visual: &mut VisualTestContext, key: &str) {
+    let modifier = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    visual.simulate_keystrokes(&format!("{modifier}-{key}"));
+    visual.run_until_parked();
+}
+
+fn text(f: &Fixture, visual: &mut VisualTestContext) -> String {
+    input(f, visual).read_with(visual, |v, _| v.value().to_string())
+}
+
+/// #4430: Save must not write on the UI thread. There it waits for the disk,
+/// and for a running autosave, with the window frozen.
+#[gpui::test]
+fn issue4430_save_leaves_the_writing_to_a_worker(cx: &mut TestAppContext) {
+    let (f, visual) = open(cx, "original");
+    type_at_start(&f, visual, "a");
+    f.reader.update(visual, |r| r.request_source_save());
+    visual.run_until_parked();
+    // The file as it is whenever the window is told to paint. A save on the UI
+    // thread is over by its first notification, one on a worker is not.
+    let painted = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (seen, file) = (painted.clone(), f.file.clone());
+    let _painted = f.reader.observe(visual, move || {
+        seen.borrow_mut()
+            .push(std::fs::read_to_string(&file).unwrap())
+    });
+    wait(visual, 40);
+    assert_eq!(
+        painted.borrow().first().map(String::as_str),
+        Some("original"),
+        "the window wrote the file itself"
+    );
+    assert_eq!(on_disk(&f), "aoriginal");
+    f.reader.read_with(visual, |r| {
+        assert!(!r.source_is_dirty());
+        assert!(r.link_notice().is_none(), "{:?}", r.link_notice());
+    });
+}
+
+/// #4430: Undo, save, Redo, and Save while the automatic save of the redone
+/// text is still on the disk. Save waits for it without a second writer and
+/// then runs at once: no key and no pause is needed.
+#[gpui::test]
+fn issue4430_save_after_redo_during_an_autosave_runs_right_after_it(cx: &mut TestAppContext) {
+    let (f, visual) = open(cx, "original");
+    type_at_start(&f, visual, "a");
+    wait(visual, 1200);
+    press(visual, "z");
+    press_save(&f, visual);
+    assert_eq!(on_disk(&f), "original");
+    press(visual, "y");
+    assert_eq!(text(&f, visual), "aoriginal");
+    let input_id = input(&f, visual).entity_id();
+    let saves = f.reader.update(visual, |r| r.set_autosaving("aoriginal"));
+    type_at_start(&f, visual, "b");
+    press_save(&f, visual);
+    assert_eq!(on_disk(&f), "original", "one writer at a time");
+    f.reader.read_with(visual, |r| assert!(r.source_is_dirty()));
+    std::fs::write(&f.file, "aoriginal").unwrap();
+    f.reader.update(visual, |r| {
+        r.autosaved(input_id, saves, "aoriginal".into(), Ok(Save::Saved), None)
+    });
+    visual.run_until_parked();
+    assert_eq!(on_disk(&f), "baoriginal", "no key and no pause needed");
+    f.reader.read_with(visual, |r| {
+        assert!(!r.conflict_detected() && !r.source_is_dirty())
+    });
+}
+
+/// #4430: a Save asked for during a save that fails is still tried.
+#[gpui::test]
+fn issue4430_save_during_a_failing_autosave_is_tried(cx: &mut TestAppContext) {
+    let (f, visual) = open(cx, "original");
+    type_at_start(&f, visual, "a");
+    let input_id = input(&f, visual).entity_id();
+    let saves = f.reader.update(visual, |r| r.set_autosaving("aoriginal"));
+    press_save(&f, visual);
+    assert_eq!(on_disk(&f), "original");
+    f.reader.update(visual, |r| {
+        let failed = Err(anyhow::anyhow!("injected"));
+        r.autosaved(input_id, saves, "aoriginal".into(), failed, None)
+    });
+    visual.run_until_parked();
+    assert_eq!(on_disk(&f), "aoriginal");
+    f.reader.read_with(visual, |r| assert!(!r.save_failed()));
+}
+
+#[gpui::test]
+fn issue4430_two_quick_saves_and_an_edit_in_the_same_turn(cx: &mut TestAppContext) {
+    let (f, visual) = open(cx, "original");
+    type_at_start(&f, visual, "a");
+    f.reader.update(visual, |r| r.request_source_save());
+    f.reader.update(visual, |r| r.request_source_save());
+    wait(visual, 40);
+    assert_eq!(on_disk(&f), "aoriginal");
+    // Save, and an edit before the save has run: the save takes it along.
+    let input = input(&f, visual);
+    f.reader.update(visual, |r| r.request_source_save());
+    visual.update(|window, cx| {
+        input.update(cx, |input, cx| {
+            input.replace_text_in_range(Some(0..0), "b", window, cx)
+        })
+    });
+    wait(visual, 40);
+    assert_eq!(on_disk(&f), "baoriginal");
+    f.reader.read_with(visual, |r| {
+        assert!(!r.conflict_detected() && !r.source_is_dirty());
+    });
+}
+
+/// #4430: an outside change stays, whichever save meets it, and Save keeps
+/// both versions.
+#[gpui::test]
+fn issue4430_an_outside_change_before_a_waiting_save_stays(cx: &mut TestAppContext) {
+    for during_autosave in [false, true] {
+        let (f, visual) = open(cx, "original");
+        type_at_start(&f, visual, "a");
+        if during_autosave {
+            let input_id = input(&f, visual).entity_id();
+            let saves = f.reader.update(visual, |r| r.set_autosaving("aoriginal"));
+            press_save(&f, visual);
+            std::fs::write(&f.file, "theirs").unwrap();
+            f.reader.update(visual, |r| {
+                r.autosaved(
+                    input_id,
+                    saves,
+                    "aoriginal".into(),
+                    Ok(Save::Conflict),
+                    None,
+                )
+            });
+            visual.run_until_parked();
+        } else {
+            std::fs::write(&f.file, "theirs").unwrap();
+            press_save(&f, visual);
+        }
+        assert_eq!(on_disk(&f), "theirs", "never written over");
+        f.reader.read_with(visual, |r| {
+            assert!(r.conflict_detected());
+            assert!(r.link_notice().is_some());
+            assert_eq!(r.input().read(r.cx()).value().as_ref(), "aoriginal");
+        });
+        let copies: Vec<_> = std::fs::read_dir(f.file.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| *p != f.file && p.extension().is_some_and(|e| e == "md"))
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .collect();
+        assert_eq!(copies, ["aoriginal"], "Save keeps both versions");
+        visual.update(|window, _| window.remove_window());
+    }
+}
+
+/// #4430: Save with nothing to write looks at the file, not only at what the
+/// editor remembers of it.
+#[gpui::test]
+fn issue4430_a_clean_save_checks_the_file(cx: &mut TestAppContext) {
+    let (f, visual) = open(cx, "original");
+    type_at_start(&f, visual, "a");
+    press_save(&f, visual);
+    assert_eq!(on_disk(&f), "aoriginal");
+    std::fs::write(&f.file, "theirs").unwrap();
+    press_save(&f, visual);
+    assert_eq!(on_disk(&f), "theirs");
+    assert_eq!(text(&f, visual), "theirs", "the window shows the file");
+}
+
+/// #4430: a Save the disk does not answer says so, and the notice goes with
+/// the answer. The recovery draft holds the newest text meanwhile.
+#[gpui::test]
+fn issue4430_a_stuck_save_says_why_and_the_draft_has_the_text(cx: &mut TestAppContext) {
+    for answered in [true, false] {
+        let (f, visual) = open(cx, "original");
+        type_at_start(&f, visual, "a");
+        let input_id = input(&f, visual).entity_id();
+        let saves = f.reader.update(visual, |r| r.set_autosaving("aoriginal"));
+        type_at_start(&f, visual, "b");
+        press_save(&f, visual);
+        wait(visual, 1000);
+        f.reader
+            .read_with(visual, |r| assert!(r.link_notice().is_none()));
+        wait(visual, 1200);
+        f.reader.read_with(visual, |r| {
+            let notice = r.link_notice().expect("a visible reason");
+            assert!(notice.starts_with("Still saving"), "{notice}");
+        });
+        if answered {
+            std::fs::write(&f.file, "aoriginal").unwrap();
+            f.reader.update(visual, |r| {
+                r.autosaved(input_id, saves, "aoriginal".into(), Ok(Save::Saved), None)
+            });
+            visual.run_until_parked();
+            assert_eq!(on_disk(&f), "baoriginal");
+            f.reader
+                .read_with(visual, |r| assert!(r.link_notice().is_none()));
+        } else {
+            // The app dies before the disk answers.
+            f.reader.update(visual, |r| r.drop_editing());
+            visual.run_until_parked();
+            let drafts = f._temp.path().join("state/editor-drafts");
+            let recovered = FileEditor::open(&f.file, &drafts).unwrap();
+            assert_eq!(recovered.text(), "baoriginal");
+        }
+        visual.update(|window, _| window.remove_window());
+    }
+}
+
+/// #4430: a Save that can write neither the note nor the recovery copy says
+/// the stronger of the two.
+#[cfg(unix)]
+#[gpui::test]
+fn issue4430_a_save_without_a_recovery_copy_says_so(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let (f, visual) = open(cx, "original");
+    type_at_start(&f, visual, "a");
+    let drafts = f._temp.path().join("state/editor-drafts");
+    let set =
+        |mode| std::fs::set_permissions(&drafts, std::fs::Permissions::from_mode(mode)).unwrap();
+    set(0o555);
+    let refused = std::fs::write(drafts.join("probe"), "").is_err();
+    press_save(&f, visual);
+    set(0o755);
+    if !refused {
+        // Running as a user that ignores directory permissions.
+        return;
+    }
+    assert_eq!(on_disk(&f), "original");
+    f.reader.read_with(visual, |r| {
+        assert!(r.save_failed());
+        assert_eq!(r.link_notice().as_deref(), Some(DRAFT_WRITE_NOTICE));
+    });
+    // The next Save works again and takes the notice away.
+    press_save(&f, visual);
+    assert_eq!(on_disk(&f), "aoriginal");
+    f.reader
+        .read_with(visual, |r| assert!(r.link_notice().is_none()));
+}

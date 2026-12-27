@@ -10,6 +10,7 @@ pub(crate) use link_complete::ShowCodeLanguages;
 mod context_menu;
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use context_menu::fixture as context_menu_fixture;
+mod explicit_save;
 mod external_edit;
 /// Entry points for the autosave and mode navigation integration harnesses (#4093, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
@@ -240,6 +241,7 @@ pub(super) struct Editing {
     recovery_task: Option<Task<()>>,
     recovery_pending: Option<recovery::Pending>,
     save_pending: bool,
+    explicit_save: explicit_save::ExplicitSave,
     /// The text an autosave is writing on a worker (#1353).
     autosaving: Option<DraftText>,
     autosave_schedule: AutosaveSchedule,
@@ -650,6 +652,7 @@ impl Editing {
             recovery_task,
             recovery_pending,
             save_pending,
+            explicit_save,
             autosaving,
             autosave_schedule,
             focus_save_pending,
@@ -692,6 +695,7 @@ impl Editing {
             recovery_task,
             recovery_pending,
             save_pending,
+            explicit_save,
             autosaving,
             autosave_schedule,
             focus_save_pending,
@@ -1858,6 +1862,7 @@ impl Reader {
             recovery_task: None,
             recovery_pending: None,
             save_pending: false,
+            explicit_save: Default::default(),
             autosaving: None,
             autosave_schedule: Default::default(),
             focus_save_pending: false,
@@ -1964,6 +1969,7 @@ impl Reader {
         };
         editing.save_pending = true;
         let input_id = editing.input.entity_id();
+        let pane = self.pane.id();
         cx.notify();
         // Yield one frame so queued explicit Save is visible. Lifecycle saves
         // remain synchronous: quitting/navigation never relies on this task.
@@ -1972,14 +1978,16 @@ impl Reader {
                 .timer(std::time::Duration::from_millis(32))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this
-                    .pane
-                    .editing
-                    .as_ref()
-                    .is_some_and(|e| e.input.entity_id() == input_id && e.save_pending)
-                {
-                    this.save_source_explicit(cx);
-                }
+                this.run_for_pane_without_window(pane, cx, move |this, cx| {
+                    if this
+                        .pane
+                        .editing
+                        .as_ref()
+                        .is_some_and(|e| e.input.entity_id() == input_id && e.save_pending)
+                    {
+                        this.save_explicit(cx);
+                    }
+                });
             });
         })
         .detach();
@@ -2542,6 +2550,7 @@ impl Reader {
         // This save checks the disk itself, so a deferred refresh is moot.
         editing.refresh_deferred = false;
         editing.autosaving = None;
+        editing.explicit_save = Default::default();
         // Lifecycle commands may run before SourceMutation subscribers. Capture
         // the canonical native revision directly, even in that same UI turn.
         let snapshot = editing.input.read(cx).source_snapshot();
@@ -2584,7 +2593,11 @@ impl Reader {
                 editing.protecting = false;
                 if matches!(
                     self.link_notice.as_deref(),
-                    Some(DRAFT_WRITE_NOTICE | AUTOSAVE_START_NOTICE)
+                    Some(
+                        DRAFT_WRITE_NOTICE
+                            | AUTOSAVE_START_NOTICE
+                            | explicit_save::SLOW_SAVE_NOTICE
+                    )
                 ) {
                     self.link_notice = None;
                 }
@@ -2689,7 +2702,6 @@ impl Reader {
         {
             return;
         }
-        let rules_scope = self.editing_in_rules_scope(cx);
         let Some(editing) = &mut self.pane.editing else {
             return;
         };
@@ -2713,6 +2725,16 @@ impl Reader {
             editing.focus_save_pending = false;
             return;
         }
+        self.start_save(input_id, cx);
+    }
+
+    /// Write the store's text on a worker. The caller has checked that no
+    /// other save is running and that there is something to write.
+    fn start_save(&mut self, input_id: EntityId, cx: &mut Context<Self>) {
+        let rules_scope = self.editing_in_rules_scope(cx);
+        let Some(editing) = &mut self.pane.editing else {
+            return;
+        };
         editing.focus_save_pending = false;
         editing.autosave_schedule.deadline = None;
         let text = editing.store.snapshot();
@@ -2727,6 +2749,7 @@ impl Reader {
         let copy = match copy {
             Ok(copy) => copy,
             Err(error) => {
+                editing.explicit_save = Default::default();
                 editing.save_failed = true;
                 self.link_notice = Some(AUTOSAVE_START_NOTICE.into());
                 diagnostic_error!("Autosave could not start: {error:#}");
@@ -2736,6 +2759,7 @@ impl Reader {
         };
         editing.autosaving = Some(text.clone());
         let saves = editing.saves;
+        let asked = editing.explicit_save != explicit_save::ExplicitSave::None;
         // Only SaveStatus displays autosaving; avoid invalidating cached SidePanels/Header.
         editing.save_status.update(cx, |_, cx| cx.notify());
         let worker = cx.background_executor().spawn(async move {
@@ -2746,13 +2770,21 @@ impl Reader {
             let conflict = matches!(result, Ok(Save::Conflict))
                 .then(|| copy.current().ok())
                 .flatten();
-            (result, copy.disk_stamp(), rules_revision, conflict)
+            // A Save asked for says when not even the recovery copy is safe.
+            let protected = !asked || result.is_ok() || copy.flush_draft().is_ok();
+            (
+                result,
+                copy.disk_stamp(),
+                rules_revision,
+                conflict,
+                protected,
+            )
         });
         // The autosave belongs to this pane's editor even if another pane is
         // active when it finishes (#773).
         let pane = self.pane.id();
         cx.spawn(async move |this, cx| {
-            let (result, stamp, rules_revision, conflict) = worker.await;
+            let (result, stamp, rules_revision, conflict, protected) = worker.await;
             let _ = this.update(cx, move |this, cx| {
                 this.run_for_pane_without_window(pane, cx, move |this, cx| {
                     let accepted = matches!(&result, Ok(Save::Saved))
@@ -2762,6 +2794,13 @@ impl Reader {
                                 && editing.autosaving.as_ref() == Some(&text)
                         });
                     this.autosaved_observed(input_id, saves, text, result, stamp, conflict, cx);
+                    let failed = this.pane.editing.as_ref().is_some_and(|e| {
+                        e.input.entity_id() == input_id && e.saves == saves && e.save_failed
+                    });
+                    if !protected && failed {
+                        this.link_notice = Some(DRAFT_WRITE_NOTICE.into());
+                        cx.notify();
+                    }
                     if accepted {
                         if let Some((absolute_path, saved_revision)) = rules_revision {
                             this.agents_rules_saved(&absolute_path, &saved_revision, cx);
@@ -2849,7 +2888,11 @@ impl Reader {
                 editing.save_failed = false;
                 if matches!(
                     self.link_notice.as_deref(),
-                    Some(DRAFT_WRITE_NOTICE | AUTOSAVE_START_NOTICE)
+                    Some(
+                        DRAFT_WRITE_NOTICE
+                            | AUTOSAVE_START_NOTICE
+                            | explicit_save::SLOW_SAVE_NOTICE
+                    )
                 ) {
                     self.link_notice = None;
                 }
@@ -2892,6 +2935,7 @@ impl Reader {
         } else if let Some(editing) = &self.pane.editing {
             editing.save_status.update(cx, |_, cx| cx.notify());
         }
+        self.finish_explicit_save(matches!(result, Ok(Save::Conflict)), cx);
     }
 
     /// Run the refresh that came while an autosave was writing, after the
@@ -4541,6 +4585,7 @@ impl Reader {
                 .update(cx, |input, cx| input.set_disabled(false, cx));
         }
         self.resume_live_preview(cx);
+        self.resume_saving(cx);
     }
 
     pub(super) fn apply_link_move(

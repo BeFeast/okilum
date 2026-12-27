@@ -474,6 +474,11 @@ impl EditorMut<'_, '_> {
         self.reader.save_source(self.cx)
     }
 
+    /// Ctrl+S / ⌘S.
+    pub fn request_source_save(&mut self) {
+        self.reader.request_source_save(self.cx);
+    }
+
     pub fn save_source_in_background(&mut self, window: &mut Window) {
         self.reader.save_source_in_background(window, self.cx);
     }
