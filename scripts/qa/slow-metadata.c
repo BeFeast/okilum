@@ -52,6 +52,9 @@ int fsync(int fd) {
                 delay_once(getenv("OKILUM_VERIFY_SLOW_PDF_OUTPUT_MARKER"), 8);
         }
     }
+    const char *every = getenv("OKILUM_VERIFY_SLOW_FSYNC_MS");
+    if (every)
+        usleep(atoi(every) * 1000);
     return real_fsync(fd);
 }
 

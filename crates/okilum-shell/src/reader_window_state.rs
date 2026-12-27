@@ -227,7 +227,7 @@ impl Reader {
             displayed_deleted_notice: None,
             deleted_notice_generation: 0,
             deleted_note_asking: false,
-            displayed_notice: None,
+            displayed_notice: [None, None],
             displayed_choices: Vec::new(),
             displayed_recovery: None,
             recovery_toast: None,
@@ -490,7 +490,7 @@ impl Reader {
                 this.watcher = Some(watcher);
                 this.update_network_poll_availability(poll_unavailable, cx);
                 if let Some(error) = error {
-                    let message = format!("Automatic folder updates unavailable: {error}");
+                    let message = format!("{}{error}", reader_toast::WATCHER_NOTICE);
                     if this.link_notice.as_deref() != Some(message.as_str()) {
                         this.link_notice = Some(message.into());
                         cx.notify();
