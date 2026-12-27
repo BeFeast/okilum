@@ -1,0 +1,794 @@
+diff --git a/crates/base/src/text/inline.rs b/crates/base/src/text/inline.rs
+index 737a0351..c70f21a8 100644
+--- a/crates/base/src/text/inline.rs
++++ b/crates/base/src/text/inline.rs
+@@ -747,6 +747,8 @@ pub(super) struct Inline {
+     search_offset: usize,
+     search_scroll: Option<gpui::Entity<gpui::ScrollHandle>>,
+     text: SharedString,
++    /// What is drawn for `text`, of the same length in bytes, when it differs.
++    drawn: Option<SharedString>,
+     links: Rc<Vec<(Range<usize>, LinkMark)>>,
+     tags: Vec<Range<usize>>,
+     highlights: Vec<(Range<usize>, InlineHighlight)>,
+@@ -1227,7 +1229,7 @@ impl Inline {
+             RetainedLayout {
+                 state: Arc::downgrade(&self.state),
+                 styled_text: mem::replace(&mut self.styled_text, StyledText::new("")),
+-                text: self.text.clone(),
++                text: self.drawn.as_ref().unwrap_or(&self.text).clone(),
+                 runs,
+                 text_style,
+                 scale_factor,
+@@ -1273,6 +1275,7 @@ impl Inline {
+             highlights,
+             code_block: false,
+             text: text.clone(),
++            drawn: None,
+             styled_text: StyledText::new(text),
+             text_style: None,
+             paint_origin: None,
+@@ -1360,6 +1363,13 @@ impl Inline {
+         self
+     }
+ 
++    /// Draws `drawn` in place of the text, of the same length in bytes.
++    pub(super) fn drawn_as(mut self, drawn: Option<SharedString>) -> Self {
++        debug_assert!(drawn.as_ref().is_none_or(|drawn| drawn.len() == self.text.len()));
++        self.drawn = drawn;
++        self
++    }
++
+     /// Selecting past the end of the text takes the newline after it.
+     pub(super) fn newline_after(mut self, newline: bool) -> Self {
+         self.newline_after = newline;
+@@ -1843,8 +1853,9 @@ impl Element for Inline {
+             }
+         };
+ 
++        let drawn = self.drawn.as_ref().unwrap_or(&self.text).clone();
+         if !HAND_OVER_SHAPED_TEXT {
+-            self.styled_text = StyledText::new(self.text.clone()).with_runs(runs);
++            self.styled_text = StyledText::new(drawn).with_runs(runs);
+             let (layout_id, _) =
+                 self.styled_text
+                     .request_layout(global_element_id, inspector_id, window, cx);
+@@ -1855,14 +1866,14 @@ impl Element for Inline {
+         // runs on every layout, so they are handed over again either way.
+         let scale_factor = window.scale_factor();
+         let retained = take_retained_layout(&self.state).filter(|retained| {
+-            retained.text == self.text
++            retained.text == drawn
+                 && retained.runs == runs
+                 && retained.text_style == text_style
+                 && retained.scale_factor == scale_factor
+         });
+         self.styled_text = match retained {
+             Some(retained) => retained.styled_text.with_runs(runs.clone()),
+-            None => StyledText::new(self.text.clone()).with_runs(runs.clone()),
++            None => StyledText::new(drawn).with_runs(runs.clone()),
+         };
+         self.retained_key = Some((runs, text_style, scale_factor));
+         let (layout_id, _) =
+diff --git a/crates/base/src/text/inline_flow.rs b/crates/base/src/text/inline_flow.rs
+index 7289c2a2..6e20e874 100644
+--- a/crates/base/src/text/inline_flow.rs
++++ b/crates/base/src/text/inline_flow.rs
+@@ -18,7 +18,9 @@ use gpui::{
+ 
+ use super::node::VerticalAlign;
+ use crate::font_presentation::{ligatures_cover_letters, without_ligatures};
+-use crate::input::bidi_geometry::{Geometry, has_rtl_script, paragraph_is_rtl_chars};
++use crate::input::bidi_geometry::{
++    Geometry, has_rtl_script, paragraph_is_rtl, paragraph_is_rtl_chars,
++};
+ use super::state::ParagraphRows;
+ use crate::text::text_view::{
+     LinkClickHandlerFn, LinkHoverHandlerFn, handle_link_click, linked_image,
+@@ -186,6 +188,9 @@ struct FlowLayoutKey {
+     typography: InlineFlowTypography,
+     table_wrap: bool,
+     code_block: bool,
++    /// Rows that start in Latin are read in the order of their paragraph. An
++    /// editor leaf keeps the order the platform shapes a row in.
++    rows_as_paragraph: bool,
+ }
+ 
+ impl FlowLayoutKey {
+@@ -200,6 +205,7 @@ impl FlowLayoutKey {
+             && self.typography == other.typography
+             && self.table_wrap == other.table_wrap
+             && self.code_block == other.code_block
++            && self.rows_as_paragraph == other.rows_as_paragraph
+     }
+ }
+ 
+@@ -693,6 +699,7 @@ impl Element for InlineFlow {
+             typography: typography.clone(),
+             table_wrap: self.table_wrap,
+             code_block: self.code_block,
++            rows_as_paragraph: self.editor_key.is_none(),
+         });
+         let layout_state = InlineFlowLayoutState {
+             typography: typography.clone(),
+@@ -738,6 +745,7 @@ impl Element for InlineFlow {
+                                 &typography.text_style,
+                                 wrap_width,
+                                 key.table_wrap,
++                                key.rows_as_paragraph,
+                                 window,
+                             )
+                         },
+@@ -894,6 +902,7 @@ impl Element for InlineFlow {
+         // A triple click anywhere in the flow selects the whole paragraph,
+         // every row of it, as it does in a paragraph of plain text.
+         let paragraph_rows = paragraph_rows(&layout, bounds);
++        let mirrors_brackets = layout.rtl && !self.code_block && self.editor_key.is_none();
+         let mut text_fragment_count = 0;
+         for (fragment_ix, fragment) in layout.fragments.iter().enumerate() {
+             let flow_origin = bounds.origin
+@@ -1042,7 +1051,10 @@ impl Element for InlineFlow {
+                             .as_ref()
+                             .map(|(key, _)| (*key, item_starts[*item_ix] + source_range.start)),
+                     );
++                    let is_code = || highlights.iter().any(|(_, h)| h.code_style.is_some());
++                    let drawn = mirrored_brackets(text).filter(|_| mirrors_brackets && !is_code());
+                     let mut element = element
++                        .drawn_as(drawn)
+                         .when(!whole_lines, |element| {
+                             element.selection_bounds(Bounds::new(
+                                 point(bounds.left(), bounds.top() + selection_bounds.top()),
+@@ -1397,6 +1409,7 @@ fn layout_flow(
+         text_style,
+         wrap_width,
+         false,
++        true,
+         window,
+     )
+ }
+@@ -1419,6 +1432,7 @@ fn count_line_work(units: usize) {
+     let _ = units;
+ }
+ 
++#[allow(clippy::too_many_arguments)]
+ fn layout_measured_flow(
+     items: &[MeasureItem],
+     image_sizes: &[Option<Size<Pixels>>],
+@@ -1426,6 +1440,7 @@ fn layout_measured_flow(
+     text_style: &TextStyle,
+     wrap_width: Option<Pixels>,
+     table_wrap: bool,
++    rows_as_paragraph: bool,
+     window: &mut Window,
+ ) -> InlineFlowLayout {
+     #[cfg(test)]
+@@ -1433,7 +1448,8 @@ fn layout_measured_flow(
+     let rem_size = window.rem_size();
+     let line_height = plain_line_height(text_style, rem_size, window);
+     let font_size = text_style.font_size.to_pixels(rem_size);
+-    let flow = FlowItems::new(items, font_size, rem_size);
++    let mut flow = FlowItems::new(items, font_size, rem_size);
++    flow.rows_as_paragraph = rows_as_paragraph;
+     if flow.len() == 0 {
+         return InlineFlowLayout::default();
+     }
+@@ -1523,12 +1539,27 @@ fn layout_measured_flow(
+                     let ranges = flow.text_ranges(item_ix);
+                     let local_start = line_range.start.max(item_start) - item_start;
+                     let local_end = line_range.end.min(item_end) - item_start;
+-                    for (segment, scale) in ranges.sizes().overlapping(local_start..local_end) {
++                    let sizes = ranges.sizes().overlapping(local_start..local_end);
++                    let pieces = sizes.iter().flat_map(|(segment, scale)| {
+                         let start = local_start.max(segment.start);
+                         let end = local_end.min(segment.end);
+-                        if start >= end {
+-                            continue;
+-                        }
++                        // A code span is one box, whatever it holds.
++                        let is_code = || {
++                            let highlights = ranges.highlights.overlapping(start..end);
++                            highlights.iter().any(|(_, h)| h.code_style.is_some())
++                        };
++                        let pieces = if start >= end {
++                            Vec::new()
++                        } else if rows_as_paragraph && !is_code() {
++                            row_pieces(&text[start..end], rtl)
++                        } else {
++                            vec![0..end - start]
++                        };
++                        pieces
++                            .into_iter()
++                            .map(move |piece| (start + piece.start, start + piece.end, scale))
++                    });
++                    for (start, end, scale) in pieces {
+                         let subtext = SharedString::from(text[start..end].to_string());
+                         let mut highlights = slice_ranges(
+                             ranges.highlights.overlapping(start..end),
+@@ -1928,6 +1959,7 @@ fn push_bidi_code_line(
+         &text_style,
+         layout.wrap_width,
+         false,
++        false,
+         window,
+     );
+     let top = layout.size.height;
+@@ -1978,6 +2010,83 @@ fn push_bidi_code_line(
+     directions.unwrap_or_default()
+ }
+ 
++/// `text`, a stretch of a row, in pieces to place one after another from the
++/// side its paragraph, `rtl` or not, is read from.
++///
++/// The platform reads a row by the first letter in it, so one that starts in
++/// Latin would run from the left also in a right-to-left paragraph. Each piece
++/// is read the same way alone as in such a paragraph (Unicode bidi rule L2).
++fn row_pieces(text: &str, rtl: bool) -> Vec<Range<usize>> {
++    use unicode_bidi::BidiClass::{AL, R};
++    let first = text.chars().next().map(unicode_bidi::bidi_class);
++    if matches!(first, Some(R | AL)) {
++        return vec![0..text.len()];
++    }
++    if !rtl {
++        let number = leading_number(text);
++        let pieces = [0..number, number..text.len()];
++        return pieces.into_iter().filter(|piece| !piece.is_empty()).collect();
++    }
++    let right_to_left = unicode_bidi::Level::rtl();
++    let levels = unicode_bidi::BidiInfo::new(text, Some(right_to_left)).levels;
++    let mut pieces = Vec::new();
++    let mut start = 0;
++    while start < text.len() {
++        let rest = &text[start..];
++        let level = levels[start];
++        let end = if !level.is_rtl() {
++            start + levels[start..].iter().take_while(|next| **next == level).count()
++        } else if paragraph_is_rtl(rest) {
++            text.len()
++        } else {
++            // Signs without a letter to turn them: each one is a piece.
++            let sign = rest.graphemes(true).next().unwrap_or(rest);
++            let same = rest.graphemes(true).take_while(|next| *next == sign).count();
++            start + same * sign.len()
++        };
++        pieces.push(start..end);
++        start = end;
++    }
++    pieces
++}
++
++/// The length of the number that text read from the right starts with. The
++/// shaper on Linux leaves out the glyphs of such a number, so it is shaped on
++/// its own.
++pub(super) fn leading_number(text: &str) -> usize {
++    use unicode_bidi::BidiClass::{AL, R};
++    let first = text.chars().next().map(unicode_bidi::bidi_class);
++    if matches!(first, Some(R | AL)) || !paragraph_is_rtl(text) {
++        return 0;
++    }
++    let levels = unicode_bidi::BidiInfo::new(text, None).levels;
++    levels.iter().take_while(|level| !level.is_rtl()).count()
++}
++
++/// Brackets as they are drawn in right-to-left text, when `text` is a piece of
++/// nothing else. Both of a pair have the same length in bytes.
++fn mirrored_brackets(text: &str) -> Option<SharedString> {
++    const PAIRS: [(char, char); 6] = [
++        ('(', ')'),
++        ('[', ']'),
++        ('{', '}'),
++        ('<', '>'),
++        ('\u{ab}', '\u{bb}'),
++        ('\u{2039}', '\u{203a}'),
++    ];
++    let mirrored = text
++        .chars()
++        .map(|c| {
++            PAIRS.iter().find_map(|(open, close)| match c {
++                c if c == *open => Some(*close),
++                c if c == *close => Some(*open),
++                _ => None,
++            })
++        })
++        .collect::<Option<String>>()?;
++    (!mirrored.is_empty()).then(|| mirrored.into())
++}
++
+ /// The width of the text from byte `from` on, when it is drawn left of all
+ /// other text of `line`, as the end of right-to-left text is; else zero.
+ fn width_left_of(line: &ShapedLine, from: usize) -> Pixels {
+@@ -2066,6 +2175,8 @@ struct FlowItems<'a> {
+     starts: Vec<usize>,
+     /// Each text item's ranges, `None` for an object or an image.
+     text_ranges: Vec<Option<TextRanges<'a>>>,
++    /// See [`FlowLayoutKey::rows_as_paragraph`].
++    rows_as_paragraph: bool,
+ }
+ 
+ impl<'a> FlowItems<'a> {
+@@ -2093,6 +2204,7 @@ impl<'a> FlowItems<'a> {
+             items,
+             starts,
+             text_ranges,
++            rows_as_paragraph: false,
+         }
+     }
+ 
+@@ -2718,9 +2830,23 @@ fn shaped_spans(
+                 let ranges = flow.text_ranges(ix);
+                 let local_start = hard_line.start.max(item_start) - item_start;
+                 let local_end = hard_line.end.min(item_end) - item_start;
+-                for (segment, scale) in ranges.sizes().overlapping(local_start..local_end) {
++                let sizes = ranges.sizes().overlapping(local_start..local_end);
++                let pieces = sizes.iter().flat_map(|(segment, scale)| {
+                     let start = local_start.max(segment.start);
+-                    let end = local_end.min(segment.end);
++                    let end = local_end.min(segment.end).max(start);
++                    // As the row is drawn, see `row_pieces`.
++                    let is_code = || {
++                        let highlights = ranges.highlights.overlapping(start..end);
++                        highlights.iter().any(|(_, h)| h.code_style.is_some())
++                    };
++                    let number = if flow.rows_as_paragraph && !is_code() {
++                        leading_number(&text[start..end])
++                    } else {
++                        0
++                    };
++                    [(start, start + number, scale), (start + number, end, scale)]
++                });
++                for (start, end, scale) in pieces {
+                     if start >= end {
+                         continue;
+                     }
+diff --git a/crates/base/src/text/mod.rs b/crates/base/src/text/mod.rs
+index 689315be..60669ef6 100644
+--- a/crates/base/src/text/mod.rs
++++ b/crates/base/src/text/mod.rs
+@@ -16,6 +16,8 @@ mod inline_virtual_tests;
+ #[cfg(all(test, target_os = "linux"))]
+ mod rtl_code_rows_tests;
+ #[cfg(all(test, target_os = "linux"))]
++mod rtl_paragraph_rows_tests;
++#[cfg(all(test, target_os = "linux"))]
+ mod rtl_underline_tests;
+ #[cfg(all(test, target_os = "linux"))]
+ mod split_word_tests;
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index 35a27a24..d7a7c80c 100644
+--- a/crates/base/src/text/node.rs
++++ b/crates/base/src/text/node.rs
+@@ -5023,9 +5023,21 @@ fn measure_table_text_column_widths(
+                     })
+                     .collect::<Vec<_>>();
+                 let mut line_w = gpui::Pixels::ZERO;
+-                for (range, scale) in
+-                    text_size_ranges(line.len(), &line_highlights, font_size, window.rem_size())
+-                {
++                let sizes =
++                    text_size_ranges(line.len(), &line_highlights, font_size, window.rem_size());
++                // As the flow of the cell shapes it.
++                let pieces = sizes.into_iter().flat_map(|(range, scale)| {
++                    let is_code = line_highlights.iter().any(|(at, highlight)| {
++                        highlight.code_style.is_some() && at.start < range.end && range.start < at.end
++                    });
++                    let number = match is_code {
++                        true => 0,
++                        false => super::inline_flow::leading_number(&line[range.clone()]),
++                    };
++                    let middle = range.start + number;
++                    [(range.start..middle, scale), (middle..range.end, scale)]
++                });
++                for (range, scale) in pieces.filter(|(range, _)| !range.is_empty()) {
+                     let highlights = slice_ranges(
+                         &line_highlights,
+                         range.start,
+diff --git a/crates/base/src/text/rtl_paragraph_rows_tests.rs b/crates/base/src/text/rtl_paragraph_rows_tests.rs
+new file mode 100644
+index 00000000..692a3a77
+--- /dev/null
++++ b/crates/base/src/text/rtl_paragraph_rows_tests.rs
+@@ -0,0 +1,260 @@
++//! A row of a right-to-left paragraph is read from the right also when it
++//! starts in Latin. Shaped with the platform's fonts: the test shaper has no
++//! visual order.
++use gpui::{Pixels, point, px};
++use std::ops::Range;
++
++use super::split_word_tests::{HARBOR, Page, Place, with_page, word};
++
++/// The side a character is read from first (`true`), or its other one.
++fn side(page: &mut Page, (block, byte): Place, rtl: bool, first: bool) -> gpui::Point<Pixels> {
++    let letters = page.letters();
++    let letter = letters
++        .iter()
++        .find(|letter| letter.block == block && letter.at.contains(&byte))
++        .expect("the letter is drawn");
++    let x = if rtl == first { letter.cell.right() - px(1.) } else { letter.cell.left() + px(1.) };
++    point(x, letter.cell.center().y)
++}
++
++/// The rows of block 1, from the top.
++fn rows(page: &mut Page) -> Vec<Range<usize>> {
++    let mut rows: Vec<(Pixels, Range<usize>)> = Vec::new();
++    for letter in page.letters().into_iter().filter(|letter| letter.block == 1) {
++        let middle = letter.cell.center().y;
++        match rows.last_mut() {
++            Some((y, row)) if (*y - middle).abs() < px(8.) => {
++                *row = row.start.min(letter.at.start)..row.end.max(letter.at.end);
++            }
++            _ => rows.push((middle, letter.at)),
++        }
++    }
++    rows.into_iter().map(|(_, row)| row).collect()
++}
++
++/// Shows a paragraph with a row that starts with `markdown`, shown as `start`,
++/// and goes on in Hebrew; `middle` puts one more row after it. `check` gets the
++/// bytes of that row.
++fn with_row(markdown: &str, start: &str, middle: bool, check: impl Fn(&mut Page, Range<usize>)) {
++    let tail = if middle { format!(" {} {HARBOR}", word(40)) } else { String::new() };
++    // A word that leaves no room beside it for the start of the next row.
++    let mut tried = Vec::new();
++    for len in 36..70 {
++        let before = format!("{HARBOR} {}", word(len));
++        let text = format!("{before} {start} {HARBOR}{tail}");
++        let note = format!("{HARBOR}\n\n{before} {markdown} {HARBOR}{tail}\n\n{HARBOR}\n");
++        let mut found = false;
++        with_page(&note, &[HARBOR, &text, HARBOR], |page| {
++            let rows = rows(page);
++            let at = before.len() + 1;
++            let Some(ix) = rows.iter().position(|row| row.start == at) else {
++                tried.push((len, at, rows));
++                return;
++            };
++            found = true;
++            assert_eq!(ix + 1 < rows.len(), middle, "rows of {text:?}: {rows:?}");
++            check(page, rows[ix].clone());
++        });
++        if found {
++            return;
++        }
++    }
++    panic!("no row starts with {start:?}: {tried:?}");
++}
++
++/// What a row can start with, and how it is shown.
++const STARTS: [(&str, &str); 11] = [
++    ("harbor", "harbor"),
++    ("harbor light", "harbor light"),
++    ("2026", "2026"),
++    ("2026 harbor", "2026 harbor"),
++    ("[harbor](https://example.com)", "harbor"),
++    ("[harbor light](https://example.com),", "harbor light,"),
++    ("`harbor`", "harbor"),
++    ("`harbor` light", "harbor light"),
++    ("(harbor)", "(harbor)"),
++    ("\\[harbor light\\].", "[harbor light]."),
++    ("**har**bor...", "harbor..."),
++];
++
++#[test]
++fn a_row_that_starts_in_latin_is_read_from_the_right() {
++    for (markdown, start) in STARTS {
++        for middle in [false, true] {
++            with_row(markdown, start, middle, |page, row| {
++                let letters = page.letters();
++                let cells = |range: Range<usize>| {
++                    let inside = move |at: usize| range.contains(&at);
++                    letters
++                        .iter()
++                        .filter(move |letter| letter.block == 1 && inside(letter.at.start))
++                };
++                let left = |range| cells(range).map(|l| l.cell.left()).reduce(Pixels::min).unwrap();
++                let right = |range| cells(range).map(|l| l.cell.right()).reduce(Pixels::max).unwrap();
++                let end = row.start + start.len();
++                let hebrew = end + 1..row.end;
++                assert!(right(hebrew.clone()) <= left(row.start..end), "{markdown:?}: the Hebrew is left of it");
++                // The row starts at the right edge of the column and ends inside it.
++                let edge = right(row.clone());
++                // Inline code has room around it.
++                let room = if markdown.starts_with('`') { px(4.) } else { px(0.) };
++                assert!((edge + room - px(420.)).abs() < px(1.5), "{markdown:?}: {edge:?}");
++                assert!(left(hebrew) >= px(-1.), "{markdown:?}");
++                // Signs around the Latin are on the side they are read on.
++                let first = start.find(char::is_alphanumeric).unwrap();
++                let last = start.rfind(char::is_alphanumeric).unwrap() + 1;
++                let latin = row.start + first..row.start + last;
++                if first > 0 {
++                    assert!(left(row.start..latin.start) >= right(latin.clone()) - px(0.1), "{markdown:?}");
++                }
++                if last < start.len() {
++                    assert!(right(latin.end..end) <= left(latin) + px(0.1), "{markdown:?}");
++                }
++            });
++        }
++    }
++}
++
++#[test]
++fn a_drag_along_a_row_that_starts_in_latin_takes_the_text_between_its_ends() {
++    for (markdown, start) in STARTS {
++        for middle in [false, true] {
++            with_row(markdown, start, middle, |page, row| {
++                let hebrew = row.start + start.len() + 1;
++                let next = hebrew + HARBOR.find(' ').unwrap() + 1;
++                let next_end = next + HARBOR[HARBOR.find(' ').unwrap() + 1..].find(' ').unwrap();
++                let near = HARBOR.find(' ').unwrap() + 1;
++                let near_end = near + HARBOR[near..].find(' ').unwrap();
++                // Beside the row, on the side it starts.
++                let top = side(page, (1, hebrew), true, true);
++                let from = point(px(421.), top.y);
++                let mut drags = vec![
++                    (from, side(page, (1, next_end - 1), true, false), (1, row.start), (1, next_end)),
++                    (from, side(page, (1, hebrew), true, true), (1, row.start), (1, hebrew)),
++                ];
++                for (block, start, end) in [(0, (0, near), (1, next_end)), (2, (1, next), (2, near_end))] {
++                    let (a, b) = if block == 0 {
++                        (side(page, start, true, true), side(page, (1, next_end - 1), true, false))
++                    } else {
++                        (side(page, start, true, true), side(page, (2, near_end - 1), true, false))
++                    };
++                    drags.push((a, b, start, end));
++                }
++                // From the row above it to its first word.
++                let above = row.start - 3;
++                drags.push((
++                    side(page, (1, above), true, true),
++                    side(page, (1, next_end - 1), true, false),
++                    (1, above),
++                    (1, next_end),
++                ));
++                for (a, b, start, end) in drags {
++                    let case = format!("{markdown:?}, middle {middle}, {start:?} to {end:?}");
++                    page.gesture(1, a, Some(b), start, end, &case);
++                    page.gesture(1, b, Some(a), start, end, &format!("{case}, back"));
++                }
++            });
++        }
++    }
++}
++
++/// A double click on a word of the row and a drag on, or a drag to that word.
++/// Two Latin words together are drawn from the left also here, so what is drawn
++/// from the first of them back to the row above takes in the second one.
++#[test]
++fn a_drag_by_words_along_a_row_that_starts_in_latin_takes_whole_words() {
++    for (markdown, start) in STARTS {
++        with_row(markdown, start, true, |page, row| {
++            let hebrew = row.start + start.len() + 1;
++            let near = HARBOR.find(' ').unwrap() + 1;
++            let near_end = near + HARBOR[near..].find(' ').unwrap();
++            let text = page.find(1, HARBOR);
++            let first = row.start + start.find(char::is_alphanumeric).unwrap();
++            let first_end = first
++                + start[first - row.start..]
++                    .find(|c: char| !c.is_alphanumeric())
++                    .unwrap_or(start.len() - (first - row.start));
++            let latin_end = match start.find(" light") {
++                Some(at) if !markdown.contains('`') => row.start + at + " light".len(),
++                _ => first_end,
++            };
++            let mut middle = |place: Place| {
++                let a = side(page, place, true, true);
++                let b = side(page, place, true, false);
++                point((a.x + b.x) / 2., a.y)
++            };
++            let word = middle((1, first + 1));
++            let others = [
++                ((1, hebrew + near), (1, hebrew + near_end)),
++                ((2, near), (2, near_end)),
++                ((1, text.start + near), (1, text.start + near_end)),
++                ((0, near), (0, near_end)),
++            ]
++            .map(|(start, end)| (middle(start), start, end));
++            page.gesture(2, word, None, (1, first), (1, first_end), markdown);
++            for (at, other, other_end) in others {
++                let start = other.min((1, first));
++                let end = other_end.max((1, latin_end));
++                let case = format!("{markdown:?} and {other:?}");
++                page.gesture(2, word, Some(at), start, end, &case);
++                page.gesture(2, at, Some(word), start, end, &format!("{case}, back"));
++            }
++        });
++    }
++}
++
++/// Control: a Latin word later in the row, and rows of a Latin paragraph.
++#[test]
++fn other_rows_are_one_piece_as_before() {
++    let hebrew = format!("{HARBOR} light 2026 (one) {HARBOR}");
++    let latin = "The harbor (light) of 2026 by the bay. ".repeat(4);
++    let note = format!("{HARBOR}\n\n{hebrew}\n\n{latin}\n");
++    with_page(&note, &[HARBOR, &hebrew, latin.trim_end()], |page| {
++        let runs = page.runs();
++        let count = |text: &str| runs.iter().filter(|run| text.contains(run.as_str())).count();
++        assert_eq!(count(latin.trim_end()), 1, "{runs:?}");
++        // The paragraph above it is one more piece of the same words.
++        assert_eq!(count(&hebrew), 2, "{runs:?}");
++    });
++}
++
++/// The number was left out of the row: no glyphs, no width, nothing to select.
++#[test]
++fn a_number_that_starts_a_row_before_hebrew_is_drawn() {
++    let long = format!("2026 {}", [HARBOR; 8].join(" "));
++    let hard = format!("{HARBOR}\n2026 {HARBOR}");
++    let latin = format!("The harbor\n2026 {HARBOR}");
++    for text in [&long, &hard, &latin] {
++        let note = format!("{}\n", text.replace('\n', "\\\n"));
++        with_page(&note, &[text], |page| {
++            let letters = page.letters();
++            for at in 0..text.len() {
++                let newline = text.as_bytes()[at] == b'\n';
++                let letter = letters.iter().find(|letter| letter.at.contains(&at));
++                assert!(newline || letter.is_some(), "{text:?}: byte {at} is not drawn");
++            }
++            for letter in &letters {
++                let drawn = &text[letter.at.clone()];
++                let (left, right) = (letter.cell.left(), letter.cell.right());
++                // The space a row wraps at hangs out of it.
++                assert!(drawn == " " || left >= px(-1.) && right <= px(421.), "{text:?}: {drawn:?}");
++            }
++            let number = text.find("2026").unwrap();
++            let middle = side(page, (0, number + 1), false, true);
++            page.gesture(2, middle, None, (0, number), (0, number + 4), text);
++        });
++    }
++}
++
++/// A column is as wide as the number and the text after it.
++#[test]
++fn a_number_before_hebrew_fits_in_its_table_column() {
++    let cell = format!("2026 {HARBOR}");
++    let note = format!("| one | two |\n|---|---|\n| {cell} | x |\n");
++    with_page(&note, &["one", "two", &cell, "x"], |page| {
++        let letters = page.letters();
++        let cells: Vec<_> = letters.iter().filter(|letter| letter.block == 2).collect();
++        assert!(cells.iter().any(|letter| letter.at.start == 0), "the number is drawn");
++        assert!(cells.iter().all(|letter| letter.cell.top() == cells[0].cell.top()));
++    });
++}
+diff --git a/crates/base/src/text/split_word_tests.rs b/crates/base/src/text/split_word_tests.rs
+index 43991274..16318524 100644
+--- a/crates/base/src/text/split_word_tests.rs
++++ b/crates/base/src/text/split_word_tests.rs
+@@ -12,11 +12,11 @@ use super::{TextView, TextViewState, TextViewStyle};
+ use crate::input::bidi_geometry::Geometry;
+ 
+ /// "a small harbor on the coast" in Hebrew.
+-const HARBOR: &str =
++pub(super) const HARBOR: &str =
+     "\u{5e0}\u{5de}\u{5dc} \u{5e7}\u{5d8}\u{5df} \u{5e2}\u{5dc} \u{5d4}\u{5d7}\u{5d5}\u{5e3}";
+ 
+ /// One Hebrew word of `len` letters.
+-fn word(len: usize) -> String {
++pub(super) fn word(len: usize) -> String {
+     (0..len)
+         .map(|ix| char::from_u32(0x5d0 + (ix * 7 % 22) as u32).unwrap())
+         .collect()
+@@ -45,16 +45,16 @@ impl Render for Root {
+ }
+ 
+ /// A byte of a block's shown text.
+-type Place = (usize, usize);
++pub(super) type Place = (usize, usize);
+ 
+-struct Letter {
+-    block: usize,
+-    at: Range<usize>,
+-    cell: Bounds<Pixels>,
++pub(super) struct Letter {
++    pub(super) block: usize,
++    pub(super) at: Range<usize>,
++    pub(super) cell: Bounds<Pixels>,
+     piece: usize,
+ }
+ 
+-struct Page<'a> {
++pub(super) struct Page<'a> {
+     state: Entity<TextViewState>,
+     cx: &'a mut VisualTestContext,
+     shown: Vec<String>,
+@@ -66,8 +66,16 @@ impl Page<'_> {
+         self.cx.update(|window, cx| window.draw(cx).clear(cx));
+     }
+ 
++    /// The text of every painted piece.
++    pub(super) fn runs(&self) -> Vec<String> {
++        let runs = self
++            .state
++            .read_with(self.cx, |state, _| state.selection_adapter.painted_runs());
++        runs.iter().map(|run| run.text().to_string()).collect()
++    }
++
+     /// Every character of the note where its piece painted it.
+-    fn letters(&mut self) -> Vec<Letter> {
++    pub(super) fn letters(&mut self) -> Vec<Letter> {
+         let runs = self
+             .state
+             .read_with(self.cx, |state, _| state.selection_adapter.painted_runs());
+@@ -112,7 +120,7 @@ impl Page<'_> {
+         letter.expect("the letter is drawn").cell.center()
+     }
+ 
+-    fn find(&self, block: usize, text: &str) -> Range<usize> {
++    pub(super) fn find(&self, block: usize, text: &str) -> Range<usize> {
+         let start = self.shown[block].find(text).expect("the text is shown");
+         start..start + text.len()
+     }
+@@ -187,8 +195,21 @@ impl Page<'_> {
+     /// `start` to `end` is selected, copied and highlighted, and nothing else.
+     fn check(&mut self, from: Place, to: Option<Place>, start: Place, end: Place) {
+         let (a, b) = (self.middle(from), to.map(|to| self.middle(to)));
++        self.gesture(2, a, b, start, end, &format!("{from:?} to {to:?}"));
++    }
++
++    /// Click `clicks` times at `a`, drag to `b`, and check as `check` does.
++    pub(super) fn gesture(
++        &mut self,
++        clicks: usize,
++        a: Point<Pixels>,
++        b: Option<Point<Pixels>>,
++        start: Place,
++        end: Place,
++        case: &str,
++    ) {
+         let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+-        for click_count in 1..=2 {
++        for click_count in 1..=clicks {
+             self.cx.simulate_event(MouseDownEvent {
+                 button,
+                 position: a,
+@@ -197,7 +218,7 @@ impl Page<'_> {
+                 first_mouse: false,
+             });
+             self.draw();
+-            if click_count == 2
++            if click_count == clicks
+                 && let Some(b) = b
+             {
+                 for part in [0.5, 1.] {
+@@ -207,7 +228,7 @@ impl Page<'_> {
+             }
+             self.cx.simulate_event(MouseUpEvent {
+                 button,
+-                position: b.filter(|_| click_count == 2).unwrap_or(a),
++                position: b.filter(|_| click_count == clicks).unwrap_or(a),
+                 modifiers,
+                 click_count,
+             });
+@@ -222,7 +243,6 @@ impl Page<'_> {
+             .map(|block| &self.shown[block][range(block)])
+             .collect();
+         let wanted = wanted.join("\n");
+-        let case = format!("{from:?} to {to:?}");
+         let copied = self
+             .cx
+             .update(crate::TextSelection::selected_text);
+@@ -259,7 +279,7 @@ impl Page<'_> {
+ }
+ 
+ /// `note` shown as the blocks `shown`.
+-fn with_page(note: &str, shown: &[&str], check: impl FnOnce(&mut Page)) {
++pub(super) fn with_page(note: &str, shown: &[&str], check: impl FnOnce(&mut Page)) {
+     with_height(note, shown, None, check);
+ }
+ 
+@@ -381,9 +401,6 @@ fn a_word_with_inline_code_in_it_is_selected_whole() {
+     check_paragraph("The old", "har`bor`side", "harborside", "by the bay", 3);
+ }
+ 
+-/// Not a drag along or back over a row that starts in Latin and goes on in
+-/// Hebrew: it is laid out from the left, in a paragraph read from the right.
+-/// That is so for a word in one piece as well.
+ #[test]
+ fn a_latin_word_on_two_rows_of_a_hebrew_paragraph_is_selected_whole() {
+     let word = "lighthouse".repeat(6);
+@@ -392,7 +409,7 @@ fn a_latin_word_on_two_rows_of_a_hebrew_paragraph_is_selected_whole() {
+     let below = ((2, near), (2, near + HARBOR[near..].find(' ').unwrap()));
+     let note = format!("{HARBOR}\n\n{text}\n\n{HARBOR}\n");
+     with_page(&note, &[HARBOR, &text, HARBOR], |page| {
+-        check_word(page, 1, &word, 2, &[below]);
++        check_word(page, 1, &word, 2, &around(&text, HARBOR)[..4]);
+     });
+     // A word that ends its paragraph, also from the paragraph before it.
+     let text = format!("{HARBOR} {word}");

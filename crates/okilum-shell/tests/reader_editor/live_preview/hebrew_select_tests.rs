@@ -108,9 +108,16 @@ impl Page<'_> {
                 .collect()
             };
             let system = window.text_system();
+            // The platform reads a line by its first letter. An invisible mark
+            // makes that the direction of the paragraph on every row.
+            let mark = if base.is_rtl() { "\u{200f}" } else { "" };
             let shape = |range: Range<usize>| {
-                let line = text[range.clone()].to_owned();
-                system.shape_line(line.into(), size, &runs(range), None)
+                let line = format!("{mark}{}", &text[range.clone()]);
+                let mut runs = runs(range);
+                if let Some(first) = runs.first_mut() {
+                    first.len += mark.len();
+                }
+                system.shape_line(line.into(), size, &runs, None)
             };
             let mut rows = Vec::new();
             let mut start = 0;
@@ -156,7 +163,8 @@ impl Page<'_> {
                     .runs
                     .iter()
                     .flat_map(|run| &run.glyphs)
-                    .map(|glyph| (glyph.position.x, glyph.index))
+                    .filter(|glyph| glyph.index >= mark.len())
+                    .map(|glyph| (glyph.position.x, glyph.index - mark.len()))
                     .collect();
                 glyphs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
                 for (ix, (x, at)) in glyphs.iter().enumerate() {
@@ -643,6 +651,59 @@ fn drags_select_in_mixed_paragraphs() {
     });
 }
 
+/// #4429: a row of a Hebrew paragraph that starts in Latin is read from the
+/// right as the rows around it, and a drag along it takes what it covers.
+#[test]
+fn drags_select_rows_that_start_in_latin() {
+    let starts = [
+        "harbor light",
+        "2026 harbor",
+        "(harbor)",
+        "harbor light,",
+        "harbor...",
+    ];
+    for start in starts {
+        let row = format!("{start} {HARBOR}");
+        let text = format!("{HARBOR}\n{row}\n{TOWER}");
+        let note = format!("{HARBOR}\\\n{row}\\\n{TOWER}");
+        with_page(&[note.clone(), note], &[&text, &text], |page| {
+            let hebrew = page.find(0, &row).start + start.len() + 1;
+            let next = hebrew + HARBOR.find(' ').unwrap() + 1;
+            let at = hebrew - start.len() - 1;
+            let below = page.find(0, TOWER).start + 6;
+            // The row starts at its right edge, whatever its first letter is.
+            let first = page.end_of(0, &(at..at + start.len()), false);
+            for (name, to, end) in [
+                ("the row", (0, at + row.len() - 2), at + row.len()),
+                ("two words", (0, next - 3), next - 1),
+                ("to below", (0, below - 2), below),
+            ] {
+                let to = page.side(to.0, to.1, false);
+                let name = format!("{start}: {name}");
+                page.points(&name, first, 1, to, &[(0, at..end)]);
+                page.points(&format!("{name}, back"), to, 1, first, &[(0, at..end)]);
+            }
+            page.between(&format!("{start}: from above"), (0, 7), (0, next - 1));
+            page.between(&format!("{start}: paragraphs"), (0, next), (1, next - 1));
+            let word = at + start.find("harbor").unwrap();
+            page.click_drag(
+                &format!("{start}: double click, on"),
+                (0, word + 2),
+                2,
+                (0, hebrew + 2),
+                &[(0, word..next - 1)],
+            );
+            page.click_drag(
+                &format!("{start}: double click, back"),
+                (0, hebrew + 2),
+                2,
+                (0, word + 2),
+                &[(0, word..next - 1)],
+            );
+        });
+    }
+}
+
 #[test]
 fn drags_select_links_in_mixed_paragraphs() {
     for (name, before, middle, after) in [
@@ -952,8 +1013,13 @@ fn drags_keep_a_latin_word_of_code_a_link_or_a_number_in_hebrew() {
                 let name = format!("{block}, {:?} ", word(text, ix));
                 let above = page.middle(block - 1, near[1].start);
                 let below = page.middle(block + 1, near[0].start);
-                let up = [(block - 1, near[1].clone()), (block, 0..piece.end)];
-                let down = [(block, piece.start..end), (block + 1, near[0].clone())];
+                // Two numbers are read from the right, one after the other.
+                let taken = match text {
+                    "123 456" => words_of(text, piece.start)[ix].clone(),
+                    _ => piece.clone(),
+                };
+                let up = [(block - 1, near[1].clone()), (block, 0..taken.end)];
+                let down = [(block, taken.start..end), (block + 1, near[0].clone())];
                 page.points(&(name.clone() + "up"), from, 2, above, &up);
                 page.points(&(name.clone() + "down"), from, 2, below, &down);
                 page.points(
