@@ -1,0 +1,1366 @@
+diff --git a/crates/base/src/text/inline.rs b/crates/base/src/text/inline.rs
+index 3b8b6f1b..92cdcc9c 100644
+--- a/crates/base/src/text/inline.rs
++++ b/crates/base/src/text/inline.rs
+@@ -760,6 +760,12 @@ pub(super) struct Inline {
+     /// What a triple click selects, when the text is one row of a wrapped
+     /// inline flow: the whole paragraph, as its first and last rows.
+     paragraph_rows: Option<ParagraphRows>,
++    /// Whether the text is read from the right, when that is not the direction
++    /// of `paragraph_rows`.
++    rtl: Option<bool>,
++    /// The source goes on with a newline after this text, which no other piece
++    /// of it holds.
++    newline_after: bool,
+     selection_source: Option<(Arc<Mutex<InlineState>>, Range<usize>)>,
+     /// Range highlight backgrounds, painted behind the text.
+     range_backgrounds: Vec<(Range<usize>, Hsla)>,
+@@ -1065,7 +1071,7 @@ pub(super) struct InlineSelectionProjection {
+     text: SharedString,
+     layout: PaintedSelectionLayout,
+     selection_bounds: Option<Bounds<Pixels>>,
+-    rtl: bool,
++    reading: Reading,
+ }
+ 
+ impl InlineSelectionProjection {
+@@ -1149,7 +1155,7 @@ impl InlineSelectionProjection {
+             self.selection_bounds,
+             start,
+             end,
+-            self.rtl,
++            self.reading,
+         );
+         if let Some(selection) = selection
+             && let Ok(mut source) = source.lock()
+@@ -1272,6 +1278,8 @@ impl Inline {
+             paint_origin: None,
+             selection_bounds: None,
+             paragraph_rows: None,
++            rtl: None,
++            newline_after: false,
+             selection_source: None,
+             range_backgrounds: Vec::new(),
+             reveal: None,
+@@ -1347,6 +1355,17 @@ impl Inline {
+         self
+     }
+ 
++    pub(super) fn rtl(mut self, rtl: Option<bool>) -> Self {
++        self.rtl = rtl;
++        self
++    }
++
++    /// Selecting past the end of the text takes the newline after it.
++    pub(super) fn newline_after(mut self, newline: bool) -> Self {
++        self.newline_after = newline;
++        self
++    }
++
+     pub(super) fn selection_source(
+         mut self,
+         state: Arc<Mutex<InlineState>>,
+@@ -1550,7 +1569,24 @@ impl Inline {
+     }
+ 
+     fn is_in_rtl_paragraph(&self) -> bool {
+-        self.paragraph_rows.is_some_and(|rows| rows.rtl)
++        self.rtl
++            .unwrap_or_else(|| self.paragraph_rows.is_some_and(|rows| rows.rtl))
++    }
++
++    fn reading(&self) -> Reading {
++        Reading {
++            rtl: self.is_in_rtl_paragraph(),
++            newline_after: self.newline_after,
++        }
++    }
++
++    /// The part of `selection` in the text itself, without a newline after it.
++    fn own_part(&self, selection: Selection) -> Option<Selection> {
++        if self.newline_after {
++            part_within(selection, self.text.len())
++        } else {
++            Some(selection)
++        }
+     }
+ 
+     fn layout_selections(
+@@ -1632,7 +1668,7 @@ impl Inline {
+                 self.selection_bounds,
+                 selection_start,
+                 selection_end,
+-                self.is_in_rtl_paragraph(),
++                self.reading(),
+             ),
+         )
+     }
+@@ -1936,7 +1972,7 @@ impl Element for Inline {
+             return;
+         };
+ 
+-        state.selection = selection;
++        state.selection = selection.and_then(|selection| self.own_part(selection));
+         if let Some((source, range)) = &self.selection_source
+             && let Some(selection) = selection
+             && let Ok(mut source) = source.lock()
+@@ -2184,6 +2220,18 @@ impl Element for Inline {
+                 let mask_bounds = window.content_mask().bounds;
+                 let mut text_bounds =
+                     Self::text_line_bounds(&copy_layout, text_layout.line_height(), mask_bounds);
++                // As a row followed by another in the same text, see
++                // `text_line_bounds`.
++                if self.newline_after
++                    && let Some(last) = text_bounds.last_mut()
++                {
++                    let past_end = text_layout.line_height().half();
++                    if self.is_in_rtl_paragraph() {
++                        last.origin.x -= past_end;
++                    }
++                    last.size.width += past_end;
++                    *last = last.intersect(&mask_bounds);
++                }
+                 // A one-row fragment of a taller line box (one raised by a
+                 // tall inline image) hits as text across the whole line, as
+                 // a browser line does, not only across its glyph box.
+@@ -2218,7 +2266,7 @@ impl Element for Inline {
+                     text: self.text.clone(),
+                     layout: copy_layout,
+                     selection_bounds: self.selection_bounds,
+-                    rtl: self.is_in_rtl_paragraph(),
++                    reading: self.reading(),
+                 }),
+                 cx,
+             );
+@@ -2254,7 +2302,7 @@ impl Element for Inline {
+                 let text = self.text.clone();
+                 let inline = self.state.clone();
+                 let selection_bounds = self.selection_bounds;
+-                let rtl = self.is_in_rtl_paragraph();
++                let reading = self.reading();
+                 let selection_source = self.selection_source.clone();
+                 window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                     if !phase.capture() || event.button != MouseButton::Left {
+@@ -2278,10 +2326,11 @@ impl Element for Inline {
+                         selection_bounds,
+                         anchor,
+                         cursor,
+-                        rtl,
++                        reading,
+                     );
+                     if let Ok(mut state) = inline.lock() {
+-                        state.selection = selection;
++                        state.selection =
++                            selection.and_then(|selection| part_within(selection, text.len()));
+                     }
+                     if let Some((source, range)) = &selection_source
+                         && let Some(selection) = selection
+@@ -2305,6 +2354,7 @@ impl Element for Inline {
+                 let text = self.text.clone();
+                 let text_view_state = GlobalState::global(cx).text_view_state();
+                 let line_bounds = self.selection_bounds;
++                let rtl = self.is_in_rtl_paragraph();
+                 let paragraph_rows = self
+                     .paragraph_rows
+                     .or_else(|| line_bounds.map(ParagraphRows::single));
+@@ -2352,7 +2402,6 @@ impl Element for Inline {
+                     ) else {
+                         return;
+                     };
+-                    let rtl = paragraph_rows.is_some_and(|rows| rows.rtl);
+                     let Some(carets) = range_carets(&text_layout, align, &range, line_bounds, rtl)
+                     else {
+                         return;
+@@ -2374,7 +2423,7 @@ impl Element for Inline {
+                                 kind,
+                                 selected_text,
+                                 carets,
+-                                rtl,
++                                (rtl, rtl),
+                                 cx,
+                             );
+                         });
+@@ -2959,6 +3008,21 @@ impl SelectionGeometry for PaintedSelectionLayout {
+     }
+ }
+ 
++/// How a text is read as a piece of its paragraph.
++#[derive(Clone, Copy, Default)]
++struct Reading {
++    /// It is read from the right.
++    rtl: bool,
++    /// The source goes on with a newline after it, which no other piece holds.
++    newline_after: bool,
++}
++
++/// The part of `selection` before byte `len`, if there is one.
++fn part_within(selection: Selection, len: usize) -> Option<Selection> {
++    let (start, end) = (selection.start.min(len), selection.end.min(len));
++    (start < end).then(|| Selection::new(start, end))
++}
++
+ /// Shared by paint and Copy: project the current gesture onto the same shaped
+ /// UTF-8 text, including rendered inline-code spacing.
+ fn project_selection(
+@@ -2968,7 +3032,7 @@ fn project_selection(
+     selection_bounds: Option<Bounds<Pixels>>,
+     selection_start: Point<Pixels>,
+     selection_end: Point<Pixels>,
+-    rtl: bool,
++    reading: Reading,
+ ) -> Option<Selection> {
+     text_layout
+         .with_lines(|lines| {
+@@ -2982,7 +3046,8 @@ fn project_selection(
+                     align,
+                     align_width: text_layout.align_width(),
+                     selection_bounds,
+-                    rtl,
++                    rtl: reading.rtl,
++                    newline_after: reading.newline_after,
+                 },
+                 selection_start,
+                 selection_end,
+@@ -3338,8 +3403,8 @@ mod row_selection_tests {
+                         let expected = text[range].trim_end_matches('\n');
+                         for (start, end) in [(before, after), (after, before)] {
+                             for selection in [
+-                                project_selection(text, &layout, TextAlign::Left, None, start, end, false),
+-                                project_selection(text, &painted, TextAlign::Left, None, start, end, false),
++                                project_selection(text, &layout, TextAlign::Left, None, start, end, Reading::default()),
++                                project_selection(text, &painted, TextAlign::Left, None, start, end, Reading::default()),
+                             ] {
+                                 let selection = selection.expect("the row is selected");
+                                 let selected = &text[selection.start..selection.end];
+@@ -3523,7 +3588,7 @@ mod row_selection_tests {
+                                 selection_bounds,
+                                 start,
+                                 end,
+-                                false,
++                                Reading::default(),
+                             );
+                             let actual_painted = project_selection(
+                                 text,
+@@ -3532,7 +3597,7 @@ mod row_selection_tests {
+                                 selection_bounds,
+                                 start,
+                                 end,
+-                                false,
++                                Reading::default(),
+                             );
+                             assert_eq!(
+                                 actual_layout, expected,
+diff --git a/crates/base/src/text/inline_flow.rs b/crates/base/src/text/inline_flow.rs
+index 9406f289..6747f34a 100644
+--- a/crates/base/src/text/inline_flow.rs
++++ b/crates/base/src/text/inline_flow.rs
+@@ -8,7 +8,7 @@ use unicode_segmentation::UnicodeSegmentation as _;
+ 
+ use gpui::{
+     AbsoluteLength, AnyElement, App, AppContext as _, AvailableSpace, Bounds, DefiniteLength,
+-    Element, ElementId, GlobalElementId, Hsla, ImageSource, InspectorElementId,
++    Element, ElementId, FontFeatures, GlobalElementId, Hsla, ImageSource, InspectorElementId,
+     InteractiveElement as _, IntoElement, LayoutId, LineFragment as WrapLineFragment, ObjectFit,
+     ParentElement as _, PathBuilder, Pixels, Refineable as _, RenderOnce, ShapedLine, SharedString,
+     Size, StatefulInteractiveElement as _, StyleRefinement, Styled, StyledImage as _, TextAlign,
+@@ -17,6 +17,7 @@ use gpui::{
+ };
+ 
+ use super::node::VerticalAlign;
++use crate::font_presentation::{ligatures_cover_letters, without_ligatures};
+ use crate::input::bidi_geometry::{Geometry, has_rtl_script, paragraph_is_rtl_chars};
+ use super::state::ParagraphRows;
+ use crate::text::text_view::{
+@@ -45,6 +46,8 @@ pub(super) struct InlineFlow {
+     /// and atoms are reported to the editor sink as pieces.
+     editor_key: Option<u64>,
+     table_wrap: bool,
++    /// The one item is the text of a code block (`layout_code_block`).
++    code_block: bool,
+     decorations: super::TextDecorations,
+ }
+ 
+@@ -182,6 +185,7 @@ struct FlowLayoutKey {
+     image_sizes: Vec<Option<Size<Pixels>>>,
+     typography: InlineFlowTypography,
+     table_wrap: bool,
++    code_block: bool,
+ }
+ 
+ impl FlowLayoutKey {
+@@ -195,6 +199,7 @@ impl FlowLayoutKey {
+             && self.image_sizes == other.image_sizes
+             && self.typography == other.typography
+             && self.table_wrap == other.table_wrap
++            && self.code_block == other.code_block
+     }
+ }
+ 
+@@ -216,6 +221,8 @@ struct InlineFlowLayout {
+     /// Whether the paragraph is right-to-left, its fragments placed from the
+     /// right of each line.
+     rtl: bool,
++    /// The same of the last line, which differs only in a code block.
++    last_rtl: bool,
+     /// Each line's number of fragments and the width of its text, laid out
+     /// from the left for `text_align` to move within the flow's bounds.
+     lines: Vec<(usize, Pixels)>,
+@@ -243,6 +250,8 @@ enum PositionedFragment {
+         selection_bounds: Bounds<Pixels>,
+         /// The rounded box behind a code span, relative to the flow.
+         code_background: Option<CodeBox>,
++        /// What the text is of a code block, if it is one's.
++        code_piece: Option<CodePiece>,
+     },
+     Image {
+         item_ix: usize,
+@@ -251,21 +260,55 @@ enum PositionedFragment {
+     },
+ }
+ 
++/// A part of a code block.
++#[derive(Clone)]
++enum CodePiece {
++    /// Lines without right-to-left letters, which GPUI wraps.
++    Lines {
++        row_height: Pixels,
++        /// Whether a line follows, after a newline that is in no piece.
++        newline_after: bool,
++    },
++    /// A row of a line with such letters.
++    Row {
++        /// Whether the row is read from the right. Each row is shaped alone, so
++        /// one that starts in Latin runs from the left, whatever its line does.
++        rtl: bool,
++        /// The font features of the whole line.
++        features: FontFeatures,
++        /// Whether this is the last row of its line and another line follows.
++        newline_after: bool,
++    },
++}
++
+ /// The union of the flow's rows, in window coordinates, spanning the flow's
+ /// width, with the heights of its first and last rows.
+ fn paragraph_rows(layout: &InlineFlowLayout, bounds: Bounds<Pixels>) -> ParagraphRows {
+-    let rows = layout.fragments.iter().filter_map(|fragment| match fragment {
++    let rows = layout.fragments.iter().flat_map(|fragment| match fragment {
++        // Several rows, of which only the ends matter here.
++        PositionedFragment::Text {
++            selection_bounds,
++            code_piece: Some(CodePiece::Lines { row_height, .. }),
++            ..
++        } => {
++            let row = size(selection_bounds.size.width, *row_height);
++            let last = selection_bounds.bottom() - *row_height;
++            [
++                Some(Bounds::new(selection_bounds.origin, row)),
++                Some(Bounds::new(point(selection_bounds.left(), last), row)),
++            ]
++        }
+         PositionedFragment::Object {
+             selection_bounds, ..
+         }
+         | PositionedFragment::Text {
+             selection_bounds, ..
+-        } => Some(*selection_bounds),
+-        PositionedFragment::Image { .. } => None,
++        } => [Some(*selection_bounds), None],
++        PositionedFragment::Image { .. } => [None, None],
+     });
+     let mut first: Option<Bounds<Pixels>> = None;
+     let mut last: Option<Bounds<Pixels>> = None;
+-    for row in rows {
++    for row in rows.flatten() {
+         if first.is_none_or(|first| row.top() < first.top()) {
+             first = Some(row);
+         }
+@@ -284,6 +327,7 @@ fn paragraph_rows(layout: &InlineFlowLayout, bounds: Bounds<Pixels>) -> Paragrap
+         first_row_height: first.size.height,
+         last_row_height: last.size.height,
+         rtl: layout.rtl,
++        last_rtl: layout.last_rtl,
+     }
+ }
+ 
+@@ -376,10 +420,22 @@ impl InlineFlow {
+             link_click_handler,
+             editor_key: None,
+             table_wrap: false,
++            code_block: false,
+             decorations: Default::default(),
+         }
+     }
+ 
++    /// The lines of a code block, `text`, some with right-to-left letters.
++    pub(super) fn code_block(
++        id: impl Into<ElementId>,
++        text: InlineFlowItem,
++        link_click_handler: Option<Arc<LinkClickHandlerFn>>,
++    ) -> Self {
++        let mut flow = Self::new(id, vec![text], link_click_handler);
++        flow.code_block = true;
++        flow
++    }
++
+     /// Theme decoration slots for the text fragments.
+     pub(super) fn decorations(mut self, decorations: super::TextDecorations) -> Self {
+         self.decorations = decorations;
+@@ -636,6 +692,7 @@ impl Element for InlineFlow {
+             image_sizes,
+             typography: typography.clone(),
+             table_wrap: self.table_wrap,
++            code_block: self.code_block,
+         });
+         let layout_state = InlineFlowLayoutState {
+             typography: typography.clone(),
+@@ -666,6 +723,14 @@ impl Element for InlineFlow {
+                     window.with_text_style(
+                         Some(typography.text_style.subtract(&Default::default())),
+                         |window| {
++                            if key.code_block {
++                                return layout_code_block(
++                                    &key.items,
++                                    &typography.text_style,
++                                    wrap_width,
++                                    window,
++                                );
++                            }
+                             layout_measured_flow(
+                                 &key.items,
+                                 &key.image_sizes,
+@@ -815,6 +880,17 @@ impl Element for InlineFlow {
+             overlays
+         };
+ 
++        // What each item paints, for its fragments to find theirs without
++        // looking at the ones of all others.
++        let painted: Vec<_> = self
++            .items
++            .iter()
++            .map(|item| match item {
++                InlineFlowItem::Text { backgrounds, .. } => Ranges::new(backgrounds),
++                _ => Ranges::new(&[]),
++            })
++            .collect();
++
+         // A triple click anywhere in the flow selects the whole paragraph,
+         // every row of it, as it does in a paragraph of plain text.
+         let paragraph_rows = paragraph_rows(&layout, bounds);
+@@ -884,12 +960,12 @@ impl Element for InlineFlow {
+                     highlights,
+                     selection_bounds,
+                     code_background,
++                    code_piece,
+                 } => {
+                     let InlineFlowItem::Text {
+                         state: source_state,
+                         source_offset,
+                         tags,
+-                        backgrounds,
+                         reveal,
+                         ..
+                     } = &self.items[*item_ix]
+@@ -910,12 +986,30 @@ impl Element for InlineFlow {
+                     // The fragment's typography: the flow's style at the
+                     // fragment's size, on one line. Fragments are already
+                     // wrapped, so this leaf must not wrap independently.
++                    // Only whole lines of a code block are left to GPUI.
++                    let whole_lines = matches!(code_piece, Some(CodePiece::Lines { .. }));
+                     let mut fragment_style = text_style.clone();
+-                    fragment_style.font_size = font_size.into();
+-                    fragment_style.line_height =
+-                        (fragment_size.height - insets.top - insets.bottom).into();
+-                    fragment_style.white_space = WhiteSpace::Nowrap;
+-                    fragment_style.text_align = TextAlign::Left;
++                    if !whole_lines {
++                        fragment_style.font_size = font_size.into();
++                        fragment_style.line_height =
++                            (fragment_size.height - insets.top - insets.bottom).into();
++                        fragment_style.white_space = WhiteSpace::Nowrap;
++                        fragment_style.text_align = TextAlign::Left;
++                    }
++                    let (rtl, newline_after) = match code_piece {
++                        None => (None, false),
++                        Some(CodePiece::Lines { newline_after, .. }) => {
++                            (Some(false), *newline_after)
++                        }
++                        Some(CodePiece::Row {
++                            rtl,
++                            features,
++                            newline_after,
++                        }) => {
++                            fragment_style.font_features = features.clone();
++                            (Some(*rtl), *newline_after)
++                        }
++                    };
+                     let element = Inline::new(
+                         state,
+                         links.clone(),
+@@ -929,7 +1023,7 @@ impl Element for InlineFlow {
+                     .search_source(source_state, source_offset + source_range.start)
+                     .search_scroll(self.search_scroll.clone())
+                     .range_backgrounds(slice_ranges(
+-                        backgrounds,
++                        painted[*item_ix].overlapping(source_range.clone()),
+                         source_range.start,
+                         source_range.end,
+                         |range, color| (range, *color),
+@@ -949,11 +1043,15 @@ impl Element for InlineFlow {
+                             .map(|(key, _)| (*key, item_starts[*item_ix] + source_range.start)),
+                     );
+                     let mut element = element
+-                        .selection_bounds(Bounds::new(
+-                            point(bounds.left(), bounds.top() + selection_bounds.top()),
+-                            size(bounds.size.width, selection_bounds.size.height),
+-                        ))
++                        .when(!whole_lines, |element| {
++                            element.selection_bounds(Bounds::new(
++                                point(bounds.left(), bounds.top() + selection_bounds.top()),
++                                size(bounds.size.width, selection_bounds.size.height),
++                            ))
++                        })
+                         .paragraph_rows(paragraph_rows)
++                        .rtl(rtl)
++                        .newline_after(newline_after)
+                         .paint_origin(flow_origin + origin + point(insets.left, insets.top))
+                         .into_any_element();
+                     // The `Inline` is its own layout root, with no box around
+@@ -1655,6 +1753,7 @@ fn layout_measured_flow(
+                     highlights,
+                     code_background: code_background
+                         .map(|code| code.offset(origin + point(Pixels::ZERO, leading))),
++                    code_piece: None,
+                 },
+                 LineFragmentKind::Image => PositionedFragment::Image {
+                     item_ix: fragment.item_ix,
+@@ -1673,6 +1772,7 @@ fn layout_measured_flow(
+     InlineFlowLayout {
+         fragments,
+         rtl,
++        last_rtl: rtl,
+         lines,
+         empty_lines,
+         size: size(max_width, y),
+@@ -1680,6 +1780,202 @@ fn layout_measured_flow(
+     }
+ }
+ 
++/// Lays out a code block that has right-to-left letters. Each line with such
++/// letters is a paragraph of its own, broken into rows in text order; the lines
++/// between them stay whole, for GPUI to wrap as it does in other code. All rows
++/// start at the left edge of the block.
++fn layout_code_block(
++    items: &[MeasureItem],
++    text_style: &TextStyle,
++    wrap_width: Option<Pixels>,
++    window: &mut Window,
++) -> InlineFlowLayout {
++    let mut layout = InlineFlowLayout {
++        wrap_width,
++        ..Default::default()
++    };
++    let [MeasureItem::Text { text, highlights, .. }] = items else {
++        return layout;
++    };
++    let highlights = Ranges::new(highlights);
++    let mut lines = text
++        .split('\n')
++        .scan(0, |next, line| {
++            let start = *next;
++            *next += line.len() + 1;
++            Some((start..start + line.len(), has_rtl_script(line)))
++        })
++        .peekable();
++    let mut direction = None;
++    while let Some((mut range, bidi)) = lines.next() {
++        if !bidi {
++            while let Some((line, _)) = lines.next_if(|(_, bidi)| !bidi) {
++                range.end = line.end;
++            }
++        }
++        let part = SharedString::from(text[range.clone()].to_owned());
++        let part_highlights = slice_ranges(
++            highlights.overlapping(range.clone()),
++            range.start,
++            range.end,
++            |range, style| (range, style.clone()),
++        );
++        let (first_rtl, last_rtl) = if bidi {
++            push_bidi_code_line(
++                &mut layout,
++                part,
++                part_highlights,
++                range.start,
++                range.end < text.len(),
++                text_style,
++                window,
++            )
++        } else {
++            push_code_lines(
++                &mut layout,
++                part,
++                part_highlights,
++                range.start,
++                range.end < text.len(),
++                text_style,
++                window,
++            );
++            (false, false)
++        };
++        direction.get_or_insert(first_rtl);
++        layout.last_rtl = last_rtl;
++    }
++    layout.rtl = direction.unwrap_or_default();
++    layout
++}
++
++/// Adds lines without right-to-left letters, which start at byte `start`.
++fn push_code_lines(
++    layout: &mut InlineFlowLayout,
++    text: SharedString,
++    highlights: Vec<(Range<usize>, InlineHighlight)>,
++    start: usize,
++    newline_after: bool,
++    text_style: &TextStyle,
++    window: &mut Window,
++) {
++    let rem_size = window.rem_size();
++    let font_size = text_style.font_size.to_pixels(rem_size);
++    let runs = text_runs(&text, text_style, &highlights);
++    let lines = window
++        .text_system()
++        .shape_text(text.clone(), font_size, &runs, layout.wrap_width, None)
++        .unwrap_or_default();
++    let rows: usize = lines.iter().map(|line| line.wrap_boundaries.len() + 1).sum();
++    let widest = lines
++        .iter()
++        .map(|line| line.width())
++        .fold(Pixels::ZERO, Pixels::max);
++    let row_height = plain_line_height(text_style, rem_size, window);
++    let height = row_height * rows.max(1) as f32;
++    // As wide as the block, to wrap where it was measured.
++    let width = layout.wrap_width.unwrap_or(widest);
++    let origin = point(Pixels::ZERO, layout.size.height);
++    layout.fragments.push(PositionedFragment::Text {
++        item_ix: 0,
++        origin,
++        size: size(width, height),
++        source_range: start..start + text.len(),
++        font_size,
++        text,
++        links: Vec::new(),
++        highlights,
++        selection_bounds: Bounds::new(origin, size(width, height)),
++        code_background: None,
++        code_piece: Some(CodePiece::Lines {
++            row_height,
++            newline_after,
++        }),
++    });
++    layout.lines.push((1, width));
++    layout.size.width = layout.size.width.max(widest);
++    layout.size.height += height;
++}
++
++/// Adds the rows of a line with right-to-left letters, which starts at byte
++/// `start`. Returns whether its first and its last row are read from the right.
++fn push_bidi_code_line(
++    layout: &mut InlineFlowLayout,
++    text: SharedString,
++    highlights: Vec<(Range<usize>, InlineHighlight)>,
++    start: usize,
++    newline_after: bool,
++    text_style: &TextStyle,
++    window: &mut Window,
++) -> (bool, bool) {
++    // One choice for the whole line, also for a row of it with Latin only.
++    let mut text_style = text_style.clone();
++    if ligatures_cover_letters(&text) {
++        text_style.font_features = without_ligatures(&text_style.font_features);
++    }
++    let line_end = text.len();
++    let item = MeasureItem::Text {
++        text,
++        links: Arc::from([]),
++        highlights: highlights.into(),
++    };
++    let mut line = layout_measured_flow(
++        &[item],
++        &[None],
++        &[None],
++        &text_style,
++        layout.wrap_width,
++        false,
++        window,
++    );
++    let top = layout.size.height;
++    let mut directions = None;
++    for fragment in &mut line.fragments {
++        let PositionedFragment::Text {
++            origin,
++            size,
++            source_range,
++            selection_bounds,
++            code_piece,
++            text,
++            ..
++        } = fragment
++        else {
++            continue;
++        };
++        // The spaces a row wraps at hang out of the block. The ones the line
++        // itself ends with stay in it, as far as there is room.
++        let ends_line = source_range.end == line_end;
++        if ends_line && origin.x < Pixels::ZERO {
++            let room = layout
++                .wrap_width
++                .map_or(-origin.x, |width| (width - size.width - origin.x).max(Pixels::ZERO));
++            let shift = room.min(-origin.x);
++            origin.x += shift;
++            selection_bounds.origin.x += shift;
++            if let Some((_, width)) = line.lines.last_mut() {
++                *width += shift;
++                line.size.width = line.size.width.max(*width);
++            }
++        }
++        origin.y += top;
++        selection_bounds.origin.y += top;
++        *source_range = start + source_range.start..start + source_range.end;
++        let rtl = paragraph_is_rtl_chars(text.chars());
++        directions = Some((directions.map_or(rtl, |(first, _)| first), rtl));
++        *code_piece = Some(CodePiece::Row {
++            rtl,
++            features: text_style.font_features.clone(),
++            newline_after: ends_line && newline_after,
++        });
++    }
++    layout.fragments.append(&mut line.fragments);
++    layout.lines.append(&mut line.lines);
++    layout.size.width = layout.size.width.max(line.size.width);
++    layout.size.height += line.size.height;
++    directions.unwrap_or_default()
++}
++
+ /// The width of the text from byte `from` on, when it is drawn left of all
+ /// other text of `line`, as the end of right-to-left text is; else zero.
+ fn width_left_of(line: &ShapedLine, from: usize) -> Pixels {
+diff --git a/crates/base/src/text/inline_object.rs b/crates/base/src/text/inline_object.rs
+index 18844cbc..b86924dc 100644
+--- a/crates/base/src/text/inline_object.rs
++++ b/crates/base/src/text/inline_object.rs
+@@ -485,7 +485,7 @@ impl Element for InlineObject {
+                                     caret_line_box(start, object_bounds.size.height),
+                                     caret_line_box(end, object_bounds.size.height),
+                                 ),
+-                                line_bounds.rtl,
++                                (line_bounds.rtl, line_bounds.rtl),
+                                 cx,
+                             );
+                         }
+diff --git a/crates/base/src/text/mod.rs b/crates/base/src/text/mod.rs
+index b4e13ea7..bcf56983 100644
+--- a/crates/base/src/text/mod.rs
++++ b/crates/base/src/text/mod.rs
+@@ -14,6 +14,8 @@ mod inline_object;
+ #[cfg(test)]
+ mod inline_virtual_tests;
+ #[cfg(all(test, target_os = "linux"))]
++mod rtl_code_rows_tests;
++#[cfg(all(test, target_os = "linux"))]
+ mod rtl_underline_tests;
+ mod link_pointer;
+ mod markdown_ext;
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index 83e35199..35a27a24 100644
+--- a/crates/base/src/text/node.rs
++++ b/crates/base/src/text/node.rs
+@@ -2845,6 +2845,8 @@ pub struct CodeBlock {
+     meta: Option<SharedString>,
+     state: Arc<Mutex<InlineState>>,
+     highlight_cache: Arc<Mutex<Option<CachedCodeBlockHighlights>>>,
++    /// Whether the code has right-to-left letters.
++    has_rtl: bool,
+     /// Rendered UTF-8 byte spans of the code paired with their exact Markdown
+     /// source spans.
+     pub(crate) source_segments: Vec<SourceSegment>,
+@@ -2958,12 +2960,14 @@ impl CodeBlock {
+         lang: Option<SharedString>,
+         span: Option<impl Into<Span>>,
+     ) -> Self {
++        let has_rtl = crate::input::bidi_geometry::has_rtl_script(&code);
+         let state = Arc::new(Mutex::new(InlineState::default()));
+         if let Ok(mut state) = state.lock() {
+             state.set_text(code);
+         }
+ 
+         Self {
++            has_rtl,
+             copy_code: None,
+             fenced: false,
+             language_cache: Arc::new(Mutex::new(None)),
+@@ -3133,32 +3137,63 @@ impl CodeBlock {
+                 .unwrap_or_else(|| self.lang.clone());
+         }
+         let scrolling = matches!(style.code_block().overflow.y, Some(Overflow::Scroll));
+-        let code = Inline::new(
+-            self.state.clone(),
+-            vec![],
+-            node_cx.spell_styles(
+-                &self.state,
+-                fade_highlights(
+-                    node_cx
+-                        .code_block_highlighter
+-                        .as_ref()
+-                        .map(|highlighter| display.highlighted_styles(highlighter))
+-                        .unwrap_or_default()
+-                        .into_iter()
+-                        .map(|(range, style)| (range, InlineHighlight::from(style)))
+-                        .collect(),
+-                    node_cx.stream_fades(leaf_key),
+-                ),
++        let highlights: Vec<_> = node_cx.spell_styles(
++            &self.state,
++            fade_highlights(
++                node_cx
++                    .code_block_highlighter
++                    .as_ref()
++                    .map(|highlighter| display.highlighted_styles(highlighter))
++                    .unwrap_or_default()
++                    .into_iter()
++                    .map(|(range, style)| (range, InlineHighlight::from(style)))
++                    .collect(),
++                node_cx.stream_fades(leaf_key),
+             ),
+-            node_cx.link_click_handler.clone(),
+-        )
+-        .code_block()
+-        .range_backgrounds(node_cx.with_search_backgrounds(
++        );
++        let backgrounds = node_cx.with_search_backgrounds(
+             &self.state,
+             node_cx.range_backgrounds(leaf_key).to_vec(),
+-        ))
+-        .search_scroll(node_cx.search_scroll.clone())
+-        .reveal(node_cx.reveal_at(leaf_key, 0, self.code().len()));
++        );
++        let text = self.code();
++        let reveal = node_cx.reveal_at(leaf_key, 0, text.len());
++        let has_editor = || self.state.lock().is_ok_and(|state| state.editor_key.is_some());
++        let code = if self.has_rtl && !has_editor() {
++            // GPUI wraps a line at the x of its glyphs, which do not run left
++            // to right here. The flow breaks such lines in text order.
++            let id = leaf_key.map_or_else(
++                || ElementId::NamedInteger("code".into(), self.state_key() as u64),
++                ElementId::from,
++            );
++            InlineFlow::code_block(
++                id,
++                InlineFlowItem::Text {
++                    state: self.state.clone(),
++                    source_offset: 0,
++                    text,
++                    links: Arc::from([]),
++                    tags: Arc::from([]),
++                    highlights: highlights.into(),
++                    backgrounds,
++                    reveal,
++                },
++                node_cx.link_click_handler.clone(),
++            )
++            .search_scroll(node_cx.search_scroll.clone())
++            .into_any_element()
++        } else {
++            Inline::new(
++                self.state.clone(),
++                vec![],
++                highlights,
++                node_cx.link_click_handler.clone(),
++            )
++            .code_block()
++            .range_backgrounds(backgrounds)
++            .search_scroll(node_cx.search_scroll.clone())
++            .reveal(reveal)
++            .into_any_element()
++        };
+         // Give the controls their intrinsic width. A short line shares the
+         // row; long lines wrap in the remaining space using the same layout
+         // as selection and hit testing.
+diff --git a/crates/base/src/text/rtl_code_rows_tests.rs b/crates/base/src/text/rtl_code_rows_tests.rs
+new file mode 100644
+index 00000000..c9b16ce9
+--- /dev/null
++++ b/crates/base/src/text/rtl_code_rows_tests.rs
+@@ -0,0 +1,264 @@
++//! Long lines of a code block with right-to-left letters are broken into rows
++//! inside the block. Shaped with the platform's fonts: the test shaper has no
++//! visual order. What is checked is the glyphs of the painted scene.
++use gpui::{
++    AppContext as _, Bounds, Context, Entity, HighlightStyle, Hsla, IntoElement,
++    Modifiers, MouseButton, ParentElement as _, Pixels, Render, SharedString, Styled as _, TestAppContext, TestDispatcher,
++    VisualTestContext, Window, div, point, px,
++};
++use std::{
++    ops::Range,
++    sync::{Arc, Mutex},
++};
++
++use super::{TextView, TextViewState};
++
++const WIDTH: f32 = 420.;
++/// The padding and border of a code block.
++const INSET: f32 = 17.;
++/// "a small harbor on the coast " in Hebrew.
++const WORDS: &str = "\u{5e0}\u{5de}\u{5dc} \u{5e7}\u{5d8}\u{5df} \u{5e2}\u{5dc} \u{5d4}\u{5d7}\u{5d5}\u{5e3} ";
++const LATIN: &str = "a small harbor on the coast ";
++
++/// Each line of the code has a color of its own.
++fn color(line: usize) -> Hsla {
++    gpui::hsla(line as f32 / 12., 1., 0.4, 1.)
++}
++
++/// Where the last press was, in the code.
++type Pressed = Arc<Mutex<Option<usize>>>;
++
++struct CodeRoot(Entity<TextViewState>, Pressed);
++
++impl Render for CodeRoot {
++    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++        let pressed = self.1.clone();
++        let view = TextView::new(&self.0).code_block_highlighter(|block| {
++            let mut start = 0;
++            let code = block.code();
++            code.split('\n')
++                .enumerate()
++                .map(|(ix, line)| {
++                    let range = start..start + line.len();
++                    start = range.end + 1;
++                    let color = Some(color(ix));
++                    (range, HighlightStyle { color, ..Default::default() })
++                })
++                .collect()
++        });
++        let view = view.on_text_secondary_press(move |press, _, _, _| {
++            *pressed.lock().unwrap() = Some(press.segment_offset());
++        });
++        div().w(px(WIDTH)).text_size(px(16.)).child(view)
++    }
++}
++
++fn with_code(
++    lines: &[String],
++    check: impl FnOnce(&Pressed, &mut VisualTestContext),
++) {
++    let mut cx = TestAppContext::build_with_text_system(
++        TestDispatcher::new(0),
++        None,
++        gpui_platform::current_platform(true).text_system(),
++    );
++    cx.update(crate::init);
++    let markdown = format!("```\n{}\n```\n", lines.join("\n"));
++    {
++        let (root, cx) = cx.add_window_view(|_, cx| {
++            CodeRoot(cx.new(|cx| TextViewState::markdown(&markdown, cx)), Pressed::default())
++        });
++        cx.run_until_parked();
++        cx.update(|window, cx| {
++            crate::test_support::begin_frame(window);
++            window.draw(cx).clear(cx);
++        });
++        let pressed = root.read_with(cx, |root, _| root.1.clone());
++        check(&pressed, cx);
++    }
++    cx.executor().forbid_parking();
++    cx.quit();
++}
++
++/// The painted glyphs of line `ix`, from the top.
++fn glyphs(ix: usize, cx: &mut VisualTestContext) -> Vec<Bounds<Pixels>> {
++    let mut found: Vec<_> = cx.update(|window, _| {
++        let scale = window.scale_factor();
++        let scene = window.rendered_scene();
++        let mono = scene.monochrome_sprites.iter().map(|g| (g.color, g.bounds));
++        let subpixel = scene.subpixel_sprites.iter().map(|g| (g.color, g.bounds));
++        mono.chain(subpixel)
++            .filter(|(painted, _)| *painted == color(ix))
++            .map(|(_, bounds)| bounds.map(|value| px(value.0 / scale)))
++            .collect()
++    });
++    found.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
++    found
++}
++
++/// The text of each piece the code is drawn in, with its place.
++fn pieces(cx: &mut VisualTestContext) -> Vec<(SharedString, Bounds<Pixels>)> {
++    cx.update(|window, _| {
++        crate::test_support::texts(window)
++            .iter()
++            .map(|text| (text.text().to_owned().into(), text.bounds()))
++            .collect()
++    })
++}
++
++/// Every character of every line is painted inside the block, and each line is
++/// below the one before it.
++fn check_inside(lines: &[String]) {
++    with_code(lines, |_, cx| {
++        let mut above = px(0.);
++        for (ix, line) in lines.iter().enumerate() {
++            let painted = glyphs(ix, cx);
++            for glyph in &painted {
++                assert!(
++                    glyph.left() >= px(INSET - 2.) && glyph.right() <= px(WIDTH - INSET + 2.),
++                    "{line:?}: a glyph is at {glyph:?}, outside the block"
++                );
++                assert!(glyph.top() >= above, "{line:?} is over the line before it");
++            }
++            let characters = line.chars().filter(|c| *c != ' ').count();
++            assert_eq!(painted.len(), characters, "{line:?}: painted characters");
++            above = painted.last().unwrap().center().y;
++        }
++    });
++}
++
++fn long_word() -> String {
++    WORDS.replace(' ', "").repeat(8)
++}
++
++#[test]
++fn a_long_line_in_hebrew_is_inside_the_block() {
++    check_inside(&[WORDS.repeat(6).trim_end().into()]);
++}
++
++#[test]
++fn a_long_line_that_starts_in_hebrew_is_inside_the_block() {
++    check_inside(&[format!("{}{}end", WORDS.repeat(3), LATIN.repeat(3))]);
++}
++
++#[test]
++fn a_long_line_that_starts_in_latin_is_inside_the_block() {
++    check_inside(&[format!("{LATIN}{}end", WORDS.repeat(6))]);
++}
++
++#[test]
++fn several_long_lines_are_inside_the_block() {
++    check_inside(&[
++        WORDS.repeat(5).trim_end().into(),
++        LATIN.repeat(4).trim_end().into(),
++        "one".into(),
++        format!("    {}", WORDS.repeat(4).trim_end()),
++        format!("{}{LATIN}", WORDS.repeat(3)).trim_end().into(),
++        WORDS.trim_end().into(),
++    ]);
++}
++
++#[test]
++fn a_hebrew_word_longer_than_a_row_is_inside_the_block() {
++    check_inside(&[long_word(), format!("{WORDS}{}", long_word())]);
++}
++
++/// Control: the same holds for Latin, which one text draws as before.
++#[test]
++fn long_latin_lines_are_one_text_inside_the_block() {
++    let lines = [LATIN.repeat(5).trim_end().to_owned(), "a".repeat(120)];
++    check_inside(&lines);
++    with_code(&lines, |_, cx| {
++        let pieces = pieces(cx);
++        assert_eq!(pieces.len(), 1, "{pieces:?}");
++        assert_eq!(pieces[0].0, lines.join("\n"));
++    });
++}
++
++/// Latin lines beside a Hebrew one stay together, whatever their number, and
++/// every character of the code is in one piece.
++#[test]
++fn only_lines_with_hebrew_are_cut_into_rows() {
++    let latin = vec!["let a = 1;"; 300].join("\n");
++    let lines = [latin.clone(), WORDS.trim_end().into(), String::new(), latin.clone()];
++    with_code(&lines, |_, cx| {
++        let pieces = pieces(cx);
++        let texts: Vec<_> = pieces.iter().map(|(text, _)| text.to_string()).collect();
++        assert_eq!(texts, [latin.clone(), lines[1].clone(), format!("\n{latin}")]);
++        for pair in pieces.windows(2) {
++            assert_eq!(pair[0].1.bottom(), pair[1].1.top());
++        }
++    });
++}
++
++/// A short line is where it was: at the left edge, with the spaces it ends with
++/// inside the block.
++#[test]
++fn a_short_line_keeps_its_place() {
++    for line in [WORDS.trim_end().to_owned(), format!("{WORDS}   ")] {
++        with_code(&["x".into(), line.clone(), "x".into()], |_, cx| {
++            let pieces = pieces(cx);
++            let (_, place) = &pieces[1];
++            assert_eq!(pieces.len(), 3);
++            assert_eq!(place.left(), pieces[0].1.left(), "{line:?}");
++            assert_eq!(place.size.height, pieces[0].1.size.height);
++        });
++    }
++}
++
++/// A character of the code: its bytes in the line and where it is drawn, found
++/// by shaping the row it is in.
++fn cells(line: &str, cx: &mut VisualTestContext) -> Vec<(Range<usize>, Bounds<Pixels>)> {
++    let pieces = pieces(cx);
++    let mut at = 0;
++    let mut cells = Vec::new();
++    for (text, place) in pieces {
++        assert!(line[at..].starts_with(text.as_ref()), "{text:?} is next");
++        let shaped = cx.update(|window, cx| {
++            let mut style = window.text_style();
++            let typography = &crate::Theme::global(cx).tokens.typography;
++            style.font_family.clone_from(&typography.mono);
++            let size = typography.mono_md.size;
++            window.text_system().shape_line(
++                text.clone(),
++                size,
++                &[style.to_run(text.len())],
++                None,
++            )
++        });
++        for cell in crate::input::bidi_geometry::Geometry::new(&shaped).cells {
++            let bounds = Bounds::from_corners(
++                point(place.left() + cell.left, place.top()),
++                point(place.left() + cell.right, place.bottom()),
++            );
++            cells.push((at + cell.source.start..at + cell.source.end, bounds));
++        }
++        at += text.len();
++    }
++    assert_eq!(at, line.len(), "all of the line is drawn");
++    cells.sort_by_key(|(range, _)| range.start);
++    cells
++}
++
++/// A press on a character is at that character, on every row.
++#[test]
++fn a_press_on_a_character_is_at_it() {
++    for line in [
++        WORDS.repeat(6),
++        format!("{}{}end", WORDS.repeat(3), LATIN.repeat(3)),
++        format!("{LATIN}{}end", WORDS.repeat(6)),
++    ] {
++        let line = line.trim_end().to_owned();
++        with_code(std::slice::from_ref(&line), |pressed, cx| {
++            let cells = cells(&line, cx);
++            let rows = cells.windows(2).filter(|c| c[1].1.top() > c[0].1.top()).count();
++            assert!(rows > 0, "{line:?} wraps");
++            for (range, cell) in cells {
++                *pressed.lock().unwrap() = None;
++                cx.simulate_mouse_down(cell.center(), MouseButton::Right, Modifiers::default());
++                let at = *pressed.lock().unwrap();
++                assert_eq!(at, Some(range.start), "{line:?}: a press at {cell:?}");
++            }
++        });
++    }
++}
+diff --git a/crates/base/src/text/selection_adapter.rs b/crates/base/src/text/selection_adapter.rs
+index 0bd4e96b..10516dc9 100644
+--- a/crates/base/src/text/selection_adapter.rs
++++ b/crates/base/src/text/selection_adapter.rs
+@@ -511,7 +511,7 @@ impl TextViewSelectionAdapter {
+         start: Bounds<Pixels>,
+         end: Bounds<Pixels>,
+         click_count: usize,
+-        rtl: bool,
++        rtl: (bool, bool),
+         cx: &mut App,
+     ) {
+         self.selection
+diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
+index da44a70d..11793df4 100644
+--- a/crates/base/src/text/state.rs
++++ b/crates/base/src/text/state.rs
+@@ -1737,7 +1737,7 @@ impl TextViewState {
+         kind: TextViewMultiClickKind,
+         selected_text: String,
+         (start, end): (Bounds<Pixels>, Bounds<Pixels>),
+-        rtl: bool,
++        rtl: (bool, bool),
+         cx: &mut App,
+     ) {
+         self.preserve_inline_selection = false;
+@@ -1777,11 +1777,8 @@ impl TextViewState {
+     /// row to the end of its last row.
+     pub(crate) fn set_multi_click_line(&mut self, rows: ParagraphRows, cx: &mut App) {
+         let bounds = rows.bounds;
+-        let (start_x, end_x) = if rows.rtl {
+-            (bounds.right(), bounds.left())
+-        } else {
+-            (bounds.left(), bounds.right())
+-        };
++        let start_x = if rows.rtl { bounds.right() } else { bounds.left() };
++        let end_x = if rows.last_rtl { bounds.left() } else { bounds.right() };
+         self.set_multi_click_selection(
+             bounds.center(),
+             TextViewMultiClickKind::Line,
+@@ -1793,7 +1790,7 @@ impl TextViewState {
+                     rows.last_row_height,
+                 ),
+             ),
+-            rows.rtl,
++            (rows.rtl, rows.last_rtl),
+             cx,
+         );
+         self.selected_text_override = None;
+@@ -1955,6 +1952,9 @@ pub(crate) struct ParagraphRows {
+     pub(crate) last_row_height: Pixels,
+     /// Whether the paragraph is read from the right.
+     pub(crate) rtl: bool,
++    /// The same of its last row: the lines of a code block each have their own
++    /// direction.
++    pub(crate) last_rtl: bool,
+ }
+ 
+ impl ParagraphRows {
+@@ -1965,6 +1965,7 @@ impl ParagraphRows {
+             first_row_height: bounds.size.height,
+             last_row_height: bounds.size.height,
+             rtl: false,
++            last_rtl: false,
+         }
+     }
+ }
+diff --git a/crates/base/src/text_selection.rs b/crates/base/src/text_selection.rs
+index 8081f2f0..2082529d 100644
+--- a/crates/base/src/text_selection.rs
++++ b/crates/base/src/text_selection.rs
+@@ -534,6 +534,7 @@ fn selection_range_for_run(
+             align_width: run.layout.bounds().size.width,
+             selection_bounds: None,
+             rtl: false,
++            newline_after: false,
+         },
+         selection_start,
+         selection_end,
+@@ -552,6 +553,10 @@ pub(crate) struct SelectionLayout<'a> {
+     pub(crate) selection_bounds: Option<Bounds<Pixels>>,
+     /// Whether the paragraph this text is a piece of is read from the right.
+     pub(crate) rtl: bool,
++    /// Whether the text ends its line and a newline that is not part of it
++    /// follows, as between the pieces of a code block. Selecting that newline
++    /// gives a range one past the end of the text.
++    pub(crate) newline_after: bool,
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq)]
+@@ -955,8 +960,14 @@ impl<'a> RowGeometry<'a> {
+         }
+ 
+         if self.is_last_row && self.has_newline {
+-            let newline_x = self.origin_x + (row_end_x - row_start_x);
+-            let center_x = newline_x + self.line_height.half().half();
++            // Past the end of the row, which is on its left when it is read
++            // from the right.
++            let past_end = self.line_height.half().half();
++            let center_x = if self.rtl {
++                self.origin_x - past_end
++            } else {
++                self.origin_x + (row_end_x - row_start_x) + past_end
++            };
+             if x_in_row_selection(center_x, min_x, max_x) {
+                 extend_selection(
+                     selection,
+@@ -980,7 +991,8 @@ pub(crate) fn project_selection_lines(
+     selection_start: Point<Pixels>,
+     selection_end: Point<Pixels>,
+ ) -> Option<Range<usize>> {
+-    if text.is_empty() || layout.lines.is_empty() {
++    let len = text.len() + usize::from(layout.newline_after);
++    if len == 0 || layout.lines.is_empty() {
+         return None;
+     }
+ 
+@@ -999,7 +1011,7 @@ pub(crate) fn project_selection_lines(
+         return None;
+     }
+     if band_top < rows_top && band_bottom >= rows_bottom && layout.len >= text.len() {
+-        return Some(0..text.len());
++        return Some(0..len);
+     }
+ 
+     let fixed_row_selection = layout.selection_bounds.map(|bounds| {
+@@ -1020,15 +1032,17 @@ pub(crate) fn project_selection_lines(
+     let mut line_start = 0usize;
+ 
+     for (line_ix, line) in layout.lines.iter().enumerate() {
+-        if line_start >= text.len() {
++        if line_start >= len {
+             break;
+         }
+         let line_len = line.len();
+         let line_end = line_start + line_len;
+         let clamped_line_end = line_end.min(text.len());
+-        let has_newline = line_ix + 1 < layout.lines.len()
+-            && line_end < text.len()
+-            && text.as_bytes()[line_end] == b'\n';
++        let has_newline = if line_ix + 1 < layout.lines.len() {
++            line_end < text.len() && text.as_bytes()[line_end] == b'\n'
++        } else {
++            layout.newline_after && line_end == text.len()
++        };
+         let line_end_with_newline = if has_newline {
+             line_end + 1
+         } else {
+@@ -1655,7 +1669,7 @@ impl TextSelectionHandle {
+         start: Bounds<Pixels>,
+         end: Bounds<Pixels>,
+         click_count: usize,
+-        rtl: bool,
++        rtl: (bool, bool),
+         cx: &mut App,
+     ) {
+         let Some(state) = self.window_selection(cx) else {
+@@ -1899,8 +1913,8 @@ struct SelectionUnit {
+     end: SelectionEndpoint,
+     /// The heights of the rows the unit starts and ends on.
+     row_heights: (Pixels, Pixels),
+-    /// Whether its paragraph is read from the right.
+-    rtl: bool,
++    /// Whether the rows it starts and ends on are read from the right.
++    rtl: (bool, bool),
+ }
+ 
+ /// What a long press left behind: the handles and the edit menu.
+@@ -2920,7 +2934,7 @@ impl WindowSelectionState {
+             let (start, end) = carets_for_multi_click(&runs, position, click_count)?;
+             (start, end, run_at(&runs, position)?.rtl)
+         };
+-        let unit = self.unit_of(&participant, start, end, click_count, rtl, cx)?;
++        let unit = self.unit_of(&participant, start, end, click_count, (rtl, rtl), cx)?;
+         self.anchor = Some(unit.start.clone());
+         self.cursor = Some(unit.end.clone());
+         self.drag_containment = None;
+@@ -2939,7 +2953,7 @@ impl WindowSelectionState {
+         start: Bounds<Pixels>,
+         end: Bounds<Pixels>,
+         click_count: usize,
+-        rtl: bool,
++        rtl: (bool, bool),
+         cx: &App,
+     ) -> Option<SelectionUnit> {
+         let registration = self
+@@ -3005,11 +3019,11 @@ impl WindowSelectionState {
+         let (start_height, end_height) = unit.row_heights;
+         // Not told from where the unit starts and ends: a word broken across
+         // two rows of left-to-right text can end left of its start.
+-        let read_before = |a: Pixels, b: Pixels| if unit.rtl { a > b } else { a < b };
++        let read_before = |a: Pixels, b: Pixels, rtl: bool| if rtl { a > b } else { a < b };
+         let before = position.y < start.y
+-            || (position.y < start.y + start_height && read_before(position.x, start.x));
++            || (position.y < start.y + start_height && read_before(position.x, start.x, unit.rtl.0));
+         let after = position.y >= end.y + end_height
+-            || (position.y >= end.y && read_before(end.x, position.x));
++            || (position.y >= end.y && read_before(end.x, position.x, unit.rtl.1));
+         if !before && !after {
+             // A participant's own multi-click selection stands until the
+             // pointer leaves it.
+@@ -5527,6 +5541,7 @@ mod tests {
+             align_width: px(100.),
+             selection_bounds: None,
+             rtl: false,
++            newline_after: false,
+         };
+ 
+         // Drag across the first two visual glyphs on row 0 ('ו' at 11..13 and 'ה' at 9..11).
