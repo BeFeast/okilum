@@ -279,7 +279,7 @@ impl TableGrid {
         let replacement_len = change.source.len();
         let edited_range = range.clone();
         if reader.update(cx, |reader, cx| {
-            reader.apply_list_edit(
+            reader.apply_edit_out_of_view(
                 &input,
                 ListEdit {
                     edits: vec![(range, change.source)],
