@@ -520,7 +520,7 @@ same four packages. Its four disjoint selections must report exactly that
 inventory in their completed/ignored counts. Every Cargo invocation keeps all
 four packages for the same feature unification and test environment. One
 1800 s deadline covers the complete census and all selections together
-(1320 s until 27 December; see "The workspace census job" below).
+(1320 s until 27 December; see "The workspace census job" above).
 After inventory compilation, two ordinary shards and the serial Log cases
 execute concurrently in separate processes. Stable SHA-256 assignment of full
 test names and libtest `--exact` filters keep both ordinary shards disjoint,
