@@ -244,6 +244,21 @@ impl PaneReader {
         });
     }
 
+    /// Start an automatic save, type `typed` while it is writing, and go to
+    /// the other pane, all before the worker answers.
+    pub fn autosave_type_and_leave(&self, visual: &mut VisualTestContext, typed: Option<&str>) {
+        self.entity.update_in(visual, |r, window, cx| {
+            r.trigger_autosave(window, cx);
+            if let Some(typed) = typed {
+                let input = r.pane.editing.as_ref().unwrap().input().clone();
+                input.update(cx, |input, cx| {
+                    input.replace_text_in_range(Some(0..0), typed, window, cx)
+                });
+            }
+            r.focus_other_pane(window, cx);
+        });
+    }
+
     /// The other pane's note is shown as saved, with nothing left to protect.
     pub fn other_is_clean(&self, visual: &mut VisualTestContext) -> bool {
         self.entity.read_with(visual, |r, cx| {
