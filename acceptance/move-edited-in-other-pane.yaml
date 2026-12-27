@@ -1,0 +1,75 @@
+# #4440. State: one note in both panes, edited on the left. Action: go to the
+# right pane and rename the note there; then type on the left again.
+# Visible: the rename goes through with the typed text, the left editor is at
+# the new place, and later text is saved there. The old file does not return.
+appearance: light
+preferences:
+  note_open_mode: read
+note: |-
+  # Harbor notes
+
+  Kilo lima mike
+region: [260, 60, 1100, 700]
+ready_text: Kilo lima mike
+steps:
+  - id: split
+    keys: [backslash]
+    mods: [ctrl]
+    wait: 1
+    text: Kilo lima mike
+  - id: focus-left
+    keys: [Left]
+    mods: [ctrl, alt]
+    wait: 0.5
+  - id: edit-left
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 1
+  - id: go-to-end
+    keys: [End]
+    mods: [ctrl]
+  - id: type-left
+    type: ' november'
+    text: Kilo lima mike november
+  - id: focus-right
+    keys: [Right]
+    mods: [ctrl, alt]
+    wait: 1
+  - id: open-rename
+    keys: [F2]
+    wait: 0.5
+  - id: rename
+    keys: [a]
+    mods: [ctrl]
+    type: Renamed
+    keys_after_type: [Return]
+    wait: 5
+    text: Renamed to Renamed
+    vault_text_within: 20
+    vault_text:
+      Renamed.md: |-
+        # Harbor notes
+
+        Kilo lima mike november
+    vault_files:
+      scenario.md: 0
+      Renamed.md: 1
+  - id: focus-left-again
+    keys: [Left]
+    mods: [ctrl, alt]
+    wait: 1
+  - id: go-to-end-again
+    keys: [End]
+    mods: [ctrl]
+  - id: type-after-the-move
+    type: ' oscar'
+    text: Kilo lima mike november oscar
+    vault_text_within: 20
+    vault_text:
+      Renamed.md: |-
+        # Harbor notes
+
+        Kilo lima mike november oscar
+    vault_files:
+      scenario.md: 0
+      Renamed.md: 1

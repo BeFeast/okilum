@@ -12,11 +12,24 @@ use okilum_core::{
 
 pub(super) use okilum_shell_text::reader_move::display_name;
 use okilum_shell_text::reader_move::{
-    move_link_review, move_message, needs_move_confirmation, undo_message,
+    move_link_review, move_message, needs_move_confirmation, refusal, rename_destination,
+    undo_message,
 };
 use okilum_shell_text::reader_move_preview_ui as move_preview_ui;
 
 struct MoveProgress;
+
+fn progress(message: &'static str) -> Notification {
+    Notification::new()
+        .id::<MoveProgress>()
+        .message(message)
+        .autohide(false)
+        .placement(Anchor::BottomRight)
+}
+
+/// A move waits 30 s at most for the notes it may touch to be saved.
+const SAVE_POLL: Duration = Duration::from_millis(50);
+const SAVE_POLLS: usize = 600;
 
 struct PendingMove {
     links: Preview,
@@ -63,42 +76,7 @@ impl Reader {
             .as_ref()
             .map_or(self.pane.current_rel.as_str(), |r| r.path.as_str());
         self.trace_file_operation(operation, "failed", path, Some(&message), cx);
-        let message =
-            if let Some(notice) = reader_diagnostics::cloud_file_operation_notice(&message) {
-                notice.to_owned()
-            } else if message.contains("exist") || message.contains("already occupied") {
-                "This name is already in use.".to_owned()
-            } else if message.contains("Restore and save") {
-                "Restore and save the draft first.".to_owned()
-            } else if message.contains("Open it from Inbox again") {
-                "The note changed. Open it from Inbox again.".to_owned()
-            } else if message.contains("stale") || message.contains("changed") {
-                if self.renaming.is_some() {
-                    "Files changed. Try renaming again."
-                } else {
-                    "Files changed. Try moving again."
-                }
-                .to_owned()
-            } else if message.contains("unsaved") {
-                "Save or discard unsaved edits first.".to_owned()
-            } else if message.contains("inside")
-                || message.contains("relative")
-                || message.contains("component")
-            {
-                if self.renaming.is_some() {
-                    "Choose a name inside this vault."
-                } else {
-                    "Choose a destination inside this vault."
-                }
-                .to_owned()
-            } else {
-                if self.renaming.is_some() {
-                    "Could not rename. Check recovery."
-                } else {
-                    "Could not move. Check recovery."
-                }
-                .to_owned()
-            };
+        let message = refusal(&message, self.renaming.is_some());
         self.enable_rename(cx);
         if let Some(rename) = self.renaming.as_mut() {
             rename.error_input = Some(rename.input.read(cx).value().to_string());
@@ -397,25 +375,7 @@ impl Reader {
             cx.notify();
             return;
         }
-        let mut destination = if value.contains('/') {
-            PathBuf::from(&value)
-        } else {
-            Path::new(&from)
-                .parent()
-                .unwrap_or(Path::new(""))
-                .join(&value)
-        };
-        if !rename.directory
-            && !destination
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
-        {
-            let name = destination
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy();
-            destination.set_file_name(format!("{name}.md"));
-        }
+        let destination = rename_destination(&from, &value, rename.directory);
         if rename.root == self.vault_root && destination == Path::new(&from) {
             self.cancel_rename(window, cx);
             return;
@@ -463,20 +423,59 @@ impl Reader {
             !self.loading.as_ref().is_some_and(|l| l.active),
             "Wait for loading to finish"
         );
+        if !self.save_editors_for_move(true, cx) {
+            return self.prepare_move_preview(destination, from, expected, window, cx);
+        }
+        // Unsaved text of any pane is written first, on its worker (#4440).
+        self.note_move_pending = true;
+        window.push_notification(progress("Saving unsaved edits first…"), cx);
+        let root = self.vault_root.clone();
+        let destination = destination.to_owned();
+        let from = from.to_owned();
+        cx.spawn_in(window, async move |this, cx| {
+            for _ in 0..SAVE_POLLS {
+                let saving = this.update(cx, |r, cx| r.save_editors_for_move(false, cx));
+                if !saving.unwrap_or(false) {
+                    break;
+                }
+                cx.background_executor().timer(SAVE_POLL).await;
+            }
+            let _ = this.update_in_own_window(cx, |this, window, cx| {
+                window.remove_notification::<MoveProgress>(cx);
+                this.note_move_pending = false;
+                let result = if this.vault_root == root {
+                    this.prepare_move_preview(&destination, &from, expected, window, cx)
+                } else {
+                    Err(anyhow::anyhow!("The open vault changed; start again"))
+                };
+                if let Err(error) = result {
+                    this.rename_error(format!("{error:#}"), cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        Ok(())
+    }
+
+    fn prepare_move_preview(
+        &mut self,
+        destination: &Path,
+        from: &str,
+        expected: Option<[u8; 32]>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
         self.check_move_editors(&[from.to_owned()], cx)?;
         let metadata = std::fs::symlink_metadata(self.vault_root.join(from))?;
         let directory = metadata.is_dir();
         let link = metadata.file_type().is_symlink();
-        let other_source_editor = from == self.pane.current_rel && self.source_has_other_editor(cx);
+        let edited = self.edited_in_any_pane(from, cx);
         let state = self
             .session_directory
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("No recovery storage is available"))?;
-        let guard = if !directory
-            && !link
-            && (from != self.pane.current_rel || self.pane.editing.is_none())
-            && !other_source_editor
-        {
+        let guard = if !directory && !link && !edited {
             let editor =
                 FileEditor::open(&self.vault_root.join(from), &state.join("editor-drafts"))?;
             anyhow::ensure!(
@@ -515,20 +514,16 @@ impl Reader {
         self.move_notice_generation = self.move_notice_generation.wrapping_add(1);
         let button_cancel = cancel.clone();
         window.push_notification(
-            Notification::new()
-                .id::<MoveProgress>()
-                .message(if Path::new(&from).parent() == Path::new(&to).parent() {
-                    "Preparing rename…"
-                } else {
-                    "Preparing move…"
-                })
-                .autohide(false)
-                .placement(Anchor::BottomRight)
-                .action(move |_, _, cx| {
-                    let cancel = button_cancel.clone();
-                    reader_icon_button("cancel-move-scan", IconName::Close, "Cancel", cx)
-                        .on_click(move |_, _, _| cancel.cancel())
-                }),
+            progress(if Path::new(&from).parent() == Path::new(&to).parent() {
+                "Preparing rename…"
+            } else {
+                "Preparing move…"
+            })
+            .action(move |_, _, cx| {
+                let cancel = button_cancel.clone();
+                reader_icon_button("cancel-move-scan", IconName::Close, "Cancel", cx)
+                    .on_click(move |_, _, _| cancel.cancel())
+            }),
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
@@ -678,14 +673,7 @@ impl Reader {
             }
         };
         self.note_move_pending = true;
-        window.push_notification(
-            Notification::new()
-                .id::<MoveProgress>()
-                .message("Renaming…")
-                .autohide(false)
-                .placement(Anchor::BottomRight),
-            cx,
-        );
+        window.push_notification(progress("Renaming…"), cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await.and_then(|applied| {
                 anyhow::ensure!(
@@ -782,6 +770,7 @@ impl Reader {
                         &pending.to,
                     );
                     if next != file.rel {
+                        self.pane.editing = None;
                         self.preview_file(&next, window, cx);
                     }
                 }

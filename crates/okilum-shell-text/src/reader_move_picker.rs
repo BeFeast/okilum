@@ -2,8 +2,8 @@
 use crate::reader_move::{folder_label, move_error, valid_destination};
 use gpui::{
     div, prelude::FluentBuilder as _, px, App, AppContext as _, Context, Div, Entity,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
 };
 use gpui_base::ElementExt as _;
 use gpui_component::{
@@ -161,7 +161,7 @@ pub struct FolderPicker {
     scroll: ScrollHandle,
     focus_on_mount: bool,
     input: Entity<InputState>,
-    error: Option<&'static str>,
+    error: Option<SharedString>,
     _subscription: Subscription,
 }
 
@@ -266,7 +266,7 @@ impl FolderPicker {
                 cx.notify();
             }
             Err(()) => {
-                self.error = Some("The note window closed.");
+                self.error = Some("The note window closed.".into());
                 cx.notify();
             }
         }
@@ -305,7 +305,7 @@ impl Render for FolderPicker {
                 cx.listener(|this, _: &CloseFolderPicker, window, cx| this.close(true, window, cx)),
             )
             .child(Input::new(&self.input).prefix(Icon::new(IconName::Search).small()))
-            .when_some(self.error, |d, error| {
+            .when_some(self.error.clone(), |d, error| {
                 d.child(div().text_size(px(12.)).text_color(p.danger).child(error))
             })
             .child(

@@ -51,9 +51,7 @@ pub(crate) fn record_closes_with_drawn_controls(state: &Path, cx: &mut App) {
     cx.set_global(gpui_component::ForceClientWindowControls(true));
 }
 
-pub(super) use okilum_shell_kit::reader_diagnostics::{
-    cloud_file_operation_notice, cloud_status, needs_attention,
-};
+pub(super) use okilum_shell_kit::reader_diagnostics::{cloud_status, needs_attention};
 
 impl Reader {
     pub(super) fn show_unreadable_items(&self, window: &mut Window, cx: &mut Context<Self>) {

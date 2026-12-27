@@ -370,6 +370,8 @@ mod reader_outline {
 }
 
 mod reader_pane {
+    #[cfg(any(unix, windows))]
+    mod move_tests;
     mod tests;
 }
 

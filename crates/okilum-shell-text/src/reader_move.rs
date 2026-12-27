@@ -1,7 +1,7 @@
 //! Pure rename/move message, confirmation, and unresolved-link review helpers
 //! below the okilum app crate (epic #3241).
 use okilum_core::link_rewrite::Preview;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub fn display_name(path: &str) -> String {
     let path = Path::new(path);
@@ -143,11 +143,88 @@ pub fn valid_destination(from: &str, folder: &str) -> bool {
         && Path::new(from).parent().unwrap_or(Path::new("")) != Path::new(folder)
 }
 
-pub fn move_error(error: &anyhow::Error) -> &'static str {
+const UNSAVED_EDITS: &str = " has unsaved edits in ";
+
+/// Why a move, its undo or a restore was refused; `place` is where the note is
+/// edited (#4440).
+pub fn unsaved_edits(note: &str, place: &str) -> String {
+    format!("“{note}”{UNSAVED_EDITS}{place}. Save or discard them first.")
+}
+
+/// The refusal names the note, so it is shown as it is.
+fn names_unsaved_note(message: &str) -> bool {
+    message.contains(UNSAVED_EDITS)
+}
+
+/// Where a new name typed for `from` puts it; a note keeps its `.md`.
+pub fn rename_destination(from: &str, value: &str, directory: bool) -> PathBuf {
+    let mut destination = if value.contains('/') {
+        PathBuf::from(value)
+    } else {
+        Path::new(from)
+            .parent()
+            .unwrap_or(Path::new(""))
+            .join(value)
+    };
+    let markdown = destination
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("md"));
+    if !directory && !markdown {
+        let name = destination
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        destination.set_file_name(format!("{name}.md"));
+    }
+    destination
+}
+
+/// What the person reads when a rename or a move was refused.
+pub fn refusal(message: &str, renaming: bool) -> String {
+    let either =
+        |rename: &'static str, moving: &'static str| if renaming { rename } else { moving };
+    if names_unsaved_note(message) {
+        return message.to_owned();
+    }
+    let has = |words: &[&str]| words.iter().any(|word| message.contains(word));
+    if let Some(notice) = okilum_shell_kit::reader_diagnostics::cloud_file_operation_notice(message)
+    {
+        notice
+    } else if has(&["exist", "already occupied"]) {
+        "This name is already in use."
+    } else if has(&["Restore and save"]) {
+        "Restore and save the draft first."
+    } else if has(&["Open it from Inbox again"]) {
+        "The note changed. Open it from Inbox again."
+    } else if has(&["stale", "changed"]) {
+        either(
+            "Files changed. Try renaming again.",
+            "Files changed. Try moving again.",
+        )
+    } else if has(&["unsaved"]) {
+        "Save or discard unsaved edits first."
+    } else if has(&["inside", "relative", "component"]) {
+        either(
+            "Choose a name inside this vault.",
+            "Choose a destination inside this vault.",
+        )
+    } else {
+        either(
+            "Could not rename. Check recovery.",
+            "Could not move. Check recovery.",
+        )
+    }
+    .to_owned()
+}
+
+pub fn move_error(error: &anyhow::Error) -> gpui::SharedString {
     let text = format!("{error:#}");
+    if names_unsaved_note(&text) {
+        return text.into();
+    }
     if let Some(message) = okilum_shell_kit::reader_diagnostics::cloud_file_operation_notice(&text)
     {
-        return message;
+        return message.into();
     }
     if text.contains("exist") || text.contains("occupied") {
         "This folder already contains that name."
@@ -160,12 +237,25 @@ pub fn move_error(error: &anyhow::Error) -> &'static str {
     } else {
         "Cannot move this item here. Choose another folder or try again."
     }
+    .into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
+
+    #[test]
+    fn issue4440_a_refusal_names_the_unsaved_note_whatever_it_is_called() {
+        let text = unsaved_edits("exist/changed.md", "the other pane");
+        assert_eq!(refusal(&text, true), text);
+        assert_eq!(refusal(&text, false), text);
+        assert_eq!(move_error(&anyhow::anyhow!(text.clone())), text);
+        assert_eq!(
+            refusal("b.md changed", true),
+            "Files changed. Try renaming again."
+        );
+    }
 
     #[test]
     fn move_feedback_omits_empty_counts_and_keeps_real_updates() {

@@ -392,11 +392,8 @@ impl Reader {
     }
 
     pub(crate) fn toggle_live_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pane.editing.as_ref().is_some_and(|editing| {
-            editing
-                .table_grid
-                .update(cx, |grid, cx| grid.retain_pending_cells(cx))
-        }) {
+        let editing = self.pane.editing.as_ref();
+        if editing.is_some_and(|editing| editing.table_pending(cx)) {
             return;
         }
         if self.pane.file_preview.is_some() {
