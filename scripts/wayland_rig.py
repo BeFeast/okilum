@@ -54,7 +54,7 @@ class Rig:
 
     def __init__(self, root, width, input_methods=(), path_prefix=None, output_scale=None,
                  floating=False, persistent_pointer=False, audio_sink=False,
-                 bare_floating=False):
+                 bare_floating=False, runtime_parent=None):
         """output_scale: a (fractional) output scale such as 1.3; floating: every
         window floats with client-side decorations (sway's `border csd`, as on
         GNOME, which has no server decorations), so sway follows the client's
@@ -68,7 +68,7 @@ class Rig:
         self.pointer = None
         self.output_size = (width, 768)
         self.audio_capture = None
-        self.run = Path(tempfile.mkdtemp(prefix='okime-'))
+        self.run = Path(tempfile.mkdtemp(prefix='okime-', dir=runtime_parent))
         cfg = root / 'home' / '.config'
         (cfg / 'fcitx5').mkdir(parents=True, exist_ok=True)
         if audio_sink:
@@ -137,6 +137,9 @@ class Rig:
                    WLR_RENDERER='pixman', WLR_LIBINPUT_NO_DEVICES='1', LANG='C.UTF-8')
         if path_prefix:
             env['PATH'] = f'{path_prefix}:{env["PATH"]}'
+        # A private bus can auto-start gvfsd. Its FUSE mount under
+        # XDG_RUNTIME_DIR can outlive the bus and block slot recycling.
+        env['GVFS_DISABLE_FUSE'] = '1'
         for line in subprocess.run(['dbus-launch', '--sh-syntax'], env=env, capture_output=True,
                                    text=True).stdout.splitlines():
             if line.startswith('DBUS_SESSION_BUS_ADDRESS='):

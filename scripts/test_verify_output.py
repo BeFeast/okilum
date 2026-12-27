@@ -112,6 +112,20 @@ class VerifyOutputTests(unittest.TestCase):
                   / 'crates/okilum-shell-kit/src/quit_watchdog.rs').read_text(encoding='utf-8')
         self.assertIn(f'pub const FORCED_EXIT: i32 = {verify_mod.FORCED_EXIT};', source)
 
+    def test_cleanup_error_after_success_fails_the_run(self):
+        def cleanup_error(args, scenario, output, result):
+            result['passed'] = True
+            raise ConnectionAbortedError('rig cleanup failed')
+
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()), \
+             mock.patch.dict(sys.modules, yaml=mock.Mock()), \
+             mock.patch.object(verify_mod, 'run', side_effect=cleanup_error):
+            args = SimpleNamespace(output=Path(tmp), scenario='reader-basic', live_cutover=False)
+            self.assertEqual(verify_mod.run_here(args), 1)
+            result = json.loads((args.output / 'result.json').read_text())
+            self.assertFalse(result['passed'])
+            self.assertIn('rig cleanup failed', result['error'])
+
     def test_pass_summary_is_compact(self):
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp)

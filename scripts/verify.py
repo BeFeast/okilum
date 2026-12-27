@@ -643,7 +643,7 @@ def generate_video(spec, target):
         command(*args, str(target))
     else:
         # Remux the display matrix without rotating or re-encoding the pixels.
-        with tempfile.TemporaryDirectory(prefix='okilum-verify-video-') as scratch:
+        with tempfile.TemporaryDirectory(prefix='okilum-verify-video-', dir=target.parent) as scratch:
             unrotated = Path(scratch) / target.name
             command(*args, str(unrotated))
             command('ffmpeg', '-y', '-nostdin', '-loglevel', 'error', '-display_rotation',
@@ -2041,6 +2041,23 @@ def start_fake_kibana(server, spec, vault, state, log):
     return proc, endpoint, link, vault_id
 
 
+def scratch_parent(args, output):
+    # The pool stops the old scope and empties this directory while holding
+    # the slot lock. Never silently fall back to a shared temporary directory.
+    slot = os.environ.get('BUILD_SLOT_DIR')
+    if not slot and not args.in_slot:
+        return None  # Standalone --binary on a rig host.
+    require(slot, 'Missing BUILD_SLOT_DIR in slot')
+    parent = Path(slot) / 'tmp'
+    require(parent.is_absolute() and parent.resolve(strict=True) == parent
+            and parent.is_dir() and parent.stat().st_uid == os.getuid(),
+            f'Unsafe slot temporary directory: {parent}')
+    for protected in (output.resolve(), (Path.home() / 'work/qa-evidence').resolve()):
+        require(not parent.is_relative_to(protected) and not protected.is_relative_to(parent),
+                f'Slot temporary directory overlaps evidence: {parent}')
+    return parent
+
+
 def run_app(args, scenario, output, result):
     from native_binary_guard import require_app_binary
     from wayland_rig import Rig
@@ -2106,17 +2123,23 @@ def run_app(args, scenario, output, result):
             require(stream.read(11)[8:] == b'AI\x02', 'Expected a type 2 AppImage')
         appimage_env['APPIMAGE_EXTRACT_AND_RUN'] = '1'
         result['appimage_bytes'] = Path(binary).stat().st_size
-    try:
-        require_app_binary(binary, env={**os.environ, **appimage_env})
-    except SystemExit as error:
-        raise RuntimeError(f'Native binary guard refused the app (exit {error.code})') from error
-    with open(binary, 'rb') as stream:
-        result['binary_sha256'] = hashlib.file_digest(stream, 'sha256').hexdigest()
-    for tool in ('sway', 'wtype', 'wlrctl', 'grim', 'dbus-launch', 'convert', 'tesseract'):
-        if not shutil.which(tool):
-            raise RuntimeError(f'Missing Linux acceptance dependency: {tool}')
-    with tempfile.TemporaryDirectory(prefix='okilum-verify-') as scratch, ExitStack() as cleanup:
+    parent = scratch_parent(args, output)
+    with tempfile.TemporaryDirectory(prefix='okilum-verify-', dir=parent) as scratch, ExitStack() as cleanup:
         root = Path(scratch)
+        if appimage:
+            # --build-info extracts the image too, before the rig starts.
+            app_tmp = root / 'app-tmp'
+            app_tmp.mkdir()
+            appimage_env['TMPDIR'] = str(app_tmp)
+        try:
+            require_app_binary(binary, env={**os.environ, **appimage_env})
+        except SystemExit as error:
+            raise RuntimeError(f'Native binary guard refused the app (exit {error.code})') from error
+        with open(binary, 'rb') as stream:
+            result['binary_sha256'] = hashlib.file_digest(stream, 'sha256').hexdigest()
+        for tool in ('sway', 'wtype', 'wlrctl', 'grim', 'dbus-launch', 'convert', 'tesseract'):
+            if not shutil.which(tool):
+                raise RuntimeError(f'Missing Linux acceptance dependency: {tool}')
         vault = root / ('brain' if any('cutover' in step for step in scenario['steps']) else 'vault')
         if args.scratch_vault is None:
             vault.mkdir()
@@ -2299,7 +2322,7 @@ def run_app(args, scenario, output, result):
         rig_options = scenario.get('rig', {})
         require(set(rig_options) <= {'output_scale', 'floating', 'persistent_pointer', 'audio_sink', 'bare_floating'},
                 f'Unknown rig keys: {rig_options}')
-        rig = Rig(root, 1366, input_methods=None, **rig_options)
+        rig = Rig(root, 1366, input_methods=None, runtime_parent=parent, **rig_options)
         rig.env['OKILUM_STATE_DIR'] = str(state)
         if 'slow_recent_validation' in scenario:
             # The rig still owns HOME and XDG_STATE_HOME. The explicit override
@@ -2315,9 +2338,7 @@ def run_app(args, scenario, output, result):
             app_path = root / 'app-path'
             app_path.mkdir()
             (app_path / 'python3').symlink_to(sys.executable)
-            app_tmp = root / 'app-tmp'
-            app_tmp.mkdir()
-            appimage_env.update(PATH=str(app_path), TMPDIR=str(app_tmp))
+            appimage_env['PATH'] = str(app_path)
             result['host_ffmpeg_hidden'] = shutil.which('ffmpeg', path=str(app_path)) is None
             require(result['host_ffmpeg_hidden'], 'Host FFmpeg is visible to the app')
         data = Path(rig.env['XDG_DATA_HOME'])
@@ -2791,7 +2812,7 @@ def run_app(args, scenario, output, result):
                                 if from_first_frame and 'vault_replace' in step:
                                     replace_vault_text(vault, step['vault_replace'])
                                 if not keep_rig:
-                                    rig = Rig(root, 1366, input_methods=None, **rig_options)
+                                    rig = Rig(root, 1366, input_methods=None, runtime_parent=parent, **rig_options)
                                     rig.env['OKILUM_STATE_DIR'] = str(state)
                                     if t3 is not None:
                                         rig.env['OKILUM_VERIFY_T3_ORIGIN'] = t3.origin
@@ -3453,6 +3474,8 @@ def run_here(args):
             result['live_cutover'] = True
         run(args, scenario, args.output, result)
     except Exception as error:
+        # The last assertion can pass before rig or scratch teardown fails.
+        result['passed'] = False
         result['error'] = f'{type(error).__name__}: {error}'
     result['verify_seconds'] = round(time.monotonic() - start, 3)
     (args.output / 'result.json').write_text(json.dumps(result, indent=2) + '\n')

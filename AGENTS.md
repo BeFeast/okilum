@@ -83,6 +83,11 @@ file) into `okilum-slot`, builds the app alone in its shared target, starts an
 isolated 1366×768 Wayland rig, and returns 0/1 with PNGs, `result.json`, source
 identity and the slot receipt under a unique `~/work/qa-evidence/verify-*`.
 That directory is scratch: preserve wanted evidence before its daily cleanup.
+In a build slot, the vault, rig runtime and AppImage extraction (including
+`--build-info`) use `$BUILD_SLOT_DIR/tmp`. After a hard kill the pool clears
+that directory on the next use of the same slot. Standalone `--binary` runs
+outside a slot have no pool cleanup. Never sweep shared temporary directories
+by name or remove evidence to recover space.
 The default is the existing `okilum-dev` rig host; `OKILUM_VERIFY_HOST` selects
 another pool host with sway, wtype, wlrctl, grim, dbus-launch, ImageMagick,
 Tesseract English and Python PyYAML. `--binary` skips building for bisect on a
