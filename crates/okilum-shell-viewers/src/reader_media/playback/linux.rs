@@ -13,7 +13,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Mutex,
+        mpsc, LazyLock, Mutex,
     },
     thread,
     time::Instant,
@@ -840,9 +840,18 @@ fn still_frame_from_file(
 const UNSUPPORTED_VIDEO_CODEC: &str = "This FFmpeg build does not support the video codec.";
 
 fn is_unsupported_video_codec(diagnostics: &str) -> bool {
-    diagnostics.contains("no decoder found for")
-        || diagnostics.contains("Decoder (codec ")
-        || diagnostics.contains("Decoder not found")
+    // FFmpeg's poster log includes file metadata. Even continuation lines in
+    // metadata values have an indented field separator, so match from column one.
+    static MISSING_DECODER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?m)^(?:\[vist#\d+:\d+/[^\s\]]+ @ 0x[[:xdigit:]]+\] ",
+            r"Decoding requested, but no decoder found for: \S+",
+            r"|Decoder \(codec \S+\) not found for input stream #\d+:\d+",
+            r"|Decoder not found)\r?$",
+        ))
+        .expect("valid FFmpeg diagnostic pattern")
+    });
+    MISSING_DECODER.is_match(diagnostics)
 }
 
 fn poster_from_process(
@@ -1610,14 +1619,28 @@ Output #0, rawvideo, to 'pipe:1':
 
     #[test]
     fn poster_reports_unsupported_video_codec() {
-        let av1_stderr = "\
-Input #0, mov,mp4,m4a,3gp,3g2,mj2, from '/proc/self/fd/0':
-  Stream #0:0[0x1](und): Video: av1 (av01 / 0x31307661), none(progressive), 640x360, 4 kb/s, 24 fps, 24 tbr
-[vist#0:0/av1 @ 0x619357f44800] Decoding requested, but no decoder found for: av1
+        // FFmpeg 8.1.4 without an AV1 decoder (poster and playback).
+        let av1_poster = r"Input #0, mov,mp4,m4a,3gp,3g2,mj2, from '/proc/self/fd/0':
+  Metadata:
+    major_brand     : isom
+    minor_version   : 512
+    compatible_brands: isomav01iso2mp41
+    encoder         : Lavf62.3.100
+  Duration: 00:00:01.00, start: 0.000000, bitrate: 7 kb/s
+  Stream #0:0[0x1](und): Video: av1 (av01 / 0x31307661), none(progressive), 64x64, 0 kb/s, SAR 1:1 DAR 1:1, 4 fps, 4 tbr, 16384 tbn (default)
+    Metadata:
+      handler_name    : VideoHandler
+      encoder         : Lavc62.11.100 libsvtav1
+[in#0/mov,mp4,m4a,3gp,3g2,mj2 @ 0x648722eac9c0] Codec AVOption threads (set the number of threads) has not been used for any stream. The most likely reason is either wrong type (e.g. a video option with no video streams) or that it is a private option of some decoder which was not actually used for any stream.
+[vist#0:0/av1 @ 0x648722eb71c0] Decoding requested, but no decoder found for: av1
+Error opening output file pipe:1.
+Error opening output files: Invalid argument";
+        let av1_playback = r"[vist#0:0/av1 @ 0x5741e3a55180] Decoding requested, but no decoder found for: av1
 Error opening output file pipe:1.
 Error opening output files: Invalid argument";
         for diagnostics in [
-            av1_stderr,
+            av1_poster,
+            av1_playback,
             "Decoder (codec av1) not found for input stream #0:0",
             "Decoder not found",
         ] {
@@ -1636,20 +1659,52 @@ Error opening output files: Invalid argument";
                 "This FFmpeg build does not support the video codec."
             );
         }
+    }
 
-        let damaged_stderr = "\
-Truncating packet of size 10611 to 24
-[in#0 @ 0x5839277bacc0] EBML header parsing failed
-[in#0 @ 0x5839277ba980] Error opening input: Invalid data found when processing input
-Error opening input file /proc/self/fd/0.
-Error opening input files: Invalid data found when processing input";
-        let error = poster_from_process(false, Vec::new(), damaged_stderr)
-            .err()
-            .unwrap();
-        assert_eq!(
-            error.to_string(),
-            "FFmpeg could not read a poster from this video."
-        );
+    #[test]
+    fn damaged_video_is_not_an_unsupported_codec() {
+        // Excerpts from the same FFmpeg build with zeroed H.264 samples.
+        let damaged = r"[h264 @ 0x5ffffc121d80] Invalid NAL unit size (0 > 715).
+[h264 @ 0x5ffffc121d80] missing picture in access unit with size 719
+[h264 @ 0x5ffffc121d80] Invalid NAL unit size (0 > 715).
+[h264 @ 0x5ffffc121d80] Error splitting the input into NAL units.";
+        let titled_poster = r"Input #0, mov,mp4,m4a,3gp,3g2,mj2, from '/proc/self/fd/0':
+  Metadata:
+    major_brand     : isom
+    minor_version   : 512
+    compatible_brands: isomiso2avc1mp41
+    title           : Decoder not found
+    encoder         : Lavf62.3.100
+    comment         : First line
+                    : [vist#0:0/av1 @ 0x619357f44800] Decoding requested, but no decoder found for: av1
+                    : Decoder (codec av1) not found for input stream #0:0
+                    : Decoder not found
+  Duration: 00:00:01.00, start: 0.000000, bitrate: 15 kb/s
+  Stream #0:0[0x1](und): Video: h264 (avc1 / 0x31637661), none, 64x64, 6 kb/s, SAR 1:1 DAR 1:1, 4 fps, 4 tbr, 16384 tbn (default)
+    Metadata:
+      handler_name    : VideoHandler
+      encoder         : Lavc62.11.100 libx264
+Stream mapping:
+  Stream #0:0 -> #0:0 (h264 (native) -> rawvideo (native))";
+        let titled_playback = r"[h264 @ 0x5a14bffe1d80] Invalid NAL unit size (0 > 715).
+[h264 @ 0x5a14bffe1d80] missing picture in access unit with size 719
+[h264 @ 0x5a14bffe1d80] Invalid NAL unit size (0 > 715).
+[h264 @ 0x5a14bffe1d80] Error splitting the input into NAL units.";
+
+        for (name, diagnostics) in [
+            ("damaged H.264", damaged),
+            ("damaged H.264 with metadata (poster)", titled_poster),
+            ("damaged H.264 with metadata (playback)", titled_playback),
+        ] {
+            let error = poster_from_process(false, Vec::new(), diagnostics)
+                .err()
+                .unwrap();
+            assert_eq!(
+                error.to_string(),
+                "FFmpeg could not read a poster from this video.",
+                "{name}"
+            );
+        }
     }
 
     #[test]

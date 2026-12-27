@@ -76,6 +76,12 @@ steps:
       expression: 'min(r,min(g,b))>0.16 && max(r,max(g,b))<0.33 ? 1 : 0'
       min: 30
       max: 65
+  - id: video-only-advances-to-green
+    wait: 2.2
+    pixels:
+      <<: *red
+      expression: 'g>0.85 && r<0.15 && b<0.15 ? 1 : 0'
+    audio: {duration: 0.6, max_rms: 0.01}
   - id: external-player-preserved
     hover: [890, 70]
     wait: 1
