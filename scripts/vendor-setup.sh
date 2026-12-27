@@ -29,7 +29,7 @@ verify_only=0
 # Canonical Markdown parser API patch; independently pinned and verified.
 python3 "$ROOT/scripts/comrak-setup.py" "$@"
 python3 "$ROOT/scripts/velopack-setup.py" "$@"
-# Checksum-pinned GPUI 0.3.0 crates with the 16 approved core/platform patches (#3938, #3957, #4407).
+# Checksum-pinned GPUI 0.3.0 crates with the 17 approved core/platform patches (#3938, #3957, #4407, #4442).
 python3 "$ROOT/scripts/gpui-0.3.0-setup.py" "$@"
 
 if [ ! -e "$VENDOR/.git" ]; then
