@@ -3642,6 +3642,11 @@ exit 23
 
     #[test]
     fn unverifiable_recovery_preserves_images_and_allows_launch() {
+        if crate::tests::run_in_child(
+            "recovery::tests::unverifiable_recovery_preserves_images_and_allows_launch",
+        ) {
+            return;
+        }
         for shell in [true, false] {
             for case in [
                 "external replacement",
@@ -3675,7 +3680,6 @@ exit 23
                 let installed_before = fs::read(&target).unwrap();
                 let backup_before = fs::read(&backup).ok();
                 if shell {
-                    let _launcher_serial = shell_test_lock();
                     let output = Command::new(launcher_path(&target))
                         .env_remove("DISPLAY")
                         .env_remove("WAYLAND_DISPLAY")
@@ -4942,6 +4946,11 @@ mod f5_launcher_refresh_tests {
     /// an explicit refresh, replace it with the current one.
     #[test]
     fn v1_launcher_from_builds_before_3910_is_refreshed() {
+        if crate::tests::run_in_child(
+            "recovery::f5_launcher_refresh_tests::v1_launcher_from_builds_before_3910_is_refreshed",
+        ) {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let download = home.path().join("download.AppImage");
         executable(&download, b"#!/bin/sh\nexit 42\n");

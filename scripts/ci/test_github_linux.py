@@ -287,7 +287,7 @@ class LinuxBridgeTests(unittest.TestCase):
         script = (ROOT / 'scripts/ci/check-linux.sh').read_text()
         self.assertIn('bash scripts/ci/linux-rust-tests.sh', script)
         script += (ROOT / 'scripts/ci/linux-rust-tests.sh').read_text()
-        self.assertIn('suite workspace-full 1320 python3 scripts/ci/workspace-rust-tests.py', script)
+        self.assertIn('suite workspace-full 1800 python3 scripts/ci/workspace-rust-tests.py', script)
         workspace_spec = importlib.util.spec_from_file_location(
             'workspace_tests', ROOT / 'scripts/ci/workspace-rust-tests.py')
         workspace = importlib.util.module_from_spec(workspace_spec)

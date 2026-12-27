@@ -65,7 +65,7 @@ def fast_verdict(info):
     jobs = [job for job in info.get("jobs", []) if not is_pre_merge_part(job)]
     names = {job.get("name") for job in jobs}
     if (len(names) != len(jobs) or "pre-merge" not in names
-            or not names <= {"pre-merge", "linux", "linux-pool", "windows-recovery", "macos-sync"}):
+            or not names <= {"pre-merge", "linux", "linux-workspace", "linux-pool", "windows-recovery", "macos-sync"}):
         return 75
     gate = next(job for job in jobs if job.get("name") == "pre-merge")
     others = [job for job in jobs if job.get("name") != "pre-merge"]
@@ -84,7 +84,7 @@ def fast_verdict(info):
 
 
 # The sharded build-slot pool gate (`linux-pool`, dispatched with --pool-linux)
-# runs beside the hosted `linux` job and never decides the full verdict until a
+# runs beside the hosted `linux` jobs and never decides the full verdict until a
 # pool run is green in <= 20 min (Oleg 21.11).
 NON_GATING_JOBS = {"linux-pool"}
 
@@ -102,14 +102,15 @@ def verdict(info, sha, benchmark=False, macos_sync=False, fast=False):
         return 75
     jobs = [job for job in all_jobs if job.get("name") not in NON_GATING_JOBS and not is_pre_merge_part(job)]
     names = {job.get("name") for job in jobs}
-    if (not {"linux", "windows-recovery"} <= names
-            or not names <= {"linux", "windows-recovery", "macos-sync", "pre-merge"}
+    if (not {"linux", "linux-workspace", "windows-recovery"} <= names
+            or not names <= {"linux", "linux-workspace", "windows-recovery", "macos-sync", "pre-merge"}
             or any(job.get("name") == "pre-merge" and job.get("conclusion") != "skipped" for job in jobs)
             or (macos_sync and "macos-sync" not in names)):
         return 75
     mac = next((job for job in jobs if job.get("name") == "macos-sync"), None)
     mac_steps = {"Prepare and verify Mac Sync vendor", "Lint native Mac Sync targets", "Run native Mac Sync controls"}
     linux = next(job for job in jobs if job.get("name") == "linux")
+    workspace = next(job for job in jobs if job.get("name") == "linux-workspace")
     windows = next(job for job in jobs if job.get("name") == "windows-recovery")
     steps = linux.get("steps", [])
     required = {"Prepare and verify pinned vendor and comrak", "Lint every workspace target offline",
@@ -122,13 +123,16 @@ def verdict(info, sha, benchmark=False, macos_sync=False, fast=False):
                 "Verify managed launch and configuration admission (remaining-0)",
                 "Verify real disk-full Sync transfer and first merge",
                 "Reject and reap surviving agent fixture daemons"}
+    census = {"Prepare and verify pinned vendor and comrak", "Run Linux Rust workspace census offline"}
     if not benchmark:
         required.add("Verify additive vault regression controls")
     if benchmark:
         required |= {"Warm build Linux desktop offline", "Warm complete okilum-core suite offline",
                      "Warm Linux Rust suites offline"}
+        census.add("Warm Linux Rust workspace census offline")
     if info.get("conclusion") == "success":
         passed = {s["name"] for s in steps if s.get("conclusion") == "success"}
+        counted = {s["name"] for s in workspace.get("steps", []) if s.get("conclusion") == "success"}
         native = {s["name"] for s in windows.get("steps", []) if s.get("conclusion") == "success"}
         if macos_sync:
             if (mac is None or mac.get("conclusion") != "success" or not mac_steps <= {
@@ -137,6 +141,7 @@ def verdict(info, sha, benchmark=False, macos_sync=False, fast=False):
         elif mac is not None and mac.get("conclusion") not in ("skipped", "success"):
             return 75
         return 0 if (required <= passed and linux.get("conclusion") == "success"
+                     and census <= counted and workspace.get("conclusion") == "success"
                      and windows.get("conclusion") == "success"
                      and {"Prepare and verify Windows vendor", "Run native Windows recovery controls",
                           "Run native Windows delta console controls", "Run native Windows Sync identity controls",

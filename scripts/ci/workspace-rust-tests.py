@@ -17,11 +17,14 @@ LOG = "reader_log"
 REVEAL = "platform::reveal::tests::"
 NATIVE_FRAME = "reader_editor::code_operations::tests::edit2803_unwrapped_popup_frames_reuse_shapes_and_invalidate_on_edit"
 FIRST_CONTENT = "reader_code_file::review_tests::code2809_first_text_precedes_full_parse_and_format_on_three_point_five_mb"
+# The complete census, compiled beforehand in the `workspace` part. A slow hosted
+# runner needs about 1.9 times the ordinary one; docs/agent-checks.md has the times.
+LIMIT = 1800
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 SUMMARY = re.compile(r"^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;")
 
 
-def run(name, arguments, expected, *, command=None, limit=1320):
+def run(name, arguments, expected, *, command=None, limit=LIMIT):
     print(f"WORKSPACE_CENSUS_START part={name} expected={expected}", flush=True)
     # Unrelated fixture shards must not serialize against, or repeatedly scan,
     # the same ever-growing account-wide authority registry. All descendants
@@ -175,19 +178,19 @@ def main(*, shared=False):
         doc_command = [*command[:-1], "--doc", "--"]
         results.append(run("doctests", ["--nocapture", "--test-threads=1", *skips],
                            len(doc_tests), command=doc_command,
-                           limit=3600 if shared else 1320))
+                           limit=3600 if shared else LIMIT))
     if first_content:
         # Keep the actual first-text/parser-ordering control outside unrelated
         # concurrent fixture work. Its original 1000 ms assertion stays intact.
         results.append(run('first-content', ['--nocapture', '--test-threads=1', '--exact',
                                              FIRST_CONTENT, *skips], first_content, command=command,
-                           limit=3600 if shared else 1320))
+                           limit=3600 if shared else LIMIT))
     if frames:
         # Keep the actual 300 ms frame assertion, without concurrent fixture
         # work in the same census consuming its CPU scheduling interval.
         results.append(run('native-frame', ['--nocapture', '--test-threads=1', '--exact',
                                             NATIVE_FRAME, *skips], frames, command=command,
-                           limit=3600 if shared else 1320))
+                           limit=3600 if shared else LIMIT))
     if not shared:
         results.append(run(*parts[-1]))
     passed = all(results)

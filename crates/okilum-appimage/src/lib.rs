@@ -2032,6 +2032,32 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
+    // A fork in a sibling test can retain a writable executable until exec.
+    // The two mount-handle probes also need independent descriptor tables:
+    // at a soft limit of 1024 only one F_DUPFD can claim fd 1023.
+    pub(super) fn run_in_child(name: &str) -> bool {
+        use std::process::Stdio;
+        const CHILD: &str = "OKILUM_FIXTURE_CHILD";
+        if std::env::var(CHILD).as_deref() == Ok(name) {
+            println!("running fixture {name}");
+            return false;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, name)
+            .stdin(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains(&format!("running fixture {name}")),
+            "{name}: {}\n{stdout}",
+            output.status
+        );
+        true
+    }
+
     pub(super) fn release() -> Release {
         serde_json::from_value(serde_json::json!({
             "schema":1,"platform":"linux-appimage","channel":"beta",
@@ -3035,6 +3061,11 @@ trace_stage shell-start
 
     #[test]
     fn relaunched_build_and_helper_inherit_no_descriptor_into_the_old_image() {
+        if run_in_child(
+            "tests::relaunched_build_and_helper_inherit_no_descriptor_into_the_old_image",
+        ) {
+            return;
+        }
         use std::os::fd::AsRawFd;
         let dir = tempfile::tempdir().unwrap();
         let mount = dir.path().join("old-image-mount");
@@ -3065,7 +3096,6 @@ trace_stage shell-start
             seen.contains(&format!("{leaked} -> {mount_name}")),
             "control must see the inherited mount handle: {seen}"
         );
-        close_fd(leaked);
 
         let lockpath = dir.path().join("lock");
         let lock = File::create(&lockpath).unwrap();
@@ -3082,6 +3112,8 @@ trace_stage shell-start
             .stdout(log.try_clone().unwrap())
             .stderr(log);
         let (mut helper, _) = start_helper(command, lock.as_raw_fd(), false).unwrap();
+        // The helper must face the same open mount handle as the control.
+        close_fd(leaked);
         let status = helper.wait().unwrap();
         // The journal mirror's tee writes apply.log and may outlive the helper
         // by a moment, so the last line can land after it exits.
@@ -3115,6 +3147,10 @@ trace_stage shell-start
     /// no-/proc hard-limit walk must still mark it close-on-exec.
     #[test]
     fn descriptor_scan_fallback_marks_inherited_descriptors_close_on_exec() {
+        if run_in_child("tests::descriptor_scan_fallback_marks_inherited_descriptors_close_on_exec")
+        {
+            return;
+        }
         use std::os::unix::process::CommandExt;
         let dir = tempfile::tempdir().unwrap();
         let mount = dir.path().join("old-image-mount");
