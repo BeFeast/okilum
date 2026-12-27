@@ -484,3 +484,37 @@ fn a_drag_takes_the_newlines_between_lines_in_read() {
         check_drag(&lines, 1, to, from, expected);
     }
 }
+
+/// #4426: a double click on either row of a word that breaks across two takes
+/// and copies all of it, in a paragraph and in a block of code.
+#[test]
+fn a_double_click_takes_a_word_on_two_rows_in_read() {
+    let word = words(0, 22).concat();
+    let paragraph = format!("{WORDS}{word} {TOWER}");
+    for (body, code) in [
+        (block(std::slice::from_ref(&word)), true),
+        (paragraph, false),
+    ] {
+        with_read(&body, |read, _| {
+            let area = block_bounds(read);
+            // The word starts on a row of its own in the paragraph.
+            let (left, rows) = if code {
+                (INSET + 20., [INSET + 10., INSET + ROW + 10.])
+            } else {
+                (f32::from(area.size.width) - 20., [42., 70.])
+            };
+            for top in rows {
+                press(read, area.origin + point(px(left), px(top)), 1);
+                press(read, area.origin + point(px(left), px(top)), 2);
+                assert_eq!(read.selected(), word, "code {code}, the row at {top}");
+                read.visual.simulate_keystrokes("ctrl-c");
+                let copied = read.visual.read_from_clipboard().and_then(|c| c.text());
+                assert_eq!(
+                    copied.as_ref(),
+                    Some(&word),
+                    "code {code}, the row at {top}"
+                );
+            }
+        });
+    }
+}
