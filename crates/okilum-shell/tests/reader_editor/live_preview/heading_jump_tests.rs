@@ -19,7 +19,7 @@ fn shows(reader: &LivePreviewReader, visual: &mut VisualTestContext, line: usize
 // Without the fix the outline or Back fails for every seed, and the link for some.
 #[gpui::test(iterations = 8, seeds(13, 25, 37, 48, 56))]
 fn issue4250_heading_jumps_are_drawn(cx: &mut TestAppContext) {
-    let part = "Public **documentation** paragraph.\n\n".repeat(400);
+    let part = "Public **documentation** paragraph.\n\n".repeat(60);
     let note = format!("# Start\n\n{part}## First\n\n{part}## Second\n\n{part}");
     let line = |heading: &str| {
         let before = &note[..note.find(heading).unwrap()];

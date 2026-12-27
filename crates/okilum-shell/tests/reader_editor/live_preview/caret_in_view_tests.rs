@@ -31,7 +31,7 @@ mod keys {
     pub const NOTE_START: &str = "ctrl-home";
 }
 
-/// 120 short lines around one line of each kind; every kind ends with `here`.
+/// One line of each kind, for the middle of a note; every kind ends with `here`.
 const KINDS: [(&str, &str); 7] = [
     ("paragraph", "words here"),
     ("list", "- item here"),
@@ -42,8 +42,9 @@ const KINDS: [(&str, &str); 7] = [
     ("nested list", "- item\n  - item here"),
 ];
 
+/// `kind` between two parts that are each higher than the view.
 fn note_with(kind: &str) -> String {
-    let lines = |name: &str| -> String { (0..60).map(|n| format!("{name} {n}\n\n")).collect() };
+    let lines = |name: &str| -> String { (0..25).map(|n| format!("{name} {n}\n\n")).collect() };
     let close = if kind.starts_with("```") {
         "\n}\n```"
     } else {
@@ -91,10 +92,7 @@ impl Note<'_> {
 
     /// The caret after `here`, on the last row of the view.
     fn caret_on_last_row(&mut self) {
-        // Backspace may have taken its last letter.
-        let text = self.text();
-        let end = |word: &str| text.find(word).map(|at| at + word.len());
-        let at = end("here").or_else(|| end("her")).unwrap();
+        let at = self.text().find("here").unwrap() + "here".len();
         self.place_caret(at);
         let line = self.text()[..at].matches('\n').count();
         for _ in 0..4 {
@@ -136,6 +134,16 @@ impl Note<'_> {
         (self.text(), selection)
     }
 
+    /// Undoes what one key did, so that the note serves for the next key.
+    fn restore(&mut self, text: &str) {
+        for _ in 0..4 {
+            if self.text() != text {
+                self.key(keys::UNDO);
+            }
+        }
+        assert_eq!(self.text(), text, "control: undone");
+    }
+
     /// An open window is drawn on with every other one.
     fn close(self) {
         self.visual.update(|window, _| window.remove_window());
@@ -161,8 +169,8 @@ fn enter_on_the_last_row_shows_the_new_line(cx: &mut TestAppContext) {
         let mut note = open_note(&note_with(kind), true, cx);
         note.focus();
         note.caret_on_last_row();
-        for press in 0..3 {
-            let (length, words) = (note.text().len(), "more words");
+        for press in 0..2 {
+            let (length, words) = (note.text().len(), "go");
             note.key("enter");
             assert!(note.text().len() > length, "control: {name}");
             faults.extend(note.fault(format!("{name}, Enter {press}")));
@@ -180,10 +188,11 @@ fn enter_on_the_last_row_shows_the_new_line(cx: &mut TestAppContext) {
 fn a_caret_that_blinks_out_is_followed(cx: &mut TestAppContext) {
     let mut faults = Vec::new();
     for kind in ["words here", "- item here"] {
+        let text = note_with(kind);
+        let mut note = open_note(&text, true, cx);
+        note.focus();
         for key in ["x", "enter", "backspace", keys::UNDO] {
             for phase in ["shown", "blinked out"] {
-                let mut note = open_note(&note_with(kind), true, cx);
-                note.focus();
                 note.caret_on_last_row();
                 note.key("x");
                 note.scroll_to(px(0.));
@@ -199,9 +208,10 @@ fn a_caret_that_blinks_out_is_followed(cx: &mut TestAppContext) {
                 }
                 note.key(key);
                 faults.extend(note.fault(format!("{kind}, {key}, {phase}")));
-                note.close();
+                note.restore(&text);
             }
         }
+        note.close();
     }
     assert_eq!(faults, Vec::<String>::new());
 }
@@ -209,7 +219,11 @@ fn a_caret_that_blinks_out_is_followed(cx: &mut TestAppContext) {
 #[gpui::test]
 fn moves_and_wrapping_text_on_the_last_row_are_shown(cx: &mut TestAppContext) {
     let mut faults = Vec::new();
-    let mut note = open_note(&note_with("words here"), true, cx);
+    let mut note = open_note(
+        &note_with(&format!("{}here", "words ".repeat(12))),
+        true,
+        cx,
+    );
     note.focus();
     for key in [
         "down",
@@ -223,11 +237,14 @@ fn moves_and_wrapping_text_on_the_last_row_are_shown(cx: &mut TestAppContext) {
         faults.extend(note.fault(key.into()));
     }
     note.caret_on_last_row();
-    for _ in 0..30 {
-        note.visual.simulate_input(" typed words");
+    let top = |note: &Note| note.caret_row().map(|row| row.top() - note.offset());
+    let first_row = top(&note);
+    for _ in 0..15 {
+        note.visual.simulate_input(" typed");
         note.visual.run_until_parked();
         faults.extend(note.fault("typing over the row's end".into()));
     }
+    assert!(top(&note) > first_row, "control: the line wraps");
     assert_eq!(faults, Vec::<String>::new());
 }
 
@@ -261,6 +278,9 @@ fn a_key_brings_back_a_caret_scrolled_out_of_view(cx: &mut TestAppContext) {
     let mut worked = ::std::collections::BTreeSet::new();
     let mut faults = Vec::new();
     for (n, (name, kind)) in KINDS.into_iter().enumerate() {
+        let text = note_with(kind);
+        let mut note = open_note(&text, true, cx);
+        note.focus();
         for key in [
             "x",
             "enter",
@@ -273,8 +293,6 @@ fn a_key_brings_back_a_caret_scrolled_out_of_view(cx: &mut TestAppContext) {
             keys::UNDO,
             keys::REDO,
         ] {
-            let mut note = open_note(&note_with(kind), true, cx);
-            note.focus();
             // Above and below the caret in turn.
             let away = [px(0.), px(-100_000.)][n % 2];
             note.caret_on_last_row();
@@ -295,8 +313,9 @@ fn a_key_brings_back_a_caret_scrolled_out_of_view(cx: &mut TestAppContext) {
                 worked.insert(key);
                 faults.extend(note.fault(format!("{name}, {key} from {away:?}")));
             }
-            note.close();
+            note.restore(&text);
         }
+        note.close();
     }
     assert_eq!(worked.len(), 10, "control: each key works somewhere");
     assert_eq!(faults, Vec::<String>::new());

@@ -80,7 +80,7 @@ impl Note<'_> {
 
     fn caret_left(&mut self, at: usize) -> Pixels {
         self.place_caret(at);
-        self.settle();
+        self.visual.update(|window, cx| window.draw(cx).clear(cx));
         let host = self
             .reader
             .read_with(self.visual, |reader, _| reader.editing_live_host());
