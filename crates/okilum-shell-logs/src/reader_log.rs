@@ -27,6 +27,7 @@ use okilum_core::log::{
     ansi, block, filter, timestamp, FilterGenerations, Format, Level, LogFile, LogFilter, LogIndex,
     LogSnapshot, LogTail, Query, Record, Role, TimeWindow, ValueKind, WindowInfo,
 };
+use okilum_shell_kit::wrapped_label::wrapped_label;
 use std::ops::Range;
 #[path = "saved_https_sources.rs"]
 mod saved_https_sources;
@@ -1284,7 +1285,7 @@ impl LogView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if locations.is_empty() {
-            return text.into_any_element();
+            return wrapped_label(id, text).into_any_element();
         }
         let link = brand::palette(cx).link;
         let highlights = locations
@@ -1307,21 +1308,20 @@ impl LogView {
         let ranges = locations.iter().map(|l| l.span.clone()).collect();
         let view = cx.entity().downgrade();
         let tips = locations.clone();
-        InteractiveText::new(id, StyledText::new(text).with_highlights(highlights))
+        wrapped_label(id, text)
+            .highlights(highlights)
             .on_click(ranges, move |ix, window, cx| {
                 cx.stop_propagation();
                 let location = locations[ix].clone();
                 let _ = view.update(cx, |this, cx| this.open_location(&location, window, cx));
             })
             .tooltip(move |ix, window, cx| {
-                let location = tips.iter().find(|l| l.span.contains(&ix))?;
-                Some(
-                    gpui_component::tooltip::Tooltip::new(format!(
-                        "Open {}:{} in the editor",
-                        location.path, location.line
-                    ))
-                    .build(window, cx),
-                )
+                let location = &tips[ix];
+                gpui_component::tooltip::Tooltip::new(format!(
+                    "Open {}:{} in the editor",
+                    location.path, location.line
+                ))
+                .build(window, cx)
             })
             .into_any_element()
     }
@@ -3494,7 +3494,7 @@ impl LogView {
                         div()
                             .debug_selector(|| "log-full-message".into())
                             .whitespace_normal()
-                            .child(field.value.clone()),
+                            .child(wrapped_label("log-full-message-text", field.value.clone())),
                     ),
             )
         }));
