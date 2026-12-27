@@ -1016,40 +1016,6 @@ class HelperFlowTests(unittest.TestCase):
                     self.assertEqual(workspace.main(), int(failed is not None))
                 self.assertEqual(completed, {"ordinary-0", "ordinary-1", "logs", "reveal"})
 
-    def test_workspace_shaper_case_leaves_its_shard_and_follows_the_log_cases(self):
-        names = ['ordinary::case0', 'ordinary::case2', 'reader_log::case',
-                 'platform::reveal::tests::case', workspace.SHAPER, workspace.SHAPER + '_too']
-        inventory = subprocess.CompletedProcess([], 0, stdout=''.join(
-            name + ': test\n' for name in names), stderr='')
-        for failed in (None, 'logs', 'shaper'):
-            with self.subTest(failed=failed):
-                seen, order = [], []
-                lock = threading.Lock()
-
-                def execute(name, arguments, expected):
-                    selected = [item for item in names if
-                                (item in arguments if '--exact' in arguments else arguments[0] in item)]
-                    self.assertEqual(len(selected), expected)
-                    if name == 'shaper':
-                        self.assertEqual(selected, [workspace.SHAPER])
-                        self.assertIn('--test-threads=1', arguments)
-                        with lock:
-                            self.assertIn('logs', order)
-                    with lock:
-                        seen.extend(selected)
-                        order.append(name)
-                    return name != failed
-
-                with patch.object(workspace.subprocess, 'run', return_value=inventory), \
-                        patch.object(workspace, 'run', side_effect=execute), \
-                        contextlib.redirect_stdout(io.StringIO()):
-                    self.assertEqual(workspace.main(), int(failed is not None))
-                self.assertCountEqual(seen, names)
-                self.assertEqual(order[-1], 'reveal')
-        # A renamed test would silently return to its shard's tail.
-        source = (ROOT / 'crates/okilum-shell-platform/src/platform/shaped_line_cache.rs').read_text()
-        self.assertIn(f"fn {workspace.SHAPER.rsplit('::', 1)[1]}()", source)
-
     def test_workspace_exact_shards_preserve_duplicate_and_prefix_names_once(self):
         names = ['ordinary::case0', 'ordinary::case2', 'ordinary::case0',
                  'ordinary::case0::nested', 'reader_log::case',

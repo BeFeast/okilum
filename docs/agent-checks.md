@@ -496,11 +496,11 @@ and the job reached its own 100 minutes:
 | ordinary, run 52092439882 | 168 s | 1087 s | 334 s | 709 s, 561 s |
 | slow, run 52080973228 (two attempts) | 232 s, 224 s | stopped at 1320 s | 441 s, 422 s | unfinished |
 
-One single-threaded test, the comparison of multi-megabyte lines with the
-platform shaper, took about 173 s and kept the longer shard waiting for about
-120 s with nothing else to run in that target. It now follows the serial Log
-cases as its own partition `shaper`: still one run, still counted, and never
-more test threads at once than before.
+Hosted runners differ by CPU: the ordinary one above is an Intel Xeon 6973P-C,
+the slow one an AMD EPYC 7763 (`lscpu` is in each job's log). Halfway through,
+the slow runner had needed about 1.9 times the ordinary time for the same tests,
+so the tests alone need an estimated 1440 s there. The 1800 s deadline leaves
+25 % above that estimate; it is not a measured complete slow run.
 
 The complete workspace invocation isolates Reader Log and private reveal-bus cases
 in separate serial processes; ordinary cases run with four test threads.
