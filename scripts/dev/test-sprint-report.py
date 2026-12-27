@@ -1401,8 +1401,8 @@ class SyncHelperTests(ProcessFixtures, unittest.TestCase):
             self.assertEqual(old.wait(timeout=5), -signal.SIGTERM)
             self.assertIn('runs from the new bundle', output)
 
-    # Sparkle's part: a new bundle at the same path, the old one deleted.
-    SPARKLE = ('rm -rf "$app"; mkdir -p "$app/Contents/MacOS"; '
+    # Sparkle's part: the old bundle is moved away and deleted, a new one is at the same path.
+    SPARKLE = ('mv "$app" "$HOME/trash"; rm -rf "$HOME/trash"; mkdir -p "$app/Contents/MacOS"; '
                'cp "$HOME/sleeper" "$app/Contents/MacOS/$SYNC_HELPER"\n')
 
     def test_repeated_snapshots_follow_the_process_and_never_go_stale(self):
@@ -1446,6 +1446,17 @@ class SyncHelperTests(ProcessFixtures, unittest.TestCase):
                          + self.SWAP + 'restart_old_sync_helper "$old_sync_helper"')
             self.assertEqual(output.count('the process list could not be read'), 1, output)
             self.assertEqual(old.wait(timeout=5), -signal.SIGTERM)
+
+    def test_a_deleted_program_has_no_path(self):
+        with self.fixture() as (state, app, kept, start, run):
+            old = start(app / LAUNCHD_NAME, LAUNCHD_NAME)
+            kernel = MODULE['KernelProcesses']()
+            self.assertEqual(kernel.path(old.pid), str(app / LAUNCHD_NAME))
+            app.rename(state / 'trash')
+            self.assertEqual(kernel.path(old.pid), str(state / 'trash' / LAUNCHD_NAME))
+            shutil.rmtree(state / 'trash')
+            with self.assertRaises(FileNotFoundError):
+                kernel.path(old.pid)
 
     def test_a_known_process_counts_only_as_the_same_helper(self):
         gone = FileNotFoundError(2, 'gone')
@@ -1820,7 +1831,7 @@ exec {shlex.quote(sys.executable)} "$@"
                 (home / 'bin/launchctl').write_text(LAUNCHCTL)
                 old = start(app / LAUNCHD_NAME, LAUNCHD_NAME)
                 with (home / 'bin/osascript').open('a') as quit_stub:
-                    quit_stub.write('rm "$OKILUM_SPRINT_APP/' + LAUNCHD_NAME + '"\n'
+                    quit_stub.write('mv "$OKILUM_SPRINT_APP/' + LAUNCHD_NAME + '" "$HOME/trash"; rm "$HOME/trash"\n'
                                     'cp "$HOME/sleeper" "$OKILUM_SPRINT_APP/' + LAUNCHD_NAME + '"\n')
                 if restarted_by_app:
                     # The first check of the new bundle stands for the moment the app starts.

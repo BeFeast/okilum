@@ -449,7 +449,15 @@ class KernelProcesses:
             return path
         buffer = ctypes.create_string_buffer(4096)
         self.call(self.libproc.proc_pidpath, pid, buffer, len(buffer))
-        return os.fsdecode(buffer.value)
+        path = os.fsdecode(buffer.value)
+        # macOS can go on naming the last path of a deleted file.
+        try:
+            os.lstat(path)
+        except NotADirectoryError as error:
+            raise FileNotFoundError(errno.ENOENT, 'program file deleted') from error
+        except PermissionError:
+            pass
+        return path
 
 
 def same_program(path, executable):
