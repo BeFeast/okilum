@@ -29,7 +29,6 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures = "0.3"
 gpui = { package = "okilum-gpui", path = "../okilum-gpui" }
 gpui-component = { workspace = true, features = ["tree-sitter-languages"] }
-gpui_platform.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "tiff", "webp"] }
 log = "0.4"
 okilum-core = { workspace = true, default-features = false }
@@ -41,6 +40,7 @@ okilum-shell-editor = { path = "../okilum-shell-editor" }
 okilum-shell-feedback = { path = "../okilum-shell-feedback" }
 okilum-shell-kit = { path = "../okilum-shell-kit" }
 okilum-t3 = { path = "../okilum-t3" }
+okilum-text-platform = { path = "../okilum-text-platform" }
 okilum-write-authority = { path = "../okilum-write-authority" }
 oklabs-feedback-client = { path = "../oklabs-feedback-client" }
 percent-encoding = "2"
@@ -50,11 +50,9 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 serde.workspace = true
 serde_json = "1"
 sha2 = "0.10"
-smallvec = "1"
 sysinfo = { version = "=0.31.4", default-features = false, features = ["system"] }
 tempfile = "3"
 time = { version = "0.3", features = ["formatting", "parsing", "local-offset"] }
-unicode-bidi = "0.3.18"
 unicode-linebreak = "0.1.5"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
@@ -66,6 +64,8 @@ okilum-write-authority = { path = "../okilum-write-authority", features = ["test
 okilum-core = { workspace = true, features = ["test-support"] }
 okilum-shell-kit = { path = "../okilum-shell-kit", features = ["test-support"] }
 gpui = { package = "okilum-gpui", path = "../okilum-gpui", features = ["test-support"] }
+gpui_platform.workspace = true
+unicode-bidi = "0.3.18"
 unicode-segmentation = "1.12.0"
 
 [target.'cfg(windows)'.dev-dependencies]
