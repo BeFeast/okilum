@@ -40,7 +40,8 @@ steps:
   - id: focus-right-while-saving
     keys: [Right]
     mods: [ctrl, alt]
-    vault_text_within: 40
+    # Two saves with every fsync slowed took 35 s; main never writes the text.
+    vault_text_within: 90
     vault_text:
       scenario.md: |-
         # Harbor notes
