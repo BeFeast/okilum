@@ -242,6 +242,8 @@ pub(super) struct Editing {
     recovery_pending: Option<recovery::Pending>,
     save_pending: bool,
     explicit_save: explicit_save::ExplicitSave,
+    /// The notice about this note while its pane is not active (#4430).
+    away_notice: Option<reader_toast::Notice>,
     /// The text an autosave is writing on a worker (#1353).
     autosaving: Option<DraftText>,
     autosave_schedule: AutosaveSchedule,
@@ -653,6 +655,7 @@ impl Editing {
             recovery_pending,
             save_pending,
             explicit_save,
+            away_notice,
             autosaving,
             autosave_schedule,
             focus_save_pending,
@@ -696,6 +699,7 @@ impl Editing {
             recovery_pending,
             save_pending,
             explicit_save,
+            away_notice,
             autosaving,
             autosave_schedule,
             focus_save_pending,
@@ -1863,6 +1867,7 @@ impl Reader {
             recovery_pending: None,
             save_pending: false,
             explicit_save: Default::default(),
+            away_notice: None,
             autosaving: None,
             autosave_schedule: Default::default(),
             focus_save_pending: false,
@@ -1969,7 +1974,6 @@ impl Reader {
         };
         editing.save_pending = true;
         let input_id = editing.input.entity_id();
-        let pane = self.pane.id();
         cx.notify();
         // Yield one frame so queued explicit Save is visible. Lifecycle saves
         // remain synchronous: quitting/navigation never relies on this task.
@@ -1978,13 +1982,8 @@ impl Reader {
                 .timer(std::time::Duration::from_millis(32))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.run_for_pane_without_window(pane, cx, move |this, cx| {
-                    if this
-                        .pane
-                        .editing
-                        .as_ref()
-                        .is_some_and(|e| e.input.entity_id() == input_id && e.save_pending)
-                    {
+                this.for_editor(input_id, cx, |this, cx| {
+                    if this.pane.editing.as_ref().is_some_and(|e| e.save_pending) {
                         this.save_explicit(cx);
                     }
                 });
@@ -2550,7 +2549,7 @@ impl Reader {
         // This save checks the disk itself, so a deferred refresh is moot.
         editing.refresh_deferred = false;
         editing.autosaving = None;
-        editing.explicit_save = Default::default();
+        let asked = std::mem::take(&mut editing.explicit_save) != Default::default();
         // Lifecycle commands may run before SourceMutation subscribers. Capture
         // the canonical native revision directly, even in that same UI turn.
         let snapshot = editing.input.read(cx).source_snapshot();
@@ -2645,6 +2644,20 @@ impl Reader {
             // callback only protected the draft. It must not consume Save.
             self.pane.editing.as_mut().unwrap().save_pending = true;
         }
+        // The worker's answer to a Save is ignored after this one, so what it
+        // would have done with a conflict is done here (#4430).
+        if !saved
+            && protected
+            && asked
+            && self.pane.deleted_note.is_none()
+            && self
+                .pane
+                .editing
+                .as_ref()
+                .is_some_and(|e| e.conflict_detected && e.conflict.disk().is_some())
+        {
+            self.keep_both_source(cx);
+        }
         if !saved {
             self.describe_source_conflict(cx);
         }
@@ -2712,13 +2725,15 @@ impl Reader {
         {
             return;
         }
-        // Mid-composition text is not what the person typed yet; the commit
-        // is an edit of its own and schedules the next autosave.
-        if editing
+        // Mid-composition text is not what the person typed yet. The commit is
+        // an edit of its own, but a composition can also end without one.
+        // Live Preview keeps its own mark, which the input does not know.
+        let marked = editing
             .input
-            .update(cx, |input, cx| input.marked_text_range(window, cx))
-            .is_some()
-        {
+            .update(cx, |input, cx| input.marked_text_range(window, cx));
+        if marked.is_some() || editing.live_host.read(cx).composing(cx) {
+            editing.autosave_schedule.deadline = None;
+            self.schedule_autosave(input_id, epoch, cx);
             return;
         }
         if !editing.store.has_pending_revision() {
@@ -2780,13 +2795,13 @@ impl Reader {
                 protected,
             )
         });
-        // The autosave belongs to this pane's editor even if another pane is
+        // The save belongs to this pane's editor even if another pane is
         // active when it finishes (#773).
         let pane = self.pane.id();
         cx.spawn(async move |this, cx| {
             let (result, stamp, rules_revision, conflict, protected) = worker.await;
             let _ = this.update(cx, move |this, cx| {
-                this.run_for_pane_without_window(pane, cx, move |this, cx| {
+                this.for_saved_editor(pane, input_id, cx, move |this, cx| {
                     let accepted = matches!(&result, Ok(Save::Saved))
                         && this.pane.editing.as_ref().is_some_and(|editing| {
                             editing.input.entity_id() == input_id
@@ -2828,7 +2843,12 @@ impl Reader {
         let Some(editing) = &mut self.pane.editing else {
             return;
         };
-        if editing.input.entity_id() != input_id || editing.autosaving.as_ref() != Some(&text) {
+        // A save on the UI thread came after this one started: it decided, and
+        // a save running now is a newer one.
+        if editing.input.entity_id() != input_id
+            || editing.saves != saves
+            || editing.autosaving.as_ref() != Some(&text)
+        {
             return;
         }
         editing.autosaving = None;
@@ -2840,12 +2860,7 @@ impl Reader {
         let had_save_failed = editing.save_failed;
         let had_conflict = editing.conflict_detected;
         let had_notice = self.link_notice.clone();
-        // A save on the UI thread came after this one started; it decided.
         editing.source_status.set(None);
-        if editing.saves != saves {
-            cx.notify();
-            return;
-        }
         match result {
             Ok(Save::Saved) => {
                 // The recovery copy of a large note is written off the UI thread too.
@@ -2861,23 +2876,28 @@ impl Reader {
                         .spawn(async move { write.persist() })
                         .await;
                     let _ = this.update(cx, |this, cx| {
-                        let Some(editing) = this.pane.editing.as_mut().filter(|e| {
-                            e.input.entity_id() == input_id && e.recovery_epoch == epoch
-                        }) else {
-                            return;
-                        };
-                        editing.protecting = false;
-                        editing.save_status.update(cx, |_, cx| cx.notify());
-                        if let Err(error) = result {
-                            editing.save_failed = true;
-                            diagnostic_error!(
-                                "Autosaved, but recovery acknowledgement failed: {error:#}"
-                            );
-                            this.link_notice = Some(DRAFT_WRITE_NOTICE.into());
-                            cx.notify();
-                        } else if this.panels.notes && this.has_open_vault_notes() {
-                            cx.notify();
-                        }
+                        this.for_editor(input_id, cx, |this, cx| {
+                            let Some(editing) = this
+                                .pane
+                                .editing
+                                .as_mut()
+                                .filter(|e| e.recovery_epoch == epoch)
+                            else {
+                                return;
+                            };
+                            editing.protecting = false;
+                            editing.save_status.update(cx, |_, cx| cx.notify());
+                            if let Err(error) = result {
+                                editing.save_failed = true;
+                                diagnostic_error!(
+                                    "Autosaved, but recovery acknowledgement failed: {error:#}"
+                                );
+                                this.link_notice = Some(DRAFT_WRITE_NOTICE.into());
+                                cx.notify();
+                            } else if this.panels.notes && this.has_open_vault_notes() {
+                                cx.notify();
+                            }
+                        });
                     });
                 })
                 .detach();
@@ -2942,9 +2962,14 @@ impl Reader {
     /// result has updated the store (#1376).
     fn refresh_after_autosave(&mut self, cx: &mut Context<Self>) {
         let handle = self.reader_window;
+        let pane = self.pane.id();
         cx.spawn(async move |this, cx| {
             let _ = handle.update(cx, |_, window, cx| {
-                let _ = this.update(cx, |this, cx| this.refresh_source_in_background(window, cx));
+                let _ = this.update(cx, |this, cx| {
+                    this.run_for_pane(pane, window, cx, |this, window, cx| {
+                        this.refresh_source_in_background(window, cx)
+                    })
+                });
             });
         })
         .detach();

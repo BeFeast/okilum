@@ -474,6 +474,20 @@ impl EditorMut<'_, '_> {
         self.reader.save_source(self.cx)
     }
 
+    /// What Ctrl+S does after its short delay. The worker it starts has not
+    /// run yet when this returns.
+    pub fn save_explicit(&mut self) {
+        self.reader.save_explicit(self.cx);
+    }
+
+    pub fn resolve_source(&mut self, reload: bool, window: &mut Window) {
+        self.reader.resolve_source(reload, window, self.cx);
+    }
+
+    pub fn live_host(&self) -> Entity<okilum_shell_editor::live_preview_host::LivePreviewHost> {
+        self.reader.pane.editing.as_ref().unwrap().live_host.clone()
+    }
+
     /// Ctrl+S / ⌘S.
     pub fn request_source_save(&mut self) {
         self.reader.request_source_save(self.cx);

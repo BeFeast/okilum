@@ -1137,3 +1137,144 @@ fn issue4430_a_save_without_a_recovery_copy_says_so(cx: &mut TestAppContext) {
     f.reader
         .read_with(visual, |r| assert!(r.link_notice().is_none()));
 }
+
+fn copies(f: &Fixture) -> Vec<String> {
+    std::fs::read_dir(f.file.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| *p != f.file && p.extension().is_some_and(|e| e == "md"))
+        .map(|p| std::fs::read_to_string(p).unwrap())
+        .collect()
+}
+
+/// #4430: the key itself, long before the automatic save is due.
+#[gpui::test]
+fn issue4430_the_save_key_writes_the_note(cx: &mut TestAppContext) {
+    let (f, visual) = open(cx, "original");
+    type_at_start(&f, visual, "a");
+    let entity = input(&f, visual);
+    visual.update(|window, cx| entity.focus_handle(cx).focus(window, cx));
+    visual.run_until_parked();
+    assert_eq!(on_disk(&f), "original");
+    press(visual, "s");
+    wait(visual, 40);
+    assert_eq!(on_disk(&f), "aoriginal");
+}
+
+/// #4430 review: a Save meets an outside change, and Read or another save on
+/// the UI thread comes before the worker's answer. The copy is still made, so
+/// Reload cannot take the text away.
+#[gpui::test]
+fn issue4430_a_save_overtaken_by_another_still_keeps_both(cx: &mut TestAppContext) {
+    for waiting in [false, true] {
+        for read in [false, true] {
+            let (f, visual) = open(cx, "original");
+            type_at_start(&f, visual, "a");
+            std::fs::write(&f.file, "theirs").unwrap();
+            f.reader.update_in(visual, |r, window| {
+                r.save_explicit();
+                if waiting {
+                    r.save_explicit();
+                }
+                if read {
+                    r.toggle_source(window);
+                } else {
+                    assert!(!r.save_source());
+                }
+            });
+            visual.run_until_parked();
+            assert_eq!(on_disk(&f), "theirs");
+            assert_eq!(copies(&f), ["aoriginal"], "waiting {waiting}, read {read}");
+            f.reader
+                .update_in(visual, |r, window| r.resolve_source(true, window));
+            visual.run_until_parked();
+            assert_eq!(text(&f, visual), "theirs");
+            assert_eq!(copies(&f), ["aoriginal"]);
+            visual.update(|window, _| window.remove_window());
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    Commit,
+    CancelWithAnEdit,
+    /// The input method lets go of the text and reports nothing.
+    CancelSilently,
+}
+
+/// #4430 review: unfinished input method text stays out of the file, for a
+/// Save that waits for another one and for one pressed inside the composition.
+/// The Save runs once the composition is over, however it ends.
+#[gpui::test]
+fn issue4430_a_save_waits_for_the_composition(cx: &mut TestAppContext) {
+    for live in [false, true] {
+        for waiting in [true, false] {
+            for end in [End::Commit, End::CancelWithAnEdit, End::CancelSilently] {
+                let case = format!("live {live}, waiting {waiting}, {end:?}");
+                let (f, visual) = open(cx, "original");
+                if live {
+                    f.reader
+                        .update_in(visual, |r, window| r.set_live_preview(true, window));
+                    visual.run_until_parked();
+                }
+                type_at_start(&f, visual, "a");
+                let entity = input(&f, visual);
+                f.reader.update_in(visual, |r, window| {
+                    let host = r.live_host();
+                    if waiting {
+                        r.save_explicit();
+                    }
+                    if live {
+                        host.update(r.cx(), |h, cx| {
+                            h.replace_and_mark_text_in_range(Some(0..0), "か", None, window, cx)
+                        });
+                    } else {
+                        entity.update(r.cx(), |i, cx| {
+                            i.replace_and_mark_text_in_range(Some(0..0), "か", None, window, cx)
+                        });
+                    }
+                    r.save_explicit();
+                });
+                visual.run_until_parked();
+                // Long enough for the automatic save as well.
+                wait(visual, 2500);
+                let before = if waiting { "aoriginal" } else { "original" };
+                assert_eq!(on_disk(&f), before, "{case}: not the unfinished text");
+                f.reader.update_in(visual, |r, window| {
+                    let host = r.live_host();
+                    let finish = |i: &mut dyn FnMut(&str)| match end {
+                        End::Commit => i("漢"),
+                        _ => i(""),
+                    };
+                    if end == End::CancelSilently {
+                        if live {
+                            host.update(r.cx(), |h, cx| h.unmark_text(window, cx));
+                        } else {
+                            entity.update(r.cx(), |i, cx| i.unmark_text(window, cx));
+                        }
+                    } else if live {
+                        host.update(r.cx(), |h, cx| {
+                            finish(&mut |t| h.replace_text_in_range(None, t, window, cx))
+                        });
+                    } else {
+                        entity.update(r.cx(), |i, cx| {
+                            finish(&mut |t| i.replace_text_in_range(None, t, window, cx))
+                        });
+                    }
+                });
+                visual.run_until_parked();
+                // Before the automatic save can be due.
+                wait(visual, 150);
+                let after = match end {
+                    End::Commit => "漢aoriginal",
+                    End::CancelWithAnEdit => "aoriginal",
+                    End::CancelSilently => "かaoriginal",
+                };
+                assert_eq!(text(&f, visual), after, "{case}: control");
+                assert_eq!(on_disk(&f), after, "{case}: the Save was kept");
+                visual.update(|window, _| window.remove_window());
+            }
+        }
+    }
+}

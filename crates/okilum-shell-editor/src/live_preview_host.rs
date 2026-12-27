@@ -756,6 +756,11 @@ impl LivePreviewHost {
         (*revision == self.input.read(cx).document_revision()).then(|| range.clone())
     }
 
+    /// An input method composition is open here.
+    pub fn composing(&self, cx: &App) -> bool {
+        self.marked_range(cx).is_some()
+    }
+
     fn current_active(&self, cx: &App) -> ActiveSource {
         let (anchor, head) = self.selection_endpoints(cx);
         let composition = self

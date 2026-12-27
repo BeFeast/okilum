@@ -228,6 +228,30 @@ impl PaneReader {
         });
     }
 
+    /// Save, type `typed`, Save again and go to the other pane, all before the
+    /// worker of the first Save has run.
+    pub fn save_type_save_and_leave(&self, visual: &mut VisualTestContext, typed: Option<&str>) {
+        self.entity.update_in(visual, |r, window, cx| {
+            r.save_explicit(cx);
+            if let Some(typed) = typed {
+                let input = r.pane.editing.as_ref().unwrap().input().clone();
+                input.update(cx, |input, cx| {
+                    input.replace_text_in_range(Some(0..0), typed, window, cx)
+                });
+                r.save_explicit(cx);
+            }
+            r.focus_other_pane(window, cx);
+        });
+    }
+
+    /// The other pane's note is shown as saved, with nothing left to protect.
+    pub fn other_is_clean(&self, visual: &mut VisualTestContext) -> bool {
+        self.entity.read_with(visual, |r, cx| {
+            let other = &r.split.as_ref().unwrap().other;
+            !other.editing.as_ref().unwrap().is_dirty(cx)
+        })
+    }
+
     pub fn leave_source(&self, visual: &mut VisualTestContext) -> bool {
         self.entity.update(visual, |r, cx| r.leave_source(cx))
     }

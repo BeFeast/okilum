@@ -367,6 +367,7 @@ impl Reader {
     /// Replays what the now-active pane finished while it was inactive, then
     /// publishes its pending first document.
     pub(super) fn resume_active_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.exchange_save_notices(cx);
         for work in std::mem::take(&mut self.pane.deferred) {
             work(self, window, cx);
         }
@@ -478,6 +479,7 @@ impl Reader {
             self.pane_activated(window, cx);
         } else {
             self.split = None;
+            self.show_away_notice(cx);
         }
         cx.notify();
         Ok(())

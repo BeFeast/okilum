@@ -974,3 +974,66 @@ fn split4350_a_link_without_the_focus_only_takes_the_focus(cx: &mut gpui::TestAp
         "control: it was the link"
     );
 }
+
+/// #4430 review: a second Save waits for the first one, and the other pane is
+/// made active before the worker answers. Both texts reach the file with the
+/// pane still inactive, and the active pane is not touched.
+#[gpui::test]
+fn issue4430_a_waiting_save_runs_in_the_inactive_pane(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    let a = note_path(&reader, visual, "A.md");
+    let b = note_path(&reader, visual, "B.md");
+    reader.open_beside(visual, "B.md");
+    settle(visual);
+    reader.focus_other_pane(visual);
+    settle(visual);
+    assert_eq!(reader.current_rel(visual), "A.md");
+    start_editing(&reader, visual, "one ");
+    reader.save_type_save_and_leave(visual, Some("two "));
+    visual.run_until_parked();
+    assert_eq!(reader.current_rel(visual), "B.md", "A is not active");
+    assert_eq!(
+        std::fs::read_to_string(&a).unwrap(),
+        "two one # A\n\nBody A.\n"
+    );
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "# B\n\nBody B.\n");
+    assert!(reader.editing_value(visual).is_none(), "B is not edited");
+    assert_eq!(reader.link_notice(visual), None);
+    assert!(
+        reader.other_is_clean(visual),
+        "nothing left over that would block a move"
+    );
+}
+
+/// The same with an outside change: the copy is made and the window says so,
+/// with the pane named. The notice becomes the pane's own when it is active.
+#[gpui::test]
+fn issue4430_a_conflict_of_the_inactive_pane_is_told(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    let a = note_path(&reader, visual, "A.md");
+    reader.open_beside(visual, "B.md");
+    settle(visual);
+    reader.focus_other_pane(visual);
+    settle(visual);
+    start_editing(&reader, visual, "mine ");
+    std::fs::write(&a, "theirs").unwrap();
+    reader.save_type_save_and_leave(visual, None);
+    visual.run_until_parked();
+    assert_eq!(reader.current_rel(visual), "B.md");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "theirs");
+    let copies = std::fs::read_dir(a.parent().unwrap())
+        .unwrap()
+        .filter(|e| {
+            let text = std::fs::read_to_string(e.as_ref().unwrap().path()).unwrap_or_default();
+            text.starts_with("mine ")
+        })
+        .count();
+    assert_eq!(copies, 1);
+    let notice = reader.link_notice(visual).expect("a visible notice");
+    assert!(notice.starts_with("In the other pane: "), "{notice}");
+    assert!(notice.contains("Both versions are kept"), "{notice}");
+    reader.focus_other_pane(visual);
+    visual.run_until_parked();
+    let own = reader.link_notice(visual).expect("still told");
+    assert!(own.starts_with("This file changed outside"), "{own}");
+}
