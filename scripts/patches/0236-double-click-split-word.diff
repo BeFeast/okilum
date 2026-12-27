@@ -1,0 +1,819 @@
+diff --git a/crates/base/src/text/inline.rs b/crates/base/src/text/inline.rs
+index 92cdcc9c..737a0351 100644
+--- a/crates/base/src/text/inline.rs
++++ b/crates/base/src/text/inline.rs
+@@ -1,6 +1,6 @@
+ mod selection_paint;
+ 
+-use super::state::ParagraphRows;
++use super::state::{ParagraphRows, SplitWord};
+ use crate::input::bidi_geometry::Geometry;
+ #[cfg(target_family = "wasm")]
+ use async_channel::bounded;
+@@ -1573,6 +1573,18 @@ impl Inline {
+             .unwrap_or_else(|| self.paragraph_rows.is_some_and(|rows| rows.rtl))
+     }
+ 
++    /// The part of `word` in this text.
++    fn part_of_word(&self, word: SplitWord) -> Option<Selection> {
++        let (source, range) = self.selection_source.as_ref()?;
++        let (start, end) = (word.start.max(range.start), word.end.min(range.end));
++        if state_key(source) != word.source || start >= end {
++            return None;
++        }
++        let (start, end) = (start - range.start, end - range.start);
++        (self.text.is_char_boundary(start) && self.text.is_char_boundary(end))
++            .then(|| Selection::new(start, end))
++    }
++
+     fn reading(&self) -> Reading {
+         Reading {
+             rtl: self.is_in_rtl_paragraph(),
+@@ -1639,6 +1651,9 @@ impl Inline {
+                         .map(|_| Selection::new(0, self.text.len())),
+                 );
+             }
++            if let Some(word) = selection.word {
++                return (is_selectable, true, self.part_of_word(word));
++            }
+             return (
+                 is_selectable,
+                 true,
+@@ -2245,14 +2260,19 @@ impl Element for Inline {
+                     .intersect(&mask_bounds);
+                 }
+                 adapter.register_inline(text_bounds);
+-                adapter.register_text_run(
+-                    crate::TextSelectionRun::new(
+-                        self.text.clone(),
+-                        text_layout.clone(),
+-                        hitbox.bounds,
+-                    )
+-                    .with_paragraph(self.selection_bounds, self.is_in_rtl_paragraph()),
+-                );
++                let mut run = crate::TextSelectionRun::new(
++                    self.text.clone(),
++                    text_layout.clone(),
++                    hitbox.bounds,
++                )
++                .with_paragraph(self.selection_bounds, self.is_in_rtl_paragraph());
++                if let Some((source, range)) = &self.selection_source
++                    && let Ok(whole) = source.lock()
++                    && range.len() < whole.text.len()
++                {
++                    run = run.with_piece(state_key(source), whole.text.clone(), range.start);
++                }
++                adapter.register_text_run(run);
+             }
+             let (source, range) = self
+                 .selection_source
+@@ -2355,6 +2375,7 @@ impl Element for Inline {
+                 let text_view_state = GlobalState::global(cx).text_view_state();
+                 let line_bounds = self.selection_bounds;
+                 let rtl = self.is_in_rtl_paragraph();
++                let selection_source = self.selection_source.clone();
+                 let paragraph_rows = self
+                     .paragraph_rows
+                     .or_else(|| line_bounds.map(ParagraphRows::single));
+@@ -2407,7 +2428,21 @@ impl Element for Inline {
+                         return;
+                     };
+ 
+-                    let selected_text = text[range.clone()].to_string();
++                    // The word goes on in other pieces of the paragraph.
++                    let split = selection_source
++                        .as_ref()
++                        .filter(|_| kind == TextViewMultiClickKind::Word)
++                        .and_then(|(source, piece)| split_word(source, piece.start, &range))
++                        .and_then(|(word, whole)| {
++                            let view = text_view_state.as_ref()?.read(cx);
++                            let bytes = word.start..word.end;
++                            let carets = view.selection_adapter.word_carets(word.source, &bytes)?;
++                            Some((word, whole, carets))
++                        });
++                    let (word, selected_text, (carets, rtl)) = match split {
++                        Some((word, whole, carets)) => (Some(word), whole, carets),
++                        None => (None, text[range.clone()].to_string(), (carets, (rtl, rtl))),
++                    };
+ 
+                     // This renderer owns multi-click selection. Prevent the
+                     // window selection layer from handling the same press.
+@@ -2423,9 +2458,12 @@ impl Element for Inline {
+                                 kind,
+                                 selected_text,
+                                 carets,
+-                                (rtl, rtl),
++                                rtl,
+                                 cx,
+                             );
++                            if let Some(word) = word {
++                                state.set_split_word(word);
++                            }
+                         });
+                     }
+                     cx.notify(current_view);
+@@ -2907,6 +2945,25 @@ fn range_boxes(glyphs: &[GlyphBox], range: Range<usize>) -> Vec<(usize, Pixels,
+     boxes
+ }
+ 
++/// The whole word at `range` of a piece that starts at byte `start` of the text
++/// of `source`, with its text, when the piece holds only a part of it.
++fn split_word(
++    source: &Arc<Mutex<InlineState>>,
++    start: usize,
++    range: &Range<usize>,
++) -> Option<(SplitWord, String)> {
++    let state = source.lock().ok()?;
++    let word = word_range_at(&state.text, start + range.start)?;
++    (word.len() > range.len()).then(|| {
++        let split = SplitWord {
++            source: state_key(source),
++            start: word.start,
++            end: word.end,
++        };
++        (split, state.text[word].to_owned())
++    })
++}
++
+ fn selection_for_multi_click(
+     text: &str,
+     text_layout: &TextLayout,
+diff --git a/crates/base/src/text/mod.rs b/crates/base/src/text/mod.rs
+index bcf56983..689315be 100644
+--- a/crates/base/src/text/mod.rs
++++ b/crates/base/src/text/mod.rs
+@@ -17,6 +17,8 @@ mod inline_virtual_tests;
+ mod rtl_code_rows_tests;
+ #[cfg(all(test, target_os = "linux"))]
+ mod rtl_underline_tests;
++#[cfg(all(test, target_os = "linux"))]
++mod split_word_tests;
+ mod link_pointer;
+ mod markdown_ext;
+ mod node;
+diff --git a/crates/base/src/text/selection_adapter.rs b/crates/base/src/text/selection_adapter.rs
+index 10516dc9..a89600b3 100644
+--- a/crates/base/src/text/selection_adapter.rs
++++ b/crates/base/src/text/selection_adapter.rs
+@@ -505,6 +505,16 @@ impl TextViewSelectionAdapter {
+         self.selection.set_local_selection(active, cx);
+     }
+ 
++    /// The carets of `word`, bytes of the text of `source`, where its pieces
++    /// painted.
++    pub(super) fn word_carets(
++        &self,
++        source: usize,
++        word: &std::ops::Range<usize>,
++    ) -> Option<crate::text_selection::UnitCarets> {
++        crate::text_selection::piece_carets(&self.frame.borrow().text_runs, source, word)
++    }
++
+     /// See [`TextSelectionHandle::hold_multi_click`].
+     pub(super) fn hold_multi_click(
+         &self,
+@@ -529,6 +539,11 @@ impl TextViewSelectionAdapter {
+         self.selection.snapshot(cx).is_some()
+     }
+ 
++    #[cfg(test)]
++    pub(super) fn painted_runs(&self) -> Vec<crate::TextSelectionRun> {
++        self.frame.borrow().text_runs.clone()
++    }
++
+     #[cfg(test)]
+     pub(super) fn text_bounds(&self) -> Vec<Bounds<Pixels>> {
+         self.frame.borrow().text_bounds.clone()
+diff --git a/crates/base/src/text/split_word_tests.rs b/crates/base/src/text/split_word_tests.rs
+new file mode 100644
+index 00000000..078385b9
+--- /dev/null
++++ b/crates/base/src/text/split_word_tests.rs
+@@ -0,0 +1,363 @@
++//! A double click takes the whole word when it is drawn in several pieces: on
++//! two or three rows, or around inline code or a link. Shaped with the
++//! platform's fonts: the test shaper has no visual order.
++use gpui::{
++    AppContext as _, Bounds, Context, Entity, IntoElement, Modifiers, MouseButton, MouseDownEvent,
++    MouseUpEvent, ParentElement as _, Pixels, Point, Render, Styled as _, TestAppContext,
++    TestDispatcher, VisualTestContext, Window, div, point, px,
++};
++use std::ops::Range;
++
++use super::{TextView, TextViewState, TextViewStyle};
++use crate::input::bidi_geometry::Geometry;
++
++/// "a small harbor on the coast" in Hebrew.
++const HARBOR: &str =
++    "\u{5e0}\u{5de}\u{5dc} \u{5e7}\u{5d8}\u{5df} \u{5e2}\u{5dc} \u{5d4}\u{5d7}\u{5d5}\u{5e3}";
++
++/// One Hebrew word of `len` letters.
++fn word(len: usize) -> String {
++    (0..len)
++        .map(|ix| char::from_u32(0x5d0 + (ix * 7 % 22) as u32).unwrap())
++        .collect()
++}
++
++struct Root(Entity<TextViewState>);
++
++impl Render for Root {
++    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++        let style = TextViewStyle::default().with_selection(gpui::red());
++        let view = TextView::new(&self.0).selectable(true).style(style);
++        div()
++            .size_full()
++            .child(crate::TextSelectionLayer)
++            .child(div().w(px(420.)).text_size(px(16.)).child(view))
++    }
++}
++
++/// A byte of a block's shown text.
++type Place = (usize, usize);
++
++struct Letter {
++    block: usize,
++    at: Range<usize>,
++    cell: Bounds<Pixels>,
++    piece: usize,
++}
++
++struct Page<'a> {
++    state: Entity<TextViewState>,
++    cx: &'a mut VisualTestContext,
++    shown: Vec<String>,
++}
++
++impl Page<'_> {
++    fn draw(&mut self) {
++        self.cx.run_until_parked();
++        self.cx.update(|window, cx| window.draw(cx).clear(cx));
++    }
++
++    /// Every character of the note where its piece painted it.
++    fn letters(&mut self) -> Vec<Letter> {
++        let runs = self
++            .state
++            .read_with(self.cx, |state, _| state.selection_adapter.painted_runs());
++        let (mut block, mut start) = (0, 0);
++        let mut letters = Vec::new();
++        for (piece, run) in runs.iter().enumerate() {
++            let text = run.text().as_ref();
++            // The newline between two lines of code is in no piece.
++            if self.shown[block][start..].starts_with('\n') {
++                start += 1;
++            }
++            if self.shown[block][start..].is_empty() {
++                (block, start) = (block + 1, 0);
++            }
++            let rest = &self.shown[block][start..];
++            assert!(rest.starts_with(text), "{text:?} is next in {rest:?}");
++            let lines = run.layout().line_layouts();
++            assert!(lines.len() == 1 && lines[0].wrap_boundaries.is_empty());
++            let origin = run.layout().bounds().origin;
++            let height = run.layout().line_height();
++            for cell in Geometry::from_layout(text, &lines[0].unwrapped_layout).cells {
++                letters.push(Letter {
++                    block,
++                    at: start + cell.source.start..start + cell.source.end,
++                    cell: Bounds::from_corners(
++                        origin + point(cell.left, px(0.)),
++                        origin + point(cell.right, height),
++                    ),
++                    piece,
++                });
++            }
++            start += text.len();
++        }
++        letters
++    }
++
++    fn middle(&mut self, (block, byte): Place) -> Point<Pixels> {
++        let letters = self.letters();
++        let letter = letters
++            .iter()
++            .find(|letter| letter.block == block && letter.at.contains(&byte));
++        letter.expect("the letter is drawn").cell.center()
++    }
++
++    fn find(&self, block: usize, text: &str) -> Range<usize> {
++        let start = self.shown[block].find(text).expect("the text is shown");
++        start..start + text.len()
++    }
++
++    /// The first byte of every piece `word` is drawn in.
++    fn pieces(&mut self, block: usize, word: &Range<usize>) -> Vec<usize> {
++        let mut letters = self.letters();
++        letters.retain(|letter| letter.block == block && word.contains(&letter.at.start));
++        letters.sort_by_key(|letter| letter.at.start);
++        letters.dedup_by_key(|letter| letter.piece);
++        letters.iter().map(|letter| letter.at.start).collect()
++    }
++
++    /// Double click at `from` and drag to `to`, then check that the text from
++    /// `start` to `end` is selected, copied and highlighted, and nothing else.
++    fn check(&mut self, from: Place, to: Option<Place>, start: Place, end: Place) {
++        let (a, b) = (self.middle(from), to.map(|to| self.middle(to)));
++        let (button, modifiers) = (MouseButton::Left, Modifiers::default());
++        for click_count in 1..=2 {
++            self.cx.simulate_event(MouseDownEvent {
++                button,
++                position: a,
++                modifiers,
++                click_count,
++                first_mouse: false,
++            });
++            self.draw();
++            if click_count == 2
++                && let Some(b) = b
++            {
++                for part in [0.5, 1.] {
++                    self.cx.simulate_mouse_move(a + (b - a) * part, button, modifiers);
++                    self.draw();
++                }
++            }
++            self.cx.simulate_event(MouseUpEvent {
++                button,
++                position: b.filter(|_| click_count == 2).unwrap_or(a),
++                modifiers,
++                click_count,
++            });
++            self.draw();
++        }
++        let range = |block: usize| {
++            let from = if block == start.0 { start.1 } else { 0 };
++            let to = if block == end.0 { end.1 } else { self.shown[block].len() };
++            from..to
++        };
++        let wanted: Vec<_> = (start.0..=end.0)
++            .map(|block| &self.shown[block][range(block)])
++            .collect();
++        let wanted = wanted.join("\n");
++        let case = format!("{from:?} to {to:?}");
++        let copied = self
++            .cx
++            .update(crate::TextSelection::selected_text);
++        assert_eq!(copied.trim_end_matches('\n'), wanted, "{case}");
++        let wanted: Vec<_> = (0..self.shown.len())
++            .map(|block| if (start.0..=end.0).contains(&block) { range(block) } else { 0..0 })
++            .collect();
++        let marks: Vec<Bounds<Pixels>> = self.cx.update(|window, _| {
++            let scale = window.scale_factor();
++            let quads = window.painted_quads().into_iter();
++            quads
++                .filter(|quad| quad.background == gpui::red().into())
++                .map(|quad| quad.bounds.map(|value| px(value.0 / scale)))
++                .collect()
++        });
++        for letter in self.letters() {
++            let text = &self.shown[letter.block][letter.at.clone()];
++            if text.trim().is_empty() {
++                continue;
++            }
++            assert_eq!(
++                marks.iter().any(|mark| mark.contains(&letter.cell.center())),
++                wanted[letter.block].contains(&letter.at.start),
++                "{case}: the highlight at {text:?}, {:?} of block {}",
++                letter.at,
++                letter.block
++            );
++        }
++        // Away from the text, for a press that starts anew.
++        self.cx
++            .simulate_click(point(px(700.), px(700.)), Modifiers::default());
++        self.draw();
++    }
++}
++
++/// `note` shown as the blocks `shown`.
++fn with_page(note: &str, shown: &[&str], check: impl FnOnce(&mut Page)) {
++    let mut cx = TestAppContext::build_with_text_system(
++        TestDispatcher::new(0),
++        None,
++        gpui_platform::current_platform(true).text_system(),
++    );
++    cx.update(crate::init);
++    {
++        let (root, cx) =
++            cx.add_window_view(|_, cx| Root(cx.new(|cx| TextViewState::markdown(note, cx))));
++        cx.simulate_resize(gpui::size(px(1000.), px(900.)));
++        let state = root.read_with(cx, |root, _| root.0.clone());
++        let shown = shown.iter().map(|text| text.to_string()).collect();
++        let mut page = Page { state, cx, shown };
++        page.draw();
++        check(&mut page);
++    }
++    cx.executor().forbid_parking();
++    cx.quit();
++}
++
++/// A double click on each piece of `word` in the block `block` selects it, and a
++/// drag from there goes on by words to every place of `to`.
++fn check_word(page: &mut Page, block: usize, word: &str, pieces: usize, to: &[(Place, Place)]) {
++    let word = page.find(block, word);
++    let parts = page.pieces(block, &word);
++    assert_eq!(parts.len(), pieces, "pieces of the word: {parts:?}");
++    for part in parts {
++        let from = (block, part);
++        page.check(from, None, (block, word.start), (block, word.end));
++        for (at, edge) in to {
++            if *at < from {
++                page.check(from, Some(*at), *edge, (block, word.end));
++            } else {
++                page.check(from, Some(*at), (block, word.start), *edge);
++            }
++            // The other way, from the ordinary word to the piece.
++            if *at < from {
++                page.check(*at, Some(from), *edge, (block, word.end));
++            } else {
++                page.check(*at, Some(from), (block, word.start), *edge);
++            }
++        }
++    }
++}
++
++/// The places to drag to around a word in the middle one of three paragraphs:
++/// a word beside it on each side and one in each other paragraph.
++fn around(text: &str, side: &str) -> Vec<(Place, Place)> {
++    let last = text.rfind(' ').unwrap() + 1;
++    let first = text.find(' ').unwrap();
++    let near = side.find(' ').unwrap() + 1;
++    let near_end = near + side[near..].find(' ').unwrap();
++    vec![
++        ((1, 0), (1, 0)),
++        ((1, last), (1, text.len())),
++        ((0, near), (0, near)),
++        ((2, near), (2, near_end)),
++        ((1, first - 1), (1, 0)),
++    ]
++}
++
++/// `before`, the word and `after`: the word is `shown` and written `markdown`.
++fn check_paragraph(before: &str, markdown: &str, shown: &str, after: &str, pieces: usize) {
++    let text = format!("{before} {shown} {after}");
++    let note = format!("{HARBOR}\n\n{before} {markdown} {after}\n\n{HARBOR}\n");
++    let mut to = around(&text, HARBOR);
++    if !before.is_ascii() {
++        // The byte before the space is inside the last letter.
++        to.pop();
++    }
++    with_page(&note, &[HARBOR, &text, HARBOR], |page| {
++        check_word(page, 1, shown, pieces, &to);
++    });
++}
++
++#[test]
++fn a_hebrew_word_on_two_rows_is_selected_whole() {
++    let word = word(60);
++    check_paragraph(HARBOR, &word, &word, HARBOR, 2);
++}
++
++#[test]
++fn a_hebrew_word_on_three_rows_is_selected_whole() {
++    let word = word(112);
++    check_paragraph(HARBOR, &word, &word, HARBOR, 3);
++}
++
++#[test]
++fn a_partly_bold_word_on_two_rows_is_selected_whole() {
++    let word = word(60);
++    let markdown = format!("{}**{}**{}", &word[..20], &word[20..40], &word[40..]);
++    check_paragraph(HARBOR, &markdown, &word, HARBOR, 2);
++}
++
++#[test]
++fn a_word_with_a_link_in_it_is_selected_whole() {
++    let word = word(60);
++    let link = format!("{}[{}](https://example.com){}", &word[..20], &word[20..40], &word[40..]);
++    check_paragraph(HARBOR, &link, &word, HARBOR, 2);
++}
++
++#[test]
++fn a_word_with_inline_code_in_it_is_selected_whole() {
++    let word = word(9);
++    let markdown = format!("{}`{}`{}", &word[..6], &word[6..12], &word[12..]);
++    check_paragraph(HARBOR, &markdown, &word, HARBOR, 3);
++    // Latin text breaks into the same pieces.
++    check_paragraph("The old", "har`bor`side", "harborside", "by the bay", 3);
++}
++
++/// Not a drag along or back over a row that starts in Latin and goes on in
++/// Hebrew: it is laid out from the left, in a paragraph read from the right.
++/// That is so for a word in one piece as well.
++#[test]
++fn a_latin_word_on_two_rows_of_a_hebrew_paragraph_is_selected_whole() {
++    let word = "lighthouse".repeat(6);
++    let text = format!("{HARBOR} {word} {HARBOR}");
++    let near = HARBOR.find(' ').unwrap() + 1;
++    let below = ((2, near), (2, near + HARBOR[near..].find(' ').unwrap()));
++    let note = format!("{HARBOR}\n\n{text}\n\n{HARBOR}\n");
++    with_page(&note, &[HARBOR, &text, HARBOR], |page| {
++        check_word(page, 1, &word, 2, &[below]);
++    });
++    // A word that ends its paragraph, also from the paragraph before it.
++    let text = format!("{HARBOR} {word}");
++    let to = [((1, 0), (1, 0)), ((0, near), (0, near)), below];
++    let note = format!("{HARBOR}\n\n{text}\n\n{HARBOR}\n");
++    with_page(&note, &[HARBOR, &text, HARBOR], |page| {
++        check_word(page, 1, &word, 2, &to);
++    });
++}
++
++#[test]
++fn a_word_of_code_on_two_rows_is_selected_whole() {
++    let word = word(60);
++    let code = format!("let a = 1;\n{word} b\nlet c = 2;");
++    let note = format!("{HARBOR}\n\n```\n{code}\n```\n\n{HARBOR}\n");
++    let end = code.len();
++    let to = [((1, 4), (1, 4)), ((1, end - 2), (1, end - 1))];
++    with_page(&note, &[HARBOR, &code, HARBOR], |page| {
++        check_word(page, 1, &word, 2, &to);
++    });
++}
++
++#[test]
++fn a_word_in_pieces_in_a_table_cell_is_selected_whole() {
++    let word = word(9);
++    let cell = format!("{}`{}`{}", &word[..6], &word[6..12], &word[12..]);
++    let note = format!("| one | two |\n|---|---|\n| {cell} | {HARBOR} |\n");
++    with_page(&note, &["one", "two", &word, HARBOR], |page| {
++        check_word(page, 2, &word, 3, &[]);
++    });
++}
++
++/// Control: words that are drawn in one piece, beside a word that is not.
++#[test]
++fn a_word_in_one_piece_is_selected_as_before() {
++    let long = word(60);
++    let text = format!("{HARBOR} {long} harbor {HARBOR}");
++    let note = format!("{HARBOR}\n\n{text}\n\n{HARBOR}\n");
++    with_page(&note, &[HARBOR, &text, HARBOR], |page| {
++        let to = around(&text, HARBOR);
++        check_word(page, 1, "harbor", 1, &to[..4]);
++        let first = HARBOR.split(' ').next().unwrap();
++        check_word(page, 1, first, 1, &to[1..4]);
++    });
++}
+diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
+index 11793df4..e3111b0a 100644
+--- a/crates/base/src/text/state.rs
++++ b/crates/base/src/text/state.rs
+@@ -1747,6 +1747,7 @@ impl TextViewState {
+             pos,
+             kind,
+             line_bounds: None,
++            word: None,
+         });
+         self.selected_text_override = Some(selected_text);
+         self.select_all = false;
+@@ -1763,6 +1764,14 @@ impl TextViewState {
+             .hold_multi_click(start, end, click_count, rtl, cx);
+     }
+ 
++    /// The word that was double-clicked is `word`, more than its piece under the
++    /// pointer.
++    pub(super) fn set_split_word(&mut self, word: SplitWord) {
++        if let Some(selection) = self.multi_click_selection.as_mut() {
++            selection.word = Some(word);
++        }
++    }
++
+     /// Hands a multi-click selection over to the window selection, which a
+     /// drag from the click has taken beyond what the click selected.
+     pub(super) fn end_multi_click_selection(&mut self, cx: &mut App) {
+@@ -1975,6 +1984,16 @@ pub(crate) struct TextViewMultiClickSelection {
+     pub(crate) pos: Point<Pixels>,
+     pub(crate) kind: TextViewMultiClickKind,
+     pub(crate) line_bounds: Option<Bounds<Pixels>>,
++    pub(crate) word: Option<SplitWord>,
++}
++
++/// A word that is drawn in more than one piece, as one that breaks across rows
++/// of an inline flow: bytes of the text of the state `source`.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) struct SplitWord {
++    pub(crate) source: usize,
++    pub(crate) start: usize,
++    pub(crate) end: usize,
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+diff --git a/crates/base/src/text_selection.rs b/crates/base/src/text_selection.rs
+index 2082529d..02ffb2df 100644
+--- a/crates/base/src/text_selection.rs
++++ b/crates/base/src/text_selection.rs
+@@ -388,6 +388,18 @@ pub struct TextSelectionRun {
+     triple_click: TripleClickSelection,
+     /// Whether the paragraph of this run is read from the right.
+     rtl: bool,
++    /// The text this run is only a part of, as a row of a paragraph is.
++    piece: Option<RunPiece>,
++}
++
++/// Where a run is in the text it is a part of.
++#[derive(Clone)]
++struct RunPiece {
++    /// Names the text among all texts of the participant.
++    source: usize,
++    text: SharedString,
++    /// The byte of `text` the run starts at.
++    start: usize,
+ }
+ 
+ #[derive(Clone, Copy)]
+@@ -407,9 +419,21 @@ impl TextSelectionRun {
+             bounds,
+             triple_click: TripleClickSelection::LogicalLine,
+             rtl: false,
++            piece: None,
+         }
+     }
+ 
++    /// The run is the part of `text` from byte `start` on. A word that goes on
++    /// in the other parts, which name the same `source`, is selected whole.
++    pub(crate) fn with_piece(mut self, source: usize, text: SharedString, start: usize) -> Self {
++        self.piece = Some(RunPiece {
++            source,
++            text,
++            start,
++        });
++        self
++    }
++
+     /// Sets the run's logical order within the participant.
+     pub const fn with_document_order(mut self, document_order: u64) -> Self {
+         self.document_order = document_order;
+@@ -1199,7 +1223,7 @@ fn carets_for_multi_click(
+     runs: &[TextSelectionRun],
+     position: Point<Pixels>,
+     click_count: usize,
+-) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
++) -> Option<UnitCarets> {
+     let run = run_at(runs, position)?;
+     let offset = match run.index_for_position(position) {
+         Ok(offset) => offset,
+@@ -1207,7 +1231,7 @@ fn carets_for_multi_click(
+         Err(nearest) if click_count >= 3 => nearest,
+         Err(_) => return None,
+     };
+-    unit_carets(run, offset, click_count)
++    unit_carets(runs, run, offset, click_count)
+ }
+ 
+ fn run_at(runs: &[TextSelectionRun], position: Point<Pixels>) -> Option<&TextSelectionRun> {
+@@ -1219,12 +1243,23 @@ fn run_at(runs: &[TextSelectionRun], position: Point<Pixels>) -> Option<&TextSel
+ /// The carets at the two ends of the word (`click_count` 2) or the run's
+ /// triple-click boundary (3 or more) at the byte `offset` of `run`.
+ fn unit_carets(
++    runs: &[TextSelectionRun],
+     run: &TextSelectionRun,
+     offset: usize,
+     click_count: usize,
+-) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
++) -> Option<UnitCarets> {
++    let rtl = (run.rtl, run.rtl);
+     let range = match click_count {
+-        2 => word_range_at(&run.text, offset)?,
++        2 => {
++            let word = word_range_at(&run.text, offset)?;
++            if let Some(piece) = &run.piece {
++                let whole = word_range_at(&piece.text, piece.start + word.start)?;
++                if whole.len() > word.len() {
++                    return piece_carets(runs, piece.source, &whole);
++                }
++            }
++            word
++        }
+         3.. => match run.triple_click {
+             TripleClickSelection::LogicalLine => line_range_at(&run.text, offset),
+             TripleClickSelection::Paragraph => 0..run.text.len(),
+@@ -1234,10 +1269,11 @@ fn unit_carets(
+                 } else {
+                     (row.origin, row.top_right())
+                 };
+-                return Some((
++                let carets = (
+                     caret_line_box(start, row.size.height),
+                     caret_line_box(end, row.size.height),
+-                ));
++                );
++                return Some((carets, rtl));
+             }
+         },
+         _ => return None,
+@@ -1253,9 +1289,54 @@ fn unit_carets(
+         run.rtl,
+         |index| run.layout.position_for_index(index),
+     )?;
+-    Some((
++    let carets = (
+         caret_line_box(start, line_height),
+         caret_line_box(end, line_height),
++    );
++    Some((carets, rtl))
++}
++
++/// The carets at the two ends of a word or line, and whether the row each is on
++/// is read from the right.
++pub(crate) type UnitCarets = ((Bounds<Pixels>, Bounds<Pixels>), (bool, bool));
++
++/// The carets of `word`, bytes of the text `source` that `runs` hold parts of,
++/// on the rows it starts and ends on.
++pub(crate) fn piece_carets(
++    runs: &[TextSelectionRun],
++    source: usize,
++    word: &Range<usize>,
++) -> Option<UnitCarets> {
++    let part = |byte: usize| {
++        runs.iter().find_map(|run| {
++            let piece = run.piece.as_ref().filter(|piece| piece.source == source)?;
++            let range = piece.start..piece.start + run.text.len();
++            let local = word.start.max(range.start)..word.end.min(range.end);
++            range
++                .contains(&byte)
++                .then(|| (run, local.start - piece.start..local.end - piece.start))
++        })
++    };
++    let ends = |(run, range): &(&TextSelectionRun, Range<usize>)| {
++        range_ends(
++            run.bidi_row(),
++            run.layout.bounds().origin,
++            range,
++            run.rtl,
++            |index| run.layout.position_for_index(index),
++        )
++    };
++    let caret = |run: &TextSelectionRun, at: Point<Pixels>| match run.triple_click {
++        TripleClickSelection::Row(row) => {
++            caret_line_box(point(at.x, row.top()), row.size.height)
++        }
++        _ => caret_line_box(at, run.layout.line_height()),
++    };
++    let (first, last) = (part(word.start)?, part(word.end.checked_sub(1)?)?);
++    let (start, end) = (ends(&first)?.0, ends(&last)?.1);
++    Some((
++        (caret(first.0, start), caret(last.0, end)),
++        (first.0.rtl, last.0.rtl),
+     ))
+ }
+ 
+@@ -2929,12 +3010,11 @@ impl WindowSelectionState {
+             return None;
+         }
+         let participant = hit.participant?.upgrade()?;
+-        let (start, end, rtl) = {
++        let ((start, end), rtl) = {
+             let runs = participant.read(cx).runs.borrow();
+-            let (start, end) = carets_for_multi_click(&runs, position, click_count)?;
+-            (start, end, run_at(&runs, position)?.rtl)
++            carets_for_multi_click(&runs, position, click_count)?
+         };
+-        let unit = self.unit_of(&participant, start, end, click_count, (rtl, rtl), cx)?;
++        let unit = self.unit_of(&participant, start, end, click_count, rtl, cx)?;
+         self.anchor = Some(unit.start.clone());
+         self.cursor = Some(unit.end.clone());
+         self.drag_containment = None;
+@@ -3064,7 +3144,7 @@ impl WindowSelectionState {
+         let offset = run
+             .index_for_position(position)
+             .unwrap_or_else(|closest| closest);
+-        let (start, end) = unit_carets(run, offset, click_count)?;
++        let ((start, end), _) = unit_carets(&runs, run, offset, click_count)?;
+         let caret = match edge {
+             SelectionEdge::Start => start,
+             SelectionEdge::End => end,
+@@ -5268,7 +5348,7 @@ mod tests {
+         let click = layout.position_for_index(6).unwrap();
+ 
+         let (anchor, cursor) =
+-            carets_for_multi_click(std::slice::from_ref(&run), click, 2).unwrap();
++            carets_for_multi_click(std::slice::from_ref(&run), click, 2).unwrap().0;
+         let states = project_ranges(Some(plain_snapshot(anchor.origin, cursor.origin)), &[run]);
+ 
+         assert_eq!(states.ranges(), &[Some(4..9)]);
+@@ -5285,7 +5365,7 @@ mod tests {
+         let click = layout.position_for_index(7).unwrap();
+ 
+         let (anchor, cursor) =
+-            carets_for_multi_click(std::slice::from_ref(&run), click, 2).unwrap();
++            carets_for_multi_click(std::slice::from_ref(&run), click, 2).unwrap().0;
+         let projection = project_ranges(Some(plain_snapshot(anchor.origin, cursor.origin)), &[run]);
+ 
+         assert_eq!(projection.ranges(), &[Some(6..10)]);
+@@ -5303,7 +5383,7 @@ mod tests {
+         assert!(layout.index_for_position(beside).is_err());
+ 
+         let (anchor, cursor) =
+-            carets_for_multi_click(std::slice::from_ref(&run), beside, 3).unwrap();
++            carets_for_multi_click(std::slice::from_ref(&run), beside, 3).unwrap().0;
+         let states = project_ranges(
+             Some(plain_snapshot(anchor.origin, cursor.origin)),
+             std::slice::from_ref(&run),
+@@ -5320,7 +5400,7 @@ mod tests {
+         let click = layout.position_for_index(4).unwrap();
+ 
+         let (anchor, cursor) =
+-            carets_for_multi_click(std::slice::from_ref(&run), click, 4).unwrap();
++            carets_for_multi_click(std::slice::from_ref(&run), click, 4).unwrap().0;
+         let states = project_ranges(Some(plain_snapshot(anchor.origin, cursor.origin)), &[run]);
+ 
+         assert_eq!(states.ranges(), &[Some(0..11)]);
