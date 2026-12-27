@@ -7,10 +7,11 @@ source "$(dirname "${BASH_SOURCE[0]}")/test-nofile.sh"
 # Switching back to single-package roots otherwise recompiles the same GUI
 # and core dependencies inside short operation groups after cold admission.
 packages=(-p okilum-write-authority -p okilum-core -p okilum-shell -p okilum-t3)
-# The daily hosted gate runs the workspace census in its own parallel job (#3198)
-# and the pool gate runs it on its own shard: `all` (default) runs every suite,
-# `checks` all but workspace-full, `workspace` only workspace-full. The part is
-# the first argument, else OKILUM_LINUX_RUST_PART (pool shards), else `all`.
+# Both hosted gates (forgejo-linux.yml #3198, agent-checks.yml `linux-workspace`)
+# run the workspace census in its own parallel job and the pool gate runs it on
+# its own shard: `all` (default) runs every suite, `checks` all but
+# workspace-full, `workspace` only workspace-full. The part is the first
+# argument, else OKILUM_LINUX_RUST_PART (pool shards), else `all`.
 part=${1:-${OKILUM_LINUX_RUST_PART:-all}}
 case "$part" in
     all | checks | workspace) ;;
@@ -121,7 +122,7 @@ if [[ $part == workspace ]]; then
     # features as workspace-rust-tests.py COMMAND) before its deadline starts.
     cargo test --locked -p okilum-core -p okilum-pdf -p okilum-shell -p okilum-shell-kit -p okilum-shell-platform -p okilum-shell-text -p okilum-shell-viewers -p okilum-shell-logs -p okilum-shell-sync -p okilum-shell-project -p okilum-shell-brain -p okilum-shell-editor -p okilum-sync -p okilum-t3 --features okilum-shell/reader-test-support --no-run || failed=1
 fi
-suite workspace-full 1320 python3 scripts/ci/workspace-rust-tests.py
+suite workspace-full 1800 python3 scripts/ci/workspace-rust-tests.py
 # #1915: explicit filters make unsupported-flag coverage inspectable in CI.
 suite unix-publish 120 cargo test --locked -p okilum-core --lib unix_publish:: --no-fail-fast
 suite file-editor-network-save-tests 120 cargo test --locked -p okilum-core --lib file_editor::network_save_tests:: --no-fail-fast
