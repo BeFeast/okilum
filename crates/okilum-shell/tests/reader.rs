@@ -214,6 +214,8 @@ mod reader_editor {
         mod gutter_tests;
         mod heading_jump_tests;
         #[cfg(target_os = "linux")]
+        mod hebrew_block_tests;
+        #[cfg(target_os = "linux")]
         mod hebrew_code_tests;
         #[cfg(target_os = "linux")]
         mod hebrew_code_wrap_tests;

@@ -958,57 +958,102 @@ impl LivePreviewHost {
 
     /// Map both edges of the crossed glyph back to the source. When two
     /// offsets share an x, a new Shift selection starts on that glyph's edge.
-    fn visual_step(&self, key: u64, index: usize, right: bool) -> Option<(usize, Caret)> {
+    fn visual_step(&self, input: &EditorState, head: usize, right: bool) -> Option<(usize, Caret)> {
+        let rope = input.text();
+        let source_step = |at, forward| {
+            if forward {
+                next_grapheme(rope, at)
+            } else {
+                prev_grapheme(rope, at)
+            }
+        };
         let geometry = self.geometry.borrow();
-        let leaf = geometry.get(&key)?;
-        let map = self.leaf_map(key)?;
+        // A range from an earlier revision is not a safe slice of this rope.
+        let current = self
+            .snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.stamp == input.source_stamp())
+            .and_then(|_| self.leaf_of(head))
+            .and_then(|(key, index)| Some((key, index, geometry.get(&key)?)));
+        let Some((key, index, leaf)) = current else {
+            // Shift can leave the caret in concealed trailing syntax. Use
+            // the source line's direction until there is a painted leaf.
+            use unicode_bidi::{bidi_class, BidiClass};
+            let row = rope.offset_to_point(head).row;
+            let rtl = rope
+                .slice_line(row)
+                .chars()
+                .map(bidi_class)
+                .find(|class| matches!(class, BidiClass::L | BidiClass::R | BidiClass::AL))
+                .is_some_and(|class| class != BidiClass::L);
+            return Some((head, Caret::new(source_step(head, right != rtl))));
+        };
+        let bidi = leaf.is_bidi();
         let caret = Caret {
             index,
             affinity: self.caret_affinity,
         };
-        if let Some((origin, mut next)) = leaf.bidi_step(caret, right) {
-            next.index = *map.get(next.index)?;
-            return Some((*map.get(origin)?, next));
-        }
-        // Beyond the last cell, direction belongs to the paragraph, not
-        // the cell. Enter the adjacent paragraph at its own reading edge.
-        let forward = right != leaf.paragraph_rtl();
+        // A hanging prefix shares the direction of its text. The junction
+        // of the two leaves is one source position, not a hard break.
+        let paragraph = geometry.get(&(key & !PREFIX_LEAF)).unwrap_or(leaf);
+        let forward = right != paragraph.paragraph_rtl();
         let edge = if forward { leaf.len() } else { 0 };
-        if !leaf.is_bidi() && index != edge {
-            return None;
-        }
-        let boundary = *map.get(edge)?;
-        let target = if forward {
-            boundary.checked_add(1)
-        } else {
-            boundary.checked_sub(1)
-        };
-        if let Some((next_key, _)) = target.and_then(|offset| self.leaf_of(offset)) {
-            let next_leaf = geometry.get(&next_key)?;
-            if next_key != key && (leaf.is_bidi() || next_leaf.is_bidi()) {
-                let mut next = next_leaf.reading_edge(!forward);
-                next.index = *self.leaf_map(next_key)?.get(next.index)?;
-                return Some((boundary, next));
+        let boundary = if bidi {
+            let mapping = self.leaf_maps.iter().find(|m| m.key == key)?;
+            let map = mapping.map();
+            // Hidden syntax has two source edges at one displayed index.
+            // Cross its graphemes before taking the next visible cell.
+            if (forward && head < *mapping.place().get(index)?)
+                || (!forward && head > *map.get(index)?)
+            {
+                return Some((head, Caret::new(source_step(head, forward))));
             }
+            if let Some((origin, mut next)) = leaf.bidi_step(caret, right) {
+                let (from, to) = if next.affinity == CaretAffinity::Downstream {
+                    (map, mapping.place())
+                } else {
+                    (mapping.place(), map)
+                };
+                next.index = *to.get(next.index)?;
+                return Some((*from.get(origin)?, next));
+            }
+            *map.get(edge)?
+        } else if index == edge || paragraph.paragraph_rtl() {
+            head
+        } else {
+            return None;
+        };
+        // Use the same source step as plain text. Markup, a rendered block
+        // and a CRLF can all separate the two painted leaves. Entering that
+        // source lets the normal projection reveal it on the next frame.
+        let target = source_step(boundary, forward);
+        if target == boundary {
+            return Some((
+                head,
+                Caret {
+                    index: head,
+                    ..caret
+                },
+            ));
         }
-        // At the document boundary keep the visual edge, even when its
-        // byte offset lies inside the paragraph's final opposite run.
-        let offset = *map.get(index)?;
-        leaf.is_bidi().then_some((
-            offset,
-            Caret {
-                index: offset,
-                ..caret
-            },
-        ))
+        let neighbour = self
+            .leaf_of(target)
+            .filter(|(next, _)| rows::line_of(*next) != rows::line_of(key))
+            .and_then(|(next, _)| Some((next, geometry.get(&next)?)))
+            .filter(|(_, leaf)| leaf.is_bidi());
+        if let Some((next_key, next_leaf)) = neighbour {
+            let mut next = next_leaf.reading_edge(!forward);
+            next.index = *self.leaf_map(next_key)?.get(next.index)?;
+            return Some((boundary, next));
+        }
+        Some((boundary, Caret::new(target)))
     }
 
     fn move_horizontal(&mut self, forward: bool, select: bool, cx: &mut Context<Self>) {
         let (anchor, head) = self.selection_endpoints(cx);
         if let Some((origin, next)) = (select || anchor == head)
-            .then(|| self.leaf_of(head))
+            .then(|| self.visual_step(self.input.read(cx), head, forward))
             .flatten()
-            .and_then(|(key, index)| self.visual_step(key, index, forward))
         {
             let anchor = if !select {
                 next.index
@@ -1021,7 +1066,7 @@ impl LivePreviewHost {
             self.caret_affinity = next.affinity;
             return;
         }
-        let rope = self.input.read(cx).text().clone();
+        let rope = self.input.read(cx).text();
         let next = if !select && anchor != head {
             if forward {
                 anchor.max(head)
@@ -1029,9 +1074,9 @@ impl LivePreviewHost {
                 anchor.min(head)
             }
         } else if forward {
-            next_grapheme(&rope, head)
+            next_grapheme(rope, head)
         } else {
-            prev_grapheme(&rope, head)
+            prev_grapheme(rope, head)
         };
         let new_anchor = if select { anchor } else { next };
         self.set_selection_endpoints(new_anchor, next, cx);
