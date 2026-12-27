@@ -454,7 +454,7 @@ class SprintTargetTests(unittest.TestCase):
                           result.stdout)
             self.assert_kept(root, outside)
 
-    def test_cli_below_cap_retains_outputs_and_default_is_twenty_gib(self):
+    def test_cli_below_cap_retains_outputs_and_default_is_sixteen_gib(self):
         with self.tree() as (root, helper, outside):
             inc = self.fill(root, 'aarch64-apple-darwin/sprint/incremental/warm', 16)
             env = dict(os.environ)
@@ -462,7 +462,7 @@ class SprintTargetTests(unittest.TestCase):
             result = subprocess.run(['python3', str(helper), '--trim-target', str(root)],
                                     env=env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn('cap_gib=20 removed=none', result.stdout)
+            self.assertIn('cap_gib=16 removed=none', result.stdout)
             self.assertTrue(inc.exists())
             self.assert_kept(root, outside)
 
@@ -493,7 +493,7 @@ class SprintTargetTests(unittest.TestCase):
         with self.tree() as (root, helper, outside):
             inc = self.fill(root, 'aarch64-apple-darwin/sprint/incremental/warm', 16)
             before = inc.read_bytes()
-            env = dict(os.environ, CARGO_INCREMENTAL='0', OKILUM_SPRINT_TARGET_CAP_GIB='20')
+            env = dict(os.environ, CARGO_INCREMENTAL='0', OKILUM_SPRINT_TARGET_CAP_GIB='16')
             result = subprocess.run(['python3', str(helper), '--trim-target', str(root)],
                                     env=env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
