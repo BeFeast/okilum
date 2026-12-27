@@ -1,0 +1,86 @@
+# #4429: in Read, a row of a Hebrew paragraph that starts with Latin text, a
+# number or a bracket is read from the right as the rest of the paragraph, and
+# a drag along it takes the text between its ends. A number before Hebrew text
+# is drawn.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+note: |
+  Harbor ledger
+
+  נמל קטן על החוף ומגדלור גבוה שמאיר את הים בלילה\
+  lighthouse נמל קטן על החוף ומגדלור גבוה\
+  2026 lighthouse (harbor) נמל קטן על החוף\
+  (harbor ledger), נמל קטן על החוף\
+  [lighthouse](Tower.md) נמל קטן על החוף\
+  `ledger` lighthouse נמל קטן על החוף\
+  harbor light.
+
+  נמל קטן על החוף ומגדלור גבוה שמאיר את הים בלילה לכל הספינות החוזרות הביתה אחרי מסע lighthouse keeper נמל קטן על החוף ומגדלור גבוה שמאיר את הים בלילה
+
+  1984 נמל קטן על החוף
+
+  Last words
+
+region: [290, 90, 780, 640]
+ready_text: Harbor ledger
+steps:
+  - id: before
+    wait: 1
+    text: [Harbor ledger, Last words]
+  - id: link-starts-its-row
+    # The link is the first word of its row, so it is at the right edge.
+    text: Last words
+    pixels: {region: [936, 296, 76, 26], expression: 'r-b>0.35 ? 1 : 0', min: 150, max: 1200}
+  - id: number-before-hebrew
+    # It was left out of its row.
+    text: '1984'
+  - id: drag-from-the-start
+    # The first two words of the second row: one Latin, one Hebrew.
+    drag: [1016, 224, 898, 224]
+    wait: 1
+    text: Last words
+    pixels: {region: [904, 211, 106, 3], expression: 'b-r>0.1 && r>0.6 ? 1 : 0', min: 318, max: 318}
+  - id: nothing-after-them
+    text: Last words
+    pixels: {region: [720, 211, 172, 3], expression: 'b-r>0.1 && r>0.6 ? 1 : 0', min: 0, max: 0}
+  - id: copy
+    keys: [c]
+    mods: [ctrl]
+  - id: edit
+    # Live Preview is not changed: such a row runs from the left there.
+    keys: [e]
+    mods: [ctrl]
+    wait: 2
+    text: Last words
+  - id: end
+    keys: [End]
+    mods: [ctrl]
+  - id: paste
+    keys: [v]
+    mods: [ctrl]
+    wait: 1
+  - id: save
+    keys: [s]
+    mods: [ctrl]
+    wait: 1.5
+    vault_text:
+      scenario.md: |-
+        Harbor ledger
+
+        נמל קטן על החוף ומגדלור גבוה שמאיר את הים בלילה\
+        lighthouse נמל קטן על החוף ומגדלור גבוה\
+        2026 lighthouse (harbor) נמל קטן על החוף\
+        (harbor ledger), נמל קטן על החוף\
+        [lighthouse](Tower.md) נמל קטן על החוף\
+        `ledger` lighthouse נמל קטן על החוף\
+        harbor light.
+
+        נמל קטן על החוף ומגדלור גבוה שמאיר את הים בלילה לכל הספינות החוזרות הביתה אחרי מסע lighthouse keeper נמל קטן על החוף ומגדלור גבוה שמאיר את הים בלילה
+
+        1984 נמל קטן על החוף
+
+        Last words
+        lighthouse נמל
