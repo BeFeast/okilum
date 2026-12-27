@@ -2015,6 +2015,11 @@ if [ "${2-}" = "$UPDATE_TARGET" ]; then kill -KILL "$PPID"; fi
     /// replaced image never keeps pointing at the previous build's tree.
     #[test]
     fn managed_start_defers_unpack_to_background_publish() {
+        if crate::tests::run_in_child(
+            "installation::tests::managed_start_defers_unpack_to_background_publish",
+        ) {
+            return;
+        }
         let _env = crate::unpacked::test_support::unpack_env_lock();
         let home = tempfile::tempdir().unwrap();
         let fixture = home.path().join("fixture");

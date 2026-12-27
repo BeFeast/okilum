@@ -2228,6 +2228,9 @@ mod tests {
 
     #[test]
     fn probe_recovers_after_real_writable_descriptor_closes() {
+        if run_in_child("tests::probe_recovers_after_real_writable_descriptor_closes") {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("probe");
         executable(&path, b"#!/bin/sh\nexit 0\n");

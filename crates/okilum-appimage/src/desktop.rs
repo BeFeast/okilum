@@ -1007,6 +1007,11 @@ env "$cmd" "$@"
 
     #[test]
     fn stable_launcher_survives_a_move_and_falls_back_to_the_managed_install() {
+        if crate::tests::run_in_child(
+            "desktop::tests::stable_launcher_survives_a_move_and_falls_back_to_the_managed_install",
+        ) {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let chosen = home.path().join("download $image.AppImage");
         let receipt = home.path().join("launched");

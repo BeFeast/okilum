@@ -3486,6 +3486,11 @@ exit 23
 
     #[test]
     fn pid_reuse_with_mismatched_starttime_does_not_kill_unrelated_process() {
+        if crate::tests::run_in_child(
+            "recovery::tests::pid_reuse_with_mismatched_starttime_does_not_kill_unrelated_process",
+        ) {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("Okilum.AppImage");
         let marker = dir.path().join("v1-ran");
@@ -3711,6 +3716,10 @@ exit 23
     fn fresh_download_hands_off_to_installed_image_when_recovery_is_unverifiable() {
         const TEST: &str =
             "recovery::tests::fresh_download_hands_off_to_installed_image_when_recovery_is_unverifiable";
+        // Isolate installation too. The handoff below replaces only the inner child.
+        if crate::tests::run_in_child(TEST) {
+            return;
+        }
         if let Some(home) = std::env::var_os("OKILUM_TEST_RECOVERY_HOME") {
             let home = Path::new(&home);
             let outcome = enter_managed(home, &home.join("Download.AppImage"), 3, None);
@@ -3825,6 +3834,10 @@ exit 23
 
     #[test]
     fn recovery_refuses_symlinks_and_unsafe_state() {
+        if crate::tests::run_in_child("recovery::tests::recovery_refuses_symlinks_and_unsafe_state")
+        {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("Okilum.AppImage");
         let outside = dir.path().join("outside-foreign");
@@ -3878,6 +3891,11 @@ exit 23
 
     #[test]
     fn pre_rename_interrupted_apply_cleans_link_and_launches_original() {
+        if crate::tests::run_in_child(
+            "recovery::tests::pre_rename_interrupted_apply_cleans_link_and_launches_original",
+        ) {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("Okilum.AppImage");
         let marker = dir.path().join("v1-ok");
