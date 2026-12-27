@@ -9,6 +9,8 @@ note: |-
   # Harbor notes
 
   Kilo lima mike
+rig:
+  persistent_pointer: true
 region: [260, 60, 1100, 700]
 ready_text: Kilo lima mike
 steps:
@@ -66,7 +68,9 @@ steps:
     mods: [ctrl]
   - id: type-after-the-move
     type: ' oscar'
-    text: Kilo lima mike november oscar
+    region: [285, 90, 395, 300]
+    text: [Harbor notes, november oscar]
+    text_absent: '#'
     vault_text_within: 20
     vault_text:
       Renamed.md: |-

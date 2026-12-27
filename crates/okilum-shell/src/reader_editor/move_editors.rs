@@ -13,6 +13,11 @@ struct MovePane<R> {
     found: R,
 }
 
+/// Live Preview or Source, for an editor that is opened anew after a move.
+fn mode(editing: &Editing) -> Option<bool> {
+    (editing.store.owns_lock()).then_some(editing.live_preview.enabled)
+}
+
 impl Reader {
     fn for_each_vault_pane<R>(
         &mut self,
@@ -191,7 +196,7 @@ impl Reader {
         pane: reader_panes::PaneId,
         shown: &str,
         editing: Option<Editing>,
-        reopen: bool,
+        reopen: Option<bool>,
         to: impl Fn(&str) -> String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -224,27 +229,23 @@ impl Reader {
             editing.sync_input_to_store(window, cx);
             self.resume_live_preview(cx);
         } else if !file {
-            let note = self.pane.current_rel.clone();
-            self.prepare_document(&note, None, None, window, cx);
+            self.prepare_document(&self.pane.current_rel.clone(), None, None, window, cx);
         }
-        if self.pane.editing.is_none() && (reopen || (file && next != shown)) {
-            let open = move |r: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+        let open = self.pane.editing.is_none() && (reopen.is_some() || (file && next != shown));
+        if !active {
+            self.swap_panes();
+        }
+        if open {
+            self.run_for_pane(pane, window, cx, move |r, window, cx| {
                 if file {
                     r.preview_file(&next, window, cx);
                 } else if r.pane.editing.is_none() && r.pane.current_rel == next {
                     r.toggle_source(window, cx);
+                    r.set_live_preview(reopen.unwrap_or_default(), window, cx);
                 }
-            };
-            if active {
-                open(self, window, cx);
-            } else {
-                self.pane.deferred.push(Box::new(open));
-            }
+            });
         }
         self.move_applying = frozen;
-        if !active {
-            self.swap_panes();
-        }
         cx.notify();
     }
 
@@ -336,8 +337,8 @@ impl Reader {
                                 r.remap_move_sidebar(&preview.from, &preview.to, cx);
                             }
                         }
-                        let edited = editing.as_ref().is_some_and(|e| e.store.owns_lock());
-                        r.follow_move(pane, &shown, editing, edited && reopen, to, window, cx);
+                        let mode = editing.as_ref().and_then(mode).filter(|_| reopen);
+                        r.follow_move(pane, &shown, editing, mode, to, window, cx);
                         if !mine {
                             r.resume_saving_in_every_pane(cx);
                         }
@@ -372,9 +373,8 @@ impl Reader {
         // The files are reopened by the undo, so their editors let go of them.
         let closed = self.for_each_vault_pane(cx, |r, _| {
             r.shows_moved(&paths).then(|| {
-                let editing = r.pane.editing.take();
-                let edited = editing.is_some_and(|e| e.store.owns_lock());
-                (r.selected_file().to_owned(), edited)
+                let mode = r.pane.editing.take().as_ref().and_then(mode);
+                (r.selected_file().to_owned(), mode)
             })
         });
         let result = Operation::revert(path, state);
@@ -387,15 +387,15 @@ impl Reader {
             }
         };
         for closed in closed {
-            let Some((shown, edited)) = closed.found else {
+            let Some((shown, mode)) = closed.found else {
                 continue;
             };
             if closed.reader.entity_id() == cx.entity_id() {
-                self.follow_move(closed.pane, &shown, None, edited, back, window, cx);
+                self.follow_move(closed.pane, &shown, None, mode, back, window, cx);
             } else {
                 let _ = closed.owner.update(cx, |_, window, cx| {
                     closed.reader.update(cx, |r, cx| {
-                        r.follow_move(closed.pane, &shown, None, edited, back, window, cx)
+                        r.follow_move(closed.pane, &shown, None, mode, back, window, cx)
                     })
                 });
             }
