@@ -696,6 +696,13 @@ const NONE: Fault = Fault {
 
 #[test]
 fn a_failed_update_interrupted_at_any_step_never_runs_again() {
+    // Each sweep forks from eight workers while other sweeps write launchers.
+    // Keep their descriptor tables separate without serializing the cases.
+    if crate::tests::run_in_child(
+        "recovery::rollback_tests::a_failed_update_interrupted_at_any_step_never_runs_again",
+    ) {
+        return;
+    }
     for origin in [RECORDED, UNSEALED] {
         let install = Install::new(origin);
         install.update(false, &NONE);
@@ -716,6 +723,11 @@ fn a_failed_update_interrupted_at_any_step_never_runs_again() {
 
 #[test]
 fn a_confirmed_update_interrupted_at_any_step_keeps_running() {
+    if crate::tests::run_in_child(
+        "recovery::rollback_tests::a_confirmed_update_interrupted_at_any_step_keeps_running",
+    ) {
+        return;
+    }
     let install = Install::new(RECORDED);
     install.update(true, &NONE);
     assert_eq!(install.ran(), ["unpacked-124"]);
@@ -829,6 +841,11 @@ fn an_interrupted_rollback_of_an_older_helper_does_not_run_the_failed_build() {
 
 #[test]
 fn a_launcher_restore_interrupted_at_any_step_starts_the_previous_build() {
+    if crate::tests::run_in_child(
+        "recovery::rollback_tests::a_launcher_restore_interrupted_at_any_step_starts_the_previous_build",
+    ) {
+        return;
+    }
     // Selected: 124 by a helper from before #4238.
     let cases = [
         (RECORDED, OLD),
@@ -943,6 +960,11 @@ fn updated(origin: Origin) -> Install {
 /// build runs, after it the restored one.
 #[test]
 fn a_manual_launcher_restore_interrupted_at_any_step_starts_the_installed_build() {
+    if crate::tests::run_in_child(
+        "recovery::rollback_tests::a_manual_launcher_restore_interrupted_at_any_step_starts_the_installed_build",
+    ) {
+        return;
+    }
     sweep(
         &RESTORED_FROM,
         updated,
@@ -1301,6 +1323,11 @@ fn a_manual_restore_ignores_the_same_receipts_in_shell_and_rust() {
 /// A tree that cannot be replaced stays where it was.
 #[test]
 fn a_failed_replacement_puts_the_old_tree_back() {
+    if crate::tests::run_in_child(
+        "recovery::rollback_tests::a_failed_replacement_puts_the_old_tree_back",
+    ) {
+        return;
+    }
     let _env = crate::unpacked::test_support::unpack_env_lock();
     let install = Install::new(RECORDED);
     fs::remove_file(install.tree(OLD).join("usr/lib/okilum/helper")).unwrap();
@@ -1506,6 +1533,11 @@ fn launcher_is_current(install: &Install) -> bool {
 /// confirms, with the published launcher installed.
 #[test]
 fn confirming_under_the_old_helpers_lock_refreshes_its_launcher() {
+    if crate::tests::run_in_child(
+        "recovery::rollback_tests::confirming_under_the_old_helpers_lock_refreshes_its_launcher",
+    ) {
+        return;
+    }
     const NAME: &str =
         "recovery::rollback_tests::confirming_under_the_old_helpers_lock_refreshes_its_launcher";
     if std::env::var_os("OKILUM_TEST_CONFIRM").is_some() {

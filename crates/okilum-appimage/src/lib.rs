@@ -2045,6 +2045,8 @@ mod tests {
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture"])
             .env(CHILD, name)
+            // A sibling test may have it set right now, under a lock of this process.
+            .env_remove("OKILUM_TEST_UNPACK_ROOT")
             .stdin(Stdio::inherit())
             .stderr(Stdio::inherit())
             .output()
@@ -2070,6 +2072,9 @@ mod tests {
     }
     #[test]
     fn cancelled_stream_drops_unarmed_stage_releases_lock_and_can_retry() {
+        if run_in_child("tests::cancelled_stream_drops_unarmed_stage_releases_lock_and_can_retry") {
+            return;
+        }
         use std::sync::atomic::{AtomicBool, Ordering};
         let dir = tempfile::tempdir().unwrap();
         let original = dir.path().join("Okilum.AppImage");
@@ -2228,6 +2233,9 @@ mod tests {
 
     #[test]
     fn probe_recovers_after_real_writable_descriptor_closes() {
+        if run_in_child("tests::probe_recovers_after_real_writable_descriptor_closes") {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("probe");
         executable(&path, b"#!/bin/sh\nexit 0\n");
@@ -2273,6 +2281,9 @@ mod tests {
 
     #[test]
     fn abandoned_link_recovery_requires_private_stage_and_free_lock() {
+        if run_in_child("tests::abandoned_link_recovery_requires_private_stage_and_free_lock") {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("Okilum.AppImage");
         let digest = StageTarget::for_target(&target).unwrap().name_sha256;
@@ -3598,6 +3609,11 @@ trace_stage shell-start
 
     #[test]
     fn side_by_side_images_preserve_each_others_stages_backups_and_unproven_stages() {
+        if run_in_child(
+            "tests::side_by_side_images_preserve_each_others_stages_backups_and_unproven_stages",
+        ) {
+            return;
+        }
         use std::os::unix::ffi::OsStringExt;
 
         let dir = tempfile::tempdir().unwrap();
