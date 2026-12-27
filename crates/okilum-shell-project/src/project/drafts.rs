@@ -4,6 +4,7 @@ use super::*;
 use super::{composer::TypedScope, message_types::DraftMetadata};
 use futures::channel::oneshot;
 use okilum_shell_kit::quit_watchdog::{self, Saving};
+use okilum_shell_kit::wrapped_label::wrapped_label;
 use okilum_t3::chat_drafts::{Attachment, Draft, Snapshot, Store};
 use std::sync::{mpsc, Mutex, OnceLock};
 
@@ -811,7 +812,10 @@ impl ProjectView {
                             .min_w_0()
                             .flex_1()
                             .whitespace_normal()
-                            .child(attachment.name.clone()),
+                            .child(wrapped_label(
+                                SharedString::from(format!("draft-name-{id}")),
+                                attachment.name.clone(),
+                            )),
                     )
                     .child(
                         div()

@@ -2,6 +2,7 @@
 //! invokes workflow execution. Unknown delivery retains the immutable request.
 use super::native_outbox::InboxJournal;
 use super::*;
+use okilum_shell_kit::wrapped_label::wrapped_label;
 
 fn item_key(item: &Value) -> String {
     format!(
@@ -453,8 +454,12 @@ impl BrainView {
                             .text_left()
                             .items_start()
                             .gap_1()
-                            .child(text(&item["goal_title"]))
-                            .child(div().text_sm().child(text(&item["message"])))
+                            .child(wrapped_label("bound-goal", text(&item["goal_title"])))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .child(wrapped_label("bound-message", text(&item["message"]))),
+                            )
                             .child(div().text_xs().child(if item["seen"] == true {
                                 "Seen"
                             } else {
@@ -523,7 +528,7 @@ impl BrainView {
                     .min_w_0()
                     .whitespace_normal()
                     .text_color(super::super::brand::palette(cx).danger)
-                    .child(error.clone()),
+                    .child(wrapped_label("attention-error", error.clone())),
             );
         }
         if let Some(notice) = &self.bound_attention.notice {
@@ -543,7 +548,7 @@ impl BrainView {
                     text(&request["expected_revision"])
                 ))
                 .when(request["text"].is_string(), |p| {
-                    p.child(text(&request["text"]))
+                    p.child(wrapped_label("attention-request", text(&request["text"])))
                 })
                 .child(
                     super::super::brand::control("attention-recover", cx)
@@ -576,12 +581,18 @@ impl BrainView {
                                 .text_lg()
                                 .child("The item changed. Review its current version:"),
                         )
-                        .child(text(&current["message"]))
-                        .child(format!(
-                            "{} · stage {} · {}",
-                            text(&current["goal_title"]),
-                            current["stage_id"],
-                            text(&current["revision"])
+                        .child(wrapped_label(
+                            "attention-current",
+                            text(&current["message"]),
+                        ))
+                        .child(wrapped_label(
+                            "attention-current-goal",
+                            format!(
+                                "{} · stage {} · {}",
+                                text(&current["goal_title"]),
+                                current["stage_id"],
+                                text(&current["revision"])
+                            ),
                         ))
                         .child(
                             super::super::brand::control("attention-rebind", cx)
@@ -601,7 +612,7 @@ impl BrainView {
             }
         }
         if item.is_object() {
-            panel = panel.child(div().text_lg().child(text(&item["goal_title"]))).child(text(&item["message"]))
+            panel = panel.child(div().text_lg().child(wrapped_label("attention-detail-goal", text(&item["goal_title"])))).child(wrapped_label("attention-detail-message", text(&item["message"])))
                 .child(div().text_xs().child(format!("{} · {}",match item["kind"].as_str(){Some("blocker")=>"Blocker",Some("decision")=>"Decision",Some("final")=>"Result",_=>"Attention"},if item["seen"]==true{"Seen"}else if item["seen"]==false{"Unseen"}else{"Seen state not loaded"})))
                 .when(item["current"] != true,|p|p.child(if item["current"].is_null() {"The current version has not been checked. Recover delivery or open the item to review it."} else {"This saved version is no longer current. Open the latest item from the list to review it."}))
                 .child(Textarea::new(&self.bound_attention.draft).h(px(160.)).disabled(self.busy || pending.is_some()))
@@ -617,7 +628,7 @@ impl BrainView {
             panel = panel
                 .child("Select an item to read its context, save a decision, or mark it seen.");
         }
-        for archived in &self.bound_attention.archived {
+        for (index, archived) in self.bound_attention.archived.iter().enumerate() {
             panel = panel
                 .child(
                     div()
@@ -630,7 +641,10 @@ impl BrainView {
                     text(&archived["attention_id"]),
                     text(&archived["expected_revision"])
                 ))
-                .child(text(&archived["text"]));
+                .child(wrapped_label(
+                    ("attention-archive", index),
+                    text(&archived["text"]),
+                ));
         }
         panel.into_any_element()
     }

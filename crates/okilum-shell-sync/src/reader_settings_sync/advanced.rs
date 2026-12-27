@@ -1,4 +1,5 @@
 use super::*;
+use okilum_shell_kit::wrapped_label::wrapped_label;
 impl SyncSettings {
     pub(super) fn render_advanced(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = brand::palette(cx);
@@ -195,7 +196,7 @@ impl SyncSettings {
         let p = brand::palette(cx);
         v_flex().w_full().min_w_0().gap_3()
             .child(vault.label.clone())
-            .child(div().w_full().whitespace_normal().text_sm().text_color(p.text_muted).child(presentation::vault_path(&vault.path)))
+            .child(div().w_full().whitespace_normal().text_sm().text_color(p.text_muted).child(wrapped_label("sync-vault-path", presentation::vault_path(&vault.path))))
             .child(div().text_sm().child("This folder already uses Syncthing. Allow Okilum to share it with your approved computers using that connection."))
             .child(h_flex().gap_2()
                 .child(Button::new("sync-consent-existing")

@@ -2,6 +2,7 @@
 use super::recovery_state::{ErrorDismissKey, ErrorOrigin, SessionDismissals};
 use super::*;
 use gpui_component::popover::Popover;
+use okilum_shell_kit::wrapped_label::wrapped_label;
 
 struct ErrorDetailsState {
     focus: gpui::FocusHandle,
@@ -107,7 +108,7 @@ pub(super) fn error_banner<T: 'static>(
                     div()
                         .debug_selector(move || format!("{selector}-details-text"))
                         .whitespace_normal()
-                        .child(full.clone()),
+                        .child(wrapped_label("error-details", full.clone())),
                 )
         });
     Some(
@@ -129,7 +130,7 @@ pub(super) fn error_banner<T: 'static>(
                     .overflow_hidden()
                     .text_color(cx.theme().danger)
                     .debug_selector(move || preview_selector.clone())
-                    .child(preview),
+                    .child(wrapped_label(selector, preview)),
             )
             .child(
                 h_flex()

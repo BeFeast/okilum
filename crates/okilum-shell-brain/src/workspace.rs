@@ -13,6 +13,7 @@ use gpui_component::{
     input::{Input, InputState},
     v_flex, Disableable as _, IconName,
 };
+use okilum_shell_kit::wrapped_label::wrapped_label;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -369,12 +370,16 @@ impl Workspace {
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("Okilum")),
             )
             .child(
-                div().text_2xl().font_weight(FontWeight::SEMIBOLD).child(
-                    self.profile
-                        .as_ref()
-                        .map(|p| p.label.clone())
-                        .unwrap_or_else(|| "Open your workspace".into()),
-                ),
+                div()
+                    .text_2xl()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(wrapped_label(
+                        "workspace-title",
+                        self.profile
+                            .as_ref()
+                            .map(|p| p.label.clone())
+                            .unwrap_or_else(|| "Open your workspace".into()),
+                    )),
             );
         let status = if self.busy {
             "Connecting…"
@@ -503,8 +508,11 @@ impl Workspace {
                                 .child(div().text_sm().text_color(colors.text_muted).child("The backend root identifies the workspace on the server. It is not a folder on this computer."));
                         }
                         if let Some(error) = &self.error {
-                            content =
-                                content.child(div().text_color(colors.danger).child(error.clone()));
+                            content = content.child(
+                                div()
+                                    .text_color(colors.danger)
+                                    .child(wrapped_label("workspace-error", error.clone())),
+                            );
                         }
                     }
                 }
@@ -573,7 +581,11 @@ impl Workspace {
                 if let Some(attempt) = &self.attempt {
                     content = content.child(div().child(attempt.description()));
                 }
-                content = content.child(div().text_color(colors.danger).child(error.clone()));
+                content = content.child(
+                    div()
+                        .text_color(colors.danger)
+                        .child(wrapped_label("workspace-error", error.clone())),
+                );
             }
             content = content.child(
                 control("entry-back", cx)

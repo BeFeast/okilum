@@ -10,6 +10,7 @@ use gpui_component::{
     WindowExt as _,
 };
 use okilum_core::daily_notes::Settings as DailySettings;
+use okilum_shell_kit::wrapped_label::wrapped_label;
 use okilum_shell_kit::{settings_row::setting_row, vault_name};
 
 pub const NO_TEMPLATE: &str = "None: just the date as title";
@@ -90,7 +91,7 @@ pub fn draft_dialog(
                         .text_sm()
                         .text_color(muted)
                         .whitespace_normal()
-                        .child(preview.to_owned()),
+                        .child(wrapped_label("daily-draft-text", preview.to_owned())),
                 ),
         )
         .footer(

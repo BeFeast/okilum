@@ -1,6 +1,7 @@
 //! Workspace-owned capture. Delivery identities live outside goal state and the
 //! rebuildable index; an unknown reply never clears or replaces a request.
 use super::*;
+use okilum_shell_kit::wrapped_label::wrapped_label;
 #[cfg(test)]
 use std::path::PathBuf;
 
@@ -323,7 +324,7 @@ impl BrainView {
                             .text_left()
                             .whitespace_normal()
                             .gap_1()
-                            .child(text(&item["title"]))
+                            .child(wrapped_label("inbox-title", text(&item["title"])))
                             .child(
                                 div()
                                     .text_xs()
@@ -384,7 +385,7 @@ impl BrainView {
                     .min_w_0()
                     .whitespace_normal()
                     .text_color(super::super::brand::palette(cx).danger)
-                    .child(error.clone()),
+                    .child(wrapped_label("inbox-error", error.clone())),
             );
         }
         if self.inbox_ui.composing {
@@ -434,11 +435,10 @@ impl BrainView {
                 );
             }
             panel = panel
-                .child(
-                    div()
-                        .text_lg()
-                        .child(text(&self.inbox_ui.loaded["item"]["title"])),
-                )
+                .child(div().text_lg().child(wrapped_label(
+                    "inbox-detail-title",
+                    text(&self.inbox_ui.loaded["item"]["title"]),
+                )))
                 .child(
                     h_flex()
                         .gap_2()

@@ -2,6 +2,7 @@
 //! (epic #3241). Nothing here knows `Reader` or the `Settings` entity; callers
 //! pass state values and callbacks.
 #![allow(clippy::type_complexity)]
+use crate::wrapped_label::wrapped_label;
 use crate::{
     brand, reader_features, reader_reading_controls,
     reader_settings::{
@@ -726,7 +727,10 @@ pub fn current_vault_card(props: CurrentVaultCardProps, cx: &App) -> AnyElement 
                                     let width = (f32::from(window.viewport_size().width) - 64.)
                                         .clamp(160., 360.);
                                     gpui_component::tooltip::Tooltip::element(move |_, _| {
-                                        div().w(px(width)).whitespace_normal().child(path.clone())
+                                        div()
+                                            .w(px(width))
+                                            .whitespace_normal()
+                                            .child(wrapped_label("vault-full-path", path.clone()))
                                     })
                                     .build(window, cx)
                                 }),

@@ -1,5 +1,6 @@
 //! Configured Manager workspace. Other conversations are opened in T3 (#2203).
 use super::*;
+use okilum_shell_kit::wrapped_label::wrapped_label;
 use okilum_t3::stream::{shell, CancelSubscription, StreamError};
 use std::sync::Mutex;
 #[cfg(feature = "project-ui-harness")]
@@ -265,7 +266,7 @@ impl ProjectView {
                     div()
                         .text_color(cx.theme().danger)
                         .whitespace_normal()
-                        .child(error.to_owned()),
+                        .child(wrapped_label("draft-notice", error.to_owned())),
                 )
             })
             .when_some(self.threads.link_notice.as_ref(), |view, notice| {

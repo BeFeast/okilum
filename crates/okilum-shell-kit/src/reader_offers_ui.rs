@@ -1,5 +1,6 @@
 //! Contextual sidebar and banner offers below the app crate (epic #3241).
 use crate::prelude::*;
+use crate::wrapped_label::wrapped_label;
 
 pub type OfferWindowAction = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type OfferAppAction = Rc<dyn Fn(&mut App)>;
@@ -89,7 +90,7 @@ pub fn render_rules_offer(
                 .min_w_0()
                 .text_size(px(12.))
                 .whitespace_normal()
-                .child(label),
+                .child(wrapped_label("rules-text", label)),
         )
         .when_some(action, |view, (label, id)| {
             view.child(

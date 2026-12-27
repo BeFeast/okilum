@@ -11,6 +11,7 @@
 //! No limit on the rows and no ellipsis: a caller cuts the text.
 use crate::vendor_bidi_geometry::{paragraph_is_rtl, Geometry};
 use gpui::{prelude::FluentBuilder as _, *};
+use gpui_component::button::Button;
 use std::{
     cell::{Cell, RefCell, RefMut},
     ops::Range,
@@ -30,6 +31,21 @@ pub fn wrapped_label(id: impl Into<ElementId>, text: impl Into<SharedString>) ->
         on_click: None,
         tooltip: None,
     }
+}
+
+/// Kit's built-in button label forces a single line even on a wrapping button.
+/// Keep its accessibility name when using custom content for right-to-left text.
+pub fn wrapped_button_label(button: Button, text: String) -> Button {
+    if !has_rtl_letters(&text) {
+        return button.label(text);
+    }
+    let text = SharedString::from(text);
+    button.accessibility_label(text.clone()).child(
+        div()
+            .min_w_0()
+            .whitespace_normal()
+            .child(wrapped_label("button-text", text)),
+    )
 }
 
 #[derive(IntoElement)]

@@ -1,0 +1,22 @@
+# #4456: open an HTML file. Both the title and paragraph must keep their last words.
+appearance: light
+preferences:
+  note_open_mode: read
+  reading_width: 600
+open: harbor.html
+generate:
+  - path: harbor.html
+    kind: text
+    text: |
+      <!doctype html>
+      <title>נמל קטן על החוף ומגדלור גבוה שמאיר את הים בלילה לכל הספינות החוזרות הביתה אחרי מסע ארוך מאוד בין האיים הרחוקים של הים הגדול והעמוק Harbor</title>
+      <p>Almanac</p>
+      <p>נמל קטן על החוף ומגדלור גבוה שמאיר את הים בלילה לכל הספינות החוזרות הביתה אחרי מסע ארוך מאוד בין האיים הרחוקים של הים הגדול והעמוק נמל קטן על החוף ומגדלור גבוה שמאיר את הים בלילה לכל הספינות החוזרות הביתה אחרי מסע ארוך מאוד Lighthouse</p>
+      <p>Compass</p>
+region: [290, 95, 780, 630]
+ready_text: Almanac
+steps:
+  - id: visible-endings
+    text: [Harbor, Lighthouse, Compass]
+    layout:
+      - {a: Almanac, b: Compass, min: 96}
