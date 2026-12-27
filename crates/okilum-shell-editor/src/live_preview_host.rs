@@ -25,7 +25,6 @@ use gpui::{
 use gpui_base::actions::{
     SelectDown, SelectLeft, SelectPageDown, SelectPageUp, SelectRight, SelectUp,
 };
-use gpui_base::input::clipboard::ClipboardPasteEvent;
 use gpui_base::input::{
     self, Backspace, Copy, Cut, Delete, EditorState, Enter, MoveDown, MoveEnd, MoveHome, MoveLeft,
     MovePageDown, MovePageUp, MoveRight, MoveToEnd, MoveToEndOfLine, MoveToNextWord,
@@ -215,7 +214,6 @@ pub struct LivePreviewHost {
     selection_color: Hsla,
     caret_color: Hsla,
     _input_obs: Subscription,
-    _input_pastes: Subscription,
 }
 
 impl EventEmitter<SourceClick> for LivePreviewHost {}
@@ -231,12 +229,6 @@ impl LivePreviewHost {
     pub fn new(input: Entity<EditorState>, cx: &mut Context<Self>) -> Self {
         crate::editor_ext::track_source_lineage(&input, cx);
         let obs = cx.observe(&input, |_, _, cx| cx.notify());
-        // The clipboard may answer after the frame that followed the key.
-        let pastes = cx.subscribe(&input, |this, _, event: &ClipboardPasteEvent, cx| {
-            if matches!(event, ClipboardPasteEvent::Applied { .. }) {
-                this.reveal_caret(cx);
-            }
-        });
         let focus = input.read(cx).focus_handle(cx);
         Self {
             input,
@@ -286,7 +278,6 @@ impl LivePreviewHost {
             selection_color: hsla(0.6, 0.8, 0.5, 0.28),
             caret_color: hsla(0., 0., 0.1, 1.0),
             _input_obs: obs,
-            _input_pastes: pastes,
         }
     }
 
@@ -453,10 +444,17 @@ impl LivePreviewHost {
     /// The next frame scrolls to the caret, as the native input does for every
     /// edit and move. Call it for a user's edit or move made on the input
     /// itself: the host cannot tell it from one the user did not ask for,
-    /// which must not take the view back (#4276).
+    /// which must not take the view back (#4276). Only while the host is
+    /// painted: a frame takes the request.
     pub fn reveal_caret(&mut self, cx: &mut Context<Self>) {
         self.scroll_caret_into_view.set(true);
         cx.notify();
+    }
+
+    /// Forgets a caret no frame has shown yet: a host painted again after
+    /// another editor opens where it was, not at an older edit.
+    pub fn forget_reveal(&mut self) {
+        self.scroll_caret_into_view.set(false);
     }
 
     /// Match [`gpui_base::input::EditorState::input_bounds`]: the host viewport.

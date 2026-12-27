@@ -356,3 +356,104 @@ fn a_view_scrolled_by_hand_stays(cx: &mut TestAppContext) {
         assert_eq!(idle, 0, "nothing moved");
     }
 }
+
+impl Note<'_> {
+    fn show_live(&mut self, live: bool) {
+        self.reader.update_in(self.visual, |reader, window| {
+            reader.set_live_preview(live, window)
+        });
+        for _ in 0..3 {
+            self.visual.run_until_parked();
+            self.visual.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+        }
+        self.visual.run_until_parked();
+    }
+}
+
+/// An edit made in Source is no reason for Live Preview to open at the caret.
+#[gpui::test]
+fn a_paste_in_source_does_not_move_live_preview(cx: &mut TestAppContext) {
+    for now in [true, false] {
+        let mut note = open_note(&note_with("words here"), true, cx);
+        note.focus();
+        let input = note
+            .reader
+            .read_with(note.visual, |reader, _| reader.editing_input());
+        input.update(note.visual, |input, cx| {
+            input.set_exact_clipboard_provider(Some(Arc::new(Clipboard(now))), cx)
+        });
+        note.caret_on_last_row();
+        note.scroll_to(px(-200.));
+        assert!(!note.shows_caret(), "control: away from the caret");
+        note.show_live(false);
+        let length = note.text().len();
+        note.key(keys::PASTE);
+        note.visual
+            .executor()
+            .advance_clock(Duration::from_millis(60));
+        note.visual.run_until_parked();
+        assert!(note.text().len() > length + 300, "control: pasted");
+        note.scroll_to(px(-400.));
+        note.show_live(true);
+        assert_eq!(note.offset(), px(-200.), "pasted, now: {now}");
+        assert!(!note.shows_caret());
+        note.close();
+    }
+}
+
+/// A caret asked for right before the host was hidden is not shown later.
+#[gpui::test]
+fn live_preview_opens_again_where_it_was(cx: &mut TestAppContext) {
+    for find in [false, true] {
+        let mut note = open_note(&note_with("words here"), true, cx);
+        note.focus();
+        note.caret_on_last_row();
+        note.scroll_to(px(-200.));
+        let (input, host) = note.reader.read_with(note.visual, |reader, _| {
+            (reader.editing_input(), reader.editing_live_host())
+        });
+        note.reader.update_in(note.visual, |reader, window| {
+            host.update(reader.cx(), |host, cx| host.reveal_caret(cx));
+            if find {
+                reader.open_source_find();
+            } else {
+                reader.set_live_preview(false, window);
+            }
+        });
+        note.visual.run_until_parked();
+        let live = |note: &Note| {
+            note.reader
+                .read_with(note.visual, |reader, _| reader.live_preview_enabled())
+        };
+        assert!(!live(&note), "control: Source is shown, find: {find}");
+        if find {
+            input.update(note.visual, |input, cx| input.close_search(cx));
+            note.visual.run_until_parked();
+        }
+        note.show_live(true);
+        assert!(live(&note));
+        assert_eq!(note.offset(), px(-200.), "find: {find}");
+        note.close();
+    }
+}
+
+/// Toggle task shows the task it changed and leaves the view alone elsewhere.
+#[gpui::test]
+fn toggle_task_moves_the_view_only_with_a_task(cx: &mut TestAppContext) {
+    for (kind, task) in [("words here", false), ("- [ ] task here", true)] {
+        let mut note = open_note(&note_with(kind), true, cx);
+        note.focus();
+        note.caret_on_last_row();
+        note.scroll_to(px(-200.));
+        assert!(!note.shows_caret(), "control: scrolled away");
+        let before = note.text();
+        note.key("secondary-l");
+        assert_eq!(note.text() != before, task, "control: {kind}");
+        assert_eq!(note.shows_caret(), task, "{kind}");
+        assert_eq!(note.offset() == px(-200.), !task, "{kind}");
+        note.close();
+    }
+}
