@@ -49,6 +49,7 @@ cat > "$reporter" <<'SPRINT_REPORTER'
 #!/usr/bin/env python3
 """Bounded Sprint diagnostics; no clipboard API, no credentials, no retries."""
 import argparse
+import contextlib
 import ctypes
 from decimal import Decimal, InvalidOperation
 import errno
@@ -498,7 +499,7 @@ class SyncHelpers:
     def find(self):
         """Tab-separated: `helper PID START PATH`, or `unknown REASON`."""
         found = []
-        for pid in sorted(self.kernel.pids(self.uid)):
+        for pid in sorted(set(self.kernel.pids(self.uid))):
             try:
                 seen = self.inspect(pid)
             except OSError as error:
@@ -587,11 +588,40 @@ class SyncHelpers:
               f'{" (" + seen + ")" if seen else ""}; launchd may still start it.')
 
 
+def kickstart(target, wait=5):
+    """Ask launchd to start the agent now. True unless launchctl reported a failure.
+    launchctl can hang and ignore SIGTERM, so only this command itself is killed."""
+    command = f'launchctl kickstart {target}'
+    try:
+        process = subprocess.Popen(['launchctl', 'kickstart', target], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
+    except OSError as error:
+        print(f'WARNING: Sync helper restart request failed: {command}: {error}')
+        return False
+    try:
+        output, _ = process.communicate(timeout=wait)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=1)
+        print(f"WARNING: {command} did not answer within {wait} s; "
+              "the Sync helper may start only after launchd's 30 s throttle.")
+        return True
+    if process.returncode != 0:
+        print(f'WARNING: Sync helper restart request failed: {command} exit {process.returncode}: '
+              + ' '.join(output.split()))
+        return False
+    print(f'Sync helper: {command} exit 0.')
+    return True
+
+
 def sync_helper(action, *arguments):
     if action == 'find':
         for entry in SyncHelpers(KernelProcesses(), os.getuid(), arguments).find():
             print(*entry, sep='\t')
         return 0
+    if action == 'kickstart':
+        return 0 if kickstart(arguments[0]) else 3
     snapshot, wait, *executables = arguments
     captured = [(int(fields[1]), fields[2]) for fields in (line.split('\t') for line in snapshot.splitlines())
                 if fields[0] == 'helper']
@@ -908,7 +938,7 @@ def main():
     parser.add_argument('--confirm-launch', nargs=2, metavar=('APP', 'BUILD'))
     parser.add_argument('--app-activity', metavar='BUNDLE_ID')
     parser.add_argument('--sync-helper', nargs='+', metavar='ACTION',
-                        help='find EXECUTABLE... | stop|confirm SNAPSHOT SECONDS EXECUTABLE...')
+                        help='find EXECUTABLE... | stop|confirm SNAPSHOT SECONDS EXECUTABLE... | kickstart TARGET')
     args = parser.parse_args()
     if args.sync_helper:
         raise SystemExit(sync_helper(*args.sync_helper))
@@ -1785,6 +1815,7 @@ SYNC_HELPER=okilum-sync-supervisor
 SYNC_HELPER_LABEL=com.befeast.okilum.sync
 SYNC_HELPER_WAIT=${OKILUM_SPRINT_SYNC_HELPER_WAIT:-15}
 SYNC_HELPER_CONFIRM_WAIT=${OKILUM_SPRINT_SYNC_HELPER_CONFIRM_WAIT:-10}
+old_sync_helper=      # snapshot_sync_helper
 CLOSED_BY_SPRINT=0    # stays 1 until Okilum is open again: reopen_closed_app
 APP_ACTIVITY=unknown
 APP_IDLE=0
@@ -2011,17 +2042,20 @@ close_for_replacement() {
 # 27.12 every Sprint logged "none" (#4340). The path follows a renamed bundle,
 # so the kept previous bundle counts too, also when an earlier Sprint left its
 # helper running. The app never restarts such a helper: its file still exists.
+# The restart waits until the launch outcome is settled. Before that a failed
+# check brings the previous bundle back, and its helper must still be running:
+# one restarted from the rejected build would go on running a deleted file.
 sync_helper_executables() {
     local bundle
     for bundle in "$app" "${backup:-}" "${staged_next:-}"; do
         if [[ -n $bundle ]]; then printf '%s\n' "$bundle/Contents/MacOS/$SYNC_HELPER"; fi
     done
 }
-# $1 = find, or stop/confirm with a snapshot and a number of seconds.
+# $1 = find, stop/confirm with a snapshot and a number of seconds, or kickstart.
 sync_helper() {
     local executables=() line
     while IFS= read -r line; do executables+=("$line"); done < <(sync_helper_executables)
-    python3 "$reporter" --sync-helper "$@" "${executables[@]}"
+    python3 "$reporter" --sync-helper "$@" ${executables[@]+"${executables[@]}"}
 }
 # An unreadable process list is no reason to keep the old Okilum, but it is not "none".
 snapshot_sync_helper() {
@@ -2030,7 +2064,7 @@ snapshot_sync_helper() {
     fi
 }
 restart_old_sync_helper() {
-    local old=$1 attempt pid rc output kind reason captured=0 unknown=0
+    local old=$1 rc kind reason captured=0 unknown=0
     while IFS=$'\t' read -r kind reason; do
         case $kind in
             helper) captured=1 ;;
@@ -2038,7 +2072,7 @@ restart_old_sync_helper() {
                 unknown=1
                 printf 'WARNING: Sync helper: unknown whether one runs from the replaced bundle; nothing was signalled for it: %s.\n' "$reason" ;;
         esac
-    done <<< "$old"
+    done < <(printf '%s\n' "$old")  # <<< needs a temporary file; without one this would read as "none"
     if ((! captured)); then
         ((unknown)) || echo 'Sync helper: none ran from the replaced bundle.'
         return 0
@@ -2049,30 +2083,9 @@ restart_old_sync_helper() {
         ((rc == 3)) || echo 'WARNING: Sync helper: unknown whether the replaced one still runs; the check failed.'
         return 0
     fi
-    # Start it now rather than after launchd's 30 s throttle. launchctl can
-    # hang, so the request is bounded; its real exit status is reported.
-    output=$(mktemp "${TMPDIR:-/tmp}/okilum-launchctl.XXXXXX")
-    launchctl kickstart "gui/$(id -u)/$SYNC_HELPER_LABEL" >"$output" 2>&1 &
-    pid=$!
-    for ((attempt=0; attempt<5; attempt++)); do
-        kill -0 "$pid" 2>/dev/null || break
-        sleep 1
-    done
-    if kill -0 "$pid" 2>/dev/null; then
-        kill "$pid" 2>/dev/null || true
-        wait "$pid" 2>/dev/null || true
-        printf 'WARNING: launchctl kickstart gui/%s/%s did not answer within 5 s; the Sync helper may start only after launchd'"'"'s 30 s throttle.\n' \
-            "$(id -u)" "$SYNC_HELPER_LABEL"
-    elif wait "$pid"; then
-        printf 'Sync helper: launchctl kickstart gui/%s/%s exit 0.\n' "$(id -u)" "$SYNC_HELPER_LABEL"
-    else
-        rc=$?
-        printf 'WARNING: Sync helper restart request failed: launchctl kickstart gui/%s/%s exit %s: %s\n' \
-            "$(id -u)" "$SYNC_HELPER_LABEL" "$rc" "$(tr '\n' ' ' < "$output")"
-        rm -f "$output"
-        return 0
-    fi
-    rm -f "$output"
+    # Start it now rather than after launchd's 30 s throttle. No effect on a
+    # helper that launchd or the app has started again in the meantime.
+    sync_helper kickstart "gui/$(id -u)/$SYNC_HELPER_LABEL" || return 0
     sync_helper confirm "$old" "$SYNC_HELPER_CONFIRM_WAIT" ||
         echo 'WARNING: Sync helper: unknown whether it runs from the new bundle; the check failed.'
 }
@@ -2543,7 +2556,6 @@ if [[ $legacy_app != "$app" && -e $legacy_app/Contents/MacOS/$SYNC_HELPER ]]; th
     printf 'WARNING: another Okilum copy exists at %s (left untouched); Sync may stay with it until removed.\n' "$legacy_app"
 fi
 keep_one_registration
-restart_old_sync_helper "$old_sync_helper"
 if sprint_no_launch; then
     start_result="start skipped · NO_LAUNCH"
     echo 'Sprint startup: skipped (OKILUM_SPRINT_NO_LAUNCH=1); windowless install complete.'
@@ -2580,6 +2592,10 @@ else
     fi
     finalize_sprint_launch "$launch_outcome"
 fi
+# Only now: rollback is disarmed. || also keeps set -e out of it, so nothing in
+# here can fail a Sprint that is already installed.
+restart_old_sync_helper "$old_sync_helper" ||
+    echo 'WARNING: Sync helper: the restart did not finish; Okilum stays installed.'
 write_context
 cp "$context" "$root/sprint-context.json"
 printf 'Sprint ready: %s %s · Okilum 0.1.%s (build %s) · %ss · %s · %s\n' \

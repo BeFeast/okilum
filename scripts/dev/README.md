@@ -107,9 +107,11 @@ What it does:
    before it opens an Okilum that it closed.
    The old bundle's Sync helper
    (`okilum-sync-supervisor`, a launchd agent that outlives the app) gets
-   SIGTERM after the replacement, never SIGKILL, and `launchctl kickstart`
-   starts it from the new bundle; a failed kickstart is logged as a warning
-   with its exit code. Sprint finds that helper by the kernel's path of its
+   SIGTERM, never SIGKILL, and `launchctl kickstart` starts it from the new
+   bundle; a failed kickstart is logged as a warning with its exit code. This
+   is the last step, after the startup gate (7) confirmed or deferred the
+   launch: a failed check restores the previous bundle, whose helper was then
+   never touched. Nothing in this step fails the Sprint. Sprint finds that helper by the kernel's path of its
    program (`proc_pidpath`), because `ps` shows a launchd agent only as
    `Contents/MacOS/okilum-sync-supervisor`. A helper that still runs from the
    kept `previous-Okilum.app` counts too; one of another installed copy does not.
