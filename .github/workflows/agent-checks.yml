@@ -559,8 +559,9 @@ jobs:
     if: ${{ !startsWith(github.ref, 'refs/heads/agent-checks-fast/') }}
     runs-on: ubuntu-24.04
     # Above setup plus the 50 min group limit below, so a hang ends as a red
-    # step; a job that reaches its own limit is only `cancelled`.
-    timeout-minutes: 80
+    # step; a job that reaches its own limit is only `cancelled`. A benchmark ref
+    # runs the group twice.
+    timeout-minutes: ${{ startsWith(github.ref, 'refs/heads/agent-checks-benchmark/') && 130 || 80 }}
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '4'

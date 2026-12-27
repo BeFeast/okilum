@@ -386,7 +386,14 @@ class VerdictTests(unittest.TestCase):
         # own limit ends as `cancelled`, not as a failure.
         limit = int(re.search(r"agent-linux-workspace (\d+) ", step["run"])[1])
         self.assertGreater(limit, workspace.LIMIT)
-        self.assertGreaterEqual(census["timeout-minutes"] * 60, limit + 25 * 60)
+        # A benchmark ref runs the group a second time, under its own limit.
+        warm = next(s for s in census["steps"] if s.get("name") == "Warm Linux Rust workspace census offline")
+        self.assertIn(f"agent-linux-workspace {limit} ", warm["run"])
+        benchmark, ordinary = map(int, re.fullmatch(
+            r"\$\{\{ startsWith\(github\.ref, 'refs/heads/agent-checks-benchmark/'\) && (\d+) \|\| (\d+) \}\}",
+            census["timeout-minutes"]).groups())
+        self.assertGreaterEqual(ordinary * 60, limit + 25 * 60)
+        self.assertGreaterEqual(benchmark * 60, 2 * limit + 25 * 60)
 
     def test_failure_vs_infrastructure_and_cancelled(self):
         for name, expected in (("Lint every workspace target offline", 1),
@@ -637,7 +644,8 @@ class VerdictTests(unittest.TestCase):
 
     def test_windows_recovery_is_required_and_native_failures_are_not_infra(self):
         data = receipt()
-        data["jobs"].pop()
+        data["jobs"] = [job for job in data["jobs"] if job["name"] != "windows-recovery"]
+        self.assertEqual(len(data["jobs"]), 2)
         self.assertEqual(helper.verdict(data, SHA), 75)
         for conclusion in ("skipped", "failure"):
             data = receipt()
