@@ -227,29 +227,29 @@ fn code_keeps_its_columns_with_and_without_an_indent(cx: &mut TestAppContext) {
         ),
     ] {
         let mut note = open_note(text, true, cx);
-            let text = note.open_at(first);
-            let mut code = lines(&text)
-                .into_iter()
-                .skip_while(|line| !text[line.clone()].contains(first))
-                .take_while(|line| !text[line.clone()].ends_with("```"));
-            let columns: Vec<_> = code
-                .next()
-                .unwrap()
-                .take(13)
-                .map(|at| note.caret_left(at))
-                .collect();
-            let mut checked = 0;
-            for line in code {
-                for (at, left) in line.clone().zip(&columns).skip(inset) {
-                    let off = note.caret_left(at) - *left;
-                    if off.abs() > px(1.) {
-                        let (line, column) = (&text[line.clone()], at - line.start);
-                        faults.push(format!("{line:?}, {column}: {off:?}"));
-                    }
-                    checked += 1;
+        let text = note.open_at(first);
+        let mut code = lines(&text)
+            .into_iter()
+            .skip_while(|line| !text[line.clone()].contains(first))
+            .take_while(|line| !text[line.clone()].ends_with("```"));
+        let columns: Vec<_> = code
+            .next()
+            .unwrap()
+            .take(13)
+            .map(|at| note.caret_left(at))
+            .collect();
+        let mut checked = 0;
+        for line in code {
+            for (at, left) in line.clone().zip(&columns).skip(inset) {
+                let off = note.caret_left(at) - *left;
+                if off.abs() > px(1.) {
+                    let (line, column) = (&text[line.clone()], at - line.start);
+                    faults.push(format!("{line:?}, {column}: {off:?}"));
                 }
+                checked += 1;
             }
-            assert!(checked > 10, "{text}");
+        }
+        assert!(checked > 10, "{text}");
     }
     assert_eq!(faults, Vec::<String>::new());
 }
