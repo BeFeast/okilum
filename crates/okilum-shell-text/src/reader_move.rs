@@ -143,6 +143,23 @@ pub fn valid_destination(from: &str, folder: &str) -> bool {
         && Path::new(from).parent().unwrap_or(Path::new("")) != Path::new(folder)
 }
 
+/// The same folder, also under another name.
+pub fn same_move_root(a: &Path, b: &Path) -> bool {
+    a == b
+        || a.canonicalize()
+            .ok()
+            .zip(b.canonicalize().ok())
+            .is_some_and(|(a, b)| a == b)
+}
+
+/// `rel` is one of `paths` or is in one of them.
+pub fn touches(paths: &[String], rel: &str) -> bool {
+    paths.iter().any(|path| {
+        rel.strip_prefix(path.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
 const UNSAVED_EDITS: &str = " has unsaved edits in ";
 
 /// Why a move, its undo or a restore was refused; `place` is where the note is
@@ -255,6 +272,21 @@ mod tests {
             refusal("b.md changed", true),
             "Files changed. Try renaming again."
         );
+    }
+
+    #[test]
+    fn issue4440_a_path_touches_what_is_in_it_and_nothing_beside_it() {
+        let paths = ["A.md".to_owned(), "F".to_owned()];
+        for (rel, hit) in [
+            ("A.md", true),
+            ("F", true),
+            ("F/B.md", true),
+            ("A.md2", false),
+            ("F2/B.md", false),
+            ("", false),
+        ] {
+            assert_eq!(touches(&paths, rel), hit, "{rel}");
+        }
     }
 
     #[test]

@@ -400,8 +400,8 @@ impl PaneReader {
     /// Rename or move, as the tree and the move dialog do.
     pub fn move_note(&self, visual: &mut VisualTestContext, from: &str, to: &str) {
         self.entity.update_in(visual, |r, window, cx| {
-            let to = r.vault_root.join(to);
-            if let Err(error) = r.start_move_preview(&to, from, None, window, cx) {
+            let moved = r.start_move_preview(&r.vault_root.join(to), from, None, window, cx);
+            if let Err(error) = moved {
                 r.link_notice = Some(format!("{error:#}").into());
             }
         });
@@ -416,8 +416,7 @@ impl PaneReader {
     pub fn switch_during_move(&self, visual: &mut VisualTestContext) {
         let mut switched = false;
         self.entity.update_in(visual, |_, window, cx| {
-            let reader = cx.entity();
-            cx.observe_in(&reader, window, move |r, _, window, cx| {
+            cx.observe_in(&cx.entity(), window, move |r, _, window, cx| {
                 if r.move_applying && !std::mem::replace(&mut switched, true) {
                     r.focus_other_pane(window, cx);
                 }

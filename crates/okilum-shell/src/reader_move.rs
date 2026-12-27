@@ -423,10 +423,11 @@ impl Reader {
             !self.loading.as_ref().is_some_and(|l| l.active),
             "Wait for loading to finish"
         );
+        self.check_active_editor(from, cx)?;
         if !self.save_editors_for_move(true, cx) {
             return self.prepare_move_preview(destination, from, expected, window, cx);
         }
-        // Unsaved text of any pane is written first, on its worker (#4440).
+        // Unsaved text of the other panes is written first, on its worker (#4440).
         self.note_move_pending = true;
         window.push_notification(progress("Saving unsaved edits first…"), cx);
         let root = self.vault_root.clone();

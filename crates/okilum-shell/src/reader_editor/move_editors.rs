@@ -4,22 +4,7 @@
 use super::*;
 use explicit_save::ExplicitSave;
 use okilum_core::link_rewrite::{moved_path, Applied, Operation, Preview};
-use okilum_shell_text::reader_move::unsaved_edits;
-
-fn same_move_root(a: &Path, b: &Path) -> bool {
-    a == b
-        || a.canonicalize()
-            .ok()
-            .zip(b.canonicalize().ok())
-            .is_some_and(|(a, b)| a == b)
-}
-
-fn touches(paths: &[String], rel: &str) -> bool {
-    paths.iter().any(|path| {
-        rel.strip_prefix(path.as_str())
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    })
-}
+use okilum_shell_text::reader_move::{same_move_root, touches, unsaved_edits};
 
 struct MovePane<R> {
     reader: WeakEntity<Reader>,
@@ -68,6 +53,21 @@ impl Reader {
         editing.is_some_and(|editing| editing.is_dirty(cx) || editing.table_pending(cx))
     }
 
+    /// The note being edited here is not saved for the person: the text may be
+    /// a draft that was just brought back.
+    pub(crate) fn check_active_editor(
+        &self,
+        from: &str,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let note = self.selected_file();
+        anyhow::ensure!(
+            !touches(&[from.to_owned()], note) || !self.editor_unsaved(cx),
+            unsaved_edits(note, "this pane")
+        );
+        Ok(())
+    }
+
     pub(crate) fn edited_in_any_pane(&mut self, rel: &str, cx: &mut Context<Self>) -> bool {
         self.for_each_vault_pane(cx, |r, _| {
             r.pane.editing.is_some() && r.selected_file() == rel
@@ -77,8 +77,8 @@ impl Reader {
     }
 
     /// Refuses, with the note's name, while one of `paths` (or a note below it)
-    /// has text in an editor that its file does not have. What can be saved
-    /// starts to be, so the next try can pass.
+    /// has text in an editor that its file does not have. In another pane it is
+    /// saved now if possible, so the next try can pass.
     pub(crate) fn check_move_editors(
         &mut self,
         paths: &[String],
@@ -104,7 +104,9 @@ impl Reader {
             (true, false) => "the other pane",
             _ => "another window",
         };
-        self.save_editors_for_move(true, cx);
+        if place != "this pane" {
+            self.save_editors_for_move(true, cx);
+        }
         anyhow::bail!(unsaved_edits(note, place))
     }
 
@@ -173,9 +175,8 @@ impl Reader {
         self.move_applying = false;
         self.for_each_pane(cx, |r, cx| {
             if let Some(editing) = &r.pane.editing {
-                editing
-                    .input
-                    .update(cx, |input, cx| input.set_disabled(false, cx));
+                let input = editing.input.clone();
+                input.update(cx, |input, cx| input.set_disabled(false, cx));
             }
             r.resume_live_preview(cx);
         });
@@ -216,9 +217,8 @@ impl Reader {
         self.pane.editing = editing.filter(|_| next == shown);
         let file = self.pane.file_preview.is_some();
         if let Some(editing) = self.pane.editing.as_mut() {
-            editing
-                .input
-                .update(cx, |input, cx| input.set_disabled(false, cx));
+            let input = editing.input.clone();
+            input.update(cx, |input, cx| input.set_disabled(false, cx));
             editing.sync_input_to_store(window, cx);
             self.resume_live_preview(cx);
         } else if !file {
