@@ -3,6 +3,7 @@
 //! its place) are the two ways a completion becomes stale.
 use ::core::prelude::v1::test;
 use gpui::{px, size, ListOffset, Modifiers, MouseButton};
+use okilum_shell::reader_editor_note_open_mode_fixture::{init, set_note_open_mode, NoteOpenMode};
 use okilum_shell::reader_pane_fixture::{
     dropped_for_closed_pane, install_and_record_ui_state, Destination, PaneExit, PaneId,
     PaneReader, EDITED_ELSEWHERE,
@@ -1281,4 +1282,88 @@ fn issue4438_autosave_after_move_runs_in_inactive_pane(cx: &mut gpui::TestAppCon
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "one # A\n\nBody A.\n");
     assert!(reader.other_is_clean(visual));
     assert_eq!(reader.shown_notice(visual), None);
+}
+
+/// #4438: once the text is saved, a later change from outside is the newer
+/// version of the file. Closing keeps it without a question, and the inactive
+/// pane does what the active one always did.
+#[gpui::test]
+fn issue4438_a_saved_note_changed_outside_closes_alike_in_both_panes(
+    cx: &mut gpui::TestAppContext,
+) {
+    for inactive in [false, true] {
+        let (reader, visual, _dir) = fixture(cx);
+        let a = two_panes(&reader, visual, "mine ");
+        reader.autosave_type_and_leave(visual, None);
+        settle(visual);
+        if !inactive {
+            reader.focus_other_pane(visual);
+            settle(visual);
+        }
+        assert_eq!(
+            std::fs::read_to_string(&a).unwrap(),
+            "mine # A\n\nBody A.\n",
+            "control: saved"
+        );
+        std::fs::write(&a, "external\n").unwrap();
+        assert!(reader.prepare_window_close(visual), "inactive: {inactive}");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "external\n");
+        visual.update(|window, _| window.remove_window());
+    }
+}
+
+/// #4438, review: another program holds the note. Its editor is retired in the
+/// inactive pane, and Contents goes on showing the active one.
+#[gpui::test]
+fn issue4438_an_editor_retired_in_the_inactive_pane_leaves_contents_alone(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, state) = (dir.path().join("notes"), dir.path().join("state"));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("A.md"), "# A\n\nBody A.\n").unwrap();
+    std::fs::write(root.join("B.md"), "# B\n\n## One\n\n## Two\n").unwrap();
+    cx.update(|cx| init(&state, Some(NoteOpenMode::Edit), cx));
+    let index = dir.path().join("index");
+    let (reader, visual) = PaneReader::open(
+        cx,
+        root.clone(),
+        Some("A.md".into()),
+        state.clone(),
+        index,
+        true,
+    );
+    visual.simulate_resize(size(px(1200.), px(800.)));
+    settle(visual);
+    // B is read: in Edit neither pane has the headings of the reader.
+    visual.update(|_, cx| set_note_open_mode(NoteOpenMode::Read, cx));
+    reader.open_beside(visual, "B.md");
+    settle(visual);
+    reader.focus_other_pane(visual);
+    settle(visual);
+    assert_eq!(reader.current_rel(visual), "A.md");
+    assert!(reader.editing_value(visual).is_some(), "control: opened");
+    let held = okilum_core::file_editor::FileEditor::open(
+        &root.join("A.md"),
+        &state.join("editor-drafts"),
+    )
+    .unwrap();
+    // The refusal of the first key is answered after the pane was left.
+    reader.type_text(visual, "lost ");
+    reader.focus_other_pane(visual);
+    settle(visual);
+    assert_eq!(reader.current_rel(visual), "B.md");
+    assert_eq!(reader.other_editing_value(visual), None, "retired");
+    let notice = reader.shown_notice(visual).expect("a visible notice");
+    assert!(
+        notice.contains("In the other pane: Cannot edit"),
+        "{notice}"
+    );
+    assert_eq!(reader.outline_len(visual), 3, "control: B's headings");
+    assert_eq!(reader.outline_list_count(visual), 3, "Contents of B");
+    drop(held);
+    assert_eq!(
+        std::fs::read_to_string(root.join("A.md")).unwrap(),
+        "# A\n\nBody A.\n"
+    );
 }

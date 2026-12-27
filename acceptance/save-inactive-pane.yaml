@@ -5,7 +5,7 @@
 appearance: light
 preferences:
   note_open_mode: read
-slow_fsync_ms: 1500
+slow_fsync_ms: 700
 note: |-
   # Harbor notes
 
@@ -40,8 +40,8 @@ steps:
   - id: focus-right-while-saving
     keys: [Right]
     mods: [ctrl, alt]
-    # Two saves with every fsync slowed took 35 s; main never writes the text.
-    vault_text_within: 90
+    # Two saves with every fsync slowed; main never writes the later text.
+    vault_text_within: 60
     vault_text:
       scenario.md: |-
         # Harbor notes

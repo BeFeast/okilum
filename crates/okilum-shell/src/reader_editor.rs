@@ -3231,6 +3231,13 @@ impl Reader {
                         }
                         cx.notify();
                     });
+                    if !active {
+                        // Contents shows the active pane, as in guard_pane_exit.
+                        this.outline_list.reset_with_uniform_height(
+                            this.pane.outline.len(),
+                            px(OUTLINE_ROW_HEIGHT),
+                        );
+                    }
                 });
             });
         })
