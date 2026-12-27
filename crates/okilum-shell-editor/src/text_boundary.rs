@@ -24,6 +24,10 @@ impl From<char> for CharacterKind {
     }
 }
 
+pub(crate) fn is_right_to_left(character: char) -> bool {
+    !character.is_ascii() && matches!(bidi_class(character), BidiClass::R | BidiClass::AL)
+}
+
 /// Scripts are listed one by one rather than taken from `char::is_alphanumeric`,
 /// which would also join runs of CJK ideographs that have no spaces to break on.
 pub(crate) fn is_word_character(character: char) -> bool {

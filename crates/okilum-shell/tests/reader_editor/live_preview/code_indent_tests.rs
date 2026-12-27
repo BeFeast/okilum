@@ -78,6 +78,17 @@ impl Note<'_> {
             .unwrap_or_else(|| panic!("byte {at} is painted"))
     }
 
+    fn caret_left(&mut self, at: usize) -> Pixels {
+        self.place_caret(at);
+        self.settle();
+        let host = self
+            .reader
+            .read_with(self.visual, |reader, _| reader.editing_live_host());
+        host.read_with(self.visual, |host, cx| host.caret_bounds(cx))
+            .expect("the caret is painted")
+            .left()
+    }
+
     fn selected(&self) -> Range<usize> {
         self.reader.read_with(self.visual, |reader, cx| {
             reader.editing_input().read(cx).selected_range()
@@ -184,6 +195,63 @@ fn deeper_code_starts_further_right_by_its_spaces(cx: &mut TestAppContext) {
             assert!((left("y\"") - left("let b")).abs() < px(1.));
         },
     );
+}
+
+/// #4425: a character in column N is at one x on every line of the block. The
+/// indent had a box of its own, whose padding moved the code after it. Only the
+/// test's shaper is sure to draw code in a font of one width.
+#[gpui::test]
+fn code_keeps_its_columns_with_and_without_an_indent(cx: &mut TestAppContext) {
+    let mut faults = Vec::new();
+    // A block, its first line of code, and the columns its container takes.
+    for (text, first, inset) in [
+        (
+            "```\n0123456789abcdef\n 1x\n  2x\n    4x\n            cx\n```\n\nLast\n",
+            "0123",
+            0,
+        ),
+        (
+            "```rust\nfn main() { if a {} }\n    let b = \"x\n    y\"; // z\n        c();\n```\n\nLast\n",
+            "fn main",
+            0,
+        ),
+        (
+            "> ```\n> 0123456789\n>     4x\n>       6x\n> ```\n\nLast\n",
+            "0123",
+            2,
+        ),
+        (
+            "- item\n\n  ```\n  0123456789\n      4x\n        6x\n  ```\n\nLast\n",
+            "0123",
+            2,
+        ),
+    ] {
+        let mut note = open_note(text, true, cx);
+        let text = note.open_at(first);
+        let mut code = lines(&text)
+            .into_iter()
+            .skip_while(|line| !text[line.clone()].contains(first))
+            .take_while(|line| !text[line.clone()].ends_with("```"));
+        let columns: Vec<_> = code
+            .next()
+            .unwrap()
+            .take(13)
+            .map(|at| note.caret_left(at))
+            .collect();
+        let mut checked = 0;
+        for line in code {
+            for (at, left) in line.clone().zip(&columns).skip(inset) {
+                let off = note.caret_left(at) - *left;
+                if off.abs() > px(1.) {
+                    let (line, column) = (&text[line.clone()], at - line.start);
+                    faults.push(format!("{line:?}, {column}: {off:?}"));
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked > 10, "{text}");
+    }
+    assert_eq!(faults, Vec::<String>::new());
 }
 
 #[gpui::test]

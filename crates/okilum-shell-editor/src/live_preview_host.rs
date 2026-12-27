@@ -100,6 +100,11 @@ struct ProjectedLeaf {
     /// The text of a prefix leaf all in the note's font, for the least width
     /// of its column. One with code is only as wide as it is drawn.
     column_text: Option<String>,
+    /// Whether code reaches to the end of this leaf.
+    ends_in_code: bool,
+    /// This leaf's text is all code and goes on right after `prefix`, which
+    /// ends in code: the two are drawn as one box.
+    joins_prefix: bool,
 }
 
 /// The unwrapped width of a hanging prefix in the note's font, with a pixel
