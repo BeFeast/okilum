@@ -253,27 +253,6 @@ impl Reader {
         .detach();
     }
 
-    /// The answer of a save on the worker. For a pane that is not active it
-    /// waits until that pane is (#773), but not when a Save was asked for:
-    /// that one has to end in the file or in a notice now.
-    pub(super) fn for_saved_editor(
-        &mut self,
-        pane: reader_panes::PaneId,
-        input: EntityId,
-        cx: &mut Context<Self>,
-        f: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
-    ) {
-        let asked = self
-            .surfaces()
-            .filter_map(|surface| surface.editing.as_ref())
-            .any(|e| e.input.entity_id() == input && e.save_asked());
-        if asked {
-            self.for_editor(input, cx, f);
-        } else {
-            self.run_for_pane_without_window(pane, cx, f);
-        }
-    }
-
     /// Runs `f` for the editor with `input`, in whichever pane it is. A pane
     /// that is not active is swapped in for the call, with its notice, so the
     /// active one is not touched.

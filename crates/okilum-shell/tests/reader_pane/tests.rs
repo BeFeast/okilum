@@ -441,9 +441,9 @@ fn pane773_unsplit_runs_the_inactive_panes_guard(cx: &mut gpui::TestAppContext) 
     let (reader, visual, _dir) = fixture(cx);
     let a = note_path(&reader, visual, "A.md");
     start_editing(&reader, visual, "mine ");
+    std::fs::write(&a, "external\n").unwrap();
     reader.open_beside(visual, "B.md");
     settle(visual);
-    std::fs::write(&a, "external\n").unwrap();
     assert_eq!(
         reader.unsplit(visual),
         Err(PaneExit::Refused),
@@ -532,10 +532,10 @@ fn pane773_window_close_refuses_while_the_inactive_pane_cannot_save(cx: &mut gpu
     let (reader, visual, _dir) = fixture(cx);
     let a = note_path(&reader, visual, "A.md");
     start_editing(&reader, visual, "mine ");
+    // A conflicts with the disk before leaving for B (active, clean).
+    std::fs::write(&a, "external\n").unwrap();
     reader.open_beside(visual, "B.md");
     settle(visual);
-    // A, now inactive, conflicts with the disk; B (active) is clean.
-    std::fs::write(&a, "external\n").unwrap();
     assert!(
         !reader.prepare_window_close(visual),
         "the window stays open while the inactive pane's edit is unsaved"
@@ -1170,4 +1170,115 @@ fn issue4430_a_window_notice_ends_in_either_pane(cx: &mut gpui::TestAppContext) 
     settle(visual);
     let shown = reader.shown_notice(visual);
     assert_eq!(shown.as_deref(), Some(refused), "without a pane's name");
+}
+
+/// #4438: typing while an automatic save is writing and leaving for the other
+/// pane must still save the later text while the first pane stays inactive,
+/// without touching the active pane.
+#[gpui::test]
+fn issue4438_autosave_type_and_leave_saves_later_text_in_inactive_pane(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (reader, visual, _dir) = fixture(cx);
+    let a = two_panes(&reader, visual, "one ");
+    let b = note_path(&reader, visual, "B.md");
+    let b_history = reader.other_history(visual);
+    reader.autosave_type_and_leave(visual, Some("two "));
+    visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_secs(2));
+    visual.run_until_parked();
+    assert_eq!(reader.current_rel(visual), "B.md", "A is still inactive");
+    assert_eq!(
+        std::fs::read_to_string(&a).unwrap(),
+        "two one # A\n\nBody A.\n",
+        "the text typed during the first automatic save reached the file"
+    );
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "# B\n\nBody B.\n");
+    assert!(reader.editing_value(visual).is_none(), "B is not edited");
+    assert_eq!(reader.link_notice(visual), None, "B has no notice");
+    assert_eq!(reader.shown_notice(visual), None);
+    assert_eq!(reader.history(visual), b_history, "B history untouched");
+    assert!(
+        reader.other_is_clean(visual),
+        "A is clean, nothing left only in the draft"
+    );
+}
+
+/// #4438: an automatic save that hits a conflict after its pane became
+/// inactive reports the conflict without touching the active pane.
+#[gpui::test]
+fn issue4438_autosave_conflict_in_inactive_pane_is_told(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    let a = two_panes(&reader, visual, "mine ");
+    std::fs::write(&a, "theirs").unwrap();
+    reader.autosave_type_and_leave(visual, None);
+    visual.run_until_parked();
+    assert_eq!(reader.current_rel(visual), "B.md");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "theirs");
+    assert_eq!(reader.link_notice(visual), None, "not about B");
+    let notice = reader.shown_notice(visual).expect("a visible notice");
+    assert!(notice.starts_with("In the other pane: "), "{notice}");
+    assert_eq!(reader.unsplit(visual), Err(PaneExit::Refused));
+}
+
+/// #4438: an automatic save that fails after its pane became inactive reports
+/// the failure without touching the active pane.
+#[cfg(unix)]
+#[gpui::test]
+fn issue4438_autosave_failure_in_inactive_pane_is_told(cx: &mut gpui::TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let (reader, visual, _dir) = fixture(cx);
+    let a = two_panes(&reader, visual, "one ");
+    let parent = a.parent().unwrap().to_path_buf();
+    let orig_perms = std::fs::metadata(&parent).unwrap().permissions();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+    reader.autosave_type_and_leave(visual, None);
+    visual.run_until_parked();
+    std::fs::set_permissions(&parent, orig_perms).unwrap();
+    assert_eq!(reader.current_rel(visual), "B.md");
+    assert_eq!(reader.link_notice(visual), None, "not about B");
+    let notice = reader.shown_notice(visual).expect("a visible notice");
+    assert!(notice.starts_with("In the other pane: "), "{notice}");
+}
+
+/// #4438: an automatic save whose pane is unsplit before the worker answers
+/// must not overwrite newer text or touch the remaining pane.
+#[gpui::test]
+fn issue4438_autosave_answer_after_unsplit_is_ignored(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    let a = two_panes(&reader, visual, "one ");
+    reader.autosave_type_and_leave(visual, Some("two "));
+    assert_eq!(reader.unsplit(visual), Ok(()));
+    visual.run_until_parked();
+    assert!(!reader.has_split(visual));
+    assert_eq!(reader.current_rel(visual), "B.md");
+    assert_eq!(
+        std::fs::read_to_string(&a).unwrap(),
+        "two one # A\n\nBody A.\n"
+    );
+    assert_eq!(reader.link_notice(visual), None);
+}
+
+/// #4438: an automatic save paused by a move must still run in an inactive
+/// pane once the move finishes.
+#[gpui::test]
+fn issue4438_autosave_after_move_runs_in_inactive_pane(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    let a = two_panes(&reader, visual, "one ");
+    reader.set_moving(visual, true);
+    reader.focus_other_pane(visual);
+    settle(visual);
+    assert_eq!(
+        std::fs::read_to_string(&a).unwrap(),
+        "# A\n\nBody A.\n",
+        "nothing is written during the move"
+    );
+    reader.set_moving(visual, false);
+    visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_secs(2));
+    visual.run_until_parked();
+    assert_eq!(reader.current_rel(visual), "B.md");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "one # A\n\nBody A.\n");
+    assert!(reader.other_is_clean(visual));
+    assert_eq!(reader.shown_notice(visual), None);
 }

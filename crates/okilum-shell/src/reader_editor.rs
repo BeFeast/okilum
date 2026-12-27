@@ -1424,8 +1424,6 @@ impl Reader {
             }
             // A hover popup describes the text before this edit (#2953).
             this.sync_hover_revision(cx);
-            // The recovery write below answers to this pane's editor (#773).
-            let pane = this.pane.id();
             let Some(editing) = &mut this.pane.editing else {
                 return;
             };
@@ -1538,7 +1536,7 @@ impl Reader {
                     })
                     .await;
                 let _ = this.update(cx, move |this, cx| {
-                    this.run_for_pane_without_window(pane, cx, move |this, cx| {
+                    this.for_editor(input_id, cx, move |this, cx| {
                         let Some(editing) = &mut this.pane.editing else {
                             return;
                         };
@@ -1692,7 +1690,7 @@ impl Reader {
             // History is a read-only detour; preserve a dirty live buffer.
             // Focus moving to the other pane swaps first: save the pane whose
             // editor lost focus, not the one that gained it (#773).
-            this.with_pane_of_input(blurred, cx, |this, cx| {
+            this.for_editor(blurred, cx, |this, cx| {
                 if let Some(editing) = this.pane.editing.as_ref().filter(|_| !still_input) {
                     editing.end_composition(window, cx);
                 }
@@ -2701,7 +2699,6 @@ impl Reader {
     /// a change made outside Okilum: the store refuses that and the conflict
     /// view opens.
     fn schedule_autosave(&mut self, input_id: EntityId, epoch: u64, cx: &mut Context<Self>) {
-        let pane = self.pane.id();
         let Some(editing) = self
             .pane
             .editing
@@ -2722,10 +2719,10 @@ impl Reader {
         editing.autosave_schedule.task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(pause).await;
             let _ = handle.update(cx, |_, window, cx| {
-                // A pane made inactive before the timer fired autosaves when
-                // it is active again (#773), not the pane active now.
+                // Save for the editor's own pane even when another pane is
+                // active (#4438), so edits never stay only in the draft.
                 let _ = this.update(cx, |this, cx| {
-                    this.run_for_pane(pane, window, cx, move |this, window, cx| {
+                    this.for_editor(input_id, cx, |this, cx| {
                         this.autosave(input_id, epoch, window, cx)
                     })
                 });
@@ -2772,6 +2769,14 @@ impl Reader {
             return;
         }
         self.start_save(input_id, cx);
+    }
+
+    #[cfg(all(feature = "reader-test-support", not(test)))]
+    pub(super) fn trigger_autosave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editing) = self.pane.editing.as_ref() {
+            let (input_id, epoch) = (editing.input.entity_id(), editing.recovery_epoch);
+            self.autosave(input_id, epoch, window, cx);
+        }
     }
 
     /// Write the store's text on a worker. The caller has checked that no
@@ -2827,12 +2832,11 @@ impl Reader {
             )
         });
         // The save belongs to this pane's editor even if another pane is
-        // active when it finishes (#773).
-        let pane = self.pane.id();
+        // active when it finishes (#773, #4438).
         cx.spawn(async move |this, cx| {
             let (result, stamp, rules_revision, conflict, protected) = worker.await;
             let _ = this.update(cx, move |this, cx| {
-                this.for_saved_editor(pane, input_id, cx, move |this, cx| {
+                this.for_editor(input_id, cx, move |this, cx| {
                     let accepted = matches!(&result, Ok(Save::Saved))
                         && this.pane.editing.as_ref().is_some_and(|editing| {
                             editing.input.entity_id() == input_id
@@ -3197,31 +3201,36 @@ impl Reader {
         cx.spawn(async move |this, cx| {
             let _ = handle.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |this, cx| {
-                    if this
+                    let active = this
                         .pane
                         .editing
                         .as_ref()
-                        .is_none_or(|editing| editing.input.entity_id() != input)
-                    {
-                        return;
-                    }
-                    // Read opens where the editor was, as an explicit Read does
-                    // (#1296); the refused keystroke never reaches the note.
-                    let place = this
-                        .pane
-                        .editing
-                        .as_ref()
-                        .and_then(|editing| editing.top_visible_line(cx))
-                        .and_then(|line| u32::try_from(line + 1).ok());
-                    this.pane.editing = None;
-                    this.ui_state.auto_edit = false;
-                    this.outline_list
-                        .reset_with_uniform_height(this.pane.outline.len(), px(OUTLINE_ROW_HEIGHT));
-                    let rel = this.pane.current_rel.clone();
-                    this.prepare_document_at_place(&rel, place, window, cx);
-                    this.link_notice = Some(notice.into());
-                    this.focus_handle.focus(window, cx);
-                    cx.notify();
+                        .is_some_and(|editing| editing.input.entity_id() == input);
+                    this.for_editor(input, cx, |this, cx| {
+                        // Read opens where the editor was, as an explicit Read does
+                        // (#1296); the refused keystroke never reaches the note.
+                        let place = this
+                            .pane
+                            .editing
+                            .as_ref()
+                            .and_then(|editing| editing.top_visible_line(cx))
+                            .and_then(|line| u32::try_from(line + 1).ok());
+                        this.pane.editing = None;
+                        if active {
+                            this.ui_state.auto_edit = false;
+                            this.outline_list.reset_with_uniform_height(
+                                this.pane.outline.len(),
+                                px(OUTLINE_ROW_HEIGHT),
+                            );
+                        }
+                        let rel = this.pane.current_rel.clone();
+                        this.prepare_document_at_place(&rel, place, window, cx);
+                        this.link_notice = Some(notice.into());
+                        if active {
+                            this.focus_handle.focus(window, cx);
+                        }
+                        cx.notify();
+                    });
                 });
             });
         })
@@ -3404,37 +3413,39 @@ impl Reader {
                 return;
             };
             let _ = this.update(cx, |reader, cx| {
-                if reader.vault_root != root || reader.pane.current_rel != rel {
-                    return;
-                }
-                if reader.pane.editing.as_ref().is_some_and(|e| {
-                    e.input.entity_id() == input
-                        && e.conflict_detected
-                        && e.conflict.disk() == Some(reviewed.as_str())
-                }) {
-                    if let Some(notice) = reader
-                        .link_notice
-                        .as_deref()
-                        // Lookups of one version overlap (#4380): say it once.
-                        .filter(|n| {
-                            n.starts_with(CONFLICT_NOTICE)
-                                && !n.contains("A newer version arrived from")
-                        })
-                    {
-                        reader.link_notice = Some(
-                            notice
-                                .replacen(
-                                    CONFLICT_NOTICE,
-                                    &format!(
-                                        "{CONFLICT_NOTICE} A newer version arrived from {name}."
-                                    ),
-                                    1,
-                                )
-                                .into(),
-                        );
-                        cx.notify();
+                reader.for_editor(input, cx, |reader, cx| {
+                    if reader.vault_root != root || reader.pane.current_rel != rel {
+                        return;
                     }
-                }
+                    if reader.pane.editing.as_ref().is_some_and(|e| {
+                        e.input.entity_id() == input
+                            && e.conflict_detected
+                            && e.conflict.disk() == Some(reviewed.as_str())
+                    }) {
+                        if let Some(notice) = reader
+                            .link_notice
+                            .as_deref()
+                            // Lookups of one version overlap (#4380): say it once.
+                            .filter(|n| {
+                                n.starts_with(CONFLICT_NOTICE)
+                                    && !n.contains("A newer version arrived from")
+                            })
+                        {
+                            reader.link_notice = Some(
+                                notice
+                                    .replacen(
+                                        CONFLICT_NOTICE,
+                                        &format!(
+                                            "{CONFLICT_NOTICE} A newer version arrived from {name}."
+                                        ),
+                                        1,
+                                    )
+                                    .into(),
+                            );
+                            cx.notify();
+                        }
+                    }
+                });
             });
         })
         .detach();

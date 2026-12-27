@@ -156,8 +156,8 @@ fn issue4440_an_edited_note_of_the_other_pane_is_saved_and_followed(cx: &mut Tes
                 reader.save_type_save_and_leave(visual, Some("two "));
                 text = format!("two {text}");
             } else if wait != "none" {
-                // Saved with its pane active; or when it lost the focus, and
-                // then the editor is not told before its pane is active again.
+                // Saved with its pane active, or when it lost the focus;
+                // either way the editor is told even while inactive (#4438).
                 visual.run_until_parked();
                 if wait == "over" {
                     settle(visual);
@@ -165,7 +165,7 @@ fn issue4440_an_edited_note_of_the_other_pane_is_saved_and_followed(cx: &mut Tes
                 reader.focus_other_pane(visual);
                 settle(visual);
                 assert_eq!(case.file(note).as_ref(), Some(&text), "control: saved");
-                assert_eq!(reader.other_is_clean(visual), wait == "over", "control");
+                assert!(reader.other_is_clean(visual), "control: clean");
             }
             reader.move_note(visual, from, to);
             settle(visual);
