@@ -792,7 +792,11 @@ impl Reader {
         } else {
             other.current_title.clone()
         };
-        let document = self.render_inactive_document(other, window, cx);
+        let document = if other.current_rel.is_empty() && other.file_preview.is_none() {
+            self.render_empty_vault(cx)
+        } else {
+            self.render_inactive_document(other, window, cx)
+        };
         split_ui::inactive_pane(
             split_ui::InactivePane {
                 title,

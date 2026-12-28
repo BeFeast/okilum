@@ -28,8 +28,8 @@ fn progress(message: &'static str) -> Notification {
 }
 
 /// A move waits 30 s at most for the notes it may touch to be saved.
-const SAVE_POLL: Duration = Duration::from_millis(50);
-const SAVE_POLLS: usize = 600;
+pub(super) const SAVE_POLL: Duration = Duration::from_millis(50);
+pub(super) const SAVE_POLLS: usize = 600;
 
 struct PendingMove {
     links: Preview,
