@@ -484,6 +484,9 @@ impl Reader {
     }
 
     fn finish_close_pane(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ui_state.split_restore.is_some() {
+            return;
+        }
         if pane == self.pane.id() {
             self.swap_panes();
             self.split = None;
