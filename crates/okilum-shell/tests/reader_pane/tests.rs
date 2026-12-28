@@ -1997,10 +1997,11 @@ fn issue4436_quit_after_a_save_that_could_not_start(cx: &mut gpui::TestAppContex
     assert_eq!(std::fs::read_to_string(a).unwrap(), "kept # A\n\nBody A.\n");
 }
 
-/// Quit is refused by a conflict in one window: the other window, which the
-/// person had closed, still closes, whichever was asked for first.
+/// A Quit replaces the close of a window, whichever was asked for first. When
+/// a conflict refuses it, no window closes later by itself: the text is saved
+/// and the window closes when the person asks again.
 #[gpui::test]
-fn issue4436_a_refused_quit_keeps_the_close_of_another_window(cx: &mut gpui::TestAppContext) {
+fn issue4436_a_refused_quit_closes_no_window_later(cx: &mut gpui::TestAppContext) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static QUITS: AtomicUsize = AtomicUsize::new(0);
     fn try_quit(cx: &mut gpui::App) {
@@ -2054,10 +2055,19 @@ fn issue4436_a_refused_quit_keeps_the_close_of_another_window(cx: &mut gpui::Tes
             0,
             "{state}: the conflict refuses"
         );
-        assert!(!cx.windows().contains(&open[0].1), "{state}: A closes");
+        assert!(cx.windows().contains(&open[0].1), "{state}: A stays");
         assert!(cx.windows().contains(&open[1].1), "{state}: B stays");
         let saved = std::fs::read_to_string(root.join("A.md")).unwrap();
         assert_eq!(saved, "mine # A\n\nBody A.\n");
+        let mut second = gpui::VisualTestContext::from_window(open[1].1, cx);
+        let notice = open[1].0.shown_notice(&mut second).unwrap();
+        assert!(
+            notice.contains("changed outside Okilum"),
+            "{state}: {notice}"
+        );
+        let mut first = gpui::VisualTestContext::from_window(open[0].1, cx);
+        assert!(open[0].0.prepare_window_close(&mut first), "{state}: again");
+        first.update(|window, _| window.remove_window());
         let mut second = gpui::VisualTestContext::from_window(open[1].1, cx);
         let text = open[1].0.editing_value(&mut second).unwrap();
         assert!(text.starts_with("mine "), "{state}");

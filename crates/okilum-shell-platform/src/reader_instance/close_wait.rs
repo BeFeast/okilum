@@ -86,6 +86,10 @@ pub fn request_quit(poll: PollFn, retry: fn(&mut App), cx: &mut App) -> bool {
     if state.quit.is_some() {
         return false;
     }
+    // A Quit replaces the closes asked for, before it and during it. If it is
+    // refused or cancelled, no window may close later by itself, under a dialog
+    // or while Brain asks its windows; the person closes the window again.
+    state.windows.clear();
     if poll(None, true, cx) == SaveWait::Idle {
         return true;
     }
@@ -96,7 +100,6 @@ pub fn request_quit(poll: PollFn, retry: fn(&mut App), cx: &mut App) -> bool {
         started: Instant::now(),
         extra_saves: 0,
     });
-    // Closes already asked for stay: they go on if this Quit is refused.
     ensure_polling(cx);
     false
 }
@@ -108,7 +111,7 @@ pub fn window_preflight(window: AnyWindowHandle, cx: &mut App) -> Option<bool> {
     if state.finishing_window == Some(window) {
         return Some(true);
     }
-    if state.windows.iter().any(|w| w.window == window) {
+    if state.quit.is_some() || state.windows.iter().any(|w| w.window == window) {
         return Some(false);
     }
     None
@@ -250,6 +253,9 @@ fn step_windows(poll: PollFn, cx: &mut App) -> bool {
     }
     cx.global_mut::<State>().windows.extend(remaining);
     for entry in ready {
+        if cx.global::<State>().quit.is_some() {
+            break;
+        }
         cx.global_mut::<State>().finishing_window = Some(entry.window);
         let _ = entry
             .window
