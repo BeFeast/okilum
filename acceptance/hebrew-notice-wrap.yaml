@@ -1,0 +1,32 @@
+# #4477: a notice starting with a Hebrew file name wraps in the toast instead of
+# clipping its end on Linux.
+appearance: light
+preferences:
+  note_open_mode: read
+rig:
+  persistent_pointer: true
+note: |
+  ---
+  related: "[[נמל קטן על החוף ומגדלור גבוה בקצה הרציף הצפוני של העיר העתיקה שמאיר את הים בלילה לכל הספינות החוזרות הביתה|HarborLink]]"
+  ---
+
+  Harbor index
+generate:
+  - path: north/נמל קטן על החוף ומגדלור גבוה בקצה הרציף הצפוני של העיר העתיקה שמאיר את הים בלילה לכל הספינות החוזרות הביתה.md
+    kind: text
+    text: |
+      # North harbor
+  - path: south/נמל קטן על החוף ומגדלור גבוה בקצה הרציף הצפוני של העיר העתיקה שמאיר את הים בלילה לכל הספינות החוזרות הביתה.md
+    kind: text
+    text: |
+      # South harbor
+region: [290, 95, 780, 630]
+ready_text: Harbor index
+wait_for_vault: 30
+steps:
+  - id: ambiguous-notice
+    click_word: HarborLink
+    click_region: [1080, 50, 286, 450]
+    wait: 2
+    region: [920, 420, 446, 320]
+    text: [names, several, notes]

@@ -3586,3 +3586,65 @@ fn reader_actual_large_heading_navigation_uses_new_parse_and_restores_back(
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[gpui::test]
+fn mouse_history_at_boundary_preserves_editor_selection(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        harness::test_init(cx);
+        harness::bind_keys(cx);
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vault");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("note.md"), "chosen text remains\n").unwrap();
+    let (reader, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root),
+            note: Some("note.md".into()),
+            index_dir: Some(dir.path().join("index")),
+            session_directory: Some(dir.path().join("state")),
+            ..Launch::default()
+        },
+    );
+    visual.simulate_resize(size(px(1400.), px(960.)));
+    visual.run_until_parked();
+    reader.update(visual, |v| v.toggle_source());
+    for live in [false, true] {
+        reader.update(visual, |v| v.set_live_preview(live));
+        visual.run_until_parked();
+        let input = reader.read_with(visual, |v| v.editing_input().unwrap());
+        input.update(visual, |input, cx| input.set_selected_range(0..6, cx));
+        visual.run_until_parked();
+        let at = reader.read_with(visual, |v| {
+            assert_eq!(v.live_preview(), Some(live));
+            v.editing_range_to_bounds(14..15).unwrap().center()
+        });
+        visual.simulate_mouse_move(at, None, Modifiers::default());
+        let before = input.read_with(visual, |i, _| {
+            (i.cursor(), i.selected_range(), i.value().to_string())
+        });
+        assert_eq!(before.1, 0..6);
+        for direction in [NavigationDirection::Back, NavigationDirection::Forward] {
+            let button = MouseButton::Navigate(direction);
+            visual.simulate_mouse_down(at, button, Modifiers::default());
+            visual.simulate_mouse_up(at, button, Modifiers::default());
+            visual.run_until_parked();
+            assert_eq!(
+                input.read_with(visual, |i, _| (
+                    i.cursor(),
+                    i.selected_range(),
+                    i.value().to_string()
+                )),
+                before
+            );
+        }
+        visual.simulate_click(at, Modifiers::default());
+        visual.run_until_parked();
+        assert_ne!(
+            input.read_with(visual, |i, _| i.selected_range()),
+            0..6,
+            "control: left click hits text, live={live}"
+        );
+    }
+}

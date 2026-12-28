@@ -1298,6 +1298,9 @@ impl Reader {
                 },
             )
             .track_focus(&self.focus_handle)
+            .child(okilum_shell_kit::reader_actions::mouse_history::<
+                reader_log::InvestigationBack,
+            >())
             .map(|view| self.code_action_listeners(view, cx))
             .on_action(
                 cx.listener(|this, _: &reader_read_menu::CopyAsMarkdown, window, cx| {

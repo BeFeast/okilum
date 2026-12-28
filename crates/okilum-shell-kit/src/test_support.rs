@@ -5,4 +5,5 @@ use gpui::App;
 /// calls this first and adds the Reader-level globals.
 pub fn init(cx: &mut App) {
     gpui_component::init(cx);
+    crate::wrapped_label::install_overlay_text_renderer(cx);
 }
