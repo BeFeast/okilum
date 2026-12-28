@@ -3163,35 +3163,48 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Keep both promises preservation. A later Reload must not throw away
-        // typing since that copy (even before mutation subscribers have run).
-        // Revalidate the copy's bytes too: it may have been changed or removed.
-        // A Save that still waits has been promised a copy as well (#4430).
-        if reload
-            && self.pane.editing.as_ref().is_some_and(|e| {
-                e.conflict_detected && (e.conflict_copy.is_some() || e.save_asked())
-            })
-        {
-            let (_, protected) = self.save_source_outcome(cx);
-            if !protected || !self.keep_both_source(cx) {
-                return;
-            }
+        if self.move_applying {
+            self.link_notice = Some("Wait for the move to finish, then try again.".into());
+            cx.notify();
+            return;
         }
-        let rules_scope = self.editing_in_rules_scope(cx);
-        let Some(mut editing) = self.pane.editing.take() else {
+        let Some(editing) = self.pane.editing.as_ref() else {
             return;
         };
-        if editing.exit.take().is_some() {
-            editing.autosaving = None;
+        if editing.table_pending(cx) {
+            return;
         }
-        editing.recovery_epoch = editing.recovery_epoch.wrapping_add(1);
-        editing.protecting = false;
-        let rules_revision = (!reload)
-            .then(|| pending_agents_revision(&editing.store, true, rules_scope))
-            .flatten();
+        if !reload && editing.composing(cx) {
+            self.link_notice =
+                Some("Finish or cancel the text you are composing, then try again.".into());
+            cx.notify();
+            return;
+        }
+        // Reload may discard the editor only after honoring a promised copy,
+        // including edits since a previous copy. Do not try a canonical save:
+        // the incoming file may already have changed back to the saved base.
+        if reload
+            && editing.conflict_detected
+            && (editing.conflict_copy.is_some() || editing.save_asked() || editing.save_failed)
+            && !self.keep_both_source(cx)
+        {
+            return;
+        }
+        let rules_scope = self.editing_in_rules_scope(cx);
+        let mut editing = self.pane.editing.take().unwrap();
+        let mut rules_revision = None;
         let result = if reload {
             editing.store.reload().map(|_| Save::Saved)
         } else if let Some(shown) = editing.conflict.reviewed(cx) {
+            // The choice can arrive before the latest mutation notification.
+            let snapshot = editing.input.read(cx).source_snapshot();
+            let text =
+                DraftText::from_identified_rope(snapshot.text.rope().clone(), snapshot.text.id());
+            if !editing.store.snapshot().same(&text) {
+                editing.store.queue_reset_snapshot(text);
+            }
+            editing.draft_stamp = snapshot.stamp;
+            rules_revision = pending_agents_revision(&editing.store, true, rules_scope);
             editing.store.keep_mine(&shown)
         } else {
             editing.store.current().map(|_| Save::Conflict)
@@ -3199,11 +3212,21 @@ impl Reader {
         let changed_rules_saved = matches!(&result, Ok(Save::Saved));
         match result {
             Ok(Save::Saved) => {
+                editing.save_pending = false;
+                editing.explicit_save = Default::default();
+                editing.autosaving = None;
+                editing.exit = None;
+                editing.autosave_schedule = Default::default();
+                editing.focus_save_pending = false;
+                editing.refresh_deferred = false;
+                editing.recovery_epoch = editing.recovery_epoch.wrapping_add(1);
+                editing.recovery_pending = None;
                 editing.saved_at = Some(
                     time::OffsetDateTime::now_local()
                         .unwrap_or_else(|_| time::OffsetDateTime::now_utc()),
                 );
                 if reload {
+                    editing.end_composition(window, cx);
                     editing.input.update(cx, |input, cx| {
                         input.set_value(editing.store.text().to_owned(), window, cx)
                     });
@@ -3236,6 +3259,7 @@ impl Reader {
         self.pane.editing = Some(editing);
         if changed_rules_saved {
             self.pane.deleted_note = None;
+            close_wait::notify_save_done(cx);
             if let Some((absolute_path, saved_revision)) = rules_revision {
                 self.agents_rules_saved(&absolute_path, &saved_revision, cx);
             }
@@ -3383,7 +3407,7 @@ impl Reader {
             }
             Err(error) => {
                 editing.save_failed = true;
-                self.link_notice = Some(format!("{CONFLICT_NOTICE} Could not save both versions: {error:#}. Your draft is still protected; the incoming file is unchanged.").into());
+                self.link_notice = Some(format!("{CONFLICT_NOTICE} Could not save both versions: {error:#}. The incoming file is unchanged. Keep this editor open or copy your latest edits.").into());
             }
         }
         cx.notify();

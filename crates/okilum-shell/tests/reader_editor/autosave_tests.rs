@@ -1520,3 +1520,178 @@ fn issue4430_an_inactive_window_keeps_the_composition(cx: &mut TestAppContext) {
         }
     }
 }
+
+#[gpui::test]
+fn issue4447_reload_copies_the_composition_without_saving_the_note(cx: &mut TestAppContext) {
+    for live in [true, false] {
+        let (f, visual) = open(cx, "original");
+        f.reader
+            .update_in(visual, |r, window| r.set_live_preview(live, window));
+        type_at_start(&f, visual, "a");
+        f.reader.compose(visual, live, "か");
+        f.reader.update(visual, |r| r.save_explicit());
+        std::fs::write(&f.file, "theirs").unwrap();
+        refresh(&f, visual);
+        f.reader
+            .read_with(visual, |r| assert!(r.conflict_detected()));
+        std::fs::write(&f.file, "original").unwrap();
+
+        f.reader
+            .update_in(visual, |r, window| r.resolve_source(true, window));
+        assert_eq!(
+            on_disk(&f),
+            "original",
+            "Reload must never save to the note"
+        );
+        assert_eq!(copies(&f), ["かaoriginal"]);
+        assert_eq!(text(&f, visual), "original");
+        wait(visual, 6000);
+        assert_eq!(
+            on_disk(&f),
+            "original",
+            "the waiting Save was satisfied by the copy"
+        );
+        visual.update(|window, _| window.remove_window());
+    }
+}
+
+#[gpui::test]
+fn issue4447_reload_reports_an_active_move(cx: &mut TestAppContext) {
+    let (f, visual) = open(cx, "original");
+    type_at_start(&f, visual, "a");
+    f.reader.update(visual, |r| r.request_source_save());
+    std::fs::write(&f.file, "theirs").unwrap();
+    refresh(&f, visual);
+    f.reader.update_in(visual, |r, window| {
+        r.set_move_applying();
+        r.resolve_source(true, window);
+    });
+    f.reader.read_with(visual, |r| {
+        assert!(r
+            .link_notice()
+            .is_some_and(|notice| notice.contains("move")));
+    });
+    assert_eq!(on_disk(&f), "theirs");
+    assert_eq!(text(&f, visual), "aoriginal");
+    assert!(copies(&f).is_empty());
+}
+
+#[gpui::test]
+fn issue4447_keep_mine_satisfies_a_waiting_save(cx: &mut TestAppContext) {
+    let (f, visual) = open(cx, "original");
+    type_at_start(&f, visual, "a");
+    std::fs::write(&f.file, "theirs").unwrap();
+    refresh(&f, visual);
+    f.reader
+        .update_in(visual, |r, window| r.resolve_source(false, window));
+    wait(visual, 510);
+    assert_eq!(
+        on_disk(&f),
+        "theirs",
+        "comparison opened before replacement"
+    );
+
+    f.reader.update_in(visual, |r, window| {
+        r.request_source_save();
+        r.resolve_source(false, window);
+    });
+    assert_eq!(on_disk(&f), "aoriginal");
+    f.reader.read_with(visual, |r| assert!(!r.save_asked()));
+    wait(visual, 6000);
+    f.reader
+        .read_with(visual, |r| assert!(r.link_notice().is_none()));
+}
+
+#[gpui::test]
+fn issue4447_keep_mine_cancels_the_slow_save_notice(cx: &mut TestAppContext) {
+    let (f, visual) = open(cx, "original");
+    type_at_start(&f, visual, "a");
+    std::fs::write(&f.file, "theirs").unwrap();
+    refresh(&f, visual);
+    f.reader
+        .update_in(visual, |r, window| r.resolve_source(false, window));
+    wait(visual, 510);
+
+    f.reader.update_in(visual, |r, window| {
+        // The previous writer still has an answer to deliver to the UI.
+        r.set_autosaving("aoriginal");
+        r.save_explicit();
+        assert!(
+            r.view().save_asked(),
+            "the next Save is waiting for the writer"
+        );
+        r.resolve_source(false, window);
+    });
+    assert_eq!(on_disk(&f), "aoriginal");
+    wait(visual, 2100);
+    f.reader
+        .read_with(visual, |r| assert_eq!(r.link_notice(), None));
+}
+
+#[gpui::test]
+fn issue4447_keep_mine_includes_typing_before_the_mutation_event(cx: &mut TestAppContext) {
+    let (f, visual) = open(cx, "original");
+    type_at_start(&f, visual, "a");
+    std::fs::write(&f.file, "theirs").unwrap();
+    refresh(&f, visual);
+    f.reader
+        .update_in(visual, |r, window| r.resolve_source(false, window));
+    wait(visual, 510);
+
+    let entity = input(&f, visual);
+    f.reader.update_in(visual, |r, window| {
+        r.request_source_save();
+        entity.update(r.cx(), |i, cx| {
+            i.replace_text_in_range(Some(0..0), "new ", window, cx)
+        });
+        r.resolve_source(false, window);
+        assert_eq!(on_disk(&f), "new aoriginal");
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn issue4447_failed_conflict_copy_keeps_latest_typing_in_the_editor(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let (f, visual) = open(cx, "original");
+    type_at_start(&f, visual, "a");
+    wait(visual, 400);
+    let drafts = f._temp.path().join("state/editor-drafts");
+    let journal = std::fs::read_dir(drafts)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .unwrap();
+    let recovery = std::fs::read(&journal).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&recovery).unwrap()["text"],
+        "aoriginal"
+    );
+
+    std::fs::write(&f.file, "theirs").unwrap();
+    let vault = f.file.parent().unwrap();
+    let permissions = std::fs::metadata(vault).unwrap().permissions();
+    std::fs::set_permissions(vault, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let entity = input(&f, visual);
+    let notice = f.reader.update_in(visual, |r, window| {
+        r.save_explicit();
+        entity.update(r.cx(), |i, cx| {
+            i.replace_text_in_range(Some(0..0), "new ", window, cx)
+        });
+        r.save_met_a_conflict("theirs");
+        r.view().link_notice().unwrap()
+    });
+    std::fs::set_permissions(vault, permissions).unwrap();
+    assert_eq!(
+        std::fs::read(&journal).unwrap(),
+        recovery,
+        "new typing is not journaled yet"
+    );
+    assert!(copies(&f).is_empty(), "the conflict copy was refused");
+    assert_eq!(on_disk(&f), "theirs");
+    assert_eq!(text(&f, visual), "new aoriginal");
+    assert!(notice.contains("Keep this editor open"), "{notice}");
+}
