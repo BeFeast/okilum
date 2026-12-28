@@ -523,9 +523,51 @@ fn issue4463_a_retained_deleted_note_in_the_other_pane_is_kept(cx: &mut TestAppC
     reader.delete_path(visual, "A.md");
     settle(visual);
     assert_eq!(case.file("A.md"), None);
+    assert!(
+        visual.debug_bounds("deleted-note-cancel").is_none(),
+        "no question about a note that is not the active one"
+    );
     reader.focus_other_pane(visual);
     settle(visual);
     assert_eq!(reader.current_rel(visual), "A.md");
     assert_eq!(reader.note_source(visual), old);
     assert!(reader.deleted_current(visual));
+}
+
+/// Closing the inactive pane leaves the title and Contents of the active note.
+#[gpui::test]
+fn issue4463_the_active_note_keeps_its_title_and_contents(cx: &mut TestAppContext) {
+    let case = Case::new();
+    let (reader, visual) = case.window(cx, "A.md", "B.md");
+    let title = reader.title_note(visual);
+    let headings = reader.outline_list_count(visual);
+    assert!(title.is_some(), "control: the window shows a title");
+    assert!(headings > 0, "control: Contents lists the heading");
+    reader.delete_path(visual, "A.md");
+    settle(visual);
+    assert_eq!(case.file("A.md"), None);
+    assert_eq!(reader.other_rel(visual), "");
+    assert_eq!(reader.current_rel(visual), "B.md");
+    assert_eq!(reader.title_note(visual), title);
+    assert_eq!(reader.outline_len(visual), headings);
+    assert_eq!(reader.outline_list_count(visual), headings);
+}
+
+/// A note with damaged UTF-8 stays read-only when the note beside it goes.
+#[gpui::test]
+fn issue4463_a_damaged_active_note_stays_read_only(cx: &mut TestAppContext) {
+    let case = Case::new();
+    let damaged = b"# B\n\nBody \xff B.\n";
+    std::fs::write(case.root.join("B.md"), damaged).unwrap();
+    let (reader, visual) = case.window(cx, "A.md", "B.md");
+    reader.toggle_source(visual);
+    settle(visual);
+    assert_eq!(reader.editing_value(visual), None, "control: read-only");
+    reader.delete_path(visual, "A.md");
+    settle(visual);
+    assert_eq!(case.file("A.md"), None);
+    reader.toggle_source(visual);
+    settle(visual);
+    assert_eq!(reader.editing_value(visual), None);
+    assert_eq!(std::fs::read(case.root.join("B.md")).unwrap(), damaged);
 }

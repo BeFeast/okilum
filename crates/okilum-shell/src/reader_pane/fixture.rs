@@ -714,6 +714,9 @@ impl PaneReader {
         self.entity.update(visual, |r, cx| r.listed_notes(cx))
     }
 
+    pub fn title_note(&self, v: &mut VisualTestContext) -> Option<String> {
+        self.entity.read_with(v, |r, _| r.title_note.clone())
+    }
     pub fn delete_path(&self, v: &mut VisualTestContext, path: &str) {
         self.entity
             .update_in(v, |r, w, cx| r.delete_path(path.into(), w, cx));

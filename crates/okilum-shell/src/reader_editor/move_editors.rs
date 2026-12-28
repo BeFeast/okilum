@@ -521,59 +521,71 @@ impl Reader {
         }
     }
 
+    /// Closes every pane that showed the trashed path, in every window.
     pub(crate) fn close_trash_panes(
         &mut self,
         rel: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_own_trash_panes(rel, window, cx);
         let own = cx.entity_id();
-        let close = |r: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-            // An already retained external version is still the only copy
-            // of that displayed text. Explicit Trash must not discard it.
-            if r.deleted_current().is_some() {
-                r.show_empty_vault(window, cx);
-                return;
-            }
-            if r.pane.file_preview.is_some() && !Self::editor_in_trash(rel, r) {
-                r.pane.current_rel.clear();
-                r.pane.current_title.clear();
-                return;
-            }
-            r.pane.editing = None;
-            r.pane.deleted_note = None;
-            r.continue_deleted_navigation(
-                Box::new(|this, window, cx| this.show_empty_vault(window, cx)),
-                window,
-                cx,
-            );
-        };
-        if Self::hits_trash(rel, self) {
-            close(self, window, cx);
-        }
-        if self.split.is_some() {
-            self.swap_panes();
-            if Self::hits_trash(rel, self) {
-                close(self, window, cx);
-            }
-            self.swap_panes();
-        }
         for pane in self.for_each_vault_pane(cx, |r, _| Self::hits_trash(rel, r)) {
-            if !pane.found || pane.reader.entity_id() == own {
-                continue;
-            }
-            let _ = pane.owner.update(cx, |_, w, cx| {
-                let _ = pane.reader.update(cx, |r, cx| {
-                    let back = !r.is_active_pane(pane.pane);
-                    if back {
-                        r.swap_panes();
-                    }
-                    close(r, w, cx);
-                    if back {
-                        r.swap_panes();
-                    }
+            if pane.found && pane.reader.entity_id() != own {
+                let _ = pane.owner.update(cx, |_, w, cx| {
+                    let _ = pane
+                        .reader
+                        .update(cx, |r, cx| r.close_own_trash_panes(rel, w, cx));
                 });
-            });
+            }
         }
+    }
+
+    fn close_own_trash_panes(&mut self, rel: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // An already retained external version is still the only copy
+        // of that displayed text. Explicit Trash must not discard it.
+        if self.deleted_current().is_some() && Self::hits_trash(rel, self) {
+            self.show_empty_vault(window, cx);
+        } else {
+            self.close_trash_pane(rel, window, cx);
+        }
+        if self.split.is_none() {
+            return;
+        }
+        let (focus, encoding) = (window.focused(cx), self.note_encoding);
+        self.swap_panes();
+        // Its question would be about a note that is not the active one: a
+        // retained copy stays here and asks when the person leaves it.
+        let closed = self.deleted_current().is_none() && self.close_trash_pane(rel, window, cx);
+        self.swap_panes();
+        if closed {
+            // The title, Contents, encoding and session record belong to the
+            // window; closing the inactive pane has just emptied them.
+            self.note_encoding = encoding;
+            self.pane.last_recorded_document = None;
+            self.pane_activated(window, cx);
+            if let Some(focus) = focus {
+                window.focus(&focus, cx);
+            }
+        }
+    }
+
+    fn close_trash_pane(&mut self, rel: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !Self::hits_trash(rel, self) {
+            return false;
+        }
+        if self.pane.file_preview.is_some() && !Self::editor_in_trash(rel, self) {
+            self.pane.current_rel.clear();
+            self.pane.current_title.clear();
+            return false;
+        }
+        self.pane.editing = None;
+        self.pane.deleted_note = None;
+        self.continue_deleted_navigation(
+            Box::new(|this, window, cx| this.show_empty_vault(window, cx)),
+            window,
+            cx,
+        );
+        true
     }
 }
