@@ -60,6 +60,7 @@ pub mod reader_reminder_settings;
 pub mod reader_reminder_settings_ui;
 pub mod reader_remote_markdown;
 pub mod reader_right_panel_ui;
+pub mod reader_save;
 pub mod reader_shortcuts;
 pub mod reader_sidebar_actions;
 pub mod reader_sidebar_folder_menu_ui;

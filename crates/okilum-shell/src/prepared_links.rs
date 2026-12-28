@@ -149,14 +149,52 @@ impl Reader {
             self.reshow_deleted_notice(cx);
             return;
         }
-        if self.guard_pane_exit(self.pane.id(), cx).is_err() {
-            return;
-        }
+        let rel = rel.to_owned();
+        let jump = location.0.map(str::to_owned);
+        let heading = location.1.map(str::to_owned);
+        let history = self.pane.navigation.history_nav;
         self.cancel_pending_landing();
         self.pane.navigation.preparation_generation =
             self.pane.navigation.preparation_generation.wrapping_add(1);
-        let generation = self.pane.navigation.preparation_generation;
         let ticket = self.pane.preparation_ticket();
+        let source = self.pane.current_rel.clone();
+        let retained = self.pane.deleted_note.is_some();
+        let pane = self.pane.id();
+        self.request_pane_exit(pane, window, cx, move |this, window, cx| {
+            this.run_for_pane(pane, window, cx, move |this, window, cx| {
+                if !this.pane.holds_preparation(ticket)
+                    || this.pane.current_rel != source
+                    || this.pane.deleted_note.is_some() != retained
+                    || this.pane.editing.is_some()
+                    || history.is_some_and(|i| this.pane.navigation.history.get(i) != Some(&rel))
+                {
+                    return;
+                }
+                let outer = std::mem::replace(&mut this.pane.navigation.history_nav, history);
+                this.prepare_after_exit(
+                    &rel,
+                    (jump.as_deref(), heading.as_deref()),
+                    landing,
+                    explicit_selection,
+                    window,
+                    cx,
+                );
+                this.pane.navigation.history_nav = outer;
+            });
+        });
+    }
+
+    fn prepare_after_exit(
+        &mut self,
+        rel: &str,
+        location: (Option<&str>, Option<&str>),
+        landing: Option<Landing>,
+        explicit_selection: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ticket = self.pane.preparation_ticket();
+        let generation = self.pane.navigation.preparation_generation;
         #[cfg(any(test, feature = "reader-test-support"))]
         let hold = self.pane.preparation_hold.take();
         let request = DocumentRequest {

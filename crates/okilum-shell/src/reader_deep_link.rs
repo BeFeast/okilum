@@ -92,7 +92,8 @@ impl Reader {
             }
             // Another note: save this one, open the link's note, then edit it.
             self.open_note_landing(rel, None, None, None, window, cx);
-            if self.pane.editing.is_none() {
+            // The save of this note may still run; the landing waits with it.
+            if self.pane.editing.as_ref().is_none_or(|e| e.leaving()) {
                 self.pending_link_edit = Some(EditLanding {
                     generation: Some(self.pane.navigation.preparation_generation),
                     rel: rel.to_owned(),

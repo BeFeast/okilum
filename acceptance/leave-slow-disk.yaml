@@ -1,0 +1,75 @@
+# #4436: change the note, open another before autosave, then reopen the Notes panel
+# while the original note is still being flushed.
+appearance: light
+preferences:
+  note_open_mode: read
+slow_fsync_ms: 150
+open: Roadmap.md
+generate:
+  - path: Harbor.md
+    kind: text
+    text: |-
+      # Harbor notes
+
+      Kilo lima mike
+  - path: Roadmap.md
+    kind: text
+    text: |-
+      # Quarterly Roadmap
+
+      Milestone plan for the next quarter
+region: [100, 40, 1100, 722]
+ready_text: Milestone plan for the next quarter
+wait_for_vault: 20
+steps:
+  # Prepare history before editing so no search or OCR delays the leave.
+  - id: quick-open
+    keys: [k]
+    mods: [ctrl]
+    text: Quick open
+  - id: search
+    type: Harbor
+    wait: 0.8
+    text: Harbor notes
+  - id: open-original
+    keys: [Return]
+    text: Kilo lima mike
+  - id: notes-visible
+    pixels: &notes
+      region: [25, 360, 90, 90]
+      expression: 'abs(r-241/255)<0.003 && abs(g-242/255)<0.003 && abs(b-243/255)<0.003'
+      min: 8000
+      max: 8100
+  - id: hide-notes
+    keys: [bar]
+    mods: [ctrl, shift]
+    wait: 0.7
+  - id: edit
+    keys: [e]
+    mods: [ctrl, shift]
+  - id: end
+    keys: [End]
+    mods: [ctrl]
+  - id: type
+    type: ' november'
+    wait: 0.05
+  - id: open-next
+    keys: [Left]
+    mods: [alt]
+    text: Milestone plan for the next quarter
+    defer_baseline_check: true
+    max_ms: 6000
+    probe:
+      after_ms: 150
+      # Find is reset when the new document arrives. The file tree survives.
+      keys: [bar]
+      mods: [ctrl, shift]
+      pixels: *notes
+      max_ms: 750
+  - id: check-original
+    vault_text_within: 40
+    vault_text:
+      Harbor.md: |-
+        # Harbor notes
+
+        Kilo lima mike november

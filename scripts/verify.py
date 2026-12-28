@@ -1847,11 +1847,18 @@ def timed_step(rig, step, scenario, output, scratch, check, *, first_frame=None)
             cache[key] = condition(frame[2], rule, region)
         return cache[key]
 
-    if first_frame is None:
-        baseline = grab(rig, scratch / f'{name}-base.ppm')
+    def check_baseline(baseline):
         require(not holds(baseline, step)[0], {'id': name, 'error': 'condition already true before the action'})
         if probe:
             require(not holds(baseline, probe)[0], {'id': name, 'error': 'probe condition already true before the action'})
+
+    # OCR can outlast an autosave timer between typing and the timed input.
+    # Keep the same pre-input frame and assertions, but allow reading it later.
+    deferred = first_frame is None and step.get('defer_baseline_check', False)
+    if first_frame is None:
+        baseline = grab(rig, scratch / f'{name}-base.ppm')
+        if not deferred:
+            check_baseline(baseline)
         t0 = act(rig, step)
     else:
         require(not (probe or 'keys' in step or 'click' in step),
@@ -1866,6 +1873,8 @@ def timed_step(rig, step, scenario, output, scratch, check, *, first_frame=None)
         if probe and t1 is None and (time.monotonic() - t0) * 1000 >= probe.get('after_ms', 0):
             t1 = act(rig, probe)
         frames.append(grab(rig, scratch / f'{name}-{len(frames):03d}.ppm'))
+    if deferred:
+        check_baseline(baseline)
     # Identical consecutive frames need one reading.
     digests = {f[2]: hashlib.md5(f[2].read_bytes()).hexdigest() for f in frames}
     by_digest = {}
