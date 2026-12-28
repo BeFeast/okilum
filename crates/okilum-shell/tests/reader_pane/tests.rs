@@ -602,6 +602,9 @@ fn restored_split(cx: &mut gpui::TestAppContext, keep_second: bool) -> tempfile:
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("vault");
     std::fs::create_dir_all(&root).unwrap();
+    // The Reader looks for the layout under the real path of the vault. The
+    // temporary folder of macOS and Windows has another spelling (#4486).
+    let root = root.canonicalize().unwrap();
     let long = |name: &str| {
         (0..40)
             .map(|i| format!("## {name} {i}\n\n{name} paragraph {i}.\n\n"))
