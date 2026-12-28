@@ -162,6 +162,8 @@ impl Reader {
             }
             SplitRestore::Opening { saved, pane, first } => {
                 if !self.restoring_split_pane(pane, first) {
+                    self.refocus_saved_active_pane(&saved, first, window, cx);
+                    cx.notify();
                     return;
                 }
                 let opened = self.selected_file() == saved.note
@@ -180,6 +182,8 @@ impl Reader {
             }
             SplitRestore::Landing { saved, pane, first } => {
                 if !self.restoring_split_pane(pane, first) {
+                    self.refocus_saved_active_pane(&saved, first, window, cx);
+                    cx.notify();
                     return;
                 }
                 // The 50 ms landing poll is independent of painting (#49). During
@@ -191,7 +195,7 @@ impl Reader {
                         Some(SplitRestore::Landing { saved, pane, first });
                     return;
                 }
-                self.focus_pane(first, window, cx);
+                self.refocus_saved_active_pane(&saved, first, window, cx);
                 if saved.source {
                     // The editor and its draft recovery open with the pane, as
                     // when the person focuses it and chooses Edit.
@@ -214,6 +218,21 @@ impl Reader {
             .as_ref()
             .is_some_and(|split| split.other.id == first)
             && self.pane.id() == pane
+    }
+
+    /// The saved active pane after the second note has opened beside it.
+    fn refocus_saved_active_pane(
+        &mut self,
+        saved: &SplitLayout,
+        first: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.split.is_some() && self.selected_file() == saved.note {
+            self.focus_other_pane(window, cx);
+        } else {
+            self.focus_pane(first, window, cx);
+        }
     }
 
     /// The other pane's history and scroll, as `restore_ui_state` does for
