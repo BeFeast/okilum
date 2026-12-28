@@ -2281,7 +2281,9 @@ def run_app(args, scenario, output, result):
         for step in scenario['steps']:
             if 'text' in step:
                 for name, mtime in result.get('vault_mtimes', {}).items():
-                    step['text'] = step['text'].replace('{mtime_day:' + name + '}', mtime['jerusalem_day'])
+                    day = lambda text: text.replace('{mtime_day:' + name + '}', mtime['jerusalem_day'])
+                    step['text'] = ([day(text) for text in step['text']]
+                                    if isinstance(step['text'], list) else day(step['text']))
         frames_dir = root / 'frames'
         frames_dir.mkdir()
         outside_dir = root / 'outside'
