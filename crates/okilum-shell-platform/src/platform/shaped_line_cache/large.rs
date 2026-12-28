@@ -70,6 +70,7 @@ pub(super) struct LargeLine {
     own: Arc<OwnGlyphs>,
     pub(super) substitutions: Substitutions,
     pub(super) incremental: bool,
+    pub(super) refused: bool,
     pub(super) bytes: usize,
 }
 
@@ -107,12 +108,15 @@ impl LargeLine {
         runs: &[FontRun],
         layout: &LineLayout,
         shaper: &dyn PlatformTextSystem,
+        previously_refused: bool,
     ) -> Option<Self> {
         let bytes = line_bytes(text, runs, layout);
         if bytes > MAX_BYTES {
             return None;
         }
-        let native = (eligible(text, runs)
+        let candidate = previously_refused || eligible(text, runs);
+        let native = (!previously_refused
+            && candidate
             && layout.runs.iter().all(|run| run.font_id == runs[0].font_id))
         .then(|| {
             native_ascii::NativeAscii::prepare(
@@ -150,6 +154,7 @@ impl LargeLine {
             own,
             substitutions,
             incremental,
+            refused: PLAIN_LONG_LINES && candidate && !incremental && text.len() >= 200 * 1024,
             bytes,
         })
     }
@@ -293,6 +298,9 @@ impl LargeLine {
             middle_layout = self.own_layout(middle)?;
             middle_native.add_advances(&middle_layout, font_size, self.font, shaper)?;
         }
+        if !native.accepts_piece(&middle_native, &middle_layout) {
+            return None;
+        }
         let edit = native.plan_edit(
             &self.layout,
             text,
@@ -434,7 +442,7 @@ impl LargeLines {
             return None;
         }
         let (at, edit) = self.entries.iter().enumerate().rev().find_map(|(at, e)| {
-            if !e.incremental
+            if !(e.incremental || e.refused)
                 || e.font_size != size
                 || runs.len() != 1
                 || e.font != runs[0].font_id

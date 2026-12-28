@@ -327,6 +327,7 @@ impl PlatformTextSystem for ShapedLineCache {
             }
             let previous = lines.take_candidate(text, font_size, runs);
             drop(lines);
+            let refused = previous.as_ref().is_some_and(|(line, _)| line.refused);
             let reshaped = previous.and_then(|(previous, edit)| {
                 previous.reshape(text, font_size, runs, edit, self.shaper.as_ref())
             });
@@ -340,8 +341,14 @@ impl PlatformTextSystem for ShapedLineCache {
                         let _timing = text_diagnostics::time(Work::PlatformShape);
                         self.shaper.layout_line(text, font_size, runs)
                     };
-                    let next =
-                        large::LargeLine::new(text, font_size, runs, &layout, self.shaper.as_ref());
+                    let next = large::LargeLine::new(
+                        text,
+                        font_size,
+                        runs,
+                        &layout,
+                        self.shaper.as_ref(),
+                        refused,
+                    );
                     (layout, next)
                 }
             };
@@ -878,6 +885,102 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "native timing probe; run with --nocapture --test-threads=1"]
+    fn edit4371_native_long_line_cost() {
+        use std::time::Instant;
+        let shaper = platform_shaper();
+        let font_id = shaper.font_id(&gpui::font("Cascadia Code")).unwrap();
+        let advance = shaper
+            .advance(font_id, shaper.glyph_for_char(font_id, 'x').unwrap())
+            .unwrap()
+            .width
+            * 16.
+            / shaper.font_metrics(font_id).units_per_em as f32;
+        let mut whole_line_edits = Vec::new();
+        let unit = "{\"key\":\"alpha beta gamma 123 ffi != ->\"} ";
+        for kib in [200, 500, 1024, 4096] {
+            let cache = ShapedLineCache::new(shaper.clone(), SHAPED_LINES_MAX_BYTES);
+            let mut text = unit.repeat((kib * 1024usize).div_ceil(unit.len()));
+            text.truncate(kib * 1024);
+            let size = px(16.);
+            let runs = |len| [FontRun { len, font_id }];
+            let first = cache.layout_line(&text, size, &runs(text.len()));
+            let mut pen = 0f32;
+            let mut first_difference = None;
+            let mut wide_differences = 0;
+            for glyph in first.runs.iter().flat_map(|run| &run.glyphs) {
+                if glyph.position.x != px(pen) && first_difference.is_none() {
+                    first_difference = Some((glyph.index, glyph.position.x, pen));
+                }
+                if glyph.position.x != px((glyph.index as f64 * f64::from(advance)) as f32) {
+                    wide_differences += 1;
+                }
+                pen += advance;
+            }
+            eprintln!("edit4371 {kib} KiB runs={} width={:?} f32_first={first_difference:?} f64_mismatches={wide_differences}", first.runs.len(), first.width);
+            drop(first);
+            assert_eq!(cache.full_large_shapes.load(Ordering::Relaxed), 1);
+            let mut samples = [Vec::new(), Vec::new(), Vec::new()];
+            let mut retained = None;
+            for step in 0..6 {
+                text.insert(kib * 512 + step, 'x');
+                let runs = runs(text.len());
+                native_ascii::REPLAY_CHECK_TIME.set(std::time::Duration::ZERO);
+                let start = Instant::now();
+                let actual = cache.layout_line(&text, size, &runs);
+                let cached = start.elapsed() - native_ascii::REPLAY_CHECK_TIME.get();
+                let start = Instant::now();
+                let direct = shaper.layout_line(&text, size, &runs);
+                let native = start.elapsed();
+                let start = Instant::now();
+                let entry =
+                    large::LargeLine::new(&text, size, &runs, &direct, shaper.as_ref(), false);
+                let prepare = start.elapsed();
+                retained = entry.map(|line| (line.bytes, line.incremental));
+                assert!(same_native_geometry(&actual, &direct));
+                if step > 0 {
+                    for (values, elapsed) in samples.iter_mut().zip([cached, native, prepare]) {
+                        values.push(elapsed.as_micros());
+                    }
+                }
+            }
+            let medians = samples.map(|mut values| {
+                values.sort_unstable();
+                values[2]
+            });
+            let full = cache.full_large_shapes.load(Ordering::Relaxed) - 1;
+            eprintln!("edit4371 {kib} KiB cache/native/prepare us={medians:?} retained={retained:?} full={full}/6");
+            if full != 0 && kib <= 1024 {
+                whole_line_edits.push((kib, full));
+            }
+        }
+        assert!(
+            whole_line_edits.is_empty(),
+            "whole-line edits: {whole_line_edits:?}"
+        );
+    }
+
+    #[test]
+    fn edit4371_long_line_native_caret_and_selection() {
+        let shaper = platform_shaper();
+        let font_id = shaper.font_id(&gpui::font("Cascadia Code")).unwrap();
+        let cache = ShapedLineCache::new(shaper.clone(), SHAPED_LINES_MAX_BYTES);
+        let runs = |len| [FontRun { len, font_id }];
+        let mut text = "alpha beta gamma ".repeat(62_000);
+        let at = text.len() / 2;
+        cache.layout_line(&text, px(16.), &runs(text.len()));
+        for inserted in ["x", "->", "\t", "👩‍💻", "שלום"] {
+            text.insert_str(at, inserted);
+            let actual = cache.layout_line(&text, px(16.), &runs(text.len()));
+            let direct = shaper.layout_line(&text, px(16.), &runs(text.len()));
+            assert!(same_native_geometry(&actual, &direct), "{inserted:?}");
+            check_edit_geometry(&text, at, inserted.len(), &actual, &direct);
+            text.replace_range(at..at + inserted.len(), "");
+            cache.layout_line(&text, px(16.), &runs(text.len()));
+        }
+    }
+
+    #[test]
     fn edit2803_incremental_ascii_geometry_matches_the_real_platform_shaper() {
         let shaper = platform_shaper();
         let cache = ShapedLineCache::new(shaper.clone(), SHAPED_LINES_MAX_BYTES);
@@ -993,6 +1096,7 @@ mod tests {
     /// substitutions out of a long line and applies them to a short piece.
     struct ArrowShaper {
         counting: CountingShaper,
+        rounded: bool,
         /// The longest text whose arrows are joined.
         joins_up_to: usize,
     }
@@ -1016,6 +1120,16 @@ mod tests {
             unimplemented!()
         }
         fn advance(&self, font: FontId, glyph: GlyphId) -> Result<Size<f32>> {
+            if self.rounded {
+                return Ok(gpui::size(
+                    if glyph == GlyphId(b'~' as u32) {
+                        6.25
+                    } else {
+                        9.375
+                    },
+                    1.,
+                ));
+            }
             self.counting.advance(font, glyph)
         }
         fn glyph_for_char(&self, font: FontId, ch: char) -> Option<GlyphId> {
@@ -1033,6 +1147,16 @@ mod tests {
         }
         fn layout_line(&self, text: &str, size: Pixels, runs: &[FontRun]) -> LineLayout {
             let mut layout = self.counting.layout_line(text, size, runs);
+            if self.rounded {
+                let mut glyphs = std::mem::take(&mut layout.runs[0].glyphs).into_vec();
+                let mut pen = 0f64;
+                for glyph in &mut glyphs {
+                    glyph.position.x = px(pen as f32);
+                    pen += f64::from(self.advance(runs[0].font_id, glyph.id).unwrap().width);
+                }
+                layout.width = px(pen as f32);
+                layout.runs[0].glyphs = gpui::ShapedGlyphs::from_vec(glyphs);
+            }
             if text.len() <= self.joins_up_to {
                 let mut glyphs = std::mem::take(&mut layout.runs[0].glyphs).into_vec();
                 for (at, _) in text.match_indices("->") {
@@ -1046,6 +1170,66 @@ mod tests {
         fn recommended_rendering_mode(&self, _: FontId, _: Pixels) -> TextRenderingMode {
             TextRenderingMode::Grayscale
         }
+    }
+
+    fn rounded_shaper() -> Arc<ArrowShaper> {
+        Arc::new(ArrowShaper {
+            counting: CountingShaper::default(),
+            rounded: true,
+            joins_up_to: 10_240,
+        })
+    }
+
+    #[test]
+    fn edit4371_round_once_at_each_glyph_including_the_replayed_suffix() {
+        let shaper = rounded_shaper();
+        let cache = ShapedLineCache::new(shaper.clone(), SHAPED_LINES_MAX_BYTES);
+        let mut text = "alpha -> beta gamma ".repeat(52_430);
+        cache.layout_line(&text, px(16.), &run(&text));
+        assert_eq!(cache.full_large_shapes.load(Ordering::Relaxed), 1);
+        for at in [6, text.len() / 2 + 6, text.len() - 14] {
+            for (removed, inserted) in [(0, "x"), (1, ""), (0, "->"), (2, "")] {
+                text.replace_range(at..at + removed, inserted);
+                let before = shaper.counting.1.load(Ordering::Relaxed);
+                let actual = cache.layout_line(&text, px(16.), &run(&text));
+                let work = shaper.counting.1.load(Ordering::Relaxed) - before;
+                let direct = shaper.layout_line(&text, px(16.), &run(&text));
+                assert!(native_ascii::exact_geometry(&actual, &direct));
+                check_edit_geometry(&text, at, inserted.len().max(1), &actual, &direct);
+                assert!((1..4096).contains(&work), "shaped {work} bytes at {at}");
+                assert!(cache.large.lock().unwrap().bytes <= large::MAX_BYTES);
+            }
+        }
+        assert_eq!(cache.full_large_shapes.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn edit4371_mixed_advance_refusal_is_not_retried_on_each_key() {
+        let shaper = rounded_shaper();
+        let cache = ShapedLineCache::new(shaper.clone(), SHAPED_LINES_MAX_BYTES);
+        let mut text = "alpha -> beta gamma ".repeat(26_000);
+        cache.layout_line(&text, px(16.), &run(&text));
+        text.insert(12, '~');
+        let mixed = cache.layout_line(&text, px(16.), &run(&text));
+        assert!(native_ascii::exact_geometry(
+            &mixed,
+            &shaper.layout_line(&text, px(16.), &run(&text))
+        ));
+        assert_eq!(cache.full_large_shapes.load(Ordering::Relaxed), 2);
+        let before = native_ascii::WORD_SCAN_BYTES.get();
+        assert!(before >= text.len() - 1);
+        for at in [24, 25, 26] {
+            text.insert(at, 'x');
+            let actual = cache.layout_line(&text, px(16.), &run(&text));
+            assert!(native_ascii::exact_geometry(
+                &actual,
+                &shaper.layout_line(&text, px(16.), &run(&text))
+            ));
+        }
+        assert_eq!(cache.full_large_shapes.load(Ordering::Relaxed), 5);
+        assert_eq!(native_ascii::WORD_SCAN_BYTES.get(), before);
+        cache.layout_line(&text, px(17.), &run(&text));
+        assert!(native_ascii::WORD_SCAN_BYTES.get() > before);
     }
 
     #[test]
@@ -1064,6 +1248,7 @@ mod tests {
         ] {
             let shaper = Arc::new(ArrowShaper {
                 counting: CountingShaper::default(),
+                rounded: false,
                 joins_up_to,
             });
             let cache = ShapedLineCache::new(shaper.clone(), SHAPED_LINES_MAX_BYTES);
@@ -1381,7 +1566,6 @@ mod tests {
 
     #[test]
     fn edit2803_hebrew_insert_into_multi_mb_ascii_retires_incremental_state() {
-        use crate::vendor_bidi_geometry::{Affinity, Caret, Geometry};
         let shaper = platform_shaper();
         let cache = ShapedLineCache::new(shaper.clone(), SHAPED_LINES_MAX_BYTES);
         let font = cache.font_id(&gpui::font("Cascadia Code")).unwrap();
@@ -1421,11 +1605,22 @@ mod tests {
         for (a, b) in a.into_iter().zip(b) {
             assert_eq!((a.index, a.id, a.position), (b.index, b.id, b.position));
         }
+        check_edit_geometry(&text, at, "שלום".len(), &actual, &direct);
+    }
+
+    fn check_edit_geometry(
+        text: &str,
+        at: usize,
+        len: usize,
+        actual: &LineLayout,
+        direct: &LineLayout,
+    ) {
+        use crate::vendor_bidi_geometry::{Affinity, Caret, Geometry};
         // Use the editor's native bidi geometry on the affected word and its
         // neighbours, extracted from each complete multi-MB shaped result.
         // This avoids building millions of unrelated selection cells twice.
         let start = at - 6;
-        let end = at + "שלום ".len() + 11;
+        let end = at + len + 12;
         let geometry = |layout: &LineLayout| {
             let origin = layout.x_for_index(start);
             let clipped = LineLayout {
@@ -1455,8 +1650,8 @@ mod tests {
             };
             Geometry::from_layout(&text[start..end], &clipped)
         };
-        let a = geometry(&actual);
-        let b = geometry(&direct);
+        let a = geometry(actual);
+        let b = geometry(direct);
         for (index, _) in text[start..end].char_indices() {
             for affinity in [Affinity::Before, Affinity::After] {
                 assert_eq!(
@@ -1470,8 +1665,8 @@ mod tests {
             assert_eq!(a.hit(x), b.hit(x));
         }
         assert_eq!(
-            a.selection(at - start..at - start + "שלום".len()),
-            b.selection(at - start..at - start + "שלום".len())
+            a.selection(at - start..at - start + len),
+            b.selection(at - start..at - start + len)
         );
     }
 
