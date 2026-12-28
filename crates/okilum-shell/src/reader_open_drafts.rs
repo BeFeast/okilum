@@ -623,7 +623,7 @@ impl Reader {
         }
     }
 
-    fn dismiss_open_note(&mut self, path: &str, cx: &mut Context<Self>) {
+    pub(super) fn dismiss_open_note(&mut self, path: &str, cx: &mut Context<Self>) {
         self.open_drafts.vault.retain(|note| note.path != path);
         cx.notify();
     }

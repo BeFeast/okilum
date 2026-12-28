@@ -67,6 +67,10 @@ impl Reader {
                                 this.show_empty_vault(window, cx);
                             }
                         }
+                        if item.source.is_some() {
+                            let removed = std::collections::HashSet::from([item.relative.clone()]);
+                            this.remove_trashed_listed_notes(&item.root, &removed, cx);
+                        }
                         reader_toast::transient("Creation undone", window, cx);
                     }
                     Err(error) => {

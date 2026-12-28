@@ -574,4 +574,8 @@ impl CreateReader {
                 .map(|p| p.folder.clone())
         })
     }
+
+    pub fn listed_notes(&self, visual: &mut VisualTestContext) -> Vec<String> {
+        self.entity.update(visual, |r, cx| r.listed_notes(cx))
+    }
 }
