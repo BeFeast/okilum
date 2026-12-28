@@ -1367,3 +1367,117 @@ fn issue4438_an_editor_retired_in_the_inactive_pane_leaves_contents_alone(
         "# A\n\nBody A.\n"
     );
 }
+
+#[gpui::test]
+fn mouse_history_one_step_per_press_and_dialog_keeps_focus(cx: &mut gpui::TestAppContext) {
+    use gpui::NavigationDirection::{Back, Forward};
+    use gpui_component::WindowExt as _;
+
+    let (reader, visual, _dir) = fixture(cx);
+    for rel in ["B.md", "C.md"] {
+        reader.open_note(visual, rel);
+        settle(visual);
+    }
+    assert_eq!(reader.history(visual), ["A.md", "B.md", "C.md"]);
+    let header = gpui::point(px(200.), px(15.));
+    let press = |visual: &mut gpui::VisualTestContext, direction, expected| {
+        let button = MouseButton::Navigate(direction);
+        visual.simulate_mouse_down(header, button, Modifiers::default());
+        settle(visual);
+        assert_eq!(reader.current_rel(visual), expected, "press");
+        visual.simulate_mouse_up(header, button, Modifiers::default());
+        settle(visual);
+        assert_eq!(reader.current_rel(visual), expected, "release");
+    };
+    visual.update(|window, cx| window.open_dialog(cx, |dialog, _, _| dialog.title("History")));
+    settle(visual);
+    visual.update(|window, cx| assert!(window.has_active_dialog(cx)));
+    press(visual, Back, "C.md");
+    visual.update(|window, cx| {
+        assert!(window.has_active_dialog(cx));
+        window.close_dialog(cx);
+    });
+    settle(visual);
+    press(visual, Back, "B.md");
+    press(visual, Back, "A.md");
+    press(visual, Back, "A.md");
+    press(visual, Forward, "B.md");
+    press(visual, Forward, "C.md");
+    press(visual, Forward, "C.md");
+}
+
+#[gpui::test]
+fn mouse_history_waits_for_menus_and_name_fields(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    reader.open_note(visual, "B.md");
+    settle(visual);
+    let press = |visual: &mut gpui::VisualTestContext| {
+        let button = MouseButton::Navigate(gpui::NavigationDirection::Back);
+        let header = gpui::point(px(600.), px(15.));
+        visual.simulate_mouse_down(header, button, Modifiers::default());
+        visual.simulate_mouse_up(header, button, Modifiers::default());
+        settle(visual);
+    };
+    let focused = |visual: &mut gpui::VisualTestContext, name: &str| {
+        visual.update(|window, _| window.context_stack().iter().any(|c| c.contains(name)))
+    };
+    for (context, open) in [
+        ("ShortcutSheet", Err("secondary-/")),
+        ("CommandMenu", Ok("reader-more")),
+        ("InlineRename", Err("f2")),
+    ] {
+        match open {
+            Ok(selector) => {
+                let trigger = visual.debug_bounds(selector).expect("a menu button");
+                visual.simulate_click(trigger.center(), Modifiers::default());
+            }
+            Err(keys) => visual.simulate_keystrokes(keys),
+        }
+        settle(visual);
+        assert!(focused(visual, context), "control: {context} has focus");
+        press(visual);
+        assert_eq!(reader.current_rel(visual), "B.md", "{context}");
+        assert!(focused(visual, context), "{context} stays open");
+        visual.simulate_keystrokes("escape");
+        settle(visual);
+        assert!(!focused(visual, context), "control: {context} closed");
+    }
+    press(visual);
+    assert_eq!(
+        reader.current_rel(visual),
+        "A.md",
+        "control: Back works again"
+    );
+}
+
+#[gpui::test]
+fn mouse_history_over_inactive_link_keeps_active_pane(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, dir) = fixture(cx);
+    std::fs::write(
+        dir.path().join("notes/B.md"),
+        "# B\n\n[[C|A link as long as a line of text]]\n",
+    )
+    .unwrap();
+    reader.open_note(visual, "B.md");
+    settle(visual);
+    reader.open_beside(visual, "A.md");
+    settle(visual);
+    reader.open_note(visual, "C.md");
+    settle(visual);
+    let link = reader.drawn(visual, true).2[1];
+    let at = gpui::point(link.left() + px(80.), link.top() + px(12.));
+    visual.simulate_mouse_move(at, None, Modifiers::default());
+    let back = MouseButton::Navigate(gpui::NavigationDirection::Back);
+    visual.simulate_mouse_down(at, back, Modifiers::default());
+    visual.simulate_mouse_up(at, back, Modifiers::default());
+    settle(visual);
+    assert_eq!(reader.current_rel(visual), "A.md");
+    assert_eq!(reader.other_rel(visual), "B.md");
+    assert!(!reader.split_active_left(visual));
+    visual.simulate_click(at, Modifiers::default());
+    settle(visual);
+    assert_eq!(reader.current_rel(visual), "B.md");
+    visual.simulate_click(at, Modifiers::default());
+    settle(visual);
+    assert_eq!(reader.current_rel(visual), "C.md", "control: hit the link");
+}

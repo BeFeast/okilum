@@ -1,0 +1,39 @@
+# Follow a link, then use both side buttons without moving focus.
+note: |
+  # History origin
+
+  [[target|Open destination]]
+generate:
+  - path: target.md
+    kind: text
+    text: "# History destination\n\nSecond document.\n"
+appearance: light
+preferences:
+  note_open_mode: read
+rig:
+  persistent_pointer: true
+region: [300, 90, 800, 540]
+ready_text: Open destination
+wait_for_vault: 30
+steps:
+  - id: follow
+    click: [420, 200]
+    wait: 2
+    text: History destination
+  - id: back
+    mouse_history: back
+    wait: 1
+    text: History origin
+  - id: forward
+    mouse_history: forward
+    wait: 1
+    text: History destination
+  # Opening a note from the file tree leaves the focus in the tree.
+  - id: open-from-tree
+    click: [78, 143]
+    wait: 2
+    text: History origin
+  - id: back-from-tree
+    mouse_history: back
+    wait: 1
+    text: History destination

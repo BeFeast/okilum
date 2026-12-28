@@ -309,6 +309,19 @@ class Rig:
         subprocess.run(['wlrctl', 'pointer', 'scroll', str(dy), '0'], env=self.env, check=True)
         time.sleep(.6)
 
+    def mouse_history(self, direction):
+        """Press and release BTN_SIDE or BTN_EXTRA at the current pointer."""
+        button = {'back': 0x113, 'forward': 0x114}[direction]
+        pointer = self.pointer or keep_pointer(self.env)
+        try:
+            for state in (1, 0):
+                stamp = int(time.monotonic() * 1000) & 0xffffffff
+                wayland_request(pointer, 4, 2, struct.pack('=III', stamp, button, state))
+                wayland_request(pointer, 4, 4)  # frame
+        finally:
+            if not self.pointer:
+                pointer.close()
+
     def right_click(self, x, y):
         """A right click at output pixel (x, y)."""
         self.move_pointer(x, y)

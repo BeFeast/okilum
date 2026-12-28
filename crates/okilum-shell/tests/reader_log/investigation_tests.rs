@@ -14,6 +14,115 @@ fn investigation_rows() -> String {
         })
         .collect()
 }
+
+fn mouse_navigate(visual: &mut VisualTestContext, direction: NavigationDirection) {
+    let (at, button) = (point(px(250.), px(15.)), MouseButton::Navigate(direction));
+    visual.simulate_mouse_down(at, button, Modifiers::default());
+    visual.simulate_mouse_up(at, button, Modifiers::default());
+    filter_frame(visual);
+}
+
+/// A vault with two notes and a log, `B.md` opened from the shown file tree.
+fn open_history_vault(
+    cx: &mut TestAppContext,
+) -> (tempfile::TempDir, LogReader, &mut VisualTestContext) {
+    cx.update(|cx| {
+        harness::init(cx);
+        harness::bind_keys(cx);
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap().join("vault");
+    std::fs::create_dir_all(&root).unwrap();
+    let log = investigation_rows();
+    for (name, text) in [("A.md", "# A\n"), ("B.md", "# B\n"), ("app.jsonl", &log)] {
+        std::fs::write(root.join(name), text).unwrap();
+    }
+    let (reader, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root),
+            note: Some("A.md".into()),
+            index_dir: Some(directory.path().join("index")),
+            session_directory: Some(directory.path().join("state")),
+            ..Default::default()
+        },
+    );
+    visual.simulate_resize(gpui::size(px(1600.), px(1000.)));
+    reader.update(visual, |reader| {
+        reader.open_panel(okilum_shell_kit::reader_layout::Panel::Notes);
+        reader.notify();
+    });
+    filter_frame(visual);
+    reader.update(visual, |reader| reader.activate_tree_row("B.md"));
+    filter_frame(visual);
+    assert_eq!(shown_note(&reader, visual).as_deref(), Some("B.md"));
+    (directory, reader, visual)
+}
+
+/// The note on screen, `None` while a file covers it.
+fn shown_note(reader: &LogReader, visual: &VisualTestContext) -> Option<String> {
+    reader.read(visual, |reader| {
+        let covered = reader.file_preview().is_some();
+        (!covered).then(|| reader.current_rel().to_owned())
+    })
+}
+
+/// #4480: opening a note from the tree leaves the focus there, where Alt+Left
+/// folds folders.
+#[gpui::test]
+fn mouse_history_moves_with_the_focus_in_the_tree(cx: &mut TestAppContext) {
+    let _shutdown = TestShutdown(cx.clone());
+    let (_dir, reader, visual) = open_history_vault(cx);
+    visual.update(|window, _| {
+        let contexts = window.context_stack();
+        assert!(
+            contexts.iter().any(|c| c.contains("ReaderTree")),
+            "control: the focus is in the tree"
+        );
+    });
+    mouse_navigate(visual, NavigationDirection::Back);
+    assert_eq!(shown_note(&reader, visual).as_deref(), Some("A.md"));
+    mouse_navigate(visual, NavigationDirection::Forward);
+    assert_eq!(shown_note(&reader, visual).as_deref(), Some("B.md"));
+}
+
+/// #4480: a log without an investigation has nothing of its own to step out of.
+#[gpui::test]
+fn mouse_history_leaves_a_plain_log(cx: &mut TestAppContext) {
+    let _shutdown = TestShutdown(cx.clone());
+    let (_dir, reader, visual) = open_history_vault(cx);
+    let key = if cfg!(target_os = "macos") {
+        "cmd-["
+    } else {
+        "alt-left"
+    };
+    for keyboard in [false, true] {
+        reader.update(visual, |reader| reader.activate_tree_row("app.jsonl"));
+        filter_frame(visual);
+        let view = log_view(&reader, visual);
+        view.update_in(visual, |view, window, cx| {
+            view.focus_handle().clone().focus(window, cx)
+        });
+        filter_frame(visual);
+        assert_eq!(
+            shown_note(&reader, visual),
+            None,
+            "control: the log is open"
+        );
+        if keyboard {
+            visual.simulate_keystrokes(key);
+            filter_frame(visual);
+        } else {
+            mouse_navigate(visual, NavigationDirection::Back);
+        }
+        let shown = shown_note(&reader, visual);
+        assert_eq!(shown.as_deref(), Some("B.md"), "keyboard={keyboard}");
+        mouse_navigate(visual, NavigationDirection::Forward);
+        // Only with the focus back in the Reader: the log took its own along.
+        assert_eq!(shown_note(&reader, visual), None, "keyboard={keyboard}");
+    }
+}
+
 #[gpui::test]
 fn investigation_cell_and_details_follow_back_restores_full_view_and_shortcut(
     cx: &mut TestAppContext,
@@ -114,6 +223,11 @@ fn investigation_cell_and_details_follow_back_restores_full_view_and_shortcut(
         40,
         "positive control: details performed a drill-down"
     );
+    // The side button steps out of the investigation too, even over the header.
+    mouse_navigate(visual, NavigationDirection::Back);
+    assert_eq!(shown(&view, visual).len(), 60);
+    filter_click(visual, "log-show-request");
+    assert_eq!(shown(&view, visual).len(), 40);
     #[cfg(target_os = "macos")]
     visual.simulate_keystrokes("cmd-[");
     #[cfg(not(target_os = "macos"))]

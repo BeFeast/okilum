@@ -45,7 +45,7 @@ pub mod remote;
 #[path = "reader_log_virtual.rs"]
 pub mod virtual_sources;
 
-const CONTEXT: &str = "ReaderLog";
+const CONTEXT: &str = okilum_shell_kit::reader_actions::LOG_CONTEXT;
 pub const ROW_HEIGHT: f32 = 24.;
 /// Detail pane height until the user drags it (#1156).
 pub const DETAIL_HEIGHT: f32 = 240.;
@@ -4725,11 +4725,15 @@ impl Render for LogView {
             .on_action(
                 cx.listener(|this, _: &FocusLogFilter, window, cx| this.focus_filter(window, cx)),
             )
-            .on_action(
-                cx.listener(|this, _: &InvestigationBack, window, cx| {
+            .on_action(cx.listener(|this, _: &InvestigationBack, window, cx| {
+                if this.investigation.frames.is_empty() {
+                    // Nothing to step out of: go back in the Reader's history.
+                    let back = okilum_shell_kit::reader_actions::HistoryBack;
+                    window.dispatch_action(Box::new(back), cx);
+                } else {
                     this.request_back(window, cx)
-                }),
-            )
+                }
+            }))
             .on_action(
                 cx.listener(|this, _: &FindInNote, window, cx| this.focus_filter(window, cx)),
             )
