@@ -229,7 +229,10 @@ impl Reader {
         cx: &mut Context<Self>,
     ) {
         if self.split.is_some() && self.selected_file() == saved.note {
-            self.focus_other_pane(window, cx);
+            // The second note is active while landing; swap without pane-id
+            // checks so a stale ticket cannot skip returning focus (#4486).
+            self.swap_panes();
+            self.pane_activated(window, cx);
         } else {
             self.focus_pane(first, window, cx);
         }
