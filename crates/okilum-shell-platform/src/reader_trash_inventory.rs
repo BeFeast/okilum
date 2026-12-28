@@ -2,7 +2,11 @@
 //! every file under the path. The Reader compares two snapshots around the
 //! move; this walk does not need the window.
 use crate::reader_trash_fs;
-use std::path::{Path, PathBuf};
+use okilum_core::file_editor::FileEditor;
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 #[cfg(unix)]
 pub type Inventory = Vec<(PathBuf, u64, u64, u64, i64, i64)>;
@@ -31,6 +35,37 @@ pub fn inventory(path: &Path) -> anyhow::Result<Inventory> {
     }
     entries.sort();
     Ok(entries)
+}
+
+/// Counts the files under `path` and reserves every note there, except the
+/// `own` ones, whose editors the Reader holds itself.
+pub fn reserve_notes(
+    path: &Path,
+    own: &BTreeSet<PathBuf>,
+    drafts: &Path,
+) -> anyhow::Result<(usize, Vec<okilum_core::file_editor::EditorLock>)> {
+    let mut pending = vec![path.to_owned()];
+    let mut count = 0usize;
+    let mut locks = Vec::new();
+    while let Some(path) = pending.pop() {
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            for entry in std::fs::read_dir(path)? {
+                pending.push(entry?.path());
+            }
+        } else {
+            count += 1;
+            if !own.contains(&path)
+                && meta.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+            {
+                locks.push(FileEditor::reserve_destination(&path, drafts)?);
+            }
+        }
+    }
+    Ok((count, locks))
 }
 
 #[cfg(all(test, unix))]

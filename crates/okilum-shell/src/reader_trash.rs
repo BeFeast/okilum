@@ -16,7 +16,7 @@ pub(super) struct UndoHistory {
 use okilum_shell_platform::reader_trash_dialog::{
     trash_progress, TrashToast, TRASH_TOAST_LIFETIME,
 };
-use okilum_shell_platform::reader_trash_inventory::inventory;
+use okilum_shell_platform::reader_trash_inventory::{inventory, reserve_notes};
 use okilum_shell_platform::reader_trash_messages::{
     cannot_move_message, folder_file_count, foreign_vault_notice, in_vault_trash,
     link_stop_message, moved_message, moving_message, preparing_message, restored_message,
@@ -222,30 +222,11 @@ impl Reader {
                         item.verify()?;
                     }
                     let before = inventory(&scan_root.join(&scan_relative))?;
-                    let mut pending = vec![scan_root.join(&scan_relative)];
-                    let mut count = 0usize;
-                    let mut locks = Vec::new();
-                    while let Some(path) = pending.pop() {
-                        let meta = std::fs::symlink_metadata(&path)?;
-                        if meta.is_dir() {
-                            for entry in std::fs::read_dir(path)? {
-                                pending.push(entry?.path());
-                            }
-                        } else {
-                            count += 1;
-                            if !scan_own.iter().any(|own| own == &path)
-                                && meta.is_file()
-                                && path
-                                    .extension()
-                                    .is_some_and(|e| e.eq_ignore_ascii_case("md"))
-                            {
-                                locks.push(FileEditor::reserve_destination(
-                                    &path,
-                                    &scan_state.join("editor-drafts"),
-                                )?);
-                            }
-                        }
-                    }
+                    let (count, locks) = reserve_notes(
+                        &scan_root.join(&scan_relative),
+                        &scan_own,
+                        &scan_state.join("editor-drafts"),
+                    )?;
                     anyhow::ensure!(
                         inventory(&scan_root.join(&scan_relative))? == before,
                         "The item changed while preparing to move it. Try again"
