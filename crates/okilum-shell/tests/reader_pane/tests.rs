@@ -1510,6 +1510,8 @@ fn issue4436_second_navigation_replaces_the_pending_target(cx: &mut gpui::TestAp
     assert!(!reader.history(visual).iter().any(|rel| rel == "B.md"));
 }
 
+/// Unix: Windows does not rename the drafts folder while its lock file is open.
+#[cfg(unix)]
 #[gpui::test]
 fn issue4436_failed_recovery_keeps_the_editor_and_reports_failure(cx: &mut gpui::TestAppContext) {
     let (reader, visual, dir) = fixture(cx);
