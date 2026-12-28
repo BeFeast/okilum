@@ -157,10 +157,15 @@ struct LiveScratch {
     modified: u64,
 }
 
-struct VaultNote {
+pub(super) struct VaultNote {
     path: String,
     label: String,
     modified: u64,
+}
+
+pub(crate) struct TrashedListedWindow {
+    pub(crate) reader: WeakEntity<Reader>,
+    pub(crate) notes: Vec<(usize, VaultNote)>,
 }
 
 #[derive(Clone)]
@@ -298,6 +303,32 @@ impl Reader {
         self.open_drafts
             .vault
             .retain(|note| paths.insert(note.path.clone()));
+    }
+
+    pub(super) fn take_open_vault_notes(
+        &mut self,
+        mut remove: impl FnMut(&str) -> bool,
+    ) -> Vec<(usize, VaultNote)> {
+        let mut taken = Vec::new();
+        let mut kept = Vec::with_capacity(self.open_drafts.vault.len());
+        for (index, note) in self.open_drafts.vault.drain(..).enumerate() {
+            if remove(&note.path) {
+                taken.push((index, note));
+            } else {
+                kept.push(note);
+            }
+        }
+        self.open_drafts.vault = kept;
+        taken
+    }
+
+    pub(super) fn restore_open_vault_notes(&mut self, notes: Vec<(usize, VaultNote)>) {
+        for (index, note) in notes {
+            if !self.open_drafts.vault.iter().any(|n| n.path == note.path) {
+                let at = index.min(self.open_drafts.vault.len());
+                self.open_drafts.vault.insert(at, note);
+            }
+        }
     }
 
     pub(super) fn refresh_open_drafts_clock(&mut self, cx: &mut Context<Self>) {

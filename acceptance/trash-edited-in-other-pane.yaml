@@ -1,7 +1,8 @@
-# #4463. State: one note in both panes, edited on the left. Action: go to the
-# right pane, move the note to the Trash, then Undo and edit it again.
-# Visible: the typed text is kept, both panes leave the deleted note, Undo
-# brings the note back, and later text is saved.
+# #4463, #4484. State: one note in both panes, edited on the left. Action: go
+# to the right pane, move the note to the Trash, then Undo and edit it again.
+# Visible: the typed text is kept, both panes leave the deleted note, its Open
+# / Drafts row goes away with the note, Undo brings the note and its row back,
+# and later text is saved.
 appearance: light
 preferences:
   note_open_mode: read
@@ -43,6 +44,10 @@ steps:
         # Harbor notes
 
         Kilo lima mike november
+  - id: listed-before-trash
+    wait: 0.5
+    region: [0, 38, 280, 280]
+    text_order: [Open / Drafts, Harbor notes, Vault Index]
   - id: trash
     keys: [BackSpace]
     mods: [ctrl]
@@ -55,6 +60,11 @@ steps:
     region: [270, 90, 400, 520]
     text: Create a note or pick up where you left off
     text_absent: Kilo lima mike
+  - id: unlisted-after-trash
+    wait: 0.5
+    region: [0, 38, 280, 280]
+    text: Vault Index
+    text_absent: [Open / Drafts, Harbor notes]
   - id: undo
     keys: [z]
     mods: [ctrl]
@@ -66,6 +76,10 @@ steps:
         Kilo lima mike november
     vault_files:
       scenario.md: 1
+  - id: listed-after-undo
+    wait: 0.5
+    region: [0, 38, 280, 280]
+    text_order: [Open / Drafts, Harbor notes, Vault Index]
   - id: open-again
     click_word: {word: Harbor, region: [0, 80, 260, 400]}
     wait: 1

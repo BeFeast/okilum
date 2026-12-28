@@ -75,6 +75,68 @@ impl Reader {
         });
     }
 
+    /// Removes trashed notes from Open / Drafts in every window on `root`,
+    /// keeping rows for notes still retained as deleted in a pane of that window.
+    pub(crate) fn remove_trashed_listed_notes(
+        &mut self,
+        root: &Path,
+        trashed: &std::collections::HashSet<String>,
+        cx: &mut Context<Self>,
+    ) -> Vec<reader_open_drafts::TrashedListedWindow> {
+        let mut removed = Vec::new();
+        for (reader, _) in cx.default_global::<Editors>().0.clone() {
+            let mut visit = |r: &mut Self, cx: &mut Context<Self>| {
+                if !same_move_root(&r.vault_root, root) || !r.has_open_vault_notes() {
+                    return;
+                }
+                let retained: std::collections::HashSet<_> = r
+                    .for_each_pane(cx, |r, _| {
+                        r.deleted_current().map(|_| r.pane.current_rel.clone())
+                    })
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                let taken = r.take_open_vault_notes(|path| {
+                    trashed.contains(path) && !retained.contains(path)
+                });
+                if !taken.is_empty() {
+                    removed.push(reader_open_drafts::TrashedListedWindow {
+                        reader: reader.clone(),
+                        notes: taken,
+                    });
+                    cx.notify();
+                }
+            };
+            if reader.entity_id() == cx.entity_id() {
+                visit(self, cx);
+            } else {
+                let _ = reader.update(cx, visit);
+            }
+        }
+        removed
+    }
+
+    pub(crate) fn restore_trashed_listed_notes(
+        &mut self,
+        root: &Path,
+        entries: Vec<reader_open_drafts::TrashedListedWindow>,
+        cx: &mut Context<Self>,
+    ) {
+        for reader_open_drafts::TrashedListedWindow { reader, notes } in entries {
+            let visit = |r: &mut Self, cx: &mut Context<Self>| {
+                if same_move_root(&r.vault_root, root) {
+                    r.restore_open_vault_notes(notes);
+                    cx.notify();
+                }
+            };
+            if reader.entity_id() == cx.entity_id() {
+                visit(self, cx);
+            } else {
+                let _ = reader.update(cx, visit);
+            }
+        }
+    }
+
     fn shows_moved(&self, paths: &[String]) -> bool {
         touches(paths, self.selected_file()) || touches(paths, &self.pane.current_rel)
     }
