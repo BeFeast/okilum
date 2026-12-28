@@ -2686,6 +2686,8 @@ def run_app(args, scenario, output, result):
                             if 'scroll' in step:
                                 # [x, y, dy]: wheel over a fixed pixel, dy > 0 scrolls down.
                                 rig.scroll(*step['scroll'])
+                            if 'mouse_history' in step:
+                                rig.mouse_history(step['mouse_history'])
                             if 'right_click' in step:
                                 rig.right_click(*step['right_click'])
                             if 'right_click_word' in step:

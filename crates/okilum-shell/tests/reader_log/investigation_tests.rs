@@ -114,6 +114,18 @@ fn investigation_cell_and_details_follow_back_restores_full_view_and_shortcut(
         40,
         "positive control: details performed a drill-down"
     );
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Alt+Left belongs to the investigation here, even over the header.
+        let at = point(px(250.), px(15.));
+        let back = MouseButton::Navigate(NavigationDirection::Back);
+        visual.simulate_mouse_down(at, back, Modifiers::default());
+        visual.simulate_mouse_up(at, back, Modifiers::default());
+        filter_frame(visual);
+        assert_eq!(shown(&view, visual).len(), 60);
+        filter_click(visual, "log-show-request");
+        assert_eq!(shown(&view, visual).len(), 40);
+    }
     #[cfg(target_os = "macos")]
     visual.simulate_keystrokes("cmd-[");
     #[cfg(not(target_os = "macos"))]

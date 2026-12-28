@@ -29,6 +29,78 @@ pub fn focus_drawn_in_reader(window: &Window) -> bool {
         .any(|context| context.contains(READER_CONTEXT))
 }
 
+/// Install before the Reader's children so their click and selection handlers
+/// never see side buttons. Like the keyboard, they target the active pane even
+/// when the pointer is over the inactive pane, sidebar or header.
+pub fn mouse_history<LogBack: gpui::Action>() -> impl gpui::IntoElement {
+    use gpui::{canvas, MouseButton, MouseDownEvent, MouseUpEvent, Styled as _};
+
+    canvas(
+        |_, _, _| (),
+        |_, _, window, _| {
+            window.on_mouse_event(|event: &MouseDownEvent, phase, window, cx| {
+                if !phase.capture() {
+                    return;
+                }
+                if let MouseButton::Navigate(direction) = event.button {
+                    cx.stop_propagation();
+                    dispatch_navigation::<LogBack>(direction, window, cx);
+                }
+            });
+            window.on_mouse_event(|event: &MouseUpEvent, phase, _, cx| {
+                if phase.capture() && matches!(event.button, MouseButton::Navigate(_)) {
+                    cx.stop_propagation();
+                }
+            });
+        },
+    )
+    .absolute()
+}
+
+fn dispatch_navigation<LogBack: gpui::Action>(
+    direction: gpui::NavigationDirection,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    use gpui::{Keystroke, NavigationDirection};
+    use gpui_component::WindowExt as _;
+
+    let contexts = window.context_stack();
+    let has = |name: &str| contexts.iter().any(|context| context.contains(name));
+    if !has(READER_CONTEXT) || has("PopupMenu") || has("QuickOpen") || window.has_active_dialog(cx)
+    {
+        return;
+    }
+    let key = match direction {
+        NavigationDirection::Back => "alt-left",
+        NavigationDirection::Forward => "alt-right",
+    };
+    let key = Keystroke::parse(key).expect("static navigation shortcut");
+    let (bindings, _) = cx
+        .key_bindings()
+        .borrow()
+        .bindings_for_input(&[key], &contexts);
+    // Resolve the shortcut in focus order, including log and tree navigation.
+    // Option+Arrow moves by words in macOS inputs. In the note editor only,
+    // skip that binding and use the underlying Reader history action.
+    for binding in bindings {
+        let action = binding.action();
+        let kind = action.as_any();
+        if kind.is::<HistoryBack>()
+            || kind.is::<HistoryForward>()
+            || kind.is::<LogBack>()
+            || kind.is::<TreeCollapseSubtree>()
+            || kind.is::<TreeExpandSubtree>()
+        {
+            window.dispatch_action(action.boxed_clone(), cx);
+            return;
+        }
+        if !has("ReaderSource") {
+            return;
+        }
+    }
+}
+
 gpui::actions!(
     okilum,
     [

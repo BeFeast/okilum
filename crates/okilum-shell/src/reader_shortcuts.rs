@@ -49,8 +49,8 @@ fn menu_entry<A: Action>(label: &'static str, group: Group) -> Entry {
 fn catalog() -> Vec<Entry> {
     use Group::*;
     let mut entries = vec![
-        entry::<HistoryBack>("Back", Navigation),
-        entry::<HistoryForward>("Forward", Navigation),
+        entry::<HistoryBack>("Back (Mouse Back)", Navigation),
+        entry::<HistoryForward>("Forward (Mouse Forward)", Navigation),
         entry::<reader_log::SelectPreviousRecord>("Previous log record", Navigation),
         entry::<reader_log::SelectNextRecord>("Next log record", Navigation),
         entry::<reader_log::ExtendPreviousRecord>("Extend log selection up", Navigation),

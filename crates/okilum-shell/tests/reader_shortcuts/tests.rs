@@ -576,7 +576,7 @@ fn rows_are_grouped_and_use_platform_labels(cx: &mut TestAppContext) {
     #[cfg(not(target_os = "macos"))]
     {
         assert_eq!(row("Quick open").keys, ["Ctrl+K"]);
-        assert_eq!(row("Back").keys, ["Alt+←", "Ctrl+["]);
+        assert_eq!(row("Back (Mouse Back)").keys, ["Alt+←", "Ctrl+["]);
         for row in &rows {
             for key in &row.keys {
                 assert!(!key.contains('⌘'), "{} shows {key}", row.label);
