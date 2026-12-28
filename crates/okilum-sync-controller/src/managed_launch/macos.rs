@@ -37,7 +37,7 @@ impl NativeLaunch {
                 "native launch preparation reference changed"
             );
         }
-        let process = lock_file(&reference.directory.join("process.lock"), false, false)?;
+        let process = launch_process_lock(&reference.directory)?;
         let gate = reference.gate()?;
         reference.validate(&ManagedInstance {
             home: home.to_owned(),
@@ -143,7 +143,7 @@ fn info(pid: u32) -> Result<libc::proc_bsdinfo> {
     );
     Ok(info)
 }
-fn process_start(pid: u32) -> Result<String> {
+pub(super) fn process_start(pid: u32) -> Result<String> {
     let info = info(pid)?;
     Ok(format!(
         "{}:{}",
@@ -194,15 +194,6 @@ pub fn live_generation(home: &Path) -> Result<Generation> {
     let reference = existing(home)?;
     let binding = reference.load()?;
     ensure!(binding.home == home, "native home binding changed");
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(reference.directory.join("process.lock"))?;
-    ensure!(
-        matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
-        "native launch owner is absent"
-    );
     let receipt: Generation = serde_json::from_slice(&private::read(
         &reference.directory.join("generation.json"),
     )?)?;
@@ -215,6 +206,17 @@ pub fn live_generation(home: &Path) -> Result<Generation> {
             && identity(&process_image(receipt.pid)?)? == identity(&binding.executable)?
             && digest(&binding.executable)? == binding.executable_hash,
         "native process generation changed"
+    );
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(reference.directory.join("process.lock"))?;
+    ensure!(
+        recorded_owner_holds(lock, || Ok(process_start(receipt.owner_pid)?
+            == receipt.owner_start_time
+            && process_parent(receipt.pid)? == receipt.owner_pid))?,
+        "native launch owner is absent"
     );
     owns_rest(receipt.pid, receipt.rest_address)?;
     let daemon =

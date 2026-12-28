@@ -390,7 +390,7 @@ fn directory(home: &Path) -> Result<PathBuf> {
         .join("managed-launch"))
 }
 #[cfg(unix)]
-fn lock_file(path: &Path, create: bool, wait: bool) -> Result<LockFile> {
+fn open_lock_file(path: &Path, create: bool) -> Result<LockFile> {
     let f = OpenOptions::new()
         .read(true)
         .write(true)
@@ -404,17 +404,14 @@ fn lock_file(path: &Path, create: bool, wait: bool) -> Result<LockFile> {
         m.is_file() && m.uid() == rustix::process::geteuid().as_raw() && m.mode() & 0o077 == 0,
         "managed lock ownership changed"
     );
-    if wait {
-        f.lock()?;
-    } else {
-        f.try_lock()
-            .context("managed runtime is already running or busy")?;
-    }
     Ok(f)
 }
 #[cfg(windows)]
+fn open_lock_file(path: &Path, create: bool) -> Result<LockFile> {
+    private::managed_lock(path, create)
+}
 fn lock_file(path: &Path, create: bool, wait: bool) -> Result<LockFile> {
-    let file = private::managed_lock(path, create)?;
+    let file = open_lock_file(path, create)?;
     if wait {
         file.lock()?;
     } else {
@@ -1075,9 +1072,77 @@ fn fence_folders(r: &Reference, b: &Binding) -> Result<FencedFolders> {
         held_fenced,
     })
 }
+const LAUNCH_LOCK_WAIT: Duration = Duration::from_millis(250);
+const LAUNCH_LOCK_POLL: Duration = Duration::from_millis(10);
+
+fn owner_process_start(pid: u32) -> Result<String> {
+    #[cfg(target_os = "linux")]
+    {
+        process_start(pid)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::process_start(pid)
+    }
+    #[cfg(windows)]
+    {
+        windows::process_start(pid)
+    }
+}
+
+fn recorded_helper_alive(directory: &Path) -> bool {
+    let path = directory.join("generation.json");
+    path.is_file()
+        && private::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Generation>(&bytes).ok())
+            .is_some_and(|generation| {
+                owner_process_start(generation.owner_pid)
+                    .is_ok_and(|start| start == generation.owner_start_time)
+            })
+}
+
+fn launch_process_lock(directory: &Path) -> Result<LockFile> {
+    launch_process_lock_within(directory, LAUNCH_LOCK_WAIT)
+}
+
+fn launch_process_lock_within(directory: &Path, wait: Duration) -> Result<LockFile> {
+    let lock = open_lock_file(&directory.join("process.lock"), false)?;
+    let deadline = Instant::now() + wait;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock)
+                if Instant::now() < deadline && !recorded_helper_alive(directory) =>
+            {
+                std::thread::sleep(LAUNCH_LOCK_POLL);
+            }
+            Err(error) => {
+                return Err(error).context("managed runtime is already running or busy");
+            }
+        }
+    }
+}
+
+/// Whether the recorded owner holds `lock`. The caller has seen its processes
+/// alive, so a free lock is taken only for a moment and only if it has just
+/// ended. They are asked again after the lock was seen held: an owner that ended
+/// in between may have been replaced by another helper that holds it now.
+fn recorded_owner_holds(
+    lock: LockFile,
+    still_alive: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    let held = matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock));
+    drop(lock);
+    Ok(held && still_alive()?)
+}
+
+#[cfg(test)]
+mod launch_lock_tests;
+
 #[cfg(target_os = "linux")]
 pub(crate) fn run(r: &Reference, instance: &ManagedInstance) -> Result<()> {
-    let _process = lock_file(&r.directory.join("process.lock"), false, false)?;
+    let _process = launch_process_lock(&r.directory)?;
     let gate = r.gate()?;
     r.validate(instance)?;
     let b = r.load()?;
@@ -1464,16 +1529,6 @@ pub fn live_generation(home: &Path) -> Result<Generation> {
         b.home == home,
         "external home has no managed launch ownership"
     );
-    private::read(&r.directory.join("process.lock"))?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(r.directory.join("process.lock"))?;
-    ensure!(
-        matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
-        "managed runtime has no verified live launch owner"
-    );
     let generation: Generation =
         serde_json::from_slice(&private::read(&r.directory.join("generation.json"))?)?;
     ensure!(
@@ -1483,6 +1538,18 @@ pub fn live_generation(home: &Path) -> Result<Generation> {
             && process_start(generation.owner_pid)? == generation.owner_start_time
             && process_parent(generation.pid)? == generation.owner_pid,
         "stale managed process generation"
+    );
+    private::read(&r.directory.join("process.lock"))?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(r.directory.join("process.lock"))?;
+    ensure!(
+        recorded_owner_holds(lock, || Ok(process_start(generation.owner_pid)?
+            == generation.owner_start_time
+            && process_parent(generation.pid)? == generation.owner_pid))?,
+        "managed runtime has no verified live launch owner"
     );
     let running = fs::metadata(format!("/proc/{}/exe", generation.pid))?;
     let expected = fs::metadata(&b.executable)?;
