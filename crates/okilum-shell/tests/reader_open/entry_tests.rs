@@ -85,11 +85,16 @@ fn link_and_file_url_arguments() {
     assert!(opts.open_path.is_none(), "a link is not a file path");
     assert!(parse(&["OKILUM://v/N/a.md"]).unwrap().link.is_some());
     assert!(parse(&["okilum://v/N/a.md", "okilum://v/N/b.md"]).is_err());
-    let file = parse(&["file:///tmp/My%20notes/a.md"]).unwrap();
-    assert_eq!(
-        file.open_path.as_deref(),
-        Some(Path::new("/tmp/My notes/a.md"))
+    // A local Windows file URL must name a drive. The Unix fixture has none.
+    #[cfg(windows)]
+    let (url, path) = (
+        "file:///C:/Users/Name/My%20notes/a.md",
+        r"C:\Users\Name\My notes\a.md",
     );
+    #[cfg(not(windows))]
+    let (url, path) = ("file:///tmp/My%20notes/a.md", "/tmp/My notes/a.md");
+    let file = parse(&[url]).unwrap();
+    assert_eq!(file.open_path.as_deref(), Some(Path::new(path)));
     assert!(file.link.is_none());
     // Positive control: after `--` both are ordinary file names.
     let literal = parse(&["--", "okilum:x"]).unwrap();
@@ -3722,7 +3727,8 @@ fn cli_picker_and_url_adapters_share_exact_intent() {
     assert!(opts.index_dir.is_none());
     let intent = OpenIntent::validate(opts.open_path.as_deref().unwrap(), None, None).unwrap();
     assert_eq!(intent.note.as_deref(), Some("space # Ю%.md"));
-    assert_eq!(intent.root, parent);
+    // The opener expands temporary directory aliases (Windows 8.3, macOS /var).
+    assert_eq!(intent.root, parent.canonicalize().unwrap());
     let url = url::Url::from_file_path(&file).unwrap();
     assert_eq!(file_url_path(url.as_str()).unwrap(), file);
     let selected = picker_path(Ok(Some(vec![file.clone()])), false)
@@ -4007,6 +4013,9 @@ fn cold_and_warm_delivery_preserve_existing_reader(cx: &mut TestAppContext) {
     std::fs::create_dir_all(root.join("sub")).unwrap();
     std::fs::write(root.join("start.md"), "# Start\n\n[Go](sub/Ю.md#Landing)\n").unwrap();
     std::fs::write(root.join("sub/Ю.md"), "# Target\n\n## Landing\n").unwrap();
+    // Reader identity and persisted history use the canonical root, while
+    // OS events below still arrive with the original temporary path.
+    let canonical_root = root.canonicalize().unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -4022,7 +4031,9 @@ fn cold_and_warm_delivery_preserve_existing_reader(cx: &mut TestAppContext) {
     // navigation to a different note on every filesystem.
     let state = root.with_extension("state");
     okilum_shell_kit::reader_history::ReadingHistory::record_usable_document(
-        &state, &root, "start.md",
+        &state,
+        &canonical_root,
+        "start.md",
     )
     .unwrap();
     let before_tree = tree(&root);
@@ -4046,7 +4057,7 @@ fn cold_and_warm_delivery_preserve_existing_reader(cx: &mut TestAppContext) {
         let first = registered(cx)[0].0.upgrade().unwrap();
         let reader = first.read(cx);
         assert_eq!(reader.current_rel(), "start.md");
-        assert_eq!(reader.vault_root(), root);
+        assert_eq!(reader.vault_root(), canonical_root);
         first.clone()
     });
     // Finder Service / Linux directory open: delivering the folder again
@@ -4069,7 +4080,7 @@ fn cold_and_warm_delivery_preserve_existing_reader(cx: &mut TestAppContext) {
     cx.update(|cx| {
         assert_eq!(registered(cx).len(), 1);
         assert_eq!(first.read(cx).current_rel(), "sub/Ю.md");
-        assert_eq!(first.read(cx).vault_root(), root);
+        assert_eq!(first.read(cx).vault_root(), canonical_root);
         assert!(!first.read(cx).single_file());
     });
     // Exercise the actual watcher batch handler with enough entries for a bulk rebuild.
@@ -4078,7 +4089,7 @@ fn cold_and_warm_delivery_preserve_existing_reader(cx: &mut TestAppContext) {
         first.update_in(window, cx, |reader| {
             assert!(reader.searcher(), "index positive control");
             let index = reader.index_dir();
-            assert!(!index.as_ref().unwrap().starts_with(&root));
+            assert!(!index.as_ref().unwrap().starts_with(&canonical_root));
             let changes = okilum_core::Changes {
                 changed: (0..okilum_core::watch::BULK_THRESHOLD)
                     .map(|i| format!("synthetic-{i}.md"))
@@ -4128,7 +4139,7 @@ fn cold_and_warm_delivery_preserve_existing_reader(cx: &mut TestAppContext) {
         let reused = registered(cx)[0].0.upgrade().unwrap();
         assert_eq!(reused.entity_id(), first.entity_id());
         let reader = first.read(cx);
-        assert_eq!(reader.vault_root(), root);
+        assert_eq!(reader.vault_root(), canonical_root);
         assert_eq!(reader.current_rel(), "missing.md");
         assert!(reader.editing(), "the newly created file opens its editor");
     });
@@ -4191,6 +4202,18 @@ fn cold_and_warm_delivery_preserve_existing_reader(cx: &mut TestAppContext) {
         3,
         "no derived files in canonical folder"
     );
+    // Release the live Reader's cache and state handles before deleting the
+    // fixture. Windows refuses to delete files still held open by the app.
+    drop(sender);
+    drop(first);
+    cx.update(|cx| {
+        for handle in cx.windows() {
+            handle
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+        }
+    });
+    cx.run_until_parked();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

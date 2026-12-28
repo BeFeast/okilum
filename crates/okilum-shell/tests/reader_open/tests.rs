@@ -135,7 +135,8 @@ fn exact_file_and_root_precedence_do_not_select_namesake() {
     let file = f.0.join("notes space/Заметка.md");
     let before = std::fs::read(&file).unwrap();
     let alone = OpenIntent::validate(&file, None, None).unwrap();
-    assert_eq!(alone.root, f.0.join("notes space"));
+    // Validation resolves temporary directory aliases before choosing the root.
+    assert_eq!(alone.root, f.0.join("notes space").canonicalize().unwrap());
     assert_eq!(alone.note.as_deref(), Some("Заметка.md"));
     std::fs::create_dir(f.0.join(".obsidian")).unwrap();
     let hinted = OpenIntent::validate(&file, None, None).unwrap();
@@ -152,7 +153,7 @@ fn exact_file_and_root_precedence_do_not_select_namesake() {
     assert!(!f.0.join(".okilum-index").exists());
     assert!(!hinted
         .cache_path(&std::env::temp_dir().join("cache"))
-        .starts_with(&f.0));
+        .starts_with(f.0.canonicalize().unwrap()));
 }
 #[test]
 fn refusals_have_successful_exact_open_positive_control() {
@@ -177,7 +178,11 @@ fn refusals_have_successful_exact_open_positive_control() {
     std::fs::write(f.0.join("other.bin"), "text").unwrap();
     assert!(OpenIntent::validate(&f.0.join("other.bin"), None, None).is_err());
     assert!(OpenIntent::validate(&f.0.join("notes space"), Some(&f.0), None).is_err());
-    assert_eq!(OpenIntent::validate(&f.0, None, None).unwrap().root, f.0);
+    // The temporary directory may use a different spelling than the opener.
+    assert_eq!(
+        OpenIntent::validate(&f.0, None, None).unwrap().root,
+        f.0.canonicalize().unwrap()
+    );
 }
 #[test]
 fn damaged_text_documents_open_but_unsupported_files_stay_rejected() {
