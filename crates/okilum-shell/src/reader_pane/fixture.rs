@@ -710,6 +710,10 @@ impl PaneReader {
         self.entity.read_with(visual, |r, _| r.document_ready())
     }
 
+    pub fn listed_notes(&self, visual: &mut VisualTestContext) -> Vec<String> {
+        self.entity.update(visual, |r, cx| r.listed_notes(cx))
+    }
+
     pub fn delete_path(&self, v: &mut VisualTestContext, path: &str) {
         self.entity
             .update_in(v, |r, w, cx| r.delete_path(path.into(), w, cx));

@@ -46,6 +46,29 @@ impl Reader {
         panes
     }
 
+    fn follow_listed_notes(
+        &mut self,
+        from: &str,
+        to: &str,
+        files: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        // A deleted child can still have a recovery draft at its old path.
+        // Only follow files included in this move, even for a whole folder.
+        let files: std::collections::HashSet<_> = files.iter().collect();
+        let mut seen = std::collections::HashSet::new();
+        self.for_each_vault_pane(cx, |r, cx| {
+            if r.has_open_vault_notes() && seen.insert(cx.entity_id()) {
+                r.remap_open_vault_notes(|path| {
+                    if files.contains(&*path) {
+                        *path = moved_path(path, from, to);
+                    }
+                });
+                cx.notify();
+            }
+        });
+    }
+
     fn shows_moved(&self, paths: &[String]) -> bool {
         touches(paths, self.selected_file()) || touches(paths, &self.pane.current_rel)
     }
@@ -301,11 +324,18 @@ impl Reader {
                     let _ = store.refresh_from_disk();
                 }
             }
-            (result, stores)
+            (result, stores, root)
         });
-        Ok(cx.spawn_in(window, async move |_, cx| {
-            let (result, stores) = worker.await;
+        Ok(cx.spawn_in(window, async move |this, cx| {
+            let (result, stores, root) = worker.await;
             let moved = result.as_ref().is_ok_and(|a| a.moved);
+            if moved {
+                let _ = this.update(cx, |r, cx| {
+                    if r.vault_root == root {
+                        r.follow_listed_notes(&preview.from, &preview.to, &paths, cx);
+                    }
+                });
+            }
             let reopen = result.as_ref().is_ok_and(|a| a.warning.is_none());
             let to = |path: &str| {
                 if moved {
@@ -400,6 +430,7 @@ impl Reader {
             }
         }
         if undone {
+            self.follow_listed_notes(to, from, &paths, cx);
             if let Some(opened) = self.inbox_opened.as_mut() {
                 opened.undo_move(&operation.root, from, to);
             }

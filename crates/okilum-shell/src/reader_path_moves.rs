@@ -104,7 +104,7 @@ impl Reader {
             plan.remap(path);
         }
         self.recent_switcher.remap(&self.vault_root, plan);
-        self.remap_open_vault_notes(plan);
+        self.remap_open_vault_notes(|path| plan.remap(path));
         let root = self.vault_root.clone();
         let active = self.pane.id();
         let mut followed = false;
