@@ -1891,6 +1891,7 @@ def timed_step(rig, step, scenario, output, scratch, check, *, first_frame=None,
             exit_time = time.monotonic()
             exit_code = proc.returncode
             break
+    check['disk_pressure'] = disk_pressure()
     if deferred:
         check_baseline(baseline)
     # Identical consecutive frames need one reading.
@@ -2100,6 +2101,27 @@ def scratch_parent(args, output):
     return parent
 
 
+def disk_pressure(source=Path('/proc/pressure/io')):
+    """Share of the last 10 s in which every task waited for a disk; None if unknown."""
+    try:
+        match = re.search(r'^full avg10=([0-9.]+)', source.read_text(), re.M)
+    except OSError:
+        return None
+    return float(match[1]) if match else None
+
+
+def wait_for_quiet_disk(result, read=disk_pressure, sleep=time.sleep, limit=5.0, tries=60):
+    """A slow_fsync_ms scenario times the app behind a disk of known speed. The rig
+    shares its disk: under load one real write took minutes, and the limits then
+    measured the rig (#4436). Waits up to 5 minutes and records what it found."""
+    for waited in range(tries + 1):
+        pressure = read()
+        if pressure is None or pressure < limit or waited == tries:
+            break
+        sleep(5)
+    result['disk_pressure'] = {'before': pressure, 'waited_seconds': waited * 5}
+
+
 def run_app(args, scenario, output, result):
     from native_binary_guard import require_app_binary
     from wayland_rig import Rig
@@ -2222,6 +2244,7 @@ def run_app(args, scenario, output, result):
             delay = scenario['slow_fsync_ms']
             require(type(delay) is int and 0 < delay <= 2000, 'slow_fsync_ms must be 1 to 2000')
             slow_io_env['OKILUM_VERIFY_SLOW_FSYNC_MS'] = str(delay)
+            wait_for_quiet_disk(result)
         if 'slow_metadata' in scenario:
             target = (vault / scenario['slow_metadata']).resolve()
             require(target.is_relative_to(vault), 'Slow metadata path must stay inside the vault')
