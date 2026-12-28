@@ -3,8 +3,9 @@
 //! swapped in for the call, so its editor is seen, saved, parked and reopened
 //! like the active one.
 use super::*;
-use explicit_save::ExplicitSave;
+use explicit_save::{ExplicitSave, SLOW_SAVE_PAUSE};
 use okilum_core::link_rewrite::{moved_path, Applied, Operation, Preview};
+use okilum_shell_platform::reader_instance::close_wait::SaveWait;
 use okilum_shell_text::reader_move::{display_name, same_move_root, touches, unsaved_edits};
 use std::collections::BTreeSet;
 
@@ -149,61 +150,70 @@ impl Reader {
     /// rewrites links in notes that are known only later. True while one of
     /// these saves runs; `first` is false when asked again.
     pub(crate) fn save_editors_for_move(&mut self, first: bool, cx: &mut Context<Self>) -> bool {
-        self.for_each_vault_pane(cx, |r, cx| r.save_for_move(first, cx))
-            .iter()
-            .any(|pane| pane.found)
+        self.for_each_vault_pane(cx, |r, cx| r.save_for_wait(first, false, cx).is_busy())
+            .into_iter()
+            .any(|p| p.found)
     }
 
-    fn save_for_move(&mut self, first: bool, cx: &mut Context<Self>) -> bool {
-        if self.read_only
-            || self.move_applying
-            || self.pane.deleted_note.is_some()
-            || !self.editor_unsaved(cx)
-        {
-            return false;
+    pub(super) fn save_panes_for_close(&mut self, first: bool, cx: &mut Context<Self>) -> SaveWait {
+        SaveWait::fold(self.for_each_pane(cx, |r, cx| {
+            let s = r.save_for_wait(first, true, cx);
+            if s == SaveWait::StartedNew || (first && s == SaveWait::Running) {
+                r.explain_waiting(SLOW_SAVE_PAUSE, cx);
+            }
+            s
+        }))
+    }
+
+    fn save_for_wait(&mut self, first: bool, closing: bool, cx: &mut Context<Self>) -> SaveWait {
+        let skip = self.read_only || self.move_applying || self.pane.deleted_note.is_some();
+        if skip || !self.editor_unsaved(cx) {
+            return SaveWait::Idle;
         }
-        let Some(editing) = self.pane.editing.as_ref() else {
-            return false;
+        let Some(e) = self.pane.editing.as_ref() else {
+            return SaveWait::Idle;
         };
-        if editing.autosaving.is_some() && (editing.save_asked() || editing.exit.is_some()) {
-            return true;
+        // A move waits for a Save or an exit. A close waits for any save but takes
+        // over from an exit, which saves by itself: typing would not count.
+        let theirs = !closing && e.save_asked();
+        if e.autosaving.is_some() && (theirs || closing != e.exit.is_some()) {
+            if closing && first && !e.save_asked() {
+                self.pane.editing.as_mut().unwrap().explicit_save = ExplicitSave::Close;
+            }
+            return SaveWait::Running;
         }
         // These need the person, and a failed save is not repeated by itself.
-        if editing.conflict_detected
-            || editing.composing(cx)
-            || (editing.save_failed && !first)
-            || editing.table_pending(cx)
-            || !self.own_modified_buffer(cx)
-        {
-            return false;
+        let blocked = e.conflict_detected || e.composing(cx) || (e.save_failed && !first);
+        if blocked || e.table_pending(cx) || !self.own_modified_buffer(cx) {
+            return SaveWait::Idle;
         }
-        let Some(editing) = self.pane.editing.as_mut() else {
-            return false;
+        let Some(e) = self.pane.editing.as_mut() else {
+            return SaveWait::Idle;
         };
-        let snapshot = editing.input.read(cx).source_snapshot();
-        let text =
-            DraftText::from_identified_rope(snapshot.text.rope().clone(), snapshot.text.id());
-        editing.draft_stamp = snapshot.stamp;
-        if !editing.store.snapshot().same(&text) {
-            editing.store.queue_reset_snapshot(text);
+        let snap = e.input.read(cx).source_snapshot();
+        let text = DraftText::from_identified_rope(snap.text.rope().clone(), snap.text.id());
+        e.draft_stamp = snap.stamp;
+        if !e.store.snapshot().same(&text) {
+            e.store.queue_reset_snapshot(text);
         }
-        if !editing.is_dirty(cx) {
-            return false;
+        if !e.is_dirty(cx) {
+            return SaveWait::Idle;
         }
-        if !first && !editing.store.has_pending_revision() {
-            return true; // Saved; only its recovery copy is still being written.
+        if !e.store.has_pending_revision() && (closing || !first) {
+            return SaveWait::Running; // Saved; its recovery copy is still being written.
         }
-        // The answer of an automatic save waits until its pane is active
-        // (#773). This save takes over from it: the core lets it write only
-        // after that one, on top of what that one wrote.
-        editing.saves = editing.saves.wrapping_add(1);
-        if !editing.save_asked() {
-            editing.explicit_save = ExplicitSave::Move;
+        // Takes over from an automatic save that still runs: the core lets this
+        // one write only after that one, on top of what that one wrote.
+        e.saves = e.saves.wrapping_add(1);
+        if !e.save_asked() {
+            use ExplicitSave::{Close, Move};
+            e.explicit_save = if closing { Close } else { Move };
         }
-        let input = editing.input.entity_id();
+        e.exit = None;
+        let input = e.input.entity_id();
         self.start_save(input, cx);
-        let editing = self.pane.editing.as_ref();
-        editing.is_some_and(|editing| editing.autosaving.is_some())
+        let e = self.pane.editing.as_ref();
+        SaveWait::started(e.is_some_and(|e| e.autosaving.is_some()), first)
     }
 
     pub(crate) fn finish_move_editor(&mut self, cx: &mut Context<Self>) {

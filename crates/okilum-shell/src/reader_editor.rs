@@ -127,6 +127,7 @@ impl ProjectionProvider for ExactSource {
 
 use okilum_core::file_editor::{DiskStamp, FileEditor, Save};
 use okilum_core::source_projection::revision::Text as DraftText;
+use okilum_shell_platform::reader_instance::close_wait;
 use okilum_shell_text::reader_editor_format::{image_embed_start, replace_clean_source};
 use okilum_shell_text::reader_save::{
     conflict_copy_rel, edit_error_text, file_access_notice, missing_source,
@@ -260,12 +261,10 @@ impl Global for Editors {}
 /// Ask one deleted-note window at a time before the app-owned Quit path saves
 /// editors. A toast about a canonical conflict cannot substitute for a choice.
 pub(crate) fn confirm_deleted_for_quit(retry: fn(&mut App), cx: &mut App) -> bool {
+    close_wait::replace_window_closes(cx);
     let editors = cx.default_global::<Editors>().0.clone();
     let windows = cx.windows();
-    for (editor, owner) in editors {
-        if !windows.contains(&owner) {
-            continue;
-        }
+    for (editor, owner) in editors.into_iter().filter(|(_, w)| windows.contains(w)) {
         let asking = owner
             .update(cx, |_, window, cx| {
                 editor.update(cx, |reader, cx| {
@@ -286,7 +285,7 @@ pub(crate) fn confirm_deleted_for_quit(retry: fn(&mut App), cx: &mut App) -> boo
             return false;
         }
     }
-    true
+    close_wait::request_quit(deferred_exit::poll_close_saves, retry, cx)
 }
 
 #[cfg(test)]
@@ -297,19 +296,20 @@ pub(crate) fn save_all(cx: &mut App) -> bool {
 /// Explicit Quit keeps the conflict decision, but an access failure must not
 /// trap the user when the latest recovery draft is already durable.
 pub(crate) fn save_all_for_quit(cx: &mut App) -> bool {
-    let editors = cx.default_global::<Editors>().0.clone();
-    editors.into_iter().fold(true, |allowed, (editor, _)| {
-        // Every pane of the window, inactive ones included (#773).
-        let result = editor
-            .update(cx, |reader, cx| {
-                reader
-                    .for_each_pane(cx, |reader, cx| reader.save_source_for_close(cx))
-                    .into_iter()
-                    .all(|saved| saved)
-            })
-            .unwrap_or(true);
-        allowed && result
-    })
+    save_editors_for_close(None, cx)
+}
+
+fn save_editors_for_close(target: Option<AnyWindowHandle>, cx: &mut App) -> bool {
+    let mut ok = true;
+    for (e, owner) in cx.default_global::<Editors>().0.clone() {
+        if target.is_none_or(|w| owner == w) {
+            let s = e.update(cx, |r, cx| {
+                r.for_each_pane(cx, |r, cx| r.save_source_for_close(cx))
+            });
+            ok &= s.map_or(true, |v| v.into_iter().all(|s| s));
+        }
+    }
+    ok
 }
 
 /// Canonical conflicts are safe to quit with only when the latest draft is durable.
@@ -339,21 +339,13 @@ fn save_all_outcomes(cx: &mut App) -> (bool, bool) {
 }
 
 #[cfg(all(unix, feature = "brain"))]
-pub(crate) fn save_window(window: AnyWindowHandle, cx: &mut App) -> bool {
-    let editors = cx.default_global::<Editors>().0.clone();
-    editors
-        .into_iter()
-        .filter(|(_, owner)| *owner == window)
-        .all(|(editor, _)| {
-            editor
-                .update(cx, |reader, cx| {
-                    reader
-                        .for_each_pane(cx, |reader, cx| reader.save_source_for_close(cx))
-                        .into_iter()
-                        .all(|saved| saved)
-                })
-                .unwrap_or(true)
-        })
+pub(crate) fn save_window(
+    w: AnyWindowHandle,
+    retry: close_wait::WindowRetry,
+    cx: &mut App,
+) -> bool {
+    close_wait::request_window(w, deferred_exit::poll_close_saves, retry, cx)
+        && save_editors_for_close(Some(w), cx)
 }
 
 impl Editing {
@@ -2664,6 +2656,7 @@ impl Reader {
             Ok(copy) => copy,
             Err(error) => {
                 editing.explicit_save = Default::default();
+                editing.autosaving = None; // The answer of a save taken over is ignored.
                 editing.save_failed = true;
                 self.link_notice = Some(AUTOSAVE_START_NOTICE.into());
                 diagnostic_error!("Autosave could not start: {error:#}");
@@ -2795,6 +2788,7 @@ impl Reader {
                             } else if this.panels.notes && this.has_open_vault_notes() {
                                 cx.notify();
                             }
+                            close_wait::notify_save_done(cx);
                         });
                     });
                 })
@@ -2856,6 +2850,7 @@ impl Reader {
             editing.save_status.update(cx, |_, cx| cx.notify());
         }
         self.finish_explicit_save(matches!(result, Ok(Save::Conflict)), cx);
+        close_wait::notify_save_done(cx);
     }
 
     /// Run the refresh that came while an autosave was writing, after the

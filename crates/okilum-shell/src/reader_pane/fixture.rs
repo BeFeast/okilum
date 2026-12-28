@@ -13,6 +13,10 @@ pub fn dropped_for_closed_pane() -> Vec<PaneId> {
     DROPPED_FOR_CLOSED_PANE.with(|dropped| dropped.borrow().clone())
 }
 
+pub fn request_quit(retry: fn(&mut App), cx: &mut App) -> bool {
+    reader_editor::confirm_deleted_for_quit(retry, cx) && reader_editor::save_all_for_quit(cx)
+}
+
 pub fn install_and_record_ui_state(directory: &Path, root: &Path, layout: Layout, cx: &mut App) {
     reader_ui_state::install(directory, cx);
     reader_ui_state::record(root, layout, true, cx);

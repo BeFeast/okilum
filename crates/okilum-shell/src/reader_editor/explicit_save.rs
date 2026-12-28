@@ -18,14 +18,15 @@ pub(super) enum ExplicitSave {
     Next,
     /// Asked for inside an input method composition; starts after it.
     Composing,
-    /// Not asked for: a move of the note waits for the save on the worker.
+    /// Not asked for: a move or close waits for the save on the worker.
     Move,
+    Close,
 }
 
 impl ExplicitSave {
-    /// A Save that meets a conflict keeps both versions; a move is refused.
+    /// A Save that meets a conflict keeps both versions; a move or close is refused.
     pub(super) fn wants_copy(self) -> bool {
-        !matches!(self, Self::None | Self::Move)
+        !matches!(self, Self::None | Self::Move | Self::Close)
     }
 }
 
@@ -168,7 +169,7 @@ impl Reader {
                 editing.explicit_save = ExplicitSave::Composing;
                 return;
             }
-            ExplicitSave::Writing | ExplicitSave::Move => {}
+            ExplicitSave::Writing | ExplicitSave::Move | ExplicitSave::Close => {}
             ExplicitSave::Next => self.save_explicit(cx),
         }
         let waiting = self
@@ -285,6 +286,7 @@ impl Reader {
                     let notice = match editing.explicit_save {
                         _ if editing.exit.is_some() => SLOW_SAVE_NOTICE,
                         ExplicitSave::Writing | ExplicitSave::Next => SLOW_SAVE_NOTICE,
+                        ExplicitSave::Close => SLOW_SAVE_NOTICE,
                         ExplicitSave::Composing if pause == COMPOSITION_PAUSE => COMPOSITION_NOTICE,
                         _ => return,
                     };

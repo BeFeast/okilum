@@ -1,5 +1,6 @@
 use super::*;
 use crate::reader_panes::PaneId;
+use okilum_shell_platform::reader_instance::close_wait::SaveWait;
 
 pub(super) type ExitAction = Box<dyn FnOnce(&mut Reader, &mut Window, &mut Context<Reader>)>;
 
@@ -149,4 +150,32 @@ impl Reader {
         })
         .detach();
     }
+
+    pub(crate) fn wait_for_reader_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(now) = close_wait::window_preflight(self.reader_window, cx) {
+            return now;
+        }
+        let (init, weak) = (self.save_panes_for_close(true, cx), cx.weak_entity());
+        let retry = Box::new(move |w: &mut Window, cx: &mut App| {
+            window_state::record_window(w, cx);
+            let ok = weak.update(cx, |r, cx| {
+                r.prepare_window_close(w, cx) && !r.close_waits_for_startup(cx)
+            });
+            if ok.unwrap_or(false) {
+                w.remove_window();
+            }
+        });
+        close_wait::register_window(self.reader_window, init, poll_close_saves, retry, cx)
+    }
+}
+
+pub(super) fn poll_close_saves(t: Option<AnyWindowHandle>, first: bool, cx: &mut App) -> SaveWait {
+    let (open, mut out) = (cx.windows(), SaveWait::Idle);
+    for (e, owner) in cx.default_global::<Editors>().0.clone() {
+        if open.contains(&owner) && t.is_none_or(|w| owner == w) {
+            let s = e.update(cx, |r, cx| r.save_panes_for_close(first, cx));
+            out = out.combine(s.unwrap_or(SaveWait::Idle));
+        }
+    }
+    out
 }

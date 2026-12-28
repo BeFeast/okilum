@@ -61,11 +61,14 @@ fn close_choices(cx: &mut TestAppContext, mode: Option<bool>) {
     let state = temp.path().join("state");
     let (reader, mut visual, handle) = open(cx, &root, &state, mode);
     // GPUI's simulator invokes the production callback and returns its verdict;
-    // it does not remove the window on a true verdict.
-    assert!(
-        visual.simulate_close(),
-        "positive control: ordinary close allowed"
-    );
+    // it does not remove the window on a true verdict. When there are no unsaved
+    // edits (Read mode), close succeeds synchronously; dirty editors defer (#4436).
+    if mode.is_none() {
+        assert!(
+            visual.simulate_close(),
+            "positive control: ordinary close allowed"
+        );
+    }
     std::fs::remove_file(root.join("Start.md")).unwrap();
     // No watcher/clock wait: close itself must notice a just-deleted file.
     assert!(

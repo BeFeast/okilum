@@ -2,7 +2,7 @@
 //! One pane is visible; replacing its note and closing it (a fresh surface in
 //! its place) are the two ways a completion becomes stale.
 use ::core::prelude::v1::test;
-use gpui::{px, size, ListOffset, Modifiers, MouseButton};
+use gpui::{px, size, ListOffset, Modifiers, MouseButton, VisualContext};
 use okilum_shell::reader_editor_note_open_mode_fixture::{init, set_note_open_mode, NoteOpenMode};
 use okilum_shell::reader_pane_fixture::{
     dropped_for_closed_pane, install_and_record_ui_state, Destination, PaneExit, PaneId,
@@ -1602,5 +1602,529 @@ fn issue4436_moving_or_trashing_a_during_exit_cancels_navigation(cx: &mut gpui::
             std::fs::read_to_string(destination).unwrap(),
             "# A\n\nBody A.\n"
         );
+    }
+}
+
+fn settle_app(cx: &mut gpui::TestAppContext) {
+    for _ in 0..4 {
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn issue4436_quit_saves_typing_during_wait_before_quitting(cx: &mut gpui::TestAppContext) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static QUITS: AtomicUsize = AtomicUsize::new(0);
+    fn try_quit(cx: &mut gpui::App) {
+        if okilum_shell::reader_pane_fixture::request_quit(try_quit, cx) {
+            QUITS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    QUITS.store(0, Ordering::SeqCst);
+    let (reader, visual, _dir) = fixture(cx);
+    let a = note_path(&reader, visual, "A.md");
+    start_editing(&reader, visual, "first ");
+    visual.update(|_, cx| try_quit(cx));
+    assert_eq!(QUITS.load(Ordering::SeqCst), 0, "waiting for worker save");
+    reader.type_text(visual, "second ");
+    let latest = reader.editing_value(visual).expect("still editing A");
+    assert!(latest.contains("second "));
+    settle(visual);
+    assert_eq!(QUITS.load(Ordering::SeqCst), 1, "quit completes once saved");
+    assert_eq!(std::fs::read_to_string(a).unwrap(), latest);
+}
+
+#[gpui::test]
+fn issue4436_second_quit_during_wait_completes_once(cx: &mut gpui::TestAppContext) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static QUITS: AtomicUsize = AtomicUsize::new(0);
+    fn try_quit(cx: &mut gpui::App) {
+        if okilum_shell::reader_pane_fixture::request_quit(try_quit, cx) {
+            QUITS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    QUITS.store(0, Ordering::SeqCst);
+    let (reader, visual, _dir) = fixture(cx);
+    let a = note_path(&reader, visual, "A.md");
+    start_editing(&reader, visual, "once ");
+    visual.update(|_, cx| {
+        try_quit(cx);
+        try_quit(cx);
+    });
+    assert_eq!(QUITS.load(Ordering::SeqCst), 0);
+    settle(visual);
+    assert_eq!(QUITS.load(Ordering::SeqCst), 1);
+    assert_eq!(std::fs::read_to_string(a).unwrap(), "once # A\n\nBody A.\n");
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn issue4436_quit_failed_recovery_does_not_loop_and_keeps_editor(cx: &mut gpui::TestAppContext) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static QUITS: AtomicUsize = AtomicUsize::new(0);
+    fn try_quit(cx: &mut gpui::App) {
+        if okilum_shell::reader_pane_fixture::request_quit(try_quit, cx) {
+            QUITS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    QUITS.store(0, Ordering::SeqCst);
+    let (reader, visual, dir) = fixture(cx);
+    let a = note_path(&reader, visual, "A.md");
+    let drafts = dir.path().join("state/editor-drafts");
+    start_editing(&reader, visual, "draft ");
+    let backed_up = drafts.with_extension("saved");
+    std::fs::rename(&drafts, &backed_up).unwrap();
+    std::fs::write(&drafts, "unwritable recovery path").unwrap();
+    visual.update(|_, cx| try_quit(cx));
+    settle(visual);
+    assert_eq!(QUITS.load(Ordering::SeqCst), 0);
+    assert!(reader.editing_value(visual).unwrap().starts_with("draft "));
+    assert_eq!(std::fs::read_to_string(a).unwrap(), "# A\n\nBody A.\n");
+    assert!(reader
+        .shown_notice(visual)
+        .unwrap()
+        .contains("recovery copy couldn’t be saved"));
+    std::fs::remove_file(&drafts).unwrap();
+    std::fs::rename(&backed_up, &drafts).unwrap();
+}
+
+#[gpui::test]
+fn issue4436_quit_external_change_during_wait_refuses_without_loop(cx: &mut gpui::TestAppContext) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static QUITS: AtomicUsize = AtomicUsize::new(0);
+    fn try_quit(cx: &mut gpui::App) {
+        if okilum_shell::reader_pane_fixture::request_quit(try_quit, cx) {
+            QUITS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    QUITS.store(0, Ordering::SeqCst);
+    let (reader, visual, _dir) = fixture(cx);
+    let a = note_path(&reader, visual, "A.md");
+    start_editing(&reader, visual, "mine ");
+    visual.update(|_, cx| try_quit(cx));
+    std::fs::write(&a, "external\n").unwrap();
+    settle(visual);
+    assert_eq!(QUITS.load(Ordering::SeqCst), 0);
+    assert!(reader.editing_value(visual).unwrap().starts_with("mine "));
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "external\n");
+    assert!(reader
+        .shown_notice(visual)
+        .unwrap()
+        .contains("changed outside Okilum"));
+}
+
+#[gpui::test]
+fn issue4436_window_close_and_quit_save_inactive_pane(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    let a = two_panes(&reader, visual, "inactive ");
+    reader.focus_other_pane(visual);
+    assert_eq!(reader.current_rel(visual), "B.md");
+    let handle = visual.window_handle();
+    assert!(
+        !reader.prepare_window_close(visual),
+        "waits for inactive pane save"
+    );
+    settle(visual);
+    assert!(
+        !cx.windows().contains(&handle),
+        "window closed once inactive pane saved"
+    );
+    assert_eq!(
+        std::fs::read_to_string(a).unwrap(),
+        "inactive # A\n\nBody A.\n"
+    );
+}
+
+#[gpui::test]
+fn issue4436_quit_saves_unsaved_text_in_second_window(cx: &mut gpui::TestAppContext) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static QUITS: AtomicUsize = AtomicUsize::new(0);
+    fn try_quit(cx: &mut gpui::App) {
+        if okilum_shell::reader_pane_fixture::request_quit(try_quit, cx) {
+            QUITS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    QUITS.store(0, Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("notes");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("A.md"), "# A\n\nBody A.\n").unwrap();
+    std::fs::write(root.join("B.md"), "# B\n\nBody B.\n").unwrap();
+    let (_r1, v1) = PaneReader::open(
+        cx,
+        root.clone(),
+        Some("A.md".into()),
+        dir.path().join("state"),
+        dir.path().join("index"),
+        true,
+    );
+    let _w1 = v1.window_handle();
+    settle_app(cx);
+    let (r2, v2) = PaneReader::open(
+        cx,
+        root.clone(),
+        Some("B.md".into()),
+        dir.path().join("state"),
+        dir.path().join("index"),
+        false,
+    );
+    let w2 = v2.window_handle();
+    settle_app(cx);
+    {
+        let mut v2 = gpui::VisualTestContext::from_window(w2, cx);
+        start_editing(&r2, &mut v2, "win2 ");
+    }
+    cx.update(try_quit);
+    assert_eq!(QUITS.load(Ordering::SeqCst), 0);
+    settle_app(cx);
+    assert_eq!(QUITS.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read_to_string(root.join("B.md")).unwrap(),
+        "win2 # B\n\nBody B.\n"
+    );
+}
+
+#[gpui::test]
+fn issue4436_close_one_window_of_two_leaves_other_open(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("notes");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("A.md"), "# A\n\nBody A.\n").unwrap();
+    std::fs::write(root.join("B.md"), "# B\n\nBody B.\n").unwrap();
+    let (r1, v1) = PaneReader::open(
+        cx,
+        root.clone(),
+        Some("A.md".into()),
+        dir.path().join("state"),
+        dir.path().join("index"),
+        true,
+    );
+    let w1 = v1.window_handle();
+    settle_app(cx);
+    let (r2, v2) = PaneReader::open(
+        cx,
+        root.clone(),
+        Some("B.md".into()),
+        dir.path().join("state"),
+        dir.path().join("index"),
+        false,
+    );
+    let w2 = v2.window_handle();
+    settle_app(cx);
+    {
+        let mut v1 = gpui::VisualTestContext::from_window(w1, cx);
+        r1.toggle_source(&mut v1);
+    }
+    {
+        let mut v2 = gpui::VisualTestContext::from_window(w2, cx);
+        r2.toggle_source(&mut v2);
+    }
+    settle_app(cx);
+    {
+        let mut v1 = gpui::VisualTestContext::from_window(w1, cx);
+        r1.type_text(&mut v1, "win1 ");
+    }
+    {
+        let mut v2 = gpui::VisualTestContext::from_window(w2, cx);
+        r2.type_text(&mut v2, "win2 ");
+    }
+    {
+        let mut v1 = gpui::VisualTestContext::from_window(w1, cx);
+        assert!(!r1.prepare_window_close(&mut v1));
+    }
+    settle_app(cx);
+    assert!(!cx.windows().contains(&w1), "closed window 1");
+    assert!(cx.windows().contains(&w2), "window 2 remains open");
+    assert_eq!(
+        std::fs::read_to_string(root.join("A.md")).unwrap(),
+        "win1 # A\n\nBody A.\n"
+    );
+    let mut v2 = gpui::VisualTestContext::from_window(w2, cx);
+    assert!(r2.editing_value(&mut v2).unwrap().starts_with("win2 "));
+}
+
+#[gpui::test]
+fn issue4436_deleted_note_asks_instead_of_quitting(cx: &mut gpui::TestAppContext) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static QUITS: AtomicUsize = AtomicUsize::new(0);
+    fn try_quit(cx: &mut gpui::App) {
+        if okilum_shell::reader_pane_fixture::request_quit(try_quit, cx) {
+            QUITS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    QUITS.store(0, Ordering::SeqCst);
+    let (reader, visual, _dir) = fixture(cx);
+    let a = note_path(&reader, visual, "A.md");
+    start_editing(&reader, visual, "gone ");
+    std::fs::remove_file(&a).unwrap();
+    visual.update(|_, cx| try_quit(cx));
+    settle(visual);
+    assert_eq!(QUITS.load(Ordering::SeqCst), 0);
+    assert!(!a.exists(), "deleted note must not be resurrected");
+    assert!(reader.editing_value(visual).unwrap().starts_with("gone "));
+}
+
+#[gpui::test]
+fn issue4436_close_then_quit_and_quit_then_close_complete_once(cx: &mut gpui::TestAppContext) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static QUITS: AtomicUsize = AtomicUsize::new(0);
+    fn try_quit(cx: &mut gpui::App) {
+        if okilum_shell::reader_pane_fixture::request_quit(try_quit, cx) {
+            QUITS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    for close_first in [true, false] {
+        QUITS.store(0, Ordering::SeqCst);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("notes");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("A.md"), "# A\n\nBody A.\n").unwrap();
+        std::fs::write(root.join("B.md"), "# B\n\nBody B.\n").unwrap();
+        let (r1, v1) = PaneReader::open(
+            cx,
+            root.clone(),
+            Some("A.md".into()),
+            dir.path().join("state"),
+            dir.path().join("index"),
+            true,
+        );
+        let w1 = v1.window_handle();
+        settle_app(cx);
+        let (r2, v2) = PaneReader::open(
+            cx,
+            root.clone(),
+            Some("B.md".into()),
+            dir.path().join("state"),
+            dir.path().join("index"),
+            false,
+        );
+        let w2 = v2.window_handle();
+        settle_app(cx);
+        {
+            let mut v1 = gpui::VisualTestContext::from_window(w1, cx);
+            r1.toggle_source(&mut v1);
+        }
+        {
+            let mut v2 = gpui::VisualTestContext::from_window(w2, cx);
+            r2.toggle_source(&mut v2);
+        }
+        settle_app(cx);
+        {
+            let mut v1 = gpui::VisualTestContext::from_window(w1, cx);
+            r1.type_text(&mut v1, "w1 ");
+        }
+        {
+            let mut v2 = gpui::VisualTestContext::from_window(w2, cx);
+            r2.type_text(&mut v2, "w2 ");
+        }
+        if close_first {
+            let mut v1 = gpui::VisualTestContext::from_window(w1, cx);
+            assert!(!r1.prepare_window_close(&mut v1));
+            v1.update(|_, cx| try_quit(cx));
+        } else {
+            cx.update(try_quit);
+            let mut v1 = gpui::VisualTestContext::from_window(w1, cx);
+            assert!(!r1.prepare_window_close(&mut v1));
+        }
+        settle_app(cx);
+        assert_eq!(QUITS.load(Ordering::SeqCst), 1, "close_first={close_first}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("A.md")).unwrap(),
+            "w1 # A\n\nBody A.\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("B.md")).unwrap(),
+            "w2 # B\n\nBody B.\n"
+        );
+        for w in [w1, w2] {
+            if cx.windows().contains(&w) {
+                let _ = cx.update(|cx| w.update(cx, |_, window, _| window.remove_window()));
+            }
+        }
+    }
+}
+
+/// A Quit takes over from a note exit that waits for its save: the app quits
+/// once, and the note asked for before does not open meanwhile.
+#[gpui::test]
+fn issue4436_quit_takes_over_from_a_waiting_note_exit(cx: &mut gpui::TestAppContext) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static QUITS: AtomicUsize = AtomicUsize::new(0);
+    fn try_quit(cx: &mut gpui::App) {
+        if okilum_shell::reader_pane_fixture::request_quit(try_quit, cx) {
+            QUITS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    QUITS.store(0, Ordering::SeqCst);
+    let (reader, visual, _dir) = fixture(cx);
+    let a = note_path(&reader, visual, "A.md");
+    start_editing(&reader, visual, "leaving ");
+    reader.open_note(visual, "B.md");
+    visual.update(|_, cx| try_quit(cx));
+    reader.type_text(visual, "more ");
+    let latest = reader.editing_value(visual).expect("still editing A");
+    settle(visual);
+    assert_eq!(QUITS.load(Ordering::SeqCst), 1);
+    assert_eq!(reader.current_rel(visual), "A.md");
+    assert_eq!(std::fs::read_to_string(a).unwrap(), latest);
+}
+
+/// A move takes over a running automatic save and cannot start its own: the
+/// answer of the first one is ignored, and a later Quit must not wait for it
+/// for ever.
+#[gpui::test]
+fn issue4436_quit_after_a_save_that_could_not_start(cx: &mut gpui::TestAppContext) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static QUITS: AtomicUsize = AtomicUsize::new(0);
+    fn try_quit(cx: &mut gpui::App) {
+        if okilum_shell::reader_pane_fixture::request_quit(try_quit, cx) {
+            QUITS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    QUITS.store(0, Ordering::SeqCst);
+    let (reader, visual, _dir) = fixture(cx);
+    let a = two_panes(&reader, visual, "kept ");
+    // The pane that loses the focus starts its save; no task has run yet.
+    reader.focus_other_pane(visual);
+    okilum_shell::reader_editor_fixture::fail_next_autosave_copy();
+    reader.move_note(visual, "A.md", "Moved.md");
+    // The refused move tries once more to save the other pane.
+    okilum_shell::reader_editor_fixture::fail_next_autosave_copy();
+    settle(visual);
+    assert!(a.exists(), "control: the move was refused");
+    visual.update(|_, cx| try_quit(cx));
+    settle(visual);
+    assert_eq!(QUITS.load(Ordering::SeqCst), 1, "the app can be quit");
+    assert_eq!(std::fs::read_to_string(a).unwrap(), "kept # A\n\nBody A.\n");
+}
+
+/// A Quit replaces the close of a window, whichever was asked for first. When
+/// a conflict refuses it, no window closes later by itself: the text is saved
+/// and the window closes when the person asks again.
+#[gpui::test]
+fn issue4436_a_refused_quit_closes_no_window_later(cx: &mut gpui::TestAppContext) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static QUITS: AtomicUsize = AtomicUsize::new(0);
+    fn try_quit(cx: &mut gpui::App) {
+        if okilum_shell::reader_pane_fixture::request_quit(try_quit, cx) {
+            QUITS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    for close_first in [true, false] {
+        QUITS.store(0, Ordering::SeqCst);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("notes");
+        std::fs::create_dir(&root).unwrap();
+        let mut open = Vec::new();
+        for name in ["A", "B"] {
+            let file = root.join(format!("{name}.md"));
+            std::fs::write(file, format!("# {name}\n\nBody {name}.\n")).unwrap();
+        }
+        for name in ["A", "B"] {
+            let (reader, visual) = PaneReader::open(
+                cx,
+                root.clone(),
+                Some(format!("{name}.md")),
+                dir.path().join("state"),
+                dir.path().join("index"),
+                name == "A",
+            );
+            open.push((reader, visual.window_handle()));
+            settle_app(cx);
+        }
+        for (reader, window) in &open {
+            reader.toggle_source(&mut gpui::VisualTestContext::from_window(*window, cx));
+        }
+        settle_app(cx);
+        for (reader, window) in &open {
+            let mut visual = gpui::VisualTestContext::from_window(*window, cx);
+            reader.type_text(&mut visual, "mine ");
+        }
+        std::fs::write(root.join("B.md"), "external\n").unwrap();
+        let mut first = gpui::VisualTestContext::from_window(open[0].1, cx);
+        if !close_first {
+            first.update(|_, cx| try_quit(cx));
+        }
+        assert!(!open[0].0.prepare_window_close(&mut first), "waits");
+        if close_first {
+            first.update(|_, cx| try_quit(cx));
+        }
+        settle_app(cx);
+        let state = format!("close_first={close_first}");
+        assert_eq!(
+            QUITS.load(Ordering::SeqCst),
+            0,
+            "{state}: the conflict refuses"
+        );
+        assert!(cx.windows().contains(&open[0].1), "{state}: A stays");
+        assert!(cx.windows().contains(&open[1].1), "{state}: B stays");
+        let saved = std::fs::read_to_string(root.join("A.md")).unwrap();
+        assert_eq!(saved, "mine # A\n\nBody A.\n");
+        let mut second = gpui::VisualTestContext::from_window(open[1].1, cx);
+        let notice = open[1].0.shown_notice(&mut second).unwrap();
+        assert!(
+            notice.contains("changed outside Okilum"),
+            "{state}: {notice}"
+        );
+        let mut first = gpui::VisualTestContext::from_window(open[0].1, cx);
+        assert!(open[0].0.prepare_window_close(&mut first), "{state}: again");
+        first.update(|window, _| window.remove_window());
+        let mut second = gpui::VisualTestContext::from_window(open[1].1, cx);
+        let text = open[1].0.editing_value(&mut second).unwrap();
+        assert!(text.starts_with("mine "), "{state}");
+        second.update(|window, _| window.remove_window());
+        settle_app(cx);
+    }
+}
+
+/// A Quit that first asks about a deleted note in one window also replaces the
+/// close of another window: that one does not go while the dialog is open.
+#[gpui::test]
+fn issue4436_a_quit_that_asks_first_closes_no_other_window(cx: &mut gpui::TestAppContext) {
+    fn never(_: &mut gpui::App) {}
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("notes");
+    std::fs::create_dir(&root).unwrap();
+    for name in ["A", "B"] {
+        let file = root.join(format!("{name}.md"));
+        std::fs::write(file, format!("# {name}\n\nBody {name}.\n")).unwrap();
+    }
+    let mut open = Vec::new();
+    for name in ["A", "B"] {
+        let (reader, visual) = PaneReader::open(
+            cx,
+            root.clone(),
+            Some(format!("{name}.md")),
+            dir.path().join("state"),
+            dir.path().join("index"),
+            name == "A",
+        );
+        open.push((reader, visual.window_handle()));
+        settle_app(cx);
+    }
+    for (reader, window) in &open {
+        reader.toggle_source(&mut gpui::VisualTestContext::from_window(*window, cx));
+    }
+    settle_app(cx);
+    for (reader, window) in &open {
+        let mut visual = gpui::VisualTestContext::from_window(*window, cx);
+        reader.type_text(&mut visual, "mine ");
+    }
+    std::fs::remove_file(root.join("B.md")).unwrap();
+    let mut first = gpui::VisualTestContext::from_window(open[0].1, cx);
+    assert!(!open[0].0.prepare_window_close(&mut first), "A waits");
+    let quits = cx.update(|cx| okilum_shell::reader_pane_fixture::request_quit(never, cx));
+    assert!(!quits, "B asks about its deleted note");
+    settle_app(cx);
+    assert!(cx.windows().contains(&open[0].1), "A stays");
+    assert!(cx.windows().contains(&open[1].1), "B stays");
+    let saved = std::fs::read_to_string(root.join("A.md")).unwrap();
+    assert_eq!(saved, "mine # A\n\nBody A.\n");
+    assert!(!root.join("B.md").exists());
+    for (_, window) in &open {
+        cx.update(|cx| window.update(cx, |_, window, _| window.remove_window()))
+            .unwrap();
     }
 }

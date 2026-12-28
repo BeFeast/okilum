@@ -1634,14 +1634,15 @@ fn issue4346_a_late_close_keeps_what_was_typed(cx: &mut TestAppContext) {
     let text = || std::fs::read_to_string(&note).unwrap();
     assert!(!text().contains("typedlate"), "control: not saved yet");
     drop(checked);
-    cx.run_until_parked();
-    let open = cx.windows().contains(&window);
-    if open {
-        assert!(Issue4346::close(window, cx), "an ordinary close");
-    }
+    // Long enough for a close that only waits for the save (#4436) to end.
     issue4240_settle(cx);
-    assert!(text().contains("typedlate"), "the text is lost");
+    let open = cx.windows().contains(&window);
     assert!(open, "the window stays with fresh edits");
+    if !Issue4346::close(window, cx) {
+        issue4240_settle(cx);
+    }
+    assert!(!cx.windows().contains(&window), "an ordinary close");
+    assert!(text().contains("typedlate"), "the text is lost");
 }
 
 /// The user closes the failed window and presses Retry before the folder check

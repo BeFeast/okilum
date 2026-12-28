@@ -222,7 +222,15 @@ impl Workspace {
     ) -> Self {
         window.on_window_should_close(cx, |window, cx| {
             hooks::window_close_requested(window, cx, "native platform request");
-            hooks::save_window(window.window_handle(), cx)
+            hooks::save_window(
+                window.window_handle(),
+                |window, cx| {
+                    if hooks::save_window(window.window_handle(), |_, _| {}, cx) {
+                        window.remove_window();
+                    }
+                },
+                cx,
+            )
         });
         let error = loaded.as_ref().err().cloned();
         let profile = loaded.ok().flatten();
@@ -1338,7 +1346,15 @@ impl Render for Workspace {
                 Some(brain) => brain
                     .update(cx, |brain, cx| brain.request_window_close(window, cx))
                     .unwrap_or(true),
-                None => hooks::save_window(window.window_handle(), cx),
+                None => hooks::save_window(
+                    window.window_handle(),
+                    |window, cx| {
+                        if hooks::save_window(window.window_handle(), |_, _| {}, cx) {
+                            window.remove_window();
+                        }
+                    },
+                    cx,
+                ),
             };
             if close {
                 window.remove_window();
