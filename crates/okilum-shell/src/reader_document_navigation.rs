@@ -77,6 +77,8 @@ impl Reader {
             return;
         }
         self.clear_hover(cx);
+        // A log or audio view takes its own focus along; the note gets it.
+        self.refocus_if_lost |= self.pane.file_preview.is_some();
         self.pane.file_preview = None;
         if explicit_selection {
             self.prepare_selected_document(rel, location, window, cx);
