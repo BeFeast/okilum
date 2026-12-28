@@ -22,10 +22,7 @@ impl Reader {
         ) {
             return false;
         }
-        if !self.wait_for_reader_close(window, cx) {
-            return false;
-        }
-        self.finish_window_close(cx)
+        self.wait_for_reader_close(cx) && self.finish_window_close(cx)
     }
 
     /// The first pane of this window whose deleted note would be left

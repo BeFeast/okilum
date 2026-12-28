@@ -285,9 +285,8 @@ impl Reader {
                     };
                     let notice = match editing.explicit_save {
                         _ if editing.exit.is_some() => SLOW_SAVE_NOTICE,
-                        ExplicitSave::Writing | ExplicitSave::Next | ExplicitSave::Close => {
-                            SLOW_SAVE_NOTICE
-                        }
+                        ExplicitSave::Writing | ExplicitSave::Next => SLOW_SAVE_NOTICE,
+                        ExplicitSave::Close => SLOW_SAVE_NOTICE,
                         ExplicitSave::Composing if pause == COMPOSITION_PAUSE => COMPOSITION_NOTICE,
                         _ => return,
                     };

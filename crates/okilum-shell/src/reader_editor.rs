@@ -2658,6 +2658,7 @@ impl Reader {
             Ok(copy) => copy,
             Err(error) => {
                 editing.explicit_save = Default::default();
+                editing.autosaving = None; // The answer of a save taken over is ignored.
                 editing.save_failed = true;
                 self.link_notice = Some(AUTOSAVE_START_NOTICE.into());
                 diagnostic_error!("Autosave could not start: {error:#}");

@@ -151,13 +151,13 @@ impl Reader {
         .detach();
     }
 
-    pub(crate) fn wait_for_reader_close(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
-        let h = w.window_handle();
-        if let Some(now) = close_wait::window_preflight(h, cx) {
+    pub(crate) fn wait_for_reader_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(now) = close_wait::window_preflight(self.reader_window, cx) {
             return now;
         }
         let (init, weak) = (self.save_panes_for_close(true, cx), cx.weak_entity());
         let retry = Box::new(move |w: &mut Window, cx: &mut App| {
+            window_state::record_window(w, cx);
             let ok = weak.update(cx, |r, cx| {
                 r.prepare_window_close(w, cx) && !r.close_waits_for_startup(cx)
             });
@@ -165,7 +165,7 @@ impl Reader {
                 w.remove_window();
             }
         });
-        close_wait::register_window(h, init, poll_close_saves, retry, cx)
+        close_wait::register_window(self.reader_window, init, poll_close_saves, retry, cx)
     }
 }
 

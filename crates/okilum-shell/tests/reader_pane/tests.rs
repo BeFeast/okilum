@@ -1942,3 +1942,126 @@ fn issue4436_close_then_quit_and_quit_then_close_complete_once(cx: &mut gpui::Te
         }
     }
 }
+
+/// A Quit takes over from a note exit that waits for its save: the app quits
+/// once, and the note asked for before does not open meanwhile.
+#[gpui::test]
+fn issue4436_quit_takes_over_from_a_waiting_note_exit(cx: &mut gpui::TestAppContext) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static QUITS: AtomicUsize = AtomicUsize::new(0);
+    fn try_quit(cx: &mut gpui::App) {
+        if okilum_shell::reader_pane_fixture::request_quit(try_quit, cx) {
+            QUITS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    QUITS.store(0, Ordering::SeqCst);
+    let (reader, visual, _dir) = fixture(cx);
+    let a = note_path(&reader, visual, "A.md");
+    start_editing(&reader, visual, "leaving ");
+    reader.open_note(visual, "B.md");
+    visual.update(|_, cx| try_quit(cx));
+    reader.type_text(visual, "more ");
+    let latest = reader.editing_value(visual).expect("still editing A");
+    settle(visual);
+    assert_eq!(QUITS.load(Ordering::SeqCst), 1);
+    assert_eq!(reader.current_rel(visual), "A.md");
+    assert_eq!(std::fs::read_to_string(a).unwrap(), latest);
+}
+
+/// A move takes over a running automatic save and cannot start its own: the
+/// answer of the first one is ignored, and a later Quit must not wait for it
+/// for ever.
+#[gpui::test]
+fn issue4436_quit_after_a_save_that_could_not_start(cx: &mut gpui::TestAppContext) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static QUITS: AtomicUsize = AtomicUsize::new(0);
+    fn try_quit(cx: &mut gpui::App) {
+        if okilum_shell::reader_pane_fixture::request_quit(try_quit, cx) {
+            QUITS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    QUITS.store(0, Ordering::SeqCst);
+    let (reader, visual, _dir) = fixture(cx);
+    let a = two_panes(&reader, visual, "kept ");
+    // The pane that loses the focus starts its save; no task has run yet.
+    reader.focus_other_pane(visual);
+    okilum_shell::reader_editor_fixture::fail_next_autosave_copy();
+    reader.move_note(visual, "A.md", "Moved.md");
+    // The refused move tries once more to save the other pane.
+    okilum_shell::reader_editor_fixture::fail_next_autosave_copy();
+    settle(visual);
+    assert!(a.exists(), "control: the move was refused");
+    visual.update(|_, cx| try_quit(cx));
+    settle(visual);
+    assert_eq!(QUITS.load(Ordering::SeqCst), 1, "the app can be quit");
+    assert_eq!(std::fs::read_to_string(a).unwrap(), "kept # A\n\nBody A.\n");
+}
+
+/// Quit is refused by a conflict in one window: the other window, which the
+/// person had closed, still closes, whichever was asked for first.
+#[gpui::test]
+fn issue4436_a_refused_quit_keeps_the_close_of_another_window(cx: &mut gpui::TestAppContext) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static QUITS: AtomicUsize = AtomicUsize::new(0);
+    fn try_quit(cx: &mut gpui::App) {
+        if okilum_shell::reader_pane_fixture::request_quit(try_quit, cx) {
+            QUITS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    for close_first in [true, false] {
+        QUITS.store(0, Ordering::SeqCst);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("notes");
+        std::fs::create_dir(&root).unwrap();
+        let mut open = Vec::new();
+        for name in ["A", "B"] {
+            let file = root.join(format!("{name}.md"));
+            std::fs::write(file, format!("# {name}\n\nBody {name}.\n")).unwrap();
+        }
+        for name in ["A", "B"] {
+            let (reader, visual) = PaneReader::open(
+                cx,
+                root.clone(),
+                Some(format!("{name}.md")),
+                dir.path().join("state"),
+                dir.path().join("index"),
+                name == "A",
+            );
+            open.push((reader, visual.window_handle()));
+            settle_app(cx);
+        }
+        for (reader, window) in &open {
+            reader.toggle_source(&mut gpui::VisualTestContext::from_window(*window, cx));
+        }
+        settle_app(cx);
+        for (reader, window) in &open {
+            let mut visual = gpui::VisualTestContext::from_window(*window, cx);
+            reader.type_text(&mut visual, "mine ");
+        }
+        std::fs::write(root.join("B.md"), "external\n").unwrap();
+        let mut first = gpui::VisualTestContext::from_window(open[0].1, cx);
+        if !close_first {
+            first.update(|_, cx| try_quit(cx));
+        }
+        assert!(!open[0].0.prepare_window_close(&mut first), "waits");
+        if close_first {
+            first.update(|_, cx| try_quit(cx));
+        }
+        settle_app(cx);
+        let state = format!("close_first={close_first}");
+        assert_eq!(
+            QUITS.load(Ordering::SeqCst),
+            0,
+            "{state}: the conflict refuses"
+        );
+        assert!(!cx.windows().contains(&open[0].1), "{state}: A closes");
+        assert!(cx.windows().contains(&open[1].1), "{state}: B stays");
+        let saved = std::fs::read_to_string(root.join("A.md")).unwrap();
+        assert_eq!(saved, "mine # A\n\nBody A.\n");
+        let mut second = gpui::VisualTestContext::from_window(open[1].1, cx);
+        let text = open[1].0.editing_value(&mut second).unwrap();
+        assert!(text.starts_with("mine "), "{state}");
+        second.update(|window, _| window.remove_window());
+        settle_app(cx);
+    }
+}

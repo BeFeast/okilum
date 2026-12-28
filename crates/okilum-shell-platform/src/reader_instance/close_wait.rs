@@ -96,7 +96,7 @@ pub fn request_quit(poll: PollFn, retry: fn(&mut App), cx: &mut App) -> bool {
         started: Instant::now(),
         extra_saves: 0,
     });
-    state.windows.clear();
+    // Closes already asked for stay: they go on if this Quit is refused.
     ensure_polling(cx);
     false
 }
@@ -108,7 +108,7 @@ pub fn window_preflight(window: AnyWindowHandle, cx: &mut App) -> Option<bool> {
     if state.finishing_window == Some(window) {
         return Some(true);
     }
-    if state.quit.is_some() || state.windows.iter().any(|w| w.window == window) {
+    if state.windows.iter().any(|w| w.window == window) {
         return Some(false);
     }
     None
@@ -156,10 +156,7 @@ pub fn request_window(
 /// Wakes a waiting Quit or window close immediately when a worker save or
 /// recovery persist completes, avoiding an extra poll interval.
 pub fn notify_save_done(cx: &mut App) {
-    let waiting = cx
-        .try_global::<State>()
-        .is_some_and(|s| s.quit.is_some() || !s.windows.is_empty());
-    if waiting {
+    if waiting(cx) {
         cx.defer(|cx| {
             let _ = step(cx);
         });
@@ -174,7 +171,12 @@ fn ensure_polling(cx: &mut App) {
     state.polling = true;
     cx.spawn(async move |cx| loop {
         cx.background_executor().timer(POLL_INTERVAL).await;
-        let keep_going = cx.update(step);
+        // Only this loop ends itself, so there is never a second one.
+        let keep_going = cx.update(|cx| {
+            let keep = step(cx);
+            cx.global_mut::<State>().polling = keep;
+            keep
+        });
         if !keep_going {
             break;
         }
@@ -193,7 +195,6 @@ fn step(cx: &mut App) -> bool {
         (state.poll, state.quit.is_some())
     };
     let Some(poll) = poll else {
-        cx.global_mut::<State>().polling = false;
         return false;
     };
     if has_quit {
@@ -212,32 +213,18 @@ fn step_quit(poll: PollFn, cx: &mut App) -> bool {
                 .as_mut()
                 .is_none_or(|quit| should_cancel(&mut quit.extra_saves, quit.started));
             if cancel {
-                let state = cx.global_mut::<State>();
-                state.quit = None;
-                state.polling = false;
-                false
-            } else {
-                true
+                cx.global_mut::<State>().quit = None;
             }
+            waiting(cx)
         }
         SaveWait::Idle => {
-            let retry = {
-                let state = cx.global_mut::<State>();
-                state.polling = false;
-                state.quit.take().map(|quit| quit.retry)
-            };
-            if let Some(retry) = retry {
+            let quit = cx.global_mut::<State>().quit.take();
+            if let Some(retry) = quit.map(|quit| quit.retry) {
                 cx.global_mut::<State>().finishing_quit = true;
                 retry(cx);
                 cx.global_mut::<State>().finishing_quit = false;
             }
-            let state = cx.global_mut::<State>();
-            if state.quit.is_some() || !state.windows.is_empty() {
-                state.polling = true;
-                true
-            } else {
-                false
-            }
+            waiting(cx)
         }
     }
 }
@@ -263,19 +250,18 @@ fn step_windows(poll: PollFn, cx: &mut App) -> bool {
     }
     cx.global_mut::<State>().windows.extend(remaining);
     for entry in ready {
-        if cx.global::<State>().quit.is_some() {
-            break;
-        }
         cx.global_mut::<State>().finishing_window = Some(entry.window);
         let _ = entry
             .window
             .update(cx, |_, window, cx| (entry.finish)(window, cx));
         cx.global_mut::<State>().finishing_window = None;
     }
-    let state = cx.global_mut::<State>();
-    let keep = state.quit.is_some() || !state.windows.is_empty();
-    state.polling = keep;
-    keep
+    waiting(cx)
+}
+
+fn waiting(cx: &App) -> bool {
+    cx.try_global::<State>()
+        .is_some_and(|state| state.quit.is_some() || !state.windows.is_empty())
 }
 
 #[cfg(test)]

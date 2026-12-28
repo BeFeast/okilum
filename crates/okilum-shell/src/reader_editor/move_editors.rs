@@ -173,7 +173,10 @@ impl Reader {
         let Some(e) = self.pane.editing.as_ref() else {
             return SaveWait::Idle;
         };
-        if e.autosaving.is_some() && (closing || e.save_asked() || e.exit.is_some()) {
+        // A move waits for a Save or an exit. A close waits for any save but takes
+        // over from an exit, which saves by itself: typing would not count.
+        let theirs = !closing && e.save_asked();
+        if e.autosaving.is_some() && (theirs || closing != e.exit.is_some()) {
             if closing && first && !e.save_asked() {
                 self.pane.editing.as_mut().unwrap().explicit_save = ExplicitSave::Close;
             }
@@ -196,7 +199,7 @@ impl Reader {
         if !e.is_dirty(cx) {
             return SaveWait::Idle;
         }
-        if !e.store.has_pending_revision() {
+        if !e.store.has_pending_revision() && (closing || !first) {
             return SaveWait::Running; // Saved; its recovery copy is still being written.
         }
         // Takes over from an automatic save that still runs: the core lets this
@@ -206,6 +209,7 @@ impl Reader {
             use ExplicitSave::{Close, Move};
             e.explicit_save = if closing { Close } else { Move };
         }
+        e.exit = None;
         let input = e.input.entity_id();
         self.start_save(input, cx);
         let e = self.pane.editing.as_ref();
