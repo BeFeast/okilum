@@ -2,7 +2,7 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR. A split PR that moves tests out of the shell adds their modules to the Reader harness crates/okilum-shell/tests/reader.rs, keeping the module paths, and adds no new [[test]] target: every okilum-shell test binary links the whole shell (~1.2 GB with debug info), and ~115 separate targets filled the CI runner disk (#4016). Only a suite that needs its own global allocator or other process-wide setup gets its own binary (tests/reader_incremental.rs).",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 108084,
+      "max_lines": 108089,
       "measured": {
         "lines": 106866,
         "commit": "Shell split: move mounted menu, vault, image, batch and IME tests out and the termination signals to okilum-shell-platform (Refs #3241)",
@@ -12,11 +12,11 @@
       },
       "raised": [
         {
-          "to": 108084,
+          "to": 108089,
           "from": 108028,
           "issue": "#4495",
           "date": "2026-12-28",
-          "reason": "Remove Open / Drafts rows when leaving a retained copy with Don't Save (only if disk and recovery drafts hold nothing), when Trash succeeds without an Undo receipt, and on Windows creation undo, plus the mounted CreateReader listed_notes helper. The typed TrashedWithoutUndo error lives in okilum-core and okilum-shell-platform. The branch adds 56 lines to okilum-shell and retains the prior two lines of headroom."
+          "reason": "Remove Open / Drafts rows when leaving a retained copy with Don't Save (only if disk and recovery drafts hold nothing), when Trash succeeds without an Undo receipt, and on Windows creation undo (authorizing empty-vault close like Unix Trash), plus the mounted CreateReader listed_notes helper. The typed TrashedWithoutUndo error lives in okilum-core and okilum-shell-platform. The branch adds 61 lines to okilum-shell and retains the prior two lines of headroom."
         },
         {
           "to": 108028,

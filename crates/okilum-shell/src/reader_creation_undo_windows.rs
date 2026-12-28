@@ -64,7 +64,12 @@ impl Reader {
                             }
                             this.queue_vault_mutation(changes, cx);
                             if own && this.selected_file() == item.relative {
-                                this.show_empty_vault(window, cx);
+                                this.pane.deleted_note = None;
+                                this.continue_deleted_navigation(
+                                    Box::new(|this, window, cx| this.show_empty_vault(window, cx)),
+                                    window,
+                                    cx,
+                                );
                             }
                         }
                         if item.source.is_some() {
