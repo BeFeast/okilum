@@ -3,6 +3,13 @@ use crate::reader_panes::PaneId;
 
 pub(super) type ExitAction = Box<dyn FnOnce(&mut Reader, &mut Window, &mut Context<Reader>)>;
 
+impl Editing {
+    /// A requested exit waits for this editor's save.
+    pub(crate) fn leaving(&self) -> bool {
+        self.exit.is_some()
+    }
+}
+
 impl Reader {
     pub(crate) fn request_pane_exit(
         &mut self,
