@@ -666,11 +666,16 @@ fn restored_split(cx: &mut gpui::TestAppContext, keep_second: bool) -> tempfile:
         });
         settle(visual);
         trace.push(format!(
-            "f{frame}: stage={} pending_landing={} document_ready={} active={}",
+            "f{frame}: stage={} pending_landing={} document_ready={} has_split={} active={} other={}",
             reader.split_restore_stage(visual).unwrap_or("done"),
             reader.pending_landing(visual),
             reader.document_ready(visual),
+            reader.has_split(visual),
             reader.current_rel(visual),
+            reader
+                .has_split(visual)
+                .then(|| reader.other_rel(visual))
+                .unwrap_or_default(),
         ));
     }
     assert_eq!(

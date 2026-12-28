@@ -162,6 +162,11 @@ impl Reader {
             }
             SplitRestore::Opening { saved, pane, first } => {
                 if !self.restoring_split_pane(pane, first) {
+                    if self.split.is_some() && self.selected_file() != saved.note {
+                        self.ui_state.split_restore =
+                            Some(SplitRestore::Opening { saved, pane, first });
+                        return;
+                    }
                     self.refocus_saved_active_pane(&saved, first, window, cx);
                     cx.notify();
                     return;
@@ -182,6 +187,11 @@ impl Reader {
             }
             SplitRestore::Landing { saved, pane, first } => {
                 if !self.restoring_split_pane(pane, first) {
+                    if self.split.is_some() && self.selected_file() != saved.note {
+                        self.ui_state.split_restore =
+                            Some(SplitRestore::Landing { saved, pane, first });
+                        return;
+                    }
                     self.refocus_saved_active_pane(&saved, first, window, cx);
                     cx.notify();
                     return;
