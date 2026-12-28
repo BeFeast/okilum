@@ -76,6 +76,14 @@ struct State {
 }
 impl Global for State {}
 
+/// First step of a Quit, before it asks anything: it replaces the closes that
+/// wait. If it is refused or cancelled, no window may close later by itself,
+/// under a dialog or while Brain asks its windows; the person closes the
+/// window again. While a Quit waits, [`window_preflight`] takes no new close.
+pub fn replace_window_closes(cx: &mut App) {
+    cx.default_global::<State>().windows.clear();
+}
+
 /// Returns `true` when the caller should run its synchronous Quit check now.
 /// Returns `false` when worker saves are running (or a Quit is already waiting).
 pub fn request_quit(poll: PollFn, retry: fn(&mut App), cx: &mut App) -> bool {
@@ -86,10 +94,6 @@ pub fn request_quit(poll: PollFn, retry: fn(&mut App), cx: &mut App) -> bool {
     if state.quit.is_some() {
         return false;
     }
-    // A Quit replaces the closes asked for, before it and during it. If it is
-    // refused or cancelled, no window may close later by itself, under a dialog
-    // or while Brain asks its windows; the person closes the window again.
-    state.windows.clear();
     if poll(None, true, cx) == SaveWait::Idle {
         return true;
     }

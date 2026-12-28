@@ -261,12 +261,10 @@ impl Global for Editors {}
 /// Ask one deleted-note window at a time before the app-owned Quit path saves
 /// editors. A toast about a canonical conflict cannot substitute for a choice.
 pub(crate) fn confirm_deleted_for_quit(retry: fn(&mut App), cx: &mut App) -> bool {
+    close_wait::replace_window_closes(cx);
     let editors = cx.default_global::<Editors>().0.clone();
     let windows = cx.windows();
-    for (editor, owner) in editors {
-        if !windows.contains(&owner) {
-            continue;
-        }
+    for (editor, owner) in editors.into_iter().filter(|(_, w)| windows.contains(w)) {
         let asking = owner
             .update(cx, |_, window, cx| {
                 editor.update(cx, |reader, cx| {

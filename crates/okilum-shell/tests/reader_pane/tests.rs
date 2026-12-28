@@ -2075,3 +2075,53 @@ fn issue4436_a_refused_quit_closes_no_window_later(cx: &mut gpui::TestAppContext
         settle_app(cx);
     }
 }
+
+/// A Quit that first asks about a deleted note in one window also replaces the
+/// close of another window: that one does not go while the dialog is open.
+#[gpui::test]
+fn issue4436_a_quit_that_asks_first_closes_no_other_window(cx: &mut gpui::TestAppContext) {
+    fn never(_: &mut gpui::App) {}
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("notes");
+    std::fs::create_dir(&root).unwrap();
+    for name in ["A", "B"] {
+        let file = root.join(format!("{name}.md"));
+        std::fs::write(file, format!("# {name}\n\nBody {name}.\n")).unwrap();
+    }
+    let mut open = Vec::new();
+    for name in ["A", "B"] {
+        let (reader, visual) = PaneReader::open(
+            cx,
+            root.clone(),
+            Some(format!("{name}.md")),
+            dir.path().join("state"),
+            dir.path().join("index"),
+            name == "A",
+        );
+        open.push((reader, visual.window_handle()));
+        settle_app(cx);
+    }
+    for (reader, window) in &open {
+        reader.toggle_source(&mut gpui::VisualTestContext::from_window(*window, cx));
+    }
+    settle_app(cx);
+    for (reader, window) in &open {
+        let mut visual = gpui::VisualTestContext::from_window(*window, cx);
+        reader.type_text(&mut visual, "mine ");
+    }
+    std::fs::remove_file(root.join("B.md")).unwrap();
+    let mut first = gpui::VisualTestContext::from_window(open[0].1, cx);
+    assert!(!open[0].0.prepare_window_close(&mut first), "A waits");
+    let quits = cx.update(|cx| okilum_shell::reader_pane_fixture::request_quit(never, cx));
+    assert!(!quits, "B asks about its deleted note");
+    settle_app(cx);
+    assert!(cx.windows().contains(&open[0].1), "A stays");
+    assert!(cx.windows().contains(&open[1].1), "B stays");
+    let saved = std::fs::read_to_string(root.join("A.md")).unwrap();
+    assert_eq!(saved, "mine # A\n\nBody A.\n");
+    assert!(!root.join("B.md").exists());
+    for (_, window) in &open {
+        cx.update(|cx| window.update(cx, |_, window, _| window.remove_window()))
+            .unwrap();
+    }
+}
