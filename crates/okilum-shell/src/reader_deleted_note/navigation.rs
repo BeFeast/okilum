@@ -22,6 +22,9 @@ impl Reader {
         ) {
             return false;
         }
+        if !self.wait_for_reader_close(window, cx) {
+            return false;
+        }
         self.finish_window_close(cx)
     }
 

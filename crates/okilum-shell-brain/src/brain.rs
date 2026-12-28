@@ -637,7 +637,19 @@ impl BrainView {
     /// The workspace window's close, from the platform or the title bar's
     /// own close button (#2805): save open editors, then ask about this one.
     pub fn request_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !crate::hooks::save_window(window.window_handle(), cx) {
+        let weak = cx.weak_entity();
+        if !crate::hooks::save_window(
+            window.window_handle(),
+            move |window, cx| {
+                let close = weak
+                    .update(cx, |this, cx| this.request_window_close(window, cx))
+                    .unwrap_or(true);
+                if close {
+                    window.remove_window();
+                }
+            },
+            cx,
+        ) {
             return false;
         }
         self.editor_request_close(window, cx)

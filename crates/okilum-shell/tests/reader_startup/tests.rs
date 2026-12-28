@@ -1637,9 +1637,10 @@ fn issue4346_a_late_close_keeps_what_was_typed(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let open = cx.windows().contains(&window);
     if open {
-        assert!(Issue4346::close(window, cx), "an ordinary close");
+        assert!(!Issue4346::close(window, cx), "close waits for worker save");
     }
     issue4240_settle(cx);
+    assert!(!cx.windows().contains(&window), "closed once saved");
     assert!(text().contains("typedlate"), "the text is lost");
     assert!(open, "the window stays with fresh edits");
 }

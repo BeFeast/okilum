@@ -1,0 +1,51 @@
+# #4436: edit a note, press Ctrl+Q before autosave on a slow disk, then reopen
+# the Notes panel while the save runs. The app exits once the text is on disk.
+appearance: light
+preferences:
+  note_open_mode: read
+slow_fsync_ms: 150
+note: |-
+  # Harbor notes
+
+  Kilo lima mike
+region: [100, 40, 1100, 722]
+ready_text: Kilo lima mike
+steps:
+  - id: notes-visible
+    pixels: &notes
+      region: [25, 360, 90, 90]
+      expression: 'abs(r-241/255)<0.003 && abs(g-242/255)<0.003 && abs(b-243/255)<0.003'
+      min: 8000
+      max: 8100
+  - id: hide-notes
+    keys: [bar]
+    mods: [ctrl, shift]
+    wait: 0.7
+  - id: edit
+    keys: [e]
+    mods: [ctrl, shift]
+  - id: end
+    keys: [End]
+    mods: [ctrl]
+  - id: type
+    type: ' november'
+    wait: 0.05
+  - id: quit
+    keys: [q]
+    mods: [ctrl]
+    app_exits: true
+    defer_baseline_check: true
+    max_ms: 10000
+    probe:
+      after_ms: 150
+      keys: [bar]
+      mods: [ctrl, shift]
+      pixels: *notes
+      max_ms: 750
+  - id: check-original
+    vault_text_within: 10
+    vault_text:
+      scenario.md: |-
+        # Harbor notes
+
+        Kilo lima mike november

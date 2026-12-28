@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+#[path = "reader_instance/close_wait.rs"]
+pub mod close_wait;
 #[path = "reader_instance/quit.rs"]
 mod quit;
 pub use quit::{parse_reopen, quit, quit_cancelled, session_ended, stay_closed, Queue};

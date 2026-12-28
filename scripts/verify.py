@@ -1749,6 +1749,10 @@ def apply_step_before_input(step, ctx):
 def act(rig, spec):
     """Deliver a step's keys/click without settling sleeps; returns the time just
     before the final input event is sent."""
+    if spec.get('close_window'):
+        started = time.monotonic()
+        command('swaymsg', 'kill', env=rig.env, capture_output=True, timeout=10)
+        return started
     if 'click' in spec:
         wlr = lambda *a: subprocess.run(['wlrctl', 'pointer', *map(str, a)], env=rig.env, check=True)
         wlr('move', -10000, -10000)
@@ -1830,14 +1834,19 @@ def wait_first_frame(root, proc, previous_launches=()):
     raise AssertionError('No first-frame diagnostic within 45s')
 
 
-def timed_step(rig, step, scenario, output, scratch, check, *, first_frame=None):
+def timed_step(rig, step, scenario, output, scratch, check, *, first_frame=None, proc=None, root=None):
     """Measure input or observed first frame -> condition. Frames are grabbed back to back with their
     timestamps and read (OCR) only afterwards, so reading costs no latency.
     Reported `ms` is when the grab that first showed the condition finished: an
     upper bound (`ms_lower` is when that grab started). The condition must be
     false in a frame taken before the action, or an unfired action would pass."""
     name, region = step['id'], scenario['region']
-    require('text' in step or 'pixels' in step, f'Timed step {name} needs a text or pixels condition')
+    app_exits = bool(step.get('app_exits'))
+    if app_exits:
+        require(proc is not None and proc.poll() is None,
+                f'Timed step {name} expects a running app before exit')
+    else:
+        require('text' in step or 'pixels' in step, f'Timed step {name} needs a text or pixels condition')
     probe = step.get('probe')
     cache = {}
 
@@ -1848,7 +1857,8 @@ def timed_step(rig, step, scenario, output, scratch, check, *, first_frame=None)
         return cache[key]
 
     def check_baseline(baseline):
-        require(not holds(baseline, step)[0], {'id': name, 'error': 'condition already true before the action'})
+        if not app_exits:
+            require(not holds(baseline, step)[0], {'id': name, 'error': 'condition already true before the action'})
         if probe:
             require(not holds(baseline, probe)[0], {'id': name, 'error': 'probe condition already true before the action'})
 
@@ -1868,11 +1878,19 @@ def timed_step(rig, step, scenario, output, scratch, check, *, first_frame=None)
     window = max(step['max_ms'] * 1.5, step['max_ms'] + 500) / 1000
     if probe:
         window = max(window, probe.get('after_ms', 0) / 1000 + max(probe['max_ms'] * 1.5, probe['max_ms'] + 500) / 1000)
-    frames, t1 = [], None
+    frames, t1, exit_time, exit_code = [], None, None, None
     while time.monotonic() - t0 < window:
+        if app_exits and proc.poll() is not None:
+            exit_time = time.monotonic()
+            exit_code = proc.returncode
+            break
         if probe and t1 is None and (time.monotonic() - t0) * 1000 >= probe.get('after_ms', 0):
             t1 = act(rig, probe)
         frames.append(grab(rig, scratch / f'{name}-{len(frames):03d}.ppm'))
+        if app_exits and proc.poll() is not None:
+            exit_time = time.monotonic()
+            exit_code = proc.returncode
+            break
     if deferred:
         check_baseline(baseline)
     # Identical consecutive frames need one reading.
@@ -1893,27 +1911,42 @@ def timed_step(rig, step, scenario, output, scratch, check, *, first_frame=None)
                     return frame, details
         return None, None
 
-    frame, details = first(step, t0)
     shot = output / f'{name}.png'
-    command('convert', (frame or frames[-1])[2], shot)
     check['screenshot'] = str(shot)
     check['max_ms'] = step['max_ms']
-    if frame is None:
-        check['text'] = reads(frames[-1], step)[1]
-        raise AssertionError({**check, 'error': f'condition not seen within {round(window * 1000)} ms'})
-    check.update(details)
-    check['frame'] = frames.index(frame) + 1
-    check['ms'] = round((frame[1] - t0) * 1000)
-    check['ms_lower'] = round((frame[0] - t0) * 1000)
-    require(check['ms'] <= step['max_ms'], check)
-    if step.get('first_frame'):
-        require(check['frame'] == 1, check)
+    if app_exits:
+        last_frame = frames[-1] if frames else baseline
+        command('convert', last_frame[2], shot)
+        if exit_time is None:
+            raise AssertionError({**check, 'error': f'app did not exit within {round(window * 1000)} ms'})
+        check['ms'] = round((exit_time - t0) * 1000)
+        check['exit_code'] = exit_code
+        if root is not None:
+            check_quit(exit_code, trace_events(root), check)
+        require(exit_code == 0, check)
+        require(check['ms'] <= step['max_ms'], check)
+    else:
+        frame, details = first(step, t0)
+        command('convert', (frame or frames[-1])[2], shot)
+        if frame is None:
+            check['text'] = reads(frames[-1], step)[1]
+            raise AssertionError({**check, 'error': f'condition not seen within {round(window * 1000)} ms'})
+        check.update(details)
+        check['frame'] = frames.index(frame) + 1
+        check['ms'] = round((frame[1] - t0) * 1000)
+        check['ms_lower'] = round((frame[0] - t0) * 1000)
+        require(check['ms'] <= step['max_ms'], check)
+        if step.get('first_frame'):
+            require(check['frame'] == 1, check)
     if probe:
+        if t1 is None:
+            raise AssertionError({**check, 'error': 'app exited before probe was issued'})
         pframe, pdetails = first(probe, t1)
         check['probe'] = {'after_ms': probe.get('after_ms', 0), 'max_ms': probe['max_ms'],
                           'issued_ms': round((t1 - t0) * 1000)}
         if pframe is None:
-            command('convert', frames[-1][2], output / f'{name}-probe.png')
+            if frames:
+                command('convert', frames[-1][2], output / f'{name}-probe.png')
             raise AssertionError({**check, 'error': 'probe effect never appeared'})
         command('convert', pframe[2], output / f'{name}-probe.png')
         check['probe'].update(pdetails)
@@ -2643,7 +2676,9 @@ def run_app(args, scenario, output, result):
                         step_ctx.check = check
                         if 'max_ms' in step and not from_first_frame:
                             apply_step_before_input(step, step_ctx)
-                            timed_step(rig, step, scenario, output, frames_dir, check)
+                            timed_step(rig, step, scenario, output, frames_dir, check, proc=proc, root=root)
+                            if step.get('app_exits'):
+                                proc = None
                         else:
                             apply_step_before_input(step, step_ctx)
                             if 'keys' in step:
