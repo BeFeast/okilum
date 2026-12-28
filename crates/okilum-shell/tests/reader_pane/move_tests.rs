@@ -506,3 +506,116 @@ fn issue4440_a_file_view_follows_two_moves_of_its_folder(cx: &mut TestAppContext
     assert_eq!(case.file("H/X.rs").as_deref(), Some(text));
     assert_eq!(case.file("G/X.rs").as_deref(), Some("fn other() {}\n"));
 }
+
+#[gpui::test]
+fn issue4464_header_rename_returns_the_pane_shortcut(cx: &mut TestAppContext) {
+    let case = Case::new();
+    let (reader, visual) = case.window(cx, "B.md", "C.md");
+    visual.simulate_keystrokes("f2");
+    visual.simulate_input("Renamed");
+    visual.simulate_keystrokes("enter");
+    settle(visual);
+    assert_eq!(reader.current_rel(visual), "Renamed.md");
+    visual.simulate_keystrokes("ctrl-alt-left");
+    assert_eq!(reader.current_rel(visual), "B.md");
+}
+
+/// After Escape, the same name or a new one the keys reach the editor again.
+/// After a refusal they go on correcting the name, never into the note.
+#[gpui::test]
+fn issue4464_keys_after_a_header_rename_go_where_they_are_expected(cx: &mut TestAppContext) {
+    for (name, key, refused) in [
+        ("Unused", "escape", false),
+        ("C", "enter", false),
+        ("New", "enter", false),
+        ("B", "enter", true),
+        (" ", "enter", true),
+    ] {
+        let case = Case::new();
+        let (reader, visual) = case.window(cx, "B.md", "C.md");
+        reader.start_editing(visual, "before ");
+        settle(visual);
+        visual.simulate_keystrokes("f2");
+        visual.simulate_input(name);
+        visual.simulate_keystrokes(key);
+        settle(visual);
+        let expected = if name == "New" { "New.md" } else { "C.md" };
+        assert_eq!(reader.current_rel(visual), expected, "{name:?}");
+        let text = "before # C\n\nBody C.\n";
+        assert_eq!(reader.editing_value(visual).as_deref(), Some(text));
+        visual.simulate_input("after");
+        settle(visual);
+        let value = reader.editing_value(visual).unwrap();
+        assert_eq!(value.contains("after"), !refused, "{name:?}: {value:?}");
+        if refused {
+            visual.simulate_keystrokes("enter");
+            settle(visual);
+            let corrected = format!("{name}after.md");
+            assert_eq!(reader.current_rel(visual), corrected, "{name:?}");
+            assert_eq!(reader.editing_value(visual).as_deref(), Some(text));
+        }
+        assert_eq!(case.file("B.md").unwrap(), "# B\n\nBody B.\n");
+        visual.update(|window, _| window.remove_window());
+    }
+}
+
+#[gpui::test]
+fn issue4465_listed_note_follows_a_move_and_later_typing(cx: &mut TestAppContext) {
+    let case = Case::new();
+    let (reader, visual) = case.window(cx, "A.md", "B.md");
+    edit_other(&reader, visual, "one ");
+    settle(visual);
+    assert_eq!(reader.listed_notes(visual), ["A.md"]);
+    reader.move_note(visual, "A.md", "Moved.md");
+    settle(visual);
+    case.assert_followed(&reader, visual, ["A.md", "Moved.md"], &format!("one {A}"));
+    assert_eq!(reader.listed_notes(visual), ["Moved.md"]);
+}
+
+#[gpui::test]
+fn issue4465_folder_move_and_undo_follow_only_listed_files_in_another_window(
+    cx: &mut TestAppContext,
+) {
+    let case = Case::new();
+    let mut second = cx.clone();
+    for name in ["E", "Missing"] {
+        std::fs::write(case.root.join(format!("F/{name}.md")), format!("# {name}")).unwrap();
+    }
+    let (reader, visual) = case.window(cx, "B.md", "F/D.md");
+    for next in ["F/E.md", "F/Missing.md", "C.md"] {
+        reader.start_editing(visual, "typed ");
+        settle(visual);
+        reader.toggle_source(visual);
+        settle(visual);
+        reader.open_note(visual, next);
+        settle(visual);
+    }
+    let original = ["F/Missing.md", "F/E.md", "F/D.md"];
+    assert_eq!(reader.listed_notes(visual), original);
+    let missing = case.root.join("F/Missing.md");
+    let drafts = case.dir.path().join("state/editor-drafts");
+    {
+        let mut draft = FileEditor::open(&missing, &drafts).unwrap();
+        draft.set_text("only surviving copy".into()).unwrap();
+    }
+    std::fs::remove_file(&missing).unwrap();
+    let recovery = || {
+        FileEditor::waiting_draft_text(&missing, &drafts)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(recovery(), "only surviving copy");
+    let (mover, other) = case.window(&mut second, "A.md", "B.md");
+    mover.move_note(other, "F", "G");
+    settle(other);
+    assert!(case.root.join("G/D.md").is_file());
+    assert_eq!(
+        reader.listed_notes(visual),
+        ["F/Missing.md", "G/E.md", "G/D.md"]
+    );
+    assert_eq!(recovery(), "only surviving copy");
+    mover.undo_move(other).unwrap();
+    settle(other);
+    assert_eq!(reader.listed_notes(visual), original);
+    assert_eq!(recovery(), "only surviving copy");
+}
