@@ -71,6 +71,7 @@ const TOAST_GAP: Pixels = px(16.);
 /// after `gpui_component::init`.
 pub fn init(bottom_chrome_height: Pixels, cx: &mut App) {
     Theme::global_mut(cx).notification.margins.bottom = TOAST_GAP + bottom_chrome_height;
+    okilum_shell_kit::wrapped_label::install_overlay_text_renderer(cx);
 }
 
 /// Scroll-only space: keep the last line reachable above the notification stack.
@@ -129,6 +130,7 @@ pub fn missing_file(path: String, window: &mut Window, cx: &mut App) {
 pub fn error(message: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
     let key = ("reader-error", NEXT_TOAST.fetch_add(1, Ordering::Relaxed));
     let message = message.into();
+    let label_id = ("reader-error-toast-text", key.1);
     window.push_notification(
         Notification::new()
             .id1::<Toast>(key)
@@ -136,7 +138,10 @@ pub fn error(message: impl Into<SharedString>, window: &mut Window, cx: &mut App
                 div()
                     .debug_selector(|| "reader-error-toast".into())
                     .text_sm()
-                    .child(message.clone())
+                    .child(okilum_shell_kit::wrapped_label::wrapped_label(
+                        label_id,
+                        message.clone(),
+                    ))
                     .into_any_element()
             })
             .placement(Anchor::BottomRight)
@@ -256,4 +261,76 @@ pub fn saved_attachments(
         window,
         cx,
     );
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::{cell::RefCell, rc::Rc};
+
+    const HEBREW_FILE_ERROR: &str = "\u{5e0}\u{5de}\u{5dc} \u{5e7}\u{5d8}\u{5df} \u{5e2}\u{5dc} \u{5d4}\u{5d7}\u{5d5}\u{5e3} \u{5d5}\u{5de}\u{5d2}\u{5d3}\u{5dc}\u{5d5}\u{5e8} \u{5d2}\u{5d1}\u{5d5}\u{5d4} \u{5d1}\u{5e7}\u{5e6}\u{5d4} \u{5d4}\u{5e8}\u{5e6}\u{5d9}\u{5e3} \u{5d4}\u{5e6}\u{5e4}\u{5d5}\u{5e0}\u{5d9} \u{5e9}\u{5dc} \u{5d4}\u{5e2}\u{5d9}\u{5e8} \u{5d4}\u{5e2}\u{5ea}\u{5d9}\u{5e7}\u{5d4} \u{5e2}\u{5dd} \u{5e1}\u{5d9}\u{5e8}\u{5d5}\u{5ea} \u{5d3}\u{5d9}\u{5d2} \u{5e7}\u{5d8}\u{5e0}\u{5d5}\u{5ea} \u{5e9}\u{5de}\u{5d0}\u{5d9}\u{5e8} \u{5d0}\u{5ea} \u{5d4}\u{5d9}\u{5dd} \u{5d1}\u{5dc}\u{5d9}\u{5dc}\u{5d4} \u{5dc}\u{5db}\u{5dc} \u{5d4}\u{5e1}\u{5e4}\u{5d9}\u{5e0}\u{5d5}\u{5ea} \u{5d4}\u{5d7}\u{5d5}\u{5d6}\u{5e8}\u{5d5}\u{5ea} \u{5d4}\u{5d1}\u{5d9}\u{5ea}\u{5d4} \u{5d0}\u{5d7}\u{5e8}\u{5d9} \u{5de}\u{5e1}\u{5e2} \u{5d0}\u{5e8}\u{5d5}\u{5da}.md could not be opened";
+
+    struct EmptyView;
+    impl Render for EmptyView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full()
+        }
+    }
+
+    struct MeasuredNote {
+        note: Entity<Notification>,
+        bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    }
+
+    impl Render for MeasuredNote {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let bounds = self.bounds.clone();
+            div().w(px(382.)).child(
+                div()
+                    .on_children_prepainted(move |children, _, _| {
+                        if let Some(first) = children.first() {
+                            *bounds.borrow_mut() = Some(*first);
+                        }
+                    })
+                    .child(self.note.clone()),
+            )
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn error_toast_wraps_hebrew_message_at_real_width() {
+        let mut cx = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            std::sync::Arc::new(gpui_wgpu::CosmicTextSystem::new("DejaVu Sans")),
+        );
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Theme::default());
+            init(px(28.), cx);
+        });
+        let (_, vcx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| EmptyView);
+            gpui_component::Root::new(view, window, cx)
+        });
+        vcx.update(|window, cx| error(HEBREW_FILE_ERROR, window, cx));
+        vcx.run_until_parked();
+        let note = vcx.update(|window, cx| window.notifications(cx)[0].clone());
+
+        let bounds: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+        let capture = bounds.clone();
+        let (_, vcx2) = cx.add_window_view(move |_, _| MeasuredNote {
+            note: note.clone(),
+            bounds: capture,
+        });
+        vcx2.run_until_parked();
+        vcx2.update(|window, cx| window.draw(cx).clear(cx));
+        let measured = bounds.borrow().expect("error toast bounds measured");
+        assert!(
+            measured.size.height >= px(90.),
+            "Hebrew error toast did not wrap into 3+ rows at 382px: {measured:?}"
+        );
+        cx.executor().forbid_parking();
+        cx.quit();
+    }
 }
