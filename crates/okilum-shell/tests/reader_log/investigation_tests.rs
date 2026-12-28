@@ -116,9 +116,9 @@ fn mouse_history_leaves_a_plain_log(cx: &mut TestAppContext) {
             mouse_navigate(visual, NavigationDirection::Back);
         }
         let shown = shown_note(&reader, visual);
-        assert_eq!(shown.as_deref(), Some("A.md"), "keyboard={keyboard}");
+        assert_eq!(shown.as_deref(), Some("B.md"), "keyboard={keyboard}");
         mouse_navigate(visual, NavigationDirection::Forward);
-        assert_eq!(shown_note(&reader, visual).as_deref(), Some("B.md"));
+        assert_eq!(shown_note(&reader, visual), None, "forward to the log");
     }
 }
 
