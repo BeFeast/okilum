@@ -179,6 +179,7 @@ impl Reader {
             }
             return SaveWait::Running;
         }
+        // These need the person, and a failed save is not repeated by itself.
         let blocked = e.conflict_detected || e.composing(cx) || (e.save_failed && !first);
         if blocked || e.table_pending(cx) || !self.own_modified_buffer(cx) {
             return SaveWait::Idle;
@@ -196,11 +197,14 @@ impl Reader {
             return SaveWait::Idle;
         }
         if !e.store.has_pending_revision() {
-            return SaveWait::Running;
+            return SaveWait::Running; // Saved; its recovery copy is still being written.
         }
+        // Takes over from an automatic save that still runs: the core lets this
+        // one write only after that one, on top of what that one wrote.
         e.saves = e.saves.wrapping_add(1);
         if !e.save_asked() {
-            e.explicit_save = [ExplicitSave::Move, ExplicitSave::Close][usize::from(closing)];
+            use ExplicitSave::{Close, Move};
+            e.explicit_save = if closing { Close } else { Move };
         }
         let input = e.input.entity_id();
         self.start_save(input, cx);

@@ -1,6 +1,6 @@
 use super::*;
 use crate::reader_panes::PaneId;
-use okilum_shell_platform::reader_instance::close_wait::{self, SaveWait};
+use okilum_shell_platform::reader_instance::close_wait::SaveWait;
 
 pub(super) type ExitAction = Box<dyn FnOnce(&mut Reader, &mut Window, &mut Context<Reader>)>;
 

@@ -127,6 +127,7 @@ impl ProjectionProvider for ExactSource {
 
 use okilum_core::file_editor::{DiskStamp, FileEditor, Save};
 use okilum_core::source_projection::revision::Text as DraftText;
+use okilum_shell_platform::reader_instance::close_wait;
 use okilum_shell_text::reader_editor_format::{image_embed_start, replace_clean_source};
 use okilum_shell_text::reader_save::{
     conflict_copy_rel, edit_error_text, file_access_notice, missing_source,
@@ -286,8 +287,7 @@ pub(crate) fn confirm_deleted_for_quit(retry: fn(&mut App), cx: &mut App) -> boo
             return false;
         }
     }
-    use okilum_shell_platform::reader_instance::close_wait::request_quit;
-    request_quit(deferred_exit::poll_close_saves, retry, cx)
+    close_wait::request_quit(deferred_exit::poll_close_saves, retry, cx)
 }
 
 #[cfg(test)]
@@ -343,11 +343,10 @@ fn save_all_outcomes(cx: &mut App) -> (bool, bool) {
 #[cfg(all(unix, feature = "brain"))]
 pub(crate) fn save_window(
     w: AnyWindowHandle,
-    retry: okilum_shell_platform::reader_instance::close_wait::WindowRetry,
+    retry: close_wait::WindowRetry,
     cx: &mut App,
 ) -> bool {
-    use okilum_shell_platform::reader_instance::close_wait::request_window;
-    request_window(w, deferred_exit::poll_close_saves, retry, cx)
+    close_wait::request_window(w, deferred_exit::poll_close_saves, retry, cx)
         && save_editors_for_close(Some(w), cx)
 }
 
@@ -2790,9 +2789,7 @@ impl Reader {
                             } else if this.panels.notes && this.has_open_vault_notes() {
                                 cx.notify();
                             }
-                            okilum_shell_platform::reader_instance::close_wait::notify_save_done(
-                                cx,
-                            );
+                            close_wait::notify_save_done(cx);
                         });
                     });
                 })
@@ -2854,7 +2851,7 @@ impl Reader {
             editing.save_status.update(cx, |_, cx| cx.notify());
         }
         self.finish_explicit_save(matches!(result, Ok(Save::Conflict)), cx);
-        okilum_shell_platform::reader_instance::close_wait::notify_save_done(cx);
+        close_wait::notify_save_done(cx);
     }
 
     /// Run the refresh that came while an autosave was writing, after the
