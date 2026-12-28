@@ -22,11 +22,10 @@ fn mouse_navigate(visual: &mut VisualTestContext, direction: NavigationDirection
     filter_frame(visual);
 }
 
-/// #4480: opening a note from the tree leaves the focus there, and a log
-/// without an investigation has nothing of its own to step out of.
-#[gpui::test]
-fn mouse_history_moves_from_the_tree_and_from_a_plain_log(cx: &mut TestAppContext) {
-    let _shutdown = TestShutdown(cx.clone());
+/// A vault with two notes and a log, `B.md` opened from the shown file tree.
+fn open_history_vault(
+    cx: &mut TestAppContext,
+) -> (tempfile::TempDir, LogReader, &mut VisualTestContext) {
     cx.update(|cx| {
         harness::init(cx);
         harness::bind_keys(cx);
@@ -49,16 +48,31 @@ fn mouse_history_moves_from_the_tree_and_from_a_plain_log(cx: &mut TestAppContex
         },
     );
     visual.simulate_resize(gpui::size(px(1600.), px(1000.)));
+    reader.update(visual, |reader| {
+        reader.open_panel(okilum_shell_kit::reader_layout::Panel::Notes);
+        reader.notify();
+    });
     filter_frame(visual);
-    let current = |visual: &VisualTestContext| {
-        reader.read(visual, |r| {
-            (r.current_rel().to_owned(), r.file_preview().is_some())
-        })
-    };
-    let note = |rel: &str| (rel.to_owned(), false);
-    reader.update(visual, |r| r.activate_tree_row("B.md"));
+    reader.update(visual, |reader| reader.activate_tree_row("B.md"));
     filter_frame(visual);
-    assert_eq!(current(visual), note("B.md"));
+    assert_eq!(shown_note(&reader, visual).as_deref(), Some("B.md"));
+    (directory, reader, visual)
+}
+
+/// The note on screen, `None` while a file covers it.
+fn shown_note(reader: &LogReader, visual: &VisualTestContext) -> Option<String> {
+    reader.read(visual, |reader| {
+        let covered = reader.file_preview().is_some();
+        (!covered).then(|| reader.current_rel().to_owned())
+    })
+}
+
+/// #4480: opening a note from the tree leaves the focus there, where Alt+Left
+/// folds folders.
+#[gpui::test]
+fn mouse_history_moves_with_the_focus_in_the_tree(cx: &mut TestAppContext) {
+    let _shutdown = TestShutdown(cx.clone());
+    let (_dir, reader, visual) = open_history_vault(cx);
     visual.update(|window, _| {
         let contexts = window.context_stack();
         assert!(
@@ -67,32 +81,44 @@ fn mouse_history_moves_from_the_tree_and_from_a_plain_log(cx: &mut TestAppContex
         );
     });
     mouse_navigate(visual, NavigationDirection::Back);
-    assert_eq!(current(visual), note("A.md"), "back from the tree");
+    assert_eq!(shown_note(&reader, visual).as_deref(), Some("A.md"));
     mouse_navigate(visual, NavigationDirection::Forward);
-    assert_eq!(current(visual), note("B.md"), "forward from the tree");
+    assert_eq!(shown_note(&reader, visual).as_deref(), Some("B.md"));
+}
 
+/// #4480: a log without an investigation has nothing of its own to step out of.
+#[gpui::test]
+fn mouse_history_leaves_a_plain_log(cx: &mut TestAppContext) {
+    let _shutdown = TestShutdown(cx.clone());
+    let (_dir, reader, visual) = open_history_vault(cx);
     let key = if cfg!(target_os = "macos") {
         "cmd-["
     } else {
         "alt-left"
     };
     for keyboard in [false, true] {
-        reader.update(visual, |r| r.activate_tree_row("app.jsonl"));
+        reader.update(visual, |reader| reader.activate_tree_row("app.jsonl"));
         filter_frame(visual);
         let view = log_view(&reader, visual);
         view.update_in(visual, |view, window, cx| {
             view.focus_handle().clone().focus(window, cx)
         });
         filter_frame(visual);
+        assert_eq!(
+            shown_note(&reader, visual),
+            None,
+            "control: the log is open"
+        );
         if keyboard {
             visual.simulate_keystrokes(key);
             filter_frame(visual);
         } else {
             mouse_navigate(visual, NavigationDirection::Back);
         }
-        assert_eq!(current(visual), note("A.md"), "keyboard={keyboard}");
+        let shown = shown_note(&reader, visual);
+        assert_eq!(shown.as_deref(), Some("A.md"), "keyboard={keyboard}");
         mouse_navigate(visual, NavigationDirection::Forward);
-        assert_eq!(current(visual), note("B.md"));
+        assert_eq!(shown_note(&reader, visual).as_deref(), Some("B.md"));
     }
 }
 
