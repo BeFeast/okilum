@@ -2,6 +2,7 @@
 //! action is part of this command; an uncertain reply retains the exact request.
 use super::native_outbox::InboxJournal;
 use super::*;
+use okilum_shell_kit::wrapped_label::wrapped_label;
 
 fn plan_request(
     journal: &InboxJournal,
@@ -612,7 +613,7 @@ impl BrainView {
         let mut panel=v_flex().id("inbox-plan-panel").debug_selector(||"inbox-plan-panel".into()).h_full().flex_1().min_w_0().min_h_0().whitespace_normal().overflow_y_scroll().p_6().gap_4()
             .child(div().debug_selector(||"inbox-plan-heading".into()).text_2xl().child("Plan this thought"))
             .child("Original thought — operator input, unverified")
-            .child(original_thought)
+            .child(wrapped_label("plan-original", original_thought))
             .child("The original Inbox record will remain unchanged. Add an observable outcome before creating the goal.")
             .child(Input::new(&self.inbox_plan.title).disabled(self.busy||pending||blocked))
             .child(Textarea::new(&self.inbox_plan.criteria).h(px(120.)).flex_shrink_0().disabled(self.busy||pending||blocked))
@@ -641,7 +642,7 @@ impl BrainView {
             panel=panel.child("Delivery is retained. Recovery reuses the same goal request and criteria; no new goal identity is generated.");
         }
         if let Some(error) = &self.inbox_plan.error {
-            panel = panel.child(error.clone());
+            panel = panel.child(wrapped_label("plan-error", error.clone()));
         }
         if rejected {
             panel = panel.child(

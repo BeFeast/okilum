@@ -2,6 +2,7 @@
 //! network refresh, the loading phase, Cancel and Retry (epic #3241). The app
 //! crate keeps the Reader state that decides what is shown and the handlers.
 use crate::prelude::*;
+use okilum_shell_kit::wrapped_label::wrapped_label;
 use std::rc::Rc;
 
 /// Plain-words description of the network polling fallback (#516). The
@@ -259,7 +260,7 @@ pub fn render_loading_status(
                         div()
                             .debug_selector(|| "reader-loading-tooltip".into())
                             .whitespace_normal()
-                            .child(tooltip.clone())
+                            .child(wrapped_label("loading-details", tooltip.clone()))
                     })
                     .max_w(width)
                     .build(window, cx)

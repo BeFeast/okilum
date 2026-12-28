@@ -1,6 +1,7 @@
 use super::*;
 use crate::project::design as ui;
 use gpui_component::scroll::ScrollableElement as _;
+use okilum_shell_kit::wrapped_label::wrapped_label;
 
 pub(super) fn surface_size(available: Size<Pixels>) -> Size<Pixels> {
     size(
@@ -314,7 +315,7 @@ impl ProjectView {
                                             .whitespace_normal()
                                             .text_size(px(ui::LABEL))
                                             .line_height(px(ui::LINE))
-                                            .child(title.clone()),
+                                            .child(wrapped_label("provider-title", title.clone())),
                                     )
                                 })
                                 .when_some(
@@ -561,7 +562,7 @@ impl ProjectView {
             .text_size(px(ui::LABEL))
             .line_height(px(ui::LINE))
             .text_color(brand::palette(cx).text_muted)
-            .child(text.clone());
+            .child(wrapped_label(selector, text.clone()));
         #[cfg(test)]
         let line = line.child({
             let painted = self.model_ui.diagnostics_painted.clone();

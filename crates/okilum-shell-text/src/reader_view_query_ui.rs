@@ -22,6 +22,7 @@ use okilum_core::{
     view::{Row, Section, Show, TreeNode, ViewResult},
     Vault,
 };
+use okilum_shell_kit::wrapped_label::wrapped_label;
 use okilum_shell_kit::{brand, reader_sidebar::tree_chrome::tree_row_base};
 use std::{
     cell::RefCell, cmp::Reverse, collections::BTreeSet, ops::Range, path::Path, rc::Rc, sync::Arc,
@@ -677,12 +678,17 @@ impl RowRenderer<'_> {
                 .w_full()
                 .min_w_0()
                 .child(line)
-                .children(row.meta.iter().map(|cell| {
+                .children(row.meta.iter().enumerate().map(|(index, cell)| {
                     div()
                         .text_xs()
                         .text_color(muted)
                         .whitespace_normal()
-                        .child(cell.clone())
+                        .child(wrapped_label(
+                            SharedString::from(format!(
+                                "view-meta-{nonce}-{block_ix}-{row_ix}-{index}"
+                            )),
+                            cell.clone(),
+                        ))
                 }))
                 .into_any_element()
         } else {

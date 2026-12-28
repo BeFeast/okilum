@@ -3,6 +3,7 @@ use crate::prelude::*;
 use base64::Engine as _;
 use gpui_component::WindowExt as _;
 use okilum_core::excalidraw::{Scene, MAX_SOURCE_BYTES};
+use okilum_shell_kit::wrapped_label::wrapped_label;
 use std::{
     cell::Cell,
     hash::{Hash, Hasher},
@@ -648,7 +649,7 @@ fn diagnostic_with_name(
                         div()
                             .max_w(px(480.))
                             .whitespace_normal()
-                            .child(details.clone())
+                            .child(wrapped_label("drawing-details", details.clone()))
                     })
                     .build(window, cx)
                 })

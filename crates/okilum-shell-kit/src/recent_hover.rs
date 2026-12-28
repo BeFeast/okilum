@@ -1,5 +1,6 @@
 //! Cursor-anchored preview shared by note and file lists. The caller supplies
 //! prepared content; neither placement nor painting reads from disk.
+use crate::wrapped_label::wrapped_label;
 use crate::{prelude::*, quick_open::NavEntry};
 use gpui::DismissEvent;
 use gpui_base::ElementExt as _;
@@ -309,7 +310,7 @@ fn card(
                         .w_full()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(entry.label.clone()),
+                        .child(wrapped_label("recent-title", entry.label.clone())),
                 )
                 .child(
                     div()

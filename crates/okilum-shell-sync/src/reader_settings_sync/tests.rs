@@ -3066,3 +3066,40 @@ fn sync_settings_show_the_result_of_the_background_helper_check(cx: &mut TestApp
     draw_sync_fixture(visual);
     assert_visible(visual, "sync-helper-notice");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hebrew_wrapping_leaves_room_for_the_computer_name_above_its_device_id() {
+    let mut cx = TestAppContext::build_with_text_system(
+        gpui::TestDispatcher::new(0),
+        None,
+        std::sync::Arc::new(gpui_wgpu::CosmicTextSystem::new("DejaVu Sans")),
+    );
+    cx.update(sync_fixture_init);
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| {
+            let mut view = fixture(window, cx);
+            view.presentation.wizard = None;
+            view.snapshot = Some(snapshot(Some(direct::Pending {
+                request_id: uuid::Uuid::new_v4(),
+                incoming: true,
+                name: "נמל קטן על החוף ומגדלור גבוה ".repeat(6),
+                device_id: "device".into(),
+                fingerprint: "identity".into(),
+            })));
+            view
+        });
+        Root::new(view, window, cx)
+    });
+    visual.simulate_resize(size(px(560.), px(900.)));
+    visual.run_until_parked();
+    draw_sync_fixture(visual);
+    let banner = visual.debug_bounds("sync-approval-banner").unwrap();
+    let device = visual.debug_bounds("sync-approval-device").unwrap();
+    // 16 px padding, then at least three lines of the name before the ID.
+    assert!(
+        device.top() - banner.top() > px(80.),
+        "{banner:?} {device:?}"
+    );
+    cx.quit();
+}

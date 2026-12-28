@@ -1,5 +1,6 @@
 //! App-wide authenticated T3 connection and resumable browser authorization.
 use crate::prelude::*;
+use okilum_shell_kit::wrapped_label::wrapped_label;
 mod auth;
 #[cfg(native_manager)]
 pub mod manager;
@@ -467,7 +468,7 @@ impl Render for T3Settings {
                             .whitespace_normal()
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
-                            .child(details),
+                            .child(wrapped_label("t3-error-details", details)),
                     )
                 })
             })

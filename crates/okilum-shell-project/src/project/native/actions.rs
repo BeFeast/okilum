@@ -1,5 +1,6 @@
 //! Action drafts invalidate this entity, never the virtualized history.
 use super::*;
+use okilum_shell_kit::wrapped_label::wrapped_label;
 use okilum_t3::actions::{
     DispatchMode, Intent, Journal, Record, Request, State, APPROVAL_FALLBACK_OPTIONS,
 };
@@ -126,30 +127,34 @@ impl Render for RequestCard {
                         continue;
                     }
                     if let Some(text) = self.item[field].as_str() {
-                        row = row.child(div().whitespace_normal().child(text.to_owned()));
+                        row = row.child(
+                            div()
+                                .whitespace_normal()
+                                .child(wrapped_label(field, text.to_owned())),
+                        );
                     }
                 }
             } else if let Some(questions) = self.item["questions"].as_array() {
-                for question in questions {
-                    row = row.child(
-                        div()
-                            .whitespace_normal()
-                            .child(question["question"].as_str().unwrap_or("").to_owned()),
-                    );
+                for (index, question) in questions.iter().enumerate() {
+                    row = row.child(div().whitespace_normal().child(wrapped_label(
+                        ("history-question", index),
+                        question["question"].as_str().unwrap_or("").to_owned(),
+                    )));
                     if let Some(options) = question["options"].as_array() {
                         row = row.child(
-                            div().whitespace_normal().child(
+                            div().whitespace_normal().child(wrapped_label(
+                                ("history-options", index),
                                 options
                                     .iter()
                                     .filter_map(|o| o["label"].as_str())
                                     .collect::<Vec<_>>()
                                     .join(" · "),
-                            ),
+                            )),
                         );
                     }
                 }
                 if let Some(answers) = self.item["questionAnswer"]["answers"].as_object() {
-                    for answer in answers.values() {
+                    for (index, answer) in answers.values().enumerate() {
                         let text = match answer {
                             serde_json::Value::String(text) => text.clone(),
                             serde_json::Value::Array(values) => values
@@ -159,7 +164,10 @@ impl Render for RequestCard {
                                 .join(", "),
                             _ => answer.to_string(),
                         };
-                        row = row.child(div().whitespace_normal().child(format!("Answer: {text}")));
+                        row = row.child(div().whitespace_normal().child(wrapped_label(
+                            ("history-answer", index),
+                            format!("Answer: {text}"),
+                        )));
                     }
                 }
             }
@@ -976,7 +984,11 @@ impl Actions {
                     .child(question_text.lines().next().unwrap_or("").to_owned()),
             );
         } else {
-            form = form.child(div().whitespace_normal().child(question_text));
+            form = form.child(
+                div()
+                    .whitespace_normal()
+                    .child(wrapped_label("question-text", question_text)),
+            );
             if question["multiSelect"] == true {
                 form = form.child(
                     div()
@@ -1023,7 +1035,7 @@ impl Actions {
                                 let question = question_id.clone();
                                 move || format!("answer-label-{request}-{question}-{n}")
                             })
-                            .child(label.clone()),
+                            .child(wrapped_label(("answer-label", n), label.clone())),
                     );
                     if let Some(description) = description {
                         text = text.child(
@@ -1037,7 +1049,10 @@ impl Actions {
                                     let question = question_id.clone();
                                     move || format!("answer-description-{request}-{question}-{n}")
                                 })
-                                .child(description.to_owned()),
+                                .child(wrapped_label(
+                                    ("answer-description", n),
+                                    description.to_owned(),
+                                )),
                         );
                     }
                     let mut content = h_flex().w_full().min_w_0().gap_2().child(text);
@@ -1414,7 +1429,10 @@ impl Render for Actions {
                 record.command.intent.label()
             ));
             if let Intent::Message { text, .. } = &record.command.intent {
-                row = row.child(div().whitespace_normal().child(text.clone()));
+                row = row.child(div().whitespace_normal().child(wrapped_label(
+                    SharedString::from(format!("retry-message-{}", record.command.command_id)),
+                    text.clone(),
+                )));
             }
             panel = panel.child(
                 row.child(

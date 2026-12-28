@@ -52,6 +52,7 @@ use gpui_component::{
     text::{SelectionFormat, TextView},
     v_flex, ActiveTheme as _, Disableable as _, Sizable as _,
 };
+use okilum_shell_kit::wrapped_label::wrapped_label;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -2621,7 +2622,12 @@ impl BrainView {
                                 .whitespace_normal()
                                 .gap_1()
                                 .min_w_0()
-                                .child(div().w_full().font_weight(FontWeight::MEDIUM).child(title))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(wrapped_label("attention-title", title)),
+                                )
                                 .child(div().text_xs().text_color(colors.text_muted).child(
                                     if item["kind"] == "final" {
                                         "Result".into()
@@ -2629,7 +2635,11 @@ impl BrainView {
                                         text(&item["kind"])
                                     },
                                 ))
-                                .child(div().text_sm().child(message)),
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .child(wrapped_label("attention-message", message)),
+                                ),
                         )
                         .disabled(self.busy)
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -2676,7 +2686,12 @@ impl BrainView {
                                 .whitespace_normal()
                                 .gap_1()
                                 .min_w_0()
-                                .child(div().w_full().font_weight(FontWeight::MEDIUM).child(title))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(wrapped_label("goal-title", title)),
+                                )
                                 .child(div().text_xs().text_color(colors.text_muted).child(status)),
                         )
                         .disabled(self.busy)
@@ -2769,7 +2784,7 @@ impl BrainView {
                                         .min_w_0()
                                         .whitespace_normal()
                                         .text_left()
-                                        .child(text(&item["title"])),
+                                        .child(wrapped_label("source-title", text(&item["title"]))),
                                 )
                                 .disabled(self.busy)
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -2784,7 +2799,10 @@ impl BrainView {
                                 .font_family(super::brand::MONO_FONT)
                                 .text_xs()
                                 .text_color(colors.text_muted)
-                                .child(path.clone()),
+                                .child(wrapped_label(
+                                    SharedString::from(format!("source-path-{path}")),
+                                    path.clone(),
+                                )),
                         )
                         .child(
                             super::brand::control(

@@ -2,6 +2,7 @@
 //! local sources and prepared bytes never enter the main composer or journal.
 use super::*;
 use crate::project::attachments::{prepare_with_preview, uploaded_references, Prepared, Source};
+use okilum_shell_kit::wrapped_label::wrapped_label;
 use okilum_t3::{
     actions::QuestionAttachments,
     chat_drafts::{Attachment, AttachmentKind as DraftKind, AttachmentState},
@@ -1156,7 +1157,11 @@ impl Actions {
             move || format!("question-files-{request}-{question}")
         });
         if let Some(notice) = &self.question_files.notice {
-            tray = tray.child(div().whitespace_normal().child(notice.clone()));
+            tray = tray.child(
+                div()
+                    .whitespace_normal()
+                    .child(wrapped_label("question-file-notice", notice.clone())),
+            );
         }
         for pending in self
             .question_files
@@ -1188,12 +1193,10 @@ impl Actions {
                     let id = id.clone();
                     move || format!("question-file-intent-{id}")
                 })
-                .child(
-                    div()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .child(format!("{name} — {status}")),
-                );
+                .child(div().min_w_0().whitespace_normal().child(wrapped_label(
+                    SharedString::from(format!("pending-name-{id}")),
+                    format!("{name} — {status}"),
+                )));
             if self.question_files.loading.is_none() {
                 row = row.child(
                     Button::new(SharedString::from(format!(
@@ -1242,10 +1245,10 @@ impl Actions {
                     AttachmentState::NeedsReselect => "Select this file again".into(),
                 };
                 let mut row = h_flex().w_full().min_w_0().gap_1().child(
-                    div()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .child(format!("{} — {status}", entry.row.name)),
+                    div().min_w_0().whitespace_normal().child(wrapped_label(
+                        SharedString::from(format!("file-name-{id}")),
+                        format!("{} — {status}", entry.row.name),
+                    )),
                 );
                 if let Some(preview) = entry
                     .prepared
