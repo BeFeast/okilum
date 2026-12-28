@@ -1,7 +1,7 @@
 //! #4463: moving a note to the Trash looks at the editors of every pane of
 //! every window, not only at the active pane.
 use ::core::prelude::v1::test;
-use gpui::{px, size, TestAppContext, VisualTestContext};
+use gpui::{px, size, Modifiers, TestAppContext, VisualTestContext};
 use okilum_core::file_editor::FileEditor;
 use okilum_shell::{
     reader_editor_note_open_mode_fixture::{init, NoteOpenMode},
@@ -82,6 +82,24 @@ fn settle(visual: &mut VisualTestContext) {
         visual.executor().advance_clock(Duration::from_millis(100));
         visual.run_until_parked();
     }
+}
+
+fn wait_confirm(visual: &mut VisualTestContext) {
+    for _ in 0..40 {
+        visual.executor().advance_clock(Duration::from_millis(50));
+        visual.run_until_parked();
+        if visual.debug_bounds("confirm-trash").is_some() {
+            return;
+        }
+    }
+    panic!("incoming links require confirmation");
+}
+
+fn click_confirm(visual: &mut VisualTestContext) {
+    let bounds = visual
+        .debug_bounds("confirm-trash")
+        .expect("incoming links require confirmation");
+    visual.simulate_click(bounds.center(), Modifiers::default());
 }
 
 fn edit_other(reader: &PaneReader, visual: &mut VisualTestContext, typed: &str) {
@@ -355,4 +373,159 @@ fn issue4463_a_batch_saves_and_closes_editors_of_the_other_pane(cx: &mut TestApp
     assert_eq!(case.file("A.md"), None, "{trace}");
     assert_eq!(case.file("C.md"), None, "{trace}");
     assert_eq!(reader.other_editing_value(visual), None, "{trace}");
+}
+
+/// Text typed in another window while the link question is open must keep
+/// the note and stay in that editor.
+#[gpui::test]
+fn issue4463_text_typed_during_the_link_question_is_kept(cx: &mut TestAppContext) {
+    let case = Case::new();
+    std::fs::write(case.root.join("Ref.md"), "See [[A]].\n").unwrap();
+    let mut second = cx.clone();
+    let (reader, visual) = case.window(cx, "A.md", "B.md");
+    let (trasher, other) = case.window(&mut second, "C.md", "B.md");
+    edit_other(&reader, visual, "one ");
+    settle(visual);
+    settle(other);
+    trasher.delete_path(other, "A.md");
+    wait_confirm(other);
+    reader.focus_other_pane(visual);
+    settle(visual);
+    reader.type_text(visual, "during ");
+    click_confirm(other);
+    other.run_until_parked();
+    let notice = trasher.shown_notice(other).expect("a notice");
+    assert!(notice.contains("“A.md”"), "{notice}");
+    settle(other);
+    settle(visual);
+    let kept = format!("during one {A}");
+    let trace = case.trace(&reader, visual, "A.md");
+    assert!(case.file("A.md").is_some(), "{trace}");
+    assert_eq!(
+        reader.editing_value(visual).as_deref(),
+        Some(kept.as_str()),
+        "{trace}"
+    );
+}
+
+/// `X.rs` edited over `A.md` stays when `A.md` goes to the Trash.
+#[gpui::test]
+fn issue4463_a_file_shown_over_the_trashed_note_keeps_its_editor(cx: &mut TestAppContext) {
+    let case = Case::new();
+    std::fs::write(case.root.join("X.rs"), "fn x() {}\n").unwrap();
+    let (reader, visual) = case.window(cx, "B.md", "A.md");
+    reader.show_file(visual, "X.rs");
+    settle(visual);
+    reader.start_editing(visual, "// keep\n");
+    settle(visual);
+    assert_eq!(reader.selected_file(visual), "X.rs");
+    assert_eq!(reader.current_rel(visual), "A.md");
+    reader.delete_path(visual, "A.md");
+    settle(visual);
+    let text = "// keep\nfn x() {}\n";
+    assert_eq!(case.file("A.md"), None);
+    assert_eq!(case.file("X.rs").as_deref(), Some(text));
+    assert_eq!(reader.selected_file(visual), "X.rs");
+    assert_eq!(reader.editing_value(visual).as_deref(), Some(text));
+    assert_ne!(reader.current_rel(visual), "A.md");
+}
+
+/// The same overlay in the inactive pane.
+#[gpui::test]
+fn issue4463_a_file_shown_over_the_note_in_the_other_pane_keeps_its_editor(
+    cx: &mut TestAppContext,
+) {
+    let case = Case::new();
+    std::fs::write(case.root.join("X.rs"), "fn x() {}\n").unwrap();
+    let (reader, visual) = case.window(cx, "A.md", "B.md");
+    reader.focus_other_pane(visual);
+    settle(visual);
+    reader.show_file(visual, "X.rs");
+    settle(visual);
+    reader.start_editing(visual, "// keep\n");
+    reader.focus_other_pane(visual);
+    settle(visual);
+    reader.delete_path(visual, "A.md");
+    settle(visual);
+    let text = "// keep\nfn x() {}\n";
+    assert_eq!(case.file("A.md"), None);
+    assert_eq!(reader.other_editing_value(visual).as_deref(), Some(text));
+    reader.focus_other_pane(visual);
+    settle(visual);
+    assert_eq!(reader.selected_file(visual), "X.rs");
+    assert_ne!(reader.current_rel(visual), "A.md");
+}
+
+/// The overlay in another window keeps its editor when this window trashes the note.
+#[gpui::test]
+fn issue4463_a_file_shown_over_the_note_in_another_window_keeps_its_editor(
+    cx: &mut TestAppContext,
+) {
+    let case = Case::new();
+    std::fs::write(case.root.join("X.rs"), "fn x() {}\n").unwrap();
+    let mut second = cx.clone();
+    let (reader, visual) = case.window(cx, "B.md", "A.md");
+    let (trasher, other) = case.window(&mut second, "C.md", "B.md");
+    reader.show_file(visual, "X.rs");
+    settle(visual);
+    reader.start_editing(visual, "// keep\n");
+    settle(visual);
+    trasher.delete_path(other, "A.md");
+    settle(other);
+    settle(visual);
+    let text = "// keep\nfn x() {}\n";
+    assert_eq!(case.file("A.md"), None);
+    assert_eq!(reader.selected_file(visual), "X.rs");
+    assert_eq!(reader.editing_value(visual).as_deref(), Some(text));
+    assert_ne!(reader.current_rel(visual), "A.md");
+}
+
+/// A refused Trash leaves the overlay editor where it is.
+#[gpui::test]
+fn issue4463_a_refused_trash_keeps_the_overlay_editor(cx: &mut TestAppContext) {
+    let case = Case::new();
+    std::fs::write(case.root.join("X.rs"), "fn x() {}\n").unwrap();
+    let mut second = cx.clone();
+    let (reader, visual) = case.window(cx, "B.md", "A.md");
+    let (editor, other) = case.window(&mut second, "A.md", "C.md");
+    reader.show_file(visual, "X.rs");
+    settle(visual);
+    reader.start_editing(visual, "// keep\n");
+    settle(visual);
+    editor.focus_other_pane(other);
+    settle(other);
+    editor.start_editing(other, "mine ");
+    std::fs::write(case.root.join("A.md"), "theirs").unwrap();
+    reader.delete_path(visual, "A.md");
+    settle(visual);
+    settle(other);
+    let text = "// keep\nfn x() {}\n";
+    assert_eq!(case.file("A.md").as_deref(), Some("theirs"));
+    assert_eq!(reader.selected_file(visual), "X.rs");
+    assert_eq!(reader.editing_value(visual).as_deref(), Some(text));
+}
+
+/// A retained deleted note in the other pane stays the only copy of its text.
+#[gpui::test]
+fn issue4463_a_retained_deleted_note_in_the_other_pane_is_kept(cx: &mut TestAppContext) {
+    let case = Case::new();
+    let (reader, visual) = case.window(cx, "A.md", "B.md");
+    let old = A;
+    reader.focus_other_pane(visual);
+    settle(visual);
+    std::fs::remove_file(case.root.join("A.md")).unwrap();
+    assert!(reader.track_deleted_note(visual));
+    std::fs::write(case.root.join("A.md"), "# A\n\nreturned.\n").unwrap();
+    assert!(reader.track_deleted_note(visual));
+    assert_eq!(reader.note_source(visual), old);
+    reader.focus_other_pane(visual);
+    settle(visual);
+    reader.delete_path(visual, "A.md");
+    settle(visual);
+    assert_eq!(case.file("A.md"), None);
+    reader.focus_other_pane(visual);
+    settle(visual);
+    assert_eq!(reader.current_rel(visual), "A.md");
+    assert_eq!(reader.note_source(visual), old);
+    assert!(reader.deleted_current(visual));
 }

@@ -6,56 +6,21 @@ use okilum_core::file_editor::FileEditor;
 #[derive(Default)]
 pub(super) struct UndoHistory {
     items: Vec<reader_trash_fs::Trashed>,
+    /// Items put back by Undo, newest last: (canonical vault root, path).
+    /// Redo moves them to Trash again through the same guarded path, so it
+    /// picks system Trash or the vault `.trash` exactly as the first move did.
     redo: Vec<(PathBuf, String)>,
     generation: u64,
     visible: std::rc::Rc<std::cell::Cell<bool>>,
 }
-struct TrashToast;
-
-const TRASH_TOAST_LIFETIME: std::time::Duration = std::time::Duration::from_secs(8);
-
-fn trash_progress(window: &mut Window, cx: &mut App, message: impl Into<SharedString>) {
-    window.push_notification(
-        Notification::new()
-            .id::<TrashToast>()
-            .message(message)
-            .placement(Anchor::BottomRight)
-            .py_2()
-            .autohide(false),
-        cx,
-    );
-}
-
-#[cfg(unix)]
-type Inventory = Vec<(PathBuf, u64, u64, u64, i64, i64)>;
-#[cfg(windows)]
-type Inventory = Vec<(PathBuf, okilum_core::windows_files::Identity, u64, i64, i64)>;
-fn inventory(path: &Path) -> anyhow::Result<Inventory> {
-    let mut pending = vec![path.to_owned()];
-    let mut entries = Vec::new();
-    while let Some(path) = pending.pop() {
-        let meta = std::fs::symlink_metadata(&path)?;
-        if meta.is_dir() {
-            for entry in std::fs::read_dir(&path)? {
-                pending.push(entry?.path());
-            }
-        }
-        #[cfg(unix)]
-        let (volume, index, len, seconds, nanos) = reader_trash_fs::stamp(&path, &meta);
-        #[cfg(unix)]
-        entries.push((path, volume, index, len, seconds, nanos));
-        #[cfg(windows)]
-        {
-            let (identity, len, seconds, nanos) = reader_trash_fs::stamp(&path, &meta)?;
-            entries.push((path, identity, len, seconds, nanos));
-        }
-    }
-    entries.sort();
-    Ok(entries)
-}
-
+use okilum_shell_platform::reader_trash_dialog::{
+    trash_progress, TrashToast, TRASH_TOAST_LIFETIME,
+};
+use okilum_shell_platform::reader_trash_inventory::inventory;
 use okilum_shell_platform::reader_trash_messages::{
-    foreign_vault_notice, in_vault_trash, moved_message, restored_message, same_vault, under,
+    cannot_move_message, folder_file_count, foreign_vault_notice, in_vault_trash,
+    link_stop_message, moved_message, moving_message, preparing_message, restored_message,
+    same_vault, under,
 };
 
 impl Reader {
@@ -106,6 +71,9 @@ impl Reader {
         self.delete_path_guarded(relative, None, false, window, cx);
     }
 
+    /// Windows undoes a creation through `windows_files::undo_created`
+    /// (`reader_creation_undo_windows`), which removes the unchanged item
+    /// instead of filling the Recycle Bin.
     #[cfg(unix)]
     pub(super) fn delete_created_path(
         &mut self,
@@ -116,6 +84,8 @@ impl Reader {
         self.delete_path_guarded(item.relative.clone(), Some(item), false, window, cx);
     }
 
+    /// `redo` re-applies a move the user already made and undid: it keeps the
+    /// rest of the Redo history, while a fresh move starts a new history.
     fn delete_path_guarded(
         &mut self,
         relative: String,
@@ -211,14 +181,7 @@ impl Reader {
         self.trash_pending = true;
         self.trash_undo.visible.set(false);
         self.trash_undo.generation = self.trash_undo.generation.wrapping_add(1);
-        trash_progress(
-            window,
-            cx,
-            format!(
-                "Preparing to move to the {}…",
-                platform::labels::Os::CURRENT.trash()
-            ),
-        );
+        trash_progress(window, cx, preparing_message());
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             for _ in 0..reader_move::SAVE_POLLS {
@@ -302,14 +265,7 @@ impl Reader {
                             Some(&format!("{error:#}")),
                             cx,
                         );
-                        trash_progress(
-                            window,
-                            cx,
-                            format!(
-                                "Cannot move to the {}: {error:#}",
-                                platform::labels::Os::CURRENT.trash()
-                            ),
-                        );
+                        trash_progress(window, cx, cannot_move_message(&format!("{error:#}")));
                         cx.notify();
                     });
                     return;
@@ -339,89 +295,15 @@ impl Reader {
                         } else {
                             name.strip_suffix(".md").unwrap_or(&name).to_string()
                         };
-                        let message = if incoming == 1 {
-                            "1 link will stop opening this item until you Undo.".to_string()
-                        } else {
-                            format!("{incoming} links will stop opening this item until you Undo.")
-                        };
-                        let contents = match count {
-                            0 => None,
-                            1 => Some("1 file".to_string()),
-                            n => Some(format!("{n} files")),
-                        };
-                        window.open_dialog(cx, move |dialog, _, cx| {
-                            let yes = send.clone();
-                            let no = send.clone();
-                            let close = send.clone();
-                            let p = brand::palette(cx);
-                            dialog
-                                .title(platform::labels::Os::CURRENT.move_to_trash())
-                                .width(px(440.))
-                                .child(
-                                    v_flex()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .child(name.clone()),
-                                        )
-                                        .when(directory, |d| {
-                                            d.children(contents.clone().map(|text| {
-                                                div().text_sm().text_color(p.text_muted).child(text)
-                                            }))
-                                        })
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .text_color(p.text_muted)
-                                                .child(message.clone()),
-                                        ),
-                                )
-                                .on_ok(move |_, _, _| {
-                                    let _ = yes.try_send(true);
-                                    true
-                                })
-                                .on_cancel(move |_, _, _| {
-                                    let _ = no.try_send(false);
-                                    true
-                                })
-                                .footer({
-                                    let yes = send.clone();
-                                    let no = send.clone();
-                                    h_flex()
-                                        .justify_end()
-                                        .gap_2()
-                                        .child(
-                                            Button::new("cancel-trash")
-                                                .debug_selector(|| "cancel-trash".into())
-                                                .ghost()
-                                                .label("Cancel")
-                                                .on_click(move |_, window, cx| {
-                                                    let _ = no.try_send(false);
-                                                    window.close_dialog(cx);
-                                                }),
-                                        )
-                                        .child(
-                                            reader_icon_button(
-                                                "confirm-trash",
-                                                Icon::default().path("icons/trash.svg"),
-                                                platform::labels::Os::CURRENT.move_to_trash(),
-                                                cx,
-                                            )
-                                            .danger()
-                                            .debug_selector(|| "confirm-trash".into())
-                                            .on_click(
-                                                move |_, window, cx| {
-                                                    let _ = yes.try_send(true);
-                                                    window.close_dialog(cx);
-                                                },
-                                            ),
-                                        )
-                                })
-                                .on_close(move |_, _, _| {
-                                    let _ = close.try_send(false);
-                                })
-                        });
+                        okilum_shell_platform::reader_trash_dialog::open_link_dialog(
+                            window,
+                            cx,
+                            name,
+                            directory,
+                            folder_file_count(count),
+                            link_stop_message(incoming),
+                            send.clone(),
+                        );
                         true
                     })
                     .unwrap_or(false);
@@ -457,13 +339,20 @@ impl Reader {
                     cx.notify();
                     return None;
                 }
-                trash_progress(
-                    window,
-                    cx,
-                    format!("Moving to the {}…", platform::labels::Os::CURRENT.trash()),
-                );
+                if let Err(error) = this.check_move_editors(std::slice::from_ref(&relative), cx) {
+                    window.remove_notification::<TrashToast>(cx);
+                    this.trash_pending = false;
+                    let reason = format!("{error:#}");
+                    this.link_notice = Some(reason.clone().into());
+                    this.trash_blocked(&relative, &reason, window, cx);
+                    cx.notify();
+                    return None;
+                }
+                trash_progress(window, cx, moving_message());
                 this.trace_trash("trash_system_start", &relative, None, cx);
                 this.track_deleted_note(&Default::default(), cx);
+                // An already retained external version is still the only copy
+                // of that displayed text. Explicit Trash must not discard it.
                 let clear_document = (this.deleted_current().is_none()
                     && this.pane.file_preview.is_none()
                     && !this.pane.current_rel.is_empty()
@@ -535,6 +424,9 @@ impl Reader {
                             })
                         {
                             this.pane.editing = None;
+                            // The confirmed move has a successful Trash
+                            // receipt. Authorize only this document's close;
+                            // its contents are recoverable through Undo.
                             this.pane.deleted_note = None;
                             this.continue_deleted_navigation(
                                 Box::new(|this, window, cx| this.show_empty_vault(window, cx)),
@@ -562,14 +454,7 @@ impl Reader {
                         if this.vault_root == root {
                             Reader::restore_trash_editors(held_editor, cx);
                         }
-                        trash_progress(
-                            window,
-                            cx,
-                            format!(
-                                "Cannot move to the {}: {error:#}",
-                                platform::labels::Os::CURRENT.trash()
-                            ),
-                        );
+                        trash_progress(window, cx, cannot_move_message(&format!("{error:#}")));
                     }
                 }
                 cx.notify();
@@ -595,6 +480,8 @@ impl Reader {
         true
     }
 
+    /// Undo history is scoped to the open vault: items trashed from another
+    /// vault stay in system Trash until that vault is open again.
     pub(super) fn undo_last_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.trash_undo.items.is_empty() || self.trash_pending {
             self.trash_blocked(
@@ -689,6 +576,7 @@ impl Reader {
                 }
                 match result {
                     Ok(_) => {
+                        // `trash_pending` blocked every history change meanwhile.
                         this.trash_undo.items.remove(index);
                         this.trash_undo.redo.push((
                             restored_root.clone(),
@@ -752,6 +640,8 @@ impl Reader {
                                     this.redo_last_trash(window, cx);
                                 } else {
                                     match announced.as_deref() {
+                                        // The toast announced one vault's item; after a
+                                        // vault switch it must not undo another vault's.
                                         Some(root) if !same_vault(root, &this.vault_root) => {
                                             this.explain_foreign_trash(window, cx)
                                         }
@@ -774,6 +664,8 @@ impl Reader {
         .detach();
     }
 
+    /// «Restored» with a Redo glyph button. It shares the Trash toast slot, so
+    /// Escape, the timer and a new move replace it the same way.
     fn show_restored_toast(
         &mut self,
         from_vault: bool,
@@ -783,6 +675,9 @@ impl Reader {
         self.show_history_toast(restored_message(from_vault), true, window, cx);
     }
 
+    /// Redo the last undone move to Trash in the open vault. It runs the full
+    /// guarded move again (save, inventory, link confirmation), so the item
+    /// goes to system Trash, or to the vault `.trash` when the volume has none.
     pub(super) fn redo_last_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.trash_pending || self.note_move_pending {
             self.trash_blocked(
@@ -821,6 +716,8 @@ impl Reader {
             return;
         };
         let message = foreign_vault_notice(trashed);
+        // The explanation takes the Trash toast's slot: it replaces the
+        // Moved to Trash/Undo toast and any earlier explanation (#626).
         self.trash_undo.visible.set(false);
         self.trash_undo.generation = self.trash_undo.generation.wrapping_add(1);
         trash_progress(window, cx, message);

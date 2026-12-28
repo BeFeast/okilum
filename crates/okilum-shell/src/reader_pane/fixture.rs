@@ -718,6 +718,14 @@ impl PaneReader {
         self.entity
             .update_in(v, |r, w, cx| r.delete_path(path.into(), w, cx));
     }
+    pub fn track_deleted_note(&self, v: &mut VisualTestContext) -> bool {
+        self.entity
+            .update(v, |r, cx| r.track_deleted_note(&Default::default(), cx))
+    }
+    pub fn deleted_current(&self, v: &mut VisualTestContext) -> bool {
+        self.entity
+            .read_with(v, |r, _| r.deleted_current().is_some())
+    }
     pub fn undo_last_trash(&self, v: &mut VisualTestContext) {
         self.entity
             .update_in(v, |r, w, cx| r.undo_last_trash(w, cx));
