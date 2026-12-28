@@ -644,6 +644,16 @@ impl PaneReader {
             .read_with(visual, |r, _| r.ui_state.split_restore.is_some())
     }
 
+    pub fn split_restore_stage(&self, visual: &mut VisualTestContext) -> Option<&'static str> {
+        self.entity
+            .read_with(visual, |r, _| r.split_restore_stage())
+    }
+
+    pub fn pending_landing(&self, visual: &mut VisualTestContext) -> bool {
+        self.entity
+            .read_with(visual, |r, _| r.pane.navigation.pending_landing.is_some())
+    }
+
     pub fn scroll_top_item(&self, visual: &mut VisualTestContext) -> usize {
         self.entity.read_with(visual, |r, cx| {
             r.pane

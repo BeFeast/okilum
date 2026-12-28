@@ -35,6 +35,14 @@ impl SplitRestore {
             }
         }
     }
+
+    pub(crate) fn stage_label(&self) -> &'static str {
+        match self {
+            Self::Waiting(_) => "waiting",
+            Self::Opening { .. } => "opening",
+            Self::Landing { .. } => "landing",
+        }
+    }
 }
 
 /// A saved split this build can restore: the current version, a vault note
@@ -64,6 +72,13 @@ fn visits(navigation: &reader_navigation::State, position: Position) -> Vec<Visi
 }
 
 impl Reader {
+    pub(crate) fn split_restore_stage(&self) -> Option<&'static str> {
+        self.ui_state
+            .split_restore
+            .as_ref()
+            .map(SplitRestore::stage_label)
+    }
+
     /// Called from `restore_ui_state` for the active pane's saved note.
     pub(crate) fn queue_split_restore(&mut self, saved: Option<SplitLayout>) {
         self.ui_state.split_restore = saved

@@ -657,17 +657,27 @@ fn restored_split(cx: &mut gpui::TestAppContext, keep_second: bool) -> tempfile:
         fixture.path().join("index"),
         false,
     );
-    for _ in 0..20 {
+    const MAX_FRAMES: usize = 20;
+    let mut trace = Vec::with_capacity(MAX_FRAMES);
+    for frame in 0..MAX_FRAMES {
         visual.update(|window, cx| {
             window.simulate_next_frame(cx);
             window.draw(cx).clear(cx);
         });
         settle(visual);
+        trace.push(format!(
+            "f{frame}: stage={} pending_landing={} document_ready={} active={}",
+            reader.split_restore_stage(visual).unwrap_or("done"),
+            reader.pending_landing(visual),
+            reader.document_ready(visual),
+            reader.current_rel(visual),
+        ));
     }
     assert_eq!(
         reader.current_rel(visual),
         "Meadow.md",
-        "the active note is restored"
+        "the active note is restored; trace:\n{}",
+        trace.join("\n")
     );
     assert!(
         !reader.split_restore_pending(visual),
