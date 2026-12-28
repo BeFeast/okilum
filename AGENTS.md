@@ -180,7 +180,8 @@ Full disk and refused folders (#4347, #4348):
 Slow disk (#4430):
 
 - `slow_fsync_ms: N` (1 to 2000) delays every `fsync` of the app by that time
-  (`acceptance/save-slow-disk.yaml`).
+  (`acceptance/save-slow-disk.yaml`). Such a scenario first waits up to 5 minutes for a quiet rig
+  disk; `result.json` has `disk_pressure` before the start and for each timed step.
 - `vault_text_within: seconds` repeats a step's `vault_text` check for that long; the time it took
   is `vault_text_ms`. Use it after a save: a loaded rig disk can hold one `fsync` for seconds.
 

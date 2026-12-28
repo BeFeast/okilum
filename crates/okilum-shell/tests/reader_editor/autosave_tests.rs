@@ -950,7 +950,12 @@ fn issue4430_save_after_redo_during_an_autosave_runs_right_after_it(cx: &mut Tes
     press(visual, "z");
     press_save(&f, visual);
     assert_eq!(on_disk(&f), "original");
-    press(visual, "y");
+    let redo = if cfg!(target_os = "macos") {
+        "shift-z"
+    } else {
+        "y"
+    };
+    press(visual, redo);
     assert_eq!(text(&f, visual), "aoriginal");
     let input_id = input(&f, visual).entity_id();
     let saves = f.reader.update(visual, |r| r.set_autosaving("aoriginal"));
