@@ -1318,7 +1318,9 @@ fn issue4495_undo_creation_removes_open_drafts_row(cx: &mut TestAppContext) {
     );
     reader.undo_creation(None, visual);
     for _ in 0..12 {
-        visual.executor().advance_clock(Duration::from_millis(100));
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(100));
         visual.run_until_parked();
     }
     assert!(!root.join("Fresh.md").exists(), "creation was undone");
