@@ -1,6 +1,7 @@
 //! A vault HTML attachment's native text preview. Source uses the code viewer.
 use crate::prelude::*;
 use gpui::{list, ListAlignment, ListState};
+use okilum_shell_kit::wrapped_label::wrapped_label;
 use std::{io::Read as _, rc::Rc};
 
 const MAX_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
@@ -125,7 +126,7 @@ impl Render for HtmlPreview {
                         row.pb_3()
                             .text_xl()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(title.clone())
+                            .child(wrapped_label("html-title", title.clone()))
                     } else if let Some(line) = body.get(index - usize::from(has_title)) {
                         row.child(
                             div()
@@ -136,7 +137,7 @@ impl Render for HtmlPreview {
                                     line.text_size(px(font_size * scale))
                                         .font_weight(FontWeight::SEMIBOLD)
                                 })
-                                .child(line.text.clone()),
+                                .child(wrapped_label(("html-body", index), line.text.clone())),
                         )
                     } else {
                         row.text_color(muted).child("No body text")
@@ -155,5 +156,52 @@ impl Render for HtmlPreview {
             .min_h_0()
             .text_size(px(font_size))
             .child(content)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+    use gpui::{px, size, TestAppContext, TestDispatcher};
+
+    #[test]
+    fn hebrew_html_title_and_paragraph_take_all_the_rows_they_need() {
+        let mut cx = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            std::sync::Arc::new(gpui_wgpu::CosmicTextSystem::new("DejaVu Sans")),
+        );
+        cx.update(crate::test_init);
+        for word in [
+            "נמל קטן על החוף ומגדלור גבוה ",
+            "A small harbor on the coast ",
+        ] {
+            let list = ListState::new(3, ListAlignment::Top, px(300.));
+            let text = SharedString::from(word.repeat(7));
+            let line = |text| Line {
+                heading_level: None,
+                list_depth: 0,
+                text,
+            };
+            let preview = HtmlPreview(State::Content {
+                title: text.clone(),
+                body: vec![line(text), line("End".into())].into(),
+                list: list.clone(),
+            });
+            let (_, visual) = cx.add_window_view(|_, _| preview);
+            visual.simulate_resize(size(px(480.), px(800.)));
+            visual.run_until_parked();
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+            let height = |i| list.bounds_for_item(i).unwrap().size.height;
+            // A single line has 8 px below it. Both long rows need at least three lines.
+            let single = height(2) - px(8.);
+            let (title, body) = (height(0), height(1));
+            assert!(
+                title >= single * 3. && body >= single * 3.,
+                "{word}: {title:?}, {body:?}, single {single:?}"
+            );
+        }
+        cx.quit();
     }
 }

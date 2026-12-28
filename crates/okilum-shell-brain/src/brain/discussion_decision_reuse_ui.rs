@@ -1,6 +1,7 @@
 //! Read-only reuse review; pending attempts use the existing guarded editor outbox.
 use super::*;
 use okilum_core::decision_reuse::{self as reuse, Disposition};
+use okilum_shell_kit::wrapped_label::wrapped_label;
 #[derive(Default)]
 pub(super) struct ReuseUi {
     pub active: bool,
@@ -405,11 +406,12 @@ impl BrainView {
             if let Some(conflict) = &self.source_conflict {
                 panel=panel.child(div().text_sm().child("Source conflict: the reviewed choice is preserved. Leave this review for Source, discard the terminal draft, then review the current decision again."));
                 for side in ["base", "current", "proposed"] {
-                    panel = panel.child(div().text_sm().whitespace_normal().child(
+                    panel = panel.child(div().text_sm().whitespace_normal().child(wrapped_label(
+                        side,
                         decode_source(&conflict[side]).unwrap_or_else(|_| {
                             "Current source unavailable within read limit".into()
                         }),
-                    ));
+                    )));
                 }
             }
         }

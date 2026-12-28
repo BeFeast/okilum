@@ -1,4 +1,5 @@
 use super::*;
+use okilum_shell_kit::wrapped_label::wrapped_label;
 use presentation::Step;
 
 /// Title and help for the Waiting step (#3533). The pairing link carries only
@@ -174,9 +175,10 @@ impl Render for SyncSettings {
                                     .flex_1()
                                     .min_w_0()
                                     .gap_1()
-                                    .child(
-                                        div().w_full().whitespace_normal().child(peer.name.clone()),
-                                    )
+                                    .child(div().w_full().whitespace_normal().child(wrapped_label(
+                                        ("sync-peer", index),
+                                        peer.name.clone(),
+                                    )))
                                     .children(presentation::computer_details(observed.vaults).map(
                                         |details| {
                                             div()
@@ -275,7 +277,10 @@ impl Render for SyncSettings {
                                 .flex_1()
                                 .min_w_0()
                                 .gap_1()
-                                .child(div().whitespace_normal().child(computer.name.clone()))
+                                .child(div().whitespace_normal().child(wrapped_label(
+                                    ("sync-computer", index),
+                                    computer.name.clone(),
+                                )))
                                 .child(div().text_xs().text_color(p.text_muted).child(format!(
                                     "{} · {}",
                                     computer.device_id,
@@ -603,7 +608,7 @@ impl SyncSettings {
                     .min_w_0()
                     .whitespace_normal()
                     .text_sm()
-                    .child(status),
+                    .child(wrapped_label("sync-summary", status)),
             );
         let mut actions = h_flex().gap_2().flex_wrap().max_w_full().flex_shrink_0();
         if self.error.is_some() {
@@ -833,12 +838,10 @@ impl SyncSettings {
                         .flex_1()
                         .min_w_0()
                         .gap_1()
-                        .child(
-                            div()
-                                .w_full()
-                                .whitespace_normal()
-                                .child(format!("{} wants to connect", pending.name)),
-                        )
+                        .child(div().w_full().whitespace_normal().child(wrapped_label(
+                            "sync-request",
+                            format!("{} wants to connect", pending.name),
+                        )))
                         .child(
                             div()
                                 .id("sync-approval-device")

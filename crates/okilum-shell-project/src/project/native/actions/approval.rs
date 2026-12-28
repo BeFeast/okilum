@@ -1,5 +1,6 @@
 //! Complete approval context and provider decisions; presentation never grants authority.
 use super::*;
+use okilum_shell_kit::wrapped_label::wrapped_label;
 
 fn approval_kind(request: &Request) -> (&'static str, &'static str) {
     if request.approval_detail.is_some() {
@@ -190,7 +191,11 @@ impl RenderOnce for ApprovalText {
                 }),
             ));
         } else {
-            content = content.child(div().whitespace_normal().child(self.text));
+            content = content.child(
+                div()
+                    .whitespace_normal()
+                    .child(wrapped_label("approval-warning", self.text)),
+            );
         }
         content
     }
@@ -290,7 +295,7 @@ impl Actions {
                         move || format!("approval-app-{request}")
                     })
                     .whitespace_normal()
-                    .child(app.to_owned()),
+                    .child(wrapped_label("approval-app", app.to_owned())),
             );
         }
         card = card.child(ApprovalText {
@@ -318,7 +323,7 @@ impl Actions {
                             move || format!("approval-provider-{field}-{request}")
                         })
                         .whitespace_normal()
-                        .child(text.to_owned()),
+                        .child(wrapped_label(field, text.to_owned())),
                 );
             }
         }

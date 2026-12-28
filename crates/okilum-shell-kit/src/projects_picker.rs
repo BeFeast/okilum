@@ -1,5 +1,6 @@
 //! A shared Projects picker, mounted by the title-bar switcher or command palette.
 //! It never activates a project or starts/contacts a manager on its own.
+use crate::wrapped_label::wrapped_label;
 use gpui::{
     anchored, div, prelude::*, px, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
     Focusable, Global, IntoElement, Pixels, Point, Render, ScrollHandle, Subscription, Window,
@@ -580,7 +581,7 @@ impl ProjectsPicker {
                         div()
                             .whitespace_normal()
                             .font_weight(gpui::FontWeight::NORMAL)
-                            .child(reason),
+                            .child(wrapped_label("project-unavailable", reason)),
                     )
                     .child(
                         h_flex()

@@ -2,6 +2,7 @@
 use super::proposal_outbox::{Disposition, Pending, ProposalJournal};
 use super::proposal_retry_outbox::{self, Pending as PendingRetry, RetryJournal};
 use super::*;
+use okilum_shell_kit::wrapped_label::{wrapped_button_label, wrapped_label};
 use sha2::{Digest, Sha256};
 fn valid_uuid(value: &Value) -> bool {
     value
@@ -737,7 +738,7 @@ impl BrainView {
             rows = rows.child(
                 super::super::brand::control(SharedString::from(id.clone()), cx)
                     .debug_selector(move || id.clone())
-                    .label(label)
+                    .map(|button| wrapped_button_label(button, label))
                     .w_full()
                     .h_auto()
                     .whitespace_normal()
@@ -806,7 +807,7 @@ impl BrainView {
             rows = rows.child(
                 super::super::brand::control(SharedString::from(id.clone()), cx)
                     .debug_selector(move || id.clone())
-                    .label(label)
+                    .map(|button| wrapped_button_label(button, label))
                     .w_full()
                     .h_auto()
                     .whitespace_normal()
@@ -867,17 +868,21 @@ impl BrainView {
             .p_6()
             .gap_3()
             .child(
-                div().text_2xl().child(
+                div().text_2xl().child(wrapped_label(
+                    "proposal-title",
                     record["generated"]["title"]
                         .as_str()
                         .unwrap_or("Suggestion")
                         .to_owned(),
-                ),
+                )),
             )
             .child("Unverified AI proposal")
-            .child(self.proposal_owner_title(&record["goal_id"]));
+            .child(wrapped_label(
+                "proposal-owner",
+                self.proposal_owner_title(&record["goal_id"]),
+            ));
         if let Some(error) = &self.proposals.error {
-            panel = panel.child(error.clone());
+            panel = panel.child(wrapped_label("proposal-error", error.clone()));
         }
         if let Some(notice) = &self.proposals.notice {
             panel = panel.child(notice.clone());
@@ -972,7 +977,7 @@ impl BrainView {
             let excerpt = body.chars().take(2000).collect::<String>();
             panel = panel
                 .child(div().text_lg().child("Captured original input"))
-                .child(excerpt);
+                .child(wrapped_label("proposal-excerpt", excerpt));
             if body.chars().count() > 2000 {
                 panel =
                     panel.child("Preview shortened. The full retained source is available below.");
@@ -995,7 +1000,11 @@ impl BrainView {
                     .child(
                         "Retained original snapshot · read-only · may differ from the current file",
                     )
-                    .child(div().text_sm().child(original.clone()))
+                    .child(
+                        div()
+                            .text_sm()
+                            .child(wrapped_label("proposal-original", original.clone())),
+                    )
                     .child(
                         super::super::brand::control("proposal-copy-frozen-source", cx)
                             .label("Copy retained source")
@@ -1051,10 +1060,19 @@ impl BrainView {
             panel = panel.child("No validated generated content is available.");
         } else {
             panel = panel
-                .child(text(&record["generated"]["rationale"]))
+                .child(wrapped_label(
+                    "proposal-rationale",
+                    text(&record["generated"]["rationale"]),
+                ))
                 .child(div().text_lg().child("Proposed criteria"));
-            for criterion in array(&record["generated"]["criteria"]) {
-                panel = panel.child(format!("• {}", text(&criterion)));
+            for (index, criterion) in array(&record["generated"]["criteria"])
+                .into_iter()
+                .enumerate()
+            {
+                panel = panel.child(wrapped_label(
+                    ("proposal-criterion", index),
+                    format!("• {}", text(&criterion)),
+                ));
             }
             for question in array(&record["generated"]["open_questions"]) {
                 panel = panel.child(format!("Open question: {}", text(&question)));
@@ -1076,12 +1094,18 @@ impl BrainView {
                 record["captured"]["trigger_source"].clone(),
             ),
         ];
-        for citation in array(&record["captured"]["citations"]) {
-            panel = panel.child(format!(
-                "Citation {} · {}\n{}",
-                text(&citation["citation_id"]),
-                text(&citation["locator"]),
-                text(&citation["excerpt"])
+        for (index, citation) in array(&record["captured"]["citations"])
+            .into_iter()
+            .enumerate()
+        {
+            panel = panel.child(wrapped_label(
+                ("proposal-citation", index),
+                format!(
+                    "Citation {} · {}\n{}",
+                    text(&citation["citation_id"]),
+                    text(&citation["locator"]),
+                    text(&citation["excerpt"])
+                ),
             ));
             sources.push((
                 "Current cited file (captured excerpt shown above)".into(),
@@ -1100,7 +1124,7 @@ impl BrainView {
                         SharedString::from(format!("proposal-source-{i}")),
                         cx,
                     )
-                    .label(path.clone())
+                    .map(|button| wrapped_button_label(button, path.clone()))
                     .h_auto()
                     .whitespace_normal()
                     .disabled(self.busy)
@@ -1182,6 +1206,43 @@ mod tests {
     use super::super::proposal_outbox::tests::{detail, journal, receipt, workspace};
     use super::*;
     use ::core::prelude::v1::test;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hebrew_proposal_owner_and_title_wrap_in_the_narrow_sidebar() {
+        struct Sidebar(Entity<BrainView>);
+        impl Render for Sidebar {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.0.update(cx, |brain, cx| {
+                    let title = "נמל קטן על החוף ומגדלור גבוה ".repeat(5);
+                    brain.collection = Collection::Attention;
+                    brain.capabilities = json!({"attention_read":true,"proposal_read":true});
+                    brain.snapshot = json!({"goals":[{"id":"port","title":title}]});
+                    brain.proposals.page =
+                        json!({"items":[{"record":{"id":"sea","generated":{"title":title}}}]});
+                    brain.sidebar(window, cx)
+                })
+            }
+        }
+        let mut cx = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            Arc::new(gpui_wgpu::CosmicTextSystem::new("DejaVu Sans")),
+        );
+        cx.update(crate::test_init);
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            Sidebar(cx.new(|cx| BrainView::new("127.0.0.1:1".parse().unwrap(), window, cx)))
+        });
+        visual.simulate_resize(size(px(960.), px(1100.)));
+        visual.run_until_parked();
+        let owner = visual.debug_bounds("proposal-owner-port").unwrap();
+        let item = visual.debug_bounds("proposal-item-sea").unwrap();
+        assert!(
+            owner.size.height > px(80.) && item.size.height > px(100.),
+            "{owner:?} {item:?}"
+        );
+        cx.quit();
+    }
     #[test]
     fn proposal_deadline_requires_offset_and_retains_absolute_instant() {
         assert_eq!(
