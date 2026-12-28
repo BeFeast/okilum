@@ -193,7 +193,6 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pane.file_preview = None;
         let ticket = self.pane.preparation_ticket();
         let generation = self.pane.navigation.preparation_generation;
         #[cfg(any(test, feature = "reader-test-support"))]

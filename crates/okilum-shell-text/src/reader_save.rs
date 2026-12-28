@@ -110,7 +110,8 @@ impl LifecycleSave {
 
 use okilum_core::file_editor::{PublishedSaveNeedsAttention, UnconfirmedSave};
 
-pub fn publication_notice(error: &anyhow::Error) -> Option<&'static str> {
+/// Consult before errno-based access notices: the cause can also contain EIO.
+fn publication_notice(error: &anyhow::Error) -> Option<&'static str> {
     if let Some(outcome) = error.downcast_ref::<UnconfirmedSave>() {
         return Some(match outcome {
             UnconfirmedSave::UnknownPublication => "The drive did not confirm the save. Your draft and recovery copy are kept. Inspect the file before retrying.",
@@ -120,6 +121,37 @@ pub fn publication_notice(error: &anyhow::Error) -> Option<&'static str> {
     error.is::<PublishedSaveNeedsAttention>().then_some(
         "The save was published, but recovery changed during verification. Your draft is preserved. Inspect the file before saving again.",
     )
+}
+
+/// The editor's notice for a note that went away (the deleted-note notice of
+/// #1986 says more and replaces it).
+pub const MOVED_OR_DELETED_NOTICE: &str = "This file was moved or deleted. Your edits are still here. Copy them or close, keeping a draft.";
+
+pub fn missing_source(error: &anyhow::Error) -> bool {
+    #[cfg(unix)]
+    if okilum_core::unix_publish::is_missing(error) {
+        return true;
+    }
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
+pub fn file_access_notice(error: &anyhow::Error) -> &'static str {
+    if let Some(notice) = publication_notice(error) {
+        return notice;
+    }
+    #[cfg(unix)]
+    if okilum_core::unix_publish::is_unsupported(error) {
+        return "This drive does not support the required safe file operation. Your edits are preserved. Copy them or keep a draft.";
+    }
+    if missing_source(error) {
+        MOVED_OR_DELETED_NOTICE
+    } else {
+        "Okilum couldn’t access this file. Your edits are still here. Copy them or close, keeping a draft."
+    }
 }
 
 #[cfg(test)]
@@ -141,6 +173,17 @@ mod tests {
         }
         assert!(publication_notice(&anyhow::anyhow!("ordinary access failure")).is_none());
         assert!(publication_notice(&anyhow::Error::new(PublishedSaveNeedsAttention)).is_some());
+    }
+    #[test]
+    fn each_access_failure_keeps_its_own_notice() {
+        use std::io::{Error, ErrorKind};
+        let notice = |error: Error| file_access_notice(&anyhow::Error::from(error).context("Save"));
+        assert_eq!(notice(ErrorKind::NotFound.into()), MOVED_OR_DELETED_NOTICE);
+        assert!(notice(ErrorKind::PermissionDenied.into()).contains("couldn’t access"));
+        #[cfg(unix)]
+        for code in [libc::ENOTSUP, libc::EINVAL] {
+            assert!(notice(Error::from_raw_os_error(code)).contains("does not support"));
+        }
     }
 }
 
@@ -169,6 +212,8 @@ pub fn conflict_copy_rel(current_rel: &str) -> String {
     okilum_core::vault::note_path(&path.with_file_name(name))
 }
 
+/// The authored reason an editor could not start, or plain words for an OS
+/// error with no authored context. The raw chain stays in stderr.
 pub fn edit_error_text(error: &anyhow::Error) -> String {
     use std::io::ErrorKind;
     // `downcast_ref` looks through context, so inspect only the outermost layer.

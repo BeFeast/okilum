@@ -129,8 +129,8 @@ use okilum_core::file_editor::{DiskStamp, FileEditor, Save};
 use okilum_core::source_projection::revision::Text as DraftText;
 use okilum_shell_text::reader_editor_format::{image_embed_start, replace_clean_source};
 use okilum_shell_text::reader_save::{
-    conflict_copy_rel, edit_error_text, pending_agents_revision, publication_notice, LifecycleSave,
-    SaveOutcome,
+    conflict_copy_rel, edit_error_text, file_access_notice, missing_source,
+    pending_agents_revision, LifecycleSave, SaveOutcome,
 };
 
 /// The pause in typing after which an edit is saved (#1353).
@@ -238,44 +238,10 @@ pub(super) struct Editing {
     _subscriptions: Vec<Subscription>,
 }
 
-/// The authored reason an editor could not start, or plain words for an OS
-/// error with no authored context. The raw chain stays in stderr.
-/// The editor's notice for a note that went away (the deleted-note notice of
-/// #1986 says more and replaces it).
-pub(super) const MOVED_OR_DELETED_NOTICE: &str = "This file was moved or deleted. Your edits are still here. Copy them or close, keeping a draft.";
+pub(super) use okilum_shell_text::reader_save::MOVED_OR_DELETED_NOTICE;
 
 const DRAFT_WRITE_NOTICE: &str =
     "The recovery copy couldn’t be saved. Keep this window open and retry Save or copy your draft.";
-
-fn missing_source(error: &anyhow::Error) -> bool {
-    if error.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-    }) {
-        return true;
-    }
-    #[cfg(unix)]
-    if error
-        .chain()
-        .any(|cause| cause.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT))
-    {
-        return true;
-    }
-    false
-}
-
-fn file_access_notice(error: &anyhow::Error) -> &'static str {
-    if let Some(notice) = publication_notice(error) {
-        return notice;
-    }
-    #[cfg(unix)]
-    if missing_source(error) {
-        MOVED_OR_DELETED_NOTICE
-    } else {
-        "Okilum couldn’t access this file. Your edits are still here. Copy them or close, keeping a draft."
-    }
-}
 
 impl Reader {
     /// Rules-scope decision for the open source, taken before a save borrows it.
