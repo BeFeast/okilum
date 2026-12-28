@@ -4202,6 +4202,18 @@ fn cold_and_warm_delivery_preserve_existing_reader(cx: &mut TestAppContext) {
         3,
         "no derived files in canonical folder"
     );
+    // Release the live Reader's cache and state handles before deleting the
+    // fixture. Windows refuses to delete files still held open by the app.
+    drop(sender);
+    drop(first);
+    cx.update(|cx| {
+        for handle in cx.windows() {
+            handle
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+        }
+    });
+    cx.run_until_parked();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
