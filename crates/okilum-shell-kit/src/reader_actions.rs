@@ -32,6 +32,24 @@ pub fn focus_drawn_in_reader(window: &Window) -> bool {
         .any(|context| context.contains(READER_CONTEXT))
 }
 
+/// Menus, pickers and name fields drawn inside the Reader. While one has focus
+/// the side buttons do nothing: the note must not change under it.
+const OVERLAY_CONTEXTS: [&str; 13] = [
+    "CommandMenu",
+    "DraftTypePicker",
+    "InlineCreate",
+    "InlineRename",
+    "LogSaving",
+    "MoveFolderPicker",
+    "PopupMenu",
+    "ProjectsPicker",
+    "QuickOpen",
+    "ShortcutSheet",
+    "TitleNavMenu",
+    "VaultSwitcher",
+    "VideoFullscreen",
+];
+
 /// Install before the Reader's children so their click and selection handlers
 /// never see side buttons. They move the active pane's history even when the
 /// pointer is over the inactive pane, sidebar or header. `LogBack` is what Back
@@ -74,7 +92,10 @@ fn dispatch_navigation<LogBack: gpui::Action + Default>(
 
     let contexts = window.context_stack();
     let has = |name: &str| contexts.iter().any(|context| context.contains(name));
-    if !has(READER_CONTEXT) || has("PopupMenu") || has("QuickOpen") || window.has_active_dialog(cx)
+    if !has(READER_CONTEXT)
+        || OVERLAY_CONTEXTS.iter().any(|name| has(name))
+        || window.has_active_dialog(cx)
+        || window.has_active_sheet(cx)
     {
         return;
     }
