@@ -207,8 +207,8 @@ impl Reader {
                 let _ = this.update(cx, |this, _| this.trash_pending = false);
                 return;
             }
-            let own_paths = this
-                .update(cx, |this, cx| this.trash_editor_paths(&relative, cx))
+            let mut own_paths = this
+                .update(cx, |this, cx| this.trash_paths(&relative, cx))
                 .unwrap_or_default();
             let scan_root = root.clone();
             let scan_relative = relative.clone();
@@ -363,27 +363,24 @@ impl Reader {
                         this.pane.navigation.generation,
                     )
                 });
-                let editor = this.take_trash_editors(&relative, cx);
+                let editor = this.take_trash_editors(&relative, &mut own_paths, cx);
                 Some((editor, clear_document))
             });
             let (held_editor, clear_document) = match held {
                 Ok(Some(editor)) => editor,
                 _ => return,
             };
-            let has_editor = !held_editor.is_empty();
             let move_root = root.clone();
             let move_relative = relative.clone();
             let move_creation = creation.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let _late_guard = match own_paths.into_iter().find(|_| !has_editor) {
-                        Some(path) => Some(FileEditor::reserve_destination(
-                            &path,
-                            &state.join("editor-drafts"),
-                        )?),
-                        None => None,
-                    };
+                    let drafts = state.join("editor-drafts");
+                    let guards = own_paths.iter();
+                    let _late_guards = guards
+                        .map(|path| FileEditor::reserve_destination(path, &drafts))
+                        .collect::<anyhow::Result<Vec<_>>>()?;
                     anyhow::ensure!(
                         inventory(&move_root.join(&move_relative))? == before,
                         "The item changed since confirmation. Nothing was moved; try again"
@@ -452,7 +449,7 @@ impl Reader {
                             cx,
                         );
                         if this.vault_root == root {
-                            Reader::restore_trash_editors(held_editor, cx);
+                            this.restore_trash_editors(held_editor, cx);
                         }
                         trash_progress(window, cx, cannot_move_message(&format!("{error:#}")));
                     }

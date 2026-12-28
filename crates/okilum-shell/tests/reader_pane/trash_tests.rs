@@ -553,21 +553,86 @@ fn issue4463_the_active_note_keeps_its_title_and_contents(cx: &mut TestAppContex
     assert_eq!(reader.outline_list_count(visual), headings);
 }
 
-/// A note with damaged UTF-8 stays read-only when the note beside it goes.
+/// A note with damaged UTF-8 keeps its banner when the note beside it goes.
 #[gpui::test]
-fn issue4463_a_damaged_active_note_stays_read_only(cx: &mut TestAppContext) {
+fn issue4463_a_damaged_active_note_keeps_its_banner(cx: &mut TestAppContext) {
     let case = Case::new();
     let damaged = b"# B\n\nBody \xff B.\n";
     std::fs::write(case.root.join("B.md"), damaged).unwrap();
     let (reader, visual) = case.window(cx, "A.md", "B.md");
-    reader.toggle_source(visual);
-    settle(visual);
-    assert_eq!(reader.editing_value(visual), None, "control: read-only");
+    let banner = "note-encoding-notice";
+    assert!(visual.debug_bounds(banner).is_some(), "control: the banner");
     reader.delete_path(visual, "A.md");
     settle(visual);
     assert_eq!(case.file("A.md"), None);
+    assert!(visual.debug_bounds(banner).is_some());
     reader.toggle_source(visual);
     settle(visual);
     assert_eq!(reader.editing_value(visual), None);
     assert_eq!(std::fs::read(case.root.join("B.md")).unwrap(), damaged);
+}
+
+/// A move that fails after the editors were taken gives them back, in this
+/// window and in another one.
+#[gpui::test]
+fn issue4463_a_failed_trash_gives_the_editors_back(cx: &mut TestAppContext) {
+    let case = Case::new();
+    std::fs::write(case.root.join("Ref.md"), "See [[F/D]].\n").unwrap();
+    let mut second = cx.clone();
+    let (reader, visual) = case.window(cx, "F/D.md", "B.md");
+    let (editor, other) = case.window(&mut second, "F/E.md", "C.md");
+    edit_other(&reader, visual, "one ");
+    settle(visual);
+    edit_other(&editor, other, "two ");
+    settle(other);
+    settle(visual);
+    let d = reader
+        .other_editing_value(visual)
+        .expect("control: D edited");
+    let e = editor
+        .other_editing_value(other)
+        .expect("control: E edited");
+    reader.delete_path(visual, "F");
+    wait_confirm(visual);
+    std::fs::write(case.root.join("F/New.md"), "new\n").unwrap();
+    click_confirm(visual);
+    settle(visual);
+    settle(other);
+    assert_eq!(case.file("F/D.md"), Some(d.clone()));
+    assert_eq!(case.file("F/E.md"), Some(e.clone()));
+    assert_eq!(reader.other_editing_value(visual), Some(d));
+    assert_eq!(editor.other_editing_value(other), Some(e));
+    reader.focus_other_pane(visual);
+    settle(visual);
+    reader.type_text(visual, "more ");
+    settle(visual);
+    assert!(case.file("F/D.md").unwrap().contains("more "));
+}
+
+/// An editor closed while the link question is open no longer protects its
+/// note, so the move has to: another program editing it stops the Trash.
+#[gpui::test]
+fn issue4463_a_note_closed_during_the_link_question_is_reserved(cx: &mut TestAppContext) {
+    let case = Case::new();
+    std::fs::write(case.root.join("Ref.md"), "See [[F/D]].\n").unwrap();
+    let (reader, visual) = case.window(cx, "F/D.md", "F/E.md");
+    edit_other(&reader, visual, "one ");
+    settle(visual);
+    reader.start_editing(visual, "two ");
+    settle(visual);
+    let d = reader.other_editing_value(visual);
+    assert!(d.is_some(), "control: D is edited");
+    reader.delete_path(visual, "F");
+    wait_confirm(visual);
+    reader.toggle_source(visual);
+    visual.run_until_parked();
+    assert_eq!(reader.editing_value(visual), None, "control: E is closed");
+    let drafts = case.dir.path().join("state/editor-drafts");
+    let lock = FileEditor::reserve_destination(&case.root.join("F/E.md"), &drafts)
+        .expect("control: the closed editor released its lock");
+    click_confirm(visual);
+    settle(visual);
+    assert!(case.file("F/E.md").is_some(), "another program edits E");
+    assert_eq!(reader.other_editing_value(visual), d);
+    drop(lock);
 }

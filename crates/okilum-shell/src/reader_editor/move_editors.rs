@@ -6,6 +6,7 @@ use super::*;
 use explicit_save::ExplicitSave;
 use okilum_core::link_rewrite::{moved_path, Applied, Operation, Preview};
 use okilum_shell_text::reader_move::{display_name, same_move_root, touches, unsaved_edits};
+use std::collections::BTreeSet;
 
 struct MovePane<R> {
     reader: WeakEntity<Reader>,
@@ -470,8 +471,7 @@ impl Reader {
     }
 
     fn hits_trash(rel: &str, reader: &Self) -> bool {
-        let paths = [rel.to_owned()];
-        touches(&paths, reader.selected_file()) || touches(&paths, &reader.pane.current_rel)
+        Self::editor_in_trash(rel, reader) || touches(&[rel.to_owned()], &reader.pane.current_rel)
     }
 
     /// The editor of another file shown over a trashed note stays as it is.
@@ -479,7 +479,7 @@ impl Reader {
         touches(&[rel.to_owned()], reader.selected_file())
     }
 
-    pub(crate) fn trash_editor_paths(&mut self, rel: &str, cx: &mut Context<Self>) -> Vec<PathBuf> {
+    pub(crate) fn trash_paths(&mut self, rel: &str, cx: &mut Context<Self>) -> BTreeSet<PathBuf> {
         let root = self.vault_root.clone();
         self.for_each_vault_pane(cx, |r, _| {
             (r.pane.editing.is_some() && Self::editor_in_trash(rel, r))
@@ -490,35 +490,39 @@ impl Reader {
         .collect()
     }
 
+    /// `paths` keeps those no taken editor holds the lock of: the caller reserves them.
     pub(crate) fn take_trash_editors(
         &mut self,
         rel: &str,
+        paths: &mut BTreeSet<PathBuf>,
         cx: &mut Context<Self>,
-    ) -> Vec<(WeakEntity<Reader>, reader_panes::PaneId, Editing)> {
-        self.for_each_vault_pane(cx, |r, _| {
-            Self::editor_in_trash(rel, r)
-                .then(|| r.pane.editing.take())
-                .flatten()
-        })
-        .into_iter()
-        .filter_map(|p| p.found.map(|e| (p.reader, p.pane, e)))
-        .collect()
+    ) -> Vec<(reader_panes::PaneId, String, Editing)> {
+        let taken = self.for_each_vault_pane(cx, |r, _| {
+            let within = Self::editor_in_trash(rel, r);
+            let editing = r.pane.editing.take_if(|_| within)?;
+            Some((r.pane.id(), r.selected_file().to_owned(), editing))
+        });
+        let held: Vec<_> = taken.into_iter().filter_map(|pane| pane.found).collect();
+        let locked = held.iter().filter(|(.., e)| e.store.owns_lock());
+        let locked: Vec<_> = locked.map(|(_, n, _)| self.vault_root.join(n)).collect();
+        paths.retain(|path| !locked.contains(path));
+        held
     }
 
+    /// Back to the panes that still show the same file.
     pub(crate) fn restore_trash_editors(
-        held: Vec<(WeakEntity<Reader>, reader_panes::PaneId, Editing)>,
+        &mut self,
+        mut held: Vec<(reader_panes::PaneId, String, Editing)>,
         cx: &mut Context<Self>,
     ) {
-        for (reader, pane, editing) in held {
-            let _ = reader.update(cx, |r, cx| {
-                let mut editing = Some(editing);
-                r.for_each_pane(cx, |r, _| {
-                    if r.pane.id() == pane && r.pane.editing.is_none() {
-                        r.pane.editing = editing.take();
-                    }
-                });
-            });
-        }
+        self.for_each_vault_pane(cx, |r, _| {
+            let shown = |(pane, note, _): &(_, String, _)| {
+                *pane == r.pane.id() && note == r.selected_file() && r.pane.editing.is_none()
+            };
+            if let Some(ix) = held.iter().position(shown) {
+                r.pane.editing = Some(held.swap_remove(ix).2);
+            }
+        });
     }
 
     /// Closes every pane that showed the trashed path, in every window.
