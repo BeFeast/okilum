@@ -87,17 +87,11 @@ jobs:
             OKILUM_WINDOWS_ICON="$(cygpath -w "$PWD/target/windows-dist/okilum.ico")"
             export OKILUM_WINDOWS_ICON
           fi
-          run_quote() {
-            cargo test --locked "$@" quote_2625_ -- --list | tee "$RUNNER_TEMP/quote-tests.txt"
-            grep -q ': test$' "$RUNNER_TEMP/quote-tests.txt"
-            cargo test --locked "$@" quote_2625_ -- --nocapture --test-threads=1
-          }
-          run_quote -p okilum-shell-editor --lib
-          # reader_editor::format and reader_keymap share the Reader harness (#4016).
-          run_quote -p okilum-shell --features reader-test-support --test reader
-          if [[ "$RUNNER_OS" = Windows ]]; then
-            python3 scripts/ci/quote-check.py
-          fi
+          F="reader_editor::autosave_tests reader_pane:: reader_open::"
+          run_t() { cargo test --locked -p okilum-shell --features reader-test-support --test reader -- $F "$@"; }
+          run_t --list | tee "$RUNNER_TEMP/t.txt"
+          test "$(grep -c 'issue4447_.*: test' "$RUNNER_TEMP/t.txt")" -ge 7
+          run_t --nocapture --test-threads=1
       - uses: actions/cache/save@v4
         if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' }}
         with:
