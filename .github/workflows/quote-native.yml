@@ -80,24 +80,24 @@ jobs:
             python3 scripts/updater/sparkle.py prepare --archive "$archive" --destination vendor/sparkle
             echo "DYLD_FRAMEWORK_PATH=$PWD/vendor/sparkle" >> "$GITHUB_ENV"
           fi
-      - name: Run native Quote keyboard, menu and Undo regressions
+      - name: Run native #4495 Open / Drafts, Trash and creation-undo regressions
         shell: bash
         run: |
           if [[ "$RUNNER_OS" = Windows ]]; then
             OKILUM_WINDOWS_ICON="$(cygpath -w "$PWD/target/windows-dist/okilum.ico")"
             export OKILUM_WINDOWS_ICON
           fi
-          run_quote() {
-            cargo test --locked "$@" quote_2625_ -- --list | tee "$RUNNER_TEMP/quote-tests.txt"
-            grep -q ': test$' "$RUNNER_TEMP/quote-tests.txt"
-            cargo test --locked "$@" quote_2625_ -- --nocapture --test-threads=1
-          }
-          run_quote -p okilum-shell-editor --lib
-          # reader_editor::format and reader_keymap share the Reader harness (#4016).
-          run_quote -p okilum-shell --features reader-test-support --test reader
-          if [[ "$RUNNER_OS" = Windows ]]; then
-            python3 scripts/ci/quote-check.py
-          fi
+          cargo test --locked -p okilum-core --lib -- recycle_bin --nocapture
+          cargo test --locked -p okilum-shell-platform --lib -- reader_trash --list | tee "$RUNNER_TEMP/plat.txt"
+          grep -q 'relative_paths_handles_single_file_folder_and_separators: test' "$RUNNER_TEMP/plat.txt"
+          cargo test --locked -p okilum-shell-platform --lib -- reader_trash --nocapture
+          F="reader_pane:: reader_open:: reader_trash:: reader_create::tests::issue4495_"
+          run_t() { cargo test --locked -p okilum-shell --features reader-test-support --test reader -- $F "$@"; }
+          run_t --list | tee "$RUNNER_TEMP/t.txt"
+          grep -q 'issue4495_undo_creation_removes_open_drafts_row: test' "$RUNNER_TEMP/t.txt"
+          # The Trash tests of the panes exist on Unix only.
+          if [[ "$RUNNER_OS" != Windows ]]; then test "$(grep -c 'issue4495_.*: test' "$RUNNER_TEMP/t.txt")" -ge 4; fi
+          run_t --nocapture --test-threads=1
       - uses: actions/cache/save@v4
         if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' }}
         with:
