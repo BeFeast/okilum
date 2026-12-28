@@ -4453,13 +4453,17 @@ impl Reader {
         }
         match result {
             Ok(vault) => {
-                // Only the notice of this folder is over, not one shown since (#4396).
-                let listed = |(folder, _): &mut (String, _)| *folder == refresh.folder;
-                if let Some((_, notice)) = self.quick_folder_error.take_if(listed) {
-                    if self.clear_window_notice(|shown| *shown == notice) {
-                        cx.notify();
-                    }
+                // A successful listing ends every occurrence for this folder.
+                let mut errors = std::mem::take(&mut self.quick_folder_errors);
+                if self.clear_window_notice(|shown| {
+                    errors
+                        .iter()
+                        .any(|(folder, notice)| *folder == refresh.folder && shown == notice)
+                }) {
+                    cx.notify();
                 }
+                errors.retain(|(folder, _)| *folder != refresh.folder);
+                self.quick_folder_errors = errors;
                 let mut entries: Vec<_> = self
                     .vault
                     .entries
@@ -4500,7 +4504,16 @@ impl Reader {
             Err(error) => {
                 let notice: reader_toast::Notice =
                     format!("{}{error:#}", reader_toast::FOLDER_NOTICE).into();
-                self.quick_folder_error = Some((refresh.folder, notice.clone()));
+                // The new notice replaces the active pane's. Keep an older
+                // occurrence only while the other pane still shows it.
+                let other = self
+                    .split
+                    .as_ref()
+                    .and_then(|split| split.other.notice.as_ref());
+                self.quick_folder_errors
+                    .retain(|(_, notice)| Some(notice) == other);
+                self.quick_folder_errors
+                    .push((refresh.folder, notice.clone()));
                 self.link_notice = Some(notice);
                 cx.notify();
             }

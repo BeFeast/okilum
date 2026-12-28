@@ -164,7 +164,8 @@ impl Reader {
                                 Ok(watch) => Some(watch),
                                 Err(cause) => {
                                     error = Some(format!(
-                                        "Automatic note updates unavailable: {cause}"
+                                        "{}{cause}",
+                                        reader_toast::NOTE_WATCHER_NOTICE
                                     ));
                                     None
                                 }
@@ -210,7 +211,7 @@ impl Reader {
                                 } else if changed {
                                     // The window has one such watch.
                                     if reader.clear_window_notice(|n| {
-                                        n.starts_with("Automatic note updates unavailable:")
+                                        n.starts_with(reader_toast::NOTE_WATCHER_NOTICE)
                                     }) {
                                         cx.notify();
                                     }

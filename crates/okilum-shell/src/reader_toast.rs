@@ -41,10 +41,16 @@ pub(super) fn bottom_space(window: &mut Window, cx: &mut App) -> Pixels {
 
 pub(super) const SEARCH_NOTICE: &str = "Updating search data…";
 pub(super) const WATCHER_NOTICE: &str = "Automatic folder updates unavailable: ";
+pub(super) const NOTE_WATCHER_NOTICE: &str = "Automatic note updates unavailable: ";
 pub(super) const FOLDER_NOTICE: &str = "Cannot list folder: ";
 /// How the notices about the window begin, whichever pane was active when they
 /// came. They are shown without the name of a pane.
-const WINDOW_NOTICES: [&str; 3] = [SEARCH_NOTICE, WATCHER_NOTICE, FOLDER_NOTICE];
+const WINDOW_NOTICES: [&str; 4] = [
+    SEARCH_NOTICE,
+    WATCHER_NOTICE,
+    NOTE_WATCHER_NOTICE,
+    FOLDER_NOTICE,
+];
 
 /// What the window shows: the active pane's notice, then the other pane's.
 pub(super) fn notice_text([own, other]: &[Option<Notice>; 2]) -> Option<String> {

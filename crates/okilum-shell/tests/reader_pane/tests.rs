@@ -1176,6 +1176,38 @@ fn issue4430_a_window_notice_ends_in_either_pane(cx: &mut gpui::TestAppContext) 
     assert_eq!(shown.as_deref(), Some(refused), "without a pane's name");
 }
 
+#[gpui::test]
+fn issue4447_folder_recovery_clears_both_occurrences(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    reader.open_beside(visual, "B.md");
+    settle(visual);
+    let refused = "Cannot list folder: Permission denied";
+    reader.list_folder(visual, true);
+    reader.focus_other_pane(visual);
+    settle(visual);
+    assert_eq!(reader.shown_notice(visual).as_deref(), Some(refused));
+    reader.list_folder(visual, true);
+    assert_eq!(reader.link_notice(visual).as_deref(), Some(refused));
+    reader.list_folder(visual, false);
+    assert_eq!(reader.shown_notice(visual), None);
+    reader.focus_other_pane(visual);
+    settle(visual);
+    assert_eq!(reader.shown_notice(visual), None);
+}
+
+#[gpui::test]
+fn issue4447_note_watcher_notice_is_about_the_window(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    reader.open_beside(visual, "B.md");
+    settle(visual);
+    let warning = "Automatic note updates unavailable: Permission denied";
+    reader.set_notice(visual, warning);
+    reader.focus_other_pane(visual);
+    settle(visual);
+    assert_eq!(reader.link_notice(visual), None);
+    assert_eq!(reader.shown_notice(visual).as_deref(), Some(warning));
+}
+
 /// #4438: typing while an automatic save is writing and leaving for the other
 /// pane must still save the later text while the first pane stays inactive,
 /// without touching the active pane.

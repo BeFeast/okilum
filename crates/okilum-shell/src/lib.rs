@@ -673,8 +673,8 @@ struct Reader {
     watcher: Option<VaultWatcher>,
     quick_folders: std::collections::BTreeSet<String>,
     quick_folder_refreshes: std::collections::BTreeMap<String, Arc<()>>,
-    /// The folder whose refused listing was told last, and that notice.
-    quick_folder_error: Option<(String, reader_toast::Notice)>,
+    /// The refused folder listing associated with each pane’s current notice.
+    quick_folder_errors: Vec<(String, reader_toast::Notice)>,
     watcher_generation: u64,
     /// The independent selected-document watcher owns current canonical source.
     open_note_watch: Option<(PathBuf, String)>,

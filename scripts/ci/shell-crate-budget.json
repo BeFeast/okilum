@@ -2,7 +2,7 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR. A split PR that moves tests out of the shell adds their modules to the Reader harness crates/okilum-shell/tests/reader.rs, keeping the module paths, and adds no new [[test]] target: every okilum-shell test binary links the whole shell (~1.2 GB with debug info), and ~115 separate targets filled the CI runner disk (#4016). Only a suite that needs its own global allocator or other process-wide setup gets its own binary (tests/reader_incremental.rs).",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 108000,
+      "max_lines": 108028,
       "measured": {
         "lines": 106866,
         "commit": "Shell split: move mounted menu, vault, image, batch and IME tests out and the termination signals to okilum-shell-platform (Refs #3241)",
@@ -12,11 +12,18 @@
       },
       "raised": [
         {
-          "to": 108000,
-          "from": 107870,
-          "pr": "#4484",
+          "to": 108028,
+          "from": 107925,
+          "issue": "#4484",
           "date": "2026-12-28",
-          "reason": "Open / Drafts Trash and Undo (#4484): origin/main 025fe92b4 measured 107,868 lines (headroom 2). Pure inventory path extraction lives in okilum-shell-platform/src/reader_trash_inventory.rs; the +103 net lines in reader_open_drafts.rs, reader_editor/move_editors.rs and reader_trash.rs wire Reader's open_drafts.vault, Editors global, retained deleted-note state and UndoHistory (branch measures 107,971, headroom 29). Splitting Reader open-drafts and Trash orchestration into okilum-shell-* crates is tracked by epic #3241."
+          "reason": "Open / Drafts follows the Trash and its Undo in every window: the list, the open windows, a retained deleted note and the Undo history are all state of the Reader. The branch adds 103 lines and retains the prior two lines of headroom. The list of trashed paths lives in okilum-shell-platform."
+        },
+        {
+          "to": 107925,
+          "from": 107870,
+          "issue": "#4447",
+          "date": "2026-12-28",
+          "reason": "Keep conflict resolution and its write ordering in the Reader, track folder listing notice occurrences across panes, and expose the mounted regression controls. The branch adds 55 lines, among them the recovery draft written when a conflict copy is refused, and retains the prior two lines of headroom."
         },
         {
           "to": 243340,
