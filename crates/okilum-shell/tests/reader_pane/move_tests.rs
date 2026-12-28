@@ -520,13 +520,16 @@ fn issue4464_header_rename_returns_the_pane_shortcut(cx: &mut TestAppContext) {
     assert_eq!(reader.current_rel(visual), "B.md");
 }
 
+/// After Escape, the same name or a new one the keys reach the editor again.
+/// After a refusal they go on correcting the name, never into the note.
 #[gpui::test]
-fn issue4464_header_cancel_and_refusal_return_typing_to_the_editor(cx: &mut TestAppContext) {
-    for (name, key) in [
-        ("Unused", "escape"),
-        ("B", "enter"),
-        ("C", "enter"),
-        ("New", "enter"),
+fn issue4464_keys_after_a_header_rename_go_where_they_are_expected(cx: &mut TestAppContext) {
+    for (name, key, refused) in [
+        ("Unused", "escape", false),
+        ("C", "enter", false),
+        ("New", "enter", false),
+        ("B", "enter", true),
+        (" ", "enter", true),
     ] {
         let case = Case::new();
         let (reader, visual) = case.window(cx, "B.md", "C.md");
@@ -537,17 +540,20 @@ fn issue4464_header_cancel_and_refusal_return_typing_to_the_editor(cx: &mut Test
         visual.simulate_keystrokes(key);
         settle(visual);
         let expected = if name == "New" { "New.md" } else { "C.md" };
-        assert_eq!(reader.current_rel(visual), expected);
-        assert_eq!(
-            reader.editing_value(visual).as_deref(),
-            Some("before # C\n\nBody C.\n")
-        );
+        assert_eq!(reader.current_rel(visual), expected, "{name:?}");
+        let text = "before # C\n\nBody C.\n";
+        assert_eq!(reader.editing_value(visual).as_deref(), Some(text));
         visual.simulate_input("after");
         settle(visual);
-        assert!(
-            reader.editing_value(visual).unwrap().contains("after"),
-            "{name}"
-        );
+        let value = reader.editing_value(visual).unwrap();
+        assert_eq!(value.contains("after"), !refused, "{name:?}: {value:?}");
+        if refused {
+            visual.simulate_keystrokes("enter");
+            settle(visual);
+            let corrected = format!("{name}after.md");
+            assert_eq!(reader.current_rel(visual), corrected, "{name:?}");
+            assert_eq!(reader.editing_value(visual).as_deref(), Some(text));
+        }
         assert_eq!(case.file("B.md").unwrap(), "# B\n\nBody B.\n");
         visual.update(|window, _| window.remove_window());
     }

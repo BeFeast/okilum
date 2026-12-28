@@ -74,8 +74,9 @@ impl Reader {
         }
     }
 
-    fn rename_error(&mut self, message: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus_after_header_rename(window, cx);
+    /// The name field keeps the focus: the next keys correct the name and must
+    /// not reach the note.
+    fn rename_error(&mut self, message: String, cx: &mut Context<Self>) {
         self.complete_batch_item(Err(message.clone()));
         let (operation, path) = match &self.renaming {
             Some(r) => ("rename", r.path.as_str()),
@@ -372,7 +373,6 @@ impl Reader {
         let from = rename.path.clone();
         let value = rename.input.read(cx).value().to_string();
         if value.trim().is_empty() {
-            self.focus_after_header_rename(window, cx);
             if let Some(rename) = self.renaming.as_mut() {
                 rename.error = Some("Enter a name.".into());
                 rename.error_input = Some(value);
@@ -392,7 +392,7 @@ impl Reader {
         };
         match result {
             Ok(()) => self.set_rename_disabled(true, cx),
-            Err(error) => self.rename_error(format!("{error:#}"), window, cx),
+            Err(error) => self.rename_error(format!("{error:#}"), cx),
         }
         cx.notify();
     }
@@ -447,7 +447,7 @@ impl Reader {
                     Err(anyhow::anyhow!("The open vault changed; start again"))
                 };
                 if let Err(error) = result {
-                    this.rename_error(format!("{error:#}"), window, cx);
+                    this.rename_error(format!("{error:#}"), cx);
                 }
                 cx.notify();
             });
@@ -559,7 +559,6 @@ impl Reader {
                     if cancel.check().is_err() {
                         this.complete_batch_item(Err("Move cancelled.".into()));
                         this.note_move_pending = false;
-                        this.focus_after_header_rename(window, cx);
                         this.set_rename_disabled(false, cx);
                         cx.notify();
                         return None;
@@ -594,7 +593,7 @@ impl Reader {
                         }
                         Err(error) => {
                             this.note_move_pending = false;
-                            this.rename_error(format!("{error:#}"), window, cx);
+                            this.rename_error(format!("{error:#}"), cx);
 
                             cx.notify();
                             None
@@ -665,7 +664,7 @@ impl Reader {
             Ok(task) => task,
             Err(error) => {
                 self.note_move_pending = false;
-                self.rename_error(format!("{error:#}"), window, cx);
+                self.rename_error(format!("{error:#}"), cx);
 
                 cx.notify();
                 return;
@@ -705,7 +704,7 @@ impl Reader {
         match result {
             Err(error) => {
                 self.sync_move_input(window, cx);
-                self.rename_error(format!("{error:#}"), window, cx);
+                self.rename_error(format!("{error:#}"), cx);
             }
             Ok(moved) => {
                 self.complete_batch_item(Ok(()));
