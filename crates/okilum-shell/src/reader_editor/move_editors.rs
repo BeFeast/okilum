@@ -163,7 +163,7 @@ impl Reader {
         let Some(editing) = self.pane.editing.as_ref() else {
             return false;
         };
-        if editing.autosaving.is_some() && editing.save_asked() {
+        if editing.autosaving.is_some() && (editing.save_asked() || editing.exit.is_some()) {
             return true;
         }
         // These need the person, and a failed save is not repeated by itself.

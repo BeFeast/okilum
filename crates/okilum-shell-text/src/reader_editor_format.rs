@@ -1,8 +1,9 @@
 //! Formatting actions, keybindings, Format menu, and typed-text autoformat hook
 //! extracted from `reader_editor/format.rs` (epic #3241). Action names remain
 //! `okilum::*` so user keymaps and the action inventory golden list are unchanged.
-use gpui::{App, Menu, MenuItem};
+use gpui::{App, Context, Menu, MenuItem, Window};
 use gpui_base::input::{TypedEdit, TypedText, TypedTextHook};
+use okilum_shell_editor::editor_ext::EditorSourceExt;
 use okilum_shell_editor::reader_editor::format::pairs::{self, Pairing};
 use okilum_shell_kit::actions::{FormatCode, RepairCode, ValidateCode};
 use okilum_shell_kit::reader_actions::PARAGRAPH_KEY;
@@ -141,4 +142,100 @@ pub fn typed_hook() -> TypedTextHook {
         let text = okilum_core::source_projection::revision::Text::from_rope(input.text.clone());
         typed_text(&text, input.selection.clone(), ch, pairing)
     })
+}
+
+/// A disk reload keeps the native editor entity, focus, cursor and viewport.
+/// set_value deliberately clears undo: the old base must not be undoable over
+/// a newly arrived remote version without another revision-checked save.
+pub fn replace_clean_source(
+    input: &mut gpui_component::input::EditorState,
+    text: String,
+    window: &mut Window,
+    cx: &mut Context<gpui_component::input::EditorState>,
+) {
+    let selection = input.selected_range();
+    let cursor = input.cursor();
+    let directed = if cursor == selection.start && !selection.is_empty() {
+        selection.end..selection.start
+    } else {
+        selection
+    };
+    let scroll = input.scroll_offset();
+    input.set_value(text, window, cx);
+    input.set_selected_range_preserving_view(directed, cursor, cx);
+    input.set_scroll_offset(scroll, cx);
+}
+
+/// Where a rendered block made of one image embed (`![[x.png]]` or
+/// `![alt](x.png)`) starts its embed, past any indentation; None for any
+/// other block.
+pub fn image_embed_start(source: &str) -> Option<usize> {
+    let body = source.trim();
+    (body.starts_with("![") && !body.contains('\n'))
+        .then(|| source.len() - source.trim_start().len())
+}
+
+/// Lines that keep one alignment when paragraphs take their own direction:
+/// fenced code blocks, fences included, and table rows (S6c, #1034). A
+/// right-to-left comment in code or a Hebrew table cell must not move its line.
+pub fn direction_exempt_lines(source: &str) -> Vec<std::ops::Range<usize>> {
+    let mut lines: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut push = |line: std::ops::Range<usize>| match lines.last_mut() {
+        Some(last) if last.end >= line.start => last.end = last.end.max(line.end),
+        _ => lines.push(line),
+    };
+    let mut fence: Option<(char, usize, usize)> = None;
+    let mut count = 0;
+    for (ix, line) in source.split('\n').enumerate() {
+        count = ix + 1;
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let body = line
+            .trim_start_matches(' ')
+            .trim_end_matches(['\r', ' ', '\t']);
+        let run = |ch: char| body.chars().take_while(|&c| c == ch).count();
+        if let Some((ch, len, start)) = fence {
+            if indent < 4 && run(ch) >= len && body.chars().all(|c| c == ch) {
+                push(start..ix + 1);
+                fence = None;
+            }
+            continue;
+        }
+        if indent < 4 {
+            if let Some(ch) = ['`', '~'].into_iter().find(|&ch| run(ch) >= 3) {
+                fence = Some((ch, run(ch), ix));
+                continue;
+            }
+            if body.starts_with('|') {
+                push(ix..ix + 1);
+            }
+        }
+    }
+    if let Some((_, _, start)) = fence {
+        push(start..count);
+    }
+    lines
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::direction_exempt_lines;
+    use ::core::prelude::v1::test;
+    #[test]
+    fn code_blocks_and_tables_keep_one_alignment() {
+        let source = "שלום\n```\n# הערה\n```\n| שם | Name |\n|---|---|\nטקסט\n~~~~\nopen";
+        assert_eq!(
+            direction_exempt_lines(source),
+            [1..6, 7..9],
+            "adjacent ranges merge"
+        );
+        assert!(
+            direction_exempt_lines("a\n    ```\nb").is_empty(),
+            "indented: not a fence"
+        );
+        assert_eq!(
+            direction_exempt_lines("```\nx\n`````\ny"),
+            vec![std::ops::Range { start: 0, end: 3 }],
+            "longer close fence"
+        );
+    }
 }

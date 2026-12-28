@@ -1481,3 +1481,121 @@ fn mouse_history_over_inactive_link_keeps_active_pane(cx: &mut gpui::TestAppCont
     settle(visual);
     assert_eq!(reader.current_rel(visual), "C.md", "control: hit the link");
 }
+
+#[gpui::test]
+fn issue4436_typing_during_exit_is_saved_before_navigation(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    let a = note_path(&reader, visual, "A.md");
+    start_editing(&reader, visual, "first ");
+    reader.open_note(visual, "B.md");
+    assert_eq!(reader.current_rel(visual), "A.md");
+    assert!(reader.editing_value(visual).is_some());
+    reader.type_text(visual, "second ");
+    let latest = reader.editing_value(visual).expect("still editing A");
+    assert!(latest.contains("second "));
+    settle(visual);
+    assert_eq!(reader.current_rel(visual), "B.md");
+    assert_eq!(std::fs::read_to_string(a).unwrap(), latest);
+}
+
+#[gpui::test]
+fn issue4436_second_navigation_replaces_the_pending_target(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    start_editing(&reader, visual, "draft ");
+    reader.open_note(visual, "B.md");
+    assert!(reader.editing_value(visual).is_some());
+    reader.open_note(visual, "C.md");
+    settle(visual);
+    assert_eq!(reader.current_rel(visual), "C.md");
+    assert!(!reader.history(visual).iter().any(|rel| rel == "B.md"));
+}
+
+#[gpui::test]
+fn issue4436_failed_recovery_keeps_the_editor_and_reports_failure(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, dir) = fixture(cx);
+    let a = note_path(&reader, visual, "A.md");
+    let drafts = dir.path().join("state/editor-drafts");
+    start_editing(&reader, visual, "draft ");
+    let backed_up = drafts.with_extension("saved");
+    std::fs::rename(&drafts, &backed_up).unwrap();
+    std::fs::write(&drafts, "unwritable recovery path").unwrap();
+    reader.open_note(visual, "B.md");
+    assert!(
+        reader.link_notice(visual).is_none(),
+        "save still on the worker"
+    );
+    settle(visual);
+    assert_eq!(reader.current_rel(visual), "A.md");
+    assert!(reader.editing_value(visual).unwrap().starts_with("draft "));
+    assert_eq!(std::fs::read_to_string(a).unwrap(), "# A\n\nBody A.\n");
+    assert!(reader
+        .shown_notice(visual)
+        .unwrap()
+        .contains("recovery copy couldn’t be saved"));
+    std::fs::remove_file(&drafts).unwrap();
+    std::fs::rename(&backed_up, &drafts).unwrap();
+}
+
+#[gpui::test]
+fn issue4436_external_change_during_exit_keeps_both_versions(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    let a = note_path(&reader, visual, "A.md");
+    start_editing(&reader, visual, "mine ");
+    reader.open_note(visual, "B.md");
+    std::fs::write(&a, "external\n").unwrap();
+    settle(visual);
+    assert_eq!(reader.current_rel(visual), "A.md");
+    assert!(reader.editing_value(visual).unwrap().starts_with("mine "));
+    assert_eq!(std::fs::read_to_string(a).unwrap(), "external\n");
+    assert!(reader
+        .shown_notice(visual)
+        .unwrap()
+        .contains("changed outside Okilum"));
+}
+
+#[gpui::test]
+fn issue4436_closing_an_inactive_pane_waits_for_its_edit(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    let a = two_panes(&reader, visual, "draft ");
+    reader.focus_other_pane(visual);
+    assert_eq!(reader.current_rel(visual), "B.md");
+    assert!(!reader.other_is_clean(visual));
+    let b = reader.pane_id(visual);
+    reader.toggle_split(visual);
+    assert!(
+        reader.has_split(visual),
+        "A stays open while its save is pending"
+    );
+    assert_eq!(reader.pane_id(visual), b);
+    settle(visual);
+    assert!(!reader.has_split(visual));
+    assert_eq!(reader.pane_id(visual), b);
+    assert_eq!(
+        std::fs::read_to_string(a).unwrap(),
+        "draft # A\n\nBody A.\n"
+    );
+}
+
+#[gpui::test]
+fn issue4436_moving_or_trashing_a_during_exit_cancels_navigation(cx: &mut gpui::TestAppContext) {
+    for moved_in_vault in [true, false] {
+        let (reader, visual, dir) = fixture(cx);
+        let a = note_path(&reader, visual, "A.md");
+        let destination = if moved_in_vault {
+            a.with_file_name("Renamed.md")
+        } else {
+            dir.path().join("Trashed.md")
+        };
+        start_editing(&reader, visual, "draft ");
+        reader.open_note(visual, "B.md");
+        std::fs::rename(&a, &destination).unwrap();
+        settle(visual);
+        assert_eq!(reader.current_rel(visual), "A.md");
+        assert!(reader.editing_value(visual).unwrap().starts_with("draft "));
+        assert!(!a.exists(), "the save must not resurrect the old path");
+        assert_eq!(
+            std::fs::read_to_string(destination).unwrap(),
+            "# A\n\nBody A.\n"
+        );
+    }
+}

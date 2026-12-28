@@ -10,6 +10,7 @@ pub(crate) use link_complete::ShowCodeLanguages;
 mod context_menu;
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use context_menu::fixture as context_menu_fixture;
+mod deferred_exit;
 mod explicit_save;
 mod external_edit;
 /// Entry points for the autosave and mode navigation integration harnesses (#4093, epic #3241).
@@ -126,6 +127,11 @@ impl ProjectionProvider for ExactSource {
 
 use okilum_core::file_editor::{DiskStamp, FileEditor, Save};
 use okilum_core::source_projection::revision::Text as DraftText;
+use okilum_shell_text::reader_editor_format::{image_embed_start, replace_clean_source};
+use okilum_shell_text::reader_save::{
+    conflict_copy_rel, edit_error_text, pending_agents_revision, publication_notice, LifecycleSave,
+    SaveOutcome,
+};
 
 /// The pause in typing after which an edit is saved (#1353).
 const RECOVERY_PAUSE: std::time::Duration = std::time::Duration::from_millis(300);
@@ -144,53 +150,6 @@ pub(super) static SOURCE_READER_RENDERS: std::sync::atomic::AtomicU64 =
 /// notice with it and leaves any other notice alone (#1376).
 const CONFLICT_NOTICE: &str = "This file changed outside Okilum.";
 const CHANGED_AGAIN: &str = "It changed again after you opened Compare.";
-
-fn conflict_copy_rel(current_rel: &str) -> String {
-    let path = Path::new(current_rel);
-    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let extension = path
-        .extension()
-        .map(|value| format!(".{}", value.to_string_lossy()))
-        .unwrap_or_default();
-    let id = uuid::Uuid::new_v4();
-    // This random discriminator is not a claim about a device identity.
-    let suffix: String = id
-        .as_bytes()
-        .iter()
-        .take(7)
-        .map(|b| b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[(b & 31) as usize] as char)
-        .collect();
-    let name = format!(
-        "{stem}.okilum-conflict-{}-{suffix}{extension}",
-        chrono::Local::now().format("%Y%m%d-%H%M%S")
-    );
-    // Syncthing prunes *.sync-conflict-*. Even an original named by Syncthing
-    // must not pass its retention marker on to an Okilum-owned copy.
-    let name = name.replace(".sync-conflict-", ".syncthing-conflict-");
-    okilum_core::vault::note_path(&path.with_file_name(name))
-}
-
-/// A disk reload keeps the native editor entity, focus, cursor and viewport.
-/// set_value deliberately clears undo: the old base must not be undoable over
-/// a newly arrived remote version without another revision-checked save.
-fn replace_clean_source(
-    input: &mut EditorState,
-    text: String,
-    window: &mut Window,
-    cx: &mut Context<EditorState>,
-) {
-    let selection = input.selected_range();
-    let cursor = input.cursor();
-    let directed = if cursor == selection.start && !selection.is_empty() {
-        selection.end..selection.start
-    } else {
-        selection
-    };
-    let scroll = input.scroll_offset();
-    input.set_value(text, window, cx);
-    input.set_selected_range_preserving_view(directed, cursor, cx);
-    input.set_scroll_offset(scroll, cx);
-}
 
 /// Paint-only status. Destructive actions keep using source_is_dirty, which
 /// reads the current native buffer directly rather than trusting this cache.
@@ -246,6 +205,7 @@ pub(super) struct Editing {
     explicit_save: explicit_save::ExplicitSave,
     /// The text an autosave is writing on a worker (#1353).
     autosaving: Option<DraftText>,
+    exit: Option<deferred_exit::ExitAction>,
     autosave_schedule: AutosaveSchedule,
     focus_save_pending: bool,
     focus_save_requests: u64,
@@ -280,21 +240,6 @@ pub(super) struct Editing {
 
 /// The authored reason an editor could not start, or plain words for an OS
 /// error with no authored context. The raw chain stays in stderr.
-fn edit_error_text(error: &anyhow::Error) -> String {
-    use std::io::ErrorKind;
-    // `downcast_ref` looks through context, so inspect only the outermost layer.
-    let outermost = error.chain().next();
-    let Some(io) = outermost.and_then(|e| e.downcast_ref::<std::io::Error>()) else {
-        return error.to_string();
-    };
-    match io.kind() {
-        ErrorKind::PermissionDenied => "Okilum doesn’t have permission to change this note.",
-        ErrorKind::NotFound => "This note no longer exists. It may have been moved or deleted.",
-        _ => "This note couldn’t be opened for editing.",
-    }
-    .into()
-}
-
 /// The editor's notice for a note that went away (the deleted-note notice of
 /// #1986 says more and replaces it).
 pub(super) const MOVED_OR_DELETED_NOTICE: &str = "This file was moved or deleted. Your edits are still here. Copy them or close, keeping a draft.";
@@ -321,67 +266,15 @@ fn missing_source(error: &anyhow::Error) -> bool {
 }
 
 fn file_access_notice(error: &anyhow::Error) -> &'static str {
-    if let Some(notice) = crate::reader_file_access_notice::publication_notice(error) {
+    if let Some(notice) = publication_notice(error) {
         return notice;
     }
-    if error.is::<okilum_core::file_editor::PublishedSaveNeedsAttention>() {
-        return "The save was published, but recovery changed during verification. Your draft is preserved. Inspect the file before saving again.";
-    }
     #[cfg(unix)]
-    if error.chain().any(|cause| {
-        cause
-            .downcast_ref::<rustix::io::Errno>()
-            .is_some_and(|e| okilum_core::unix_publish::unsupported(*e))
-            || cause
-                .downcast_ref::<std::io::Error>()
-                .and_then(|e| e.raw_os_error())
-                .is_some_and(|e| {
-                    okilum_core::unix_publish::unsupported(rustix::io::Errno::from_raw_os_error(e))
-                })
-    }) {
-        return "This drive does not support the required safe file operation. Your edits are preserved. Copy them or keep a draft.";
-    }
-    if error.chain().any(|cause| {
-        #[cfg(unix)]
-        if cause.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT) {
-            return true;
-        }
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-    }) {
+    if missing_source(error) {
         MOVED_OR_DELETED_NOTICE
     } else {
         "Okilum couldn’t access this file. Your edits are still here. Copy them or close, keeping a draft."
     }
-}
-
-/// A revision of the exact saved UTF-8 source, never a native editor generation.
-/// Only files in the open project's rules scope get this receipt (decided by
-/// the caller from the Rules stack); callers publish it after confirmed success.
-fn saved_agents_revision(path: &Path, changed: bool, text: &str) -> Option<(PathBuf, String)> {
-    if !changed || !path.is_absolute() {
-        return None;
-    }
-    use sha2::{Digest, Sha256};
-    Some((
-        path.to_owned(),
-        format!("sha256:{:x}", Sha256::digest(text.as_bytes())),
-    ))
-}
-
-/// FileEditor returns Saved for an already matching file too. Exclude that
-/// no-op before attempting the save; a failed/ambiguous read produces no offer.
-fn pending_agents_revision(
-    store: &FileEditor,
-    changed: bool,
-    in_scope: bool,
-) -> Option<(PathBuf, String)> {
-    if !changed || !in_scope {
-        return None;
-    }
-    let current = store.current().ok()?;
-    saved_agents_revision(store.path(), current != store.text(), store.text())
 }
 
 impl Reader {
@@ -391,28 +284,6 @@ impl Reader {
             .editing
             .as_ref()
             .is_some_and(|editing| self.in_rules_scope(editing.store.path(), cx))
-    }
-}
-
-#[cfg(test)]
-mod saved_agents_revision_tests {
-    use super::saved_agents_revision;
-    use ::core::prelude::v1::test;
-    use std::path::Path;
-
-    #[test]
-    fn receipt_is_exact_source_sha256_and_only_for_a_changed_absolute_file() {
-        let path = std::env::temp_dir().join("AGENTS.md");
-        let (absolute_path, revision) = saved_agents_revision(&path, true, "abc").unwrap();
-        assert_eq!(absolute_path, path);
-        assert_eq!(
-            revision,
-            "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert!(saved_agents_revision(&path, false, "abc").is_none());
-        assert!(saved_agents_revision(Path::new("AGENTS.md"), true, "abc").is_none());
-        // Scope is the caller's Rules-stack decision, not a file-name list.
-        assert!(saved_agents_revision(&path.with_file_name("CLAUDE.md"), true, "abc").is_some());
     }
 }
 
@@ -630,6 +501,9 @@ impl Editing {
     // UI subscriptions stay on the foreground executor; only the locked file
     // store crosses to the worker. Reassembly preserves undo/input state.
     fn park(mut self, cx: &mut App) -> (FileEditor, impl FnOnce(FileEditor) -> Self) {
+        if self.exit.take().is_some() {
+            self.autosaving = None;
+        }
         self.recovery_pending = None;
         self.operations.park();
         // A second window can still hold its painted input until the next frame.
@@ -641,6 +515,7 @@ impl Editing {
             operations,
             file_chrome,
             store,
+            exit: _,
             source_status: _,
             live_preview,
             math_preview,
@@ -705,6 +580,7 @@ impl Editing {
             save_pending,
             explicit_save,
             autosaving,
+            exit: None,
             autosave_schedule,
             focus_save_pending,
             focus_save_requests,
@@ -901,9 +777,8 @@ impl Reader {
         }));
     }
 
-    /// Focus loss starts the existing serialized atomic save on a worker. Quit
-    /// and explicit lifecycle transitions still synchronously protect the latest
-    /// native snapshot before relinquishing ownership.
+    /// Focus loss starts the existing serialized atomic save on a worker.
+    /// A note or pane exit still needs a receipt for the latest native snapshot.
     fn save_source_in_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.read_only {
             return;
@@ -1643,8 +1518,8 @@ impl Reader {
                     &this.vault,
                     &this.pane.current_rel,
                 );
-                // Protect the current draft before navigation, including browser links.
-                if !this.save_source(cx) {
+                // Note links wait in the pane exit guard; other destinations save here.
+                if resolved.status != "resolved" && !this.save_source(cx) {
                     return;
                 }
                 match resolved.status {
@@ -1881,6 +1756,7 @@ impl Reader {
             save_pending: false,
             explicit_save: Default::default(),
             autosaving: None,
+            exit: None,
             autosave_schedule: Default::default(),
             focus_save_pending: false,
             focus_save_requests: 0,
@@ -2543,26 +2419,39 @@ impl Reader {
     }
 
     fn save_source_outcome(&mut self, cx: &mut Context<Self>) -> (bool, bool) {
+        let save = match self.prepare_lifecycle_save(cx) {
+            Ok(save) => save,
+            Err(answer) => return answer,
+        };
+        let editing = self.pane.editing.as_mut().unwrap();
+        let outcome = save.run(&mut editing.store, false);
+        self.finish_lifecycle_save(outcome, cx)
+    }
+
+    fn prepare_lifecycle_save(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Result<LifecycleSave, (bool, bool)> {
         let editing = self.pane.editing.as_ref();
         if editing.is_some_and(|editing| editing.table_pending(cx)) {
-            return (false, false);
+            return Err((false, false));
         }
         if self.move_applying {
-            return (false, false);
+            return Err((false, false));
         }
         let rules_scope = self.editing_in_rules_scope(cx);
         // A refused automatic editor has nothing of its own to protect: its
         // refused keystrokes were never the note's (#2817).
         if !self.own_modified_buffer(cx) {
-            return (true, true);
+            return Err((true, true));
         }
         let Some(editing) = &mut self.pane.editing else {
-            return (true, true);
+            return Err((true, true));
         };
         // Defense-in-depth: a read-only window must never flush drafts or
         // write to disk even if an editor were somehow attached (#3491).
         if self.read_only {
-            return (false, false);
+            return Err((false, false));
         }
         let explicit_pending = std::mem::take(&mut editing.save_pending);
         editing.autosave_schedule = Default::default();
@@ -2576,6 +2465,7 @@ impl Reader {
         // This save checks the disk itself, so a deferred refresh is moot.
         editing.refresh_deferred = false;
         editing.autosaving = None;
+        editing.exit = None;
         let asked = std::mem::take(&mut editing.explicit_save).wants_copy();
         // Lifecycle commands may run before SourceMutation subscribers. Capture
         // the canonical native revision directly, even in that same UI turn.
@@ -2589,24 +2479,31 @@ impl Reader {
         if !editing.store.snapshot().same(&text) {
             editing.store.queue_reset_snapshot(text);
         }
-        let source_changed = editing.store.dirty();
-        let draft = if recovery_pending || editing.store.has_pending_revision() {
-            editing.store.flush_draft()
-        } else {
-            Ok(())
-        };
-        let protected = draft.is_ok();
-        let rules_revision = protected
-            .then(|| pending_agents_revision(&editing.store, editing.store.dirty(), rules_scope))
-            .flatten();
-        let retained = self.pane.deleted_note.is_some();
-        let result = draft.and_then(|_| {
-            if retained {
-                Ok(Save::Conflict)
-            } else {
-                editing.store.save()
-            }
-        });
+        Ok(LifecycleSave {
+            explicit_pending,
+            asked,
+            recovery_pending,
+            rules_scope,
+            retained: self.pane.deleted_note.is_some(),
+        })
+    }
+
+    fn finish_lifecycle_save(
+        &mut self,
+        outcome: SaveOutcome,
+        cx: &mut Context<Self>,
+    ) -> (bool, bool) {
+        let SaveOutcome {
+            result,
+            protected,
+            source_changed,
+            rules_revision,
+            conflict,
+            explicit_pending,
+            asked,
+            ..
+        } = outcome;
+        let editing = self.pane.editing.as_mut().unwrap();
         let saved = match result {
             Ok(Save::Saved) => {
                 editing.saved_at = Some(
@@ -2640,7 +2537,7 @@ impl Reader {
             Ok(Save::Conflict) => {
                 editing.save_failed = false;
                 editing.conflict_detected = true;
-                editing.conflict.found(editing.store.current().ok(), cx);
+                editing.conflict.found(conflict, cx);
                 self.link_notice = Some(editing.conflict_notice().into());
                 editing.conflict.noticed();
                 cx.notify();
@@ -3016,6 +2913,11 @@ impl Reader {
         if !self.save_source_for_navigation(cx) {
             return false;
         }
+        self.finish_source_exit(cx);
+        true
+    }
+
+    fn finish_source_exit(&mut self, cx: &mut Context<Self>) {
         self.refresh_recent_draft_label(cx);
         if self.current_draft().is_some() && self.pane.editing.is_some() {
             self.load_open_drafts(cx);
@@ -3027,7 +2929,6 @@ impl Reader {
         self.resume_code_presentation(cx);
         self.outline_list
             .reset_with_uniform_height(self.pane.outline.len(), px(OUTLINE_ROW_HEIGHT));
-        true
     }
 
     /// Remember only presentation preference before a successful navigation exit.
@@ -3249,16 +3150,18 @@ impl Reader {
     /// still block navigation. Explicit Save continues to report failure.
     pub(super) fn save_source_for_navigation(&mut self, cx: &mut Context<Self>) -> bool {
         let (saved, protected) = self.save_source_outcome(cx);
-        if saved {
-            return true;
-        }
-        if !protected
-            || !self.pane.editing.as_ref().is_some_and(|editing| {
+        let missing = !saved
+            && protected
+            && self.pane.editing.as_ref().is_some_and(|editing| {
                 std::fs::symlink_metadata(editing.store.path())
                     .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-            })
-        {
-            return false;
+            });
+        self.allow_source_exit(saved, missing, cx)
+    }
+
+    fn allow_source_exit(&mut self, saved: bool, missing: bool, cx: &mut Context<Self>) -> bool {
+        if saved || !missing {
+            return saved;
         }
         let handle = self.reader_window;
         cx.spawn(async move |_, cx| {
@@ -3317,6 +3220,9 @@ impl Reader {
         let Some(mut editing) = self.pane.editing.take() else {
             return;
         };
+        if editing.exit.take().is_some() {
+            editing.autosaving = None;
+        }
         editing.recovery_epoch = editing.recovery_epoch.wrapping_add(1);
         editing.protecting = false;
         let rules_revision = (!reload)
@@ -4281,56 +4187,10 @@ fn live_blocks(
     })
 }
 
-/// Where a rendered block made of one image embed (`![[x.png]]` or
-/// `![alt](x.png)`) starts its embed, past any indentation; None for any
-/// other block.
-fn image_embed_start(source: &str) -> Option<usize> {
-    let body = source.trim();
-    (body.starts_with("![") && !body.contains('\n'))
-        .then(|| source.len() - source.trim_start().len())
-}
-
-/// Lines that keep one alignment when paragraphs take their own direction:
-/// fenced code blocks, fences included, and table rows (S6c, #1034). A
-/// right-to-left comment in code or a Hebrew table cell must not move its line.
 fn direction_exempt_lines(source: &str) -> Vec<std::ops::Range<usize>> {
     #[cfg(any(test, feature = "reader-test-support"))]
     work::inspect(source.len());
-    let mut lines: Vec<std::ops::Range<usize>> = Vec::new();
-    let mut push = |line: std::ops::Range<usize>| match lines.last_mut() {
-        Some(last) if last.end >= line.start => last.end = last.end.max(line.end),
-        _ => lines.push(line),
-    };
-    let mut fence: Option<(char, usize, usize)> = None;
-    let mut count = 0;
-    for (ix, line) in source.split('\n').enumerate() {
-        count = ix + 1;
-        let indent = line.len() - line.trim_start_matches(' ').len();
-        let body = line
-            .trim_start_matches(' ')
-            .trim_end_matches(['\r', ' ', '\t']);
-        let run = |ch: char| body.chars().take_while(|&c| c == ch).count();
-        if let Some((ch, len, start)) = fence {
-            if indent < 4 && run(ch) >= len && body.chars().all(|c| c == ch) {
-                push(start..ix + 1);
-                fence = None;
-            }
-            continue;
-        }
-        if indent < 4 {
-            if let Some(ch) = ['`', '~'].into_iter().find(|&ch| run(ch) >= 3) {
-                fence = Some((ch, run(ch), ix));
-                continue;
-            }
-            if body.starts_with('|') {
-                push(ix..ix + 1);
-            }
-        }
-    }
-    if let Some((_, _, start)) = fence {
-        push(start..count);
-    }
-    lines
+    okilum_shell_text::reader_editor_format::direction_exempt_lines(source)
 }
 
 impl Reader {
@@ -4492,25 +4352,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn code_blocks_and_tables_keep_one_alignment() {
-        let source = "שלום\n```\n# הערה\n```\n| שם | Name |\n|---|---|\nטקסט\n~~~~\nopen";
-        assert_eq!(
-            super::direction_exempt_lines(source),
-            [1..6, 7..9],
-            "adjacent ranges merge"
-        );
-        assert!(
-            super::direction_exempt_lines("a\n    ```\nb").is_empty(),
-            "indented: not a fence"
-        );
-        assert_eq!(
-            super::direction_exempt_lines("```\nx\n`````\ny"),
-            vec![std::ops::Range { start: 0, end: 3 }],
-            "longer close fence"
-        );
     }
 
     /// #1051: «Toggle task» from the keyboard flips the caret's box as one
@@ -7007,6 +6848,9 @@ mod tests {
         std::fs::write(root.join("first.md"), "external").unwrap();
         reader.update_in(visual, |reader, window, cx| {
             reader.open_note("second.md", None, window, cx);
+        });
+        visual.run_until_parked();
+        reader.update_in(visual, |reader, window, cx| {
             assert_eq!(reader.pane.current_rel, "first.md");
             assert!(reader
                 .pane

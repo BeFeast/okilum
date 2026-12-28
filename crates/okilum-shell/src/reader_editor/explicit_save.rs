@@ -4,7 +4,7 @@
 use super::*;
 
 /// How long a Save may take before the window says what it waits for.
-const SLOW_SAVE_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
+pub(super) const SLOW_SAVE_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
 pub(super) const SLOW_SAVE_NOTICE: &str =
     "Still saving. The disk is slow to answer. Your text is not in the file yet, so keep this window open.";
 
@@ -65,8 +65,8 @@ impl Editing {
 }
 
 impl Reader {
-    /// Save the open note now. Quit, close and navigation keep the synchronous
-    /// `save_source`: they may not go on before the text is safe.
+    /// Save the open note now. Quit and window close still use `save_source`
+    /// because they need the result before returning.
     pub(crate) fn save_explicit(&mut self, cx: &mut Context<Self>) {
         let moving = self.move_applying;
         let Some(editing) = self.pane.editing.as_mut() else {
@@ -271,7 +271,7 @@ impl Reader {
     }
 
     /// Says why a requested Save has not reached the file after `pause`.
-    fn explain_waiting(&mut self, pause: std::time::Duration, cx: &mut Context<Self>) {
+    pub(super) fn explain_waiting(&mut self, pause: std::time::Duration, cx: &mut Context<Self>) {
         let Some(input) = self.pane.editing.as_ref().map(|e| e.input.entity_id()) else {
             return;
         };
@@ -283,6 +283,7 @@ impl Reader {
                         return;
                     };
                     let notice = match editing.explicit_save {
+                        _ if editing.exit.is_some() => SLOW_SAVE_NOTICE,
                         ExplicitSave::Writing | ExplicitSave::Next => SLOW_SAVE_NOTICE,
                         ExplicitSave::Composing if pause == COMPOSITION_PAUSE => COMPOSITION_NOTICE,
                         _ => return,

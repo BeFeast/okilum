@@ -173,7 +173,6 @@ use reader_link_navigation::handle_link;
 mod reader_agents_offer;
 mod reader_document_decorations;
 mod reader_features;
-mod reader_file_access_notice;
 #[cfg(test)]
 use reader_features::test_init;
 mod reader_batch;

@@ -451,8 +451,7 @@ impl Reader {
         let left = self.leave_source(cx);
         self.swap_panes();
         self.ui_state.live_preview = live_preview;
-        self.outline_list
-            .reset_with_uniform_height(self.pane.outline.len(), px(OUTLINE_ROW_HEIGHT));
+        self.restore_active_outline();
         if left {
             Ok(())
         } else {
@@ -475,7 +474,16 @@ impl Reader {
             return Err(PaneExit::LastPane);
         }
         self.guard_pane_exit(pane, cx)?;
-        // Only now, after the guard, is the layout collapsed.
+        self.finish_close_pane(pane, window, cx);
+        Ok(())
+    }
+
+    pub(super) fn restore_active_outline(&mut self) {
+        self.outline_list
+            .reset_with_uniform_height(self.pane.outline.len(), px(OUTLINE_ROW_HEIGHT));
+    }
+
+    fn finish_close_pane(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         if pane == self.pane.id() {
             self.swap_panes();
             self.split = None;
@@ -484,10 +492,10 @@ impl Reader {
             self.split = None;
         }
         cx.notify();
-        Ok(())
     }
 
     /// Keeps the active pane and closes the other one through `close_pane`.
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     pub(super) fn unsplit(
         &mut self,
         window: &mut Window,
@@ -689,11 +697,11 @@ impl Reader {
     /// on the right (Read mode; only one pane may edit a note), or unsplit,
     /// keeping the active pane after the other one's exit guard succeeds.
     pub(super) fn toggle_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.split.is_some() {
-            if self.unsplit(window, cx).is_err() {
-                // The guard already reported the conflict or save failure.
-                cx.notify();
-            }
+        if let Some(split) = &self.split {
+            let pane = split.other.id();
+            self.request_pane_exit(pane, window, cx, move |this, window, cx| {
+                this.finish_close_pane(pane, window, cx);
+            });
             return;
         }
         let rel = self.pane.current_rel.clone();
