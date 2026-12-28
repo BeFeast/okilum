@@ -1,0 +1,73 @@
+# #4495. State: an edited note, listed in Open / Drafts, open in Read. Action:
+# the file is deleted outside Okilum and comes back with other text; move it to
+# the Trash and answer Don't Save. Visible: no file, and no Open / Drafts row.
+appearance: light
+preferences:
+  note_open_mode: read
+note: |-
+  # Harbor notes
+
+  Kilo lima mike
+rig:
+  persistent_pointer: true
+region: [260, 60, 1100, 700]
+ready_text: Kilo lima mike
+steps:
+  - id: edit
+    keys: [e]
+    mods: [ctrl]
+    wait: 1
+  - id: go-to-end
+    keys: [End]
+    mods: [ctrl]
+  - id: type
+    type: ' november'
+    vault_text_within: 20
+    vault_text:
+      scenario.md: |-
+        # Harbor notes
+
+        Kilo lima mike november
+  - id: back-to-read
+    keys: [e]
+    mods: [ctrl]
+    wait: 2.5
+    text: Kilo lima mike november
+    text_absent: '# Harbor notes'
+  - id: listed
+    wait: 0.5
+    region: [0, 38, 280, 280]
+    text_order: [Open / Drafts, Harbor notes, Vault Index]
+  - id: deleted-outside
+    vault_remove: scenario.md
+    wait: 3
+    text: [was deleted from disk, Kilo lima mike november]
+  - id: returned-with-other-text
+    vault_create:
+      path: scenario.md
+      source: |-
+        # Harbor notes
+
+        Papa quebec romeo
+    wait: 3
+    region: [0, 0, 1366, 768]
+    text: [is back on disk with different contents, Kilo lima mike november]
+  - id: trash
+    keys: [BackSpace]
+    mods: [ctrl]
+    wait: 3
+    region: [0, 0, 1366, 768]
+    text: will be lost if you leave without saving
+    vault_files:
+      scenario.md: 0
+  - id: dont-save
+    click: [786, 188]  # Don’t Save; OCR misses the buttons on the shaded window.
+    wait: 2
+    text_absent: Kilo lima mike
+    vault_files:
+      scenario.md: 0
+  - id: unlisted
+    wait: 0.5
+    region: [0, 38, 280, 280]
+    text: Vault Index
+    text_absent: [Open / Drafts, Harbor notes]

@@ -1959,6 +1959,11 @@ def timed_step(rig, step, scenario, output, scratch, check, *, first_frame=None,
     return shot
 
 
+def is_appimage(path):
+    with open(path, 'rb') as stream:
+        return stream.read(11)[8:] == b'AI\x02'
+
+
 def appimage_decoder(pid):
     """Find the running FFmpeg below the AppImage, including worker-thread children."""
     pending = [(pid, None)]
@@ -2181,10 +2186,12 @@ def run_app(args, scenario, output, result):
                     str(profile / 'pdfium-licenses'))
     binary = str(Path(args.binary).resolve())
     appimage = scenario.get('appimage', False)
+    # A published AppImage given with --binary runs below a wrapper too. Ending only
+    # the wrapper leaves Okilum writing into the scratch folder while it is removed.
+    wrapped = appimage or is_appimage(binary)
     appimage_env = {}
     if appimage:
-        with open(binary, 'rb') as stream:
-            require(stream.read(11)[8:] == b'AI\x02', 'Expected a type 2 AppImage')
+        require(is_appimage(binary), 'Expected a type 2 AppImage')
         appimage_env['APPIMAGE_EXTRACT_AND_RUN'] = '1'
         result['appimage_bytes'] = Path(binary).stat().st_size
     parent = scratch_parent(args, output)
@@ -2576,7 +2583,7 @@ def run_app(args, scenario, output, result):
                         for key in ('APPIMAGE', 'APPDIR', 'LD_LIBRARY_PATH'):
                             launch_env.pop(key, None)
                     return subprocess.Popen(argv, env=launch_env, stdout=log, stderr=log,
-                                            start_new_session=appimage)
+                                            start_new_session=wrapped)
 
                 start = time.monotonic()
                 default_open = None if app == 'okilum-pdf' else 'scenario.md'
@@ -3355,7 +3362,7 @@ def run_app(args, scenario, output, result):
                     except (OSError, subprocess.SubprocessError):
                         pass
                 if proc.poll() is None:
-                    if appimage:
+                    if wrapped:
                         # The extract-and-run parent must stay alive to clean up
                         # AppDir after the window exits.
                         try:
@@ -3367,7 +3374,7 @@ def run_app(args, scenario, output, result):
                 try:
                     proc.wait(timeout=10)
                 except subprocess.TimeoutExpired:
-                    if appimage:
+                    if wrapped:
                         try:
                             os.killpg(proc.pid, signal.SIGKILL)
                         except ProcessLookupError:
