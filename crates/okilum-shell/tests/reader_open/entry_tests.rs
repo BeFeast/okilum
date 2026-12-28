@@ -2785,6 +2785,21 @@ fn restore_opens_the_front_window_first_and_keeps_it_in_front(cx: &mut TestAppCo
     assert_eq!(shown(cx), vec![("Front.md".to_string(), false)]);
     let front = cx.update(|cx| reader_of(&root, cx)).unwrap();
     let front_window = cx.update(|cx| front.upgrade().unwrap().read(cx).reader_window());
+    // On macOS `window_state::reveal` and `reveal_behind` order restored
+    // windows through AppKit directly (`makeKeyAndOrderFront:` /
+    // `orderWindow:relativeTo:`) without calling `Window::activate_window`.
+    // GPUI's `TestPlatform` has no `NSWindow` (`HasWindowHandle` returns
+    // `NotSupported`) and only records `active_window()` on
+    // `Window::activate_window()`, whereas Linux and Windows call
+    // `front.activate_window()` in `reveal_behind`. Mirror the front window's
+    // initial `makeKeyAndOrderFront:` here on macOS so the checks below still
+    // fail if any later window activates itself and `reader_open_windows::quit`
+    // still sees `Front.md` as the front window.
+    #[cfg(target_os = "macos")]
+    cx.update(|cx| {
+        assert_eq!(cx.active_window(), None);
+        let _ = front_window.update(cx, |_, window, _| window.activate_window());
+    });
     cx.update(|cx| {
         let front = front.upgrade().unwrap();
         let reader = front.read(cx);
