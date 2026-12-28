@@ -115,9 +115,9 @@ fn running_vault_accepts_missing_cli_and_os_paths_without_overwriting(
     cx: &mut gpui::TestAppContext,
 ) {
     let fixture = tempfile::tempdir().unwrap();
-    let root = fixture.path().join("vault");
-    std::fs::create_dir(&root).unwrap();
-    let root = root.canonicalize().unwrap();
+    let requested_root = fixture.path().join("vault");
+    std::fs::create_dir(&requested_root).unwrap();
+    let root = requested_root.canonicalize().unwrap();
     let state = fixture.path().join("state");
     init(cx, &state);
     let existing = root.join("existing.md");
@@ -132,16 +132,40 @@ fn running_vault_accepts_missing_cli_and_os_paths_without_overwriting(
     );
     settle(visual);
     let windows = visual.update(|_, cx| cx.windows().len());
-    for (rel, os_event) in [("cli-new.md", false), ("os-new.md", true)] {
-        let path = root.join(rel);
+    let requests = [
+        ("cli-new.md", root.join("cli-new.md"), false),
+        ("os new #1.md", root.join("os new #1.md"), true),
+        #[cfg(windows)]
+        ("cli-plain.md", requested_root.join("cli-plain.md"), false),
+        #[cfg(windows)]
+        (
+            "cli-alias.md",
+            format!(
+                "{}/VAULT/cli-alias.md",
+                fixture.path().display().to_string().replace('\\', "/")
+            )
+            .into(),
+            false,
+        ),
+        #[cfg(windows)]
+        (
+            "os-alias.md",
+            fixture.path().join("VAULT").join("os-alias.md"),
+            true,
+        ),
+    ];
+    for (rel, path, os_event) in requests {
+        assert!(
+            !path.exists(),
+            "the incoming path must be missing: {path:?}"
+        );
+        eprintln!("open missing note: vault={root:?}, incoming={path:?}, os_event={os_event}");
         visual.update(|_, cx| {
             if os_event {
-                let path = path.to_string_lossy().replace('\\', "/");
-                let url = format!(
-                    "file://{}{}",
-                    if path.starts_with('/') { "" } else { "/" },
-                    path
-                );
+                // Encode spaces and #, and translate a Windows verbatim drive
+                // path to file:///C:/... without injecting its ? into the URL.
+                let url = url::Url::from_file_path(&path).unwrap().to_string();
+                eprintln!("OS open URL: {url}");
                 harness::dispatch_urls(vec![url], cx);
             } else {
                 harness::open_window(path.clone(), cx).unwrap();
@@ -153,12 +177,12 @@ fn running_vault_accepts_missing_cli_and_os_paths_without_overwriting(
             assert_eq!(
                 cx.windows().len(),
                 windows,
-                "the existing vault window is reused"
+                "the existing vault window is reused for {path:?}"
             );
             assert_eq!(r.current_rel(cx), rel);
             assert!(!r.single_file(cx));
             assert!(r.editing(cx));
-            assert_eq!(std::fs::read(&path).unwrap(), b"");
+            assert_eq!(std::fs::read(root.join(rel)).unwrap(), b"");
             assert_eq!(std::fs::read_to_string(&existing).unwrap(), bytes);
         });
     }
