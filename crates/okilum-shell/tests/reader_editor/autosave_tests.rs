@@ -1686,9 +1686,10 @@ fn issue4447_failed_conflict_copy_keeps_latest_typing_in_the_editor(cx: &mut Tes
     });
     std::fs::set_permissions(vault, permissions).unwrap();
     assert_eq!(
-        std::fs::read(&journal).unwrap(),
-        recovery,
-        "new typing is not journaled yet"
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&journal).unwrap()).unwrap()
+            ["text"],
+        "new aoriginal",
+        "without a copy the latest typing goes to the recovery draft at once"
     );
     assert!(copies(&f).is_empty(), "the conflict copy was refused");
     assert_eq!(on_disk(&f), "theirs");

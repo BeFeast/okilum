@@ -356,6 +356,18 @@ impl Editing {
             || self.protecting
     }
 
+    /// Hand the store the text on screen now: a command may run before the
+    /// SourceMutation subscribers. A clean revision stays clean.
+    fn capture_buffer(&mut self, cx: &App) {
+        let snapshot = self.input.read(cx).source_snapshot();
+        let text =
+            DraftText::from_identified_rope(snapshot.text.rope().clone(), snapshot.text.id());
+        self.draft_stamp = snapshot.stamp;
+        if !self.store.snapshot().same(&text) {
+            self.store.queue_reset_snapshot(text);
+        }
+    }
+
     /// A table cell holds text that is not in the note; its grid says so.
     fn table_pending(&self, cx: &mut App) -> bool {
         self.table_grid
@@ -2425,18 +2437,7 @@ impl Reader {
         editing.autosaving = None;
         editing.exit = None;
         let asked = std::mem::take(&mut editing.explicit_save).wants_copy();
-        // Lifecycle commands may run before SourceMutation subscribers. Capture
-        // the canonical native revision directly, even in that same UI turn.
-        let snapshot = editing.input.read(cx).source_snapshot();
-        let text =
-            DraftText::from_identified_rope(snapshot.text.rope().clone(), snapshot.text.id());
-        editing.draft_stamp = snapshot.stamp;
-        // Lifecycle capture is a bulk equality check, not a new input edit.
-        // Retain a clean native revision as clean instead of manufacturing
-        // pending input that would require canonical admission during a hold.
-        if !editing.store.snapshot().same(&text) {
-            editing.store.queue_reset_snapshot(text);
-        }
+        editing.capture_buffer(cx);
         Ok(LifecycleSave {
             explicit_pending,
             asked,
@@ -3196,14 +3197,7 @@ impl Reader {
         let result = if reload {
             editing.store.reload().map(|_| Save::Saved)
         } else if let Some(shown) = editing.conflict.reviewed(cx) {
-            // The choice can arrive before the latest mutation notification.
-            let snapshot = editing.input.read(cx).source_snapshot();
-            let text =
-                DraftText::from_identified_rope(snapshot.text.rope().clone(), snapshot.text.id());
-            if !editing.store.snapshot().same(&text) {
-                editing.store.queue_reset_snapshot(text);
-            }
-            editing.draft_stamp = snapshot.stamp;
+            editing.capture_buffer(cx);
             rules_revision = pending_agents_revision(&editing.store, true, rules_scope);
             editing.store.keep_mine(&shown)
         } else {
@@ -3213,6 +3207,8 @@ impl Reader {
         match result {
             Ok(Save::Saved) => {
                 editing.save_pending = false;
+                // A save still running answers for the text before this.
+                editing.saves = editing.saves.wrapping_add(1);
                 editing.explicit_save = Default::default();
                 editing.autosaving = None;
                 editing.exit = None;
@@ -3407,6 +3403,13 @@ impl Reader {
             }
             Err(error) => {
                 editing.save_failed = true;
+                // No copy: the recovery draft is the only other place for the latest text.
+                editing.capture_buffer(cx);
+                if let Err(error) = editing.store.flush_draft() {
+                    diagnostic_error!(
+                        "Could not protect the draft after a refused copy: {error:#}"
+                    );
+                }
                 self.link_notice = Some(format!("{CONFLICT_NOTICE} Could not save both versions: {error:#}. The incoming file is unchanged. Keep this editor open or copy your latest edits.").into());
             }
         }
