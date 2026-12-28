@@ -28,3 +28,12 @@ steps:
     mouse_history: forward
     wait: 1
     text: History destination
+  # Opening a note from the file tree leaves the focus in the tree.
+  - id: open-from-tree
+    click: [78, 143]
+    wait: 2
+    text: History origin
+  - id: back-from-tree
+    mouse_history: back
+    wait: 1
+    text: History destination
