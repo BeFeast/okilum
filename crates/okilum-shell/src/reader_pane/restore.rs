@@ -36,6 +36,7 @@ impl SplitRestore {
         }
     }
 
+    #[cfg(feature = "reader-test-support")]
     pub(crate) fn stage_label(&self) -> &'static str {
         match self {
             Self::Waiting(_) => "waiting",
@@ -72,6 +73,7 @@ fn visits(navigation: &reader_navigation::State, position: Position) -> Vec<Visi
 }
 
 impl Reader {
+    #[cfg(feature = "reader-test-support")]
     pub(crate) fn split_restore_stage(&self) -> Option<&'static str> {
         self.ui_state
             .split_restore
@@ -180,6 +182,10 @@ impl Reader {
                 if !self.restoring_split_pane(pane, first) {
                     return;
                 }
+                // The 50 ms landing poll is independent of painting (#49). During
+                // split restore the second note is open but not focused yet, so
+                // nudge landing on each frame before returning focus (#4486).
+                self.poll_pending_landing(cx);
                 if self.pane.navigation.pending_landing.is_some() {
                     self.ui_state.split_restore =
                         Some(SplitRestore::Landing { saved, pane, first });

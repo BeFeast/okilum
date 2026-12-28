@@ -662,6 +662,17 @@ impl Reader {
         .detach();
     }
 
+    /// One synchronous attempt while paint or restore is already running.
+    pub(super) fn poll_pending_landing(&mut self, cx: &mut Context<Self>) {
+        let Some(place) = self.pane.navigation.pending_landing else {
+            return;
+        };
+        let landing = self.pane.navigation.landing_generation;
+        let ticket = self.pane.navigation_ticket();
+        let content = self.pane.content.entity_id();
+        let _ = self.try_land(landing, ticket, content, place, cx);
+    }
+
     /// One attempt at a pending landing; `true` once it has landed or was
     /// abandoned.
     fn try_land(
