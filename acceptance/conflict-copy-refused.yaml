@@ -1,0 +1,43 @@
+# #4447: after an outside change, a failed Save leaves the local text visible
+# and tells the person to keep the editor open or copy the text.
+appearance: light
+preferences:
+  note_open_mode: read
+generate:
+  - path: harbor/notes.md
+    kind: markdown
+    bytes: 137
+    first_line: Harbor notes
+    last_line: Kilo lima mike
+open: harbor/notes.md
+region: [260, 60, 1100, 704]
+ready_text: Kilo lima mike
+steps:
+  - id: edit
+    keys: [e]
+    mods: [ctrl, shift]
+  - id: go-to-end
+    keys: [End]
+    mods: [ctrl]
+  - id: dirty-conflict
+    type: ' local draft'
+    vault_replace:
+      path: harbor/notes.md
+      before: Kilo lima mike
+      after: Incoming harbor update
+    wait: 2
+    text: [local draft, changed outside Okilum]
+  - id: refuse-folder-writes
+    vault_chmod: {harbor: '555'}
+  - id: cannot-copy
+    keys: [s]
+    mods: [ctrl]
+    wait: 2
+    text: [local draft, Keep this editor open]
+  - id: allow-folder-writes
+    vault_chmod: {harbor: '755'}
+  - id: retry
+    keys: [s]
+    mods: [ctrl]
+    wait: 2
+    text: Both versions are kept

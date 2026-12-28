@@ -319,6 +319,10 @@ impl EditorRef<'_> {
         self.editing().conflict.disk().map(str::to_owned)
     }
 
+    pub fn save_asked(&self) -> bool {
+        self.editing().save_asked()
+    }
+
     pub fn save_failed(&self) -> bool {
         self.editing().save_failed
     }
@@ -485,6 +489,10 @@ impl EditorMut<'_, '_> {
     /// run yet when this returns.
     pub fn save_explicit(&mut self) {
         self.reader.save_explicit(self.cx);
+    }
+
+    pub fn set_move_applying(&mut self) {
+        self.reader.move_applying = true;
     }
 
     pub fn resolve_source(&mut self, reload: bool, window: &mut Window) {
