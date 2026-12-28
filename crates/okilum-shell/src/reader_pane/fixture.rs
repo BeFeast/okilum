@@ -709,4 +709,17 @@ impl PaneReader {
     pub fn document_ready(&self, visual: &mut VisualTestContext) -> bool {
         self.entity.read_with(visual, |r, _| r.document_ready())
     }
+
+    pub fn delete_path(&self, v: &mut VisualTestContext, path: &str) {
+        self.entity
+            .update_in(v, |r, w, cx| r.delete_path(path.into(), w, cx));
+    }
+    pub fn undo_last_trash(&self, v: &mut VisualTestContext) {
+        self.entity
+            .update_in(v, |r, w, cx| r.undo_last_trash(w, cx));
+    }
+    pub fn redo_last_trash(&self, v: &mut VisualTestContext) {
+        self.entity
+            .update_in(v, |r, w, cx| r.redo_last_trash(w, cx));
+    }
 }

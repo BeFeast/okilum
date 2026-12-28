@@ -1,6 +1,4 @@
-//! Moves and the editors of the notes they touch, in every pane of every window
-//! on the folder (#4440). A pane that is not active is swapped in for the call,
-//! so its editor is seen, saved, parked and reopened like the active one.
+//! Moves, Trash, and the editors they touch in every pane (#4440, #4463).
 use super::*;
 use explicit_save::ExplicitSave;
 use okilum_core::link_rewrite::{moved_path, Applied, Operation, Preview};
@@ -13,7 +11,6 @@ struct MovePane<R> {
     found: R,
 }
 
-/// Live Preview or Source, for an editor that is opened anew after a move.
 fn mode(editing: &Editing) -> Option<bool> {
     (editing.store.owns_lock()).then_some(editing.live_preview.enabled)
 }
@@ -53,7 +50,6 @@ impl Reader {
         touches(paths, self.selected_file()) || touches(paths, &self.pane.current_rel)
     }
 
-    /// The editor of another file shown over a moved note stays as it is.
     fn take_moved_editor(&mut self, paths: &[String]) -> Option<Editing> {
         let moved = touches(paths, self.selected_file());
         self.pane.editing.take_if(|_| moved)
@@ -64,7 +60,6 @@ impl Reader {
         editing.is_some_and(|editing| editing.is_dirty(cx) || editing.table_pending(cx))
     }
 
-    /// Not saved for the person here: it may be a draft just brought back.
     pub(crate) fn check_active_editor(
         &self,
         from: &str,
@@ -86,9 +81,6 @@ impl Reader {
         .any(|pane| pane.found)
     }
 
-    /// Refuses, with the note's name, while one of `paths` (or a note below it)
-    /// has text in an editor that its file does not have. In another pane it is
-    /// saved now if possible, so the next try can pass.
     pub(crate) fn check_move_editors(
         &mut self,
         paths: &[String],
@@ -120,9 +112,6 @@ impl Reader {
         anyhow::bail!(unsaved_edits(note, place))
     }
 
-    /// Saves every unsaved editor of the folder on its worker: a move also
-    /// rewrites links in notes that are known only later. True while one of
-    /// these saves runs; `first` is false when asked again.
     pub(crate) fn save_editors_for_move(&mut self, first: bool, cx: &mut Context<Self>) -> bool {
         self.for_each_vault_pane(cx, |r, cx| r.save_for_move(first, cx))
             .iter()
@@ -168,9 +157,7 @@ impl Reader {
         if !first && !editing.store.has_pending_revision() {
             return true; // Saved; only its recovery copy is still being written.
         }
-        // The answer of an automatic save waits until its pane is active
-        // (#773). This save takes over from it: the core lets it write only
-        // after that one, on top of what that one wrote.
+        // This save takes over from an automatic save still in flight (#773).
         editing.saves = editing.saves.wrapping_add(1);
         if !editing.save_asked() {
             editing.explicit_save = ExplicitSave::Move;
@@ -193,9 +180,7 @@ impl Reader {
         self.resume_saving_in_every_pane(cx);
     }
 
-    /// `pane` after a move or its undo: `to` says where a path is now. The
-    /// editor of a note that stayed is given back; the one of a moved note is
-    /// opened at the new place, in an inactive pane when that is active again.
+    /// `pane` after a move or its undo: `to` says where a path is now.
     #[allow(clippy::too_many_arguments)]
     fn follow_move(
         &mut self,
@@ -435,5 +420,101 @@ impl Reader {
             self.queue_vault_mutation(changes, cx);
         }
         result
+    }
+
+    fn hits_trash(rel: &str, reader: &Self) -> bool {
+        let paths = [rel.to_owned()];
+        touches(&paths, reader.selected_file()) || touches(&paths, &reader.pane.current_rel)
+    }
+
+    pub(crate) fn trash_editor_paths(&mut self, rel: &str, cx: &mut Context<Self>) -> Vec<PathBuf> {
+        let root = self.vault_root.clone();
+        self.for_each_vault_pane(cx, |r, _| {
+            (r.pane.editing.is_some() && Self::hits_trash(rel, r))
+                .then(|| root.join(r.selected_file()))
+        })
+        .into_iter()
+        .filter_map(|pane| pane.found)
+        .collect()
+    }
+
+    pub(crate) fn take_trash_editors(
+        &mut self,
+        rel: &str,
+        cx: &mut Context<Self>,
+    ) -> Vec<(WeakEntity<Reader>, reader_panes::PaneId, Editing)> {
+        self.for_each_vault_pane(cx, |r, _| {
+            Self::hits_trash(rel, r)
+                .then(|| r.pane.editing.take())
+                .flatten()
+        })
+        .into_iter()
+        .filter_map(|p| p.found.map(|e| (p.reader, p.pane, e)))
+        .collect()
+    }
+
+    pub(crate) fn restore_trash_editors(
+        held: Vec<(WeakEntity<Reader>, reader_panes::PaneId, Editing)>,
+        cx: &mut Context<Self>,
+    ) {
+        for (reader, pane, editing) in held {
+            let _ = reader.update(cx, |r, cx| {
+                let mut editing = Some(editing);
+                r.for_each_pane(cx, |r, _| {
+                    if r.pane.id() == pane && r.pane.editing.is_none() {
+                        r.pane.editing = editing.take();
+                    }
+                });
+            });
+        }
+    }
+
+    pub(crate) fn close_trash_panes(
+        &mut self,
+        rel: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let own = cx.entity_id();
+        let close = |r: &mut Self, window: &mut Window, cx: &mut Context<Self>, keep: bool| {
+            r.pane.editing = None;
+            if keep && r.deleted_current().is_some() {
+                r.show_empty_vault(window, cx);
+            } else {
+                r.pane.deleted_note = None;
+                r.continue_deleted_navigation(
+                    Box::new(|this, window, cx| this.show_empty_vault(window, cx)),
+                    window,
+                    cx,
+                );
+            }
+        };
+        if Self::hits_trash(rel, self) {
+            close(self, window, cx, self.deleted_current().is_some());
+        }
+        if self.split.is_some() {
+            self.swap_panes();
+            if Self::hits_trash(rel, self) {
+                close(self, window, cx, false);
+            }
+            self.swap_panes();
+        }
+        for pane in self.for_each_vault_pane(cx, |r, _| Self::hits_trash(rel, r)) {
+            if !pane.found || pane.reader.entity_id() == own {
+                continue;
+            }
+            let _ = pane.owner.update(cx, |_, w, cx| {
+                let _ = pane.reader.update(cx, |r, cx| {
+                    let back = !r.is_active_pane(pane.pane);
+                    if back {
+                        r.swap_panes();
+                    }
+                    close(r, w, cx, false);
+                    if back {
+                        r.swap_panes();
+                    }
+                });
+            });
+        }
     }
 }

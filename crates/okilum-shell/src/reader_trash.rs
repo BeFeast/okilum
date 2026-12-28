@@ -6,9 +6,6 @@ use okilum_core::file_editor::FileEditor;
 #[derive(Default)]
 pub(super) struct UndoHistory {
     items: Vec<reader_trash_fs::Trashed>,
-    /// Items put back by Undo, newest last: (canonical vault root, path).
-    /// Redo moves them to Trash again through the same guarded path, so it
-    /// picks system Trash or the vault `.trash` exactly as the first move did.
     redo: Vec<(PathBuf, String)>,
     generation: u64,
     visible: std::rc::Rc<std::cell::Cell<bool>>,
@@ -16,6 +13,18 @@ pub(super) struct UndoHistory {
 struct TrashToast;
 
 const TRASH_TOAST_LIFETIME: std::time::Duration = std::time::Duration::from_secs(8);
+
+fn trash_progress(window: &mut Window, cx: &mut App, message: impl Into<SharedString>) {
+    window.push_notification(
+        Notification::new()
+            .id::<TrashToast>()
+            .message(message)
+            .placement(Anchor::BottomRight)
+            .py_2()
+            .autohide(false),
+        cx,
+    );
+}
 
 #[cfg(unix)]
 type Inventory = Vec<(PathBuf, u64, u64, u64, i64, i64)>;
@@ -97,9 +106,6 @@ impl Reader {
         self.delete_path_guarded(relative, None, false, window, cx);
     }
 
-    /// Windows undoes a creation through `windows_files::undo_created`
-    /// (`reader_creation_undo_windows`), which removes the unchanged item
-    /// instead of filling the Recycle Bin.
     #[cfg(unix)]
     pub(super) fn delete_created_path(
         &mut self,
@@ -110,8 +116,6 @@ impl Reader {
         self.delete_path_guarded(item.relative.clone(), Some(item), false, window, cx);
     }
 
-    /// `redo` re-applies a move the user already made and undid: it keeps the
-    /// rest of the Redo history, while a fresh move starts a new history.
     fn delete_path_guarded(
         &mut self,
         relative: String,
@@ -181,6 +185,7 @@ impl Reader {
             );
             return;
         }
+        self.save_editors_for_move(true, cx);
         if creation.is_none() {
             self.invalidate_creation_undo(window, cx);
         }
@@ -203,32 +208,48 @@ impl Reader {
                     .count()
             })
             .sum();
-        let own_path = self
-            .pane
-            .editing
-            .as_ref()
-            .filter(|_| under(self.selected_file(), &relative))
-            .map(|_| root.join(self.selected_file()));
         self.trash_pending = true;
         self.trash_undo.visible.set(false);
         self.trash_undo.generation = self.trash_undo.generation.wrapping_add(1);
-        window.push_notification(
-            Notification::new()
-                .id::<TrashToast>()
-                .message(format!(
-                    "Preparing to move to the {}…",
-                    platform::labels::Os::CURRENT.trash()
-                ))
-                .placement(Anchor::BottomRight)
-                .py_2()
-                .autohide(false),
+        trash_progress(
+            window,
             cx,
+            format!(
+                "Preparing to move to the {}…",
+                platform::labels::Os::CURRENT.trash()
+            ),
         );
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
+            for _ in 0..reader_move::SAVE_POLLS {
+                if !this
+                    .update(cx, |r, cx| r.save_editors_for_move(false, cx))
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                cx.background_executor().timer(reader_move::SAVE_POLL).await;
+            }
+            let checked = this.update_in_own_window(cx, |this, window, cx| {
+                this.check_move_editors(std::slice::from_ref(&relative), cx)
+                    .map_err(|error| {
+                        this.trash_pending = false;
+                        let reason = format!("{error:#}");
+                        this.link_notice = Some(reason.clone().into());
+                        this.trash_blocked(&relative, &reason, window, cx);
+                    })
+                    .is_ok()
+            });
+            if !matches!(checked, Ok(true)) {
+                let _ = this.update(cx, |this, _| this.trash_pending = false);
+                return;
+            }
+            let own_paths = this
+                .update(cx, |this, cx| this.trash_editor_paths(&relative, cx))
+                .unwrap_or_default();
             let scan_root = root.clone();
             let scan_relative = relative.clone();
-            let scan_own = own_path.clone();
+            let scan_own = own_paths.clone();
             let scan_state = state.clone();
             let scan_creation = creation.clone();
             let prepared = cx
@@ -249,7 +270,7 @@ impl Reader {
                             }
                         } else {
                             count += 1;
-                            if scan_own.as_ref() != Some(&path)
+                            if !scan_own.iter().any(|own| own == &path)
                                 && meta.is_file()
                                 && path
                                     .extension()
@@ -281,17 +302,13 @@ impl Reader {
                             Some(&format!("{error:#}")),
                             cx,
                         );
-                        window.push_notification(
-                            Notification::new()
-                                .id::<TrashToast>()
-                                .message(format!(
-                                    "Cannot move to the {}: {error:#}",
-                                    platform::labels::Os::CURRENT.trash()
-                                ))
-                                .placement(Anchor::BottomRight)
-                                .py_2()
-                                .autohide(false),
+                        trash_progress(
+                            window,
                             cx,
+                            format!(
+                                "Cannot move to the {}: {error:#}",
+                                platform::labels::Os::CURRENT.trash()
+                            ),
                         );
                         cx.notify();
                     });
@@ -440,22 +457,13 @@ impl Reader {
                     cx.notify();
                     return None;
                 }
-                window.push_notification(
-                    Notification::new()
-                        .id::<TrashToast>()
-                        .message(format!(
-                            "Moving to the {}…",
-                            platform::labels::Os::CURRENT.trash()
-                        ))
-                        .placement(Anchor::BottomRight)
-                        .py_2()
-                        .autohide(false),
+                trash_progress(
+                    window,
                     cx,
+                    format!("Moving to the {}…", platform::labels::Os::CURRENT.trash()),
                 );
                 this.trace_trash("trash_system_start", &relative, None, cx);
                 this.track_deleted_note(&Default::default(), cx);
-                // An already retained external version is still the only copy
-                // of that displayed text. Explicit Trash must not discard it.
                 let clear_document = (this.deleted_current().is_none()
                     && this.pane.file_preview.is_none()
                     && !this.pane.current_rel.is_empty()
@@ -466,26 +474,21 @@ impl Reader {
                         this.pane.navigation.generation,
                     )
                 });
-                let editor = if own_path.as_ref() == Some(&root.join(this.selected_file())) {
-                    this.pane.editing.take()
-                } else {
-                    None
-                };
+                let editor = this.take_trash_editors(&relative, cx);
                 Some((editor, clear_document))
             });
             let (held_editor, clear_document) = match held {
                 Ok(Some(editor)) => editor,
                 _ => return,
             };
-            let held_path = own_path.clone();
-            let has_editor = held_editor.is_some();
+            let has_editor = !held_editor.is_empty();
             let move_root = root.clone();
             let move_relative = relative.clone();
             let move_creation = creation.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let _late_guard = match own_path.filter(|_| !has_editor) {
+                    let _late_guard = match own_paths.into_iter().find(|_| !has_editor) {
                         Some(path) => Some(FileEditor::reserve_destination(
                             &path,
                             &state.join("editor-drafts"),
@@ -524,24 +527,23 @@ impl Reader {
                             }
                             this.queue_vault_mutation(changes, cx);
                         }
-                        if this.vault_root == root && under(this.selected_file(), &relative) {
-                            this.pane.editing = None;
-                            if clear_document.as_ref().is_some_and(|(rel, generation)| {
+                        if this.vault_root == root
+                            && under(this.selected_file(), &relative)
+                            && clear_document.as_ref().is_some_and(|(rel, generation)| {
                                 rel == &this.pane.current_rel
                                     && *generation == this.pane.navigation.generation
-                            }) {
-                                // The confirmed move has a successful Trash
-                                // receipt. Authorize only this document's close;
-                                // its contents are recoverable through Undo.
-                                this.pane.deleted_note = None;
-                                this.continue_deleted_navigation(
-                                    Box::new(|this, window, cx| this.show_empty_vault(window, cx)),
-                                    window,
-                                    cx,
-                                );
-                            } else {
-                                this.show_empty_vault(window, cx);
-                            }
+                            })
+                        {
+                            this.pane.editing = None;
+                            this.pane.deleted_note = None;
+                            this.continue_deleted_navigation(
+                                Box::new(|this, window, cx| this.show_empty_vault(window, cx)),
+                                window,
+                                cx,
+                            );
+                        }
+                        if this.vault_root == root {
+                            this.close_trash_panes(&relative, window, cx);
                         }
                         if !redo {
                             this.trash_undo.redo.clear();
@@ -557,23 +559,16 @@ impl Reader {
                             Some(&format!("{error:#}")),
                             cx,
                         );
-                        if this.vault_root == root
-                            && held_path.as_ref() == Some(&root.join(this.selected_file()))
-                            && this.pane.editing.is_none()
-                        {
-                            this.pane.editing = held_editor;
+                        if this.vault_root == root {
+                            Reader::restore_trash_editors(held_editor, cx);
                         }
-                        window.push_notification(
-                            Notification::new()
-                                .id::<TrashToast>()
-                                .message(format!(
-                                    "Cannot move to the {}: {error:#}",
-                                    platform::labels::Os::CURRENT.trash()
-                                ))
-                                .placement(Anchor::BottomRight)
-                                .py_2()
-                                .autohide(false),
+                        trash_progress(
+                            window,
                             cx,
+                            format!(
+                                "Cannot move to the {}: {error:#}",
+                                platform::labels::Os::CURRENT.trash()
+                            ),
                         );
                     }
                 }
@@ -584,56 +579,8 @@ impl Reader {
     }
 
     fn show_trash_toast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.trash_undo.visible.set(false);
-        self.trash_undo.generation = self.trash_undo.generation.wrapping_add(1);
-        let generation = self.trash_undo.generation;
-        let visible = std::rc::Rc::new(std::cell::Cell::new(true));
-        self.trash_undo.visible = visible.clone();
-        let reader = cx.entity().downgrade();
-        let announced = self.trash_undo.items.last().map(|t| t.root.clone());
         let vault_fallback = self.trash_undo.items.last().is_some_and(in_vault_trash);
-        window.push_notification(
-            Notification::new()
-                .id::<TrashToast>()
-                .message(moved_message(vault_fallback))
-                .autohide(false)
-                .py_2()
-                .placement(Anchor::BottomRight)
-                .on_close(move |_, _| visible.set(false))
-                .action(move |_, _, cx| {
-                    let reader = reader.clone();
-                    let announced = announced.clone();
-                    reader_icon_button(
-                        "undo-trash",
-                        IconName::Undo2,
-                        reader_shortcuts::hint("Undo", &UndoTrash, cx),
-                        cx,
-                    )
-                    .debug_selector(|| "undo-trash".into())
-                    .on_click(move |_, window, cx| {
-                        let _ = reader.update(cx, |this, cx| {
-                            // The toast announced one vault's item; after a
-                            // vault switch it must not undo another vault's.
-                            match announced.as_deref() {
-                                Some(root) if !same_vault(root, &this.vault_root) => {
-                                    this.explain_foreign_trash(window, cx)
-                                }
-                                _ => this.undo_last_trash(window, cx),
-                            }
-                        });
-                    })
-                }),
-            cx,
-        );
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(TRASH_TOAST_LIFETIME).await;
-            let _ = this.update_in_own_window(cx, |this, window, cx| {
-                if this.trash_undo.generation == generation {
-                    this.dismiss_trash_toast(window, cx);
-                }
-            });
-        })
-        .detach();
+        self.show_history_toast(moved_message(vault_fallback), false, window, cx);
     }
 
     pub(super) fn dismiss_trash_toast(
@@ -648,8 +595,6 @@ impl Reader {
         true
     }
 
-    /// Undo history is scoped to the open vault: items trashed from another
-    /// vault stay in system Trash until that vault is open again.
     pub(super) fn undo_last_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.trash_undo.items.is_empty() || self.trash_pending {
             self.trash_blocked(
@@ -744,7 +689,6 @@ impl Reader {
                 }
                 match result {
                     Ok(_) => {
-                        // `trash_pending` blocked every history change meanwhile.
                         this.trash_undo.items.remove(index);
                         this.trash_undo.redo.push((
                             restored_root.clone(),
@@ -762,11 +706,10 @@ impl Reader {
         .detach();
     }
 
-    /// «Restored» with a Redo glyph button. It shares the Trash toast slot, so
-    /// Escape, the timer and a new move replace it the same way.
-    fn show_restored_toast(
+    fn show_history_toast(
         &mut self,
-        from_vault: bool,
+        message: String,
+        redo: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -776,26 +719,47 @@ impl Reader {
         let visible = std::rc::Rc::new(std::cell::Cell::new(true));
         self.trash_undo.visible = visible.clone();
         let reader = cx.entity().downgrade();
+        let announced = self.trash_undo.items.last().map(|t| t.root.clone());
         window.push_notification(
             Notification::new()
                 .id::<TrashToast>()
-                .message(restored_message(from_vault))
+                .message(message)
                 .autohide(false)
                 .py_2()
                 .placement(Anchor::BottomRight)
                 .on_close(move |_, _| visible.set(false))
                 .action(move |_, _, cx| {
                     let reader = reader.clone();
-                    reader_icon_button(
-                        "redo-trash",
-                        IconName::Redo2,
-                        reader_shortcuts::hint("Redo", &RedoTrash, cx),
-                        cx,
-                    )
-                    .debug_selector(|| "redo-trash".into())
-                    .on_click(move |_, window, cx| {
-                        let _ = reader.update(cx, |this, cx| this.redo_last_trash(window, cx));
-                    })
+                    let announced = announced.clone();
+                    let (id, icon, hint) = if redo {
+                        (
+                            "redo-trash",
+                            IconName::Redo2,
+                            reader_shortcuts::hint("Redo", &RedoTrash, cx),
+                        )
+                    } else {
+                        (
+                            "undo-trash",
+                            IconName::Undo2,
+                            reader_shortcuts::hint("Undo", &UndoTrash, cx),
+                        )
+                    };
+                    reader_icon_button(id, icon, hint, cx)
+                        .debug_selector(move || id.into())
+                        .on_click(move |_, window, cx| {
+                            let _ = reader.update(cx, |this, cx| {
+                                if redo {
+                                    this.redo_last_trash(window, cx);
+                                } else {
+                                    match announced.as_deref() {
+                                        Some(root) if !same_vault(root, &this.vault_root) => {
+                                            this.explain_foreign_trash(window, cx)
+                                        }
+                                        _ => this.undo_last_trash(window, cx),
+                                    }
+                                }
+                            });
+                        })
                 }),
             cx,
         );
@@ -810,9 +774,15 @@ impl Reader {
         .detach();
     }
 
-    /// Redo the last undone move to Trash in the open vault. It runs the full
-    /// guarded move again (save, inventory, link confirmation), so the item
-    /// goes to system Trash, or to the vault `.trash` when the volume has none.
+    fn show_restored_toast(
+        &mut self,
+        from_vault: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_history_toast(restored_message(from_vault), true, window, cx);
+    }
+
     pub(super) fn redo_last_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.trash_pending || self.note_move_pending {
             self.trash_blocked(
@@ -851,19 +821,9 @@ impl Reader {
             return;
         };
         let message = foreign_vault_notice(trashed);
-        // The explanation takes the Trash toast's slot: it replaces the
-        // Moved to Trash/Undo toast and any earlier explanation (#626).
         self.trash_undo.visible.set(false);
         self.trash_undo.generation = self.trash_undo.generation.wrapping_add(1);
-        window.push_notification(
-            Notification::new()
-                .id::<TrashToast>()
-                .message(message)
-                .placement(Anchor::BottomRight)
-                .py_2()
-                .autohide(false),
-            cx,
-        );
+        trash_progress(window, cx, message);
         cx.notify();
     }
 }
