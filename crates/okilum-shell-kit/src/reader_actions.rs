@@ -18,6 +18,9 @@ use crate::reader_ui_state;
 /// Enter on a single-line input) propagates it up to these.
 pub const READER_CONTEXT: &str = "Reader";
 
+/// Key context of a log view.
+pub const LOG_CONTEXT: &str = "ReaderLog";
+
 /// Something drawn inside the Reader in the last frame holds focus: its
 /// dispatch path runs through the Reader's context. Focus on a handle that
 /// was not drawn dispatches from the window root, outside the Reader, and
@@ -30,9 +33,10 @@ pub fn focus_drawn_in_reader(window: &Window) -> bool {
 }
 
 /// Install before the Reader's children so their click and selection handlers
-/// never see side buttons. Like the keyboard, they target the active pane even
-/// when the pointer is over the inactive pane, sidebar or header.
-pub fn mouse_history<LogBack: gpui::Action>() -> impl gpui::IntoElement {
+/// never see side buttons. They move the active pane's history even when the
+/// pointer is over the inactive pane, sidebar or header. `LogBack` is what Back
+/// does while a log has focus.
+pub fn mouse_history<LogBack: gpui::Action + Default>() -> impl gpui::IntoElement {
     use gpui::{canvas, MouseButton, MouseDownEvent, MouseUpEvent, Styled as _};
 
     canvas(
@@ -57,12 +61,15 @@ pub fn mouse_history<LogBack: gpui::Action>() -> impl gpui::IntoElement {
     .absolute()
 }
 
-fn dispatch_navigation<LogBack: gpui::Action>(
+/// Dispatches the action itself, not the action bound to Alt+Left or Alt+Right:
+/// with focus in the file tree, where opening a note leaves it, those keys fold
+/// folders, and in macOS inputs they move by words.
+fn dispatch_navigation<LogBack: gpui::Action + Default>(
     direction: gpui::NavigationDirection,
     window: &mut Window,
     cx: &mut App,
 ) {
-    use gpui::{Keystroke, NavigationDirection};
+    use gpui::NavigationDirection;
     use gpui_component::WindowExt as _;
 
     let contexts = window.context_stack();
@@ -71,34 +78,12 @@ fn dispatch_navigation<LogBack: gpui::Action>(
     {
         return;
     }
-    let key = match direction {
-        NavigationDirection::Back => "alt-left",
-        NavigationDirection::Forward => "alt-right",
+    let action: Box<dyn gpui::Action> = match direction {
+        NavigationDirection::Back if has(LOG_CONTEXT) => Box::new(LogBack::default()),
+        NavigationDirection::Back => Box::new(HistoryBack),
+        NavigationDirection::Forward => Box::new(HistoryForward),
     };
-    let key = Keystroke::parse(key).expect("static navigation shortcut");
-    let (bindings, _) = cx
-        .key_bindings()
-        .borrow()
-        .bindings_for_input(&[key], &contexts);
-    // Resolve the shortcut in focus order, including log and tree navigation.
-    // Option+Arrow moves by words in macOS inputs. In the note editor only,
-    // skip that binding and use the underlying Reader history action.
-    for binding in bindings {
-        let action = binding.action();
-        let kind = action.as_any();
-        if kind.is::<HistoryBack>()
-            || kind.is::<HistoryForward>()
-            || kind.is::<LogBack>()
-            || kind.is::<TreeCollapseSubtree>()
-            || kind.is::<TreeExpandSubtree>()
-        {
-            window.dispatch_action(action.boxed_clone(), cx);
-            return;
-        }
-        if !has("ReaderSource") {
-            return;
-        }
-    }
+    window.dispatch_action(action, cx);
 }
 
 gpui::actions!(

@@ -14,6 +14,88 @@ fn investigation_rows() -> String {
         })
         .collect()
 }
+
+fn mouse_navigate(visual: &mut VisualTestContext, direction: NavigationDirection) {
+    let (at, button) = (point(px(250.), px(15.)), MouseButton::Navigate(direction));
+    visual.simulate_mouse_down(at, button, Modifiers::default());
+    visual.simulate_mouse_up(at, button, Modifiers::default());
+    filter_frame(visual);
+}
+
+/// #4480: opening a note from the tree leaves the focus there, and a log
+/// without an investigation has nothing of its own to step out of.
+#[gpui::test]
+fn mouse_history_moves_from_the_tree_and_from_a_plain_log(cx: &mut TestAppContext) {
+    let _shutdown = TestShutdown(cx.clone());
+    cx.update(|cx| {
+        harness::init(cx);
+        harness::bind_keys(cx);
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap().join("vault");
+    std::fs::create_dir_all(&root).unwrap();
+    let log = investigation_rows();
+    for (name, text) in [("A.md", "# A\n"), ("B.md", "# B\n"), ("app.jsonl", &log)] {
+        std::fs::write(root.join(name), text).unwrap();
+    }
+    let (reader, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root),
+            note: Some("A.md".into()),
+            index_dir: Some(directory.path().join("index")),
+            session_directory: Some(directory.path().join("state")),
+            ..Default::default()
+        },
+    );
+    visual.simulate_resize(gpui::size(px(1600.), px(1000.)));
+    filter_frame(visual);
+    let current = |visual: &VisualTestContext| {
+        reader.read(visual, |r| {
+            (r.current_rel().to_owned(), r.file_preview().is_some())
+        })
+    };
+    let note = |rel: &str| (rel.to_owned(), false);
+    reader.update(visual, |r| r.activate_tree_row("B.md"));
+    filter_frame(visual);
+    assert_eq!(current(visual), note("B.md"));
+    visual.update(|window, _| {
+        let contexts = window.context_stack();
+        assert!(
+            contexts.iter().any(|c| c.contains("ReaderTree")),
+            "control: the focus is in the tree"
+        );
+    });
+    mouse_navigate(visual, NavigationDirection::Back);
+    assert_eq!(current(visual), note("A.md"), "back from the tree");
+    mouse_navigate(visual, NavigationDirection::Forward);
+    assert_eq!(current(visual), note("B.md"), "forward from the tree");
+
+    let key = if cfg!(target_os = "macos") {
+        "cmd-["
+    } else {
+        "alt-left"
+    };
+    for keyboard in [false, true] {
+        reader.update(visual, |r| r.activate_tree_row("app.jsonl"));
+        filter_frame(visual);
+        let view = log_view(&reader, visual);
+        view.update_in(visual, |view, window, cx| {
+            view.focus_handle().clone().focus(window, cx)
+        });
+        filter_frame(visual);
+        if keyboard {
+            visual.simulate_keystrokes(key);
+            filter_frame(visual);
+        } else {
+            mouse_navigate(visual, NavigationDirection::Back);
+        }
+        assert_eq!(current(visual), note("A.md"), "keyboard={keyboard}");
+        mouse_navigate(visual, NavigationDirection::Forward);
+        assert_eq!(current(visual), note("B.md"));
+    }
+}
+
 #[gpui::test]
 fn investigation_cell_and_details_follow_back_restores_full_view_and_shortcut(
     cx: &mut TestAppContext,
@@ -114,18 +196,11 @@ fn investigation_cell_and_details_follow_back_restores_full_view_and_shortcut(
         40,
         "positive control: details performed a drill-down"
     );
-    #[cfg(not(target_os = "macos"))]
-    {
-        // Alt+Left belongs to the investigation here, even over the header.
-        let at = point(px(250.), px(15.));
-        let back = MouseButton::Navigate(NavigationDirection::Back);
-        visual.simulate_mouse_down(at, back, Modifiers::default());
-        visual.simulate_mouse_up(at, back, Modifiers::default());
-        filter_frame(visual);
-        assert_eq!(shown(&view, visual).len(), 60);
-        filter_click(visual, "log-show-request");
-        assert_eq!(shown(&view, visual).len(), 40);
-    }
+    // The side button steps out of the investigation too, even over the header.
+    mouse_navigate(visual, NavigationDirection::Back);
+    assert_eq!(shown(&view, visual).len(), 60);
+    filter_click(visual, "log-show-request");
+    assert_eq!(shown(&view, visual).len(), 40);
     #[cfg(target_os = "macos")]
     visual.simulate_keystrokes("cmd-[");
     #[cfg(not(target_os = "macos"))]
