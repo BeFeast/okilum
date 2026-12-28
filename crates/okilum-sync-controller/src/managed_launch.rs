@@ -1103,8 +1103,12 @@ fn recorded_helper_alive(directory: &Path) -> bool {
 }
 
 fn launch_process_lock(directory: &Path) -> Result<LockFile> {
+    launch_process_lock_within(directory, LAUNCH_LOCK_WAIT)
+}
+
+fn launch_process_lock_within(directory: &Path, wait: Duration) -> Result<LockFile> {
     let lock = open_lock_file(&directory.join("process.lock"), false)?;
-    let deadline = Instant::now() + LAUNCH_LOCK_WAIT;
+    let deadline = Instant::now() + wait;
     loop {
         match lock.try_lock() {
             Ok(()) => return Ok(lock),
@@ -1118,6 +1122,19 @@ fn launch_process_lock(directory: &Path) -> Result<LockFile> {
             }
         }
     }
+}
+
+/// Whether the recorded owner holds `lock`. The caller has seen its processes
+/// alive, so a free lock is taken only for a moment and only if it has just
+/// ended. They are asked again after the lock was seen held: an owner that ended
+/// in between may have been replaced by another helper that holds it now.
+fn recorded_owner_holds(
+    lock: LockFile,
+    still_alive: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    let held = matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock));
+    drop(lock);
+    Ok(held && still_alive()?)
 }
 
 #[cfg(test)]
@@ -1528,9 +1545,12 @@ pub fn live_generation(home: &Path) -> Result<Generation> {
         .write(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(r.directory.join("process.lock"))?;
-    let locked = matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock));
-    drop(lock);
-    ensure!(locked, "managed runtime has no verified live launch owner");
+    ensure!(
+        recorded_owner_holds(lock, || Ok(process_start(generation.owner_pid)?
+            == generation.owner_start_time
+            && process_parent(generation.pid)? == generation.owner_pid))?,
+        "managed runtime has no verified live launch owner"
+    );
     let running = fs::metadata(format!("/proc/{}/exe", generation.pid))?;
     let expected = fs::metadata(&b.executable)?;
     ensure!(

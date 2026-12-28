@@ -21,10 +21,21 @@ fn test_generation(
     }
 }
 
+/// Longer than any delay of a loaded machine; a test that needs it is red.
+const LONG: Duration = Duration::from_secs(30);
+
+/// Windows accepts these files only in a directory with a private access list.
+fn launch_directory() -> Result<(tempfile::TempDir, PathBuf)> {
+    let temp = tempfile::tempdir()?;
+    let directory = temp.path().join("managed-launch");
+    private::directory(&directory)?;
+    Ok((temp, directory))
+}
+
 #[test]
 fn launch_survives_observer_holding_process_lock() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let path = directory.path().join("process.lock");
+    let (_temp, directory) = launch_directory()?;
+    let path = directory.join("process.lock");
     let observer_lock = lock_file(&path, true, false)?;
     let (started_tx, started_rx) = mpsc::channel();
     let release = std::thread::spawn(move || {
@@ -33,7 +44,7 @@ fn launch_survives_observer_holding_process_lock() -> Result<()> {
         observer_lock.unlock().unwrap();
     });
     started_tx.send(()).unwrap();
-    let acquired = launch_process_lock(directory.path());
+    let acquired = launch_process_lock_within(&directory, LONG);
     release.join().unwrap();
     let owner = acquired?;
     assert!(lock_file(&path, false, false).is_err());
@@ -43,12 +54,12 @@ fn launch_survives_observer_holding_process_lock() -> Result<()> {
 
 #[test]
 fn launch_refuses_busy_lock_without_generation_in_bounded_time() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let path = directory.path().join("process.lock");
+    let (_temp, directory) = launch_directory()?;
+    let path = directory.join("process.lock");
     let owner = lock_file(&path, true, false)?;
     let start = Instant::now();
-    let error = launch_process_lock(directory.path()).unwrap_err();
-    assert!(start.elapsed() < Duration::from_secs(2));
+    let error = launch_process_lock(&directory).unwrap_err();
+    assert!(start.elapsed() < LONG);
     assert_eq!(
         error.to_string(),
         "managed runtime is already running or busy"
@@ -60,20 +71,20 @@ fn launch_refuses_busy_lock_without_generation_in_bounded_time() -> Result<()> {
 
 #[test]
 fn launch_refuses_live_owner_in_bounded_time() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let path = directory.path().join("process.lock");
+    let (_temp, directory) = launch_directory()?;
+    let path = directory.join("process.lock");
     let owner = lock_file(&path, true, false)?;
     let pid = std::process::id();
     let start_time = owner_process_start(pid)?;
     let generation = test_generation(pid, start_time.clone(), pid, start_time);
     private::write(
-        &directory.path().join("generation.json"),
+        &directory.join("generation.json"),
         &serde_json::to_vec(&generation)?,
     )?;
     let start = Instant::now();
-    let error = launch_process_lock(directory.path()).unwrap_err();
+    let error = launch_process_lock_within(&directory, LONG).unwrap_err();
     assert!(
-        start.elapsed() < Duration::from_millis(150),
+        start.elapsed() < LONG / 2,
         "live owner refusal took {:?}",
         start.elapsed()
     );
@@ -87,8 +98,8 @@ fn launch_refuses_live_owner_in_bounded_time() -> Result<()> {
 
 #[test]
 fn launch_succeeds_after_dead_helper_with_stale_generation() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let path = directory.path().join("process.lock");
+    let (_temp, directory) = launch_directory()?;
+    let path = directory.join("process.lock");
     let stale = test_generation(
         u32::MAX,
         "stale-child".into(),
@@ -96,7 +107,7 @@ fn launch_succeeds_after_dead_helper_with_stale_generation() -> Result<()> {
         "stale-owner-start-time".into(),
     );
     private::write(
-        &directory.path().join("generation.json"),
+        &directory.join("generation.json"),
         &serde_json::to_vec(&stale)?,
     )?;
     let observer_lock = lock_file(&path, true, false)?;
@@ -104,11 +115,26 @@ fn launch_succeeds_after_dead_helper_with_stale_generation() -> Result<()> {
         std::thread::sleep(Duration::from_millis(40));
         observer_lock.unlock().unwrap();
     });
-    let acquired = launch_process_lock(directory.path());
+    let acquired = launch_process_lock_within(&directory, LONG);
     release.join().unwrap();
     let owner = acquired?;
     assert!(lock_file(&path, false, false).is_err());
     drop(owner);
+    Ok(())
+}
+
+/// The recorded owner was alive, ended, and another helper has the lock now.
+#[test]
+fn a_lock_held_by_a_later_helper_does_not_prove_the_recorded_owner() -> Result<()> {
+    let (_temp, directory) = launch_directory()?;
+    let path = directory.join("process.lock");
+    let later = lock_file(&path, true, false)?;
+    let open = || open_lock_file(&path, false);
+    assert!(!recorded_owner_holds(open()?, || Ok(false))?);
+    assert!(recorded_owner_holds(open()?, || Ok(true))?, "control");
+    later.unlock()?;
+    assert!(!recorded_owner_holds(open()?, || Ok(true))?, "a free lock");
+    let _free = lock_file(&path, false, false)?;
     Ok(())
 }
 

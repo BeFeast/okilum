@@ -345,9 +345,12 @@ pub fn live_generation(home: &Path) -> Result<Generation> {
         "native process generation changed"
     );
     let lock = private::managed_lock(&reference.directory.join("process.lock"), false)?;
-    let locked = matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock));
-    drop(lock);
-    ensure!(locked, "native launch owner is absent");
+    ensure!(
+        recorded_owner_holds(lock, || Ok(process_start(receipt.owner_pid)?
+            == receipt.owner_start_time
+            && process_parent(receipt.pid)? == receipt.owner_pid))?,
+        "native launch owner is absent"
+    );
     owns_rest(receipt.pid, receipt.rest_address)?;
     let daemon =
         crate::daemon::managed_transport_identity(home.parent().context("native state missing")?)?;
