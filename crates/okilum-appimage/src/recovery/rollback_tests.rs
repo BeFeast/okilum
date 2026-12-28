@@ -509,6 +509,10 @@ impl Install {
             }
         };
         command.args(args);
+        let said = File::create(self.dir.path().join("said")).unwrap();
+        if !fault.full_disk {
+            command.stderr(said);
+        }
         let child = retry_text_busy(|| command.spawn()).unwrap();
         let crashed = self.finish(child);
         self.assert_fired(fault);
@@ -547,9 +551,10 @@ impl Install {
             assert_eq!(
                 ran,
                 expected,
-                "{context}, {how:?} start; installed {}, active {:?}, trace:\n{}",
+                "{context}, {how:?} start; installed {}, active {:?}, said {:?}, trace:\n{}",
                 self.installed(),
                 self.active(),
+                fs::read_to_string(self.dir.path().join("said")).unwrap_or_default(),
                 self.trace()
             );
         }
@@ -610,7 +615,24 @@ impl Install {
         }
         let crashed = self.finish(helper);
         self.assert_fired(fault);
+        self.wait_for_probe();
         (stage, crashed)
+    }
+
+    /// The probe outlives a helper that failed until it looks for it again, and
+    /// a killed one is there until it is reaped. A start in these milliseconds
+    /// rightly says that the update has not opened a window yet, and starts
+    /// nothing (#4445). These tests ask about the starts after that.
+    fn wait_for_probe(&self) {
+        let state = fs::read_to_string(self.state()).unwrap_or_default();
+        let probe = state.lines().find_map(|l| l.strip_prefix("probe_pid="));
+        let Some(probe) = probe.filter(|pid| *pid != "0") else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Path::new("/proc").join(probe).exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 }
 
