@@ -90,7 +90,9 @@ jobs:
           F="reader_editor::autosave_tests reader_pane:: reader_open:: reader_trash::"
           run_t() { cargo test --locked -p okilum-shell --features reader-test-support --test reader -- $F "$@"; }
           run_t --list | tee "$RUNNER_TEMP/t.txt"
-          test "$(grep -c 'issue4484_.*: test' "$RUNNER_TEMP/t.txt")" -ge 5
+          # The Trash tests of the panes exist on Unix only.
+          if [[ "$RUNNER_OS" != Windows ]]; then test "$(grep -c 'issue4484_.*: test' "$RUNNER_TEMP/t.txt")" -ge 5; fi
+          grep -q 'issue4447_.*: test' "$RUNNER_TEMP/t.txt"
           run_t --nocapture --test-threads=1
       - uses: actions/cache/save@v4
         if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' }}
