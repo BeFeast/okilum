@@ -6,6 +6,7 @@ use okilum_core::file_editor::FileEditor;
 #[derive(Default)]
 pub(super) struct UndoHistory {
     items: Vec<reader_trash_fs::Trashed>,
+    listed: Vec<Vec<reader_open_drafts::TrashedListedWindow>>,
     /// Items put back by Undo, newest last: (canonical vault root, path).
     /// Redo moves them to Trash again through the same guarded path, so it
     /// picks system Trash or the vault `.trash` exactly as the first move did.
@@ -16,7 +17,7 @@ pub(super) struct UndoHistory {
 use okilum_shell_platform::reader_trash_dialog::{
     trash_progress, TrashToast, TRASH_TOAST_LIFETIME,
 };
-use okilum_shell_platform::reader_trash_inventory::{inventory, reserve_notes};
+use okilum_shell_platform::reader_trash_inventory::{inventory, relative_paths, reserve_notes};
 use okilum_shell_platform::reader_trash_messages::{
     cannot_move_message, folder_file_count, foreign_vault_notice, in_vault_trash,
     link_stop_message, moved_message, moving_message, preparing_message, restored_message,
@@ -351,6 +352,7 @@ impl Reader {
                 Ok(Some(editor)) => editor,
                 _ => return,
             };
+            let trashed_paths = relative_paths(&root, &before);
             let move_root = root.clone();
             let move_relative = relative.clone();
             let move_creation = creation.clone();
@@ -415,10 +417,13 @@ impl Reader {
                         if this.vault_root == root {
                             this.close_trash_panes(&relative, window, cx);
                         }
+                        let removed_listed =
+                            this.remove_trashed_listed_notes(&root, &trashed_paths, cx);
                         if !redo {
                             this.trash_undo.redo.clear();
                         }
                         this.trash_undo.items.push(trashed);
+                        this.trash_undo.listed.push(removed_listed);
                         this.show_trash_toast(window, cx);
                     }
                     Err(error) => {
@@ -556,6 +561,10 @@ impl Reader {
                     Ok(_) => {
                         // `trash_pending` blocked every history change meanwhile.
                         this.trash_undo.items.remove(index);
+                        if index < this.trash_undo.listed.len() {
+                            let listed = this.trash_undo.listed.remove(index);
+                            this.restore_trashed_listed_notes(&restored_root, listed, cx);
+                        }
                         this.trash_undo.redo.push((
                             restored_root.clone(),
                             restored_path.to_string_lossy().into_owned(),
@@ -716,6 +725,7 @@ impl UndoHistory {
     }
     pub(crate) fn push(&mut self, item: reader_trash_fs::Trashed) {
         self.items.push(item);
+        self.listed.push(Vec::new());
     }
 }
 

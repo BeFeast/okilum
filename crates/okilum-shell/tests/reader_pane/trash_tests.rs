@@ -636,3 +636,180 @@ fn issue4463_a_note_closed_during_the_link_question_is_reserved(cx: &mut TestApp
     assert_eq!(reader.other_editing_value(visual), d);
     drop(lock);
 }
+
+fn list_notes(reader: &PaneReader, visual: &mut VisualTestContext, paths: &[&str]) {
+    for &path in paths {
+        reader.open_note(visual, path);
+        settle(visual);
+        reader.start_editing(visual, "edited ");
+        settle(visual);
+        reader.toggle_source(visual);
+        settle(visual);
+    }
+}
+
+/// #4484: a trashed note leaves Open / Drafts and comes back on Undo (and Redo).
+#[gpui::test]
+fn issue4484_trashed_note_leaves_open_drafts_and_returns_on_undo(cx: &mut TestAppContext) {
+    let case = Case::new();
+    let (reader, visual) = case.window(cx, "A.md", "B.md");
+    edit_other(&reader, visual, "one ");
+    settle(visual);
+    assert_eq!(reader.listed_notes(visual), ["A.md"]);
+    reader.delete_path(visual, "A.md");
+    settle(visual);
+    assert_eq!(case.file("A.md"), None);
+    assert!(reader.listed_notes(visual).is_empty());
+    reader.undo_last_trash(visual);
+    settle(visual);
+    assert!(case.file("A.md").is_some());
+    assert_eq!(reader.listed_notes(visual), ["A.md"]);
+    reader.redo_last_trash(visual);
+    settle(visual);
+    assert_eq!(case.file("A.md"), None);
+    assert!(reader.listed_notes(visual).is_empty());
+    reader.undo_last_trash(visual);
+    settle(visual);
+    assert_eq!(reader.listed_notes(visual), ["A.md"]);
+}
+
+/// #4484: trashing a folder removes every trashed note under it, keeps an
+/// already-missing child with a recovery draft untouched on disk and listed,
+/// and Undo brings the trashed rows back.
+#[gpui::test]
+fn issue4484_trashed_folder_updates_open_drafts_and_keeps_recovery_draft(cx: &mut TestAppContext) {
+    let case = Case::new();
+    std::fs::write(case.root.join("F/Missing.md"), "# Missing\n").unwrap();
+    let (reader, visual) = case.window(cx, "B.md", "C.md");
+    list_notes(
+        &reader,
+        visual,
+        &["B.md", "F/D.md", "F/E.md", "F/Missing.md"],
+    );
+    reader.open_note(visual, "C.md");
+    settle(visual);
+    let original = ["F/Missing.md", "F/E.md", "F/D.md", "B.md"];
+    assert_eq!(reader.listed_notes(visual), original);
+    let missing = case.root.join("F/Missing.md");
+    let drafts = case.dir.path().join("state/editor-drafts");
+    {
+        let mut draft = FileEditor::open(&missing, &drafts).unwrap();
+        draft.set_text("only surviving copy".into()).unwrap();
+    }
+    std::fs::remove_file(&missing).unwrap();
+    let recovery = || {
+        FileEditor::waiting_draft_text(&missing, &drafts)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(recovery(), "only surviving copy");
+    reader.delete_path(visual, "F");
+    settle(visual);
+    assert_eq!(case.file("F/D.md"), None);
+    assert_eq!(case.file("F/E.md"), None);
+    assert_eq!(reader.listed_notes(visual), ["F/Missing.md", "B.md"]);
+    assert_eq!(recovery(), "only surviving copy");
+    reader.undo_last_trash(visual);
+    settle(visual);
+    assert!(case.file("F/D.md").is_some());
+    assert!(case.file("F/E.md").is_some());
+    assert_eq!(reader.listed_notes(visual), original);
+    assert_eq!(recovery(), "only surviving copy");
+}
+
+/// #4484: trashing a note removes its row in another window that lists it, and
+/// Undo restores the row in both windows.
+#[gpui::test]
+fn issue4484_trashed_note_updates_open_drafts_in_second_window_and_undo(cx: &mut TestAppContext) {
+    let case = Case::new();
+    let mut second = cx.clone();
+    let (reader, visual) = case.window(cx, "A.md", "B.md");
+    let (trasher, other) = case.window(&mut second, "C.md", "B.md");
+    list_notes(&reader, visual, &["B.md", "A.md"]);
+    reader.open_note(visual, "C.md");
+    settle(visual);
+    list_notes(&trasher, other, &["C.md", "A.md"]);
+    trasher.open_note(other, "B.md");
+    settle(other);
+    assert_eq!(reader.listed_notes(visual), ["A.md", "B.md"]);
+    assert_eq!(trasher.listed_notes(other), ["A.md", "C.md"]);
+    trasher.delete_path(other, "A.md");
+    settle(other);
+    settle(visual);
+    assert_eq!(case.file("A.md"), None);
+    assert_eq!(reader.listed_notes(visual), ["B.md"]);
+    assert_eq!(trasher.listed_notes(other), ["C.md"]);
+    trasher.undo_last_trash(other);
+    settle(other);
+    settle(visual);
+    assert!(case.file("A.md").is_some());
+    assert_eq!(reader.listed_notes(visual), ["A.md", "B.md"]);
+    assert_eq!(trasher.listed_notes(other), ["A.md", "C.md"]);
+}
+
+/// #4484: a retained copy of a deleted note keeps its Open / Drafts row in the
+/// window that still shows it, while another window drops the trashed row.
+#[gpui::test]
+fn issue4484_retained_deleted_note_keeps_its_open_drafts_row(cx: &mut TestAppContext) {
+    let case = Case::new();
+    let mut second = cx.clone();
+    let (reader, visual) = case.window(cx, "A.md", "B.md");
+    let (trasher, other) = case.window(&mut second, "C.md", "B.md");
+    list_notes(&trasher, other, &["A.md"]);
+    trasher.open_note(other, "B.md");
+    settle(other);
+    reader.focus_other_pane(visual);
+    settle(visual);
+    reader.start_editing(visual, "one ");
+    settle(visual);
+    reader.toggle_source(visual);
+    settle(visual);
+    assert_eq!(reader.listed_notes(visual), ["A.md"]);
+    assert_eq!(trasher.listed_notes(other), ["A.md"]);
+    std::fs::remove_file(case.root.join("A.md")).unwrap();
+    assert!(reader.track_deleted_note(visual));
+    std::fs::write(case.root.join("A.md"), "# A\n\nreturned.\n").unwrap();
+    assert!(reader.track_deleted_note(visual));
+    reader.focus_other_pane(visual);
+    settle(visual);
+    trasher.delete_path(other, "A.md");
+    settle(other);
+    settle(visual);
+    assert_eq!(case.file("A.md"), None);
+    assert_eq!(reader.listed_notes(visual), ["A.md"]);
+    assert!(trasher.listed_notes(other).is_empty());
+    reader.focus_other_pane(visual);
+    settle(visual);
+    assert!(reader.deleted_current(visual));
+}
+
+/// #4484: a refused or partly failed Trash removes only the rows of notes that
+/// actually moved to Trash.
+#[gpui::test]
+fn issue4484_refused_and_partly_failed_trash_removes_only_trashed_rows(cx: &mut TestAppContext) {
+    let case = Case::new();
+    let (reader, visual) = case.window(cx, "B.md", "C.md");
+    list_notes(&reader, visual, &["A.md", "B.md"]);
+    reader.open_note(visual, "C.md");
+    settle(visual);
+    assert_eq!(reader.listed_notes(visual), ["B.md", "A.md"]);
+    reader.focus_other_pane(visual);
+    settle(visual);
+    reader.start_editing(visual, "mine ");
+    std::fs::write(case.root.join("B.md"), "theirs").unwrap();
+    reader.focus_other_pane(visual);
+    settle(visual);
+    // Refused Trash: B.md has a conflict, so neither disk nor Open / Drafts changes.
+    reader.delete_path(visual, "B.md");
+    settle(visual);
+    assert_eq!(case.file("B.md").as_deref(), Some("theirs"));
+    assert_eq!(reader.listed_notes(visual), ["B.md", "A.md"]);
+    // Partly failed sequence: A.md succeeds, B.md is still refused.
+    reader.delete_path(visual, "A.md");
+    settle(visual);
+    reader.delete_path(visual, "B.md");
+    settle(visual);
+    assert_eq!(case.file("A.md"), None);
+    assert_eq!(case.file("B.md").as_deref(), Some("theirs"));
+    assert_eq!(reader.listed_notes(visual), ["B.md"]);
+}

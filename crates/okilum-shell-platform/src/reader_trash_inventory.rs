@@ -4,7 +4,7 @@
 use crate::reader_trash_fs;
 use okilum_core::file_editor::FileEditor;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -12,6 +12,15 @@ use std::{
 pub type Inventory = Vec<(PathBuf, u64, u64, u64, i64, i64)>;
 #[cfg(windows)]
 pub type Inventory = Vec<(PathBuf, okilum_core::windows_files::Identity, u64, i64, i64)>;
+
+/// Vault-relative paths (forward slashes) of every item captured in `entries`.
+pub fn relative_paths(root: &Path, entries: &Inventory) -> HashSet<String> {
+    entries
+        .iter()
+        .filter_map(|entry| entry.0.strip_prefix(root).ok())
+        .map(okilum_core::vault::note_path)
+        .collect()
+}
 
 pub fn inventory(path: &Path) -> anyhow::Result<Inventory> {
     let mut pending = vec![path.to_owned()];
