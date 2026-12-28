@@ -137,3 +137,11 @@ preserving the cumulative vendor tree and the existing order of later patches.
 [0122](0122.md) refines 0103: bound deep indentation to half the wrapping width,
 keep the prefix on the first row, and use the same hanging geometry for paint,
 caret movement and repeated quote bars. Carry in #1814; GPUI core is unchanged.
+
+## Pending 0242 — optional overlay text renderer
+
+[0242](0242.md) adds `OverlayTextRole` and `set_overlay_text_renderer` in
+`gpui-component` so an application can customize plain-text rendering inside
+`Notification` (title and message) and `Tooltip::new` without changing default
+behavior when unset or affecting `Notification::content`, `Tooltip::element`,
+system notifications, or accessibility. GPUI core is unchanged.

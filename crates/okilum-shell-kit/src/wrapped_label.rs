@@ -33,6 +33,19 @@ pub fn wrapped_label(id: impl Into<ElementId>, text: impl Into<SharedString>) ->
     }
 }
 
+/// Installs the GPUI Kit overlay text renderer so notifications and tooltips
+/// containing right-to-left text wrap through [`wrapped_label`], while all
+/// other text stays on GPUI's default `SharedString` path unchanged (#4477).
+pub fn install_overlay_text_renderer(cx: &mut App) {
+    gpui_component::set_overlay_text_renderer(cx, |_role, id, text, _window, _cx| {
+        if has_rtl_letters(&text) {
+            wrapped_label(id, text).into_any_element()
+        } else {
+            text.into_any_element()
+        }
+    });
+}
+
 /// Kit's built-in button label forces a single line even on a wrapping button.
 /// Keep its accessibility name when using custom content for right-to-left text.
 pub fn wrapped_button_label(button: Button, text: String) -> Button {
@@ -554,5 +567,7 @@ impl Element for BidiLabel {
     }
 }
 
+#[cfg(test)]
+mod overlay_tests;
 #[cfg(test)]
 mod tests;
