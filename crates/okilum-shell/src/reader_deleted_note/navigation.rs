@@ -134,6 +134,7 @@ impl Reader {
                         }
                         this.pane.deleted_note = None;
                         this.continue_deleted_navigation(retry, window, cx);
+                        this.dismiss_left_deleted_note(&root, &rel, cx);
                     }
                     Leave::SaveAs if current && this.pane.deleted_note.is_some() => {
                         this.save_deleted_note_as(Some(retry), window, cx);
@@ -160,5 +161,36 @@ impl Reader {
             self.pane.navigation.generation,
         ));
         retry(self, window, cx);
+    }
+
+    /// Drops a left retained note from Open / Drafts only when the file is gone
+    /// on disk, no pane retains or edits it, and no recovery draft exists (#4495).
+    fn dismiss_left_deleted_note(&mut self, root: &Path, rel: &str, cx: &mut Context<Self>) {
+        if self.vault_root != root {
+            return;
+        }
+        let path = root.join(rel);
+        let gone = matches!(
+            std::fs::symlink_metadata(&path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        );
+        if !gone
+            || self.surfaces().any(|pane| {
+                pane.current_rel == rel && (pane.deleted_note.is_some() || pane.editing.is_some())
+            })
+            || self.edited_in_any_pane(rel, cx)
+        {
+            return;
+        }
+        let Some(state) = self.session_directory.as_deref() else {
+            return;
+        };
+        let drafts = state.join("editor-drafts");
+        if matches!(
+            okilum_core::file_editor::FileEditor::waiting_draft_text(&path, &drafts),
+            Ok(None)
+        ) {
+            self.dismiss_open_note(rel, cx);
+        }
     }
 }

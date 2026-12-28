@@ -1276,3 +1276,56 @@ fn creation_destination_is_shown_and_changeable(cx: &mut TestAppContext) {
     assert_eq!(reader.creation_folder(visual), "Work");
     assert!(visual.debug_bounds("create-name-input").is_some());
 }
+
+/// #4495: undoing a newly created note removes its row from Open / Drafts on
+/// Windows as well as on Unix.
+#[gpui::test]
+fn issue4495_undo_creation_removes_open_drafts_row(cx: &mut TestAppContext) {
+    cx.update(|cx| test_init_and_bind_keys(cx, false));
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("vault");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("Existing.md"), "# Existing\n").unwrap();
+    let (reader, visual) = CreateReader::open(
+        cx,
+        CreateReaderOpts {
+            vault: Some(root.clone()),
+            note: Some("Existing.md".into()),
+            index_dir: Some(temp.path().join("cache")),
+            session_directory: Some(temp.path().join("state")),
+            ..Default::default()
+        },
+    );
+    visual.run_until_parked();
+    reader.new_note(Some(""), visual);
+    reader.set_creation_input("Fresh", visual);
+    reader.commit_creation(visual);
+    visual.run_until_parked();
+    assert!(root.join("Fresh.md").is_file());
+    if !reader.is_editing(visual) {
+        reader.toggle_source(visual);
+        visual.run_until_parked();
+    }
+    let original = reader.editing_value(visual);
+    reader.verify_dirty_source_blocks_undo_then_restore_and_focus_tree(
+        &root, "Fresh.md", &original, visual,
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        reader.listed_notes(visual),
+        ["Fresh.md"],
+        "control: typing listed the created note in Open / Drafts"
+    );
+    reader.undo_creation(None, visual);
+    for _ in 0..12 {
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+        visual.run_until_parked();
+    }
+    assert!(!root.join("Fresh.md").exists(), "creation was undone");
+    assert!(
+        reader.listed_notes(visual).is_empty(),
+        "undone creation must leave Open / Drafts"
+    );
+}

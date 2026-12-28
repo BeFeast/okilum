@@ -832,7 +832,7 @@ pub fn init_components(cx: &mut App) {
 
 #[cfg(unix)]
 impl ReaderRef<'_> {
-    pub fn trash_items(&self) -> &[crate::reader_trash_fs::Trashed] {
+    pub fn trash_items(&self) -> Vec<crate::reader_trash_fs::Trashed> {
         self.0.trash_undo.items()
     }
     pub fn trash_redo(&self) -> &[(PathBuf, String)] {

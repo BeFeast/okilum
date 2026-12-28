@@ -813,3 +813,134 @@ fn issue4484_refused_and_partly_failed_trash_removes_only_trashed_rows(cx: &mut 
     assert_eq!(case.file("B.md").as_deref(), Some("theirs"));
     assert_eq!(reader.listed_notes(visual), ["B.md"]);
 }
+
+fn click_dont_save(visual: &mut VisualTestContext) {
+    for _ in 0..40 {
+        visual.executor().advance_clock(Duration::from_millis(50));
+        visual.run_until_parked();
+        if let Some(bounds) = visual.debug_bounds("deleted-note-dont-save") {
+            visual.simulate_click(bounds.center(), Modifiers::default());
+            settle(visual);
+            return;
+        }
+    }
+    panic!("expected Save this note's contents? dialog with Don't Save");
+}
+
+/// #4495: leaving a retained Read copy with Don't Save removes its Open / Drafts
+/// row when the file is gone and no recovery draft exists.
+#[gpui::test]
+fn issue4495_dont_save_retained_read_copy_removes_open_drafts_row(cx: &mut TestAppContext) {
+    let case = Case::new();
+    let (reader, visual) = case.window(cx, "B.md", "A.md");
+    list_notes(&reader, visual, &["A.md"]);
+    assert_eq!(reader.listed_notes(visual), ["A.md"]);
+    assert_eq!(reader.editing_value(visual), None, "control: Read mode");
+    std::fs::remove_file(case.root.join("A.md")).unwrap();
+    assert!(reader.track_deleted_note(visual));
+    std::fs::write(case.root.join("A.md"), "# A\n\nreturned.\n").unwrap();
+    assert!(reader.track_deleted_note(visual));
+    reader.delete_path(visual, "A.md");
+    click_dont_save(visual);
+    assert_eq!(case.file("A.md"), None);
+    assert!(!reader.deleted_current(visual));
+    assert!(
+        reader.listed_notes(visual).is_empty(),
+        "row should go after Don't Save leaves no file or recovery draft"
+    );
+}
+
+/// #4495: leaving a retained copy with Don't Save keeps its Open / Drafts row
+/// when an editor's recovery draft is kept, and also when the file is still on disk.
+#[gpui::test]
+fn issue4495_dont_save_retained_editor_with_recovery_draft_keeps_open_drafts_row(
+    cx: &mut TestAppContext,
+) {
+    let case = Case::new();
+    let (reader, visual) = case.window(cx, "B.md", "A.md");
+    reader.start_editing(visual, "unsaved ");
+    assert_eq!(reader.listed_notes(visual), ["A.md"]);
+    std::fs::remove_file(case.root.join("A.md")).unwrap();
+    assert!(reader.track_deleted_note(visual));
+    reader.open_note(visual, "C.md");
+    click_dont_save(visual);
+    let drafts = case.dir.path().join("state/editor-drafts");
+    assert!(
+        FileEditor::waiting_draft_text(&case.root.join("A.md"), &drafts)
+            .unwrap()
+            .is_some(),
+        "control: recovery draft is kept on disk"
+    );
+    assert_eq!(
+        reader.listed_notes(visual),
+        ["A.md"],
+        "row stays while a recovery draft is kept"
+    );
+
+    // Control: a Read copy whose replacement file is still on disk (Disk::Different)
+    // keeps its row after Don't Save.
+    if reader.editing_value(visual).is_none() {
+        reader.toggle_source(visual);
+        settle(visual);
+    }
+    reader.type_text(visual, "edited ");
+    settle(visual);
+    reader.toggle_source(visual);
+    settle(visual);
+    assert_eq!(reader.listed_notes(visual), ["C.md", "A.md"]);
+    std::fs::remove_file(case.root.join("C.md")).unwrap();
+    assert!(reader.track_deleted_note(visual));
+    std::fs::write(case.root.join("C.md"), "# C\n\nreturned.\n").unwrap();
+    assert!(reader.track_deleted_note(visual));
+    reader.open_note(visual, "B.md");
+    click_dont_save(visual);
+    assert!(
+        case.file("C.md").is_some(),
+        "control: file is still on disk"
+    );
+    assert_eq!(reader.listed_notes(visual), ["C.md", "A.md"]);
+}
+
+/// #4495: when an item reaches Trash but Undo is unavailable (typed error),
+/// its Open / Drafts rows still go, for both a single note and a folder.
+#[gpui::test]
+fn issue4495_trash_without_undo_removes_open_drafts_rows_for_note_and_folder(
+    cx: &mut TestAppContext,
+) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            okilum_shell_platform::reader_trash_fs::INJECT_NO_UNDO_RECEIPT.with(|v| v.set(false));
+        }
+    }
+    let case = Case::new();
+    let (reader, visual) = case.window(cx, "B.md", "C.md");
+    list_notes(&reader, visual, &["B.md", "A.md", "F/D.md", "F/E.md"]);
+    reader.open_note(visual, "C.md");
+    settle(visual);
+    assert_eq!(
+        reader.listed_notes(visual),
+        ["F/E.md", "F/D.md", "A.md", "B.md"]
+    );
+    okilum_shell_platform::reader_trash_fs::INJECT_NO_UNDO_RECEIPT.with(|v| v.set(true));
+    let _reset = Reset;
+
+    reader.delete_path(visual, "A.md");
+    settle(visual);
+    assert_eq!(case.file("A.md"), None, "control: A.md reached Trash");
+    assert_eq!(
+        reader.listed_notes(visual),
+        ["F/E.md", "F/D.md", "B.md"],
+        "A.md row should go even without an Undo receipt"
+    );
+
+    reader.delete_path(visual, "F");
+    settle(visual);
+    assert_eq!(case.file("F/D.md"), None, "control: F/D.md reached Trash");
+    assert_eq!(case.file("F/E.md"), None, "control: F/E.md reached Trash");
+    assert_eq!(
+        reader.listed_notes(visual),
+        ["B.md"],
+        "folder rows should go even without an Undo receipt"
+    );
+}

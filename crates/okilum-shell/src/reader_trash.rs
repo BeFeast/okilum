@@ -5,8 +5,10 @@ use okilum_core::file_editor::FileEditor;
 
 #[derive(Default)]
 pub(super) struct UndoHistory {
-    items: Vec<reader_trash_fs::Trashed>,
-    listed: Vec<Vec<reader_open_drafts::TrashedListedWindow>>,
+    items: Vec<(
+        reader_trash_fs::Trashed,
+        Vec<reader_open_drafts::TrashedListedWindow>,
+    )>,
     /// Items put back by Undo, newest last: (canonical vault root, path).
     /// Redo moves them to Trash again through the same guarded path, so it
     /// picks system Trash or the vault `.trash` exactly as the first move did.
@@ -422,11 +424,13 @@ impl Reader {
                         if !redo {
                             this.trash_undo.redo.clear();
                         }
-                        this.trash_undo.items.push(trashed);
-                        this.trash_undo.listed.push(removed_listed);
+                        this.trash_undo.items.push((trashed, removed_listed));
                         this.show_trash_toast(window, cx);
                     }
                     Err(error) => {
+                        let trashed_without_undo = error
+                            .chain()
+                            .any(|cause| cause.is::<reader_trash_fs::TrashedWithoutUndo>());
                         this.complete_batch_item(Err(format!("{error:#}")));
                         this.trace_trash(
                             "trash_failed",
@@ -434,7 +438,19 @@ impl Reader {
                             Some(&format!("{error:#}")),
                             cx,
                         );
-                        if this.vault_root == root {
+                        if trashed_without_undo {
+                            if this.vault_root == root {
+                                let mut changes = okilum_core::Changes::default();
+                                if directory {
+                                    changes.directories.insert(relative.clone());
+                                } else {
+                                    changes.removed.insert(relative.clone());
+                                }
+                                this.queue_vault_mutation(changes, cx);
+                                this.close_trash_panes(&relative, window, cx);
+                            }
+                            this.remove_trashed_listed_notes(&root, &trashed_paths, cx);
+                        } else if this.vault_root == root {
                             this.restore_trash_editors(held_editor, cx);
                         }
                         trash_progress(window, cx, cannot_move_message(&format!("{error:#}")));
@@ -447,7 +463,11 @@ impl Reader {
     }
 
     fn show_trash_toast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let vault_fallback = self.trash_undo.items.last().is_some_and(in_vault_trash);
+        let vault_fallback = self
+            .trash_undo
+            .items
+            .last()
+            .is_some_and(|(item, _)| in_vault_trash(item));
         self.show_history_toast(moved_message(vault_fallback), false, window, cx);
     }
 
@@ -483,7 +503,7 @@ impl Reader {
             .trash_undo
             .items
             .iter()
-            .rposition(|t| same_vault(&t.root, &self.vault_root))
+            .rposition(|(t, _)| same_vault(&t.root, &self.vault_root))
         else {
             self.trace_trash(
                 "trash_blocked",
@@ -494,7 +514,7 @@ impl Reader {
             self.explain_foreign_trash(window, cx);
             return;
         };
-        let trashed = self.trash_undo.items[index].clone();
+        let trashed = self.trash_undo.items[index].0.clone();
         let Some(state) = self.session_directory.clone() else {
             self.trash_blocked(
                 "",
@@ -560,11 +580,8 @@ impl Reader {
                 match result {
                     Ok(_) => {
                         // `trash_pending` blocked every history change meanwhile.
-                        this.trash_undo.items.remove(index);
-                        if index < this.trash_undo.listed.len() {
-                            let listed = this.trash_undo.listed.remove(index);
-                            this.restore_trashed_listed_notes(&restored_root, listed, cx);
-                        }
+                        let (_, listed) = this.trash_undo.items.remove(index);
+                        this.restore_trashed_listed_notes(&restored_root, listed, cx);
                         this.trash_undo.redo.push((
                             restored_root.clone(),
                             restored_path.to_string_lossy().into_owned(),
@@ -594,7 +611,7 @@ impl Reader {
         let visible = std::rc::Rc::new(std::cell::Cell::new(true));
         self.trash_undo.visible = visible.clone();
         let reader = cx.entity().downgrade();
-        let announced = self.trash_undo.items.last().map(|t| t.root.clone());
+        let announced = self.trash_undo.items.last().map(|(t, _)| t.root.clone());
         window.push_notification(
             Notification::new()
                 .id::<TrashToast>()
@@ -699,7 +716,7 @@ impl Reader {
     }
 
     fn explain_foreign_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(trashed) = self.trash_undo.items.last() else {
+        let Some((trashed, _)) = self.trash_undo.items.last() else {
             return;
         };
         let message = foreign_vault_notice(trashed);
@@ -714,8 +731,8 @@ impl Reader {
 
 #[cfg(all(feature = "reader-test-support", not(test), unix))]
 impl UndoHistory {
-    pub(crate) fn items(&self) -> &[reader_trash_fs::Trashed] {
-        &self.items
+    pub(crate) fn items(&self) -> Vec<reader_trash_fs::Trashed> {
+        self.items.iter().map(|(item, _)| item.clone()).collect()
     }
     pub(crate) fn redo(&self) -> &[(PathBuf, String)] {
         &self.redo
@@ -724,8 +741,7 @@ impl UndoHistory {
         self.visible.get()
     }
     pub(crate) fn push(&mut self, item: reader_trash_fs::Trashed) {
-        self.items.push(item);
-        self.listed.push(Vec::new());
+        self.items.push((item, Vec::new()));
     }
 }
 

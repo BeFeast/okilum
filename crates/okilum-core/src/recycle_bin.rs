@@ -9,6 +9,43 @@
 #[cfg(windows)]
 pub use windows::*;
 
+/// The item moved into Trash (system Trash, Recycle Bin, or vault `.trash`),
+/// so it is gone from the vault, but the receipt needed for session Undo
+/// could not be built (#4495).
+#[derive(Debug)]
+pub struct TrashedWithoutUndo {
+    message: &'static str,
+    cause: Option<String>,
+}
+
+impl TrashedWithoutUndo {
+    pub fn new(message: &'static str) -> Self {
+        Self {
+            message,
+            cause: None,
+        }
+    }
+
+    pub fn with_cause(message: &'static str, cause: impl std::fmt::Display) -> Self {
+        Self {
+            message,
+            cause: Some(cause.to_string()),
+        }
+    }
+}
+
+impl std::fmt::Display for TrashedWithoutUndo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message)?;
+        if let Some(cause) = &self.cause {
+            write!(f, ": {cause}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for TrashedWithoutUndo {}
+
 /// The original path in a Recycle Bin `$I` record: version 1 (Vista–8,
 /// fixed 260 characters) or version 2 (Windows 10+, length-prefixed).
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -188,6 +225,8 @@ mod windows {
             "Windows did not move the item to the Recycle Bin; the original was kept"
         );
 
+        const UNDO_UNAVAILABLE: &str =
+            "The item is in the Recycle Bin, but Undo is unavailable. Restore it from the Recycle Bin";
         let original = plain(&source);
         let info = records(&bin)
             .difference(&before)
@@ -198,15 +237,22 @@ mod windows {
                     .is_some_and(|path| path.to_lowercase() == original.to_lowercase())
             })
             .cloned()
-            .context("The item is in the Recycle Bin, but Undo is unavailable. Restore it from the Recycle Bin")?;
+            .ok_or_else(|| anyhow::Error::new(super::TrashedWithoutUndo::new(UNDO_UNAVAILABLE)))?;
         let location = info.with_file_name(format!(
             "$R{}",
             &info.file_name().unwrap().to_string_lossy()[2..]
         ));
-        ensure!(
-            identity == self::identity(&location)?,
-            "The item is in the Recycle Bin, but Undo is unavailable. Restore it from the Recycle Bin"
-        );
+        let moved_identity = self::identity(&location).map_err(|error| {
+            anyhow::Error::new(super::TrashedWithoutUndo::with_cause(
+                UNDO_UNAVAILABLE,
+                error,
+            ))
+        })?;
+        if identity != moved_identity {
+            return Err(anyhow::Error::new(super::TrashedWithoutUndo::new(
+                UNDO_UNAVAILABLE,
+            )));
+        }
         Ok(Trashed {
             root,
             relative: relative.to_owned(),

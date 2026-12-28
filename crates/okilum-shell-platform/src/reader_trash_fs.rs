@@ -14,6 +14,9 @@ thread_local! {
     /// Regression injection (#1924): the volume reports "no Trash", exactly as
     /// macOS does on NFS/SMB, so the whole reader flow can be driven on Linux.
     pub static INJECT_NO_VOLUME_TRASH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Regression injection (#4495): the item reaches Trash, then building the
+    /// Undo receipt fails with `TrashedWithoutUndo`.
+    pub static INJECT_NO_UNDO_RECEIPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 fn publish(
     a: impl rustix::fd::AsFd,
@@ -30,6 +33,8 @@ fn publish(
     }
     okilum_core::unix_publish::no_replace(a, b, c, d)
 }
+
+pub use okilum_core::recycle_bin::TrashedWithoutUndo;
 
 #[derive(Debug)]
 pub struct TrashUnavailable;
@@ -138,13 +143,17 @@ fn move_with_system(
         }
         Err(error) => return Err(error),
     };
-    let metadata = fs::symlink_metadata(&location).with_context(|| {
-        if vault_trash.is_some() {
-            "The item reached .trash in the vault, but Undo is unavailable. Restore it from there"
-        } else {
-            "The item reached Trash, but Undo is unavailable. Restore it from system Trash"
-        }
-    })?;
+    let message = if vault_trash.is_some() {
+        "The item reached .trash in the vault, but Undo is unavailable. Restore it from there"
+    } else {
+        "The item reached Trash, but Undo is unavailable. Restore it from system Trash"
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    if INJECT_NO_UNDO_RECEIPT.with(|v| v.get()) {
+        return Err(anyhow::Error::new(TrashedWithoutUndo::new(message)));
+    }
+    let metadata = fs::symlink_metadata(&location)
+        .map_err(|error| anyhow::Error::new(TrashedWithoutUndo::with_cause(message, error)))?;
     Ok(Trashed {
         root: root.to_owned(),
         relative: relative.to_owned(),
@@ -570,9 +579,11 @@ fn system_trash(
         }
         anyhow::bail!("Cannot move to system Trash; the note was kept: {error}");
     }
-    let location = resulting
-        .and_then(|url| url.path())
-        .context("The item reached Trash; restore it through Finder")?;
+    let location = resulting.and_then(|url| url.path()).ok_or_else(|| {
+        anyhow::Error::new(TrashedWithoutUndo::new(
+            "The item reached Trash; restore it through Finder",
+        ))
+    })?;
     Ok((PathBuf::from(location.to_string()), None))
 }
 
@@ -1073,5 +1084,31 @@ mod local_writer_admission_tests {
             fs::read(root.join("attachments/file.bin")).unwrap(),
             b"asset"
         );
+    }
+
+    #[test]
+    fn missing_trash_receipt_returns_typed_trashed_without_undo_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("gone.md"), b"body").unwrap();
+        let fd = open(&root, directory_flags(), Mode::empty()).unwrap();
+        let missing = temp.path().join("Trash/files/vanished.md");
+        let error = move_with_system(
+            &root,
+            Path::new("gone.md"),
+            &fd,
+            std::ffi::OsStr::new("gone.md"),
+            || {
+                fs::remove_file(root.join("gone.md"))?;
+                Ok((missing, None))
+            },
+        )
+        .unwrap_err();
+        assert!(
+            error.chain().any(|cause| cause.is::<TrashedWithoutUndo>()),
+            "expected typed TrashedWithoutUndo error, got: {error:#}"
+        );
+        assert!(!root.join("gone.md").exists());
     }
 }

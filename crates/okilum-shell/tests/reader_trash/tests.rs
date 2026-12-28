@@ -648,7 +648,8 @@ fn no_volume_trash_uses_vault_trash_with_undo_and_redo(cx: &mut TestAppContext) 
         assert_eq!(std::fs::read_to_string(&copies[0]).unwrap(), bytes);
         reader.read_with(visual, |r, _| {
             assert!(!r.trash_pending());
-            let item = r.trash_items().last().expect("Undo history");
+            let items = r.trash_items();
+            let item = items.last().expect("Undo history");
             assert!(item.in_vault_trash(), "fallback selected");
             assert!(r
                 .vault()

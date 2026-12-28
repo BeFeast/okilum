@@ -77,7 +77,7 @@ pub fn reserve_notes(
     Ok((count, locks))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
@@ -93,5 +93,35 @@ mod tests {
         let after = inventory(&root).unwrap();
         assert_ne!(before, after);
         assert_eq!(inventory(&root).unwrap(), after);
+    }
+
+    #[test]
+    fn relative_paths_handles_single_file_folder_and_separators() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        std::fs::create_dir_all(root.join("Folder").join("Sub")).unwrap();
+        let single = root.join("Single.md");
+        let top = root.join("Folder").join("Top.md");
+        let nested = root.join("Folder").join("Sub").join("Nested.md");
+        std::fs::write(&single, "# Single\n").unwrap();
+        std::fs::write(&top, "# Top\n").unwrap();
+        std::fs::write(&nested, "# Nested\n").unwrap();
+
+        let single_entries = inventory(&single).unwrap();
+        assert_eq!(
+            relative_paths(&root, &single_entries),
+            HashSet::from(["Single.md".to_owned()])
+        );
+
+        let folder_entries = inventory(&root.join("Folder")).unwrap();
+        assert_eq!(
+            relative_paths(&root, &folder_entries),
+            HashSet::from([
+                "Folder".to_owned(),
+                "Folder/Top.md".to_owned(),
+                "Folder/Sub".to_owned(),
+                "Folder/Sub/Nested.md".to_owned(),
+            ])
+        );
     }
 }
