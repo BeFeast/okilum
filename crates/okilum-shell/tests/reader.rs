@@ -375,6 +375,8 @@ mod reader_pane {
     #[cfg(any(unix, windows))]
     mod move_tests;
     mod tests;
+    #[cfg(unix)]
+    mod trash_tests;
 }
 
 mod reader_pin_row {

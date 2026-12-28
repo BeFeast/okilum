@@ -43,6 +43,42 @@ pub fn in_vault_trash(trashed: &reader_trash_fs::Trashed) -> bool {
     }
 }
 
+/// The link confirmation: incoming notes will stop opening this item until Undo.
+pub fn link_stop_message(incoming: usize) -> String {
+    if incoming == 1 {
+        "1 link will stop opening this item until you Undo.".to_string()
+    } else {
+        format!("{incoming} links will stop opening this item until you Undo.")
+    }
+}
+
+/// Folder confirmation names how many files the move takes.
+pub fn folder_file_count(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("1 file".to_string()),
+        n => Some(format!("{n} files")),
+    }
+}
+
+pub fn preparing_message() -> String {
+    format!(
+        "Preparing to move to the {}…",
+        platform::labels::Os::CURRENT.trash()
+    )
+}
+
+pub fn moving_message() -> String {
+    format!("Moving to the {}…", platform::labels::Os::CURRENT.trash())
+}
+
+pub fn cannot_move_message(error: &str) -> String {
+    format!(
+        "Cannot move to the {}: {error}",
+        platform::labels::Os::CURRENT.trash()
+    )
+}
+
 /// The Undo toast. The vault fallback says why the item is not in system Trash.
 pub fn moved_message(vault_trash: bool) -> String {
     if vault_trash {
@@ -112,6 +148,21 @@ mod tests {
     }
 
     #[test]
+    fn link_stop_message_counts_the_incoming_notes() {
+        assert_eq!(
+            link_stop_message(1),
+            "1 link will stop opening this item until you Undo."
+        );
+        assert_eq!(
+            link_stop_message(2),
+            "2 links will stop opening this item until you Undo."
+        );
+        assert_eq!(folder_file_count(0), None);
+        assert_eq!(folder_file_count(1).as_deref(), Some("1 file"));
+        assert_eq!(folder_file_count(3).as_deref(), Some("3 files"));
+    }
+
+    #[test]
     fn vault_trash_wording_names_where_the_item_is() {
         assert_eq!(
             moved_message(true),
@@ -128,6 +179,16 @@ mod tests {
         for text in [moved_message(true), restored_message(true)] {
             assert!(!text.contains('/') && !text.contains(".md"), "{text}");
         }
+        let trash = platform::labels::Os::CURRENT.trash();
+        assert_eq!(
+            preparing_message(),
+            format!("Preparing to move to the {trash}…")
+        );
+        assert_eq!(moving_message(), format!("Moving to the {trash}…"));
+        assert_eq!(
+            cannot_move_message("locked"),
+            format!("Cannot move to the {trash}: locked")
+        );
     }
 
     #[test]

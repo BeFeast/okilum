@@ -91,11 +91,13 @@ pub mod reader_paste_jobs;
 pub mod reader_paste_upload;
 pub mod reader_ssh_askpass;
 pub mod reader_toast;
+pub mod reader_trash_dialog;
 #[cfg(unix)]
 pub mod reader_trash_fs;
 #[cfg(windows)]
 #[path = "reader_trash_fs_windows.rs"]
 pub mod reader_trash_fs;
+pub mod reader_trash_inventory;
 pub mod reader_trash_messages;
 pub mod reader_welcome;
 pub mod running_clock;

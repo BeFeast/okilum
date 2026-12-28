@@ -13,40 +13,14 @@ pub(super) struct UndoHistory {
     generation: u64,
     visible: std::rc::Rc<std::cell::Cell<bool>>,
 }
-struct TrashToast;
-
-const TRASH_TOAST_LIFETIME: std::time::Duration = std::time::Duration::from_secs(8);
-
-#[cfg(unix)]
-type Inventory = Vec<(PathBuf, u64, u64, u64, i64, i64)>;
-#[cfg(windows)]
-type Inventory = Vec<(PathBuf, okilum_core::windows_files::Identity, u64, i64, i64)>;
-fn inventory(path: &Path) -> anyhow::Result<Inventory> {
-    let mut pending = vec![path.to_owned()];
-    let mut entries = Vec::new();
-    while let Some(path) = pending.pop() {
-        let meta = std::fs::symlink_metadata(&path)?;
-        if meta.is_dir() {
-            for entry in std::fs::read_dir(&path)? {
-                pending.push(entry?.path());
-            }
-        }
-        #[cfg(unix)]
-        let (volume, index, len, seconds, nanos) = reader_trash_fs::stamp(&path, &meta);
-        #[cfg(unix)]
-        entries.push((path, volume, index, len, seconds, nanos));
-        #[cfg(windows)]
-        {
-            let (identity, len, seconds, nanos) = reader_trash_fs::stamp(&path, &meta)?;
-            entries.push((path, identity, len, seconds, nanos));
-        }
-    }
-    entries.sort();
-    Ok(entries)
-}
-
+use okilum_shell_platform::reader_trash_dialog::{
+    trash_progress, TrashToast, TRASH_TOAST_LIFETIME,
+};
+use okilum_shell_platform::reader_trash_inventory::{inventory, reserve_notes};
 use okilum_shell_platform::reader_trash_messages::{
-    foreign_vault_notice, in_vault_trash, moved_message, restored_message, same_vault, under,
+    cannot_move_message, folder_file_count, foreign_vault_notice, in_vault_trash,
+    link_stop_message, moved_message, moving_message, preparing_message, restored_message,
+    same_vault, under,
 };
 
 impl Reader {
@@ -181,6 +155,7 @@ impl Reader {
             );
             return;
         }
+        self.save_editors_for_move(true, cx);
         if creation.is_none() {
             self.invalidate_creation_undo(window, cx);
         }
@@ -203,32 +178,41 @@ impl Reader {
                     .count()
             })
             .sum();
-        let own_path = self
-            .pane
-            .editing
-            .as_ref()
-            .filter(|_| under(self.selected_file(), &relative))
-            .map(|_| root.join(self.selected_file()));
         self.trash_pending = true;
         self.trash_undo.visible.set(false);
         self.trash_undo.generation = self.trash_undo.generation.wrapping_add(1);
-        window.push_notification(
-            Notification::new()
-                .id::<TrashToast>()
-                .message(format!(
-                    "Preparing to move to the {}…",
-                    platform::labels::Os::CURRENT.trash()
-                ))
-                .placement(Anchor::BottomRight)
-                .py_2()
-                .autohide(false),
-            cx,
-        );
+        trash_progress(window, cx, preparing_message());
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
+            for _ in 0..reader_move::SAVE_POLLS {
+                if !this
+                    .update(cx, |r, cx| r.save_editors_for_move(false, cx))
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                cx.background_executor().timer(reader_move::SAVE_POLL).await;
+            }
+            let checked = this.update_in_own_window(cx, |this, window, cx| {
+                this.check_move_editors(std::slice::from_ref(&relative), cx)
+                    .map_err(|error| {
+                        this.trash_pending = false;
+                        let reason = format!("{error:#}");
+                        this.link_notice = Some(reason.clone().into());
+                        this.trash_blocked(&relative, &reason, window, cx);
+                    })
+                    .is_ok()
+            });
+            if !matches!(checked, Ok(true)) {
+                let _ = this.update(cx, |this, _| this.trash_pending = false);
+                return;
+            }
+            let mut own_paths = this
+                .update(cx, |this, cx| this.trash_paths(&relative, cx))
+                .unwrap_or_default();
             let scan_root = root.clone();
             let scan_relative = relative.clone();
-            let scan_own = own_path.clone();
+            let scan_own = own_paths.clone();
             let scan_state = state.clone();
             let scan_creation = creation.clone();
             let prepared = cx
@@ -238,30 +222,11 @@ impl Reader {
                         item.verify()?;
                     }
                     let before = inventory(&scan_root.join(&scan_relative))?;
-                    let mut pending = vec![scan_root.join(&scan_relative)];
-                    let mut count = 0usize;
-                    let mut locks = Vec::new();
-                    while let Some(path) = pending.pop() {
-                        let meta = std::fs::symlink_metadata(&path)?;
-                        if meta.is_dir() {
-                            for entry in std::fs::read_dir(path)? {
-                                pending.push(entry?.path());
-                            }
-                        } else {
-                            count += 1;
-                            if scan_own.as_ref() != Some(&path)
-                                && meta.is_file()
-                                && path
-                                    .extension()
-                                    .is_some_and(|e| e.eq_ignore_ascii_case("md"))
-                            {
-                                locks.push(FileEditor::reserve_destination(
-                                    &path,
-                                    &scan_state.join("editor-drafts"),
-                                )?);
-                            }
-                        }
-                    }
+                    let (count, locks) = reserve_notes(
+                        &scan_root.join(&scan_relative),
+                        &scan_own,
+                        &scan_state.join("editor-drafts"),
+                    )?;
                     anyhow::ensure!(
                         inventory(&scan_root.join(&scan_relative))? == before,
                         "The item changed while preparing to move it. Try again"
@@ -281,18 +246,7 @@ impl Reader {
                             Some(&format!("{error:#}")),
                             cx,
                         );
-                        window.push_notification(
-                            Notification::new()
-                                .id::<TrashToast>()
-                                .message(format!(
-                                    "Cannot move to the {}: {error:#}",
-                                    platform::labels::Os::CURRENT.trash()
-                                ))
-                                .placement(Anchor::BottomRight)
-                                .py_2()
-                                .autohide(false),
-                            cx,
-                        );
+                        trash_progress(window, cx, cannot_move_message(&format!("{error:#}")));
                         cx.notify();
                     });
                     return;
@@ -322,89 +276,15 @@ impl Reader {
                         } else {
                             name.strip_suffix(".md").unwrap_or(&name).to_string()
                         };
-                        let message = if incoming == 1 {
-                            "1 link will stop opening this item until you Undo.".to_string()
-                        } else {
-                            format!("{incoming} links will stop opening this item until you Undo.")
-                        };
-                        let contents = match count {
-                            0 => None,
-                            1 => Some("1 file".to_string()),
-                            n => Some(format!("{n} files")),
-                        };
-                        window.open_dialog(cx, move |dialog, _, cx| {
-                            let yes = send.clone();
-                            let no = send.clone();
-                            let close = send.clone();
-                            let p = brand::palette(cx);
-                            dialog
-                                .title(platform::labels::Os::CURRENT.move_to_trash())
-                                .width(px(440.))
-                                .child(
-                                    v_flex()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .child(name.clone()),
-                                        )
-                                        .when(directory, |d| {
-                                            d.children(contents.clone().map(|text| {
-                                                div().text_sm().text_color(p.text_muted).child(text)
-                                            }))
-                                        })
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .text_color(p.text_muted)
-                                                .child(message.clone()),
-                                        ),
-                                )
-                                .on_ok(move |_, _, _| {
-                                    let _ = yes.try_send(true);
-                                    true
-                                })
-                                .on_cancel(move |_, _, _| {
-                                    let _ = no.try_send(false);
-                                    true
-                                })
-                                .footer({
-                                    let yes = send.clone();
-                                    let no = send.clone();
-                                    h_flex()
-                                        .justify_end()
-                                        .gap_2()
-                                        .child(
-                                            Button::new("cancel-trash")
-                                                .debug_selector(|| "cancel-trash".into())
-                                                .ghost()
-                                                .label("Cancel")
-                                                .on_click(move |_, window, cx| {
-                                                    let _ = no.try_send(false);
-                                                    window.close_dialog(cx);
-                                                }),
-                                        )
-                                        .child(
-                                            reader_icon_button(
-                                                "confirm-trash",
-                                                Icon::default().path("icons/trash.svg"),
-                                                platform::labels::Os::CURRENT.move_to_trash(),
-                                                cx,
-                                            )
-                                            .danger()
-                                            .debug_selector(|| "confirm-trash".into())
-                                            .on_click(
-                                                move |_, window, cx| {
-                                                    let _ = yes.try_send(true);
-                                                    window.close_dialog(cx);
-                                                },
-                                            ),
-                                        )
-                                })
-                                .on_close(move |_, _, _| {
-                                    let _ = close.try_send(false);
-                                })
-                        });
+                        okilum_shell_platform::reader_trash_dialog::open_link_dialog(
+                            window,
+                            cx,
+                            name,
+                            directory,
+                            folder_file_count(count),
+                            link_stop_message(incoming),
+                            send.clone(),
+                        );
                         true
                     })
                     .unwrap_or(false);
@@ -440,18 +320,16 @@ impl Reader {
                     cx.notify();
                     return None;
                 }
-                window.push_notification(
-                    Notification::new()
-                        .id::<TrashToast>()
-                        .message(format!(
-                            "Moving to the {}…",
-                            platform::labels::Os::CURRENT.trash()
-                        ))
-                        .placement(Anchor::BottomRight)
-                        .py_2()
-                        .autohide(false),
-                    cx,
-                );
+                if let Err(error) = this.check_move_editors(std::slice::from_ref(&relative), cx) {
+                    window.remove_notification::<TrashToast>(cx);
+                    this.trash_pending = false;
+                    let reason = format!("{error:#}");
+                    this.link_notice = Some(reason.clone().into());
+                    this.trash_blocked(&relative, &reason, window, cx);
+                    cx.notify();
+                    return None;
+                }
+                trash_progress(window, cx, moving_message());
                 this.trace_trash("trash_system_start", &relative, None, cx);
                 this.track_deleted_note(&Default::default(), cx);
                 // An already retained external version is still the only copy
@@ -466,32 +344,24 @@ impl Reader {
                         this.pane.navigation.generation,
                     )
                 });
-                let editor = if own_path.as_ref() == Some(&root.join(this.selected_file())) {
-                    this.pane.editing.take()
-                } else {
-                    None
-                };
+                let editor = this.take_trash_editors(&relative, &mut own_paths, cx);
                 Some((editor, clear_document))
             });
             let (held_editor, clear_document) = match held {
                 Ok(Some(editor)) => editor,
                 _ => return,
             };
-            let held_path = own_path.clone();
-            let has_editor = held_editor.is_some();
             let move_root = root.clone();
             let move_relative = relative.clone();
             let move_creation = creation.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let _late_guard = match own_path.filter(|_| !has_editor) {
-                        Some(path) => Some(FileEditor::reserve_destination(
-                            &path,
-                            &state.join("editor-drafts"),
-                        )?),
-                        None => None,
-                    };
+                    let drafts = state.join("editor-drafts");
+                    let guards = own_paths.iter();
+                    let _late_guards = guards
+                        .map(|path| FileEditor::reserve_destination(path, &drafts))
+                        .collect::<anyhow::Result<Vec<_>>>()?;
                     anyhow::ensure!(
                         inventory(&move_root.join(&move_relative))? == before,
                         "The item changed since confirmation. Nothing was moved; try again"
@@ -524,24 +394,26 @@ impl Reader {
                             }
                             this.queue_vault_mutation(changes, cx);
                         }
-                        if this.vault_root == root && under(this.selected_file(), &relative) {
-                            this.pane.editing = None;
-                            if clear_document.as_ref().is_some_and(|(rel, generation)| {
+                        if this.vault_root == root
+                            && under(this.selected_file(), &relative)
+                            && clear_document.as_ref().is_some_and(|(rel, generation)| {
                                 rel == &this.pane.current_rel
                                     && *generation == this.pane.navigation.generation
-                            }) {
-                                // The confirmed move has a successful Trash
-                                // receipt. Authorize only this document's close;
-                                // its contents are recoverable through Undo.
-                                this.pane.deleted_note = None;
-                                this.continue_deleted_navigation(
-                                    Box::new(|this, window, cx| this.show_empty_vault(window, cx)),
-                                    window,
-                                    cx,
-                                );
-                            } else {
-                                this.show_empty_vault(window, cx);
-                            }
+                            })
+                        {
+                            this.pane.editing = None;
+                            // The confirmed move has a successful Trash
+                            // receipt. Authorize only this document's close;
+                            // its contents are recoverable through Undo.
+                            this.pane.deleted_note = None;
+                            this.continue_deleted_navigation(
+                                Box::new(|this, window, cx| this.show_empty_vault(window, cx)),
+                                window,
+                                cx,
+                            );
+                        }
+                        if this.vault_root == root {
+                            this.close_trash_panes(&relative, window, cx);
                         }
                         if !redo {
                             this.trash_undo.redo.clear();
@@ -557,24 +429,10 @@ impl Reader {
                             Some(&format!("{error:#}")),
                             cx,
                         );
-                        if this.vault_root == root
-                            && held_path.as_ref() == Some(&root.join(this.selected_file()))
-                            && this.pane.editing.is_none()
-                        {
-                            this.pane.editing = held_editor;
+                        if this.vault_root == root {
+                            this.restore_trash_editors(held_editor, cx);
                         }
-                        window.push_notification(
-                            Notification::new()
-                                .id::<TrashToast>()
-                                .message(format!(
-                                    "Cannot move to the {}: {error:#}",
-                                    platform::labels::Os::CURRENT.trash()
-                                ))
-                                .placement(Anchor::BottomRight)
-                                .py_2()
-                                .autohide(false),
-                            cx,
-                        );
+                        trash_progress(window, cx, cannot_move_message(&format!("{error:#}")));
                     }
                 }
                 cx.notify();
@@ -584,56 +442,8 @@ impl Reader {
     }
 
     fn show_trash_toast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.trash_undo.visible.set(false);
-        self.trash_undo.generation = self.trash_undo.generation.wrapping_add(1);
-        let generation = self.trash_undo.generation;
-        let visible = std::rc::Rc::new(std::cell::Cell::new(true));
-        self.trash_undo.visible = visible.clone();
-        let reader = cx.entity().downgrade();
-        let announced = self.trash_undo.items.last().map(|t| t.root.clone());
         let vault_fallback = self.trash_undo.items.last().is_some_and(in_vault_trash);
-        window.push_notification(
-            Notification::new()
-                .id::<TrashToast>()
-                .message(moved_message(vault_fallback))
-                .autohide(false)
-                .py_2()
-                .placement(Anchor::BottomRight)
-                .on_close(move |_, _| visible.set(false))
-                .action(move |_, _, cx| {
-                    let reader = reader.clone();
-                    let announced = announced.clone();
-                    reader_icon_button(
-                        "undo-trash",
-                        IconName::Undo2,
-                        reader_shortcuts::hint("Undo", &UndoTrash, cx),
-                        cx,
-                    )
-                    .debug_selector(|| "undo-trash".into())
-                    .on_click(move |_, window, cx| {
-                        let _ = reader.update(cx, |this, cx| {
-                            // The toast announced one vault's item; after a
-                            // vault switch it must not undo another vault's.
-                            match announced.as_deref() {
-                                Some(root) if !same_vault(root, &this.vault_root) => {
-                                    this.explain_foreign_trash(window, cx)
-                                }
-                                _ => this.undo_last_trash(window, cx),
-                            }
-                        });
-                    })
-                }),
-            cx,
-        );
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(TRASH_TOAST_LIFETIME).await;
-            let _ = this.update_in_own_window(cx, |this, window, cx| {
-                if this.trash_undo.generation == generation {
-                    this.dismiss_trash_toast(window, cx);
-                }
-            });
-        })
-        .detach();
+        self.show_history_toast(moved_message(vault_fallback), false, window, cx);
     }
 
     pub(super) fn dismiss_trash_toast(
@@ -762,11 +572,10 @@ impl Reader {
         .detach();
     }
 
-    /// «Restored» with a Redo glyph button. It shares the Trash toast slot, so
-    /// Escape, the timer and a new move replace it the same way.
-    fn show_restored_toast(
+    fn show_history_toast(
         &mut self,
-        from_vault: bool,
+        message: String,
+        redo: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -776,26 +585,49 @@ impl Reader {
         let visible = std::rc::Rc::new(std::cell::Cell::new(true));
         self.trash_undo.visible = visible.clone();
         let reader = cx.entity().downgrade();
+        let announced = self.trash_undo.items.last().map(|t| t.root.clone());
         window.push_notification(
             Notification::new()
                 .id::<TrashToast>()
-                .message(restored_message(from_vault))
+                .message(message)
                 .autohide(false)
                 .py_2()
                 .placement(Anchor::BottomRight)
                 .on_close(move |_, _| visible.set(false))
                 .action(move |_, _, cx| {
                     let reader = reader.clone();
-                    reader_icon_button(
-                        "redo-trash",
-                        IconName::Redo2,
-                        reader_shortcuts::hint("Redo", &RedoTrash, cx),
-                        cx,
-                    )
-                    .debug_selector(|| "redo-trash".into())
-                    .on_click(move |_, window, cx| {
-                        let _ = reader.update(cx, |this, cx| this.redo_last_trash(window, cx));
-                    })
+                    let announced = announced.clone();
+                    let (id, icon, hint) = if redo {
+                        (
+                            "redo-trash",
+                            IconName::Redo2,
+                            reader_shortcuts::hint("Redo", &RedoTrash, cx),
+                        )
+                    } else {
+                        (
+                            "undo-trash",
+                            IconName::Undo2,
+                            reader_shortcuts::hint("Undo", &UndoTrash, cx),
+                        )
+                    };
+                    reader_icon_button(id, icon, hint, cx)
+                        .debug_selector(move || id.into())
+                        .on_click(move |_, window, cx| {
+                            let _ = reader.update(cx, |this, cx| {
+                                if redo {
+                                    this.redo_last_trash(window, cx);
+                                } else {
+                                    match announced.as_deref() {
+                                        // The toast announced one vault's item; after a
+                                        // vault switch it must not undo another vault's.
+                                        Some(root) if !same_vault(root, &this.vault_root) => {
+                                            this.explain_foreign_trash(window, cx)
+                                        }
+                                        _ => this.undo_last_trash(window, cx),
+                                    }
+                                }
+                            });
+                        })
                 }),
             cx,
         );
@@ -808,6 +640,17 @@ impl Reader {
             });
         })
         .detach();
+    }
+
+    /// «Restored» with a Redo glyph button. It shares the Trash toast slot, so
+    /// Escape, the timer and a new move replace it the same way.
+    fn show_restored_toast(
+        &mut self,
+        from_vault: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_history_toast(restored_message(from_vault), true, window, cx);
     }
 
     /// Redo the last undone move to Trash in the open vault. It runs the full
@@ -855,15 +698,7 @@ impl Reader {
         // Moved to Trash/Undo toast and any earlier explanation (#626).
         self.trash_undo.visible.set(false);
         self.trash_undo.generation = self.trash_undo.generation.wrapping_add(1);
-        window.push_notification(
-            Notification::new()
-                .id::<TrashToast>()
-                .message(message)
-                .placement(Anchor::BottomRight)
-                .py_2()
-                .autohide(false),
-            cx,
-        );
+        trash_progress(window, cx, message);
         cx.notify();
     }
 }

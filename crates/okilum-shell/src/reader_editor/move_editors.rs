@@ -1,10 +1,12 @@
-//! Moves and the editors of the notes they touch, in every pane of every window
-//! on the folder (#4440). A pane that is not active is swapped in for the call,
-//! so its editor is seen, saved, parked and reopened like the active one.
+//! Moves, Trash, and the editors of the notes they touch, in every pane of
+//! every window on the folder (#4440, #4463). A pane that is not active is
+//! swapped in for the call, so its editor is seen, saved, parked and reopened
+//! like the active one.
 use super::*;
 use explicit_save::ExplicitSave;
 use okilum_core::link_rewrite::{moved_path, Applied, Operation, Preview};
 use okilum_shell_text::reader_move::{display_name, same_move_root, touches, unsaved_edits};
+use std::collections::BTreeSet;
 
 struct MovePane<R> {
     reader: WeakEntity<Reader>,
@@ -466,5 +468,128 @@ impl Reader {
             self.queue_vault_mutation(changes, cx);
         }
         result
+    }
+
+    fn hits_trash(rel: &str, reader: &Self) -> bool {
+        Self::editor_in_trash(rel, reader) || touches(&[rel.to_owned()], &reader.pane.current_rel)
+    }
+
+    /// The editor of another file shown over a trashed note stays as it is.
+    fn editor_in_trash(rel: &str, reader: &Self) -> bool {
+        touches(&[rel.to_owned()], reader.selected_file())
+    }
+
+    pub(crate) fn trash_paths(&mut self, rel: &str, cx: &mut Context<Self>) -> BTreeSet<PathBuf> {
+        let root = self.vault_root.clone();
+        self.for_each_vault_pane(cx, |r, _| {
+            (r.pane.editing.is_some() && Self::editor_in_trash(rel, r))
+                .then(|| root.join(r.selected_file()))
+        })
+        .into_iter()
+        .filter_map(|pane| pane.found)
+        .collect()
+    }
+
+    /// `paths` keeps those no taken editor holds the lock of: the caller reserves them.
+    pub(crate) fn take_trash_editors(
+        &mut self,
+        rel: &str,
+        paths: &mut BTreeSet<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Vec<(reader_panes::PaneId, String, Editing)> {
+        let taken = self.for_each_vault_pane(cx, |r, _| {
+            let within = Self::editor_in_trash(rel, r);
+            let editing = r.pane.editing.take_if(|_| within)?;
+            Some((r.pane.id(), r.selected_file().to_owned(), editing))
+        });
+        let held: Vec<_> = taken.into_iter().filter_map(|pane| pane.found).collect();
+        let locked = held.iter().filter(|(.., e)| e.store.owns_lock());
+        let locked: Vec<_> = locked.map(|(_, n, _)| self.vault_root.join(n)).collect();
+        paths.retain(|path| !locked.contains(path));
+        held
+    }
+
+    /// Back to the panes that still show the same file.
+    pub(crate) fn restore_trash_editors(
+        &mut self,
+        mut held: Vec<(reader_panes::PaneId, String, Editing)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.for_each_vault_pane(cx, |r, _| {
+            let shown = |(pane, note, _): &(_, String, _)| {
+                *pane == r.pane.id() && note == r.selected_file() && r.pane.editing.is_none()
+            };
+            if let Some(ix) = held.iter().position(shown) {
+                r.pane.editing = Some(held.swap_remove(ix).2);
+            }
+        });
+    }
+
+    /// Closes every pane that showed the trashed path, in every window.
+    pub(crate) fn close_trash_panes(
+        &mut self,
+        rel: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_own_trash_panes(rel, window, cx);
+        let own = cx.entity_id();
+        for pane in self.for_each_vault_pane(cx, |r, _| Self::hits_trash(rel, r)) {
+            if pane.found && pane.reader.entity_id() != own {
+                let _ = pane.owner.update(cx, |_, w, cx| {
+                    let _ = pane
+                        .reader
+                        .update(cx, |r, cx| r.close_own_trash_panes(rel, w, cx));
+                });
+            }
+        }
+    }
+
+    fn close_own_trash_panes(&mut self, rel: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // An already retained external version is still the only copy
+        // of that displayed text. Explicit Trash must not discard it.
+        if self.deleted_current().is_some() && Self::hits_trash(rel, self) {
+            self.show_empty_vault(window, cx);
+        } else {
+            self.close_trash_pane(rel, window, cx);
+        }
+        if self.split.is_none() {
+            return;
+        }
+        let (focus, encoding) = (window.focused(cx), self.note_encoding);
+        self.swap_panes();
+        // Its question would be about a note that is not the active one: a
+        // retained copy stays here and asks when the person leaves it.
+        let closed = self.deleted_current().is_none() && self.close_trash_pane(rel, window, cx);
+        self.swap_panes();
+        if closed {
+            // The title, Contents, encoding and session record belong to the
+            // window; closing the inactive pane has just emptied them.
+            self.note_encoding = encoding;
+            self.pane.last_recorded_document = None;
+            self.pane_activated(window, cx);
+            if let Some(focus) = focus {
+                window.focus(&focus, cx);
+            }
+        }
+    }
+
+    fn close_trash_pane(&mut self, rel: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !Self::hits_trash(rel, self) {
+            return false;
+        }
+        if self.pane.file_preview.is_some() && !Self::editor_in_trash(rel, self) {
+            self.pane.current_rel.clear();
+            self.pane.current_title.clear();
+            return false;
+        }
+        self.pane.editing = None;
+        self.pane.deleted_note = None;
+        self.continue_deleted_navigation(
+            Box::new(|this, window, cx| this.show_empty_vault(window, cx)),
+            window,
+            cx,
+        );
+        true
     }
 }

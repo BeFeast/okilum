@@ -516,7 +516,7 @@ fn issue4464_header_rename_returns_the_pane_shortcut(cx: &mut TestAppContext) {
     visual.simulate_keystrokes("enter");
     settle(visual);
     assert_eq!(reader.current_rel(visual), "Renamed.md");
-    visual.simulate_keystrokes("ctrl-alt-left");
+    visual.simulate_keystrokes("secondary-alt-left");
     assert_eq!(reader.current_rel(visual), "B.md");
 }
 
