@@ -36,7 +36,7 @@ impl SplitRestore {
         }
     }
 
-    #[cfg(feature = "reader-test-support")]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     pub(crate) fn stage_label(&self) -> &'static str {
         match self {
             Self::Waiting(_) => "waiting",
@@ -73,7 +73,7 @@ fn visits(navigation: &reader_navigation::State, position: Position) -> Vec<Visi
 }
 
 impl Reader {
-    #[cfg(feature = "reader-test-support")]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     pub(crate) fn split_restore_stage(&self) -> Option<&'static str> {
         self.ui_state
             .split_restore
