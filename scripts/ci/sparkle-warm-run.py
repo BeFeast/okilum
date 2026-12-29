@@ -264,14 +264,26 @@ def main():
             outside.mkdir()
             sentinel = outside / 'keep'
             sentinel.write_text('keep')
-            top_symlink = temp_root / f'okilum-update-warm-{uuid.uuid4()}'
+            top_symlink = temp_root / f'okilum-update-warm-{str(uuid.uuid4()).upper()}'
             top_symlink.symlink_to(outside)
-            nested_dir = temp_root / f'okilum-update-warm-{uuid.uuid4()}'
+            nested_dir = temp_root / f'okilum-update-warm-{str(uuid.uuid4()).upper()}'
             nested_dir.mkdir()
             (nested_dir / 'lock').write_text('')
             (nested_dir / 'escape').symlink_to(outside)
-            unrelated = temp_root / f'okilum-other-{uuid.uuid4()}'
-            unrelated.mkdir()
+            # Folders that are not ours: another name, a name that only begins like
+            # ours, and one of our name without a lock that is not a day old yet.
+            unrelated = [temp_root / f'okilum-other-{uuid.uuid4()}',
+                         temp_root / 'okilum-update-warm-backup',
+                         temp_root / f'okilum-update-warm-{str(uuid.uuid4()).upper()} copy']
+            for folder in unrelated:
+                folder.mkdir()
+                (folder / 'lock').write_text('')
+            young = temp_root / f'okilum-update-warm-{str(uuid.uuid4()).upper()}'
+            old = temp_root / f'okilum-update-warm-{str(uuid.uuid4()).upper()}'
+            for folder, age in ((young, 3600), (old, 25 * 3600)):
+                (folder / 'inner').mkdir(parents=True)
+                (folder / 'inner' / 'file').write_text('x')
+                os.utime(folder, (time.time() - age,) * 2)
             live_proc = None
             live_dir = None
             try:
@@ -298,7 +310,9 @@ def main():
                 assert not nested_dir.exists(), ('ended dir with inner symlink was not swept', nested_dir)
                 assert sentinel.read_text() == 'keep', 'symlink target was damaged'
                 assert top_symlink.is_symlink(), 'top-level symlink must not be followed or deleted'
-                assert unrelated.exists(), 'unrelated temp folder must stay'
+                for folder in (*unrelated, young):
+                    assert folder.exists(), ('a folder that is not an ended run must stay', folder)
+                assert not old.exists(), ('a day old leftover without a lock was not swept', old)
                 assert live_dir.exists(), ('live warm-run folder was deleted', live_dir)
                 # Once the live run ends, a later run removes its folder too.
                 live_proc.kill()
@@ -313,7 +327,8 @@ def main():
                 top_symlink.unlink(missing_ok=True)
                 shutil.rmtree(leftover, ignore_errors=True)
                 shutil.rmtree(nested_dir, ignore_errors=True)
-                shutil.rmtree(unrelated, ignore_errors=True)
+                for folder in (*unrelated, young, old):
+                    shutil.rmtree(folder, ignore_errors=True)
                 if live_dir is not None:
                     shutil.rmtree(live_dir, ignore_errors=True)
             # Control: without the guard's kill a stalled update stays behind. A

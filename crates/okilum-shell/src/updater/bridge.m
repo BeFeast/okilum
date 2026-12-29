@@ -645,6 +645,14 @@ static void TSRemoveDirectoryContents(int dirfd, dev_t device, int depth) {
     }
     closedir(dir);
 }
+static const char TSWarmPrefix[] = "okilum-update-warm-";
+// Exactly the name TSRunOnce gives its folder. A name that only begins like it,
+// such as a copy somebody made, is not ours to delete.
+static BOOL TSIsWarmRunName(const char *name) {
+    if (strncmp(name, TSWarmPrefix, sizeof(TSWarmPrefix) - 1) != 0) return NO;
+    NSString *identifier = [NSString stringWithUTF8String:name + sizeof(TSWarmPrefix) - 1];
+    return identifier && [[[NSUUID alloc] initWithUUIDString:identifier].UUIDString isEqualToString:identifier];
+}
 // #4504: sweep ended warm-run folders left behind when an earlier process quit
 // before its background thread deleted them. Never touches live runs (locked
 // via flock), symlinks, or anything outside the user's temporary directory.
@@ -665,9 +673,8 @@ static void TSSweepWarmRuns(void) {
     }
     uid_t me = geteuid();
     time_t now = time(NULL);
-    static const char prefix[] = "okilum-update-warm-";
     for (struct dirent *entry = readdir(dir); entry; entry = readdir(dir)) {
-        if (strncmp(entry->d_name, prefix, sizeof(prefix) - 1) != 0) continue;
+        if (!TSIsWarmRunName(entry->d_name)) continue;
         struct stat st;
         if (fstatat(tempfd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
         if (!S_ISDIR(st.st_mode) || st.st_uid != me || st.st_dev != temp.st_dev) continue;
@@ -682,7 +689,8 @@ static void TSSweepWarmRuns(void) {
             removable = fstat(lockfd, &lst) == 0 && S_ISREG(lst.st_mode) && lst.st_uid == me
                 && flock(lockfd, LOCK_EX | LOCK_NB) == 0;
         } else if (errno == ENOENT) {
-            removable = now - est.st_mtime >= 60;
+            // From a version without the lock, or a run about to take it.
+            removable = now - est.st_mtime >= 24 * 60 * 60;
         }
         if (removable) {
             TSRemoveDirectoryContents(entryfd, temp.st_dev, 0);
@@ -699,7 +707,7 @@ static BOOL TSRunOnce(NSUInteger ticket, NSURL *bundle, NSString *executable, NS
     TSSweepWarmRuns();
     NSFileManager *files = NSFileManager.defaultManager;
     NSURL *state = [[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES]
-        URLByAppendingPathComponent:[@"okilum-update-warm-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+        URLByAppendingPathComponent:[@(TSWarmPrefix) stringByAppendingString:NSUUID.UUID.UUIDString]];
     SecRequirementRef requirement = TSCopyHostRequirement();
     NSData *identity = TSBundleIdentity(bundle);
     BOOL finished = NO;
