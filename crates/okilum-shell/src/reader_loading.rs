@@ -2133,6 +2133,7 @@ impl Reader {
             .filter(|rel| reader_delimited::previewable(rel) || opens_as_file(rel));
         let created_note = pending.intent.created_note;
         reader_open::register(cx.entity().downgrade(), pending.intent.root, cx);
+        crate::reader_instance::drop_window_flight_handle(self.reader_window, cx);
         if self.single_file {
             self.refresh_quick_viewer_vault(cx);
         } else {
@@ -3821,6 +3822,7 @@ impl Reader {
                     failure = failure.of_loaded_network_vault();
                 }
                 load.fail(failure);
+                crate::reader_instance::drop_window_flight_handle(self.reader_window, cx);
                 load.opts.cache_lease = None;
                 self.finish_shared_refresh_error();
             }
@@ -3862,6 +3864,10 @@ impl Reader {
                             load.fail(failure);
                             // The refusal names what to finish; the user may re-attach again.
                             load.replaced_root = Some(root);
+                            crate::reader_instance::drop_window_flight_handle(
+                                this.reader_window,
+                                cx,
+                            );
                             cx.notify();
                         }
                     }

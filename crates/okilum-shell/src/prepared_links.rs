@@ -156,6 +156,9 @@ impl Reader {
         self.cancel_pending_landing();
         self.pane.navigation.preparation_generation =
             self.pane.navigation.preparation_generation.wrapping_add(1);
+        let generation = self.pane.navigation.preparation_generation;
+        let (flag, guard) = crate::reader_instance::pending_flag();
+        self.pane.navigation.preparing_note = Some((generation, rel.clone(), flag));
         let ticket = self.pane.preparation_ticket();
         let source = self.pane.current_rel.clone();
         let retained = self.pane.deleted_note.is_some();
@@ -176,6 +179,7 @@ impl Reader {
                     (jump.as_deref(), heading.as_deref()),
                     landing,
                     explicit_selection,
+                    guard,
                     window,
                     cx,
                 );
@@ -184,18 +188,19 @@ impl Reader {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_after_exit(
         &mut self,
         rel: &str,
         location: (Option<&str>, Option<&str>),
         landing: Option<Landing>,
         explicit_selection: bool,
+        guard: crate::reader_instance::PendingGuard,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let ticket = self.pane.preparation_ticket();
         let generation = self.pane.navigation.preparation_generation;
-        self.pane.navigation.preparing_note = Some((generation, rel.to_owned()));
         #[cfg(any(test, feature = "reader-test-support"))]
         let hold = self.pane.preparation_hold.take();
         let request = DocumentRequest {
@@ -401,6 +406,7 @@ impl Reader {
                 let _ = hold.recv().await;
             }
             let _ = this.update_in_own_window(cx, move |this, window, cx| {
+                let _guard = guard;
                 this.run_for_pane(ticket.pane(), window, cx, move |this, window, cx| {
                 if !this.pane.holds_preparation(ticket) {
                     return;
@@ -418,7 +424,6 @@ impl Reader {
                 let navigation = this.pane.navigation.generation;
                 let now = cx.background_executor().now();
                 this.pane.navigation.scrolling.arrive(now);
-                this.pane.navigation.preparing_note = None;
                 this.accept_prepared_document(request, document, window, cx);
                 this.pane.navigation.flash_pending = flash_block;
                 if let Some(line) = landing_line {

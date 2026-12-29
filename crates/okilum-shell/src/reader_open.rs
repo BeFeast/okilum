@@ -1547,10 +1547,10 @@ pub(crate) fn create_window(
     duplicate_options: Option<WindowOptions>,
     cx: &mut App,
 ) -> Result<()> {
-    let (attempt, flight) = (first_window::attempt(), inst::take_in_flight(cx));
+    let attempt = first_window::attempt();
     let task = open_reader_window(opts, shared, duplicate_options, None, cx);
     cx.spawn(async move |cx| {
-        let (_attempt, _flight) = (attempt, flight);
+        let _attempt = attempt;
         if let Err(error) = task.await {
             cx.update(|cx| show_error(error, cx));
         }
@@ -1620,6 +1620,7 @@ pub(crate) fn open_reader_window(
     let platform = super::reader_diagnostics::phase(cx, "window_platform_create");
     let first_draw = std::rc::Rc::new(std::cell::RefCell::new(None));
     let first_draw_slot = first_draw.clone();
+    let flight = inst::take_in_flight(cx);
     let opened = cx.open_window(options, move |window, cx| {
         drop(platform);
         let _build = super::reader_diagnostics::phase(cx, "window_view_build");
@@ -1660,6 +1661,9 @@ pub(crate) fn open_reader_window(
             if let Some(root) = root_path {
                 register(reader.downgrade(), root, cx);
             }
+            drop(flight);
+        } else {
+            inst::hold_for_window(window.window_handle(), flight, cx);
         }
         if let Some(session) = shared {
             reader.update(cx, |reader, cx| {

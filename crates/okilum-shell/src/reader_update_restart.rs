@@ -26,13 +26,14 @@ pub(crate) fn capture(cx: &App) -> Vec<Window> {
                 .find(|r| r.read(cx).reader_window == window)
                 .and_then(|r| {
                     let r = r.read(cx);
-                    let prep = r
-                        .pane
-                        .navigation
+                    let nav = &r.pane.navigation;
+                    let prep = nav
                         .preparing_note
                         .as_ref()
-                        .map(|(g, n)| (*g, n.as_str()));
-                    let load = r.loading.as_ref().filter(|l| l.active).map(|l| {
+                        .filter(|(_, _, f)| f.is_live())
+                        .map(|(g, n, _)| (*g, n.as_str()));
+                    let load = r.loading.as_ref().filter(|l| l.active && !l.published);
+                    let load = load.map(|l| {
                         (
                             l.opts.vault.as_deref(),
                             l.opts.note.as_deref(),
@@ -44,7 +45,7 @@ pub(crate) fn capture(cx: &App) -> Vec<Window> {
                         r.single_file,
                         r.pane.queued_open_note.as_deref(),
                         prep,
-                        r.pane.navigation.preparation_generation,
+                        nav.preparation_generation,
                         load,
                     )
                 });

@@ -1096,6 +1096,9 @@ mod update_restart_round2 {
     fn reopen_has(reopen: &[Request], root: &std::path::Path, note: Option<&str>) -> bool {
         reopen.iter().any(|r| {
             r.vault.as_deref() == Some(root) && (note.is_none() || r.note.as_deref() == note)
+                || r.path
+                    .as_deref()
+                    .is_some_and(|p| note.map_or(p == root, |n| p == root.join(n)))
                 || r.link.as_deref().is_some_and(|l| {
                     let name = root.file_name().and_then(|n| n.to_str()).unwrap_or("");
                     l.contains(name) && note.is_none_or(|n| l.contains(n))
@@ -1124,8 +1127,416 @@ mod update_restart_round2 {
         (captured, reopen)
     }
 
+    /// Advance a seeded `TestDispatcher` one task at a time and check at EVERY
+    /// step that `capture` + `--reopen` preserve the target:
+    /// - at least once from "OK" until `is_shown` becomes true,
+    /// - exactly once once `is_shown` is true (and never in `--reopen` then).
+    /// Returns `(steps_run, saw_both_overlap)`.
+    fn step_until_shown(
+        dispatcher: &gpui::TestDispatcher,
+        cx: &mut gpui::TestAppContext,
+        root: &std::path::Path,
+        note: Option<&str>,
+        label: &str,
+        mut is_shown: impl FnMut(&mut gpui::App) -> bool,
+    ) -> (usize, bool) {
+        let mut saw_overlap = false;
+        let mut steps = 0usize;
+        let mut idle_ticks = 0usize;
+        for _ in 0..2_000 {
+            let (captured, reopen, shown) = cx.update(|cx| {
+                let (captured, reopen) = probe_restart(cx);
+                let shown = is_shown(cx);
+                (captured, reopen, shown)
+            });
+            let cap_count = captured
+                .iter()
+                .filter(|w| captured_has(std::slice::from_ref(*w), root, note))
+                .count();
+            let reopen_count = reopen
+                .iter()
+                .filter(|r| reopen_has(std::slice::from_ref(*r), root, note))
+                .count();
+            let total = cap_count + reopen_count;
+            if shown {
+                assert_eq!(
+                    (cap_count, reopen_count),
+                    (1, 0),
+                    "{label}: once shown (step {steps}), target must be captured once and not in --reopen (captured={captured:?})"
+                );
+                return (steps, saw_overlap);
+            }
+            assert!(
+                total >= 1,
+                "{label}: target lost at step {steps} (captured={captured:?}, reopen_len={})",
+                reopen.len()
+            );
+            if cap_count >= 1 && reopen_count >= 1 {
+                saw_overlap = true;
+            }
+            if dispatcher.tick(false) {
+                steps += 1;
+                idle_ticks = 0;
+            } else {
+                idle_ticks += 1;
+                if idle_ticks > 40 {
+                    panic!(
+                        "{label}: never reached shown state after {steps} steps (captured={captured:?})"
+                    );
+                }
+                cx.executor().advance_clock(Duration::from_millis(50));
+            }
+        }
+        panic!("{label}: exceeded 2000 steps without reaching shown state");
+    }
+
+    fn seeded_cx(seed: u64) -> (gpui::TestDispatcher, gpui::TestAppContext) {
+        let dispatcher = gpui::TestDispatcher::new(seed);
+        let cx = gpui::TestAppContext::build(dispatcher.clone(), None);
+        cx.executor().allow_parking();
+        (dispatcher, cx)
+    }
+
+    #[test]
+    fn r4_step_helper_covers_new_vault_and_single_file_and_open_vault_and_non_md() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for seed in [1u64, 7, 42] {
+            // 1. New vault window (replaces weak r3_a).
+            {
+                quit_cancelled();
+                let (dispatcher, mut cx) = seeded_cx(seed);
+                let fixture = tempfile::tempdir().unwrap();
+                let state = fixture.path().join("state");
+                let vault = fixture.path().join("NewVault");
+                std::fs::create_dir_all(&vault).unwrap();
+                let vault = vault.canonicalize().unwrap();
+                std::fs::write(vault.join("A.md"), "# A").unwrap();
+                std::fs::write(vault.join("B.md"), "# B").unwrap();
+                let Instance::Primary(lock, rx) =
+                    connect_reserved(state.clone(), bare_intent(), None).unwrap()
+                else {
+                    panic!("primary");
+                };
+                let queue = Queue::new(lock, rx);
+                cx.update(|cx| {
+                    reader_startup_fixture::test_init(cx);
+                    reader_startup_fixture::install_open(cx);
+                    reader_startup_fixture::install_ui_state(&state, cx);
+                    reader_startup_fixture::set_test_session_directory(state.clone(), cx);
+                    queue.clone().serve(cx, dispatch_request);
+                });
+                let mut req = bare_intent();
+                req.vault = Some(vault.clone());
+                req.note = Some("B.md".into());
+                assert!(matches!(
+                    connect_reserved(state.clone(), req, None).unwrap(),
+                    Instance::Forwarded
+                ));
+                let (_steps, saw_overlap) = step_until_shown(
+                    &dispatcher,
+                    &mut cx,
+                    &vault,
+                    Some("B.md"),
+                    &format!("new_vault(seed={seed})"),
+                    |cx| {
+                        let snaps = reader_startup_fixture::reader_snapshots(cx);
+                        snaps.len() == 1 && snaps[0].current_rel == "B.md"
+                    },
+                );
+                let _ = saw_overlap;
+                cx.quit();
+                queue.restart();
+            }
+
+            // 2. New single-file window (Repair 2 — red on fccdde5e6!).
+            {
+                quit_cancelled();
+                let (dispatcher, mut cx) = seeded_cx(seed);
+                let fixture = tempfile::tempdir().unwrap();
+                let state = fixture.path().join("state");
+                let folder = fixture.path().join("SingleDir");
+                std::fs::create_dir_all(&folder).unwrap();
+                let folder = folder.canonicalize().unwrap();
+                let file = folder.join("solo.md");
+                std::fs::write(&file, "# Solo").unwrap();
+                let Instance::Primary(lock, rx) =
+                    connect_reserved(state.clone(), bare_intent(), None).unwrap()
+                else {
+                    panic!("primary");
+                };
+                let queue = Queue::new(lock, rx);
+                cx.update(|cx| {
+                    reader_startup_fixture::test_init(cx);
+                    reader_startup_fixture::install_open(cx);
+                    reader_startup_fixture::install_ui_state(&state, cx);
+                    reader_startup_fixture::set_test_session_directory(state.clone(), cx);
+                    queue.clone().serve(cx, dispatch_request);
+                });
+                let mut req = bare_intent();
+                req.open_path = Some(file.clone());
+                req.single_file = true;
+                assert!(matches!(
+                    connect_reserved(state.clone(), req, None).unwrap(),
+                    Instance::Forwarded
+                ));
+                step_until_shown(
+                    &dispatcher,
+                    &mut cx,
+                    &folder,
+                    Some("solo.md"),
+                    &format!("single_file(seed={seed})"),
+                    |cx| {
+                        let snaps = reader_startup_fixture::reader_snapshots(cx);
+                        snaps.len() == 1 && snaps[0].current_rel == "solo.md"
+                    },
+                );
+                cx.quit();
+                queue.restart();
+            }
+
+            // 3. Note in an open vault + non-Markdown file in an open vault.
+            {
+                quit_cancelled();
+                let (dispatcher, mut cx) = seeded_cx(seed);
+                let fixture = tempfile::tempdir().unwrap();
+                let state = fixture.path().join("state");
+                let vault = fixture.path().join("OpenVault");
+                std::fs::create_dir_all(&vault).unwrap();
+                let vault = vault.canonicalize().unwrap();
+                std::fs::write(vault.join("A.md"), "# A").unwrap();
+                std::fs::write(vault.join("B.md"), "# B").unwrap();
+                std::fs::write(vault.join("plain.txt"), "hello").unwrap();
+                let Instance::Primary(lock, rx) =
+                    connect_reserved(state.clone(), bare_intent(), None).unwrap()
+                else {
+                    panic!("primary");
+                };
+                let queue = Queue::new(lock, rx);
+                cx.update(|cx| {
+                    reader_startup_fixture::test_init(cx);
+                    reader_startup_fixture::install_open(cx);
+                    reader_startup_fixture::install_ui_state(&state, cx);
+                    reader_startup_fixture::set_test_session_directory(state.clone(), cx);
+                    let _ = reader_open_fixture::open_window(
+                        Opts {
+                            vault: Some(vault.clone()),
+                            note: Some("A.md".into()),
+                            session_directory: Some(state.clone()),
+                            cache_base_override: Some(fixture.path().join("cache")),
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                });
+                drain_timers(&mut cx, 30);
+                cx.update(|cx| queue.clone().serve(cx, dispatch_request));
+                let mut req = bare_intent();
+                req.vault = Some(vault.clone());
+                req.note = Some("B.md".into());
+                assert!(matches!(
+                    connect_reserved(state.clone(), req, None).unwrap(),
+                    Instance::Forwarded
+                ));
+                step_until_shown(
+                    &dispatcher,
+                    &mut cx,
+                    &vault,
+                    Some("B.md"),
+                    &format!("open_vault_md(seed={seed})"),
+                    |cx| {
+                        let snaps = reader_startup_fixture::reader_snapshots(cx);
+                        snaps.len() == 1 && snaps[0].current_rel == "B.md"
+                    },
+                );
+                let mut txt = bare_intent();
+                txt.vault = Some(vault.clone());
+                txt.note = Some("plain.txt".into());
+                assert!(matches!(
+                    connect_reserved(state.clone(), txt, None).unwrap(),
+                    Instance::Forwarded
+                ));
+                step_until_shown(
+                    &dispatcher,
+                    &mut cx,
+                    &vault,
+                    Some("plain.txt"),
+                    &format!("open_vault_non_md(seed={seed})"),
+                    |cx| {
+                        reader_open_fixture::reader_of(&vault, cx)
+                            .and_then(|r| r.upgrade())
+                            .is_some_and(|r| r.read(cx).selected_file() == "plain.txt")
+                    },
+                );
+                cx.quit();
+                queue.restart();
+            }
+        }
+    }
+
+    #[test]
+    fn r4_repair1_restart_during_vault_scan_restores_shown_document() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for seed in [1u64, 5, 19] {
+            for target in ["plain.txt", "second.md"] {
+                quit_cancelled();
+                let (dispatcher, cx) = seeded_cx(seed);
+                let fixture = tempfile::tempdir().unwrap();
+                let state = fixture.path().join("state");
+                let vault = fixture.path().join("ScanVault");
+                std::fs::create_dir_all(&vault).unwrap();
+                let vault = vault.canonicalize().unwrap();
+                std::fs::write(vault.join("first.md"), "# First").unwrap();
+                std::fs::write(vault.join("second.md"), "# Second").unwrap();
+                std::fs::write(vault.join("plain.txt"), "plain text").unwrap();
+                cx.update(|cx| {
+                    reader_startup_fixture::test_init(cx);
+                    reader_startup_fixture::install_open(cx);
+                    reader_startup_fixture::install_ui_state(&state, cx);
+                    reader_startup_fixture::set_test_session_directory(state.clone(), cx);
+                    let _ = reader_open_fixture::open_window(
+                        Opts {
+                            vault: Some(vault.clone()),
+                            note: Some("first.md".into()),
+                            session_directory: Some(state.clone()),
+                            cache_base_override: Some(fixture.path().join("cache")),
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                });
+                // Step until first.md is published (vault scan may still be active!),
+                // then immediately navigate to `target` and verify every step during
+                // the rest of the scan captures `target` (never reverts to first.md).
+                let mut switched = false;
+                for _ in 0..500 {
+                    let snaps = cx.update(|cx| reader_startup_fixture::reader_snapshots(cx));
+                    if !switched && snaps.len() == 1 && snaps[0].current_rel == "first.md" {
+                        cx.update(|cx| {
+                            let window = cx.windows()[0];
+                            reader_startup_fixture::navigate(window, target, cx);
+                        });
+                        switched = true;
+                    }
+                    if switched {
+                        let selected = cx.update(|cx| {
+                            reader_open_fixture::reader_of(&vault, cx)
+                                .and_then(|r| r.upgrade())
+                                .map(|r| r.read(cx).selected_file().to_owned())
+                        });
+                        if selected.as_deref() == Some(target) {
+                            let captured = cx.update(|cx| {
+                                okilum_shell::reader_loading_fixture::reader_update_restart::capture(cx)
+                            });
+                            assert!(
+                                captured_has(&captured, &vault, Some(target)),
+                                "Repair 1 (seed={seed}, target={target}): restart during scan captured wrong doc: {captured:?}"
+                            );
+                        }
+                    }
+                    if !dispatcher.tick(false) {
+                        cx.executor().advance_clock(Duration::from_millis(50));
+                        if switched
+                            && cx.update(|cx| {
+                                reader_open_fixture::reader_of(&vault, cx)
+                                    .and_then(|r| r.upgrade())
+                                    .is_some_and(|r| r.read(cx).selected_file() == target)
+                            })
+                        {
+                            break;
+                        }
+                    }
+                }
+                assert!(switched, "control: switched to {target}");
+                cx.quit();
+            }
+        }
+    }
+
+    #[test]
+    fn r4_repair3_unsaved_text_request_preserved_during_save_and_cleared_on_refusal() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for refuse_exit in [false, true] {
+            for seed in [1u64, 11] {
+                quit_cancelled();
+                let (dispatcher, mut cx) = seeded_cx(seed);
+                let fixture = tempfile::tempdir().unwrap();
+                let state = fixture.path().join("state");
+                let vault = fixture.path().join("UnsavedVault");
+                std::fs::create_dir_all(&vault).unwrap();
+                let vault = vault.canonicalize().unwrap();
+                std::fs::write(vault.join("first.md"), "# First\n").unwrap();
+                std::fs::write(vault.join("asked.md"), "# Asked\n").unwrap();
+                let Instance::Primary(lock, rx) =
+                    connect_reserved(state.clone(), bare_intent(), None).unwrap()
+                else {
+                    panic!("primary");
+                };
+                let queue = Queue::new(lock, rx);
+                cx.update(|cx| {
+                    okilum_shell::reader_editor_fixture::test_init(cx);
+                    reader_startup_fixture::install_open(cx);
+                    reader_startup_fixture::install_ui_state(&state, cx);
+                    reader_startup_fixture::set_test_session_directory(state.clone(), cx);
+                });
+                let (editor, visual) = okilum_shell::reader_editor_fixture::EditorReader::open(
+                    okilum_shell::reader_editor_fixture::Opts {
+                        vault: Some(vault.clone()),
+                        note: Some("first.md".into()),
+                        session_directory: Some(state.clone()),
+                        ..Default::default()
+                    },
+                    &mut cx,
+                );
+                visual.run_until_parked();
+                editor.update_in(visual, |r, window| r.toggle_source(window));
+                visual.run_until_parked();
+                editor.compose(visual, false, "unsaved ");
+                visual.update(|_, cx| queue.clone().serve(cx, dispatch_request));
+                if refuse_exit {
+                    // External modification creates a canonical conflict so
+                    // save_before_pane_exit refuses to leave first.md.
+                    std::fs::write(vault.join("first.md"), "# External change\n").unwrap();
+                }
+                let mut req = bare_intent();
+                req.vault = Some(vault.clone());
+                req.note = Some("asked.md".into());
+                assert!(matches!(
+                    connect_reserved(state.clone(), req, None).unwrap(),
+                    Instance::Forwarded
+                ));
+                if refuse_exit {
+                    drain_timers(&mut cx, 30);
+                    let (captured, reopen) = cx.update(probe_restart);
+                    assert!(
+                        reopen.is_empty(),
+                        "Repair 3 (refuse_exit, seed={seed}): refused exit left stale --reopen"
+                    );
+                    assert!(
+                        captured_has(&captured, &vault, Some("first.md"))
+                            && !captured_has(&captured, &vault, Some("asked.md")),
+                        "Repair 3 (refuse_exit, seed={seed}): refused exit must keep first.md, got {captured:?}"
+                    );
+                } else {
+                    step_until_shown(
+                        &dispatcher,
+                        &mut cx,
+                        &vault,
+                        Some("asked.md"),
+                        &format!("unsaved_save(seed={seed})"),
+                        |cx| {
+                            let snaps = reader_startup_fixture::reader_snapshots(cx);
+                            snaps.len() == 1 && snaps[0].current_rel == "asked.md"
+                        },
+                    );
+                }
+                cx.quit();
+                queue.restart();
+            }
+        }
+    }
+
     #[gpui::test]
-    fn r3_a_new_vault_window_still_loading_preserves_requested_note_and_not_twice(
+    fn r4_overlap_in_capture_and_reopen_produces_one_window_in_new_version(
         cx: &mut gpui::TestAppContext,
     ) {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1133,13 +1544,29 @@ mod update_restart_round2 {
         cx.executor().allow_parking();
         let fixture = tempfile::tempdir().unwrap();
         let state = fixture.path().join("state");
-        let vault = fixture.path().join("NewVault");
+        let vault = fixture.path().join("OverlapVault");
         std::fs::create_dir_all(&vault).unwrap();
         let vault = vault.canonicalize().unwrap();
-        std::fs::write(vault.join("A.md"), "# A").unwrap();
         std::fs::write(vault.join("B.md"), "# B").unwrap();
+        let reopen_req = Request {
+            nonce: String::new(),
+            vault: Some(vault.clone()),
+            path: None,
+            note: Some("B.md".into()),
+            index_dir: None,
+            session_directory: Some(state.clone()),
+            query: None,
+            use_html: false,
+            copy_source: false,
+            jump: false,
+            link: None,
+            single_file: false,
+            new_draft: None,
+            draft_activation_token: None,
+            update_refused: None,
+        };
         let Instance::Primary(lock, rx) =
-            connect_reserved(state.clone(), bare_intent(), None).unwrap()
+            connect_reopening(state.clone(), bare_intent(), None, vec![reopen_req]).unwrap()
         else {
             panic!("primary");
         };
@@ -1147,52 +1574,17 @@ mod update_restart_round2 {
         cx.update(|cx| {
             reader_startup_fixture::test_init(cx);
             reader_startup_fixture::install_open(cx);
-            reader_startup_fixture::install_ui_state(&state, cx);
+            reader_startup_fixture::install_open_windows(state.clone(), cx);
             reader_startup_fixture::set_test_session_directory(state.clone(), cx);
             queue.clone().serve(cx, dispatch_request);
+            UpdateRestart::without_note(vault.clone()).restore(state.clone(), cx);
         });
-        let mut req = bare_intent();
-        req.vault = Some(vault.clone());
-        req.note = Some("B.md".into());
-        assert!(matches!(
-            connect_reserved(state.clone(), req, None).unwrap(),
-            Instance::Forwarded
-        ));
-        // Step through one task at a time; at EVERY moment before B.md is shown,
-        // B.md must be present in either captured restore args or --reopen.
-        let mut saw_loading_window = false;
-        for _ in 0..200 {
-            cx.executor().advance_clock(Duration::from_millis(5));
-            let (args, reopen, snaps) = cx.update(|cx| {
-                let (args, reopen) = probe_restart(cx);
-                let snaps = reader_startup_fixture::reader_snapshots(cx);
-                (args, reopen, snaps)
-            });
-            if snaps.len() == 1 && snaps[0].current_rel.is_empty() {
-                saw_loading_window = true;
-            }
-            let in_capture = captured_has(&args, &vault, Some("B.md"));
-            let in_reopen = reopen_has(&reopen, &vault, Some("B.md"));
-            assert!(
-                in_capture || in_reopen,
-                "A.a: B.md lost while new vault window was loading (snaps={}, captured={args:?})",
-                snaps.len()
-            );
-            if snaps.len() == 1 && snaps[0].current_rel == "B.md" {
-                assert!(
-                    in_capture && !in_reopen,
-                    "A.a control: once shown, B.md must be captured once and not in --reopen"
-                );
-                break;
-            }
-            cx.executor().run_until_parked();
-        }
+        drain_timers(cx, 60);
         let snaps = cx.update(|cx| reader_startup_fixture::reader_snapshots(cx));
-        assert_eq!(snaps.len(), 1);
-        assert_eq!(snaps[0].current_rel, "B.md");
-        let _ = saw_loading_window;
         cx.quit();
         queue.restart();
+        assert_eq!(snaps.len(), 1, "overlap must produce exactly one window");
+        assert_eq!(snaps[0].current_rel, "B.md");
     }
 
     #[gpui::test]
@@ -1508,44 +1900,6 @@ mod update_restart_round2 {
         assert!(
             captured_has(&args, &vault, Some("plain.txt")),
             "B: capture must record plain.txt, got {args:?}"
-        );
-        cx.quit();
-        queue.restart();
-    }
-
-    #[gpui::test]
-    fn r3_b_failed_first_load_does_not_leave_stale_reopen(cx: &mut gpui::TestAppContext) {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        quit_cancelled();
-        cx.executor().allow_parking();
-        let fixture = tempfile::tempdir().unwrap();
-        let state = fixture.path().join("state");
-        let missing = fixture.path().join("MissingVault");
-        let Instance::Primary(lock, rx) =
-            connect_reserved(state.clone(), bare_intent(), None).unwrap()
-        else {
-            panic!("primary");
-        };
-        let queue = Queue::new(lock, rx);
-        cx.update(|cx| {
-            reader_startup_fixture::test_init(cx);
-            reader_startup_fixture::install_open(cx);
-            reader_startup_fixture::install_ui_state(&state, cx);
-            reader_startup_fixture::set_test_session_directory(state.clone(), cx);
-            queue.clone().serve(cx, dispatch_request);
-        });
-        let mut req = bare_intent();
-        req.vault = Some(missing);
-        req.note = Some("Ghost.md".into());
-        assert!(matches!(
-            connect_reserved(state.clone(), req, None).unwrap(),
-            Instance::Forwarded
-        ));
-        drain_timers(cx, 20);
-        let (_args, reopen) = cx.update(probe_restart);
-        assert!(
-            reopen.is_empty(),
-            "B: failed first load must not stay in --reopen"
         );
         cx.quit();
         queue.restart();

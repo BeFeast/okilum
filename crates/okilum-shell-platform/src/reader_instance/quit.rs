@@ -124,12 +124,43 @@ pub fn pass_window_flight<R>(
     with_in_flight(flight, cx, f)
 }
 
+/// Live flag for a pending note preparation; cleared automatically when its
+/// [`PendingGuard`] drops (whether accepted, failed, or refused before exit).
+pub struct PendingFlag(Rc<Cell<bool>>);
+
+impl PendingFlag {
+    pub fn is_live(&self) -> bool {
+        self.0.get()
+    }
+}
+
+/// Drops a pending note preparation target when the owning closure or task ends.
+pub struct PendingGuard(Rc<Cell<bool>>);
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+/// Create a linked `(PendingFlag, PendingGuard)` pair (#4363).
+pub fn pending_flag() -> (PendingFlag, PendingGuard) {
+    let flag = Rc::new(Cell::new(true));
+    (PendingFlag(flag.clone()), PendingGuard(flag))
+}
+
 fn drop_window_flight(window: WindowId, cx: &mut App) {
     if cx.has_global::<WindowFlights>() {
         cx.global_mut::<WindowFlights>()
             .0
             .retain(|(handle, _)| *handle != window);
     }
+}
+
+/// Drop any in-flight request attached to `window` (e.g. once a single-file
+/// Reader registers or its initial load fails, #4363).
+pub fn drop_window_flight_handle(window: AnyWindowHandle, cx: &mut App) {
+    drop_window_flight(window.window_id(), cx);
 }
 
 /// Live target of an open Reader window that is still loading a vault, switching
