@@ -30,11 +30,14 @@ HOST = r'''
 static int FixtureSpawn(pid_t *, const char *, const posix_spawn_file_actions_t *, const posix_spawnattr_t *,
                         char *const [], char *const []);
 static OSStatus FixtureCheck(SecCodeRef, SecCSFlags, SecRequirementRef);
+static int FixtureUsleep(useconds_t);
 #define posix_spawn FixtureSpawn
 #define SecCodeCheckValidity FixtureCheck
+#define usleep FixtureUsleep
 #import BRIDGE_PATH
 #undef posix_spawn
 #undef SecCodeCheckValidity
+#undef usleep
 static const char *Case;
 static pid_t Update;
 static int Verdict = -1;
@@ -74,6 +77,10 @@ static OSStatus FixtureCheck(SecCodeRef code, SecCSFlags flags, SecRequirementRe
     if (Is("exit-suspended")) _exit(0);
     return status;
 }
+static int FixtureUsleep(useconds_t usec) {
+    if (Is("exit-before-cleanup")) return usleep(2000000);
+    return usleep(usec);
+}
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         NSBundle *bundle = NSBundle.mainBundle;
@@ -92,12 +99,24 @@ int main(int argc, const char *argv[]) {
         Record("staged", staged != nil);
         if (!staged) return 0;
         Staged = staged.path;
-        if (Is("cancel-stalled") || Is("exit-stalled"))
+        if (Is("cancel-stalled") || Is("exit-stalled") || Is("exit-before-cleanup"))
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
                 while (![NSFileManager.defaultManager fileExistsAtPath:ran]) usleep(10000);
                 if (Is("exit-stalled")) _exit(0);
+                if (Is("exit-before-cleanup")) {
+                    End();
+                    Record("end-us", (long)(EndMs * 1000));
+                    _exit(0);
+                }
                 End();
             });
+        if (Is("hold-live")) {
+            // Keep this process and its warm-run folder alive until SIGTERM.
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                TSRunOnce(ticket, staged, bundle.executableURL.lastPathComponent, @"2");
+            });
+            for (;;) pause();
+        }
         BOOL finished = TSRunOnce(ticket, staged, bundle.executableURL.lastPathComponent, @"2");
         Record("finished", finished);
         if (strncmp(Case, "cancel-", 7) == 0
@@ -201,7 +220,7 @@ def main():
                 assert 'finished' not in records, records
             else:
                 assert records['finished'] == finished and records['reaped'] == 1, records
-            if case.startswith('cancel-'):
+            if case.startswith('cancel-') or case == 'exit-before-cleanup':
                 assert 0 <= records['end-us'] < 100_000, records
             return wrote
 
@@ -234,6 +253,69 @@ def main():
             check('cancel-stalled', [{'stall': True}], trusted=1, ran_first=True)
             check('exit-stalled', [{'stall': True}], trusted=1, ran_first=True)
             check('exit-suspended', [{}], trusted=1)
+            # #4504: quitting while the background thread is delayed leaves its
+            # warm-run folder behind; a later run sweeps ended leftovers without
+            # slowing quit, touching a live run, or following symlinks.
+            wrote = check('exit-before-cleanup', [{}], trusted=1, ran_first=True)
+            leftover = Path(wrote[2])
+            temp_root = leftover.parent
+            assert leftover.exists(), ('expected delayed background thread to leave folder behind', leftover)
+            outside = work / 'outside-target'
+            outside.mkdir()
+            sentinel = outside / 'keep'
+            sentinel.write_text('keep')
+            top_symlink = temp_root / f'okilum-update-warm-{uuid.uuid4()}'
+            top_symlink.symlink_to(outside)
+            nested_dir = temp_root / f'okilum-update-warm-{uuid.uuid4()}'
+            nested_dir.mkdir()
+            (nested_dir / 'lock').write_text('')
+            (nested_dir / 'escape').symlink_to(outside)
+            unrelated = temp_root / f'okilum-other-{uuid.uuid4()}'
+            unrelated.mkdir()
+            live_proc = None
+            live_dir = None
+            try:
+                # Start a live warm run whose folder must NOT be swept.
+                shutil.rmtree(caches, ignore_errors=True)
+                ran.unlink(missing_ok=True)
+                app = work / 'host' / 'WarmRun.app'
+                shutil.rmtree(app.parent, ignore_errors=True)
+                bundle(app, fixed, '1')
+                bundle(installation / 'a0/b/WarmRun.app', fixed, stall=True)
+                env = {k: v for k, v in os.environ.items() if k != 'DYLD_FRAMEWORK_PATH'}
+                env |= {'OKILUM_STATE_DIR': str(parent_state), 'OKILUM_FIXTURE_PARENT': '1'}
+                live_proc = subprocess.Popen([str(app / 'Contents/MacOS/WarmRun'), 'hold-live'],
+                                             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                deadline = time.monotonic() + 20
+                while not ran.exists():
+                    assert time.monotonic() < deadline and live_proc.poll() is None
+                    time.sleep(0.05)
+                live_dir = Path(ran.read_text().split()[2])
+                assert live_dir.exists(), live_dir
+                # A later trial run sweeps ended leftovers, keeps live & unrelated, never follows symlinks.
+                check('trusted', [{}], trusted=1, finished=True)
+                assert not leftover.exists(), ('ended leftover was not swept', leftover)
+                assert not nested_dir.exists(), ('ended dir with inner symlink was not swept', nested_dir)
+                assert sentinel.read_text() == 'keep', 'symlink target was damaged'
+                assert top_symlink.is_symlink(), 'top-level symlink must not be followed or deleted'
+                assert unrelated.exists(), 'unrelated temp folder must stay'
+                assert live_dir.exists(), ('live warm-run folder was deleted', live_dir)
+                # Once the live run ends, a later run removes its folder too.
+                live_proc.kill()
+                live_proc.wait(timeout=10)
+                live_proc = None
+                check('trusted', [{}], trusted=1, finished=True)
+                assert not live_dir.exists(), ('ended live folder was not swept', live_dir)
+            finally:
+                if live_proc is not None and live_proc.poll() is None:
+                    live_proc.kill()
+                    live_proc.wait(timeout=10)
+                top_symlink.unlink(missing_ok=True)
+                shutil.rmtree(leftover, ignore_errors=True)
+                shutil.rmtree(nested_dir, ignore_errors=True)
+                shutil.rmtree(unrelated, ignore_errors=True)
+                if live_dir is not None:
+                    shutil.rmtree(live_dir, ignore_errors=True)
             # Control: without the guard's kill a stalled update stays behind. A
             # suspended one does not even then: macOS hangs up a stopped process
             # whose group has lost its last tie to a parent.
