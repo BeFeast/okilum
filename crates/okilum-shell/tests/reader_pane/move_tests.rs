@@ -247,6 +247,33 @@ fn issue4440_links_are_rewritten_in_an_edited_note_of_the_other_pane(cx: &mut Te
     assert_eq!(case.file("Ref.md"), Some(format!("two {text}")));
 }
 
+/// #4514: the edited note is moved first, which takes its editor away, and then
+/// the note it links to. The pane without the focus shows both.
+#[gpui::test]
+fn issue4514_two_moves_show_the_saved_links_in_the_other_pane(cx: &mut TestAppContext) {
+    let case = Case::new();
+    let (reader, visual) = case.window(cx, "Ref.md", "A.md");
+    edit_other(&reader, visual, "one ");
+    settle(visual);
+    reader.move_note(visual, "Ref.md", "Other.md");
+    settle(visual);
+    let drawn = reader.other_drawn(visual);
+    assert!(
+        drawn.contains("one See") && !drawn.contains("Moved"),
+        "{drawn}"
+    );
+    reader.move_note(visual, "A.md", "Moved.md");
+    settle(visual);
+    let text = "one See [[Moved]].\n";
+    assert_eq!(case.file("Other.md").as_deref(), Some(text), "control");
+    assert_eq!(reader.other_rel(visual), "Other.md");
+    let drawn = reader.other_drawn(visual);
+    assert!(
+        drawn.contains("one See") && drawn.contains("Moved"),
+        "{drawn}"
+    );
+}
+
 /// The same note in both panes: edited in one, moved from the other.
 #[gpui::test]
 fn issue4440_a_note_open_in_both_panes_moves_in_both(cx: &mut TestAppContext) {

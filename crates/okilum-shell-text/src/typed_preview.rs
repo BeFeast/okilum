@@ -2,7 +2,7 @@
 //! focus (#4514). Such a pane draws a rendered document, and its own was
 //! prepared before the edit; this one is prepared from the editor instead.
 use crate::prepared_links::PreparedDocument;
-use gpui::{px, AppContext as _, AsyncApp, Entity, ListOffset, Task};
+use gpui::{px, App, AppContext as _, AsyncApp, Entity, ListOffset, Task};
 use gpui_component::text::TextViewState;
 use okilum_core::document_links::prepared::LinkIdentity;
 use std::sync::Arc;
@@ -14,7 +14,7 @@ pub type Document = (Entity<TextViewState>, Arc<Vec<LinkIdentity>>);
 pub struct TypedPreview {
     pub document: Option<Document>,
     /// Dropped with this value: a result for an earlier text never arrives.
-    _task: Option<Task<()>>,
+    task: Option<Task<()>>,
 }
 
 impl TypedPreview {
@@ -22,8 +22,19 @@ impl TypedPreview {
     pub fn replaced_by(self, task: Task<()>) -> Self {
         Self {
             document: self.document,
-            _task: Some(task),
+            task: Some(task),
         }
+    }
+
+    /// The pane draws typed text, or is about to.
+    pub fn is_used(&self) -> bool {
+        self.task.is_some()
+    }
+
+    /// The first block shown of the document drawn so far.
+    pub fn top(&self, cx: &App) -> Option<usize> {
+        let (content, _) = self.document.as_ref()?;
+        Some(content.read(cx).list_state().logical_scroll_top().item_ix)
     }
 
     /// What the pane draws: the typed text once it is ready, else its document.
@@ -40,20 +51,25 @@ impl TypedPreview {
     }
 }
 
-/// Renders the typed text off the UI thread. The block is the one at
-/// `top_line` (0-based), the first line the editor showed.
+/// Renders `text`, or the saved note without one, off the UI thread. The block
+/// is the one at `top_line` (0-based), the first line the editor showed.
 pub fn prepare(
     vault: &okilum_core::Vault,
     rel: &str,
-    text: &str,
+    text: Option<&str>,
     top_line: Option<usize>,
-) -> (PreparedDocument, Option<usize>) {
+) -> Option<(PreparedDocument, Option<usize>)> {
+    let saved = match text {
+        Some(_) => None,
+        None => Some(vault.read_note_display(rel).ok()?.text),
+    };
+    let text = text.or(saved.as_deref())?;
     let document: PreparedDocument =
         okilum_core::render::reader_document_from_source(vault, rel, text).into();
     let block = top_line
         .and_then(|line| u32::try_from(line + 1).ok())
         .and_then(|line| okilum_core::deep_link::reader_block(text, &document.source, line));
-    (document, block)
+    Some((document, block))
 }
 
 /// Waits until `content` is parsed, so that the pane changes in one step, and
