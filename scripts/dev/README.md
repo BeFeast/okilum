@@ -82,12 +82,15 @@ What it does:
    exits 75 with `Sprint DEFERRED` and no report. On retry Sprint reuses the
    signed staging bundle after checking the reserved build number, source
    commit, update feed, Sparkle public key, shortcut helper files, and bundle signature. A new
-   source commit discards the staged build and compiles again.
+   source commit discards the staged build and compiles again. So does an
+   installed build number that is not below the staged one, for example after
+   Sparkle installed an update between the two runs (#4297).
    If a Sparkle installer was seen during the run, Sprint gives it up to 120 s
    after Okilum quits to finish and leave a bundle with a valid signature. If
    that check times out, Sprint exits 75. With no installer active during the
-   run, Sprint can repair a bundle with a broken signature. The staged build
-   can replace a higher-numbered beta after Sparkle finishes. If the guard
+   run, Sprint can repair a bundle with a broken signature. If Sparkle finishes
+   an update during the run, the Sprint build can still replace that
+   higher-numbered beta. If the guard
    blocks replacement after Sprint closed Okilum, the current app opens again.
    If replacement or startup
    verification fails, Sprint restores the bundle installed immediately before
