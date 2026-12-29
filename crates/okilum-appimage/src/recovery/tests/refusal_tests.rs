@@ -354,26 +354,24 @@ fn a_forced_quit_during_the_watch_is_logged_without_a_dialog() {
 
 /// A process can end between the signal check and the look into /proc (#4445).
 /// It counts as gone; one that runs while /proc says nothing counts as alive.
+/// Both looks are stand-ins, so the moment is always the same.
 #[test]
 fn a_process_that_ends_between_the_two_looks_is_not_alive() {
     let look = |during: &str| {
+        let dir = tempfile::tempdir().unwrap();
         let script = format!(
-            "{}\nproc_stat_info() {{ {during} return 1; }}\n\
-             sleep 60 >/dev/null 2>&1 &\nchild=$!\n\
-             if child_alive \"$child\" 0; then echo alive; else echo gone; fi\n\
-             kill -KILL \"$child\" 2>/dev/null || :\n",
+            "{}\nkill() {{ test ! -e \"$GONE\"; }}\n\
+             proc_stat_info() {{ {during} return 1; }}\n\
+             if child_alive 4445 0; then echo alive; else echo gone; fi\n",
             crate::posix_recovery_helpers!()
         );
         let output = Command::new("/bin/sh")
             .args(["-c", &script])
-            .stderr(Stdio::null())
+            .env("GONE", dir.path().join("gone"))
             .output()
             .unwrap();
         String::from_utf8(output.stdout).unwrap()
     };
     assert_eq!(look(""), "alive\n", "control: it runs all the time");
-    assert_eq!(
-        look("kill -KILL \"$1\"; wait \"$1\" 2>/dev/null || :;"),
-        "gone\n"
-    );
+    assert_eq!(look(": > \"$GONE\";"), "gone\n");
 }
