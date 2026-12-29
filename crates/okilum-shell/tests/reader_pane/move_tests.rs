@@ -175,6 +175,8 @@ fn issue4440_an_edited_note_of_the_other_pane_is_saved_and_followed(cx: &mut Tes
             );
             assert_eq!(reader.current_rel(visual), "B.md");
             assert!(reader.editing_value(visual).is_none(), "B is only read");
+            let drawn = reader.other_drawn(visual); // #4514
+            assert!(drawn.contains("one "), "{wait}: {drawn}");
             case.assert_followed(&reader, visual, [note, moved], &text);
             visual.update(|window, _| window.remove_window());
         }
@@ -219,8 +221,18 @@ fn issue4440_links_are_rewritten_in_an_edited_note_of_the_other_pane(cx: &mut Te
     let (reader, visual) = case.window(cx, "Ref.md", "A.md");
     edit_other(&reader, visual, "one ");
     settle(visual);
+    let drawn = reader.other_drawn(visual);
+    assert!(
+        drawn.contains("one See") && !drawn.contains("Moved"),
+        "{drawn}"
+    );
     reader.move_note(visual, "A.md", "Moved.md");
     settle(visual);
+    let drawn = reader.other_drawn(visual);
+    assert!(
+        drawn.contains("one See") && drawn.contains("Moved"),
+        "{drawn}"
+    ); // #4514
     let trace = case.trace(&reader, visual, ["Ref.md", "Moved.md"]);
     assert_eq!(case.file("Moved.md").as_deref(), Some(A), "{trace}");
     assert_eq!(reader.current_rel(visual), "Moved.md", "{trace}");

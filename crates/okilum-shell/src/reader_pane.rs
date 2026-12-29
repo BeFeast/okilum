@@ -646,8 +646,9 @@ impl Reader {
 
     /// The active pane is about to lose the focus while it edits a note: it
     /// then draws the typed text, not the document from before the edit (#4514).
-    fn show_typed_text(&mut self, cx: &mut Context<Self>) {
-        use okilum_shell_text::typed_preview::{land, prepare, TypedPreview};
+    pub(super) fn show_typed_text(&mut self, cx: &mut Context<Self>) {
+        use okilum_shell_text::typed_preview::{land, prepare};
+        let earlier = std::mem::take(&mut self.pane.typed);
         let editing = match &self.pane.editing {
             Some(editing) if self.pane.file_preview.is_none() && !self.pane.use_html => editing,
             _ => return,
@@ -659,7 +660,7 @@ impl Reader {
         let line = editing.top_visible_line(cx);
         let (vault, rel) = (self.vault.clone(), self.pane.current_rel.clone());
         let pane = self.pane.id;
-        self.pane.typed = TypedPreview::preparing(cx.spawn(async move |this, cx| {
+        self.pane.typed = earlier.replaced_by(cx.spawn(async move |this, cx| {
             let target = rel.clone();
             let work = async move { prepare(&vault, &target, &text, line) };
             let (document, block) = cx.background_executor().spawn(work).await;

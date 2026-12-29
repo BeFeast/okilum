@@ -18,9 +18,10 @@ pub struct TypedPreview {
 }
 
 impl TypedPreview {
-    pub fn preparing(task: Task<()>) -> Self {
+    /// Keeps the document drawn so far until `task` has published the next one.
+    pub fn replaced_by(self, task: Task<()>) -> Self {
         Self {
-            document: None,
+            document: self.document,
             _task: Some(task),
         }
     }

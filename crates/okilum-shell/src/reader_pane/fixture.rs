@@ -190,14 +190,11 @@ impl PaneReader {
             .update_in(visual, |r, window, cx| r.focus_other_pane(window, cx));
     }
 
-    /// The source the inactive pane draws, and the first block it shows.
-    pub fn other_drawn(&self, visual: &mut VisualTestContext) -> (String, usize) {
+    pub fn other_drawn(&self, visual: &mut VisualTestContext) -> String {
         self.entity.read_with(visual, |r, cx| {
-            let other = &r.split.as_ref().expect("two panes").other;
+            let other = &r.split.as_ref().unwrap().other;
             let (content, _) = other.typed.or(&other.content, &other.link_identities);
-            let state = content.read(cx);
-            let top = state.list_state().logical_scroll_top().item_ix;
-            (state.document_source().unwrap_or_default().to_string(), top)
+            content.read(cx).document_source().unwrap().to_string()
         })
     }
 

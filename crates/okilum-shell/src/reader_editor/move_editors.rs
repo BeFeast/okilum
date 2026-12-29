@@ -337,6 +337,9 @@ impl Reader {
             input.update(cx, |input, cx| input.set_disabled(false, cx));
             editing.sync_input_to_store(window, cx);
             self.resume_live_preview(cx);
+            if !active {
+                self.show_typed_text(cx); // The move may have rewritten its links.
+            }
         } else if !file {
             self.prepare_document(&self.pane.current_rel.clone(), None, None, window, cx);
         }

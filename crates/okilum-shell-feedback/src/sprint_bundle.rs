@@ -29,7 +29,11 @@ pub fn title(source_commit: &str) -> String {
     format!("[Sprint report] {branch} {commit} manual")
 }
 
-pub fn collect(mut report: Report, app_log: Option<&Path>) -> Result<Report> {
+/// Adds the diagnostics to a report with a log; `enabled` is a Sprint build.
+pub fn enrich(enabled: bool, mut report: Report, app_log: Option<&Path>) -> Result<Report> {
+    if !enabled || report.log.is_none() {
+        return Ok(report);
+    }
     let executable = std::env::current_exe()?;
     let resources = executable
         .parent()

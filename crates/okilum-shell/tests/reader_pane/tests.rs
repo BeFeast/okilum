@@ -1067,11 +1067,11 @@ fn issue4514_the_inactive_pane_shows_its_typed_text(cx: &mut gpui::TestAppContex
     settle(visual);
     start_editing(&reader, visual, "typed words ");
     reader.focus_other_pane(visual);
-    let (drawn, _) = reader.other_drawn(visual);
+    let drawn = reader.other_drawn(visual);
     assert!(!drawn.contains("typed"), "still the document: {drawn}");
     visual.run_until_parked();
     assert_eq!(reader.other_rel(visual), "A.md");
-    let (drawn, _) = reader.other_drawn(visual);
+    let drawn = reader.other_drawn(visual);
     assert!(drawn.contains("typed words # A"), "{drawn}");
     assert!(drawn.contains("Body A."), "{drawn}");
 
@@ -1080,7 +1080,7 @@ fn issue4514_the_inactive_pane_shows_its_typed_text(cx: &mut gpui::TestAppContex
     reader.type_text(visual, "later ");
     reader.focus_other_pane(visual);
     settle(visual);
-    let (drawn, _) = reader.other_drawn(visual);
+    let drawn = reader.other_drawn(visual);
     assert!(drawn.contains("later "), "{drawn}");
     let held = reader.other_editing_value(visual).expect("still edited");
     assert!(
