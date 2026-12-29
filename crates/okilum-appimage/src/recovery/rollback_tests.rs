@@ -1634,12 +1634,48 @@ fn arming_replaces_an_older_launcher_or_refuses() {
     assert!(!install.data(".appimage-build-incoming").exists());
     drop(busy);
 
-    let staged = staged();
-    staged.record_transaction().unwrap();
+    let first = staged();
+    first.record_transaction().unwrap();
     assert!(launcher_is_current(&install));
-    let receipt = |name: &str| fs::read_to_string(staged.directory.path().join(name)).unwrap();
+    let receipt = |name: &str| fs::read_to_string(first.directory.path().join(name)).unwrap();
     assert_eq!(receipt("previous-unpacked-build"), "123");
     assert_eq!(receipt("expected-build"), "124");
+    drop(first);
+
+    // The helper waits for this process to end. Until then the lock is its
+    // own: arming must not unlock what the two of them share (#4460).
+    let stage = staged().arm_with(&[], false).unwrap();
+    let second = crate::update_lock(&install.image).map(drop);
+    let helper = armed_helper(&stage);
+    unsafe {
+        libc::kill(helper, libc::SIGKILL);
+        libc::waitpid(helper, std::ptr::null_mut(), 0);
+    }
+    let error = second.expect_err("a second updater ran beside the helper");
+    assert!(format!("{error:#}").contains("Another AppImage updater is active"));
+    assert!(
+        acquire_lock_wait(&install.image, Duration::from_secs(5))
+            .unwrap()
+            .is_some(),
+        "the lock ends with the helper"
+    );
+}
+
+/// The child of this process that applies `stage`.
+fn armed_helper(stage: &Path) -> libc::pid_t {
+    use std::os::unix::ffi::OsStrExt;
+    let parent = format!("PPid:\t{}\n", std::process::id());
+    fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .find(|pid: &libc::pid_t| {
+            let read = |name: &str| fs::read(format!("/proc/{pid}/{name}")).unwrap_or_default();
+            String::from_utf8_lossy(&read("status")).contains(&parent)
+                && read("cmdline")
+                    .split(|byte| *byte == 0)
+                    .any(|arg| arg == stage.as_os_str().as_bytes())
+        })
+        .expect("the helper is waiting")
 }
 
 /// The very first update to a build with #4238 fails: helper and launcher are

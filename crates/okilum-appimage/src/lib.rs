@@ -966,8 +966,13 @@ impl Staged {
     /// Must only be called after editors and window state have been protected.
     /// A bounded external helper waits for normal application shutdown before
     /// replacing the file. No user command/path is interpolated into shell code.
-    #[allow(clippy::zombie_processes)] // Helper deliberately outlives the quitting GUI.
     pub fn arm(self, args: &[std::ffi::OsString]) -> Result<PathBuf> {
+        self.arm_with(args, true)
+    }
+
+    /// `leave_service` is false only in tests, which must not ask systemd.
+    #[allow(clippy::zombie_processes)] // Helper deliberately outlives the quitting GUI.
+    fn arm_with(self, args: &[std::ffi::OsString], leave_service: bool) -> Result<PathBuf> {
         let log = self.record_transaction()?;
         let dir = self.directory.path();
         let mut note = log.try_clone()?;
@@ -982,7 +987,7 @@ impl Staged {
             .args(args)
             .stdout(log.try_clone()?)
             .stderr(log);
-        let (_helper, outcome) = start_helper(command, self.lock.as_raw_fd(), true)?;
+        let (_helper, outcome) = start_helper(command, self.lock.as_raw_fd(), leave_service)?;
         self.lock.hand_off();
         if let Some(outcome) = outcome {
             use std::io::Write;
