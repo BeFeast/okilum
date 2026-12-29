@@ -751,3 +751,15 @@ fn a_request_before_a_sigterm_quit_begins_is_not_answered(cx: &mut TestAppContex
     }
     refused_before_the_quit_begins(session_ended, cx);
 }
+
+/// #4352: once the app is marked as closing for an update, the listener takes
+/// nothing even before the quit observer runs, on every platform.
+#[test]
+fn update_mark_refuses_requests_before_quit_begins() {
+    quit_cancelled();
+    assert!(!quit::takes_nothing());
+    stay_closed();
+    assert!(quit::takes_nothing());
+    quit_cancelled();
+    assert!(!quit::takes_nothing());
+}

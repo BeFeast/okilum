@@ -221,6 +221,10 @@ static BOOL TSCancelledCycle;
 static BOOL TSScheduledCheckSkipped;
 static BOOL TSInstallOnQuitArmed;
 static BOOL TSQuittingForInstall;
+// Set once AppKit's applicationShouldTerminate accepts an update quit
+// (NSTerminateNow or NSTerminateLater); cleared only if a delayed termination
+// is later cancelled (NSTerminateLater -> NO).
+static BOOL TSTerminatingForUpdate;
 // #3805 / #2679: ordinary Quit was chosen while armed, but the feed already
 // offers a newer build. Carry quit intent to the newest verified Ready.
 static BOOL TSQuitWhenReady;
@@ -725,6 +729,11 @@ static TSTerminationDelegate *TSTermination;
     // Sparkle explicitly permits repeated use; each attempt still needs a new
     // user action, signed freshness and the final Rust editor guard.
     self.retryTermination = terminated ? nil : retry;
+    if (!terminated && TSTerminatingForUpdate) {
+        // Delayed termination (NSTerminateLater -> NO) was cancelled: Okilum stays open.
+        TSTerminatingForUpdate = NO;
+        TSSend(16, nil);
+    }
     TSSend(terminated ? 6 : 10, nil);
 }
 - (void)cancel {
@@ -1028,10 +1037,15 @@ static TSTerminationDelegate *TSTermination;
     if (self.verifiedQuit || (!TSDriver.restartReply && !TSDriver.retryTermination && !TSDriver.preparing && !TSCancelledCycle && !TSInstallOnQuitArmed)) {
         // Consume approval once, even if the original delegate refuses Quit.
         // Its own NSTerminateLater/reply contract remains its responsibility.
+        BOOL forUpdate = self.verifiedQuit;
         self.verifiedQuit = NO;
-        if (![self.original respondsToSelector:_cmd]) return NSTerminateNow;
+        if (![self.original respondsToSelector:_cmd]) {
+            if (forUpdate) TSTerminatingForUpdate = YES;
+            return NSTerminateNow;
+        }
         NSApplicationTerminateReply reply = [self.original applicationShouldTerminate:app];
         if (reply == NSTerminateCancel) TSSend(16, nil);
+        else if (forUpdate) TSTerminatingForUpdate = YES;
         return reply;
     }
     [TSDriver verifyQuit:^(BOOL current) {
@@ -1054,6 +1068,7 @@ static BOOL TSRetainsInstallation(void) {
 }
 
 static void TSStart(NSBundle *bundle, TSUserDriver *driver, TSUpdaterDelegate *delegate) {
+    TSTerminatingForUpdate = NO;
     TSTermination = [TSTerminationDelegate new];
     TSTermination.original = NSApp.delegate;
     NSApp.delegate = TSTermination;
@@ -1227,6 +1242,14 @@ void okilum_updater_set_beta(bool enabled) {
 // Tests only: an install that never chose a channel.
 void okilum_updater_forget_beta(void) {
     [NSUserDefaults.standardUserDefaults removeObjectForKey:TSBetaKey];
+}
+
+bool okilum_updater_terminating(void) {
+    return TSTerminatingForUpdate;
+}
+
+void okilum_updater_set_terminating_for_test(bool terminating) {
+    TSTerminatingForUpdate = terminating;
 }
 
 // Called on main only after the Rust save/recovery guards succeed.

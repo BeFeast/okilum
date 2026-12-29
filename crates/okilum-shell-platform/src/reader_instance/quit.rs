@@ -28,7 +28,7 @@ pub fn session_ended() {
     SESSION_ENDED.store(true, Ordering::SeqCst);
 }
 
-pub(super) fn closing_for_update() -> bool {
+pub fn closing_for_update() -> bool {
     STAY_CLOSED.load(Ordering::SeqCst)
 }
 
@@ -65,12 +65,9 @@ fn ends_for_good() -> bool {
 }
 
 /// Whether the listener may take nothing more. The flags are set before the quit
-/// observers run, and one that saves can hold up [`Queue::begin`] for long. On
-/// macOS an installation that fails leaves Okilum open with the mark of the
-/// update, so there that mark counts only once the quit has `begun`.
-pub(super) fn takes_nothing(begun: bool) -> bool {
-    SESSION_ENDED.load(Ordering::SeqCst)
-        || closing_for_update() && (begun || !cfg!(target_os = "macos"))
+/// observers run, and one that saves can hold up [`Queue::begin`] for long.
+pub(super) fn takes_nothing() -> bool {
+    ends_for_good()
 }
 
 /// Whether the end of this quit opens what is left. Only then may a request be

@@ -150,9 +150,8 @@ the quitting process starts Okilum again as its very last act, with
   to end (AppImage, Velopack, Sparkle), nor the first start of an AppImage update
   that has not confirmed yet.
 - From the moment of a SIGTERM, or once an update helper waits for the end, no
-  link is answered "OK", also while Okilum still saves. On macOS the latter, a
-  logout and Quit from the Dock count only when the quit handler of the queue
-  runs. After a SIGTERM or a logout the start of that link opens it if the lock
+  link is answered "OK", also while Okilum still saves. On macOS a logout and
+  Quit from the Dock count only when the quit handler of the queue runs. After a SIGTERM or a logout the start of that link opens it if the lock
   becomes free while it still asks, about a second. In an update restart it hands
   the link to the new version if that is up by then. Otherwise its window says
   that Okilum is closing or restarting. If the updater cancels the quit, links
