@@ -124,10 +124,53 @@ pub const fn host_os() -> gpui::OperatingSystem {
     }
 }
 
+/// Where a caret or a selection is once `range` has become `len` bytes. It never
+/// covers text it did not cover before: the next key would delete that text. An
+/// edit that cuts into a selection ends it, with the caret after the new text.
+fn selection_after(selected: Range<usize>, range: &Range<usize>, len: usize) -> Range<usize> {
+    let shifted = |offset: usize| offset - range.len() + len;
+    let after = range.start + len;
+    if selected.is_empty() {
+        let caret = selected.start;
+        return if caret >= range.end {
+            shifted(caret)..shifted(caret)
+        } else if caret <= range.start || range.len() == len {
+            selected
+        } else {
+            after..after
+        };
+    }
+    if selected.end <= range.start || range.len() == len {
+        selected
+    } else if selected.start >= range.end {
+        shifted(selected.start)..shifted(selected.end)
+    } else if selected.start <= range.start && selected.end >= range.end {
+        selected.start..shifted(selected.end)
+    } else {
+        after..after
+    }
+}
+
 pub trait EditorSourceExt {
     fn source_stamp(&self) -> SourceStamp;
     fn source_snapshot(&self) -> SourceSnapshot;
+    /// Replaces exact source `range` as one undoable edit. The selection and
+    /// the view stay where they are, shifted past the edit (an edit inside a
+    /// selection ends it): this is for edits
+    /// next to the person's typing, such as a task box or a title that arrives
+    /// later (#4526). False, changing nothing, when the editor is not editable
+    /// or `range` is not on character boundaries.
     fn replace_source_range(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool
+    where
+        Self: Sized;
+    /// The same edit with the caret after the replacement, as typing it would.
+    fn paste_source_range(
         &mut self,
         range: Range<usize>,
         replacement: &str,
@@ -195,6 +238,35 @@ impl EditorSourceExt for EditorState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let kept: Vec<_> = self
+            .selections()
+            .into_iter()
+            .map(|(selected, reversed)| {
+                let selected = selection_after(selected, &range, replacement.len());
+                let reversed = reversed && !selected.is_empty();
+                (selected, reversed)
+            })
+            .collect();
+        let offset = self.scroll_offset();
+        let active = kept[0].0.clone();
+        let edits = [(range, replacement.to_owned())];
+        if !self.replace_source_edits(&edits, active, window, cx) {
+            return false;
+        }
+        if kept.len() > 1 || kept[0].1 {
+            self.set_selections(kept, cx);
+        }
+        self.set_scroll_offset(offset, cx);
+        true
+    }
+
+    fn paste_source_range(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let end = range.start + replacement.len();
         self.replace_source_edits(&[(range, replacement.to_owned())], end..end, window, cx)
     }
@@ -210,5 +282,46 @@ impl EditorSourceExt for EditorState {
         let ordered = range.start.min(range.end)..range.start.max(range.end);
         self.set_selected_range_with_direction(ordered, reversed, cx);
         self.set_scroll_offset(offset, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::selection_after;
+
+    #[test]
+    fn a_caret_moves_only_past_an_edit_before_it() {
+        let caret = |at: usize, range, len| {
+            let after = selection_after(at..at, &range, len);
+            assert!(after.is_empty());
+            after.start
+        };
+        // `[ ]` at 6..9 becomes `[x]`: nothing moves.
+        for at in [0, 6, 8, 9, 40] {
+            assert_eq!(caret(at, 6..9, 3), at);
+        }
+        // A URL at 6..9 gets its title. A caret inside it goes after the link.
+        for (at, after) in [(0, 0), (6, 6), (8, 26), (9, 26), (40, 57)] {
+            assert_eq!(caret(at, 6..9, 20), after);
+        }
+        // Text put in at the caret goes before it.
+        assert_eq!(caret(6, 6..6, 4), 10);
+        assert_eq!(caret(8, 6..9, 0), 6);
+    }
+
+    #[test]
+    fn a_selection_never_takes_in_the_new_text() {
+        // A paste finishes at the end, or at the start, of a selected word.
+        assert_eq!(selection_after(0..4, &(4..4), 9), 0..4);
+        assert_eq!(selection_after(4..8, &(4..4), 9), 13..17);
+        // An edit inside the selection stays inside it.
+        assert_eq!(selection_after(0..20, &(6..9), 5), 0..22);
+        assert_eq!(selection_after(6..9, &(6..9), 5), 6..11);
+        // Part of a URL is selected when its title comes: the selection ends.
+        assert_eq!(selection_after(8..17, &(0..17), 44), 44..44);
+        assert_eq!(selection_after(3..8, &(6..9), 5), 11..11);
+        assert_eq!(selection_after(7..12, &(6..9), 5), 11..11);
+        // Of the same length, such as a task box: nothing moves.
+        assert_eq!(selection_after(7..12, &(6..9), 3), 7..12);
     }
 }
