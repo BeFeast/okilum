@@ -1,4 +1,5 @@
 //! Validated, local-only Reader entry points. Validation never creates files.
+use super::reader_instance as inst;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context as _, Result};
@@ -1062,7 +1063,7 @@ pub(crate) fn open_window(opts: super::Opts, cx: &mut App) -> Result<()> {
     if let Some(path) = &draft_path {
         cx.default_global::<OpeningDrafts>().0.push(path.clone());
     }
-    let attempt = first_window::attempt();
+    let (attempt, flight) = (first_window::attempt(), inst::take_in_flight(cx));
     let resolving = resolve(opts, cx);
     cx.spawn(async move |cx| {
         let _attempt = attempt;
@@ -1074,7 +1075,7 @@ pub(crate) fn open_window(opts: super::Opts, cx: &mut App) -> Result<()> {
                     opening.swap_remove(index);
                 }
             }
-            finish_open_from(resolved, source, cx);
+            inst::with_in_flight(flight, cx, |cx| finish_open_from(resolved, source, cx));
         });
     })
     .detach();
@@ -1531,6 +1532,12 @@ fn focus_existing(opts: &super::Opts, cx: &mut App) -> bool {
     {
         return false;
     }
+    if note
+        .as_deref()
+        .is_some_and(|n| n != reader.read(cx).selected_file())
+    {
+        inst::hold_for_note(handle, inst::take_in_flight(cx), cx);
+    }
     super::reader_startup::supersede(cx);
     cx.activate(true);
     true
@@ -1542,10 +1549,10 @@ pub(crate) fn create_window(
     duplicate_options: Option<WindowOptions>,
     cx: &mut App,
 ) -> Result<()> {
-    let attempt = first_window::attempt();
+    let (attempt, flight) = (first_window::attempt(), inst::take_in_flight(cx));
     let task = open_reader_window(opts, shared, duplicate_options, None, cx);
     cx.spawn(async move |cx| {
-        let _attempt = attempt;
+        let (_attempt, _flight) = (attempt, flight);
         if let Err(error) = task.await {
             cx.update(|cx| show_error(error, cx));
         }
@@ -1933,6 +1940,7 @@ impl Global for LinkPrompts {}
 /// The first external link to a vault asks before opening it (#1049,
 /// docs/deep-links.md «Security»). Open remembers the vault for links.
 fn confirm_link_vault(root: PathBuf, opts: super::Opts, cx: &mut App) {
+    let flight = inst::take_in_flight(cx);
     let open = cx
         .default_global::<LinkPrompts>()
         .0
@@ -1940,6 +1948,7 @@ fn confirm_link_vault(root: PathBuf, opts: super::Opts, cx: &mut App) {
         .map(|(handle, _)| *handle)
         .filter(|handle| cx.windows().contains(handle));
     if let Some(handle) = open {
+        inst::hold_for_window(handle, flight, cx);
         if let Some((_, latest)) = cx.global_mut::<LinkPrompts>().0.get_mut(&root) {
             *latest = opts;
         }
@@ -1978,6 +1987,7 @@ fn confirm_link_vault(root: PathBuf, opts: super::Opts, cx: &mut App) {
         match result.await {
             Ok(handle) => {
                 cx.update(|cx| {
+                    inst::hold_for_window(handle.into(), flight, cx);
                     cx.global_mut::<LinkPrompts>()
                         .0
                         .insert(root, (handle.into(), opts));
@@ -1998,7 +2008,9 @@ fn answer_link_vault(root: &Path, open: bool, window: &mut Window, cx: &mut App)
         window.remove_window();
         return;
     };
-    open_from_prompt(root, opts, window, cx);
+    inst::pass_window_flight(window.window_handle(), cx, |cx| {
+        open_from_prompt(root, opts, window, cx)
+    });
 }
 
 /// Open a vault the user just chose in a prompt window: choosing it is the
@@ -2048,6 +2060,7 @@ fn choose_link_vault(
     position: okilum_core::deep_link::Position,
     cx: &mut App,
 ) {
+    let flight = inst::take_in_flight(cx);
     if let Some(old) = cx.default_global::<LinkChooser>().0.take() {
         let _ = old.update(cx, |_, window, _| window.remove_window());
     }
@@ -2087,6 +2100,7 @@ fn choose_link_vault(
         match result.await {
             Ok(handle) => {
                 cx.update(|cx| {
+                    inst::hold_for_window(handle.into(), flight, cx);
                     cx.global_mut::<LinkChooser>().0 = Some(handle.into());
                 });
             }
@@ -2104,7 +2118,9 @@ fn open_link_choice(root: &Path, opts: super::Opts, window: &mut Window, cx: &mu
     cx.default_global::<LinkChooser>().0 = None;
     let mut opts = opts;
     opts.reusable_roots = reusable_roots(cx);
-    open_from_prompt(root, opts, window, cx)
+    inst::pass_window_flight(window.window_handle(), cx, |cx| {
+        open_from_prompt(root, opts, window, cx)
+    })
 }
 
 fn cancel_link_choice(window: &mut Window, cx: &mut App) {

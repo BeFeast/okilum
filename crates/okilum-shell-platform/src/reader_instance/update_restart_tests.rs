@@ -749,3 +749,90 @@ fn two_real_processes_link_during_update_restart_reaches_new_process() {
     let links: Vec<_> = got.iter().map(|r| r.link.as_deref()).collect();
     assert_eq!(links, vec![Some(A), Some(SHELL_CHARS)]);
 }
+
+#[gpui::test]
+fn r2_no_history_is_carried_across_update_restart(cx: &mut TestAppContext) {
+    if !crate::full_disk::in_child(
+        "reader_instance::update_restart_tests::r2_no_history_is_carried_across_update_restart",
+    ) {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let state = fixture.path().to_owned();
+    let owner = start_owner(&state, cx);
+    okilum_shell_kit::reader_history::disable_recording();
+    send_link(&state, A);
+    let armed = Rc::new(RefCell::new(Vec::<OsString>::new()));
+    let armed_copy = armed.clone();
+    cx.update(|cx| {
+        run_update_restart(
+            cx,
+            |_| {
+                Ok(vec![
+                    "--restore-vault-window".into(),
+                    "/v".into(),
+                    "".into(),
+                ])
+            },
+            |args| {
+                *armed_copy.borrow_mut() = args.to_vec();
+                Ok(())
+            },
+        )
+        .unwrap();
+        cx.quit();
+    });
+    cx.quit();
+    owner.queue.restart();
+    assert!(
+        armed.borrow().iter().any(|a| a == "--no-history"),
+        "--no-history must be passed across update restart"
+    );
+}
+
+#[gpui::test]
+fn r2_ordinary_quit_carries_in_flight_request_and_not_after_settle(cx: &mut TestAppContext) {
+    if !crate::full_disk::in_child(
+        "reader_instance::update_restart_tests::r2_ordinary_quit_carries_in_flight_request_and_not_after_settle",
+    ) {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let state = fixture.path().to_owned();
+    quit_cancelled();
+    cx.executor().allow_parking();
+    let Ok(Instance::Primary(lock, requests)) = connect_reserved(state.clone(), intent(), None)
+    else {
+        panic!("primary expected");
+    };
+    let started = Rc::new(RefCell::new(Vec::<Vec<OsString>>::new()));
+    let started_copy = started.clone();
+    let queue = Queue::restarting(lock, requests, false, move |args| {
+        started_copy.borrow_mut().push(args);
+        Ok(())
+    });
+    let held = Rc::new(RefCell::new(None::<InFlight>));
+    let held_copy = held.clone();
+    cx.update(|cx| {
+        queue.clone().serve(cx, move |_request, cx| {
+            *held_copy.borrow_mut() = take_in_flight(cx);
+        });
+    });
+    cx.run_until_parked();
+    send_link(&state, A);
+    cx.run_until_parked();
+    assert!(held.borrow().is_some(), "control: request is in flight");
+    // Ordinary quit while the request is still in flight must carry it in --reopen.
+    cx.update(quit);
+    cx.quit();
+    queue.restart();
+    let launched = started.borrow();
+    assert_eq!(launched.len(), 1);
+    let reopened = extract_reopen(&launched[0]);
+    assert_eq!(
+        reopened.len(),
+        1,
+        "in-flight request must survive ordinary quit"
+    );
+    assert_eq!(reopened[0].link.as_deref(), Some(A));
+}

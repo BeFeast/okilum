@@ -113,8 +113,9 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
     let windows: Vec<_> = windows.into_iter().map(Window::recorded).collect();
     list::restarting(windows.clone(), cx);
     let attempt = okilum_shell_platform::first_window::attempt();
+    let hold = crate::reader_instance::hold_serve(cx);
     cx.spawn(async move |cx| {
-        let _attempt = attempt;
+        let (_attempt, _hold) = (attempt, hold);
         let mut opened = false;
         let state = base.session_directory.clone();
         let documents = cx.background_executor().spawn(async move {

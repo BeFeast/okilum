@@ -606,3 +606,476 @@ fn a_refused_update_relaunch_still_works_with_an_older_running_receiver() {
     stream.write_all(b"OK\n").unwrap();
     assert_eq!(child.wait().unwrap().code(), Some(0));
 }
+
+#[cfg(target_os = "linux")]
+mod update_restart_round2 {
+    use okilum_shell::reader_open_fixture::{self, Opts};
+    use okilum_shell::reader_startup_fixture::{self, UpdateRestart};
+    use okilum_shell_platform::reader_instance::{
+        connect_reopening, connect_reserved, parse_reopen, quit_cancelled, run_update_restart,
+        Instance, LaunchIntent, Queue, Request,
+    };
+    use std::cell::RefCell;
+    use std::ffi::OsString;
+    use std::rc::Rc;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn bare_intent() -> LaunchIntent {
+        LaunchIntent {
+            vault: None,
+            open_path: None,
+            note: None,
+            index_dir: None,
+            query: None,
+            use_html: false,
+            copy_source: false,
+            jump: false,
+            link: None,
+            single_file: false,
+            new_draft: false,
+            update_refused: None,
+        }
+    }
+
+    fn dispatch_request(request: Request, cx: &mut gpui::App) {
+        if let Some(link) = &request.link {
+            reader_open_fixture::open_deep_link(link, cx);
+            return;
+        }
+        let opts = Opts {
+            vault: request.vault,
+            open_path: request.path,
+            note: request.note,
+            index_dir: request.index_dir,
+            session_directory: request.session_directory,
+            query: request.query,
+            copy_source: request.copy_source,
+            jump: request.jump,
+            single_file: request.single_file,
+            ..Default::default()
+        };
+        if opts.vault.is_some() || opts.open_path.is_some() {
+            let _ = reader_open_fixture::open_window(opts, cx);
+        }
+    }
+
+    fn extract_reopen(args: &[OsString]) -> Vec<Request> {
+        let Some(pos) = args.iter().position(|a| a == "--reopen") else {
+            return Vec::new();
+        };
+        parse_reopen(&args[pos + 1]).unwrap()
+    }
+
+    fn drain_timers(cx: &mut gpui::TestAppContext, steps: usize) {
+        for _ in 0..steps {
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn r2_in_flight_file_open_is_carried_until_window_exists_and_not_twice(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        quit_cancelled();
+        cx.executor().allow_parking();
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        let file = fixture.path().join("solo.md");
+        std::fs::write(&file, "# Solo").unwrap();
+        let Instance::Primary(lock, rx) =
+            connect_reserved(state.clone(), bare_intent(), None).unwrap()
+        else {
+            panic!("primary");
+        };
+        let queue = Queue::new(lock, rx);
+        let armed_mid = Rc::new(RefCell::new(Vec::<OsString>::new()));
+        let armed_mid_copy = armed_mid.clone();
+        let windows_mid = Rc::new(RefCell::new(usize::MAX));
+        let windows_mid_copy = windows_mid.clone();
+        cx.update(|cx| {
+            reader_startup_fixture::test_init(cx);
+            reader_startup_fixture::install_open(cx);
+            reader_startup_fixture::set_test_session_directory(state.clone(), cx);
+            queue.clone().serve(cx, move |request, cx| {
+                dispatch_request(request, cx);
+                // Immediately after `open_window` starts its async resolve, no
+                // window exists yet: an update restart here must carry it.
+                *windows_mid_copy.borrow_mut() = reader_startup_fixture::reader_snapshots(cx).len();
+                let _: anyhow::Result<()> = run_update_restart(
+                    cx,
+                    |_| Ok(Vec::new()),
+                    |args| {
+                        *armed_mid_copy.borrow_mut() = args.to_vec();
+                        anyhow::bail!("abort so the open can finish")
+                    },
+                );
+            });
+        });
+        let mut req = bare_intent();
+        req.open_path = Some(file.clone());
+        req.single_file = true;
+        assert!(matches!(
+            connect_reserved(state.clone(), req, None).unwrap(),
+            Instance::Forwarded
+        ));
+        drain_timers(cx, 30);
+        assert_eq!(
+            *windows_mid.borrow(),
+            0,
+            "control: window did not exist yet"
+        );
+        let reopened_while_opening = extract_reopen(&armed_mid.borrow());
+        assert_eq!(
+            reopened_while_opening.len(),
+            1,
+            "in-flight file open was neither captured nor carried in --reopen"
+        );
+        // After the open task finishes, the window exists and must not be carried again.
+        let windows_after = cx.update(|cx| reader_startup_fixture::reader_snapshots(cx).len());
+        assert_eq!(windows_after, 1, "control: window opened");
+        let armed_after = Rc::new(RefCell::new(Vec::<OsString>::new()));
+        let armed_after_copy = armed_after.clone();
+        cx.update(|cx| {
+            run_update_restart(
+                cx,
+                |_| Ok(Vec::new()),
+                |args| {
+                    *armed_after_copy.borrow_mut() = args.to_vec();
+                    Ok(())
+                },
+            )
+            .unwrap();
+            cx.quit();
+        });
+        cx.quit();
+        queue.restart();
+        assert!(
+            extract_reopen(&armed_after.borrow()).is_empty(),
+            "settled file open must not be carried twice"
+        );
+    }
+
+    #[gpui::test]
+    fn r2_link_waiting_in_open_link_prompt_is_carried_and_dropped_on_decline(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        quit_cancelled();
+        cx.executor().allow_parking();
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        let vault = fixture.path().join("UntrustedVault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let vault = vault.canonicalize().unwrap();
+        std::fs::write(vault.join("A.md"), "# A").unwrap();
+        let Instance::Primary(lock, rx) =
+            connect_reserved(state.clone(), bare_intent(), None).unwrap()
+        else {
+            panic!("primary");
+        };
+        let queue = Queue::new(lock, rx);
+        let known = vec![vault.clone()];
+        cx.update(|cx| {
+            reader_startup_fixture::test_init(cx);
+            reader_startup_fixture::install_open(cx);
+            reader_startup_fixture::install_ui_state(&state, cx);
+            reader_startup_fixture::set_test_session_directory(state.clone(), cx);
+            queue.clone().serve(cx, move |request, cx| {
+                if let Some(link) = &request.link {
+                    reader_open_fixture::open_deep_link_among(link, &known, cx);
+                }
+            });
+        });
+        let link = "okilum://v/UntrustedVault/A.md";
+        let mut req = bare_intent();
+        req.link = Some(link.into());
+        assert!(matches!(
+            connect_reserved(state.clone(), req, None).unwrap(),
+            Instance::Forwarded
+        ));
+        drain_timers(cx, 10);
+        let windows = cx.update(|cx| cx.windows().len());
+        let readers = cx.update(|cx| reader_startup_fixture::reader_snapshots(cx).len());
+        assert_eq!(
+            (windows, readers),
+            (1, 0),
+            "control: Open link prompt window must be open (not a Reader)"
+        );
+        let armed = Rc::new(RefCell::new(Vec::<OsString>::new()));
+        let armed_copy = armed.clone();
+        cx.update(|cx| {
+            let _: anyhow::Result<()> = run_update_restart(
+                cx,
+                |_| Ok(Vec::new()),
+                |args| {
+                    *armed_copy.borrow_mut() = args.to_vec();
+                    anyhow::bail!("abort so we can test declining the prompt")
+                },
+            );
+        });
+        let reopened = extract_reopen(&armed.borrow());
+        assert_eq!(
+            reopened.len(),
+            1,
+            "link waiting in Open link prompt must be carried in --reopen"
+        );
+        assert_eq!(reopened[0].link.as_deref(), Some(link));
+
+        cx.update(|cx| {
+            for window in cx.windows() {
+                let _ = window.update(cx, |_, window, _| window.remove_window());
+            }
+        });
+        cx.run_until_parked();
+        let armed_declined = Rc::new(RefCell::new(Vec::<OsString>::new()));
+        let armed_declined_copy = armed_declined.clone();
+        cx.update(|cx| {
+            run_update_restart(
+                cx,
+                |_| Ok(Vec::new()),
+                |args| {
+                    *armed_declined_copy.borrow_mut() = args.to_vec();
+                    Ok(())
+                },
+            )
+            .unwrap();
+            cx.quit();
+        });
+        cx.quit();
+        queue.restart();
+        assert!(
+            extract_reopen(&armed_declined.borrow()).is_empty(),
+            "declined prompt link must not be carried"
+        );
+    }
+
+    #[gpui::test]
+    fn r2_reopened_dashboard_link_with_restore_opens_one_vault_window(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        quit_cancelled();
+        cx.executor().allow_parking();
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        let vault = fixture.path().join("VaultOne");
+        std::fs::create_dir_all(&vault).unwrap();
+        let vault = vault.canonicalize().unwrap();
+        std::fs::write(vault.join("A.md"), "# A").unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            state.join("open-windows.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1, "roots": [&vault], "notes": ["A.md"], "single_file": [false]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let dashboard_req = Request {
+            nonce: String::new(),
+            vault: None,
+            path: None,
+            note: None,
+            index_dir: None,
+            session_directory: Some(state.clone()),
+            query: None,
+            use_html: false,
+            copy_source: false,
+            jump: false,
+            link: Some("okilum://dashboard".into()),
+            single_file: false,
+            new_draft: None,
+            draft_activation_token: None,
+            update_refused: None,
+        };
+        let Instance::Primary(lock, rx) =
+            connect_reopening(state.clone(), bare_intent(), None, vec![dashboard_req]).unwrap()
+        else {
+            panic!("primary");
+        };
+        let queue = Queue::new(lock, rx);
+        cx.update(|cx| {
+            reader_startup_fixture::test_init(cx);
+            reader_startup_fixture::install_open(cx);
+            reader_startup_fixture::install_open_windows(state.clone(), cx);
+            reader_startup_fixture::set_test_session_directory(state.clone(), cx);
+            reader_open_fixture::reader_startup::set_reopen_base(
+                Opts {
+                    session_directory: Some(state.clone()),
+                    cache_base_override: Some(fixture.path().join("cache")),
+                    ..Default::default()
+                },
+                cx,
+            );
+            queue.clone().serve(cx, dispatch_request);
+            UpdateRestart::without_note(vault.clone()).restore(state.clone(), cx);
+        });
+        drain_timers(cx, 60);
+        let vaults = cx.update(|cx| reader_startup_fixture::reader_snapshots(cx).len());
+        cx.quit();
+        queue.restart();
+        assert_eq!(
+            vaults, 1,
+            "reopened okilum://dashboard must not restore the vault twice"
+        );
+    }
+
+    #[gpui::test]
+    fn r2_reopened_control_plane_topic_waits_for_restore(cx: &mut gpui::TestAppContext) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        quit_cancelled();
+        cx.executor().allow_parking();
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        let vault = fixture.path().join("VaultTopic");
+        std::fs::create_dir_all(&vault).unwrap();
+        let vault = vault.canonicalize().unwrap();
+        std::fs::write(vault.join("A.md"), "# A").unwrap();
+        let topic_req = Request {
+            nonce: String::new(),
+            vault: None,
+            path: None,
+            note: None,
+            index_dir: None,
+            session_directory: Some(state.clone()),
+            query: None,
+            use_html: false,
+            copy_source: false,
+            jump: false,
+            link: Some("okilum://control-plane?v=1&topic=alpha".into()),
+            single_file: false,
+            new_draft: None,
+            draft_activation_token: None,
+            update_refused: None,
+        };
+        let Instance::Primary(lock, rx) =
+            connect_reopening(state.clone(), bare_intent(), None, vec![topic_req]).unwrap()
+        else {
+            panic!("primary");
+        };
+        let queue = Queue::new(lock, rx);
+        cx.update(|cx| {
+            reader_startup_fixture::test_init(cx);
+            reader_startup_fixture::install_open(cx);
+            reader_startup_fixture::install_open_windows(state.clone(), cx);
+            reader_startup_fixture::set_test_session_directory(state.clone(), cx);
+            queue.clone().serve(cx, dispatch_request);
+            UpdateRestart::without_note(vault.clone()).restore(state.clone(), cx);
+        });
+        drain_timers(cx, 60);
+        let titles = cx.update(reader_startup_fixture::window_titles);
+        let vaults = cx.update(|cx| reader_startup_fixture::reader_snapshots(cx).len());
+        cx.quit();
+        queue.restart();
+        assert_eq!(vaults, 1, "restored vault window must be open");
+        assert!(
+            !titles
+                .iter()
+                .any(|t| t.contains("Could not open") || t.contains("Error")),
+            "topic link must wait for restore instead of showing an error window: {titles:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn r2_link_into_open_vault_while_note_is_loading_is_carried(cx: &mut gpui::TestAppContext) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        quit_cancelled();
+        cx.executor().allow_parking();
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        let vault = fixture.path().join("OpenVault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let vault = vault.canonicalize().unwrap();
+        std::fs::write(vault.join("A.md"), "# A").unwrap();
+        std::fs::write(vault.join("B.md"), "# B").unwrap();
+        let Instance::Primary(lock, rx) =
+            connect_reserved(state.clone(), bare_intent(), None).unwrap()
+        else {
+            panic!("primary");
+        };
+        let queue = Queue::new(lock, rx);
+        let armed_mid = Rc::new(RefCell::new(Vec::<OsString>::new()));
+        let armed_mid_copy = armed_mid.clone();
+        let known = vec![vault.clone()];
+        cx.update(|cx| {
+            reader_startup_fixture::test_init(cx);
+            reader_startup_fixture::install_open(cx);
+            reader_startup_fixture::install_ui_state(&state, cx);
+            reader_startup_fixture::set_test_session_directory(state.clone(), cx);
+            let _ = reader_open_fixture::open_window(
+                Opts {
+                    vault: Some(vault.clone()),
+                    note: Some("A.md".into()),
+                    session_directory: Some(state.clone()),
+                    cache_base_override: Some(fixture.path().join("cache")),
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+        drain_timers(cx, 30);
+        cx.update(|cx| {
+            queue.clone().serve(cx, move |request, cx| {
+                if let Some(link) = &request.link {
+                    reader_open_fixture::open_deep_link_among(link, &known, cx);
+                }
+                let _: anyhow::Result<()> = run_update_restart(
+                    cx,
+                    |_| Ok(Vec::new()),
+                    |args| {
+                        *armed_mid_copy.borrow_mut() = args.to_vec();
+                        anyhow::bail!("abort so note can finish loading")
+                    },
+                );
+            });
+        });
+        let link = "okilum://v/OpenVault/B.md";
+        let mut req = bare_intent();
+        req.link = Some(link.into());
+        assert!(matches!(
+            connect_reserved(state.clone(), req, None).unwrap(),
+            Instance::Forwarded
+        ));
+        drain_timers(cx, 30);
+        let reopened = extract_reopen(&armed_mid.borrow());
+        assert_eq!(
+            reopened.len(),
+            1,
+            "link into open vault while note is still loading must be carried in --reopen"
+        );
+        assert_eq!(reopened[0].link.as_deref(), Some(link));
+
+        // Once B.md has finished loading, update restart must not carry it again.
+        let snaps = cx.update(|cx| reader_startup_fixture::reader_snapshots(cx));
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(
+            snaps[0].current_rel, "B.md",
+            "control: B.md finished loading"
+        );
+        let armed_after = Rc::new(RefCell::new(Vec::<OsString>::new()));
+        let armed_after_copy = armed_after.clone();
+        cx.update(|cx| {
+            run_update_restart(
+                cx,
+                |_| Ok(Vec::new()),
+                |args| {
+                    *armed_after_copy.borrow_mut() = args.to_vec();
+                    Ok(())
+                },
+            )
+            .unwrap();
+            cx.quit();
+        });
+        cx.quit();
+        queue.restart();
+        assert!(
+            extract_reopen(&armed_after.borrow()).is_empty(),
+            "settled note link must not be carried twice"
+        );
+    }
+}

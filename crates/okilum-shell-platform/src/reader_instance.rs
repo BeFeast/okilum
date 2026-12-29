@@ -12,8 +12,10 @@ pub mod close_wait;
 #[path = "reader_instance/quit.rs"]
 mod quit;
 pub use quit::{
-    begin_update_restart, closing_for_update, parse_reopen, quit, quit_cancelled,
-    run_update_restart, session_ended, stay_closed, update_failed, Queue, UpdateRestartHandoff,
+    begin_update_restart, closing_for_update, hold_for_note, hold_for_window, hold_serve,
+    parse_reopen, pass_window_flight, quit, quit_cancelled, run_update_restart, session_ended,
+    settle_window_note, stay_closed, take_in_flight, take_window_flight, update_failed,
+    with_in_flight, InFlight, Queue, ServeHold, UpdateRestartHandoff,
 };
 
 #[derive(serde::Serialize, serde::Deserialize)]
