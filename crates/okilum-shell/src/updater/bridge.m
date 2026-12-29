@@ -618,8 +618,9 @@ static BOOL TSResumeWarmRun(NSUInteger ticket, pid_t pid) {
 }
 static double TSUptimeMs(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6; }
 // #4504: remove the contents of an already-opened directory without ever
-// following symlinks or leaving that directory descriptor.
-static void TSRemoveDirectoryContents(int dirfd, int depth) {
+// following symlinks, leaving that directory descriptor or entering a volume
+// mounted inside it.
+static void TSRemoveDirectoryContents(int dirfd, dev_t device, int depth) {
     if (depth > 16) return;
     int copy = fcntl(dirfd, F_DUPFD_CLOEXEC, 0);
     if (copy < 0) return;
@@ -628,11 +629,13 @@ static void TSRemoveDirectoryContents(int dirfd, int depth) {
     for (struct dirent *entry = readdir(dir); entry; entry = readdir(dir)) {
         if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
         struct stat st;
-        if (fstatat(dirfd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+        if (fstatat(dirfd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || st.st_dev != device) continue;
         if (S_ISDIR(st.st_mode)) {
             int child = openat(dirfd, entry->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            struct stat opened;
             if (child >= 0) {
-                TSRemoveDirectoryContents(child, depth + 1);
+                if (fstat(child, &opened) == 0 && opened.st_dev == device)
+                    TSRemoveDirectoryContents(child, device, depth + 1);
                 close(child);
                 unlinkat(dirfd, entry->d_name, AT_REMOVEDIR);
             }
@@ -651,6 +654,8 @@ static void TSSweepWarmRuns(void) {
     if (!tempPath || !tempPath[0]) return;
     int tempfd = open(tempPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (tempfd < 0) return;
+    struct stat temp;
+    if (fstat(tempfd, &temp) != 0) { close(tempfd); return; }
     int copy = fcntl(tempfd, F_DUPFD_CLOEXEC, 0);
     DIR *dir = copy >= 0 ? fdopendir(copy) : NULL;
     if (!dir) {
@@ -665,21 +670,22 @@ static void TSSweepWarmRuns(void) {
         if (strncmp(entry->d_name, prefix, sizeof(prefix) - 1) != 0) continue;
         struct stat st;
         if (fstatat(tempfd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
-        if (!S_ISDIR(st.st_mode) || st.st_uid != me) continue;
+        if (!S_ISDIR(st.st_mode) || st.st_uid != me || st.st_dev != temp.st_dev) continue;
         int entryfd = openat(tempfd, entry->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (entryfd < 0) continue;
-        int lockfd = openat(entryfd, "lock", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        struct stat est;
+        if (fstat(entryfd, &est) != 0 || est.st_uid != me || est.st_dev != temp.st_dev) { close(entryfd); continue; }
+        int lockfd = openat(entryfd, "lock", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
         BOOL removable = NO;
         if (lockfd >= 0) {
             struct stat lst;
             removable = fstat(lockfd, &lst) == 0 && S_ISREG(lst.st_mode) && lst.st_uid == me
                 && flock(lockfd, LOCK_EX | LOCK_NB) == 0;
         } else if (errno == ENOENT) {
-            struct stat est;
-            removable = fstat(entryfd, &est) == 0 && est.st_uid == me && now - est.st_mtime >= 60;
+            removable = now - est.st_mtime >= 60;
         }
         if (removable) {
-            TSRemoveDirectoryContents(entryfd, 0);
+            TSRemoveDirectoryContents(entryfd, temp.st_dev, 0);
             unlinkat(tempfd, entry->d_name, AT_REMOVEDIR);
         }
         if (lockfd >= 0) close(lockfd);
@@ -700,8 +706,9 @@ static BOOL TSRunOnce(NSUInteger ticket, NSURL *bundle, NSString *executable, NS
     int lockFd = -1;
     if (requirement && identity && [files createDirectoryAtURL:state withIntermediateDirectories:YES attributes:nil error:nil]) {
         const char *lockPath = [state URLByAppendingPathComponent:@"lock"].fileSystemRepresentation;
-        lockFd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
-        if (lockFd >= 0 && flock(lockFd, LOCK_EX | LOCK_NB) == 0) {
+        // Created and locked in one step: a sweep never finds it unlocked.
+        lockFd = open(lockPath, O_CREAT | O_EXCL | O_EXLOCK | O_NONBLOCK | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (lockFd >= 0) {
             double started = TSUptimeMs();
             pid_t guard = TSStartWarmGuard(ticket, state);
             pid_t pid = guard > 0 && TSWarmRunCurrent(ticket) ? TSSpawnSuspended([bundle.path stringByAppendingPathComponent:
