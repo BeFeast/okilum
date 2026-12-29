@@ -351,3 +351,29 @@ fn a_forced_quit_during_the_watch_is_logged_without_a_dialog() {
     let log = fs::read_to_string(stage.join("apply.log")).unwrap();
     assert!(log.contains("quit limit ended it (status 124)"), "{log}");
 }
+
+/// A process can end between the signal check and the look into /proc (#4445).
+/// It counts as gone; one that runs while /proc says nothing counts as alive.
+#[test]
+fn a_process_that_ends_between_the_two_looks_is_not_alive() {
+    let look = |during: &str| {
+        let script = format!(
+            "{}\nproc_stat_info() {{ {during} return 1; }}\n\
+             sleep 60 >/dev/null 2>&1 &\nchild=$!\n\
+             if child_alive \"$child\" 0; then echo alive; else echo gone; fi\n\
+             kill -KILL \"$child\" 2>/dev/null || :\n",
+            crate::posix_recovery_helpers!()
+        );
+        let output = Command::new("/bin/sh")
+            .args(["-c", &script])
+            .stderr(Stdio::null())
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(look(""), "alive\n", "control: it runs all the time");
+    assert_eq!(
+        look("kill -KILL \"$1\"; wait \"$1\" 2>/dev/null || :;"),
+        "gone\n"
+    );
+}

@@ -55,6 +55,9 @@ child_alive() {
         if test "$2" != 0 && test "$_ca_start" != "$2"; then
             return 1
         fi
+    else
+        # Ended in the meantime, or /proc cannot tell.
+        kill -0 "$1" 2>/dev/null || return 1
     fi
     return 0
 }
