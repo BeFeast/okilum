@@ -1,0 +1,24 @@
+# #4520. State: a table whose longest cell of a column is an external link.
+# Visible: the arrow stays beside the link and does not make its line taller, so
+# rows with a link are as high as rows with plain words.
+appearance: light
+preferences:
+  note_open_mode: read
+region: [366, 182, 250, 260]
+note: |
+  # Link table
+
+  | Kind | Link |
+  | ---- | ---- |
+  | Alpha | [Upstream](https://example.org/a) |
+  | Bravo | [Docs](https://example.org/b) |
+  | Delta | plain |
+  | Echo | words |
+ready_text: Alpha
+steps:
+  - id: rows-of-one-height
+    text: [Alpha, Bravo, Delta, Echo]
+    layout:
+      # Rows with an external link against two rows of plain words.
+      - {a: Alpha, b: Bravo, less_than: {a: Delta, b: Echo, by: 4}, more_than: {a: Delta, b: Echo, by: -4}}
+      - {a: Bravo, b: Delta, less_than: {a: Delta, b: Echo, by: 4}, more_than: {a: Delta, b: Echo, by: -4}}

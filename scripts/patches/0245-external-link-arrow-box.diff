@@ -1,0 +1,307 @@
+diff --git a/crates/base/src/text/inline_flow.rs b/crates/base/src/text/inline_flow.rs
+index dd7dbdc6..826dddf4 100644
+--- a/crates/base/src/text/inline_flow.rs
++++ b/crates/base/src/text/inline_flow.rs
+@@ -492,14 +492,36 @@ impl InlineFlow {
+     }
+ }
+ 
++/// The width of the arrow after an external link, in line heights.
++const EXTERNAL_MARKER_WIDTH: f32 = 0.55;
++
++/// The room a table column keeps for the arrow after an external link. Layout
++/// rounds the arrow to device pixels, and the column widths are cached across
++/// displays, so this is a pixel more than its plain width.
++pub(super) fn external_marker_space(text_style: &TextStyle, rem_size: Pixels) -> Pixels {
++    text_style.line_height_in_pixels(rem_size) * EXTERNAL_MARKER_WIDTH + px(1.)
++}
++
+ fn external_link_marker_renderer(
+     marker_ix: usize,
+     link: LinkMark,
+     handler: Option<Arc<LinkClickHandlerFn>>,
+ ) -> Arc<InlineRenderer> {
+-    Arc::new(move |ctx, _window, cx| {
+-        let line_height = ctx.line_height();
+-        let width = line_height * 0.55;
++    Arc::new(move |ctx, window, cx| {
++        let style = ctx.text_style();
++        let line_height = plain_line_height(style, ctx.rem_size(), window);
++        // The box is a plain line of the text around it. Its own text is empty,
++        // so the default baseline would be the middle of the line, which puts
++        // the arrow low and makes the line taller.
++        let strut = shape_line(
++            " ".into(),
++            ctx.font_size(),
++            &text_runs(" ", style, &[]),
++            window,
++        );
++        // Glyphs taller than a tight line can have their baseline outside it.
++        let baseline = centered_baseline(&strut, line_height).clamp(Pixels::ZERO, line_height);
++        let width = line_height * EXTERNAL_MARKER_WIDTH;
+         let link = link.clone();
+         let handler = handler.clone();
+         let hover = crate::GlobalState::global(cx)
+@@ -535,7 +557,7 @@ fn external_link_marker_renderer(
+                 cx.stop_propagation();
+                 handle_link_click(&handler, link.url.clone(), event.clone(), window, cx);
+             });
+-        Some(super::InlineElement::new(element))
++        Some(super::InlineElement::new(element).with_baseline(baseline))
+     })
+ }
+ 
+@@ -5230,6 +5252,94 @@ mod tests {
+         assert_eq!(reconstructed, source.replace('`', ""));
+     }
+ 
++    #[gpui::test]
++    fn external_link_marker_keeps_the_height_of_its_line(cx: &mut gpui::TestAppContext) {
++        use gpui::{Context, Render};
++
++        fn items(external: bool) -> Vec<InlineFlowItem> {
++            let mut link = LinkMark {
++                url: "https://example.com".into(),
++                ..Default::default()
++            };
++            link.presentation.external = external;
++            let text = InlineFlowItem::Text {
++                state: Arc::new(Mutex::new(InlineState::default())),
++                source_offset: 0,
++                text: "See docs now".into(),
++                links: Arc::from([(4..8, link)]),
++                tags: Arc::from([]),
++                highlights: Arc::from([]),
++                backgrounds: Vec::new(),
++                reveal: None,
++            };
++            super::split_link_markers(vec![text], &None)
++        }
++
++        #[derive(Default)]
++        struct Lines(Rc<Cell<usize>>);
++
++        impl Render for Lines {
++            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++                let checked = self.0.clone();
++                // Objects can only be laid out while the window draws.
++                canvas(
++                    move |_, window, cx| {
++                        for line_height in [1.3, 1.618] {
++                            let mut style = window.text_style();
++                            style.line_height = gpui::relative(line_height);
++                            let mut size = |external| {
++                                let items = items(external);
++                                let items = items.iter().map(MeasureItem::from).collect::<Vec<_>>();
++                                let images = vec![None; items.len()];
++                                super::layout_flow(&items, &images, &style, None, window, cx).size
++                            };
++                            let (plain, marked) = (size(false), size(true));
++                            let height = marked.height - plain.height;
++                            assert!(height.abs() < px(0.01), "{line_height}: {height:?}");
++                            let space = super::external_marker_space(&style, window.rem_size());
++                            let arrow = marked.width - plain.width;
++                            assert!(arrow > px(5.) && arrow <= space, "{arrow:?} {space:?}");
++                            assert!(space - arrow < px(2.), "{arrow:?} {space:?}");
++                            // Control: the middle of the line is not its baseline.
++                            let runs = text_runs(" ", &style, &[]);
++                            let font_size = style.font_size.to_pixels(window.rem_size());
++                            let strut = shape_line(" ".into(), font_size, &runs, window);
++                            let baseline = super::centered_baseline(&strut, plain.height);
++                            assert!((baseline - plain.height / 2.).abs() > px(1.));
++                            checked.set(checked.get() + 1);
++                        }
++                        // The arrow stays when the glyphs are taller than the line:
++                        // an object that is refused is one pixel wide.
++                        let mut style = window.text_style();
++                        style.line_height = gpui::relative(0.4);
++                        let mut width = |external| {
++                            let items = items(external);
++                            let items = items.iter().map(MeasureItem::from).collect::<Vec<_>>();
++                            let images = vec![None; items.len()];
++                            let flow =
++                                super::layout_flow(&items, &images, &style, None, window, cx);
++                            flow.size.width
++                        };
++                        let arrow = width(true) - width(false);
++                        assert!(arrow > px(2.), "{arrow:?}");
++                    },
++                    |_, _, _, _| {},
++                )
++                .size(px(1.))
++            }
++        }
++
++        cx.update(crate::init);
++        let checked = Rc::new(Cell::new(0));
++        let (_, cx) = cx.add_window_view({
++            let checked = checked.clone();
++            move |_, _| Lines(checked)
++        });
++        cx.run_until_parked();
++        cx.update(|window, cx| window.draw(cx).clear(cx));
++        assert!(checked.get() >= 2, "measured in prepaint");
++    }
++
+     #[test]
+     fn external_link_marker_splits_text_into_non_selectable_inline_object() {
+         let state = Arc::new(Mutex::new(InlineState::default()));
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index 3091f2e1..5108b6a7 100644
+--- a/crates/base/src/text/node.rs
++++ b/crates/base/src/text/node.rs
+@@ -4199,6 +4199,36 @@ impl Paragraph {
+         without_covering_ligatures(&self.text(), highlights)
+     }
+ 
++    /// Where the text of each external link ends: an arrow is drawn there.
++    fn external_link_ends(&self, node_cx: &NodeContext, cx: &App) -> Vec<usize> {
++        if node_cx.link_presentation.is_none() {
++            return vec![];
++        }
++        let mut links = vec![];
++        let mut offset = 0;
++        for child in &self.children {
++            for (range, mark) in &child.marks {
++                let link = mark.link.as_ref().and_then(|link| node_cx.link(link, cx));
++                if let Some(link) = link.filter(|link| link.presentation.external) {
++                    links.push((offset + range.start, offset + range.end, link.url));
++                }
++            }
++            offset += child.text.len();
++        }
++        links.sort_by_key(|&(start, end, _)| (start, end));
++        // Pieces of one link, for example around bold text, share one arrow.
++        let mut ends: Vec<(usize, SharedString)> = vec![];
++        for (start, end, url) in links {
++            match ends.last_mut() {
++                Some((last, previous)) if *last >= start && *previous == url => {
++                    *last = (*last).max(end)
++                }
++                _ => ends.push((end, url)),
++            }
++        }
++        ends.into_iter().map(|(end, _)| end).collect()
++    }
++
+     /// `fade_key` names this paragraph's text for the streamed fade-in and
+     /// for range highlights; the owning block supplies it because a heading
+     /// or table cell paragraph carries no span of its own.
+@@ -5007,6 +5037,9 @@ fn measure_table_text_column_widths(
+             }
+             let text = cell.children.text();
+             let highlights = cell.children.inline_highlights(node_cx, cx);
++            let marker_ends = cell.children.external_link_ends(node_cx, cx);
++            let marker_width =
++                super::inline_flow::external_marker_space(text_style, window.rem_size());
+             let mut w = 0.0_f32;
+             let ranges = if minimum {
+                 super::table_wrap::segments(&text)
+@@ -5028,7 +5061,18 @@ fn measure_table_text_column_widths(
+                 if line.is_empty() {
+                     continue;
+                 }
+-                let end = start + line.len();
++                // The arrow is an object of its own, not part of the text. A space
++                // that ends its link is drawn before it.
++                let markers = marker_ends
++                    .iter()
++                    .copied()
++                    .filter(|&at| start < at && at <= range.end)
++                    .collect::<Vec<_>>();
++                let end = markers
++                    .iter()
++                    .copied()
++                    .fold(start + line.len(), usize::max);
++                let line = &text[start..end];
+                 let line_highlights = highlights
+                     .iter()
+                     .filter_map(|(range, highlight)| {
+@@ -5041,7 +5085,7 @@ fn measure_table_text_column_widths(
+                         })
+                     })
+                     .collect::<Vec<_>>();
+-                let mut line_w = gpui::Pixels::ZERO;
++                let mut line_w = marker_width * markers.len() as f32;
+                 let sizes =
+                     text_size_ranges(line.len(), &line_highlights, font_size, window.rem_size());
+                 // As the flow of the cell shapes it.
+@@ -8004,6 +8048,78 @@ mod tests {
+         );
+     }
+ 
++    /// The arrow after an external link is an object, not text. A column
++    /// measured without it is too narrow for its longest link, and the arrow
++    /// goes to a line of its own.
++    #[test]
++    fn table_column_of_an_external_link_fits_its_arrow() {
++        use crate::text::inline::test_fonts::WideMonoTextSystem;
++        use crate::text::text_view::LinkPresentation;
++        use gpui::{Empty, TestApp};
++
++        let link = |url: &str| {
++            TextMark::default().link(LinkMark {
++                url: url.to_string().into(),
++                ..Default::default()
++            })
++        };
++        let table = |text: &'static str, marks: Vec<(Range<usize>, TextMark)>| {
++            let mut paragraph = Paragraph::default();
++            paragraph.push(InlineNode::new(text).marks(marks));
++            Table {
++                children: vec![TableRow {
++                    children: vec![TableCell {
++                        children: paragraph,
++                        width: None,
++                    }],
++                }],
++                column_aligns: vec![],
++                span: None,
++                source: None,
++                table_data_cache: TableDataCache::default(),
++                column_widths_cache: TableColumnWidthsCache::default(),
++                headerless: false,
++            }
++        };
++        let node_cx = NodeContext {
++            link_presentation: Some(Arc::new(|url: &str| LinkPresentation {
++                external: url.starts_with("https:"),
++                ..Default::default()
++            })),
++            ..Default::default()
++        };
++
++        let mut app = TestApp::with_text_system(Arc::new(WideMonoTextSystem));
++        let mut window = app.open_window(|_, _| Empty);
++        window.update(|_, window, cx| {
++            cx.set_global(crate::Theme::default());
++            let arrow = f32::from(crate::text::inline_flow::external_marker_space(
++                &window.text_style(),
++                window.rem_size(),
++            ));
++            let mut width_of = |text, marks| {
++                let (max, min) =
++                    measure_table_column_bounds(&table(text, marks), 1, &node_cx, window, cx);
++                (max[0], min[0])
++            };
++            let close = |(max, min): (f32, f32), (other_max, other_min): (f32, f32), by: f32| {
++                assert!((max - other_max - by).abs() < 0.01, "{max} {other_max} {by}");
++                assert!((min - other_min - by).abs() < 0.01, "{min} {other_min} {by}");
++            };
++            // A space that ends the link is drawn before the arrow.
++            let spaced = width_of("Upstream ", vec![(0..9, link("https://a"))]);
++            let mut width = |marks| width_of("Upstream", marks);
++            let inside = width(vec![(0..8, link("note.md"))]);
++            assert!(spaced.0 > inside.0 + arrow + 1., "{spaced:?} {inside:?}");
++            close(width(vec![(0..8, link("https://a"))]), inside, arrow);
++            // Two pieces of one link share an arrow, two links have two.
++            let pieces = vec![(0..4, link("https://a")), (4..8, link("https://a"))];
++            close(width(pieces), inside, arrow);
++            let two = vec![(0..4, link("https://a")), (4..8, link("https://b"))];
++            close(width(two), inside, arrow * 2.);
++        });
++    }
++
+     /// A column must fit the images in its cells, as a browser's column fits
+     /// its `<img>`: an image adds no text, so its cell is measured again
+     /// outside the cache, where its explicit size counts. Measured at a
