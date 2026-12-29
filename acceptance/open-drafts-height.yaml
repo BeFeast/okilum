@@ -57,6 +57,8 @@ state_files:
   - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026009/Untitled.md
     text: "Juniper draft\n"
 steps:
+  # OCR may read "Juniper" with a small j and miss the grey "Index"
+  # when the list is collapsed.
   - id: enter-vault-editor
     keys: [e]
     mods: [ctrl]
@@ -68,7 +70,7 @@ steps:
     # 10 rows x 28 px > 192 px cap: the last rows are scrolled out of view.
     # Vault Index (the tree header) stays readable: rows clipped, not drawn over it.
     text_order: [Tree, Open / Drafts, Alder, Birch, Fir, Vault Index, Cedar Studio]
-    text_absent: Juniper
+    text_absent: uniper
     layout:
       - a: Open
         b: Cedar
@@ -80,7 +82,7 @@ steps:
     hover: [700, 600]
     wait: .8
     region: [0, 38, 280, 520]
-    text_order: [Tree, Open / Drafts, Juniper, Cedar Studio]
+    text_order: [Tree, Open / Drafts, uniper, Cedar Studio]
     layout:
       - a: Open
         b: Cedar
@@ -93,8 +95,8 @@ steps:
     hover: [700, 600]
     wait: .6
     region: [0, 38, 280, 520]
-    text_order: [Tree, Open / Drafts, Vault Index, Cedar Studio]
-    text_absent: Juniper
+    text_order: [Tree, Open / Drafts, Vault, Cedar Studio]
+    text_absent: uniper
     layout:
       - a: Open
         b: Cedar
@@ -121,7 +123,9 @@ steps:
     hover: [700, 600]
     wait: .6
     region: [0, 38, 360, 640]
-    text_order: [Open / Drafts, Alder, Birch, Vault Index, Cedar Studio]
+    text_order: [Open / Drafts, Alder, Birch, Cedar Studio]
+    # The grey "Vault Index", which OCR does not see here.
+    pixels: {region: [37, 392, 84, 18], expression: 'r<0.85 ? 1 : 0', min: 150, max: 700}
     layout:
       - a: Open
         b: Cedar
