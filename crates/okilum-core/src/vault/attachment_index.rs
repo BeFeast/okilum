@@ -175,7 +175,9 @@ impl Slot {
 /// folder link resolution stays O(1) even in large vaults with many links (#4534).
 pub(crate) struct DirectoryIndex {
     entries: usize,
+    symlinks: usize,
     map: HashMap<Box<str>, Vec<u32>>,
+    directory_symlinks: std::collections::HashSet<Box<str>>,
 }
 
 impl DirectoryIndex {
@@ -191,16 +193,32 @@ impl DirectoryIndex {
             .map(move |&at| &vault.entries[at as usize].path)
     }
 
+    pub(crate) fn is_directory_symlink(&self, key: &str) -> bool {
+        self.directory_symlinks.contains(key)
+    }
+
     fn build(vault: &Vault) -> Self {
         let mut map: HashMap<Box<str>, Vec<u32>> = HashMap::new();
+        let mut non_dir_symlinks: std::collections::HashSet<Box<str>> =
+            std::collections::HashSet::new();
         for (at, entry) in vault.entries.iter().enumerate() {
-            if entry.kind != EntryKind::Directory {
-                continue;
+            if entry.kind == EntryKind::Directory {
+                let at = u32::try_from(at).expect("vault inventory exceeds u32 entries");
+                let key = entry.path.link_key();
+                map.entry(key.into_boxed_str()).or_default().push(at);
+            } else if !vault.symlink_paths.is_empty() {
+                let key = entry.path.link_key();
+                if vault.symlink_paths.contains(&key) {
+                    non_dir_symlinks.insert(key.into_boxed_str());
+                }
             }
-            let at = u32::try_from(at).expect("vault inventory exceeds u32 entries");
-            let key = entry.path.link_key();
-            map.entry(key.into_boxed_str()).or_default().push(at);
         }
+        let directory_symlinks = vault
+            .symlink_paths
+            .iter()
+            .filter(|key| !non_dir_symlinks.contains(key.as_str()))
+            .map(|key| key.as_str().into())
+            .collect();
         for positions in map.values_mut() {
             positions.sort_by(|a, b| {
                 vault.entries[*a as usize]
@@ -213,12 +231,14 @@ impl DirectoryIndex {
         }
         Self {
             entries: vault.entries.len(),
+            symlinks: vault.symlink_paths.len(),
             map,
+            directory_symlinks,
         }
     }
 
     fn describes(&self, vault: &Vault) -> bool {
-        self.entries == vault.entries.len()
+        self.entries == vault.entries.len() && self.symlinks == vault.symlink_paths.len()
     }
 }
 

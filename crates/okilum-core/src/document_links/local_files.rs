@@ -54,9 +54,6 @@ pub(super) fn prepare(
     if !markdown && path.extension().is_none() && !file_uri && !path.is_absolute() {
         return None;
     }
-    if !wiki && !file_uri && raw.ends_with('/') {
-        return None;
-    }
     let root = vault.root.canonicalize().ok()?;
     let direct = if path.is_absolute() {
         path.clone()

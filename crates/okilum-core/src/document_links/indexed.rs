@@ -173,7 +173,7 @@ impl<'a> IndexedResolver<'a> {
         } else {
             decode(raw)
         };
-        if !wiki && raw.ends_with('/') {
+        if !wiki && raw.split('?').next().unwrap_or(&raw).ends_with('/') {
             if let Some(dir) = super::folder(target, wiki, self.vault, from, true) {
                 return dir;
             }

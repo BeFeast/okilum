@@ -506,6 +506,15 @@ fn attachment(target: &str, wiki: bool, vault: &Vault, from: &str) -> Option<Res
     })
 }
 
+#[derive(Debug)]
+enum FolderLookup {
+    Found(String),
+    Outside,
+    Hidden,
+    Missing,
+    Unknown,
+}
+
 fn resolved_folder(path: String) -> ResolvedLink {
     ResolvedLink {
         url: format!("okilum://folder/{}", encode(&path)),
@@ -529,13 +538,55 @@ fn unsupported_folder(target: &str, reason: &'static str) -> ResolvedLink {
     }
 }
 
-fn find_vault_directory(vault: &Vault, key: &str, from: &str) -> Option<String> {
-    vault.find_directory(key, from)
+fn unresolved_folder(target: &str) -> ResolvedLink {
+    ResolvedLink {
+        url: format!("{}{}", render::UNRESOLVED_SCHEME, encode(target)),
+        status: "unresolved",
+        candidates: vec![],
+        heading: None,
+        reason: None,
+    }
+}
+
+fn folder_has_file_extension(trimmed: &str) -> bool {
+    std::path::Path::new(trimmed)
+        .extension()
+        .is_some_and(|e| !e.eq_ignore_ascii_case("md"))
+}
+
+fn probe_folder_disk(
+    vault: &Vault,
+    from: &str,
+    rel_raw: &str,
+    explicit_folder: bool,
+) -> FolderLookup {
+    let candidate = vault.root.join(rel_raw);
+    if crate::open_diagnostics::fs(|| std::fs::symlink_metadata(&candidate)).is_err() {
+        return FolderLookup::Missing;
+    }
+    match crate::open_diagnostics::fs(|| candidate.canonicalize()) {
+        Ok(real) if crate::open_diagnostics::fs(|| real.is_dir()) => {
+            let Ok(root) = crate::open_diagnostics::fs(|| vault.root.canonicalize()) else {
+                return FolderLookup::Unknown;
+            };
+            match real.strip_prefix(&root) {
+                Ok(real_rel) if vault.crosses_nested_boundary(real_rel, from) => {
+                    FolderLookup::Outside
+                }
+                Ok(real_rel) if crate::vault::service_path(real_rel) => FolderLookup::Hidden,
+                Ok(real_rel) => FolderLookup::Found(crate::vault::note_path(real_rel)),
+                Err(_) => FolderLookup::Outside,
+            }
+        }
+        _ if explicit_folder => FolderLookup::Missing,
+        _ => FolderLookup::Missing,
+    }
 }
 
 /// Resolve a Markdown link whose destination is a vault folder (#4534).
-/// Shared by both live resolution and `IndexedResolver` so Read and Live Preview
-/// agree on every vault boundary, NFD match, and refusal message.
+/// One resolver shared by live resolution and `IndexedResolver`; the only
+/// difference is `lookup`, which probes disk in live mode and stays neutral
+/// (`FolderLookup::Unknown`) when the inventory alone cannot prove the answer.
 pub(crate) fn folder(
     target: &str,
     wiki: bool,
@@ -546,32 +597,43 @@ pub(crate) fn folder(
     use crate::vault::LinkKey;
     use std::path::Path;
 
-    if wiki || is_external_url(target) || target.contains('#') {
+    if wiki || is_external_url(target) {
         return None;
     }
-    let decoded = decode(target);
+    let base_raw = target.split(['#', '?']).next().unwrap_or(target);
+    let decoded = decode(base_raw);
     if decoded.is_empty() || decoded.contains(['\0', ':', '\\']) || decoded.starts_with('!') {
         return None;
     }
     let explicit_folder = decoded.ends_with('/');
-    let mapped: Cow<'_, str> = if Path::new(&decoded).is_absolute() {
-        if indexed {
-            let mut mapped = Cow::Borrowed(decoded.as_str());
-            for root in vault.graph_root.iter().chain(std::iter::once(&vault.root)) {
-                if root.as_os_str().is_empty() {
-                    continue;
-                }
-                if let Ok(relative) = Path::new(&decoded).strip_prefix(root) {
-                    if !vault.graph_alias_path(relative) {
-                        let suffix = if explicit_folder { "/" } else { "" };
-                        mapped =
-                            Cow::Owned(format!("/{}{suffix}", crate::vault::note_path(relative)));
-                        break;
-                    }
-                }
-            }
-            mapped
-        } else {
+    if !explicit_folder && target.contains('#') {
+        return None;
+    }
+
+    let mut unmapped_absolute = false;
+    let mapped: Cow<'_, str> = if decoded == "/" {
+        Cow::Borrowed("/")
+    } else if Path::new(&decoded).is_absolute() {
+        let stripped = vault
+            .graph_root
+            .iter()
+            .chain(std::iter::once(&vault.root))
+            .filter(|root| !root.as_os_str().is_empty())
+            .find_map(|root| {
+                let rel = Path::new(&decoded).strip_prefix(root).ok()?;
+                (!vault.graph_alias_path(rel)).then(|| {
+                    let s = crate::vault::note_path(rel);
+                    let suffix = if explicit_folder && !s.is_empty() {
+                        "/"
+                    } else {
+                        ""
+                    };
+                    format!("/{s}{suffix}")
+                })
+            });
+        if let Some(s) = stripped {
+            Cow::Owned(s)
+        } else if !indexed {
             match markdown_path(vault, &decoded) {
                 Some(mapped) => mapped,
                 None => {
@@ -586,32 +648,27 @@ pub(crate) fn folder(
                     return None;
                 }
             }
+        } else {
+            unmapped_absolute = true;
+            Cow::Borrowed(decoded.as_str())
         }
     } else {
         Cow::Borrowed(decoded.as_str())
     };
+
     let path = mapped.as_ref();
     let trimmed = path.trim_end_matches('/');
     if !explicit_folder && trimmed.to_ascii_lowercase().ends_with(".md") {
         return None;
     }
-    // Note `X.md` beside folder `X`: `X/` means the folder, while `X` without
-    // a trailing slash keeps existing behavior.
-    if !explicit_folder && !trimmed.is_empty() {
-        let sibling_note = format!("{trimmed}.md");
-        let has_note = if indexed {
-            vault.resolve_markdown_indexed(&sibling_note, from) != Resolution::Unresolved
-        } else {
-            vault.resolve_markdown(&sibling_note, from) != Resolution::Unresolved
-        };
-        if has_note {
-            return None;
-        }
-    }
+
     let rooted = path.starts_with('/');
     let explicit_relative = path.starts_with("./") || path.starts_with("../");
+    let nested_from = vault.nested_boundary(from).map(|(root, _)| root);
     let mut parts: Vec<&str> = if rooted {
-        Vec::new()
+        nested_from.map_or_else(Vec::new, |nr| {
+            nr.split('/').filter(|s| !s.is_empty()).collect()
+        })
     } else {
         let mut p: Vec<&str> = from.split('/').filter(|s| !s.is_empty()).collect();
         p.pop();
@@ -636,149 +693,128 @@ pub(crate) fn folder(
         }
     }
     if escaped {
-        if explicit_folder {
-            return Some(unsupported_folder(
+        return if explicit_folder
+            || (!indexed
+                && crate::open_diagnostics::fs(|| {
+                    vault
+                        .root
+                        .join(Path::new(from).parent().unwrap_or(Path::new("")))
+                        .join(&decoded)
+                        .is_dir()
+                }))
+        {
+            Some(unsupported_folder(
                 target,
                 "This folder is outside the vault.",
-            ));
-        }
-        if !indexed {
-            let from_dir = Path::new(from).parent().unwrap_or(Path::new(""));
-            let candidate = vault.root.join(from_dir).join(&decoded);
-            if crate::open_diagnostics::fs(|| candidate.is_dir()) {
-                return Some(unsupported_folder(
-                    target,
-                    "This folder is outside the vault.",
-                ));
-            }
-        }
-        return None;
+            ))
+        } else {
+            None
+        };
     }
+
+    // Link to the vault root itself (`../` from first-level folder, `./` in a
+    // root note, `/`, or the absolute vault root path).
     if parts.is_empty() {
-        return explicit_folder.then(|| unsupported_folder(target, "Folder not found."));
+        return Some(resolved_folder(String::new()));
     }
+
     let relative_raw = parts.join("/");
     let relative_key = relative_raw.link_key();
-    if vault.crosses_nested_boundary(Path::new(&relative_raw), from) {
-        if explicit_folder {
-            return Some(unsupported_folder(
-                target,
-                "This folder is outside the vault.",
-            ));
+
+    // `X` without a slash gives way only to a direct sibling note `X.md`.
+    if !explicit_folder {
+        let has_sibling_note = if nested_from.is_some() {
+            !indexed
+                && crate::open_diagnostics::fs(|| {
+                    vault.root.join(format!("{relative_raw}.md")).is_file()
+                })
+        } else {
+            vault.has_direct_note(&relative_key)
+        };
+        if has_sibling_note {
+            return None;
         }
-        if !indexed && crate::open_diagnostics::fs(|| vault.root.join(&relative_raw).is_dir()) {
-            return Some(unsupported_folder(
-                target,
-                "This folder is outside the vault.",
-            ));
-        }
-        return None;
     }
-    if vault.nested_boundary(from).is_some() {
+
+    let lookup = |rel_raw: &str, rel_key: &str| -> FolderLookup {
+        if vault.crosses_nested_boundary(Path::new(rel_raw), from) {
+            return if explicit_folder {
+                FolderLookup::Outside
+            } else if indexed {
+                FolderLookup::Unknown
+            } else if crate::open_diagnostics::fs(|| vault.root.join(rel_raw).is_dir()) {
+                FolderLookup::Outside
+            } else {
+                FolderLookup::Missing
+            };
+        }
+        if nested_from.is_some() {
+            return if indexed {
+                FolderLookup::Unknown
+            } else {
+                probe_folder_disk(vault, from, rel_raw, explicit_folder)
+            };
+        }
+        if crate::vault::service_path(Path::new(rel_raw)) {
+            return if indexed {
+                if explicit_folder {
+                    FolderLookup::Hidden
+                } else {
+                    FolderLookup::Missing
+                }
+            } else {
+                probe_folder_disk(vault, from, rel_raw, explicit_folder)
+            };
+        }
+        if let Some(dir) = vault.find_directory(rel_key, rel_raw, from) {
+            return FolderLookup::Found(dir);
+        }
         if indexed {
-            return explicit_folder.then(|| unsupported_folder(target, "Folder not found."));
-        }
-        let candidate = vault.root.join(&relative_raw);
-        if let Ok(real) = crate::open_diagnostics::fs(|| candidate.canonicalize()) {
-            if crate::open_diagnostics::fs(|| real.is_dir()) {
-                let root = crate::open_diagnostics::fs(|| vault.root.canonicalize()).ok()?;
-                if let Ok(real_rel) = real.strip_prefix(&root) {
-                    if vault.crosses_nested_boundary(real_rel, from) {
-                        return Some(unsupported_folder(
-                            target,
-                            "This folder is outside the vault.",
-                        ));
-                    }
-                    if crate::vault::service_path(real_rel) {
-                        return Some(unsupported_folder(
-                            target,
-                            "This folder is hidden from the tree.",
-                        ));
-                    }
-                    return Some(resolved_folder(crate::vault::note_path(real_rel)));
-                }
-                return Some(unsupported_folder(
-                    target,
-                    "This folder is outside the vault.",
-                ));
+            if vault.is_directory_symlink(rel_key) {
+                return FolderLookup::Unknown;
             }
-        }
-        return explicit_folder.then(|| unsupported_folder(target, "Folder not found."));
-    }
-    if crate::vault::service_path(Path::new(&relative_raw)) {
-        if indexed {
-            return explicit_folder
-                .then(|| unsupported_folder(target, "This folder is hidden from the tree."));
-        }
-        let candidate = vault.root.join(&relative_raw);
-        if let Ok(real) = crate::open_diagnostics::fs(|| candidate.canonicalize()) {
-            if crate::open_diagnostics::fs(|| real.is_dir()) {
-                let root = crate::open_diagnostics::fs(|| vault.root.canonicalize()).ok()?;
-                if real.starts_with(&root) {
-                    return Some(unsupported_folder(
-                        target,
-                        "This folder is hidden from the tree.",
-                    ));
-                }
-                return Some(unsupported_folder(
-                    target,
-                    "This folder is outside the vault.",
-                ));
+            if unmapped_absolute && explicit_folder && !folder_has_file_extension(trimmed) {
+                return FolderLookup::Unknown;
             }
+            return FolderLookup::Missing;
         }
-        return explicit_folder.then(|| unsupported_folder(target, "Folder not found."));
-    }
-    if let Some(dir) = find_vault_directory(vault, &relative_key, from) {
-        return Some(resolved_folder(dir));
-    }
-    if indexed && vault.is_directory_symlink(&relative_key) {
-        return Some(unsupported_folder(
-            target,
-            "This folder is outside the vault.",
-        ));
-    }
-    if !indexed {
-        let candidate = vault.root.join(&relative_raw);
-        if crate::open_diagnostics::fs(|| std::fs::symlink_metadata(&candidate)).is_ok() {
-            match crate::open_diagnostics::fs(|| candidate.canonicalize()) {
-                Ok(real) if crate::open_diagnostics::fs(|| real.is_dir()) => {
-                    let root = crate::open_diagnostics::fs(|| vault.root.canonicalize()).ok()?;
-                    if let Ok(real_rel) = real.strip_prefix(&root) {
-                        if vault.crosses_nested_boundary(real_rel, from) {
-                            return Some(unsupported_folder(
-                                target,
-                                "This folder is outside the vault.",
-                            ));
-                        }
-                        if crate::vault::service_path(real_rel) {
-                            return Some(unsupported_folder(
-                                target,
-                                "This folder is hidden from the tree.",
-                            ));
-                        }
-                        return Some(resolved_folder(crate::vault::note_path(real_rel)));
-                    }
-                    return Some(unsupported_folder(
-                        target,
-                        "This folder is outside the vault.",
-                    ));
-                }
-                _ => {
-                    return explicit_folder
-                        .then(|| unsupported_folder(target, "Folder not found."));
-                }
-            }
-        }
-    }
-    if !rooted && !explicit_relative && !vault.indexed_occupied(&relative_key) {
+        probe_folder_disk(vault, from, rel_raw, explicit_folder)
+    };
+
+    let mut outcome = lookup(&relative_raw, &relative_key);
+    if matches!(outcome, FolderLookup::Missing)
+        && !rooted
+        && !explicit_relative
+        && nested_from.is_none()
+        && !vault.indexed_occupied(&relative_key)
+    {
         let root_key = trimmed.link_key();
         if root_key != relative_key {
-            if let Some(dir) = find_vault_directory(vault, &root_key, from) {
-                return Some(resolved_folder(dir));
+            if let Some(dir) = vault.find_directory(&root_key, trimmed, from) {
+                outcome = FolderLookup::Found(dir);
             }
         }
     }
-    explicit_folder.then(|| unsupported_folder(target, "Folder not found."))
+
+    match outcome {
+        FolderLookup::Found(dir) => Some(resolved_folder(dir)),
+        FolderLookup::Outside => Some(unsupported_folder(
+            target,
+            "This folder is outside the vault.",
+        )),
+        FolderLookup::Hidden => Some(unsupported_folder(
+            target,
+            "This folder is hidden from the tree.",
+        )),
+        FolderLookup::Unknown => Some(unresolved_folder(target)),
+        FolderLookup::Missing => {
+            if explicit_folder && !folder_has_file_extension(trimmed) {
+                Some(unsupported_folder(target, "Folder not found."))
+            } else {
+                None
+            }
+        }
+    }
 }
 
 pub fn resolve(target: &str, wiki: bool, vault: &Vault, from: &str) -> ResolvedLink {
@@ -792,7 +828,7 @@ pub fn resolve(target: &str, wiki: bool, vault: &Vault, from: &str) -> ResolvedL
         1,
     );
     if !wiki {
-        let path = decode(target.split('#').next().unwrap_or(target));
+        let path = decode(target.split(['#', '?']).next().unwrap_or(target));
         if path.ends_with('/') {
             if let Some(dir) = folder(target, wiki, vault, from, false) {
                 return dir;

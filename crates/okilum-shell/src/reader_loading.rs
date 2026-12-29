@@ -4227,8 +4227,23 @@ impl Reader {
                 }
                 if updated {
                     this.tree.refresh_from_vault(&root, &this.vault, None);
-                    if let Some(index) = reveal.as_deref().and_then(|path| this.tree.reveal(path)) {
-                        this.scroll_tree_to(index);
+                    if let Some(path) = reveal.as_deref() {
+                        if this.tree.reveal(path).is_some() {
+                            if this
+                                .tree
+                                .cursor_index()
+                                .map(|ix| &this.tree.rows[ix])
+                                .is_some_and(|row| {
+                                    row.kind == okilum_core::vault::EntryKind::Directory
+                                        && !row.expanded
+                                })
+                            {
+                                this.expand_tree_folder(path, true, cx);
+                            }
+                            if let Some(index) = this.tree.cursor_index() {
+                                this.scroll_tree_to(index);
+                            }
+                        }
                     }
                 }
                 cx.notify();

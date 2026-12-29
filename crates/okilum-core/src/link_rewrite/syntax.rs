@@ -19,6 +19,9 @@ pub struct Target {
 pub fn targets_in_vault(source: &str, vault: &crate::Vault, from: &str) -> Vec<Target> {
     let mut out = targets(source);
     for (link, range) in document_links::fallback_links(source, vault, from) {
+        if document_links::resolve(&link.target, false, vault, from).status == "folder" {
+            continue;
+        }
         out.push(Target {
             range,
             decoded: link.target.clone(),

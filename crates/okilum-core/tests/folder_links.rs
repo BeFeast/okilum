@@ -18,25 +18,42 @@ fn make_vault() -> (tempfile::TempDir, tempfile::TempDir) {
         .prefix("okilum-folder-outside-")
         .tempdir()
         .unwrap();
-    fs::create_dir_all(root.path().join("docs/Anthropic(ANT)")).unwrap();
-    fs::create_dir_all(root.path().join("docs/Sub Folder")).unwrap();
-    fs::create_dir_all(root.path().join("docs/v1.0")).unwrap();
-    fs::create_dir_all(root.path().join("docs/Topic")).unwrap();
-    fs::create_dir_all(root.path().join("other/TargetFolder")).unwrap();
-    fs::create_dir_all(root.path().join("docs/.git")).unwrap();
-    fs::create_dir_all(root.path().join("docs/node_modules")).unwrap();
-    fs::create_dir_all(root.path().join("nested/.obsidian")).unwrap();
-    fs::create_dir_all(root.path().join("nested/sub")).unwrap();
+    for dir in [
+        "docs/Anthropic(ANT)",
+        "docs/Sub Folder",
+        "docs/v1.0",
+        "docs/Topic",
+        "docs/Projects",
+        "docs/Archive",
+        "docs/Plain",
+        "docs/Case",
+        "other/TargetFolder",
+        "other/x",
+        "docs/.git",
+        "docs/node_modules",
+        "nested/.obsidian",
+        "nested/sub",
+    ] {
+        fs::create_dir_all(root.path().join(dir)).unwrap();
+    }
+    #[cfg(target_os = "linux")]
+    fs::create_dir_all(root.path().join("docs/case")).unwrap();
+
     fs::create_dir_all(outside.path().join("escape-target")).unwrap();
 
-    fs::write(root.path().join("docs/source.md"), "# Source\n").unwrap();
-    fs::write(
-        root.path().join("docs/Anthropic(ANT)/inside.md"),
-        "# Inside\n",
-    )
-    .unwrap();
-    fs::write(root.path().join("docs/Topic.md"), "# Topic Note\n").unwrap();
-    fs::write(root.path().join("docs/Makefile"), "all:\n").unwrap();
+    for (path, body) in [
+        ("root.md", "# Root\n"),
+        ("docs/source.md", "# Source\n"),
+        ("docs/Anthropic(ANT)/inside.md", "# Inside\n"),
+        ("docs/Topic.md", "# Topic Note\n"),
+        ("docs/Projects/Projects.md", "# Folder Note\n"),
+        ("other/x/Archive.md", "# Unrelated Archive Note\n"),
+        ("docs/Makefile", "all:\n"),
+        ("docs/pic.png", "png"),
+        ("nested/a.md", "# Nested\n"),
+    ] {
+        fs::write(root.path().join(path), body).unwrap();
+    }
 
     #[cfg(unix)]
     {
@@ -46,63 +63,400 @@ fn make_vault() -> (tempfile::TempDir, tempfile::TempDir) {
             root.path().join("docs/escape-link"),
         )
         .unwrap();
+        symlink(
+            root.path().join("other/TargetFolder"),
+            root.path().join("docs/alias"),
+        )
+        .unwrap();
     }
 
     (root, outside)
 }
 
 #[test]
-fn folder_links_resolve_with_and_without_slash_encoding_parens_and_relative_paths() {
-    let (root, _outside) = make_vault();
+fn folder_links_table_live_and_indexed() {
+    let (root, outside) = make_vault();
     let vault = Vault::scan(root.path()).unwrap();
     let indexed = IndexedResolver::new(&vault);
     let from = "docs/source.md";
 
-    for (target, expected_path) in [
-        ("Anthropic(ANT)/", "docs/Anthropic(ANT)"),
-        ("Anthropic(ANT)", "docs/Anthropic(ANT)"),
-        ("./Anthropic(ANT)/", "docs/Anthropic(ANT)"),
-        ("Anthropic%28ANT%29/", "docs/Anthropic(ANT)"),
-        ("Sub%20Folder/", "docs/Sub Folder"),
-        ("Sub%20Folder", "docs/Sub Folder"),
-        ("Sub Folder/", "docs/Sub Folder"),
-        ("../other/TargetFolder/", "other/TargetFolder"),
-        ("../other/TargetFolder", "other/TargetFolder"),
-        ("/other/TargetFolder/", "other/TargetFolder"),
-        ("v1.0/", "docs/v1.0"),
-        ("v1.0", "docs/v1.0"),
-    ] {
-        let resolved = links::resolve(target, false, &vault, from);
-        assert_eq!(resolved.status, "folder", "resolve({target:?})");
-        assert_eq!(resolved.candidates, [expected_path], "resolve({target:?})");
-        assert_eq!(
-            resolved.url,
-            format!("okilum://folder/{}", links::encode(expected_path)),
-            "resolve({target:?})"
-        );
+    let abs_root = root.path().canonicalize().unwrap();
+    let abs_root_slash = format!("{}/", abs_root.to_string_lossy());
+    let abs_root_bare = abs_root.to_string_lossy().into_owned();
+    let abs_outside = format!(
+        "{}/",
+        outside.path().join("escape-target").to_string_lossy()
+    );
 
-        let idx = indexed.resolve(target, false, from);
-        assert_eq!(idx.status, "folder", "indexed.resolve({target:?})");
-        assert_eq!(
-            idx.candidates,
-            [expected_path],
-            "indexed.resolve({target:?})"
-        );
-        assert_eq!(idx.url, resolved.url, "indexed.resolve({target:?})");
+    // Table of (from, target, live_status, live_cand_or_reason, indexed_status, indexed_cand_or_reason)
+    type Case<'a> = (
+        &'a str,
+        &'a str,
+        &'a str,
+        Option<&'a str>,
+        &'a str,
+        Option<&'a str>,
+    );
+    let cases: Vec<Case<'_>> = vec![
+        // Standard folder links (with/without slash, encoding, parens, relative, dot-name)
+        (
+            from,
+            "Anthropic(ANT)/",
+            "folder",
+            Some("docs/Anthropic(ANT)"),
+            "folder",
+            Some("docs/Anthropic(ANT)"),
+        ),
+        (
+            from,
+            "Anthropic(ANT)",
+            "folder",
+            Some("docs/Anthropic(ANT)"),
+            "folder",
+            Some("docs/Anthropic(ANT)"),
+        ),
+        (
+            from,
+            "./Anthropic(ANT)/",
+            "folder",
+            Some("docs/Anthropic(ANT)"),
+            "folder",
+            Some("docs/Anthropic(ANT)"),
+        ),
+        (
+            from,
+            "Anthropic%28ANT%29/",
+            "folder",
+            Some("docs/Anthropic(ANT)"),
+            "folder",
+            Some("docs/Anthropic(ANT)"),
+        ),
+        (
+            from,
+            "Sub%20Folder/",
+            "folder",
+            Some("docs/Sub Folder"),
+            "folder",
+            Some("docs/Sub Folder"),
+        ),
+        (
+            from,
+            "Sub%20Folder",
+            "folder",
+            Some("docs/Sub Folder"),
+            "folder",
+            Some("docs/Sub Folder"),
+        ),
+        (
+            from,
+            "Sub Folder/",
+            "folder",
+            Some("docs/Sub Folder"),
+            "folder",
+            Some("docs/Sub Folder"),
+        ),
+        (
+            from,
+            "../other/TargetFolder/",
+            "folder",
+            Some("other/TargetFolder"),
+            "folder",
+            Some("other/TargetFolder"),
+        ),
+        (
+            from,
+            "../other/TargetFolder",
+            "folder",
+            Some("other/TargetFolder"),
+            "folder",
+            Some("other/TargetFolder"),
+        ),
+        (
+            from,
+            "/other/TargetFolder/",
+            "folder",
+            Some("other/TargetFolder"),
+            "folder",
+            Some("other/TargetFolder"),
+        ),
+        (
+            from,
+            "v1.0/",
+            "folder",
+            Some("docs/v1.0"),
+            "folder",
+            Some("docs/v1.0"),
+        ),
+        (
+            from,
+            "v1.0",
+            "folder",
+            Some("docs/v1.0"),
+            "folder",
+            Some("docs/v1.0"),
+        ),
+        // Point 1: non-sibling notes of the same name must not block folder links without slash
+        (
+            from,
+            "Projects",
+            "folder",
+            Some("docs/Projects"),
+            "folder",
+            Some("docs/Projects"),
+        ),
+        (
+            from,
+            "Archive",
+            "folder",
+            Some("docs/Archive"),
+            "folder",
+            Some("docs/Archive"),
+        ),
+        // Point 1 / 4: direct sibling note X.md beside folder X
+        (
+            from,
+            "Topic/",
+            "folder",
+            Some("docs/Topic"),
+            "folder",
+            Some("docs/Topic"),
+        ),
+        (from, "Topic", "unsupported", None, "unsupported", None),
+        // Point 2: vault root links vs escaping above root
+        (from, "../", "folder", Some(""), "folder", Some("")),
+        ("root.md", "./", "folder", Some(""), "folder", Some("")),
+        (from, "/", "folder", Some(""), "folder", Some("")),
+        (
+            from,
+            &abs_root_slash,
+            "folder",
+            Some(""),
+            "folder",
+            Some(""),
+        ),
+        (from, &abs_root_bare, "folder", Some(""), "folder", Some("")),
+        (
+            from,
+            "../../",
+            "unsupported",
+            Some("This folder is outside the vault."),
+            "unsupported",
+            Some("This folder is outside the vault."),
+        ),
+        (
+            "root.md",
+            "../",
+            "unsupported",
+            Some("This folder is outside the vault."),
+            "unsupported",
+            Some("This folder is outside the vault."),
+        ),
+        (
+            from,
+            "../../outside/",
+            "unsupported",
+            Some("This folder is outside the vault."),
+            "unsupported",
+            Some("This folder is outside the vault."),
+        ),
+        // Point 3 & 4: nested vaults & outside absolute path (indexed stays neutral where inventory cannot know)
+        (
+            "nested/a.md",
+            "sub/",
+            "folder",
+            Some("nested/sub"),
+            "unresolved",
+            None,
+        ),
+        (
+            "nested/a.md",
+            "/sub/",
+            "folder",
+            Some("nested/sub"),
+            "unresolved",
+            None,
+        ),
+        (
+            from,
+            &abs_outside,
+            "unsupported",
+            Some("This folder is outside the vault."),
+            "unresolved",
+            None,
+        ),
+        (
+            from,
+            "../nested/sub/",
+            "unsupported",
+            Some("This folder is outside the vault."),
+            "unsupported",
+            Some("This folder is outside the vault."),
+        ),
+        (
+            from,
+            "../nested/sub",
+            "unsupported",
+            Some("This folder is outside the vault."),
+            "unresolved",
+            None,
+        ),
+        // Point 5: missing file with extension + slash and existing attachment + slash keep main behavior
+        (from, "gone.d/", "unresolved", None, "unresolved", None),
+        (
+            from,
+            "pic.png/",
+            "unresolved",
+            None,
+            "attachment",
+            Some("docs/pic.png"),
+        ),
+        // Point 10: fragment and query after folder slash are ignored
+        (
+            from,
+            "Plain/#part",
+            "folder",
+            Some("docs/Plain"),
+            "folder",
+            Some("docs/Plain"),
+        ),
+        (
+            from,
+            "Plain/?a=b",
+            "folder",
+            Some("docs/Plain"),
+            "folder",
+            Some("docs/Plain"),
+        ),
+        // Missing, hidden/service, extensionless, backslash
+        (
+            from,
+            "NoSuchFolder/",
+            "unsupported",
+            Some("Folder not found."),
+            "unsupported",
+            Some("Folder not found."),
+        ),
+        (
+            from,
+            ".git/",
+            "unsupported",
+            Some("This folder is hidden from the tree."),
+            "unsupported",
+            Some("This folder is hidden from the tree."),
+        ),
+        (
+            from,
+            "node_modules/",
+            "unsupported",
+            Some("This folder is hidden from the tree."),
+            "unsupported",
+            Some("This folder is hidden from the tree."),
+        ),
+        (
+            from,
+            "Anthropic(ANT)\\",
+            "unsupported",
+            Some("This URI or filesystem link is not supported."),
+            "unsupported",
+            Some("This URI or filesystem link is not supported."),
+        ),
+    ];
 
-        let mut prep = LinkPreparation::new(&vault, from, |_| -> Result<TargetSnapshot, String> {
-            panic!("folder link should not load a note snapshot")
-        })
-        .with_local_files();
-        let (prep_resolved, state) = prep.link(target, false);
-        assert_eq!(prep_resolved.status, "folder", "prep({target:?})");
-        assert_eq!(state.status, LinkStatus::Resolved, "prep({target:?})");
-        assert_eq!(
-            state.action_url.as_deref(),
-            Some(resolved.url.as_str()),
-            "prep({target:?})"
-        );
+    for (src, target, live_st, live_detail, idx_st, idx_detail) in cases {
+        let live = links::resolve(target, false, &vault, src);
+        assert_eq!(live.status, live_st, "live({src}, {target:?}): {live:?}");
+        if let Some(detail) = live_detail {
+            if live_st == "folder" || live_st == "attachment" {
+                assert_eq!(live.candidates, [detail], "live({src}, {target:?})");
+            } else {
+                assert_eq!(live.reason, Some(detail), "live({src}, {target:?})");
+            }
+        }
+        let idx = indexed.resolve(target, false, src);
+        assert_eq!(idx.status, idx_st, "indexed({src}, {target:?}): {idx:?}");
+        if let Some(detail) = idx_detail {
+            if idx_st == "folder" || idx_st == "attachment" {
+                assert_eq!(idx.candidates, [detail], "indexed({src}, {target:?})");
+            } else {
+                assert_eq!(idx.reason, Some(detail), "indexed({src}, {target:?})");
+            }
+        }
     }
+
+    // Case-sensitive sibling folders (`Case` beside `case`): exact spelling wins in both resolvers.
+    #[cfg(target_os = "linux")]
+    {
+        for (target, expected) in [("Case/", "docs/Case"), ("case/", "docs/case")] {
+            let live = links::resolve(target, false, &vault, from);
+            let idx = indexed.resolve(target, false, from);
+            assert_eq!(live.status, "folder", "live {target}");
+            assert_eq!(live.candidates, [expected], "live {target}");
+            assert_eq!(idx, live, "indexed {target}");
+        }
+    }
+
+    // Symlinks: inside symlink resolves to target folder live; outside symlink refuses live;
+    // indexed stays neutral (unresolved) so it never emits a false sentence.
+    #[cfg(unix)]
+    {
+        let alias_live = links::resolve("alias/", false, &vault, from);
+        assert_eq!(alias_live.status, "folder");
+        assert_eq!(alias_live.candidates, ["other/TargetFolder"]);
+        assert_eq!(indexed.resolve("alias/", false, from).status, "unresolved");
+
+        for target in ["escape-link/", "escape-link"] {
+            let sym_live = links::resolve(target, false, &vault, from);
+            assert_eq!(sym_live.status, "unsupported", "{target}");
+            assert_eq!(
+                sym_live.reason,
+                Some("This folder is outside the vault."),
+                "{target}"
+            );
+            assert_eq!(
+                indexed.resolve(target, false, from).status,
+                "unresolved",
+                "indexed {target}"
+            );
+        }
+    }
+
+    // `gone.d/` remains MissingFile in LinkPreparation::with_local_files (same as base).
+    let mut prep = LinkPreparation::new(&vault, from, |_| -> Result<TargetSnapshot, String> {
+        panic!("should not load a note snapshot")
+    })
+    .with_local_files();
+    assert_eq!(
+        prep.link("gone.d/", false).1.status,
+        LinkStatus::MissingFile
+    );
+    assert_eq!(
+        prep.link("Anthropic(ANT)/", false).1.status,
+        LinkStatus::Resolved
+    );
+    assert!(!root.path().join("docs/NoSuchFolder").exists());
+
+    // Extensionless file and missing extensionless target keep a true refusal message.
+    for target in ["Makefile", "NoSuchThing"] {
+        let res = links::resolve(target, false, &vault, from);
+        assert_eq!(res.status, "unsupported", "{target}");
+        let reason = res.reason.expect("refusal message");
+        assert!(!reason
+            .to_lowercase()
+            .contains("folders and files without an extension"));
+        assert!(reason.to_lowercase().contains("existing folders"));
+        assert!(reason.to_lowercase().contains("files without an extension"));
+        assert_eq!(indexed.resolve(target, false, from), res);
+    }
+
+    // Wikilink and Markdown `.md` still open `Topic.md`.
+    assert_eq!(
+        links::resolve("Topic", true, &vault, from).candidates,
+        ["docs/Topic.md"]
+    );
+    assert_eq!(
+        links::resolve("Topic.md", false, &vault, from).candidates,
+        ["docs/Topic.md"]
+    );
 
     // Angle brackets and unencoded space fallback parse into resolvable links.
     let source = "[A](<Anthropic(ANT)/>) [B](<Sub Folder/>) [C](Sub Folder/)";
@@ -138,151 +492,31 @@ fn folder_links_match_nfd_folder_names_on_disk() {
             resolved.candidates[0].nfc().collect::<String>(),
             format!("sources/{nfc_name}")
         );
-
-        let idx = indexed.resolve(&target, false, "start.md");
-        assert_eq!(idx.status, "folder", "indexed {target}");
-        assert_eq!(idx.candidates, resolved.candidates, "indexed {target}");
+        assert_eq!(indexed.resolve(&target, false, "start.md"), resolved);
     }
 }
 
 #[test]
-fn note_beside_folder_keeps_existing_behavior_without_slash() {
+fn rename_preview_does_not_skip_space_folder_links() {
     let (root, _outside) = make_vault();
-    let vault = Vault::scan(root.path()).unwrap();
-    let indexed = IndexedResolver::new(&vault);
-    let from = "docs/source.md";
-
-    // With trailing slash -> folder.
-    let slash = links::resolve("Topic/", false, &vault, from);
-    assert_eq!(slash.status, "folder");
-    assert_eq!(slash.candidates, ["docs/Topic"]);
-    assert_eq!(indexed.resolve("Topic/", false, from).status, "folder");
-
-    // Without trailing slash in Markdown -> keeps existing refusal (does not open folder).
-    let bare = links::resolve("Topic", false, &vault, from);
-    assert_eq!(bare.status, "unsupported");
-    assert_eq!(indexed.resolve("Topic", false, from).status, "unsupported");
-
-    // Wikilink without slash -> still opens Topic.md.
-    let wiki = links::resolve("Topic", true, &vault, from);
-    assert_eq!(wiki.status, "resolved");
-    assert_eq!(wiki.candidates, ["docs/Topic.md"]);
-
-    // Markdown .md link -> still opens Topic.md.
-    let md = links::resolve("Topic.md", false, &vault, from);
-    assert_eq!(md.status, "resolved");
-    assert_eq!(md.candidates, ["docs/Topic.md"]);
+    fs::write(
+        root.path().join("docs/source.md"),
+        "# Source\n\n[Note](Topic.md)\n\n[Folder](Sub Folder/)\n",
+    )
+    .unwrap();
+    let preview =
+        okilum_core::link_rewrite::Preview::prepare(root.path(), "docs/Topic.md", "docs/Topic2.md")
+            .expect("rename preview");
+    assert!(
+        preview.skipped.is_empty(),
+        "space folder link must not appear in rename preview skipped: {:?}",
+        preview.skipped
+    );
+    assert_eq!(preview.changes.len(), 1);
 }
 
 #[test]
-fn missing_outside_hidden_extensionless_and_backslash_links_refuse_clearly() {
-    let (root, outside) = make_vault();
-    let vault = Vault::scan(root.path()).unwrap();
-    let indexed = IndexedResolver::new(&vault);
-    let from = "docs/source.md";
-
-    // Missing folder: refuses with a short message and never creates it.
-    let missing = links::resolve("NoSuchFolder/", false, &vault, from);
-    assert_eq!(missing.status, "unsupported");
-    assert_eq!(missing.reason, Some("Folder not found."));
-    assert_eq!(indexed.resolve("NoSuchFolder/", false, from), missing);
-    assert!(!root.path().join("docs/NoSuchFolder").exists());
-
-    // Outside vault via `..`.
-    let escaped = links::resolve("../../outside/", false, &vault, from);
-    assert_eq!(escaped.status, "unsupported");
-    assert_eq!(escaped.reason, Some("This folder is outside the vault."));
-    assert_eq!(indexed.resolve("../../outside/", false, from), escaped);
-
-    // Outside vault via absolute path.
-    let abs_outside = format!(
-        "{}/",
-        outside.path().join("escape-target").to_string_lossy()
-    );
-    let abs_res = links::resolve(&abs_outside, false, &vault, from);
-    assert_eq!(abs_res.status, "unsupported");
-    assert_eq!(abs_res.reason, Some("This folder is outside the vault."));
-
-    // Outside vault via symlink (both live and indexed resolvers agree).
-    #[cfg(unix)]
-    {
-        for target in ["escape-link/", "escape-link"] {
-            let sym = links::resolve(target, false, &vault, from);
-            assert_eq!(sym.status, "unsupported", "{target}");
-            assert_eq!(
-                sym.reason,
-                Some("This folder is outside the vault."),
-                "{target}"
-            );
-            assert_eq!(
-                indexed.resolve(target, false, from),
-                sym,
-                "indexed {target}"
-            );
-        }
-    }
-
-    // Crossing into a nested vault boundary.
-    let nested = links::resolve("../nested/sub/", false, &vault, from);
-    assert_eq!(nested.status, "unsupported");
-    assert_eq!(nested.reason, Some("This folder is outside the vault."));
-    assert_eq!(indexed.resolve("../nested/sub/", false, from), nested);
-
-    // Service / ignored folders hidden from the tree.
-    for target in [".git/", "node_modules/"] {
-        let hidden = links::resolve(target, false, &vault, from);
-        assert_eq!(hidden.status, "unsupported", "{target}");
-        assert_eq!(
-            hidden.reason,
-            Some("This folder is hidden from the tree."),
-            "{target}"
-        );
-        assert_eq!(
-            indexed.resolve(target, false, from),
-            hidden,
-            "indexed {target}"
-        );
-    }
-
-    // Extensionless file and missing extensionless target keep a true refusal
-    // message that mentions existing folders and files without an extension.
-    for target in ["Makefile", "NoSuchThing"] {
-        let res = links::resolve(target, false, &vault, from);
-        assert_eq!(res.status, "unsupported", "{target}");
-        let reason = res.reason.expect("refusal message");
-        assert!(
-            !reason
-                .to_lowercase()
-                .contains("folders and files without an extension"),
-            "stale message still says folders cannot be opened: {reason}"
-        );
-        assert!(
-            reason.to_lowercase().contains("existing folders"),
-            "refusal message should stay true for missing targets too: {reason}"
-        );
-        assert!(
-            reason.to_lowercase().contains("files without an extension"),
-            "refusal message should still explain extensionless files: {reason}"
-        );
-        assert_eq!(
-            indexed.resolve(target, false, from),
-            res,
-            "indexed {target}"
-        );
-    }
-
-    // Backslash links keep existing refusal.
-    let backslash = links::resolve("Anthropic(ANT)\\", false, &vault, from);
-    assert_eq!(backslash.status, "unsupported");
-    assert_eq!(
-        backslash.reason,
-        Some("This URI or filesystem link is not supported.")
-    );
-    assert_eq!(indexed.resolve("Anthropic(ANT)\\", false, from), backslash);
-}
-
-#[test]
-fn directory_index_scales_for_many_links_and_entries() {
+fn directory_index_scales_for_many_links_entries_and_symlinks() {
     use okilum_core::vault::{EntryKind, VaultEntry};
 
     let mut vault = Vault::from_note_paths(["docs/source.md".into()]);
@@ -314,14 +548,51 @@ fn directory_index_scales_for_many_links_and_entries() {
             assert_eq!(resolved.reason, Some("Folder not found."));
         }
     }
-    let elapsed = started.elapsed();
+    let elapsed_dirs = started.elapsed();
     eprintln!(
-        "folder_links_perf: 1000 links over {} entries took {:.2} ms",
+        "folder_links_perf: 1000 folder+missing links over {} entries took {:.2} ms",
         vault.entries.len(),
-        elapsed.as_secs_f64() * 1000.0
+        elapsed_dirs.as_secs_f64() * 1000.0
     );
-    assert!(
-        elapsed < std::time::Duration::from_secs(5),
-        "expected O(1) directory lookups, took {elapsed:?}"
-    );
+    assert!(elapsed_dirs < std::time::Duration::from_secs(5));
+
+    // Also measure 1,000 links to symlinked folders over 20,000+ entries (point 9).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("docs")).unwrap();
+        fs::write(dir.path().join("docs/source.md"), "# Source\n").unwrap();
+        for i in 0..1_000 {
+            symlink(outside.path(), dir.path().join(format!("docs/sym-{i:04}"))).unwrap();
+        }
+        let mut sym_vault = Vault::scan_metadata(dir.path()).unwrap();
+        for i in 0..20_000 {
+            sym_vault.entries.push(VaultEntry {
+                path: format!("assets/item-{i:05}.bin"),
+                kind: EntryKind::Attachment,
+            });
+        }
+        sym_vault.invalidate_attachment_index();
+        let sym_indexed = IndexedResolver::new(&sym_vault);
+        let sym_started = std::time::Instant::now();
+        for i in 0..1_000 {
+            let target = format!("sym-{i:04}/");
+            assert_eq!(
+                sym_indexed.resolve(&target, false, "docs/source.md").status,
+                "unresolved"
+            );
+        }
+        let elapsed_syms = sym_started.elapsed();
+        eprintln!(
+            "folder_links_perf_symlinks: 1000 symlinked-folder links over {} entries took {:.2} ms",
+            sym_vault.entries.len(),
+            elapsed_syms.as_secs_f64() * 1000.0
+        );
+        assert!(
+            elapsed_syms < std::time::Duration::from_secs(5),
+            "expected O(1) directory symlink checks, took {elapsed_syms:?}"
+        );
+    }
 }

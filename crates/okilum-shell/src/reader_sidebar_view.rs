@@ -768,25 +768,60 @@ impl Reader {
     }
 
     /// Folder link target (#4534): reuse [`Self::reveal_in_tree`] for visible
-    /// vault folders, and show a clear notice instead of silently doing nothing
-    /// when a folder is hidden from the tree (dot/ignored folders).
+    /// vault folders, open the tree at its top for the vault root (`""`), and
+    /// show an accurate notice when a folder is hidden or not yet in the tree.
     pub(super) fn reveal_folder_link(
         &mut self,
         path: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.link_notice = None;
+        self.pane.link_choices.clear();
+        if path.is_empty() {
+            if self.project_navigation.active.is_some() {
+                self.leave_vault_project(window, cx);
+            }
+            self.tree.clear_selection();
+            self.resizing_panel = None;
+            self.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
+            self.sidebar.files_revealed = true;
+            self.panels.open(reader_layout::Panel::Notes);
+            if self.panels.auto_hide_left {
+                self.panels.reveal_panel(reader_layout::DockPanelId::Vault);
+            }
+            if self
+                .sidebar
+                .collapsed
+                .remove(&reader_sidebar::Section::Folders)
+            {
+                self.save_sidebar(cx);
+            }
+            self.sync_tree();
+            self.tree.cursor = None;
+            self.scroll_tree_to(0);
+            self.tree_focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
         self.sync_tree();
-        if self.tree.hidden_by_preference(path)
-            || (!self.tree.contains(path) && self.vault.nested_boundary(path).is_none())
-        {
-            self.pane.link_choices.clear();
+        if self.tree.hidden_by_preference(path) {
             self.link_notice = Some("This folder is hidden from the tree.".into());
             cx.notify();
             return;
         }
-        self.link_notice = None;
-        self.pane.link_choices.clear();
+        if !self.tree.contains(path) && self.vault.nested_boundary(path).is_none() {
+            let notice = if okilum_core::vault::service_path(Path::new(path))
+                || okilum_core::vault_conventions::hidden(path)
+            {
+                "This folder is hidden from the tree."
+            } else {
+                "This folder is not in the tree yet."
+            };
+            self.link_notice = Some(notice.into());
+            cx.notify();
+            return;
+        }
         self.reveal_in_tree(path, window, cx);
     }
 
@@ -1028,7 +1063,7 @@ impl Reader {
         cx.notify();
     }
 
-    fn expand_tree_folder(&mut self, path: &str, expand: bool, cx: &mut Context<Self>) {
+    pub(super) fn expand_tree_folder(&mut self, path: &str, expand: bool, cx: &mut Context<Self>) {
         self.tree.set_expanded(path, expand);
         if expand {
             self.load_tree_folder(path.to_owned(), cx);
