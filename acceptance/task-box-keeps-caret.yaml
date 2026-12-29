@@ -1,0 +1,47 @@
+# #4524, #4526. State: the caret is at the end of a note in Live Preview.
+# Action: click the box of an open task above, then type on. Visible: the box is
+# filled, its line does not turn into source, and the text goes to the end.
+appearance: dark
+preferences: {theme: obsidianite, note_open_mode: read}
+rig: {persistent_pointer: true}
+note: |-
+  Plain words before the tasks
+
+  - [x] Finished work today
+  - [ ] Pending work tomorrow
+
+  Kilo lima mike
+region: [350, 100, 665, 620]
+ready_text: Kilo lima mike
+steps:
+  - id: live-preview
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 1.5
+    text: Pending work tomorrow
+  - id: caret-at-the-end
+    keys: [End]
+    mods: [ctrl]
+    wait: 0.3
+  - id: tick-the-box
+    click: [373, 182]
+    wait: 0.8
+    pixels:
+      # The filled box of the second task.
+      region: [362, 171, 24, 22]
+      expression: 'r<0.25 && g>0.6 && b>0.7 ? 1 : 0'
+      min: 175
+      max: 400
+  - id: type-on
+    type: ' november'
+    wait: 0.5
+    text: Kilo lima mike november
+    vault_text_within: 20
+    vault_text:
+      scenario.md: |-
+        Plain words before the tasks
+
+        - [x] Finished work today
+        - [x] Pending work tomorrow
+
+        Kilo lima mike november

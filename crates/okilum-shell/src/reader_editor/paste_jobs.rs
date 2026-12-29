@@ -235,7 +235,7 @@ impl Reader {
         let fitted =
             crate::note_paste::context::fit_markdown(&converted, block, &source, sel.clone());
         let pasted = input.update(cx, |state, cx| {
-            state.replace_source_range(sel, &fitted, window, cx)
+            state.paste_source_range(sel, &fitted, window, cx)
         });
         if let Some(editing) = self.pane.editing.as_ref().filter(|_| pasted) {
             editing.reveal_caret(cx);

@@ -124,10 +124,37 @@ pub const fn host_os() -> gpui::OperatingSystem {
     }
 }
 
+/// Where `offset` is once `range` has become `len` bytes. An offset inside the
+/// range stays inside the replacement; one at its end moves past it.
+fn offset_after(offset: usize, range: &Range<usize>, len: usize) -> usize {
+    if offset >= range.end {
+        offset - range.len() + len
+    } else if offset > range.start {
+        range.start + (offset - range.start).min(len)
+    } else {
+        offset
+    }
+}
+
 pub trait EditorSourceExt {
     fn source_stamp(&self) -> SourceStamp;
     fn source_snapshot(&self) -> SourceSnapshot;
+    /// Replaces exact source `range` as one undoable edit. The selection and
+    /// the view stay where they are, shifted past the edit: this is for edits
+    /// next to the person's typing, such as a task box or a title that arrives
+    /// later (#4526). False, changing nothing, when the editor is not editable
+    /// or `range` is not on character boundaries.
     fn replace_source_range(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool
+    where
+        Self: Sized;
+    /// The same edit with the caret after the replacement, as typing it would.
+    fn paste_source_range(
         &mut self,
         range: Range<usize>,
         replacement: &str,
@@ -195,6 +222,37 @@ impl EditorSourceExt for EditorState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let kept: Vec<_> = self
+            .selections()
+            .into_iter()
+            .map(|(selected, reversed)| {
+                (
+                    offset_after(selected.start, &range, replacement.len())
+                        ..offset_after(selected.end, &range, replacement.len()),
+                    reversed,
+                )
+            })
+            .collect();
+        let offset = self.scroll_offset();
+        let active = kept[0].0.clone();
+        let edits = [(range, replacement.to_owned())];
+        if !self.replace_source_edits(&edits, active, window, cx) {
+            return false;
+        }
+        if kept.len() > 1 || kept[0].1 {
+            self.set_selections(kept, cx);
+        }
+        self.set_scroll_offset(offset, cx);
+        true
+    }
+
+    fn paste_source_range(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let end = range.start + replacement.len();
         self.replace_source_edits(&[(range, replacement.to_owned())], end..end, window, cx)
     }
@@ -210,5 +268,23 @@ impl EditorSourceExt for EditorState {
         let ordered = range.start.min(range.end)..range.start.max(range.end);
         self.set_selected_range_with_direction(ordered, reversed, cx);
         self.set_scroll_offset(offset, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::offset_after;
+
+    #[test]
+    fn a_selection_moves_only_past_an_edit_before_it() {
+        // `[ ]` at 6..9 becomes `[x]`; a URL at 6..9 gets its title.
+        for (offset, same, longer) in [(0, 0, 0), (6, 6, 6), (8, 8, 8), (9, 9, 26), (40, 40, 57)] {
+            assert_eq!(offset_after(offset, &(6..9), 3), same);
+            assert_eq!(offset_after(offset, &(6..9), 20), longer);
+        }
+        // Text put in at the caret goes before it.
+        assert_eq!(offset_after(6, &(6..6), 4), 10);
+        // A caret inside removed text goes to its start.
+        assert_eq!(offset_after(8, &(6..9), 0), 6);
     }
 }

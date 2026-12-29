@@ -1820,6 +1820,37 @@ fn block_round_trip_retains_typewriter_view_and_arrow_resumes_follow(cx: &mut Te
     visual.update(|_, cx| harness::set_typewriter_mode(false, cx));
 }
 
+/// #4526: an edit that arrives while the person types elsewhere, such as the
+/// title of a pasted link, leaves the caret, a selection and its direction alone.
+#[gpui::test]
+fn a_late_edit_keeps_the_caret_where_the_person_types(cx: &mut TestAppContext) {
+    let note = "See https://a.example now\n\nTyping here\n";
+    let link = "[A long title of the page](https://a.example)";
+    let (_reader, input, visual, _directory) = live_fixture(cx, note);
+    let url = 4..21;
+    assert_eq!(&note[url.clone()], "https://a.example");
+    let grown = link.len() - url.len();
+    let typing = note.find(" here").unwrap();
+    input.update_in(visual, |state, window, cx| {
+        state.set_selected_range(typing..typing, cx);
+        assert!(state.replace_source_range(url.clone(), link, window, cx));
+        assert_eq!(state.selected_range(), typing + grown..typing + grown);
+        state.trigger_undo(window, cx);
+    });
+    input.update_in(visual, |state, window, cx| {
+        assert_eq!(state.value().as_ref(), note, "one undo step");
+        // Before the edit nothing moves, and a selection made backwards stays so.
+        state.set_selected_range_with_direction(0..3, true, cx);
+        assert!(state.replace_source_range(url.clone(), link, window, cx));
+        assert_eq!(state.selected_range(), 0..3);
+        assert!(state.is_selection_reversed());
+        // Text put in at the caret goes before it, as a finished paste does.
+        state.set_selected_range(0..0, cx);
+        assert!(state.replace_source_range(0..0, "Now: ", window, cx));
+        assert_eq!(state.selected_range(), 5..5);
+    });
+}
+
 #[gpui::test]
 fn block_status_reuses_paint_facts_and_observes_native_edits_before_save(cx: &mut TestAppContext) {
     let note = "Intro\n\n![[missing-picture.png]]\n\nEnd\n";
