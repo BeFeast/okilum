@@ -43,13 +43,12 @@ pub(crate) fn connect_reserved(
     opts: &Opts,
     reservation: Option<StartupReservation>,
 ) -> anyhow::Result<Instance> {
-    let directory = opts
-        .session_directory
-        .clone()
-        .map(Ok)
-        .unwrap_or_else(reader_history::state_directory)?;
+    let dir = match &opts.session_directory {
+        Some(dir) => dir.clone(),
+        None => reader_history::state_directory()?,
+    };
     okilum_shell_platform::reader_instance::connect_reopening(
-        directory,
+        dir,
         LaunchIntent {
             vault: opts.vault.clone(),
             open_path: opts.open_path.clone(),
@@ -62,6 +61,10 @@ pub(crate) fn connect_reserved(
             link: opts.link.clone(),
             single_file: opts.single_file,
             new_draft: opts.new_draft,
+            #[cfg(target_os = "linux")]
+            update_refused: updater::appimage::refused_code(),
+            #[cfg(not(target_os = "linux"))]
+            update_refused: None,
         },
         reservation,
         opts.reopen.clone(),
@@ -69,6 +72,10 @@ pub(crate) fn connect_reserved(
 }
 
 pub(crate) fn open(request: Request, cx: &mut App) {
+    #[cfg(target_os = "linux")]
+    if let Some(code) = request.update_refused.as_deref() {
+        updater::appimage::start_refused(okilum_appimage::Refusal::from_code(code));
+    }
     if let Some(link) = &request.link {
         return reader_open::open_deep_link(link, cx);
     }

@@ -376,6 +376,7 @@ mod tests {
             link: None,
             single_file: false,
             new_draft: false,
+            update_refused: None,
         };
         // State of an earlier, finished session.
         let fixture = crate::full_disk::directory();

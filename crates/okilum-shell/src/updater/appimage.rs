@@ -93,7 +93,7 @@ fn start_rolled_back() {
 /// The helper refused the update before the swap: the installed version simply
 /// started again (#4235). The hold keeps an automatic check from downloading
 /// the same update and replacing this notice with "Update ready".
-fn start_refused(refusal: okilum_appimage::Refusal) {
+pub(crate) fn start_refused(refusal: okilum_appimage::Refusal) {
     super::hold_automatic_checks();
     super::restart_feedback::record("refused_before_swap", refusal.code());
     status::set(CheckStatus::Note(refusal.message().into()));
@@ -105,10 +105,10 @@ fn start_refused(refusal: okilum_appimage::Refusal) {
 pub(crate) fn take_launch_notice() -> Option<okilum_appimage::Refusal> {
     let notice = okilum_appimage::take_launch_notice();
     *LAUNCH_NOTICE.lock().unwrap() = notice;
-    match notice {
-        Some(LaunchNotice::Refused(refusal)) => Some(refusal),
-        _ => None,
-    }
+    notice.and_then(LaunchNotice::refusal)
+}
+pub(crate) fn refused_code() -> Option<String> {
+    Some((*LAUNCH_NOTICE.lock().unwrap())?.refusal_code()?.into())
 }
 
 pub(super) fn start() {

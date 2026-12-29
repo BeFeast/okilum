@@ -221,3 +221,24 @@ fn a_request_that_a_quitting_owner_took_is_not_opened_by_its_sender_too() {
     assert_eq!(taken, "okilum://open?note=a", "control: the owner has it");
     assert!(matches!(started, Instance::Forwarded), "opened twice");
 }
+
+/// #4289: if the running owner quits without answering (e.g. SIGTERM or already
+/// closing), the helper's refused-update relaunch takes over as Primary so it
+/// shows its own launch notice once without duplicating it in the queue.
+#[test]
+fn a_refused_update_start_takes_over_when_the_owner_quits_without_answering() {
+    let fixture = tempfile::tempdir().unwrap();
+    let state = fixture.path();
+    let owner = quitting_owner(state, 1, false);
+    let mut refused = intent();
+    refused.update_refused = Some("disk-full".into());
+    let started = connect_reserved(state.into(), refused, None).unwrap();
+    owner.join().unwrap();
+    let Instance::Primary(_owner, requests) = started else {
+        panic!("refused-update start must become primary when owner quits");
+    };
+    assert!(
+        requests.is_empty(),
+        "own refusal comes from launch notice, not duplicated in queue"
+    );
+}
