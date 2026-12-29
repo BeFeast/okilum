@@ -583,13 +583,9 @@ fn probe_folder_disk(
     }
 }
 
-/// Resolve a Markdown link whose destination is a vault folder (#4534).
-/// One resolver shared by live resolution and `IndexedResolver`; the only
-/// difference is `lookup`, which probes disk in live mode and stays neutral
-/// (`FolderLookup::Unknown`) when the inventory alone cannot prove the answer.
-pub(crate) fn folder(
-    target: &str,
-    wiki: bool,
+fn folder_inner(
+    candidate_target: &str,
+    original_target: &str,
     vault: &Vault,
     from: &str,
     indexed: bool,
@@ -597,20 +593,14 @@ pub(crate) fn folder(
     use crate::vault::LinkKey;
     use std::path::Path;
 
-    if wiki || is_external_url(target) {
-        return None;
-    }
-    let base_raw = target.split(['#', '?']).next().unwrap_or(target);
-    let decoded = decode(base_raw);
+    let decoded = decode(candidate_target);
     if decoded.is_empty() || decoded.contains(['\0', ':', '\\']) || decoded.starts_with('!') {
         return None;
     }
     let explicit_folder = decoded.ends_with('/');
-    if !explicit_folder && target.contains('#') {
-        return None;
-    }
 
     let mut unmapped_absolute = false;
+    let mut from_outer_root = false;
     let mapped: Cow<'_, str> = if decoded == "/" {
         Cow::Borrowed("/")
     } else if Path::new(&decoded).is_absolute() {
@@ -632,16 +622,22 @@ pub(crate) fn folder(
                 })
             });
         if let Some(s) = stripped {
+            from_outer_root = true;
             Cow::Owned(s)
         } else if !indexed {
             match markdown_path(vault, &decoded) {
-                Some(mapped) => mapped,
+                Some(mapped) => {
+                    if mapped.as_ref() != decoded.as_str() {
+                        from_outer_root = true;
+                    }
+                    mapped
+                }
                 None => {
                     if explicit_folder
                         || crate::open_diagnostics::fs(|| Path::new(&decoded).is_dir())
                     {
                         return Some(unsupported_folder(
-                            target,
+                            original_target,
                             "This folder is outside the vault.",
                         ));
                     }
@@ -666,9 +662,13 @@ pub(crate) fn folder(
     let explicit_relative = path.starts_with("./") || path.starts_with("../");
     let nested_from = vault.nested_boundary(from).map(|(root, _)| root);
     let mut parts: Vec<&str> = if rooted {
-        nested_from.map_or_else(Vec::new, |nr| {
-            nr.split('/').filter(|s| !s.is_empty()).collect()
-        })
+        if from_outer_root {
+            Vec::new()
+        } else {
+            nested_from.map_or_else(Vec::new, |nr| {
+                nr.split('/').filter(|s| !s.is_empty()).collect()
+            })
+        }
     } else {
         let mut p: Vec<&str> = from.split('/').filter(|s| !s.is_empty()).collect();
         p.pop();
@@ -704,7 +704,7 @@ pub(crate) fn folder(
                 }))
         {
             Some(unsupported_folder(
-                target,
+                original_target,
                 "This folder is outside the vault.",
             ))
         } else {
@@ -758,7 +758,7 @@ pub(crate) fn folder(
         if crate::vault::service_path(Path::new(rel_raw)) {
             return if indexed {
                 if explicit_folder {
-                    FolderLookup::Hidden
+                    FolderLookup::Unknown
                 } else {
                     FolderLookup::Missing
                 }
@@ -790,6 +790,9 @@ pub(crate) fn folder(
     {
         let root_key = trimmed.link_key();
         if root_key != relative_key {
+            if !explicit_folder && vault.has_direct_note(&root_key) {
+                return None;
+            }
             if let Some(dir) = vault.find_directory(&root_key, trimmed, from) {
                 outcome = FolderLookup::Found(dir);
             }
@@ -799,22 +802,58 @@ pub(crate) fn folder(
     match outcome {
         FolderLookup::Found(dir) => Some(resolved_folder(dir)),
         FolderLookup::Outside => Some(unsupported_folder(
-            target,
+            original_target,
             "This folder is outside the vault.",
         )),
         FolderLookup::Hidden => Some(unsupported_folder(
-            target,
+            original_target,
             "This folder is hidden from the tree.",
         )),
-        FolderLookup::Unknown => Some(unresolved_folder(target)),
+        FolderLookup::Unknown => Some(unresolved_folder(original_target)),
         FolderLookup::Missing => {
             if explicit_folder && !folder_has_file_extension(trimmed) {
-                Some(unsupported_folder(target, "Folder not found."))
+                Some(unsupported_folder(original_target, "Folder not found."))
             } else {
                 None
             }
         }
     }
+}
+
+/// Resolve a Markdown link whose destination is a vault folder (#4534).
+/// `?` is an ordinary character of a name (never stripped). For `#`, the
+/// complete name is tried first (e.g. a folder named `C#`), then the part
+/// before the first `#` (e.g. `Plain/#part`).
+pub(crate) fn folder(
+    target: &str,
+    wiki: bool,
+    vault: &Vault,
+    from: &str,
+    indexed: bool,
+) -> Option<ResolvedLink> {
+    if wiki || is_external_url(target) {
+        return None;
+    }
+    let full = folder_inner(target, target, vault, from, indexed);
+    if full.as_ref().is_some_and(|r| r.status == "folder") {
+        return full;
+    }
+    if let Some((before_hash, _)) = target.split_once('#') {
+        if !before_hash.is_empty() {
+            let trimmed = folder_inner(before_hash, target, vault, from, indexed);
+            if trimmed.is_some() {
+                return trimmed;
+            }
+        }
+    }
+    full
+}
+
+pub(crate) fn has_trailing_folder_slash(target: &str) -> bool {
+    decode(target).ends_with('/')
+        || target.split_once('#').is_some_and(|(before_hash, _)| {
+            !before_hash.is_empty() && decode(before_hash).ends_with('/')
+        })
 }
 
 pub fn resolve(target: &str, wiki: bool, vault: &Vault, from: &str) -> ResolvedLink {
@@ -828,12 +867,12 @@ pub fn resolve(target: &str, wiki: bool, vault: &Vault, from: &str) -> ResolvedL
         1,
     );
     if !wiki {
-        let path = decode(target.split(['#', '?']).next().unwrap_or(target));
-        if path.ends_with('/') {
+        if has_trailing_folder_slash(target) {
             if let Some(dir) = folder(target, wiki, vault, from, false) {
                 return dir;
             }
         }
+        let path = decode(target.split('#').next().unwrap_or(target));
         if vault.paths_complete()
             && vault.graph_root.is_none()
             && markdown_path(vault, &path).is_none()
@@ -852,13 +891,8 @@ pub fn resolve(target: &str, wiki: bool, vault: &Vault, from: &str) -> ResolvedL
     if let Some(file) = att.as_ref().filter(|f| f.status != "unresolved") {
         return file.clone();
     }
-    if let Some(dir) = folder(target, wiki, vault, from, false) {
-        return dir;
-    }
-    if let Some(file) = att {
-        return file;
-    }
-    let (path, heading) = match destination(target, wiki) {
+    let dest = destination(target, wiki);
+    let (path, heading) = match dest {
         Destination::External(url) => {
             return ResolvedLink {
                 url,
@@ -869,6 +903,12 @@ pub fn resolve(target: &str, wiki: bool, vault: &Vault, from: &str) -> ResolvedL
             }
         }
         Destination::Unsupported(reason) => {
+            if let Some(dir) = folder(target, wiki, vault, from, false) {
+                return dir;
+            }
+            if let Some(file) = att {
+                return file;
+            }
             return ResolvedLink {
                 url: format!(
                     "okilum://unsupported/{}",
@@ -878,10 +918,13 @@ pub fn resolve(target: &str, wiki: bool, vault: &Vault, from: &str) -> ResolvedL
                 candidates: vec![],
                 heading: None,
                 reason: Some(reason),
-            }
+            };
         }
         Destination::Note { path, heading } => (path, heading),
     };
+    if let Some(file) = att {
+        return file;
+    }
     let resolution = if path.is_empty() {
         Resolution::Resolved { path: from.into() }
     } else if wiki {

@@ -27,6 +27,12 @@ fn make_vault() -> (tempfile::TempDir, tempfile::TempDir) {
         "docs/Archive",
         "docs/Plain",
         "docs/Case",
+        "docs/Why",
+        "docs/What",
+        "docs/Really?",
+        "docs/C#",
+        "docs/What is Rust",
+        "Rooted",
         "other/TargetFolder",
         "other/x",
         "docs/.git",
@@ -43,11 +49,15 @@ fn make_vault() -> (tempfile::TempDir, tempfile::TempDir) {
 
     for (path, body) in [
         ("root.md", "# Root\n"),
+        ("Rooted.md", "# Rooted Note\n"),
         ("docs/source.md", "# Source\n"),
         ("docs/Anthropic(ANT)/inside.md", "# Inside\n"),
         ("docs/Topic.md", "# Topic Note\n"),
         ("docs/Projects/Projects.md", "# Folder Note\n"),
         ("other/x/Archive.md", "# Unrelated Archive Note\n"),
+        ("docs/Why?.md", "# Why Note\n"),
+        ("docs/Plain/?.md", "# Question Note\n"),
+        ("docs/What is Rust?.md", "# Rust Note\n"),
         ("docs/Makefile", "all:\n"),
         ("docs/pic.png", "png"),
         ("nested/a.md", "# Nested\n"),
@@ -83,12 +93,13 @@ fn folder_links_table_live_and_indexed() {
     let abs_root = root.path().canonicalize().unwrap();
     let abs_root_slash = format!("{}/", abs_root.to_string_lossy());
     let abs_root_bare = abs_root.to_string_lossy().into_owned();
+    let abs_nested_sub = format!("{}/", abs_root.join("nested/sub").to_string_lossy());
+    let abs_docs_plain = format!("{}/", abs_root.join("docs/Plain").to_string_lossy());
     let abs_outside = format!(
         "{}/",
         outside.path().join("escape-target").to_string_lossy()
     );
 
-    // Table of (from, target, live_status, live_cand_or_reason, indexed_status, indexed_cand_or_reason)
     type Case<'a> = (
         &'a str,
         &'a str,
@@ -195,7 +206,7 @@ fn folder_links_table_live_and_indexed() {
             "folder",
             Some("docs/v1.0"),
         ),
-        // Point 1: non-sibling notes of the same name must not block folder links without slash
+        // Non-sibling notes of the same name must not block folder links without slash
         (
             from,
             "Projects",
@@ -212,7 +223,7 @@ fn folder_links_table_live_and_indexed() {
             "folder",
             Some("docs/Archive"),
         ),
-        // Point 1 / 4: direct sibling note X.md beside folder X
+        // Direct sibling note X.md beside folder X (local and root fallback, finding D)
         (
             from,
             "Topic/",
@@ -222,7 +233,16 @@ fn folder_links_table_live_and_indexed() {
             Some("docs/Topic"),
         ),
         (from, "Topic", "unsupported", None, "unsupported", None),
-        // Point 2: vault root links vs escaping above root
+        (
+            from,
+            "Rooted/",
+            "folder",
+            Some("Rooted"),
+            "folder",
+            Some("Rooted"),
+        ),
+        (from, "Rooted", "unsupported", None, "unsupported", None),
+        // Vault root links vs escaping above root
         (from, "../", "folder", Some(""), "folder", Some("")),
         ("root.md", "./", "folder", Some(""), "folder", Some("")),
         (from, "/", "folder", Some(""), "folder", Some("")),
@@ -259,7 +279,7 @@ fn folder_links_table_live_and_indexed() {
             "unsupported",
             Some("This folder is outside the vault."),
         ),
-        // Point 3 & 4: nested vaults & outside absolute path (indexed stays neutral where inventory cannot know)
+        // Nested vaults & absolute paths inside vault from nested note (finding B)
         (
             "nested/a.md",
             "sub/",
@@ -275,6 +295,30 @@ fn folder_links_table_live_and_indexed() {
             Some("nested/sub"),
             "unresolved",
             None,
+        ),
+        (
+            "nested/a.md",
+            &abs_nested_sub,
+            "folder",
+            Some("nested/sub"),
+            "unresolved",
+            None,
+        ),
+        (
+            "nested/a.md",
+            &abs_docs_plain,
+            "unsupported",
+            Some("This folder is outside the vault."),
+            "unsupported",
+            Some("This folder is outside the vault."),
+        ),
+        (
+            "nested/a.md",
+            &abs_root_slash,
+            "folder",
+            Some(""),
+            "folder",
+            Some(""),
         ),
         (
             from,
@@ -300,7 +344,58 @@ fn folder_links_table_live_and_indexed() {
             "unresolved",
             None,
         ),
-        // Point 5: missing file with extension + slash and existing attachment + slash keep main behavior
+        // Finding A: literal `?` is never cut; `#` tries complete name first then before `#`
+        (
+            from,
+            "Why?.md",
+            "resolved",
+            Some("docs/Why?.md"),
+            "resolved",
+            Some("docs/Why?.md"),
+        ),
+        (
+            from,
+            "Plain/?.md",
+            "resolved",
+            Some("docs/Plain/?.md"),
+            "resolved",
+            Some("docs/Plain/?.md"),
+        ),
+        (from, "What?.md", "unresolved", None, "unresolved", None),
+        (
+            from,
+            "Really?/",
+            "folder",
+            Some("docs/Really?"),
+            "folder",
+            Some("docs/Really?"),
+        ),
+        (from, "Plain/?a=b", "unsupported", None, "unsupported", None),
+        (
+            from,
+            "C#/",
+            "folder",
+            Some("docs/C#"),
+            "folder",
+            Some("docs/C#"),
+        ),
+        (
+            from,
+            "C#",
+            "folder",
+            Some("docs/C#"),
+            "folder",
+            Some("docs/C#"),
+        ),
+        (
+            from,
+            "Plain/#part",
+            "folder",
+            Some("docs/Plain"),
+            "folder",
+            Some("docs/Plain"),
+        ),
+        // Extension + slash without matching folder keeps main behavior
         (from, "gone.d/", "unresolved", None, "unresolved", None),
         (
             from,
@@ -310,24 +405,7 @@ fn folder_links_table_live_and_indexed() {
             "attachment",
             Some("docs/pic.png"),
         ),
-        // Point 10: fragment and query after folder slash are ignored
-        (
-            from,
-            "Plain/#part",
-            "folder",
-            Some("docs/Plain"),
-            "folder",
-            Some("docs/Plain"),
-        ),
-        (
-            from,
-            "Plain/?a=b",
-            "folder",
-            Some("docs/Plain"),
-            "folder",
-            Some("docs/Plain"),
-        ),
-        // Missing, hidden/service, extensionless, backslash
+        // Missing, service/hidden (finding C: indexed is neutral for service paths), backslash
         (
             from,
             "NoSuchFolder/",
@@ -341,16 +419,32 @@ fn folder_links_table_live_and_indexed() {
             ".git/",
             "unsupported",
             Some("This folder is hidden from the tree."),
-            "unsupported",
-            Some("This folder is hidden from the tree."),
+            "unresolved",
+            None,
         ),
         (
             from,
             "node_modules/",
             "unsupported",
             Some("This folder is hidden from the tree."),
+            "unresolved",
+            None,
+        ),
+        (
+            "root.md",
+            ".git/",
             "unsupported",
-            Some("This folder is hidden from the tree."),
+            Some("Folder not found."),
+            "unresolved",
+            None,
+        ),
+        (
+            "root.md",
+            "node_modules/",
+            "unsupported",
+            Some("Folder not found."),
+            "unresolved",
+            None,
         ),
         (
             from,
@@ -366,7 +460,7 @@ fn folder_links_table_live_and_indexed() {
         let live = links::resolve(target, false, &vault, src);
         assert_eq!(live.status, live_st, "live({src}, {target:?}): {live:?}");
         if let Some(detail) = live_detail {
-            if live_st == "folder" || live_st == "attachment" {
+            if matches!(live_st, "folder" | "attachment" | "resolved") {
                 assert_eq!(live.candidates, [detail], "live({src}, {target:?})");
             } else {
                 assert_eq!(live.reason, Some(detail), "live({src}, {target:?})");
@@ -375,7 +469,7 @@ fn folder_links_table_live_and_indexed() {
         let idx = indexed.resolve(target, false, src);
         assert_eq!(idx.status, idx_st, "indexed({src}, {target:?}): {idx:?}");
         if let Some(detail) = idx_detail {
-            if idx_st == "folder" || idx_st == "attachment" {
+            if matches!(idx_st, "folder" | "attachment" | "resolved") {
                 assert_eq!(idx.candidates, [detail], "indexed({src}, {target:?})");
             } else {
                 assert_eq!(idx.reason, Some(detail), "indexed({src}, {target:?})");
@@ -395,8 +489,7 @@ fn folder_links_table_live_and_indexed() {
         }
     }
 
-    // Symlinks: inside symlink resolves to target folder live; outside symlink refuses live;
-    // indexed stays neutral (unresolved) so it never emits a false sentence.
+    // Symlinks: inside resolves live; outside refuses live; indexed stays neutral.
     #[cfg(unix)]
     {
         let alias_live = links::resolve("alias/", false, &vault, from);
@@ -420,7 +513,7 @@ fn folder_links_table_live_and_indexed() {
         }
     }
 
-    // `gone.d/` remains MissingFile in LinkPreparation::with_local_files (same as base).
+    // LinkPreparation checks: `gone.d/` -> MissingFile, `What?.md` -> MissingDocument.
     let mut prep = LinkPreparation::new(&vault, from, |_| -> Result<TargetSnapshot, String> {
         panic!("should not load a note snapshot")
     })
@@ -428,6 +521,10 @@ fn folder_links_table_live_and_indexed() {
     assert_eq!(
         prep.link("gone.d/", false).1.status,
         LinkStatus::MissingFile
+    );
+    assert_eq!(
+        prep.link("What?.md", false).1.status,
+        LinkStatus::MissingDocument
     );
     assert_eq!(
         prep.link("Anthropic(ANT)/", false).1.status,
@@ -467,6 +564,114 @@ fn folder_links_table_live_and_indexed() {
     );
 }
 
+/// Rule 1: every target that base `ef0ecc208` resolves (note, attachment,
+/// external, ambiguous) produces the exact same `(status, candidates, heading)`
+/// in both live and indexed resolvers on this head.
+#[test]
+fn main_resolved_targets_stay_identical_to_ef0ecc208() {
+    let root = tempfile::Builder::new()
+        .prefix("okilum-rule1-ef0ecc208-")
+        .tempdir()
+        .unwrap();
+    for dir in [
+        "docs/Why",
+        "docs/Plain",
+        "docs/v1.0",
+        "docs/C#",
+        "docs/Case",
+        "a",
+        "b",
+    ] {
+        fs::create_dir_all(root.path().join(dir)).unwrap();
+    }
+    #[cfg(target_os = "linux")]
+    fs::create_dir_all(root.path().join("docs/case")).unwrap();
+
+    for (path, body) in [
+        ("docs/source.md", "# Source\n"),
+        ("docs/Why?.md", "# Why\n"),
+        ("docs/Plain/?.md", "# Q\n"),
+        ("docs/percent%23.md", "# Pct\n"),
+        ("docs/Space Note.md", "# Space\n"),
+        ("docs/v1.0.txt", "ver"),
+        ("docs/pic.png", "png"),
+        ("a/dup.md", "# A\n"),
+        ("b/dup.md", "# B\n"),
+        ("a/dup.png", "a"),
+        ("b/dup.png", "b"),
+    ] {
+        fs::write(root.path().join(path), body).unwrap();
+    }
+
+    let vault = Vault::scan(root.path()).unwrap();
+    let indexed = IndexedResolver::new(&vault);
+    let from = "docs/source.md";
+
+    // Expected results recorded on base `ef0ecc208`:
+    type Expected<'a> = (&'a str, bool, &'a str, &'a [&'a str], Option<&'a str>);
+    let expected_on_ef0ecc208: &[Expected<'_>] = &[
+        ("Why?.md", false, "resolved", &["docs/Why?.md"], None),
+        ("Plain/?.md", false, "resolved", &["docs/Plain/?.md"], None),
+        (
+            "percent%2523.md",
+            false,
+            "resolved",
+            &["docs/percent%23.md"],
+            None,
+        ),
+        (
+            "Space%20Note.md",
+            false,
+            "resolved",
+            &["docs/Space Note.md"],
+            None,
+        ),
+        (
+            "Space Note.md",
+            false,
+            "resolved",
+            &["docs/Space Note.md"],
+            None,
+        ),
+        (
+            "Why?.md#Intro",
+            false,
+            "resolved",
+            &["docs/Why?.md"],
+            Some("Intro"),
+        ),
+        ("v1.0.txt", false, "attachment", &["docs/v1.0.txt"], None),
+        ("pic.png", false, "attachment", &["docs/pic.png"], None),
+        (
+            "dup.md",
+            false,
+            "ambiguous",
+            &["a/dup.md", "b/dup.md"],
+            None,
+        ),
+        ("dup", true, "ambiguous", &["a/dup.md", "b/dup.md"], None),
+        (
+            "dup.png",
+            false,
+            "ambiguous",
+            &["a/dup.png", "b/dup.png"],
+            None,
+        ),
+        ("https://example.com/?a=1#b", false, "external", &[], None),
+    ];
+
+    for &(target, wiki, status, cands, heading) in expected_on_ef0ecc208 {
+        let live = links::resolve(target, wiki, &vault, from);
+        let idx = indexed.resolve(target, wiki, from);
+        assert_eq!(live.status, status, "live({target:?}, wiki={wiki})");
+        assert_eq!(live.candidates, cands, "live({target:?}, wiki={wiki})");
+        assert_eq!(live.heading.as_deref(), heading, "live({target:?})");
+        assert_eq!(idx.status, status, "idx({target:?}, wiki={wiki})");
+        assert_eq!(idx.candidates, cands, "idx({target:?}, wiki={wiki})");
+        assert_eq!(idx.heading.as_deref(), heading, "idx({target:?})");
+    }
+}
+
 #[test]
 fn folder_links_match_nfd_folder_names_on_disk() {
     let root = tempfile::Builder::new()
@@ -497,22 +702,30 @@ fn folder_links_match_nfd_folder_names_on_disk() {
 }
 
 #[test]
-fn rename_preview_does_not_skip_space_folder_links() {
+fn rename_preview_keeps_question_mark_notes_and_does_not_skip_space_folder_links() {
     let (root, _outside) = make_vault();
     fs::write(
         root.path().join("docs/source.md"),
-        "# Source\n\n[Note](Topic.md)\n\n[Folder](Sub Folder/)\n",
+        "# Source\n\n[A](<What is Rust?.md>)\n\n[Q](What is Rust?.md)\n\n[Folder](Sub Folder/)\n",
     )
     .unwrap();
-    let preview =
-        okilum_core::link_rewrite::Preview::prepare(root.path(), "docs/Topic.md", "docs/Topic2.md")
-            .expect("rename preview");
+    let preview = okilum_core::link_rewrite::Preview::prepare(
+        root.path(),
+        "docs/What is Rust?.md",
+        "docs/Rust.md",
+    )
+    .expect("rename preview");
     assert!(
         preview.skipped.is_empty(),
         "space folder link must not appear in rename preview skipped: {:?}",
         preview.skipped
     );
-    assert_eq!(preview.changes.len(), 1);
+    assert_eq!(
+        preview.changes.len(),
+        2,
+        "both angle-bracket and plain-space `?` note links must rewrite: {:?}",
+        preview.changes
+    );
 }
 
 #[test]
@@ -556,7 +769,6 @@ fn directory_index_scales_for_many_links_entries_and_symlinks() {
     );
     assert!(elapsed_dirs < std::time::Duration::from_secs(5));
 
-    // Also measure 1,000 links to symlinked folders over 20,000+ entries (point 9).
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;

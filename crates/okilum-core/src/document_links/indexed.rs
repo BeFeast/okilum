@@ -173,7 +173,7 @@ impl<'a> IndexedResolver<'a> {
         } else {
             decode(raw)
         };
-        if !wiki && raw.split('?').next().unwrap_or(&raw).ends_with('/') {
+        if !wiki && super::has_trailing_folder_slash(target) {
             if let Some(dir) = super::folder(target, wiki, self.vault, from, true) {
                 return dir;
             }
@@ -196,9 +196,6 @@ impl<'a> IndexedResolver<'a> {
             }
             (asset_res, None)
         } else {
-            if let Some(dir) = super::folder(target, wiki, self.vault, from, true) {
-                return dir;
-            }
             let normalized_target = if !wiki && path.as_ref() != raw {
                 format!(
                     "{}{}",
@@ -224,6 +221,9 @@ impl<'a> IndexedResolver<'a> {
                     return outside_file(&raw, None);
                 }
                 Destination::Unsupported(reason) => {
+                    if let Some(dir) = super::folder(target, wiki, self.vault, from, true) {
+                        return dir;
+                    }
                     return ResolvedLink {
                         url: format!(
                             "okilum://unsupported/{}",
@@ -233,7 +233,7 @@ impl<'a> IndexedResolver<'a> {
                         candidates: vec![],
                         heading: None,
                         reason: Some(reason),
-                    }
+                    };
                 }
                 Destination::Note { heading, .. } => {
                     let resolution = if path.is_empty() {
