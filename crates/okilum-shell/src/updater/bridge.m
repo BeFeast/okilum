@@ -645,6 +645,7 @@ static void TSRemoveDirectoryContents(int dirfd, int depth) {
 // #4504: sweep ended warm-run folders left behind when an earlier process quit
 // before its background thread deleted them. Never touches live runs (locked
 // via flock), symlinks, or anything outside the user's temporary directory.
+#define TS_HAS_SWEEP_WARM_RUNS 1
 static void TSSweepWarmRuns(void) {
     const char *tempPath = NSTemporaryDirectory().fileSystemRepresentation;
     if (!tempPath || !tempPath[0]) return;
