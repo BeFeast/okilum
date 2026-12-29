@@ -1,11 +1,11 @@
 {
   "upstream": "https://github.com/pingdotgg/t3code",
-  "tag": "v0.1.14-nightly.20261128.5385",
-  "source_commit": "0eeb7d10c8f36a2d36e09adf14b409908f9f76a8",
-  "effect": "4.1.6",
+  "tag": "v0.1.19-nightly.20261228.6952",
+  "source_commit": "f639fc460d0caf1ef154575f172d4320dced6e48",
+  "effect": "4.2.2",
   "scope": "protocol v2 subscribeShell/subscribeThread/dispatchCommand encoded input+output; environment capabilities; server auth; token exchange",
-  "server_archive_sha256": "27f689da404c4015bdb29599f4095936e4ef9cffabfb4e715396ba604d2313c4",
-  "server_binary_sha256": "d9bada566c55d13a7c57d1456054d86e8c04b60151219a8836cb0833f427a000",
-  "native_round_trip": "pair + environment_capabilities + thread snapshot/resume + shell + dispatchCommand PASS against 0.1.14-nightly.20261128.5385",
-  "issue": "https://git.oklabs.uk/BeFeast/okilum/issues/3304"
+  "server_archive_sha256": "64ed61602108c49f3f06706c6cf24adc5e23128d7cb1b8bf4480def121c85aae",
+  "server_binary_sha256": "0602bd16973c827f579c02cc72e6a70a1f796fc623fe9a0eb30601b123681c34",
+  "native_round_trip": "all nine proofs PASS against 0.1.19-nightly.20261228.695201 and 0.1.17-nightly.20261214.618303",
+  "issue": "#4516"
 }

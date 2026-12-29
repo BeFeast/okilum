@@ -112,6 +112,9 @@ What changed against upstream's design:
 - **0243** draws the paragraph gap between the items of a loose list and gives
   `<br>`s on lines of their own one line each; as text, n breaks took n + 1
   lines and a gap (#4510). Its tests measure heights, not only the parsed tree.
+- **0244** gives the code block of an HTML `<pre>` its text to copy. Upstream
+  parses `<pre>` itself since v1.0.0, and 0027 filled that text only for
+  Markdown code, so these blocks had no Copy button (#4518).
 - **0167** checks a CSS text colour against the theme background
   (`theme.colors.background`), where the pin guessed the page from the text
   colour.

@@ -1056,6 +1056,43 @@ fn two_panes(reader: &PaneReader, visual: &mut gpui::VisualTestContext, typed: &
     note_path(reader, visual, "A.md")
 }
 
+/// #4514: the pane without the focus shows what its editor holds, at the place
+/// of the editor, and its own document again once it is left without an edit.
+#[gpui::test]
+fn issue4514_the_inactive_pane_shows_its_typed_text(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    reader.open_beside(visual, "B.md");
+    settle(visual);
+    reader.focus_other_pane(visual);
+    settle(visual);
+    start_editing(&reader, visual, "typed words ");
+    reader.focus_other_pane(visual);
+    let drawn = reader.other_drawn(visual);
+    assert!(!drawn.contains("typed"), "still the document: {drawn}");
+    visual.run_until_parked();
+    assert_eq!(reader.other_rel(visual), "A.md");
+    let drawn = reader.other_drawn(visual);
+    assert!(drawn.contains("typed words # A"), "{drawn}");
+    assert!(drawn.contains("Body A."), "{drawn}");
+
+    // A later edit replaces it; a result for the earlier text never returns.
+    reader.focus_other_pane(visual);
+    reader.type_text(visual, "later ");
+    reader.focus_other_pane(visual);
+    settle(visual);
+    let drawn = reader.other_drawn(visual);
+    assert!(drawn.contains("later "), "{drawn}");
+    let held = reader.other_editing_value(visual).expect("still edited");
+    assert!(
+        held.contains("later ") && held.contains("typed words"),
+        "{held}"
+    );
+
+    // The other pane is not touched, and Read in the edited one is as before.
+    assert_eq!(reader.current_rel(visual), "B.md");
+    assert!(!reader.note_source(visual).contains("typed"));
+}
+
 /// #4430, second review: the other pane takes the focus in the middle of a
 /// composition, in both editors, with a Save asked for or without.
 #[gpui::test]

@@ -55,7 +55,11 @@ for (const method of ['attachments.createUploadUrl', 'attachments.delete', 'asse
   schemas[`${method}.input`] = rpc.payloadSchema;
   if (method !== 'attachments.delete') schemas[`${method}.output`] = rpc.successSchema;
 }
-const decodedRoots = ['OrchestrationV2ThreadStreamItem', 'OrchestrationV2ThreadBoundedSnapshot'];
+const decodedRoots = [
+  'OrchestrationV2ShellStreamItem',
+  'OrchestrationV2ThreadStreamItem',
+  'OrchestrationV2ThreadBoundedSnapshot',
+];
 for (const name of decodedRoots) {
   if (!orchestration[name]?.ast) throw new Error(`Missing upstream schema: ${name}`);
   schemas[`${name}.decoded`] = Schema.toType(orchestration[name]);

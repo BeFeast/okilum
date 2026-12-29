@@ -298,22 +298,96 @@ class Compatibility(unittest.TestCase):
         baseline = c.load_baseline()
         result = c.compare(copy.deepcopy(baseline), baseline)
         self.assertEqual(result['status'], 'PASS', result['errors'])
-        # The historical RPC schema was Unknown. Decoded roots are separately
-        # inspected current3991 contracts, with explicit provenance.
+        # The encoded RPC outputs use wire codecs (id-table / compact shell), so
+        # their encoded side is Unknown. Decoded roots are separately inspected
+        # consumer contracts with explicit provenance.
         self.assertEqual(baseline['subscribeThread.output']['schema'], {})
+        self.assertEqual(baseline['subscribeShell.output']['schema'], {})
         historical = json.loads((Path(__file__).parent / 'snapshot.json').read_text())
+        self.assertNotIn(c.SHELL_STREAM, historical)
         self.assertNotIn(c.STREAM, historical)
         self.assertNotIn(c.BOUNDED, historical)
-        for root in [c.STREAM, c.BOUNDED]:
+        for root in [c.SHELL_STREAM, c.STREAM, c.BOUNDED]:
             for replacement in [None, doc({}), doc(True)]:
                 new = copy.deepcopy(baseline)
                 if replacement is None:
-                    new.pop(root)
+                    new.pop(root, None)
                 else:
                     new[root] = replacement
                 result = c.compare(new, baseline)
                 with self.subTest(root=root, replacement=replacement):
-                    self.assertEqual(result['status'], 'FAIL'); self.assertTrue(result['errors'])
+                    self.assertEqual(result['status'], 'FAIL')
+                    self.assertTrue(result['errors'], result)
+
+    def test_opaque_shell_output_without_decoded_export_fails(self):
+        baseline = c.load_baseline()
+        self.assertIn(c.SHELL_STREAM, baseline)
+        for replacement in [None, doc({}), doc(True)]:
+            candidate = copy.deepcopy(baseline)
+            candidate['subscribeShell.output'] = doc({})
+            if replacement is None:
+                candidate.pop(c.SHELL_STREAM, None)
+            else:
+                candidate[c.SHELL_STREAM] = replacement
+            result = c.compare(candidate, baseline)
+            with self.subTest(replacement=replacement):
+                self.assertEqual(result['status'], 'FAIL', result)
+                self.assertTrue(
+                    any(err['path'] == c.SHELL_STREAM for err in result['errors']),
+                    result,
+                )
+
+    def test_shell_row_removed_narrowed_or_newly_required_field_fails(self):
+        baseline = c.load_baseline()
+        self.assertIn(c.SHELL_STREAM, baseline)
+        for change in ('removed', 'narrowed', 'newly_required'):
+            candidate = copy.deepcopy(baseline)
+            document = c.Document(candidate[c.SHELL_STREAM])
+            updated = next(
+                branch for branch in document.branches(document.root)
+                if document.tags(branch).get('kind') == {'"thread.updated"'}
+            )
+            thread = document.resolve(c._field(document, updated, 'thread'))
+            self.assertIn('pinnedAt', thread['properties'])
+            self.assertNotIn('pinnedAt', thread['required'])
+            if change == 'removed':
+                del thread['properties']['pinnedAt']
+            elif change == 'narrowed':
+                thread['properties']['pinnedAt'] = {'type': 'string'}
+            else:
+                thread['required'].append('pinnedAt')
+            with self.subTest(change=change):
+                result = c.compare(candidate, baseline)
+                self.assertEqual(result['status'], 'FAIL', result)
+                self.assertTrue(result['breaking'], result)
+                self.assertFalse(result['errors'], result)
+
+    def test_model_selection_accepts_client_wire_shape_and_continuation_stays_out(self):
+        baseline = c.load_baseline()
+        doc_input = c.Document(baseline['dispatchCommand.input'])
+        for command_type in ('thread.model-selection.set', 'thread.create'):
+            branch = next(
+                b for b in doc_input.branches(doc_input.root)
+                if doc_input.tags(b).get('type') == {json.dumps(command_type)}
+            )
+            ms = doc_input.resolve(c._field(doc_input, branch, 'modelSelection'))
+            # Client ModelSelection serializes instanceId and model as strings
+            # and never sends provider.
+            instance_types = c._field_types(doc_input, ms['properties']['instanceId'])
+            model_types = c._field_types(doc_input, ms['properties']['model'])
+            self.assertIn('string', instance_types)
+            self.assertNotEqual(doc_input.resolve(ms['properties']['instanceId']), {})
+            self.assertIn('string', model_types)
+            self.assertNotEqual(doc_input.resolve(ms['properties']['model']), {})
+            self.assertNotIn('provider', ms.get('required', []))
+
+        # Regression: thread.metadata.update in the native client must not send continuation.
+        stream_dir = Path(__file__).resolve().parents[2] / 'crates/okilum-t3/src/stream'
+        for path in [stream_dir.with_suffix('.rs'), *stream_dir.glob('*.rs')]:
+            if path.name == 'tests.rs':
+                continue
+            source = path.read_text().split('#[cfg(test)]', 1)[0]
+            self.assertNotIn('"continuation"', source, str(path))
 
     def test_deep_optional_consumer_field_removal_is_not_hidden_by3814(self):
         baseline = c.load_baseline()
@@ -351,11 +425,12 @@ class Compatibility(unittest.TestCase):
     def test_current_consumer_baseline_provenance_and_deterministic_gzip(self):
         directory = Path(__file__).parent
         meta = json.loads((directory / 'consumer-baseline.json').read_text())
-        self.assertEqual(meta['tag'], 'v0.1.7-nightly.20261031.3991')
-        self.assertEqual(meta['source_commit'], '15fe2832727893cbdd2214383f9f971474849695')
+        self.assertEqual(meta['tag'], 'v0.1.19-nightly.20261228.6952')
+        self.assertEqual(meta['source_commit'], 'f639fc460d0caf1ef154575f172d4320dced6e48')
         packed = (directory / meta['snapshot']).read_bytes()
         self.assertEqual(packed[4:8], bytes(4))
-        self.assertEqual(set(json.loads(gzip.decompress(packed))), {c.STREAM, c.BOUNDED})
+        self.assertEqual(set(json.loads(gzip.decompress(packed))),
+                         {c.SHELL_STREAM, c.STREAM, c.BOUNDED})
 
     def test_model_selection_options_union_accepts_dedup_null_and_rejects_removed_forms(self):
         baseline = c.load_baseline()

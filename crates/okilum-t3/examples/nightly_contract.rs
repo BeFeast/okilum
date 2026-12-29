@@ -152,37 +152,47 @@ fn environment_capabilities(
     );
     let advertised = &descriptor["capabilities"];
     let capabilities = &profile.capabilities;
-    let consumed = [
+    let booleans = [
         (
             "questionAttachments",
-            capabilities.question_attachments.map(Value::from),
-            advertised["questionAttachments"].as_bool().map(Value::from),
+            capabilities.question_attachments,
+            advertised["questionAttachments"].as_bool(),
         ),
         (
             "attachmentUploads",
-            capabilities.attachment_uploads.map(Value::from),
-            advertised["attachmentUploads"].as_bool().map(Value::from),
-        ),
-        (
-            "fileAttachments.maxUploadBytes",
-            capabilities
-                .file_attachment_max_upload_bytes
-                .map(Value::from),
-            advertised["fileAttachments"]["maxUploadBytes"]
-                .as_u64()
-                .filter(|bytes| *bytes > 0)
-                .map(Value::from),
+            capabilities.attachment_uploads,
+            advertised["attachmentUploads"].as_bool(),
         ),
     ];
     let mut flags = serde_json::Map::new();
     let mut unknown = Vec::new();
-    for (name, decoded, raw) in consumed {
+    for (name, decoded, raw) in booleans {
         ensure!(decoded == raw, "capability flag disagrees with descriptor");
         if decoded.is_none() {
             unknown.push(name);
         }
-        flags.insert(name.into(), decoded.unwrap_or(Value::Null));
+        flags.insert(name.into(), decoded.map(Value::from).unwrap_or(Value::Null));
     }
+    let decoded_limit = capabilities.file_attachment_max_upload_bytes;
+    let raw_limit = advertised["fileAttachments"]["maxUploadBytes"]
+        .as_u64()
+        .filter(|bytes| *bytes > 0);
+    // On direct routes (loopback/LAN), server.getConfig raises the upload ceiling
+    // above the unauthenticated descriptor's base limit; a lower or mismatched
+    // presence still disagrees.
+    let limit_agrees = match (decoded_limit, raw_limit) {
+        (None, None) => true,
+        (Some(decoded), Some(raw)) => decoded >= raw,
+        _ => false,
+    };
+    ensure!(limit_agrees, "capability flag disagrees with descriptor");
+    if decoded_limit.is_none() {
+        unknown.push("fileAttachments.maxUploadBytes");
+    }
+    flags.insert(
+        "fileAttachments.maxUploadBytes".into(),
+        decoded_limit.map(Value::from).unwrap_or(Value::Null),
+    );
     Ok(json!({
         "environment_capabilities": unknown.is_empty(),
         "capabilities": flags,
@@ -504,5 +514,74 @@ fn main() {
             println!("{}", json!({"status":"FAIL","stage":stage}));
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use okilum_t3::{stream::NativeEnvironmentCapabilities, ServerIdentity};
+
+    fn profile(limit: Option<u64>) -> NativeEnvironmentProfile {
+        NativeEnvironmentProfile {
+            identity: ServerIdentity {
+                environment_id: "env-1".into(),
+                label: "test".into(),
+            },
+            capabilities: NativeEnvironmentCapabilities {
+                question_attachments: Some(true),
+                attachment_uploads: Some(true),
+                file_attachment_max_upload_bytes: limit,
+            },
+        }
+    }
+
+    fn descriptor(limit: Option<u64>) -> Value {
+        let mut caps = json!({
+            "questionAttachments": true,
+            "attachmentUploads": true,
+        });
+        if let Some(bytes) = limit {
+            caps["fileAttachments"] = json!({ "maxUploadBytes": bytes });
+        }
+        json!({
+            "environmentId": "env-1",
+            "capabilities": caps,
+        })
+    }
+
+    #[test]
+    fn direct_route_higher_upload_limit_passes_while_lower_or_mismatched_fails() {
+        let base = 50 * 1024 * 1024;
+        let direct = 2 * 1024 * 1024 * 1024;
+
+        let equal =
+            environment_capabilities(&profile(Some(base)), &descriptor(Some(base))).unwrap();
+        assert_eq!(equal["environment_capabilities"], true);
+        assert_eq!(
+            equal["capabilities"]["fileAttachments.maxUploadBytes"],
+            base
+        );
+
+        let raised =
+            environment_capabilities(&profile(Some(direct)), &descriptor(Some(base))).unwrap();
+        assert_eq!(raised["environment_capabilities"], true);
+        assert_eq!(
+            raised["capabilities"]["fileAttachments.maxUploadBytes"],
+            direct
+        );
+
+        assert!(
+            environment_capabilities(&profile(Some(base - 1)), &descriptor(Some(base))).is_err()
+        );
+        assert!(environment_capabilities(&profile(None), &descriptor(Some(base))).is_err());
+        assert!(environment_capabilities(&profile(Some(base)), &descriptor(None)).is_err());
+
+        let both_absent = environment_capabilities(&profile(None), &descriptor(None)).unwrap();
+        assert_eq!(both_absent["environment_capabilities"], false);
+        assert_eq!(
+            both_absent["capability_unknown"],
+            json!(["fileAttachments.maxUploadBytes"])
+        );
     }
 }

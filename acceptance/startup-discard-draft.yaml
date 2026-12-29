@@ -25,7 +25,7 @@ steps:
     text: Draft discarded
     text_absent: Golden Scratch
   - id: undo-discard
-    click: [1299, 706]
+    click: [1299, 668]
     wait: 1.0
     text: Draft restored
   - id: restored-on-start-screen

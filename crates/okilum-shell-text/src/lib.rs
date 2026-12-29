@@ -95,6 +95,7 @@ pub mod reader_view_query_ui;
 pub mod source_presentation;
 pub mod table_grid;
 pub mod text_ranges;
+pub mod typed_preview;
 pub mod writing_modes;
 
 #[cfg(test)]
