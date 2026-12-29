@@ -151,9 +151,10 @@ the quitting process starts Okilum again as its very last act, with
   that has not confirmed yet.
 - From the moment of a SIGTERM, or once an update helper waits for the end, no
   link is answered "OK", also while Okilum still saves. On macOS a logout and
-  Quit from the Dock count only when the quit handler of the queue runs. After a SIGTERM or a logout the start of that link opens it if the lock
-  becomes free while it still asks, about a second. In an update restart it hands
-  the link to the new version if that is up by then. Otherwise its window says
+  Quit from the Dock count only when the quit handler of the queue runs. After a
+  SIGTERM or a logout the start of that link opens it if the lock becomes free
+  while it still asks, about a second. In an update restart it hands the link to
+  the new version if that is up by then. Otherwise its window says
   that Okilum is closing or restarting. If the updater cancels the quit, links
   are answered again.
 - These are still lost: a link that was answered before that moment and not

@@ -107,6 +107,8 @@ pub(super) fn refresh_sync_helper(access: okilum_t3::NetworkAccess) {
     let spawned = std::thread::Builder::new().name("sync-helper-refresh".into()).spawn(move || {
         // Keep the cold launch free of launchd, process and signature reads.
         std::thread::sleep(std::time::Duration::from_secs(5));
+        // A moved app takes Sync with it before anything else inspects the helper. It
+        // registers the agent, so only while Sync is on in this Reader.
         if access.allowed() {
             let _scope = access.enter();
             match sync::relocate_moved_app() {
