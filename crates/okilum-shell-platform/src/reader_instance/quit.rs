@@ -28,7 +28,7 @@ pub fn session_ended() {
     SESSION_ENDED.store(true, Ordering::SeqCst);
 }
 
-pub(super) fn closing_for_update() -> bool {
+pub fn closing_for_update() -> bool {
     STAY_CLOSED.load(Ordering::SeqCst)
 }
 
@@ -57,6 +57,12 @@ pub fn quit_cancelled() {
     BY_USER.set(false);
     STAY_CLOSED.store(false, Ordering::SeqCst);
     SESSION_ENDED.store(false, Ordering::SeqCst);
+}
+
+/// The update could not be installed: no helper waits for the end of this
+/// process. A quit that somebody asked for, or a SIGTERM, still stands.
+pub fn update_failed() {
+    STAY_CLOSED.store(false, Ordering::SeqCst);
 }
 
 /// No quit of this process starts Okilum again.

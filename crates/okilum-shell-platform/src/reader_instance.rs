@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 pub mod close_wait;
 #[path = "reader_instance/quit.rs"]
 mod quit;
-pub use quit::{parse_reopen, quit, quit_cancelled, session_ended, stay_closed, Queue};
+pub use quit::{closing_for_update, parse_reopen, quit, quit_cancelled, session_ended};
+pub use quit::{stay_closed, update_failed, Queue};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Endpoint {

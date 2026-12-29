@@ -751,3 +751,24 @@ fn a_request_before_a_sigterm_quit_begins_is_not_answered(cx: &mut TestAppContex
     }
     refused_before_the_quit_begins(session_ended, cx);
 }
+
+/// #4352: an update that could not be installed takes back its own mark only.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_update_leaves_a_sigterm_standing() {
+    if !crate::full_disk::in_child(
+        "reader_instance::quit_tests::a_failed_update_leaves_a_sigterm_standing",
+    ) {
+        return;
+    }
+    stay_closed();
+    assert!(quit::closing_for_update() && quit::takes_nothing(true));
+    update_failed();
+    assert!(!quit::closing_for_update() && !quit::takes_nothing(true));
+    stay_closed();
+    session_ended();
+    update_failed();
+    assert!(quit::takes_nothing(true), "the session still ends");
+    quit_cancelled();
+    assert!(!quit::takes_nothing(true));
+}

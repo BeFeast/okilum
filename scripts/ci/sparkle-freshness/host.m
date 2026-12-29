@@ -480,6 +480,9 @@ static void RestartAfterWarmRun(void);
         if ([mode isEqualToString:@"delay"]) {
             Trace(@"original delegate delayed first termination");
             NSTimer *decision = [NSTimer timerWithTimeInterval:0.2 repeats:NO block:^(NSTimer *timer) {
+#ifdef TS_HAS_TERMINATING_FOR_UPDATE
+                if (!okilum_updater_terminating()) exit(81);
+#endif
                 Trace(@"original delegate resolved delayed termination NO");
                 TSFirstTerminationResolved = YES;
                 [sender replyToApplicationShouldTerminate:NO];
