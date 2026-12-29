@@ -1,5 +1,5 @@
 diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
-index 5f5ba2c3..bf393317 100644
+index 5f5ba2c..3a3c931 100644
 --- a/crates/base/src/input/base/state.rs
 +++ b/crates/base/src/input/base/state.rs
 @@ -587,6 +587,9 @@ pub struct InputBaseState<M: InputModeKind> {
@@ -22,16 +22,24 @@ index 5f5ba2c3..bf393317 100644
              document_newlines: false,
              keep_leading_bom: false,
              exact_replacement: false,
-@@ -1787,6 +1793,8 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -1787,11 +1793,16 @@ impl<M: InputModeKind> InputBaseState<M> {
          window: &mut Window,
          cx: &mut Context<Self>,
      ) {
++        let old_text = self.text.to_string();
 +        self.exact_clipboard.invalidate();
-+        self.exact_clipboard.clear_anchors();
          let content = value.into();
          self.inline_tokens = None;
          self.undo_manager.set_ignoring(true);
-@@ -1893,6 +1901,66 @@ impl<M: InputModeKind> InputBaseState<M> {
+         self.emit_events = false;
+         self.replace_text(content.text().clone(), window, cx);
++        let new_text = self.text.to_string();
++        self.exact_clipboard
++            .adjust_anchors_for_reload(&old_text, &new_text);
+         self.ime_original_text = None;
+         self.install_tokens(content);
+         self.undo_manager.set_ignoring(false);
+@@ -1893,6 +1904,66 @@ impl<M: InputModeKind> InputBaseState<M> {
          true
      }
  
@@ -98,7 +106,7 @@ index 5f5ba2c3..bf393317 100644
      /// Runs the editor's native paste path (including exact clipboard / smart paste)
      /// when focus is held by an external Live Preview host.
      pub fn trigger_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-@@ -2555,6 +2623,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -2555,6 +2626,7 @@ impl<M: InputModeKind> InputBaseState<M> {
          let text: SharedString = value.into();
          self.text = Rope::from(self.normalize_input(&text).as_ref());
          self.exact_clipboard.invalidate();
@@ -106,7 +114,7 @@ index 5f5ba2c3..bf393317 100644
          if let Some(diagnostics) = self.mode.diagnostics_mut() {
              diagnostics.reset(&self.text)
          }
-@@ -4611,14 +4680,60 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -4611,14 +4683,75 @@ impl<M: InputModeKind> InputBaseState<M> {
          .detach();
      }
  
@@ -161,8 +169,23 @@ index 5f5ba2c3..bf393317 100644
 +    pub fn take_paste_anchor(
 +        &mut self,
 +        id: super::clipboard::TrackedPasteAnchor,
-+    ) -> Option<Range<usize>> {
++    ) -> Option<super::clipboard::TrackedAnchorResolution> {
 +        self.exact_clipboard.take_anchor(id)
++    }
++
++    /// Release a tracked paste anchor without inserting anything.
++    pub fn release_paste_anchor(&mut self, id: super::clipboard::TrackedPasteAnchor) {
++        self.exact_clipboard.release_anchor(id);
++    }
++
++    /// Mark which tracked paste anchor is currently inserting its follow-up
++    /// result so later pastes at the same offset move behind it and earlier
++    /// pastes stay before it.
++    pub fn set_inserting_paste_anchor(
++        &mut self,
++        anchor: Option<super::clipboard::TrackedPasteAnchor>,
++    ) {
++        self.exact_clipboard.set_inserting_anchor(anchor);
 +    }
 +
 +    /// Notify the window if this editor is dropped while an async exact
@@ -175,7 +198,7 @@ index 5f5ba2c3..bf393317 100644
      }
  
      fn paste_exact(
-@@ -4649,13 +4764,37 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -4649,13 +4782,37 @@ impl<M: InputModeKind> InputBaseState<M> {
              cx.emit(ClipboardPasteEvent::Failed(ClipboardReadError::Unsupported));
              return;
          };
@@ -219,7 +242,7 @@ index 5f5ba2c3..bf393317 100644
          let context = super::clipboard::PasteContext {
              mode,
              source: self.value(),
-@@ -4664,35 +4803,66 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -4664,35 +4821,66 @@ impl<M: InputModeKind> InputBaseState<M> {
          if let Some(result) = provider.read_paste_now(&context, cx) {
              // Read inside the paste command: the request completes before
              // anything else can run, so it applies to the state it was made in.
@@ -296,7 +319,7 @@ index 5f5ba2c3..bf393317 100644
          result: Result<Option<String>, ClipboardReadError>,
          window: &mut Window,
          cx: &mut Context<Self>,
-@@ -4700,12 +4870,179 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -4700,16 +4888,204 @@ impl<M: InputModeKind> InputBaseState<M> {
          match result {
              Ok(Some(text)) => {
                  let text = self.clipboard_newlines(&text);
@@ -479,8 +502,35 @@ index 5f5ba2c3..bf393317 100644
 +                    bytes: inserted_len,
                  });
              }
-             Ok(None) => cx.emit(ClipboardPasteEvent::Failed(ClipboardReadError::Unavailable)),
-@@ -4860,14 +5197,18 @@ impl<M: InputModeKind> InputBaseState<M> {
+-            Ok(None) => cx.emit(ClipboardPasteEvent::Failed(ClipboardReadError::Unavailable)),
+-            Err(error) => cx.emit(ClipboardPasteEvent::Failed(error)),
++            Ok(None) => {
++                self.last_exact_paste_range = None;
++                let active = targets
++                    .get(active_index)
++                    .or_else(|| targets.first())
++                    .cloned()
++                    .map(|t| self.after_leading_bom(t))
++                    .filter(|t| {
++                        t.start <= t.end
++                            && t.end <= self.text.len()
++                            && self.text.is_char_boundary(t.start)
++                            && self.text.is_char_boundary(t.end)
++                    });
++                self.last_exact_paste_active_range = active;
++                cx.emit(ClipboardPasteEvent::Failed(
++                    ClipboardReadError::Unavailable,
++                ));
++            }
++            Err(error) => {
++                self.last_exact_paste_range = None;
++                self.last_exact_paste_active_range = None;
++                cx.emit(ClipboardPasteEvent::Failed(error));
++            }
+         }
+     }
+ 
+@@ -4860,14 +5236,25 @@ impl<M: InputModeKind> InputBaseState<M> {
          selection_after: Option<CursorSelection>,
      ) -> bool {
          self.document_revision = self.document_revision.wrapping_add(1);
@@ -491,7 +541,14 @@ index 5f5ba2c3..bf393317 100644
 +        if self.undo_manager.is_ignoring() {
 +            self.exact_clipboard.invalidate();
 +        } else {
-+            self.exact_clipboard.adjust_for_edit(&range, new_text.len());
++            let old_slice = text.slice(range.clone()).to_string();
++            let make_old = || SharedString::new(text.to_string());
++            self.exact_clipboard.adjust_for_edit_detailed(
++                &range,
++                new_text.len(),
++                false,
++                Some((&old_slice, new_text, &make_old)),
++            );
 +        }
 +        let token_delta = self.edit_tokens(&range, new_text.len());
          if self.undo_manager.is_ignoring() {
@@ -503,16 +560,17 @@ index 5f5ba2c3..bf393317 100644
          let old_text = text.slice(range.clone()).to_string();
          let new_range = range.start..range.start + new_text.len();
  
-@@ -5111,7 +5452,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -5111,7 +5498,8 @@ impl<M: InputModeKind> InputBaseState<M> {
              let old_text = self.text.clone();
              self.text.replace(range.clone(), new_text);
              self.document_revision = self.document_revision.wrapping_add(1);
 -            self.exact_clipboard.invalidate();
-+            self.exact_clipboard.adjust_for_edit(&range, new_text.len());
++            self.exact_clipboard
++                .adjust_for_edit_detailed(&range, new_text.len(), undo, None);
              if token_aware {
                  self.replay_tokens(
                      &raw_range,
-@@ -5264,7 +5605,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -5264,7 +5652,7 @@ impl<M: InputModeKind> InputBaseState<M> {
          if active.start != start || active.end != end {
              active.start = start;
              active.end = end;
@@ -521,7 +579,7 @@ index 5f5ba2c3..bf393317 100644
          }
      }
  
-@@ -5277,7 +5618,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -5277,7 +5665,7 @@ impl<M: InputModeKind> InputBaseState<M> {
              active.start = offset;
              active.end = offset;
              active.reversed = false;
@@ -530,7 +588,7 @@ index 5f5ba2c3..bf393317 100644
          }
      }
  
-@@ -5530,7 +5871,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -5530,7 +5918,7 @@ impl<M: InputModeKind> InputBaseState<M> {
          self.active_selection_mut().reversed = false;
          self.selected_unit = None;
          self.select_to(head, cx);
@@ -539,7 +597,7 @@ index 5f5ba2c3..bf393317 100644
      }
  
      /// Add `range` as an additional selection, keeping the existing ones —
-@@ -5567,6 +5908,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -5567,6 +5955,7 @@ impl<M: InputModeKind> InputBaseState<M> {
          selection.column_anchor = self.preferred_column_for(end);
          self.selections.add(selection);
          self.selections.merge_overlapping();
@@ -547,7 +605,7 @@ index 5f5ba2c3..bf393317 100644
          self.scroll_to(end, None, cx);
          cx.notify();
      }
-@@ -5893,7 +6235,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -5893,7 +6282,7 @@ impl<M: InputModeKind> InputBaseState<M> {
          M::clear_inline_completion(self, cx);
  
          if self.cursor_line_end_affinity != line_end_affinity {
@@ -556,7 +614,7 @@ index 5f5ba2c3..bf393317 100644
          }
          self.cursor_line_end_affinity = line_end_affinity;
          let offset = self.cursor_boundary(offset, Bias::Left);
-@@ -6845,7 +7187,6 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
+@@ -6845,7 +7234,6 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
          let had_marked_range = self.ime_marked_range.take().is_some();
          if had_marked_range {
              self.note_ime_commit(cx);
@@ -564,7 +622,7 @@ index 5f5ba2c3..bf393317 100644
          }
          self.undo_manager.commit_transaction();
          // Unmarking keeps the preedit as committed text, which marked edits
-@@ -6947,12 +7288,22 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
+@@ -6947,12 +7335,22 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
                  && !self.selections.is_single();
              if multi_cursor {
                  self.selections.merge_overlapping();
@@ -590,7 +648,7 @@ index 5f5ba2c3..bf393317 100644
                  // One keystroke across several cursors is one batch, committed
                  // with the intent of the keystroke so a run of them coalesces
                  // into one undo just like single-cursor typing.
-@@ -7057,6 +7408,8 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
+@@ -7057,6 +7455,8 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
          if mask_changed {
              // Masking rewrites the whole document, so ranges recorded against
              // the old text no longer point at anything.
@@ -599,7 +657,7 @@ index 5f5ba2c3..bf393317 100644
              M::reset_annotations(self);
          } else {
              M::adjust_annotations(self, &range, new_text.len());
-@@ -7250,10 +7603,8 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
+@@ -7250,10 +7650,8 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
              // Cancel selection, when cancel IME input.
              self.set_cursor_to(range.start);
              self.ime_marked_range = None;
@@ -610,7 +668,7 @@ index 5f5ba2c3..bf393317 100644
              let new_range = new_selected_range_utf16
                  .as_ref()
                  .map(|range_utf16| {
-@@ -17699,14 +18050,22 @@ mod tests {
+@@ -17699,14 +18097,22 @@ mod tests {
              v.update(|_, cx| {
                  view.input.update(cx, |state, _| {
                      let expected = match scenario {
@@ -636,7 +694,7 @@ index 5f5ba2c3..bf393317 100644
                  })
              });
              assert!(
-@@ -17904,8 +18263,16 @@ mod tests {
+@@ -17904,8 +18310,16 @@ mod tests {
              }
              v.update(|window, cx| {
                  view.input.update(cx, |state, cx| {
@@ -656,18 +714,60 @@ index 5f5ba2c3..bf393317 100644
                          state.undo(&Undo, window, cx);
                          assert_eq!(state.value().as_ref(), "ac");
 diff --git a/crates/base/src/input/clipboard.rs b/crates/base/src/input/clipboard.rs
-index 8f61ffe7..1021e254 100644
+index 8f61ffe..ac84319 100644
 --- a/crates/base/src/input/clipboard.rs
 +++ b/crates/base/src/input/clipboard.rs
-@@ -91,38 +91,194 @@ pub struct PasteContext {
+@@ -91,38 +91,338 @@ pub struct PasteContext {
      pub selection: std::ops::Range<usize>,
  }
  
 +/// Opaque handle to a source range tracked through edits inside an editor
 +/// for a deferred paste follow-up (file copy, image save, rich text, title
 +/// fetch). Released when the follow-up finishes.
-+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 +pub struct TrackedPasteAnchor(u64);
++
++/// Result of resolving a [`TrackedPasteAnchor`] when its deferred paste
++/// follow-up completes.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum TrackedAnchorResolution {
++    /// The exact byte range, tracked continuously through edits and reloads.
++    Exact(std::ops::Range<usize>),
++    /// The editor text was replaced across the anchor (a note reload or a
++    /// whole-block rewrite). The caller should search for the place by
++    /// surrounding context taken from `old_text` at `old_offset`.
++    FallbackSearch {
++        old_text: gpui::SharedString,
++        old_offset: usize,
++    },
++    /// The user deleted the place itself; nothing should be inserted.
++    Deleted,
++}
++
++/// Represent changing `old` into `new` as one minimal byte-range edit
++/// `(old_range, new_len)` on UTF-8 character boundaries by stripping the
++/// longest common prefix and suffix.
++pub(super) fn diff_single_edit(old: &str, new: &str) -> (std::ops::Range<usize>, usize) {
++    let mut prefix = 0;
++    for (a, b) in old.chars().zip(new.chars()) {
++        if a != b {
++            break;
++        }
++        prefix += a.len_utf8();
++    }
++    let old_rem = &old[prefix..];
++    let new_rem = &new[prefix..];
++    let mut suffix = 0;
++    for (a, b) in old_rem.chars().rev().zip(new_rem.chars().rev()) {
++        if a != b {
++            break;
++        }
++        suffix += a.len_utf8();
++    }
++    let old_end = old.len() - suffix;
++    let new_len = new.len() - prefix - suffix;
++    (prefix..old_end, new_len)
++}
 +
 +pub(super) type OrphanedCancelCallback = std::rc::Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>;
 +
@@ -756,7 +856,8 @@ index 8f61ffe7..1021e254 100644
 -    pending: Option<(u64, ClipboardReadRequest)>,
 +    pending: Option<PendingPaste>,
 +    next_anchor_id: u64,
-+    anchors: Vec<(TrackedPasteAnchor, Option<std::ops::Range<usize>>)>,
++    anchors: Vec<(TrackedPasteAnchor, TrackedAnchorResolution)>,
++    inserting_anchor: Option<TrackedPasteAnchor>,
 +}
 +impl Drop for ClipboardSession {
 +    fn drop(&mut self) {
@@ -777,28 +878,129 @@ index 8f61ffe7..1021e254 100644
 -    pub(super) fn begin(&mut self) -> Result<(u64, u64, ClipboardReadRequest), ClipboardReadError> {
 +    pub(super) fn clear_anchors(&mut self) {
 +        for (_, slot) in &mut self.anchors {
-+            *slot = None;
++            *slot = TrackedAnchorResolution::Deleted;
 +        }
 +    }
 +    pub(super) fn track_anchor(&mut self, range: std::ops::Range<usize>) -> TrackedPasteAnchor {
 +        self.next_anchor_id = self.next_anchor_id.wrapping_add(1);
 +        let id = TrackedPasteAnchor(self.next_anchor_id);
-+        self.anchors.push((id, Some(range)));
++        self.anchors.push((id, TrackedAnchorResolution::Exact(range)));
 +        id
 +    }
-+    pub(super) fn take_anchor(&mut self, id: TrackedPasteAnchor) -> Option<std::ops::Range<usize>> {
++    pub(super) fn take_anchor(&mut self, id: TrackedPasteAnchor) -> Option<TrackedAnchorResolution> {
 +        let pos = self.anchors.iter().position(|(k, _)| *k == id)?;
-+        self.anchors.swap_remove(pos).1
++        Some(self.anchors.swap_remove(pos).1)
++    }
++    pub(super) fn release_anchor(&mut self, id: TrackedPasteAnchor) {
++        if let Some(pos) = self.anchors.iter().position(|(k, _)| *k == id) {
++            self.anchors.swap_remove(pos);
++        }
++    }
++    pub(super) fn set_inserting_anchor(&mut self, anchor: Option<TrackedPasteAnchor>) {
++        self.inserting_anchor = anchor;
++    }
++    pub(super) fn adjust_anchors_for_reload(&mut self, old_text: &str, new_text: &str) {
++        if self.anchors.is_empty() {
++            return;
++        }
++        let (edit, new_len) = diff_single_edit(old_text, new_text);
++        let mut old_shared: Option<gpui::SharedString> = None;
++        for (_, slot) in &mut self.anchors {
++            let TrackedAnchorResolution::Exact(range) = slot else {
++                continue;
++            };
++            match adjust_target(range.clone(), &edit, new_len) {
++                Some(next) => *slot = TrackedAnchorResolution::Exact(next),
++                None => {
++                    let old_offset = range.start;
++                    let text = old_shared
++                        .get_or_insert_with(|| gpui::SharedString::new(old_text))
++                        .clone();
++                    *slot = TrackedAnchorResolution::FallbackSearch {
++                        old_text: text,
++                        old_offset,
++                    };
++                }
++            }
++        }
 +    }
 +    pub(super) fn note_selection_changed(&mut self) {
 +        if let Some(pending) = &mut self.pending {
 +            pending.user_moved_or_edited = true;
 +        }
 +    }
++    #[cfg(test)]
 +    pub(super) fn adjust_for_edit(&mut self, edit: &std::ops::Range<usize>, new_len: usize) {
-+        for (_, slot) in &mut self.anchors {
-+            if let Some(range) = slot.take() {
-+                *slot = adjust_target(range, edit, new_len);
++        self.adjust_for_edit_detailed(edit, new_len, false, None);
++    }
++    pub(super) fn adjust_for_edit_detailed(
++        &mut self,
++        edit: &std::ops::Range<usize>,
++        new_len: usize,
++        is_undo: bool,
++        block_rewrite: Option<(&str, &str, &dyn Fn() -> gpui::SharedString)>,
++    ) {
++        let (anchor_edit, anchor_new_len, allow_fallback) =
++            if let Some((old_slice, new_slice, _)) = block_rewrite {
++                if !old_slice.is_empty() && !new_slice.is_empty() {
++                    let (rel_edit, min_new_len) = diff_single_edit(old_slice, new_slice);
++                    let fallback = old_slice.contains('\n')
++                        || new_slice.contains('\n')
++                        || (old_slice.len() > 1 && new_slice.len() > 1);
++                    (
++                        (edit.start + rel_edit.start)..(edit.start + rel_edit.end),
++                        min_new_len,
++                        fallback,
++                    )
++                } else {
++                    (edit.clone(), new_len, false)
++                }
++            } else {
++                (edit.clone(), new_len, false)
++            };
++        let mut full_old: Option<gpui::SharedString> = None;
++        for (anchor_id, slot) in &mut self.anchors {
++            let TrackedAnchorResolution::Exact(range) = slot else {
++                continue;
++            };
++            if let Some(source_id) = self.inserting_anchor {
++                if range.start == range.end
++                    && anchor_edit.start == range.start
++                    && anchor_edit.end == range.start
++                {
++                    if *anchor_id > source_id {
++                        let next = range.start + anchor_new_len;
++                        *slot = TrackedAnchorResolution::Exact(next..next);
++                    }
++                    continue;
++                }
++            }
++            if is_undo
++                && range.start == range.end
++                && anchor_edit.start == range.start
++                && anchor_edit.end == range.start
++                && anchor_new_len > 0
++            {
++                let next = range.start + anchor_new_len;
++                *slot = TrackedAnchorResolution::Exact(next..next);
++                continue;
++            }
++            match adjust_target(range.clone(), &anchor_edit, anchor_new_len) {
++                Some(next) => *slot = TrackedAnchorResolution::Exact(next),
++                None => {
++                    if allow_fallback {
++                        if let Some((_, _, make_old)) = block_rewrite {
++                            let old_offset = range.start;
++                            let text = full_old.get_or_insert_with(make_old).clone();
++                            *slot = TrackedAnchorResolution::FallbackSearch {
++                                old_text: text,
++                                old_offset,
++                            };
++                            continue;
++                        }
++                    }
++                    *slot = TrackedAnchorResolution::Deleted;
++                }
 +            }
 +        }
 +        let Some(pending) = &mut self.pending else {
@@ -864,7 +1066,7 @@ index 8f61ffe7..1021e254 100644
      }
  }
  
-@@ -132,15 +288,70 @@ mod tests {
+@@ -132,15 +432,103 @@ mod tests {
      #[test]
      fn projection_clipboard_busy_preserves_first_and_aba_cancels() {
          let mut session = ClipboardSession::default();
@@ -929,15 +1131,48 @@ index 8f61ffe7..1021e254 100644
 +        let a = session.track_anchor(2..2);
 +        let b = session.track_anchor(10..10);
 +        session.adjust_for_edit(&(2..2), 1); // type X at Hi|
-+        assert_eq!(session.take_anchor(a), Some(2..2));
++        assert_eq!(session.take_anchor(a), Some(TrackedAnchorResolution::Exact(2..2)));
 +        // Anchor b shifted by +1 from edit at 2..2.
 +        session.adjust_for_edit(&(10..11), 0); // Backspace right before b (11 -> 10)
 +        session.adjust_for_edit(&(10..10), 1); // type X
 +        session.adjust_for_edit(&(10..11), 0); // Undo typed X
-+        assert_eq!(session.take_anchor(b), Some(10..10));
-+        // Deleting across an anchor invalidates it.
++        assert_eq!(session.take_anchor(b), Some(TrackedAnchorResolution::Exact(10..10)));
++        // Deleting across an anchor marks it Deleted (not FallbackSearch).
 +        let c = session.track_anchor(6..6);
 +        session.adjust_for_edit(&(4..8), 0);
-+        assert_eq!(session.take_anchor(c), None);
++        assert_eq!(session.take_anchor(c), Some(TrackedAnchorResolution::Deleted));
++
++        // Reload elsewhere moves anchor via diff_single_edit; reload at anchor falls back.
++        let r1 = session.track_anchor(5..5);
++        let r2 = session.track_anchor(8..8);
++        session.adjust_anchors_for_reload("alpha beta gamma", "PREFIX\nalpha beta gamma");
++        assert_eq!(session.take_anchor(r1), Some(TrackedAnchorResolution::Exact(12..12)));
++        session.adjust_anchors_for_reload("PREFIX\nalpha beta gamma", "PREFIX\nalpha XXXX gamma");
++        assert_eq!(
++            session.take_anchor(r2),
++            Some(TrackedAnchorResolution::FallbackSearch {
++                old_text: gpui::SharedString::new("PREFIX\nalpha beta gamma"),
++                old_offset: 15,
++            })
++        );
++
++        // Two follow-ups at the same offset preserve paste order regardless of completion order.
++        let p1 = session.track_anchor(2..2);
++        let p2 = session.track_anchor(2..2);
++        // Case 1: p1 finishes first -> p2 moves behind p1's insert.
++        session.set_inserting_anchor(Some(p1));
++        session.adjust_for_edit(&(2..2), 9);
++        session.set_inserting_anchor(None);
++        assert_eq!(session.take_anchor(p2), Some(TrackedAnchorResolution::Exact(11..11)));
++        session.release_anchor(p1);
++
++        let q1 = session.track_anchor(2..2);
++        let q2 = session.track_anchor(2..2);
++        // Case 2: q2 finishes first -> q1 stays before q2's insert.
++        session.set_inserting_anchor(Some(q2));
++        session.adjust_for_edit(&(2..2), 9);
++        session.set_inserting_anchor(None);
++        assert_eq!(session.take_anchor(q1), Some(TrackedAnchorResolution::Exact(2..2)));
++        session.release_anchor(q2);
      }
  }

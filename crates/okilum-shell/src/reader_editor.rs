@@ -1616,27 +1616,28 @@ impl Reader {
                     Some(crate::note_paste::router::FollowUp::RemoteImages { .. })
                 );
                 if let Some(mut follow_up) = pending.follow_up {
-                    // #4532: track the active paste target through later edits
-                    // inside this editor and retarget the text fallback anchor
-                    // to the active target (not the first target in the doc).
-                    let tracked = if matches!(event, ClipboardPasteEvent::Applied { .. }) {
-                        input
-                            .read(cx)
-                            .last_exact_paste_active_range()
-                            .map(|active_range| {
-                                let current = input.read(cx).value();
-                                okilum_shell_platform::reader_paste_jobs::retarget(
-                                    &mut follow_up,
-                                    crate::note_paste::anchor::Anchor::at(
-                                        current.as_ref(),
-                                        active_range.start,
-                                    ),
-                                );
-                                input.update(cx, |state, _| state.track_paste_anchor(active_range))
-                            })
-                    } else {
-                        None
-                    };
+                    // #4532: every paste with a follow-up gets a tracked active
+                    // place — whether text was inserted (`Applied`) or only a
+                    // follow-up ran (`Failed(Unavailable)`), on both quick and
+                    // async paths.
+                    let tracked = matches!(
+                        event,
+                        ClipboardPasteEvent::Applied { .. }
+                            | ClipboardPasteEvent::Failed(ClipboardReadError::Unavailable)
+                    )
+                    .then(|| input.read(cx).last_exact_paste_active_range())
+                    .flatten()
+                    .map(|active_range| {
+                        let current = input.read(cx).value();
+                        okilum_shell_platform::reader_paste_jobs::retarget(
+                            &mut follow_up,
+                            crate::note_paste::anchor::Anchor::at(
+                                current.as_ref(),
+                                active_range.start,
+                            ),
+                        );
+                        input.update(cx, |state, _| state.track_paste_anchor(active_range))
+                    });
                     // Decided and tracked at the paste, run after the downloads.
                     let upload_after = match event {
                         ClipboardPasteEvent::Applied { bytes, .. } if downloads => {

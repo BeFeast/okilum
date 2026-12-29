@@ -1,0 +1,793 @@
+//! Round 4 matrix tests for #4532: every case runs on BOTH ways
+//! (`quick` = read inside the paste command like Linux/macOS, and
+//! `async` = background read like Windows).
+use gpui::EntityInputHandler as _;
+use gpui_component::input::clipboard::{
+    ClipboardReadError as Error, ClipboardReadRequest, ExactClipboardProvider, PasteContext,
+};
+use gpui_component::input::{Backspace, EditorState, Paste, Undo};
+use okilum_shell::windows_note_clipboard_reader_fixture::{self as harness, ClipboardReader};
+use okilum_shell_editor::editor_ext::EditorSourceExt as _;
+use okilum_shell_platform::note_paste;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+type ClipboardResult = Result<Option<String>, Error>;
+
+struct MatrixProvider {
+    quick: bool,
+    outbox: note_paste::PasteOutbox,
+    immediate: Mutex<Option<ClipboardResult>>,
+    follow_up: Mutex<Option<note_paste::router::FollowUp>>,
+    receiver: Mutex<Option<futures::channel::oneshot::Receiver<ClipboardResult>>>,
+}
+
+impl MatrixProvider {
+    fn quick(
+        outbox: note_paste::PasteOutbox,
+        immediate: ClipboardResult,
+        follow_up: Option<note_paste::router::FollowUp>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            quick: true,
+            outbox,
+            immediate: Mutex::new(Some(immediate)),
+            follow_up: Mutex::new(follow_up),
+            receiver: Mutex::new(None),
+        })
+    }
+
+    fn delayed(
+        outbox: note_paste::PasteOutbox,
+        follow_up: Option<note_paste::router::FollowUp>,
+    ) -> (
+        Arc<Self>,
+        futures::channel::oneshot::Sender<ClipboardResult>,
+    ) {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        (
+            Arc::new(Self {
+                quick: false,
+                outbox,
+                immediate: Mutex::new(None),
+                follow_up: Mutex::new(follow_up),
+                receiver: Mutex::new(Some(rx)),
+            }),
+            tx,
+        )
+    }
+}
+
+impl ExactClipboardProvider for MatrixProvider {
+    fn read_paste_now(&self, _: &PasteContext, _: &gpui::App) -> Option<ClipboardResult> {
+        if !self.quick {
+            return None;
+        }
+        if let Ok(mut slot) = self.outbox.lock() {
+            slot.request = None;
+            slot.follow_up = self.follow_up.lock().unwrap().take();
+        }
+        Some(self.immediate.lock().unwrap().take().unwrap_or(Ok(None)))
+    }
+
+    fn read_text(
+        &self,
+        request: ClipboardReadRequest,
+        cx: &gpui::App,
+    ) -> gpui::Task<ClipboardResult> {
+        let rx = self.receiver.lock().unwrap().take().unwrap();
+        let outbox = self.outbox.clone();
+        let follow_up = self.follow_up.lock().unwrap().take();
+        cx.foreground_executor().spawn(async move {
+            let res = rx.await.unwrap();
+            if let Ok(mut slot) = outbox.lock() {
+                slot.request = Some(request);
+                slot.follow_up = follow_up;
+            }
+            res
+        })
+    }
+}
+
+fn route_file(
+    root: &Path,
+    note_rel: &str,
+    source: &str,
+    selection: std::ops::Range<usize>,
+    file: &Path,
+    ask_above: Option<u64>,
+) -> note_paste::router::Routed {
+    note_paste::router::route(
+        &note_paste::DroppedFiles(vec![file.to_path_buf()]),
+        &note_paste::router::RouteContext {
+            image_options: note_paste::image_import::Options::disabled(),
+            mode: note_paste::router::Mode::Smart,
+            source,
+            selection,
+            vault_root: root,
+            note_rel: Some(note_rel),
+            stamp: "20261229120000",
+            ask_above,
+            attachment_folder: None,
+        },
+    )
+    .unwrap()
+}
+
+fn open_note<'a>(
+    initial: &str,
+    cx: &'a mut gpui::TestAppContext,
+) -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    ClipboardReader,
+    &'a mut gpui::VisualTestContext,
+    gpui::Entity<EditorState>,
+) {
+    cx.update(|cx| {
+        harness::init(cx);
+        note_paste::install_menu(cx);
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("vault");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("note.md"), initial).unwrap();
+    let (reader, visual) = ClipboardReader::open(
+        root.clone(),
+        root.join("note.md"),
+        temp.path().join("index"),
+        temp.path().join("state"),
+        cx,
+    );
+    visual.run_until_parked();
+    visual.update(|w, cx| reader.toggle_source(w, cx));
+    visual.run_until_parked();
+    let input = visual.update(|_, cx| reader.source_input(cx).unwrap());
+    (temp, root, reader, visual, input)
+}
+
+type PendingAsyncRead = (
+    futures::channel::oneshot::Sender<ClipboardResult>,
+    Option<String>,
+);
+
+/// Start a file paste on `quick` (read_paste_now returns Ok(None) for caret,
+/// Ok(Some("")) for non-empty selection) or `async` (held on oneshot, then
+/// released with the exact same `Ok(routed.insert)`).
+fn start_file_paste(
+    quick: bool,
+    routed: note_paste::router::Routed,
+    reader: &ClipboardReader,
+    input: &gpui::Entity<EditorState>,
+    visual: &mut gpui::VisualTestContext,
+) -> Option<PendingAsyncRead> {
+    let outbox = visual.update(|_, cx| reader.source_paste_outbox(cx));
+    if quick {
+        // Quick path returns routed.insert directly (None for file at caret!).
+        let provider = MatrixProvider::quick(outbox, Ok(routed.insert), routed.follow_up);
+        input.update(visual, |s, cx| {
+            s.set_exact_clipboard_provider(Some(provider), cx)
+        });
+        visual.update(|w, cx| {
+            w.dispatch_action(Box::new(Paste), cx);
+        });
+        None
+    } else {
+        // Mirror `windows_note_clipboard.rs:422`: async providers turn
+        // `insert: None` with a follow-up into `Some("")` so `Outbox::take_for_event`
+        // commits on `Applied`.
+        let insert = if routed.insert.is_none() && routed.follow_up.is_some() {
+            Some(String::new())
+        } else {
+            routed.insert
+        };
+        let (provider, tx) = MatrixProvider::delayed(outbox, routed.follow_up);
+        input.update(visual, |s, cx| {
+            s.set_exact_clipboard_provider(Some(provider), cx)
+        });
+        visual.update(|w, cx| {
+            w.dispatch_action(Box::new(Paste), cx);
+        });
+        Some((tx, insert))
+    }
+}
+
+fn finish_paste(pending: Option<PendingAsyncRead>, visual: &mut gpui::VisualTestContext) {
+    if let Some((tx, insert)) = pending {
+        let _ = tx.send(Ok(insert));
+    }
+    visual.run_until_parked();
+}
+
+fn fg_type(text: &str, input: &gpui::Entity<EditorState>, visual: &mut gpui::VisualTestContext) {
+    visual.update(|w, cx| {
+        input.update(cx, |s, cx| {
+            s.replace_text_in_range(None, text, w, cx);
+        });
+    });
+}
+
+fn fg_backspace(input: &gpui::Entity<EditorState>, visual: &mut gpui::VisualTestContext) {
+    visual.update(|w, cx| {
+        w.dispatch_action(Box::new(Backspace), cx);
+    });
+    let _ = input;
+}
+
+fn fg_undo(visual: &mut gpui::VisualTestContext) {
+    visual.update(|w, cx| {
+        w.dispatch_action(Box::new(Undo), cx);
+    });
+}
+
+fn run_case_file_caret_type_after(quick: bool, cx: &mut gpui::TestAppContext) {
+    let (temp, root, reader, visual, input) = open_note("Hi", cx);
+    let file = temp.path().join("clip.txt");
+    std::fs::write(&file, b"hello").unwrap();
+    input.update(visual, |s, cx| s.set_selected_range(2..2, cx));
+    let routed = route_file(&root, "note.md", "Hi", 2..2, &file, None);
+    let tx = start_file_paste(quick, routed, &reader, &input, visual);
+    fg_type("X", &input, visual);
+    finish_paste(tx, visual);
+    let text = input.read_with(visual, |s, _| s.value().to_string());
+    let hi = text.find("Hi").unwrap();
+    let link = text
+        .find("[[clip.txt]]")
+        .unwrap_or_else(|| panic!("quick={quick}: link lost: {text:?}"));
+    let x = text.find('X').unwrap();
+    assert!(hi < link && link < x, "quick={quick}: {text:?}");
+}
+
+#[gpui::test]
+fn matrix_01_file_caret_type_after_quick(cx: &mut gpui::TestAppContext) {
+    run_case_file_caret_type_after(true, cx);
+}
+#[gpui::test]
+fn matrix_01_file_caret_type_after_async(cx: &mut gpui::TestAppContext) {
+    run_case_file_caret_type_after(false, cx);
+}
+
+fn run_case_file_caret_type_before(quick: bool, cx: &mut gpui::TestAppContext) {
+    let (temp, root, reader, visual, input) = open_note("alpha beta", cx);
+    let file = temp.path().join("clip.txt");
+    std::fs::write(&file, b"hello").unwrap();
+    input.update(visual, |s, cx| s.set_selected_range(6..6, cx));
+    let routed = route_file(&root, "note.md", "alpha beta", 6..6, &file, None);
+    let tx = start_file_paste(quick, routed, &reader, &input, visual);
+    input.update(visual, |s, cx| s.set_selected_range(0..0, cx));
+    fg_type("HEAD ", &input, visual);
+    finish_paste(tx, visual);
+    let text = input.read_with(visual, |s, _| s.value().to_string());
+    assert_eq!(text, "HEAD alpha [[clip.txt]]beta", "quick={quick}");
+}
+
+#[gpui::test]
+fn matrix_02_file_caret_type_before_quick(cx: &mut gpui::TestAppContext) {
+    run_case_file_caret_type_before(true, cx);
+}
+#[gpui::test]
+fn matrix_02_file_caret_type_before_async(cx: &mut gpui::TestAppContext) {
+    run_case_file_caret_type_before(false, cx);
+}
+
+fn run_case_file_caret_backspace_and_type(quick: bool, cx: &mut gpui::TestAppContext) {
+    let initial = "Meeting notes for today ";
+    let (temp, root, reader, visual, input) = open_note(initial, cx);
+    let file = temp.path().join("clip.txt");
+    std::fs::write(&file, b"hello").unwrap();
+    input.update(visual, |s, cx| {
+        s.set_selected_range(initial.len()..initial.len(), cx)
+    });
+    let routed = route_file(
+        &root,
+        "note.md",
+        initial,
+        initial.len()..initial.len(),
+        &file,
+        None,
+    );
+    let tx = start_file_paste(quick, routed, &reader, &input, visual);
+    fg_backspace(&input, visual);
+    fg_type("X", &input, visual);
+    finish_paste(tx, visual);
+    let text = input.read_with(visual, |s, _| s.value().to_string());
+    let today = text.find("today").unwrap();
+    let link = text
+        .find("[[clip.txt]]")
+        .unwrap_or_else(|| panic!("quick={quick}: link lost: {text:?}"));
+    let x = text.find('X').unwrap();
+    assert!(today < link && link < x, "quick={quick}: {text:?}");
+}
+
+#[gpui::test]
+fn matrix_03_file_caret_backspace_and_type_quick(cx: &mut gpui::TestAppContext) {
+    run_case_file_caret_backspace_and_type(true, cx);
+}
+#[gpui::test]
+fn matrix_03_file_caret_backspace_and_type_async(cx: &mut gpui::TestAppContext) {
+    run_case_file_caret_backspace_and_type(false, cx);
+}
+
+fn run_case_image_type_after(quick: bool, cx: &mut gpui::TestAppContext) {
+    let (temp, root, reader, visual, input) = open_note("Hi", cx);
+    let image = ::image::DynamicImage::ImageRgba8(::image::RgbaImage::from_pixel(
+        2,
+        2,
+        ::image::Rgba([10, 20, 30, 255]),
+    ));
+    let mut png = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut png, ::image::ImageFormat::Png).unwrap();
+    let follow_up = note_paste::router::FollowUp::Image {
+        image: note_paste::offer::PastedImage {
+            bytes: png.into_inner(),
+            kind: note_paste::offer::ImageKind::Png,
+            source: None,
+        },
+        vault_root: root.clone(),
+        note_rel: "note.md".into(),
+        stamp: "20261229120000".into(),
+        image_options: note_paste::image_import::Options::disabled(),
+        attachment_folder: None,
+        anchor: note_paste::anchor::Anchor::at("Hi", 2),
+    };
+    input.update(visual, |s, cx| s.set_selected_range(2..2, cx));
+    let outbox = visual.update(|_, cx| reader.source_paste_outbox(cx));
+    let tx = if quick {
+        let provider = MatrixProvider::quick(outbox, Ok(None), Some(follow_up));
+        input.update(visual, |s, cx| {
+            s.set_exact_clipboard_provider(Some(provider), cx)
+        });
+        visual.update(|w, cx| w.dispatch_action(Box::new(Paste), cx));
+        None
+    } else {
+        let (provider, tx) = MatrixProvider::delayed(outbox, Some(follow_up));
+        input.update(visual, |s, cx| {
+            s.set_exact_clipboard_provider(Some(provider), cx)
+        });
+        visual.update(|w, cx| w.dispatch_action(Box::new(Paste), cx));
+        Some((tx, Some(String::new())))
+    };
+    fg_type("X", &input, visual);
+    finish_paste(tx, visual);
+    let _ = temp;
+    let text = input.read_with(visual, |s, _| s.value().to_string());
+    let hi = text.find("Hi").unwrap();
+    let embed = text
+        .find("![[")
+        .unwrap_or_else(|| panic!("quick={quick}: image embed lost: {text:?}"));
+    let x = text.find('X').unwrap();
+    assert!(hi < embed && embed < x, "quick={quick}: {text:?}");
+}
+
+#[gpui::test]
+fn matrix_04_image_type_after_quick(cx: &mut gpui::TestAppContext) {
+    run_case_image_type_after(true, cx);
+}
+#[gpui::test]
+fn matrix_04_image_type_after_async(cx: &mut gpui::TestAppContext) {
+    run_case_image_type_after(false, cx);
+}
+
+fn run_case_reload_elsewhere(quick: bool, cx: &mut gpui::TestAppContext) {
+    let initial = "alpha beta gamma";
+    let (temp, root, reader, visual, input) = open_note(initial, cx);
+    let file = temp.path().join("clip.txt");
+    std::fs::write(&file, b"hello").unwrap();
+    input.update(visual, |s, cx| s.set_selected_range(6..6, cx));
+    let routed = route_file(&root, "note.md", initial, 6..6, &file, Some(1));
+    let tx = start_file_paste(quick, routed, &reader, &input, visual);
+    finish_paste(tx, visual);
+    visual.update(|w, cx| {
+        input.update(cx, |s, cx| {
+            s.set_value("alpha beta gamma\n\nAppended paragraph.\n", w, cx);
+        });
+    });
+    visual.simulate_prompt_answer("Copy into Vault");
+    visual.run_until_parked();
+    let text = input.read_with(visual, |s, _| s.value().to_string());
+    let link = text
+        .find("[[clip.txt]]")
+        .unwrap_or_else(|| panic!("quick={quick}: reload elsewhere lost link: {text:?}"));
+    let after = text.find("beta gamma").unwrap();
+    assert!(
+        text.starts_with("alpha ") && link >= "alpha ".len() && link < after,
+        "quick={quick}: reload elsewhere misplaced link: {text:?}"
+    );
+}
+
+#[gpui::test]
+fn matrix_05_reload_elsewhere_quick(cx: &mut gpui::TestAppContext) {
+    run_case_reload_elsewhere(true, cx);
+}
+#[gpui::test]
+fn matrix_05_reload_elsewhere_async(cx: &mut gpui::TestAppContext) {
+    run_case_reload_elsewhere(false, cx);
+}
+
+fn run_case_reload_at_place(quick: bool, cx: &mut gpui::TestAppContext) {
+    // Both first and last lines change in one reload, so `diff_single_edit`
+    // spans across `at` and triggers `FallbackSearch`, while the 48-byte
+    // surrounding context around `at` stays recognizable in the reloaded note.
+    let mid_before = "context before the paste point in the middle: alpha ";
+    let mid_after = "beta gamma :context after the paste point in the middle\n";
+    let initial = format!("first line here\n{mid_before}{mid_after}last line here\n");
+    let at = initial.find("beta gamma").unwrap();
+    let (temp, root, reader, visual, input) = open_note(&initial, cx);
+    let file = temp.path().join("clip.txt");
+    std::fs::write(&file, b"hello").unwrap();
+    input.update(visual, |s, cx| s.set_selected_range(at..at, cx));
+    let routed = route_file(&root, "note.md", &initial, at..at, &file, Some(1));
+    let tx = start_file_paste(quick, routed, &reader, &input, visual);
+    finish_paste(tx, visual);
+    let reloaded = format!("CHANGED FIRST\n{mid_before}{mid_after}CHANGED LAST\n");
+    visual.update(|w, cx| {
+        input.update(cx, |s, cx| {
+            s.set_value(reloaded, w, cx);
+        });
+    });
+    visual.simulate_prompt_answer("Copy into Vault");
+    visual.run_until_parked();
+    let text = input.read_with(visual, |s, _| s.value().to_string());
+    assert!(
+        text.contains("alpha [[clip.txt]]beta gamma"),
+        "quick={quick}: reload around place lost link: {text:?}"
+    );
+}
+
+#[gpui::test]
+fn matrix_06_reload_at_place_quick(cx: &mut gpui::TestAppContext) {
+    run_case_reload_at_place(true, cx);
+}
+#[gpui::test]
+fn matrix_06_reload_at_place_async(cx: &mut gpui::TestAppContext) {
+    run_case_reload_at_place(false, cx);
+}
+
+fn run_case_two_files_first_ends_first(quick: bool, cx: &mut gpui::TestAppContext) {
+    let initial = "alpha beta gamma";
+    let (temp, root, reader, visual, input) = open_note(initial, cx);
+    let f1 = temp.path().join("one.txt");
+    let f2 = temp.path().join("two.txt");
+    std::fs::write(&f1, b"12345").unwrap();
+    std::fs::write(&f2, b"12345").unwrap();
+    input.update(visual, |s, cx| s.set_selected_range(6..6, cx));
+    let r1 = route_file(&root, "note.md", initial, 6..6, &f1, Some(1));
+    let r2 = route_file(&root, "note.md", initial, 6..6, &f2, Some(1));
+    let tx1 = start_file_paste(quick, r1, &reader, &input, visual);
+    finish_paste(tx1, visual);
+    let tx2 = start_file_paste(quick, r2, &reader, &input, visual);
+    finish_paste(tx2, visual);
+    // Both follow-ups are now in flight at offset 6; let f1 finish first, then f2.
+    visual.simulate_prompt_answer("Copy into Vault");
+    visual.run_until_parked();
+    visual.simulate_prompt_answer("Copy into Vault");
+    visual.run_until_parked();
+    let text = input.read_with(visual, |s, _| s.value().to_string());
+    assert_eq!(
+        text, "alpha [[one.txt]][[two.txt]]beta gamma",
+        "quick={quick}"
+    );
+}
+
+#[gpui::test]
+fn matrix_07_two_files_first_ends_first_quick(cx: &mut gpui::TestAppContext) {
+    run_case_two_files_first_ends_first(true, cx);
+}
+#[gpui::test]
+fn matrix_07_two_files_first_ends_first_async(cx: &mut gpui::TestAppContext) {
+    run_case_two_files_first_ends_first(false, cx);
+}
+
+fn run_case_two_files_second_ends_first(quick: bool, cx: &mut gpui::TestAppContext) {
+    let initial = "alpha beta gamma";
+    let (temp, root, reader, visual, input) = open_note(initial, cx);
+    let f1 = temp.path().join("one.txt");
+    let f2 = temp.path().join("two.txt");
+    std::fs::write(&f1, b"12345").unwrap();
+    std::fs::write(&f2, b"2").unwrap();
+    input.update(visual, |s, cx| s.set_selected_range(6..6, cx));
+    // f1 asks for confirmation (`ask_above: Some(1)`), so f2 finishes BEFORE f1!
+    let r1 = route_file(&root, "note.md", initial, 6..6, &f1, Some(1));
+    let r2 = route_file(&root, "note.md", initial, 6..6, &f2, None);
+    let tx1 = start_file_paste(quick, r1, &reader, &input, visual);
+    finish_paste(tx1, visual);
+    let tx2 = start_file_paste(quick, r2, &reader, &input, visual);
+    finish_paste(tx2, visual);
+    // Now answer "Copy into Vault" on f1's prompt!
+    visual.simulate_prompt_answer("Copy into Vault");
+    visual.run_until_parked();
+    let text = input.read_with(visual, |s, _| s.value().to_string());
+    assert_eq!(
+        text, "alpha [[one.txt]][[two.txt]]beta gamma",
+        "quick={quick}: second finishing first must still keep paste order"
+    );
+}
+
+#[gpui::test]
+fn matrix_08_two_files_second_ends_first_quick(cx: &mut gpui::TestAppContext) {
+    run_case_two_files_second_ends_first(true, cx);
+}
+#[gpui::test]
+fn matrix_08_two_files_second_ends_first_async(cx: &mut gpui::TestAppContext) {
+    run_case_two_files_second_ends_first(false, cx);
+}
+
+fn run_case_reload_during_two_copies(quick: bool, cx: &mut gpui::TestAppContext) {
+    let initial = "alpha beta gamma";
+    let (temp, root, reader, visual, input) = open_note(initial, cx);
+    let f1 = temp.path().join("one.txt");
+    let f2 = temp.path().join("two.txt");
+    std::fs::write(&f1, b"12345").unwrap();
+    std::fs::write(&f2, b"12345").unwrap();
+    input.update(visual, |s, cx| s.set_selected_range(6..6, cx));
+    let r1 = route_file(&root, "note.md", initial, 6..6, &f1, Some(1));
+    let r2 = route_file(&root, "note.md", initial, 6..6, &f2, Some(1));
+    let tx1 = start_file_paste(quick, r1, &reader, &input, visual);
+    finish_paste(tx1, visual);
+    let tx2 = start_file_paste(quick, r2, &reader, &input, visual);
+    finish_paste(tx2, visual);
+    visual.update(|w, cx| {
+        input.update(cx, |s, cx| {
+            s.set_value("alpha beta gamma\n\nTail.\n", w, cx);
+        });
+    });
+    visual.simulate_prompt_answer("Copy into Vault");
+    visual.run_until_parked();
+    visual.simulate_prompt_answer("Copy into Vault");
+    visual.run_until_parked();
+    let text = input.read_with(visual, |s, _| s.value().to_string());
+    let p1 = text
+        .find("[[one.txt]]")
+        .unwrap_or_else(|| panic!("quick={quick}: reload during two copies lost one: {text:?}"));
+    let p2 = text
+        .find("[[two.txt]]")
+        .unwrap_or_else(|| panic!("quick={quick}: reload during two copies lost two: {text:?}"));
+    let after = text.find("beta gamma").unwrap();
+    assert!(
+        text.starts_with("alpha ") && p1 >= "alpha ".len() && p1 < p2 && p2 < after,
+        "quick={quick}: reload during two copies wrong order/place: {text:?}"
+    );
+}
+
+#[gpui::test]
+fn matrix_09_reload_during_two_copies_quick(cx: &mut gpui::TestAppContext) {
+    run_case_reload_during_two_copies(true, cx);
+}
+#[gpui::test]
+fn matrix_09_reload_during_two_copies_async(cx: &mut gpui::TestAppContext) {
+    run_case_reload_during_two_copies(false, cx);
+}
+
+fn run_case_paste_over_selection_and_undo_during_copy(
+    quick: bool,
+    undo: bool,
+    cx: &mut gpui::TestAppContext,
+) {
+    let initial = "alpha beta gamma";
+    let (temp, root, reader, visual, input) = open_note(initial, cx);
+    let file = temp.path().join("clip.txt");
+    std::fs::write(&file, b"hello").unwrap();
+    input.update(visual, |s, cx| s.set_selected_range(6..10, cx)); // "beta"
+    let routed = route_file(&root, "note.md", initial, 6..10, &file, undo.then_some(1));
+    let tx = start_file_paste(quick, routed, &reader, &input, visual);
+    finish_paste(tx, visual);
+    if undo {
+        fg_undo(visual);
+        visual.simulate_prompt_answer("Copy into Vault");
+        visual.run_until_parked();
+    }
+    let text = input.read_with(visual, |s, _| s.value().to_string());
+    if undo {
+        assert_eq!(
+            text, "alpha beta[[clip.txt]] gamma",
+            "quick={quick}: undo of paste over selection must put link after restored beta"
+        );
+    } else {
+        assert_eq!(text, "alpha [[clip.txt]] gamma", "quick={quick}");
+    }
+}
+
+#[gpui::test]
+fn matrix_10_paste_over_selection_quick(cx: &mut gpui::TestAppContext) {
+    run_case_paste_over_selection_and_undo_during_copy(true, false, cx);
+}
+#[gpui::test]
+fn matrix_10_paste_over_selection_async(cx: &mut gpui::TestAppContext) {
+    run_case_paste_over_selection_and_undo_during_copy(false, false, cx);
+}
+#[gpui::test]
+fn matrix_11_undo_during_copy_quick(cx: &mut gpui::TestAppContext) {
+    run_case_paste_over_selection_and_undo_during_copy(true, true, cx);
+}
+#[gpui::test]
+fn matrix_11_undo_during_copy_async(cx: &mut gpui::TestAppContext) {
+    run_case_paste_over_selection_and_undo_during_copy(false, true, cx);
+}
+
+fn run_case_place_deleted_by_user(quick: bool, cx: &mut gpui::TestAppContext) {
+    let initial = "alpha beta gamma";
+    let (temp, root, reader, visual, input) = open_note(initial, cx);
+    let file = temp.path().join("clip.txt");
+    std::fs::write(&file, b"hello").unwrap();
+    input.update(visual, |s, cx| s.set_selected_range(6..6, cx));
+    let routed = route_file(&root, "note.md", initial, 6..6, &file, Some(1));
+    let tx = start_file_paste(quick, routed, &reader, &input, visual);
+    finish_paste(tx, visual);
+    input.update(visual, |s, cx| s.set_selected_range(4..8, cx));
+    fg_backspace(&input, visual);
+    visual.simulate_prompt_answer("Copy into Vault");
+    visual.run_until_parked();
+    let text = input.read_with(visual, |s, _| s.value().to_string());
+    assert!(
+        !text.contains("[[clip.txt]]"),
+        "quick={quick}: deleted place must not insert link: {text:?}"
+    );
+    assert!(
+        visual.debug_bounds("reader-error-toast").is_some(),
+        "quick={quick}: deleted place must show error toast"
+    );
+}
+
+#[gpui::test]
+fn matrix_12_place_deleted_by_user_quick(cx: &mut gpui::TestAppContext) {
+    run_case_place_deleted_by_user(true, cx);
+}
+#[gpui::test]
+fn matrix_12_place_deleted_by_user_async(cx: &mut gpui::TestAppContext) {
+    run_case_place_deleted_by_user(false, cx);
+}
+
+fn run_case_two_carets(quick: bool, cx: &mut gpui::TestAppContext) {
+    let initial = "first line here\nsecond line here";
+    let (temp, root, reader, visual, input) = open_note(initial, cx);
+    let file = temp.path().join("clip.txt");
+    std::fs::write(&file, b"hello").unwrap();
+    input.update(visual, |s, cx| {
+        s.set_selected_range(initial.len()..initial.len(), cx);
+        s.add_selection(5..5, cx);
+    });
+    let routed = route_file(
+        &root,
+        "note.md",
+        initial,
+        initial.len()..initial.len(),
+        &file,
+        None,
+    );
+    let tx = start_file_paste(quick, routed, &reader, &input, visual);
+    finish_paste(tx, visual);
+    let text = input.read_with(visual, |s, _| s.value().to_string());
+    assert_eq!(
+        text, "first line here\nsecond line here[[clip.txt]]",
+        "quick={quick}: two carets must land at active caret (line 2)"
+    );
+}
+
+#[gpui::test]
+fn matrix_13_two_carets_quick(cx: &mut gpui::TestAppContext) {
+    run_case_two_carets(true, cx);
+}
+#[gpui::test]
+fn matrix_13_two_carets_async(cx: &mut gpui::TestAppContext) {
+    run_case_two_carets(false, cx);
+}
+
+fn run_case_block_rewrite_around_place(quick: bool, cx: &mut gpui::TestAppContext) {
+    let initial = "| a | b |\n| --- | --- |\n| one | two |\n";
+    let at = initial.find("two").unwrap();
+    let (temp, root, reader, visual, input) = open_note(initial, cx);
+    let file = temp.path().join("clip.txt");
+    std::fs::write(&file, b"hello").unwrap();
+    input.update(visual, |s, cx| s.set_selected_range(at..at, cx));
+    let routed = route_file(&root, "note.md", initial, at..at, &file, Some(1));
+    let tx = start_file_paste(quick, routed, &reader, &input, visual);
+    finish_paste(tx, visual);
+    // Whole table rewritten in one edit (padding changed around `| one | two |`).
+    visual.update(|w, cx| {
+        input.update(cx, |s, cx| {
+            assert!(s.replace_source_range(
+                0..initial.len(),
+                "| a   | b   |\n| --- | --- |\n| one | two |\n",
+                w,
+                cx,
+            ));
+        });
+    });
+    visual.simulate_prompt_answer("Copy into Vault");
+    visual.run_until_parked();
+    let text = input.read_with(visual, |s, _| s.value().to_string());
+    assert!(
+        text.contains("| one | [[clip.txt]]two |"),
+        "quick={quick}: whole block rewrite lost link: {text:?}"
+    );
+}
+
+#[gpui::test]
+fn matrix_14_block_rewrite_around_place_quick(cx: &mut gpui::TestAppContext) {
+    run_case_block_rewrite_around_place(true, cx);
+}
+#[gpui::test]
+fn matrix_14_block_rewrite_around_place_async(cx: &mut gpui::TestAppContext) {
+    run_case_block_rewrite_around_place(false, cx);
+}
+
+fn run_case_titled_link_type_after(quick: bool, cx: &mut gpui::TestAppContext) {
+    // Local loopback HTTP server returning `<title>Demo Page</title>` so the
+    // real FollowUp::Title fetch completes deterministically with no internet.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}/page");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = stop.clone();
+    let server = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !stop_srv.load(std::sync::atomic::Ordering::Acquire)
+            && std::time::Instant::now() < deadline
+        {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let body = "<html><head><title>Demo Page</title></head><body>ok</body></html>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let (_temp, _root, reader, visual, input) = open_note("Hi", cx);
+    input.update(visual, |s, cx| s.set_selected_range(2..2, cx));
+    let follow_up = note_paste::router::FollowUp::Title {
+        url: url.clone(),
+        anchor: note_paste::anchor::Anchor::at("Hi", 2),
+    };
+    let outbox = visual.update(|_, cx| reader.source_paste_outbox(cx));
+    let tx = if quick {
+        let provider = MatrixProvider::quick(outbox, Ok(Some(url.clone())), Some(follow_up));
+        input.update(visual, |s, cx| {
+            s.set_exact_clipboard_provider(Some(provider), cx)
+        });
+        visual.update(|w, cx| w.dispatch_action(Box::new(Paste), cx));
+        None
+    } else {
+        let (provider, tx) = MatrixProvider::delayed(outbox, Some(follow_up));
+        input.update(visual, |s, cx| {
+            s.set_exact_clipboard_provider(Some(provider), cx)
+        });
+        visual.update(|w, cx| w.dispatch_action(Box::new(Paste), cx));
+        Some(tx)
+    };
+    fg_type(" X", &input, visual);
+    if let Some(tx) = tx {
+        let _ = tx.send(Ok(Some(url.clone())));
+    }
+    visual.run_until_parked();
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    let _ = server.join();
+    let text = input.read_with(visual, |s, _| s.value().to_string());
+    assert!(
+        text == format!("Hi[Demo Page]({url}) X"),
+        "quick={quick}: titled link paste + typing expected [Demo Page]({url}) before ' X', got: {text:?}"
+    );
+}
+
+#[gpui::test]
+fn matrix_15_titled_link_type_after_quick(cx: &mut gpui::TestAppContext) {
+    run_case_titled_link_type_after(true, cx);
+}
+#[gpui::test]
+fn matrix_15_titled_link_type_after_async(cx: &mut gpui::TestAppContext) {
+    run_case_titled_link_type_after(false, cx);
+}

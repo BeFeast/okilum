@@ -85,6 +85,16 @@ impl Target {
         &self.root
     }
 
+    /// Release the edit-tracked paste anchor when a follow-up fails, is
+    /// declined, or is cancelled without inserting anything (#4532).
+    fn release_tracked(&self, cx: &mut App) {
+        if let Some(id) = self.tracked {
+            self.input.update(cx, |state, _| {
+                state.release_paste_anchor(id);
+            });
+        }
+    }
+
     /// #1073: as [`Self::upload_inserted`], but only tracked now; the caller
     /// starts it later.
     fn track_inserted(
@@ -797,7 +807,10 @@ fn ask_then_copy(
                     not_inserted(missed, input.drop, "", window, cx);
                 }
             }
-            _ => diagnostic_error!("Paste: file copy cancelled"),
+            _ => {
+                input.release_tracked(cx);
+                diagnostic_error!("Paste: file copy cancelled");
+            }
         });
     })
     .detach();
@@ -903,6 +916,8 @@ fn copy_files(input: Target, plan: FilePlan, anchor: Anchor, window: &mut Window
                     Ok(region) => input.upload_inserted(&region, &saved_files, window, cx),
                     Err(missed) => not_inserted(missed, input.drop, &links.join("  "), window, cx),
                 }
+            } else {
+                input.release_tracked(cx);
             }
             if !errors.is_empty() {
                 reader_toast::error(errors.join("\n"), window, cx);
@@ -943,7 +958,10 @@ fn run_job(
                     Err(missed) => not_inserted(missed, input.drop, &text, window, cx),
                 }
             }
-            Err(text) => reader_toast::error(text, window, cx),
+            Err(text) => {
+                input.release_tracked(cx);
+                reader_toast::error(text, window, cx);
+            }
         });
     })
     .detach();
@@ -966,10 +984,14 @@ fn fetch_title(input: Target, url: String, anchor: Anchor, window: &mut Window, 
             started.elapsed().as_millis()
         );
         let Some(title) = title else {
+            let _ = cx.update_window(handle, |_, _, cx| {
+                input.release_tracked(cx);
+            });
             return;
         };
         let _ = cx.update_window(handle, |_, window, cx| {
             let Some(live_input) = input.live(cx) else {
+                input.release_tracked(cx);
                 return;
             };
             let tracked = (live_input == input.input)
@@ -979,13 +1001,20 @@ fn fetch_title(input: Target, url: String, anchor: Anchor, window: &mut Window, 
                 let current = state.value().to_string();
                 // Only the URL as pasted: one the user extended stays as typed.
                 let at = if let Some(id) = tracked {
-                    state
-                        .take_paste_anchor(id)
-                        .filter(|range| {
-                            current.get(range.clone()) == Some(url.as_str())
-                                && title::url_ends_before(&current[range.end..])
-                        })
-                        .map(|range| range.start)
+                    use gpui_component::input::clipboard::TrackedAnchorResolution;
+                    match state.take_paste_anchor(id) {
+                        Some(TrackedAnchorResolution::Exact(range)) => (current.get(range.clone())
+                            == Some(url.as_str())
+                            && title::url_ends_before(&current[range.end..]))
+                        .then_some(range.start),
+                        Some(TrackedAnchorResolution::FallbackSearch {
+                            old_text,
+                            old_offset,
+                        }) => Anchor::at(old_text.as_ref(), old_offset)
+                            .locate_text(&current, &url)
+                            .filter(|at| title::url_ends_before(&current[at + url.len()..])),
+                        Some(TrackedAnchorResolution::Deleted) | None => None,
+                    }
                 } else {
                     anchor
                         .locate_text(&current, &url)
@@ -993,7 +1022,9 @@ fn fetch_title(input: Target, url: String, anchor: Anchor, window: &mut Window, 
                 };
                 if let Some(at) = at {
                     let link = title::markdown_link(&title, &url);
+                    state.set_inserting_paste_anchor(tracked);
                     state.replace_source_range(at..at + url.len(), &link, window, cx);
+                    state.set_inserting_paste_anchor(None);
                 }
             });
         });
@@ -1016,6 +1047,7 @@ fn insert_at_anchor(
     cx: &mut App,
 ) -> Result<Region, Missed> {
     let Some(input) = target.live(cx) else {
+        target.release_tracked(cx);
         diagnostic_error!(
             "Paste: background result not inserted (the note is no longer being edited)"
         );
@@ -1023,13 +1055,20 @@ fn insert_at_anchor(
     };
     let current = input.read(cx).value().to_string();
     // Prefer the edit-tracked position inside the same editor (#4532); fall
-    // back to text-context search only when the place cannot be tracked
-    // (drops, or a note that was closed and reopened in a new editor).
-    let located = if input == target.input {
+    // back to text-context search on note reload / whole-block rewrite, or
+    // when the place cannot be tracked (drops, or a reopened editor).
+    let same_editor = input == target.input;
+    let located = if same_editor {
         if let Some(id) = target.tracked {
-            input
-                .update(cx, |state, _| state.take_paste_anchor(id))
-                .map(|r| r.start)
+            use gpui_component::input::clipboard::TrackedAnchorResolution;
+            match input.update(cx, |state, _| state.take_paste_anchor(id)) {
+                Some(TrackedAnchorResolution::Exact(r)) => Some(r.start),
+                Some(TrackedAnchorResolution::FallbackSearch {
+                    old_text,
+                    old_offset,
+                }) => Anchor::at(old_text.as_ref(), old_offset).locate(&current),
+                Some(TrackedAnchorResolution::Deleted) | None => None,
+            }
         } else if target.slot {
             anchor.locate_block(&current)
         } else {
@@ -1047,11 +1086,16 @@ fn insert_at_anchor(
         );
         return Err(Missed::Moved);
     };
+    let inserting_id = same_editor.then_some(target.tracked).flatten();
     let region = input.update(cx, |state, cx| {
         let current = state.value().to_string();
         // Typed at the paste position meanwhile: on its own line, not glued
-        // to the typed text (`![[clip.mov]]# Trip`).
-        let block = block || anchor.typed_at(&current, at);
+        // to the typed text (`![[clip.mov]]# Trip`). Do not treat another
+        // follow-up's link inserted at the same spot as user typing.
+        let followed_by_link = current
+            .get(at..)
+            .is_some_and(|rest| rest.starts_with("[[") || rest.starts_with("![["));
+        let block = block || (!followed_by_link && anchor.typed_at(&current, at));
         // A block drop (#1615): fitted to an empty line before the block,
         // then that line and the text go in as one edit.
         let slot = target.slot.then(|| BlockSlot::new(&current, at));
@@ -1068,7 +1112,9 @@ fn insert_at_anchor(
             Some(slot) => (slot.at, slot.edit(&fitted), slot.at + slot.before.len()),
             None => (at, fitted.clone(), at),
         };
+        state.set_inserting_paste_anchor(inserting_id);
         let inserted = state.replace_source_range(at..at, &edit, window, cx);
+        state.set_inserting_paste_anchor(None);
         if !inserted {
             diagnostic_error!("Paste: background result not inserted (the editor is read-only)");
         }
@@ -1130,6 +1176,7 @@ fn convert_in_background(
         let shown = cx.update_window(handle, move |_, window, cx| {
             let leftovers = taken.borrow_mut().take().unwrap_or_default();
             if done.text.is_empty() {
+                input.release_tracked(cx);
                 return;
             }
             if let Some(refusal) = done.refusal.take() {

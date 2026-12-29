@@ -1759,3 +1759,5 @@ fn round3_quick_path_bom_with_several_carets_and_leaving_editor_shows_toast(
         "leaving editor during async read must show cancelled toast"
     );
 }
+
+mod round4_matrix_tests;
