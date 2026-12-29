@@ -67,12 +67,12 @@ steps:
   - id: read-note-stays-open
     text: Folder Link Source
   - id: read-missing-folder
-    click_word: Missing
+    click_word: {word: Missing, region: [280, 90, 800, 540]}
     wait: 1.5
     region: &notice [700, 580, 660, 180]
     text: Folder not found
   - id: read-hidden-folder
-    click_word: Hidden
+    click_word: {word: Hidden, region: [280, 90, 800, 540]}
     wait: 1.5
     region: *notice
     text: hidden from the tree
