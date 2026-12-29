@@ -97,7 +97,7 @@ fn paste_failure_text(error: &ClipboardReadError, image: bool) -> Option<&'stati
     Some(match error {
         E::Unavailable if image => "Images can’t be pasted into a note yet, only text.",
         E::Unavailable => "Nothing to paste: the clipboard has no text or image.",
-        E::Busy => return None,
+        E::Busy => "Previous paste is still running — paste again in a moment.",
         E::Cancelled => "Paste was cancelled. Click in the note and paste again.",
         E::Timeout => "The clipboard didn’t answer in time. Paste again.",
         E::TooLarge => "The clipboard text is too large to paste.",
@@ -1595,7 +1595,19 @@ impl Reader {
                     pending.follow_up,
                     Some(crate::note_paste::router::FollowUp::RemoteImages { .. })
                 );
-                if let Some(follow_up) = pending.follow_up {
+                if let Some(mut follow_up) = pending.follow_up {
+                    // #4532: retarget deferred follow-ups (files, image, title,
+                    // rich) to the tracked paste position in the current text,
+                    // instead of the stale anchor captured before the async read.
+                    if matches!(event, ClipboardPasteEvent::Applied { .. }) {
+                        if let Some(span) = input.read(cx).last_exact_paste_range() {
+                            let current = input.read(cx).value();
+                            okilum_shell_platform::reader_paste_jobs::retarget(
+                                &mut follow_up,
+                                crate::note_paste::anchor::Anchor::at(current.as_ref(), span.start),
+                            );
+                        }
+                    }
                     // Decided and tracked at the paste, run after the downloads.
                     let upload_after = match event {
                         ClipboardPasteEvent::Applied { bytes, .. } if downloads => {
@@ -1679,7 +1691,11 @@ impl Reader {
                                     .any(|entry| matches!(entry, ClipboardEntry::Image(_)))
                             });
                         if let Some(text) = paste_failure_text(error, image) {
-                            reader_toast::error(text, window, cx);
+                            if matches!(error, ClipboardReadError::Busy) {
+                                reader_toast::transient(text, window, cx);
+                            } else {
+                                reader_toast::error(text, window, cx);
+                            }
                         }
                     }
                 }

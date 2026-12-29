@@ -458,12 +458,12 @@ pub fn provider_for_note(
         note_rel,
         notice,
         outbox,
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, target_os = "linux"))]
         deferred: Mutex::new(None),
     }))
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, target_os = "linux"))]
 type DeferredPaste = (
     u64,
     Result<Option<String>, ClipboardReadError>,
@@ -473,7 +473,7 @@ type DeferredPaste = (
     Option<String>,
 );
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, target_os = "linux"))]
 fn verify_async_paste_ms() -> Option<u64> {
     std::env::var("OKILUM_VERIFY_ASYNC_PASTE_MS")
         .ok()
@@ -488,7 +488,7 @@ struct NotePaste {
     note_rel: Option<String>,
     notice: PasteNotice,
     outbox: PasteOutbox,
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, target_os = "linux"))]
     deferred: Mutex<Option<DeferredPaste>>,
 }
 
@@ -498,7 +498,7 @@ impl ExactClipboardProvider for NotePaste {
         request: ClipboardReadRequest,
         cx: &App,
     ) -> Task<Result<Option<String>, ClipboardReadError>> {
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, target_os = "linux"))]
         if let Some((delay_ms, result, notice, follow_up, saved_files, fail_notice)) =
             self.deferred.lock().ok().and_then(|mut slot| slot.take())
         {
@@ -612,7 +612,7 @@ impl ExactClipboardProvider for NotePaste {
                     .notice
                     .as_ref()
                     .is_some_and(|notice| notice.error && insert.is_none());
-                #[cfg(debug_assertions)]
+                #[cfg(all(debug_assertions, target_os = "linux"))]
                 if let Some(delay_ms) = verify_async_paste_ms() {
                     let result = if failed {
                         Err(ClipboardReadError::Io)

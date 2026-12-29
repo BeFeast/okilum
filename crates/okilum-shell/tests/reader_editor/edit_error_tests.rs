@@ -54,7 +54,11 @@ fn paste_failures_are_explained_in_plain_words() {
             "{text}"
         );
     }
-    assert_eq!(paste_failure_text(&E::Busy, false), None);
+    let busy = paste_failure_text(&E::Busy, false).expect("busy paste must tell the user");
+    assert!(
+        busy.to_ascii_lowercase().contains("paste"),
+        "busy notice should mention pasting again: {busy}"
+    );
     assert!(paste_failure_text(&E::Unavailable, true)
         .unwrap()
         .starts_with("Images can’t be pasted"));

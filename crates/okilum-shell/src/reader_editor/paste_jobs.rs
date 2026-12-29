@@ -131,15 +131,16 @@ enum Missed {
 }
 
 /// Say why a background result was not inserted, naming what was saved.
-fn not_inserted(missed: Missed, saved: &str, window: &mut Window, cx: &mut App) {
+fn not_inserted(missed: Missed, drop: bool, saved: &str, window: &mut Window, cx: &mut App) {
     match missed {
         Missed::Closed => note_closed(saved, window, cx),
         Missed::Moved => {
+            let kind = if drop { "drop" } else { "paste" };
             let text = if saved.is_empty() {
-                "The note changed where the drop went, so nothing was inserted.".to_string()
+                format!("The note changed where the {kind} went, so nothing was inserted.")
             } else {
                 format!(
-                    "The note changed where the drop went, so nothing was inserted. Saved: {saved}"
+                    "The note changed where the {kind} went, so nothing was inserted. Saved: {saved}"
                 )
             };
             reader_toast::error(text, window, cx);
@@ -778,7 +779,7 @@ fn ask_then_copy(
                 if let Err(missed) =
                     insert_at_anchor(&input, &anchor, &text, block, false, window, cx)
                 {
-                    not_inserted(missed, "", window, cx);
+                    not_inserted(missed, input.drop, "", window, cx);
                 }
             }
             _ => diagnostic_error!("Paste: file copy cancelled"),
@@ -885,7 +886,7 @@ fn copy_files(input: Target, plan: FilePlan, anchor: Anchor, window: &mut Window
                 let text = links.join("\n");
                 match insert_at_anchor(&input, &anchor, &text, block, false, window, cx) {
                     Ok(region) => input.upload_inserted(&region, &saved_files, window, cx),
-                    Err(missed) => not_inserted(missed, &links.join("  "), window, cx),
+                    Err(missed) => not_inserted(missed, input.drop, &links.join("  "), window, cx),
                 }
             }
             if !errors.is_empty() {
@@ -924,7 +925,7 @@ fn run_job(
                 input.files_saved(&files, window, cx);
                 match insert_at_anchor(&input, &anchor, &text, false, false, window, cx) {
                     Ok(region) => input.upload_inserted(&region, &files, window, cx),
-                    Err(missed) => not_inserted(missed, &text, window, cx),
+                    Err(missed) => not_inserted(missed, input.drop, &text, window, cx),
                 }
             }
             Err(text) => reader_toast::error(text, window, cx),
@@ -999,21 +1000,18 @@ fn insert_at_anchor(
     } else {
         anchor.locate(&current)
     };
-    if located.is_none() && target.drop {
-        // A drop never goes to the caret: that could be inside any block of
-        // the note (#1615). A paste does, and says so.
-        diagnostic_error!("Drop: background result not inserted (the drop point is gone)");
+    let Some(at) = located else {
+        diagnostic_error!(
+            "{}: background result not inserted (the target place is gone)",
+            if target.drop { "Drop" } else { "Paste" }
+        );
         return Err(Missed::Moved);
-    }
-    let (moved, region) = input.update(cx, |state, cx| {
+    };
+    let region = input.update(cx, |state, cx| {
         let current = state.value().to_string();
-        let (at, moved) = match located {
-            Some(at) => (at, false),
-            None => (state.cursor(), true),
-        };
         // Typed at the paste position meanwhile: on its own line, not glued
         // to the typed text (`![[clip.mov]]# Trip`).
-        let block = block || (!moved && anchor.typed_at(&current, at));
+        let block = block || anchor.typed_at(&current, at);
         // A block drop (#1615): fitted to an empty line before the block,
         // then that line and the text go in as one edit.
         let slot = target.slot.then(|| BlockSlot::new(&current, at));
@@ -1034,16 +1032,8 @@ fn insert_at_anchor(
         if !inserted {
             diagnostic_error!("Paste: background result not inserted (the editor is read-only)");
         }
-        let region = inserted.then(|| Region::at(state.value().as_ref(), text_at, fitted.len()));
-        (moved && inserted, region)
+        inserted.then(|| Region::at(state.value().as_ref(), text_at, fitted.len()))
     });
-    if moved {
-        reader_toast::transient(
-            "The pasted text went to the caret: the place it was pasted at changed.",
-            window,
-            cx,
-        );
-    }
     region.ok_or(Missed::Closed)
 }
 
@@ -1151,7 +1141,7 @@ fn convert_in_background(
                 Err(missed) => {
                     // Not inserted: its saved images would be linked from nowhere.
                     let kept = leftovers.remove();
-                    not_inserted(missed, &kept, window, cx);
+                    not_inserted(missed, input.drop, &kept, window, cx);
                     return;
                 }
             };
@@ -1475,7 +1465,7 @@ fn download_then_insert(
             match result {
                 Err(missed) => {
                     let kept = leftovers.remove();
-                    not_inserted(missed, &kept, window, cx);
+                    not_inserted(missed, input.drop, &kept, window, cx);
                 }
                 // In the note: its files stay, and upload (#1073).
                 Ok(region) => {

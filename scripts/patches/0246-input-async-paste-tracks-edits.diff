@@ -1,5 +1,5 @@
 diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
-index 5f5ba2c3..907e6aed 100644
+index 5f5ba2c3..10a401e6 100644
 --- a/crates/base/src/input/base/state.rs
 +++ b/crates/base/src/input/base/state.rs
 @@ -587,6 +587,7 @@ pub struct InputBaseState<M: InputModeKind> {
@@ -26,7 +26,74 @@ index 5f5ba2c3..907e6aed 100644
          let content = value.into();
          self.inline_tokens = None;
          self.undo_manager.set_ignoring(true);
-@@ -4611,14 +4614,10 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -1893,6 +1896,66 @@ impl<M: InputModeKind> InputBaseState<M> {
+         true
+     }
+ 
++    /// Like [`Self::replace_source_edits`], restoring all selections before
++    /// recording the undo snapshot so Undo and Redo preserve secondary carets.
++    fn replace_source_edits_with_selections(
++        &mut self,
++        edits: &[(std::ops::Range<usize>, String)],
++        selections: Vec<(std::ops::Range<usize>, bool)>,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) -> bool {
++        let value = &self.text;
++        let mut end = 0;
++        for (range, _) in edits {
++            if range.start < end
++                || range.start > range.end
++                || range.end > value.len()
++                || !value.is_char_boundary(range.start)
++                || !value.is_char_boundary(range.end)
++            {
++                return false;
++            }
++            end = range.end;
++        }
++        let length = value.len() as isize
++            + edits
++                .iter()
++                .map(|(range, text)| text.len() as isize - range.len() as isize)
++                .sum::<isize>();
++        if !self.is_editable()
++            || edits.is_empty()
++            || selections.is_empty()
++            || selections
++                .iter()
++                .any(|(s, _)| s.start > s.end || s.end as isize > length)
++        {
++            return false;
++        }
++        let selections_before: Vec<CursorSelection> = self.selections.iter().copied().collect();
++        self.undo_manager.break_transaction_coalescing();
++        self.undo_manager.set_pending_intent(EditIntent::Atomic);
++        self.exact_replacement = true;
++        self.replace_text_in_ranges(edits, window, cx);
++        self.exact_replacement = false;
++        let clipped: Vec<(Range<usize>, bool)> = selections
++            .into_iter()
++            .map(|(s, rev)| {
++                let start = self.text.clip_offset(s.start, Bias::Left);
++                let end = self.text.clip_offset(s.end, Bias::Left);
++                (start..end, rev && start < end)
++            })
++            .collect();
++        self.set_selections(clipped, cx);
++        let selections_after: Vec<CursorSelection> = self.selections.iter().copied().collect();
++        self.undo_manager
++            .record_selections(selections_before, selections_after);
++        self.undo_manager.break_transaction_coalescing();
++        self.update_preferred_column();
++        cx.notify();
++        true
++    }
++
+     /// Runs the editor's native paste path (including exact clipboard / smart paste)
+     /// when focus is held by an external Live Preview host.
+     pub fn trigger_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+@@ -4611,14 +4674,10 @@ impl<M: InputModeKind> InputBaseState<M> {
          .detach();
      }
  
@@ -45,24 +112,54 @@ index 5f5ba2c3..907e6aed 100644
      }
  
      fn paste_exact(
-@@ -4649,7 +4648,8 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -4649,13 +4708,29 @@ impl<M: InputModeKind> InputBaseState<M> {
              cx.emit(ClipboardPasteEvent::Failed(ClipboardReadError::Unsupported));
              return;
          };
 -        let (nonce, revision, request) = match self.exact_clipboard.begin() {
-+        let initial_target = self.selected_range();
-+        let (nonce, revision, request) = match self.exact_clipboard.begin(initial_target) {
-             Ok(request) => request,
-             Err(error) => {
-                 cx.emit(ClipboardPasteEvent::Failed(error));
-@@ -4664,27 +4664,30 @@ impl<M: InputModeKind> InputBaseState<M> {
+-            Ok(request) => request,
+-            Err(error) => {
+-                cx.emit(ClipboardPasteEvent::Failed(error));
+-                return;
+-            }
++        let initial_selections = self.selections();
++        let mut initial_targets: Vec<Range<usize>> = if self.is_multi_line() {
++            let mut ranges: Vec<Range<usize>> = self
++                .selections
++                .iter()
++                .map(|sel| sel.start..sel.end)
++                .collect();
++            ranges.sort_by_key(|r| (r.start, r.end));
++            ranges
++        } else {
++            vec![self.selected_range()]
+         };
++        if initial_targets.is_empty() {
++            initial_targets.push(self.selected_range());
++        }
++        let (nonce, revision, request) =
++            match self.exact_clipboard.begin(initial_targets, initial_selections) {
++                Ok(request) => request,
++                Err(error) => {
++                    cx.emit(ClipboardPasteEvent::Failed(error));
++                    return;
++                }
++            };
+         let context = super::clipboard::PasteContext {
+             mode,
+             source: self.value(),
+@@ -4664,27 +4739,37 @@ impl<M: InputModeKind> InputBaseState<M> {
          if let Some(result) = provider.read_paste_now(&context, cx) {
              // Read inside the paste command: the request completes before
              // anything else can run, so it applies to the state it was made in.
 -            if self.exact_clipboard.complete(nonce, revision) {
 -                self.apply_exact_paste(nonce, result, window, cx);
-+            if let Some((target, _)) = self.exact_clipboard.complete(nonce, revision) {
-+                self.apply_exact_paste(nonce, target, false, result, window, cx);
++            let current_selections = self.selections();
++            if let Some((targets, _)) =
++                self.exact_clipboard
++                    .complete(nonce, revision, &current_selections)
++            {
++                self.apply_exact_paste(nonce, targets, false, result, window, cx);
              } else {
                  cx.emit(ClipboardPasteEvent::Failed(ClipboardReadError::Cancelled));
              }
@@ -78,8 +175,11 @@ index 5f5ba2c3..907e6aed 100644
 -                    && state.is_editable()
 -                    && (allow_unfocused || state.focus_handle.is_focused(window));
 -                if !valid {
-+                let completed = state.exact_clipboard.complete(nonce, revision);
-+                let Some((target, user_moved_or_edited)) = completed else {
++                let current_selections = state.selections();
++                let completed = state
++                    .exact_clipboard
++                    .complete(nonce, revision, &current_selections);
++                let Some((targets, user_moved_or_edited)) = completed else {
 +                    cx.emit(ClipboardPasteEvent::Failed(ClipboardReadError::Cancelled));
 +                    return;
 +                };
@@ -91,20 +191,20 @@ index 5f5ba2c3..907e6aed 100644
                      return;
                  }
 -                state.apply_exact_paste(nonce, result, window, cx);
-+                state.apply_exact_paste(nonce, target, user_moved_or_edited, result, window, cx);
++                state.apply_exact_paste(nonce, targets, user_moved_or_edited, result, window, cx);
              });
          })
          .detach();
-@@ -4693,6 +4696,8 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -4693,6 +4778,8 @@ impl<M: InputModeKind> InputBaseState<M> {
      fn apply_exact_paste(
          &mut self,
          nonce: u64,
-+        target: Range<usize>,
++        targets: Vec<Range<usize>>,
 +        user_moved_or_edited: bool,
          result: Result<Option<String>, ClipboardReadError>,
          window: &mut Window,
          cx: &mut Context<Self>,
-@@ -4700,12 +4705,60 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -4700,12 +4787,119 @@ impl<M: InputModeKind> InputBaseState<M> {
          match result {
              Ok(Some(text)) => {
                  let text = self.clipboard_newlines(&text);
@@ -112,56 +212,115 @@ index 5f5ba2c3..907e6aed 100644
 -                self.replace_text_in_range_silent(None, &text, window, cx);
 -                self.scroll_to(self.cursor(), None, cx);
 +                if !user_moved_or_edited {
-+                    let start = self.selected_range().start;
++                    let before_len = self.text.len();
++                    let mut actual_targets: Vec<Range<usize>> = if self.is_multi_line() {
++                        let mut ranges: Vec<Range<usize>> = self
++                            .selections
++                            .iter()
++                            .map(|sel| {
++                                self.after_leading_bom(self.normalize_token_range(sel.start..sel.end))
++                            })
++                            .collect();
++                        ranges.sort_by_key(|r| (r.start, r.end));
++                        ranges
++                    } else {
++                        vec![self.after_leading_bom(self.normalize_token_range(self.selected_range()))]
++                    };
++                    if actual_targets.is_empty() {
++                        actual_targets.push(self.after_leading_bom(self.selected_range()));
++                    }
 +                    self.undo_manager.set_pending_intent(EditIntent::Atomic);
 +                    self.replace_text_in_range_silent(None, &text, window, cx);
 +                    self.scroll_to(self.cursor(), None, cx);
-+                    self.last_exact_paste_range = Some(start..start + text.len());
++                    let total_removed: usize = actual_targets.iter().map(|r| r.len()).sum();
++                    let first_start = actual_targets[0].start;
++                    let last_old_end = actual_targets.last().unwrap().end;
++                    let total_inserted = self
++                        .text
++                        .len()
++                        .saturating_sub(before_len.saturating_sub(total_removed));
++                    let span_end = last_old_end
++                        .saturating_sub(total_removed)
++                        .saturating_add(total_inserted)
++                        .min(self.text.len());
++                    self.last_exact_paste_range = Some(first_start..span_end.max(first_start));
 +                    cx.emit(ClipboardPasteEvent::Applied {
 +                        request: nonce,
 +                        bytes: text.len(),
 +                    });
 +                    return;
 +                }
-+                if target.start > target.end
-+                    || target.end > self.text.len()
-+                    || !self.text.is_char_boundary(target.start)
-+                    || !self.text.is_char_boundary(target.end)
++                // Protect leading BOM on every target range before exact replacement.
++                let mut protected: Vec<Range<usize>> = targets
++                    .into_iter()
++                    .map(|t| self.after_leading_bom(t))
++                    .collect();
++                protected.sort_by_key(|r| (r.start, r.end));
++                // Merge any targets that collapsed together (e.g. both clamped past BOM).
++                let mut merged: Vec<Range<usize>> = Vec::with_capacity(protected.len());
++                for range in protected {
++                    if let Some(last) = merged.last_mut() {
++                        if range.start < last.end || (range.is_empty() && range == *last) {
++                            last.end = last.end.max(range.end);
++                            continue;
++                        }
++                    }
++                    merged.push(range);
++                }
++                if merged.is_empty()
++                    || merged.iter().any(|t| {
++                        t.start > t.end
++                            || t.end > self.text.len()
++                            || !self.text.is_char_boundary(t.start)
++                            || !self.text.is_char_boundary(t.end)
++                    })
 +                {
 +                    cx.emit(ClipboardPasteEvent::Failed(ClipboardReadError::Cancelled));
 +                    return;
 +                }
-+                if target.is_empty() && text.is_empty() {
-+                    self.last_exact_paste_range = Some(target);
++                if merged.iter().all(|t| t.is_empty()) && text.is_empty() {
++                    self.last_exact_paste_range = Some(merged[0].clone());
 +                    cx.emit(ClipboardPasteEvent::Applied {
 +                        request: nonce,
 +                        bytes: 0,
 +                    });
 +                    return;
 +                }
++                let edits: Vec<(Range<usize>, String)> = merged
++                    .iter()
++                    .map(|t| (t.clone(), text.clone().into_owned()))
++                    .collect();
 +                let kept: Vec<_> = self
 +                    .selections()
 +                    .into_iter()
-+                    .map(|(selected, reversed)| {
-+                        let selected =
-+                            super::clipboard::selection_after(selected, &target, text.len());
++                    .map(|(mut selected, reversed)| {
++                        for (range, replacement) in edits.iter().rev() {
++                            selected = super::clipboard::selection_after(
++                                selected,
++                                range,
++                                replacement.len(),
++                            );
++                        }
 +                        let reversed = reversed && !selected.is_empty();
 +                        (selected, reversed)
 +                    })
 +                    .collect();
 +                let scroll_offset = self.scroll_offset();
-+                let active = kept[0].0.clone();
-+                let start = target.start;
++                let first_start = merged[0].start;
++                let last_old_end = merged.last().unwrap().end;
++                let total_removed: usize = merged.iter().map(|r| r.len()).sum();
 +                let inserted_len = text.len();
-+                if !self.replace_source_edits(&[(target, text.into_owned())], active, window, cx) {
++                let total_inserted = inserted_len * merged.len();
++                if !self.replace_source_edits_with_selections(&edits, kept, window, cx) {
 +                    cx.emit(ClipboardPasteEvent::Failed(ClipboardReadError::Cancelled));
 +                    return;
 +                }
-+                if kept.len() > 1 || kept[0].1 {
-+                    self.set_selections(kept, cx);
-+                }
 +                self.set_scroll_offset(scroll_offset, cx);
-+                self.last_exact_paste_range = Some(start..start + inserted_len);
++                let span_end = last_old_end
++                    .saturating_sub(total_removed)
++                    .saturating_add(total_inserted)
++                    .min(self.text.len());
++                self.last_exact_paste_range = Some(first_start..span_end.max(first_start));
                  cx.emit(ClipboardPasteEvent::Applied {
                      request: nonce,
 -                    bytes: text.len(),
@@ -169,7 +328,7 @@ index 5f5ba2c3..907e6aed 100644
                  });
              }
              Ok(None) => cx.emit(ClipboardPasteEvent::Failed(ClipboardReadError::Unavailable)),
-@@ -4860,14 +4913,18 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -4860,14 +5054,18 @@ impl<M: InputModeKind> InputBaseState<M> {
          selection_after: Option<CursorSelection>,
      ) -> bool {
          self.document_revision = self.document_revision.wrapping_add(1);
@@ -192,7 +351,7 @@ index 5f5ba2c3..907e6aed 100644
          let old_text = text.slice(range.clone()).to_string();
          let new_range = range.start..range.start + new_text.len();
  
-@@ -5111,7 +5168,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -5111,7 +5309,7 @@ impl<M: InputModeKind> InputBaseState<M> {
              let old_text = self.text.clone();
              self.text.replace(range.clone(), new_text);
              self.document_revision = self.document_revision.wrapping_add(1);
@@ -201,7 +360,7 @@ index 5f5ba2c3..907e6aed 100644
              if token_aware {
                  self.replay_tokens(
                      &raw_range,
-@@ -5264,7 +5321,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -5264,7 +5462,7 @@ impl<M: InputModeKind> InputBaseState<M> {
          if active.start != start || active.end != end {
              active.start = start;
              active.end = end;
@@ -210,7 +369,7 @@ index 5f5ba2c3..907e6aed 100644
          }
      }
  
-@@ -5277,7 +5334,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -5277,7 +5475,7 @@ impl<M: InputModeKind> InputBaseState<M> {
              active.start = offset;
              active.end = offset;
              active.reversed = false;
@@ -219,7 +378,7 @@ index 5f5ba2c3..907e6aed 100644
          }
      }
  
-@@ -5530,7 +5587,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -5530,7 +5728,7 @@ impl<M: InputModeKind> InputBaseState<M> {
          self.active_selection_mut().reversed = false;
          self.selected_unit = None;
          self.select_to(head, cx);
@@ -228,7 +387,15 @@ index 5f5ba2c3..907e6aed 100644
      }
  
      /// Add `range` as an additional selection, keeping the existing ones —
-@@ -5893,7 +5950,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -5567,6 +5765,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+         selection.column_anchor = self.preferred_column_for(end);
+         self.selections.add(selection);
+         self.selections.merge_overlapping();
++        self.exact_clipboard.note_selection_changed();
+         self.scroll_to(end, None, cx);
+         cx.notify();
+     }
+@@ -5893,7 +6092,7 @@ impl<M: InputModeKind> InputBaseState<M> {
          M::clear_inline_completion(self, cx);
  
          if self.cursor_line_end_affinity != line_end_affinity {
@@ -237,7 +404,7 @@ index 5f5ba2c3..907e6aed 100644
          }
          self.cursor_line_end_affinity = line_end_affinity;
          let offset = self.cursor_boundary(offset, Bias::Left);
-@@ -6845,7 +6902,6 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
+@@ -6845,7 +7044,6 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
          let had_marked_range = self.ime_marked_range.take().is_some();
          if had_marked_range {
              self.note_ime_commit(cx);
@@ -245,7 +412,7 @@ index 5f5ba2c3..907e6aed 100644
          }
          self.undo_manager.commit_transaction();
          // Unmarking keeps the preedit as committed text, which marked edits
-@@ -7057,6 +7113,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
+@@ -7057,6 +7255,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
          if mask_changed {
              // Masking rewrites the whole document, so ranges recorded against
              // the old text no longer point at anything.
@@ -253,7 +420,7 @@ index 5f5ba2c3..907e6aed 100644
              M::reset_annotations(self);
          } else {
              M::adjust_annotations(self, &range, new_text.len());
-@@ -7250,10 +7307,8 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
+@@ -7250,10 +7449,8 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
              // Cancel selection, when cancel IME input.
              self.set_cursor_to(range.start);
              self.ime_marked_range = None;
@@ -264,7 +431,7 @@ index 5f5ba2c3..907e6aed 100644
              let new_range = new_selected_range_utf16
                  .as_ref()
                  .map(|range_utf16| {
-@@ -17699,14 +17754,14 @@ mod tests {
+@@ -17699,14 +17896,22 @@ mod tests {
              v.update(|_, cx| {
                  view.input.update(cx, |state, _| {
                      let expected = match scenario {
@@ -277,35 +444,54 @@ index 5f5ba2c3..907e6aed 100644
                      // Completion, failure and cancellation all release the busy slot.
 -                    let (id, revision, _) = state.exact_clipboard.begin().unwrap();
 -                    assert!(state.exact_clipboard.complete(id, revision));
-+                    let (id, revision, _) = state.exact_clipboard.begin(0..0).unwrap();
-+                    assert!(state.exact_clipboard.complete(id, revision).is_some());
++                    let (id, revision, _) = state
++                        .exact_clipboard
++                        .begin(vec![0..0], vec![(0..0, false)])
++                        .unwrap();
++                    assert!(
++                        state
++                            .exact_clipboard
++                            .complete(id, revision, &[(0..0, false)])
++                            .is_some()
++                    );
                  })
              });
              assert!(
-@@ -17904,8 +17959,8 @@ mod tests {
+@@ -17904,8 +18109,16 @@ mod tests {
              }
              v.update(|window, cx| {
                  view.input.update(cx, |state, cx| {
 -                    let (id, revision, _) = state.exact_clipboard.begin().unwrap();
 -                    assert!(state.exact_clipboard.complete(id, revision));
-+                    let (id, revision, _) = state.exact_clipboard.begin(0..0).unwrap();
-+                    assert!(state.exact_clipboard.complete(id, revision).is_some());
++                    let (id, revision, _) = state
++                        .exact_clipboard
++                        .begin(vec![0..0], vec![(0..0, false)])
++                        .unwrap();
++                    assert!(
++                        state
++                            .exact_clipboard
++                            .complete(id, revision, &[(0..0, false)])
++                            .is_some()
++                    );
                      if response.as_ref().is_ok_and(|text| text.as_deref() == Some("b\u{301}🧠")) {
                          state.undo(&Undo, window, cx);
                          assert_eq!(state.value().as_ref(), "ac");
 diff --git a/crates/base/src/input/clipboard.rs b/crates/base/src/input/clipboard.rs
-index 8f61ffe7..f5844be6 100644
+index 8f61ffe7..861e9c66 100644
 --- a/crates/base/src/input/clipboard.rs
 +++ b/crates/base/src/input/clipboard.rs
-@@ -91,38 +91,141 @@ pub struct PasteContext {
+@@ -91,38 +91,156 @@ pub struct PasteContext {
      pub selection: std::ops::Range<usize>,
  }
  
 +struct PendingPaste {
 +    nonce: u64,
 +    request: ClipboardReadRequest,
-+    /// Source byte range where the paste will land; updated on every edit.
-+    target: std::ops::Range<usize>,
++    /// Source byte ranges where the paste will land (sorted, non-overlapping);
++    /// every entry is updated on every edit.
++    targets: Vec<std::ops::Range<usize>>,
++    /// Selections at the time Paste was pressed, to detect any selection change.
++    initial_selections: Vec<(std::ops::Range<usize>, bool)>,
 +    /// Whether the user edited or moved the caret/selection while reading.
 +    user_moved_or_edited: bool,
 +}
@@ -406,15 +592,23 @@ index 8f61ffe7..f5844be6 100644
 +            return;
 +        };
 +        pending.user_moved_or_edited = true;
-+        match adjust_target(pending.target.clone(), edit, new_len) {
-+            Some(next) => pending.target = next,
-+            None => self.invalidate(),
++        let mut updated = Vec::with_capacity(pending.targets.len());
++        for target in &pending.targets {
++            match adjust_target(target.clone(), edit, new_len) {
++                Some(next) => updated.push(next),
++                None => {
++                    self.invalidate();
++                    return;
++                }
++            }
          }
++        pending.targets = updated;
      }
 -    pub(super) fn begin(&mut self) -> Result<(u64, u64, ClipboardReadRequest), ClipboardReadError> {
 +    pub(super) fn begin(
 +        &mut self,
-+        target: std::ops::Range<usize>,
++        targets: Vec<std::ops::Range<usize>>,
++        initial_selections: Vec<(std::ops::Range<usize>, bool)>,
 +    ) -> Result<(u64, u64, ClipboardReadRequest), ClipboardReadError> {
          if self.pending.is_some() {
              return Err(ClipboardReadError::Busy);
@@ -425,7 +619,8 @@ index 8f61ffe7..f5844be6 100644
 +        self.pending = Some(PendingPaste {
 +            nonce: self.nonce,
 +            request: request.clone(),
-+            target,
++            targets,
++            initial_selections,
 +            user_moved_or_edited: false,
 +        });
          Ok((self.nonce, self.revision, request))
@@ -437,61 +632,80 @@ index 8f61ffe7..f5844be6 100644
 +        &mut self,
 +        nonce: u64,
 +        revision: u64,
-+    ) -> Option<(std::ops::Range<usize>, bool)> {
++        current_selections: &[(std::ops::Range<usize>, bool)],
++    ) -> Option<(Vec<std::ops::Range<usize>>, bool)> {
 +        if self.pending.as_ref().is_none_or(|p| p.nonce != nonce) {
 +            return None;
          }
 -        let (_, request) = self.pending.take().unwrap();
 -        revision == self.revision && !request.is_cancelled()
 +        let pending = self.pending.take().unwrap();
++        let moved = pending.user_moved_or_edited
++            || pending.initial_selections.as_slice() != current_selections;
 +        (revision == self.revision && !pending.request.is_cancelled())
-+            .then_some((pending.target, pending.user_moved_or_edited))
++            .then_some((pending.targets, moved))
      }
  }
  
-@@ -132,15 +235,39 @@ mod tests {
+@@ -132,15 +250,55 @@ mod tests {
      #[test]
      fn projection_clipboard_busy_preserves_first_and_aba_cancels() {
          let mut session = ClipboardSession::default();
 -        let (id, revision, request) = session.begin().unwrap();
 -        assert!(matches!(session.begin(), Err(ClipboardReadError::Busy)));
-+        let (id, revision, request) = session.begin(1..2).unwrap();
-+        assert!(matches!(session.begin(1..2), Err(ClipboardReadError::Busy)));
++        let (id, revision, request) = session.begin(vec![1..2], vec![(1..2, false)]).unwrap();
++        assert!(matches!(
++            session.begin(vec![1..2], vec![(1..2, false)]),
++            Err(ClipboardReadError::Busy)
++        ));
          assert!(!request.is_cancelled());
 -        assert!(session.complete(id, revision));
 -        let (id, revision, request) = session.begin().unwrap();
-+        assert_eq!(session.complete(id, revision), Some((1..2, false)));
-+        let (id, revision, request) = session.begin(1..2).unwrap();
++        assert_eq!(
++            session.complete(id, revision, &[(1..2, false)]),
++            Some((vec![1..2], false))
++        );
++        let (id, revision, request) = session.begin(vec![1..2], vec![(1..2, false)]).unwrap();
          session.invalidate();
          session.invalidate();
          assert!(request.is_cancelled());
 -        assert!(!session.complete(id, revision));
 -        assert!(session.begin().is_ok());
-+        assert_eq!(session.complete(id, revision), None);
-+        assert!(session.begin(0..0).is_ok());
++        assert_eq!(session.complete(id, revision, &[(1..2, false)]), None);
++        assert!(session.begin(vec![0..0], vec![(0..0, false)]).is_ok());
 +    }
 +
 +    #[test]
 +    fn clipboard_session_tracks_edits_and_invalidates_on_overlap() {
 +        let mut session = ClipboardSession::default();
-+        let (id, rev, req) = session.begin(5..5).unwrap();
++        let (id, rev, req) = session.begin(vec![5..5], vec![(5..5, false)]).unwrap();
 +        // Typing at the paste caret keeps the target before typed text.
 +        session.adjust_for_edit(&(5..5), 3);
 +        // Typing before shifts the target right.
 +        session.adjust_for_edit(&(0..0), 2);
 +        assert!(!req.is_cancelled());
-+        assert_eq!(session.complete(id, rev), Some((7..7, true)));
++        assert_eq!(
++            session.complete(id, rev, &[(10..10, false)]),
++            Some((vec![7..7], true))
++        );
 +
-+        // Non-empty selection survives edits outside it, cancels on overlap.
-+        let (id, rev, req) = session.begin(4..8).unwrap();
-+        session.adjust_for_edit(&(0..0), 2); // now 6..10
-+        session.adjust_for_edit(&(10..10), 3); // still 6..10
++        // Multiple targets: edits shift all of them; overlapping any one cancels all.
++        let (id, rev, req) = session
++            .begin(vec![1..1, 5..5], vec![(1..1, false), (5..5, false)])
++            .unwrap();
++        session.adjust_for_edit(&(5..5), 1);
++        session.adjust_for_edit(&(1..1), 1);
 +        assert!(!req.is_cancelled());
-+        assert_eq!(session.complete(id, rev), Some((6..10, true)));
++        assert_eq!(
++            session.complete(id, rev, &[(2..2, false), (7..7, false)]),
++            Some((vec![1..1, 6..6], true))
++        );
 +
-+        let (id, rev, req) = session.begin(4..8).unwrap();
++        let (id, rev, req) = session
++            .begin(vec![0..2, 4..8], vec![(0..2, false), (4..8, false)])
++            .unwrap();
 +        session.adjust_for_edit(&(5..6), 1);
 +        assert!(req.is_cancelled());
-+        assert_eq!(session.complete(id, rev), None);
++        assert_eq!(session.complete(id, rev, &[(6..6, false)]), None);
      }
  }
