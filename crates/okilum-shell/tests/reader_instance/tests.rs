@@ -488,3 +488,121 @@ fn a_reopened_draft_stays_in_the_profile_whose_lock_is_held() {
     assert_eq!(files(), before);
     assert!(running.requests.try_recv().is_err());
 }
+
+/// #4289: the update helper refuses an update and starts the installed version
+/// again while the user's Okilum already owns the instance lock. The helper's
+/// start must forward the refusal reason with its open request.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_update_relaunch_forwards_its_reason_to_the_running_instance() {
+    use std::io::BufRead as _;
+    let home = tempfile::tempdir().unwrap();
+    let state = home.path().join("state/okilum");
+    std::fs::create_dir_all(&state).unwrap();
+    let lock = std::fs::File::create(state.join("reader-instance.lock")).unwrap();
+    lock.lock().unwrap();
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let endpoint =
+        serde_json::json!({ "port": port, "pid": std::process::id(), "nonce": "running" });
+    std::fs::write(state.join("reader-instance.json"), endpoint.to_string()).unwrap();
+    let mut child = okilum(home.path(), false)
+        .env("OKILUM_APPIMAGE_UPDATE_REFUSED", "disk-full")
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let (mut stream, _) = listener.accept().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(&mut stream)
+        .read_line(&mut line)
+        .unwrap();
+    stream.write_all(b"OK\n").unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    let payload: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(payload["nonce"].as_str(), Some("running"));
+    assert_eq!(
+        payload["update_refused"].as_str(),
+        Some("disk-full"),
+        "forwarded request omitted update_refused: {line}"
+    );
+}
+
+/// #4289: opposite order — the helper's start owns the lock first, and the
+/// user's ordinary start (or deep link) forwards to it without any refusal.
+#[cfg(target_os = "linux")]
+#[test]
+fn opposite_order_helper_owns_lock_and_user_start_forwards_without_refusal() {
+    let home = tempfile::tempdir().unwrap();
+    let opts = Opts {
+        session_directory: Some(home.path().join("state/okilum")),
+        ..Default::default()
+    };
+    let primary = PrimaryFixture::start(&opts, None);
+    let ended = okilum(home.path(), false)
+        .arg("okilum://open?note=a")
+        .env_remove("OKILUM_APPIMAGE_UPDATE_REFUSED")
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(ended.code(), Some(0));
+    let request = primary.requests.try_recv().expect("user request arrived");
+    assert_eq!(request.link.as_deref(), Some("okilum://open?note=a"));
+    assert_eq!(request.update_refused, None);
+    assert!(primary.requests.try_recv().is_err());
+
+    // Plain ordinary second start also carries no refusal.
+    let plain = okilum(home.path(), false)
+        .env_remove("OKILUM_APPIMAGE_UPDATE_REFUSED")
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(plain.code(), Some(0));
+    let request = primary.requests.try_recv().expect("plain start arrived");
+    assert_eq!(request.link, None);
+    assert_eq!(request.update_refused, None);
+    assert!(primary.requests.try_recv().is_err());
+}
+
+/// #4289: an older running Okilum that does not know `update_refused` still
+/// parses the forwarded request and opens the link/note as before.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_update_relaunch_still_works_with_an_older_running_receiver() {
+    use std::io::BufRead as _;
+    #[derive(serde::Deserialize)]
+    struct OlderRequest {
+        nonce: String,
+        link: Option<String>,
+    }
+    let home = tempfile::tempdir().unwrap();
+    let state = home.path().join("state/okilum");
+    std::fs::create_dir_all(&state).unwrap();
+    let lock = std::fs::File::create(state.join("reader-instance.lock")).unwrap();
+    lock.lock().unwrap();
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let endpoint = serde_json::json!({ "port": port, "pid": std::process::id(), "nonce": "older" });
+    std::fs::write(state.join("reader-instance.json"), endpoint.to_string()).unwrap();
+    let mut child = okilum(home.path(), false)
+        .arg("okilum://open?note=a")
+        .env("OKILUM_APPIMAGE_UPDATE_REFUSED", "disk-full")
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let (mut stream, _) = listener.accept().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(&mut stream)
+        .read_line(&mut line)
+        .unwrap();
+    let older: OlderRequest = serde_json::from_str(&line).unwrap();
+    assert_eq!(older.nonce, "older");
+    assert_eq!(older.link.as_deref(), Some("okilum://open?note=a"));
+    stream.write_all(b"OK\n").unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+}
