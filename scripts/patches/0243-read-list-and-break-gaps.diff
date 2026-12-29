@@ -1,0 +1,130 @@
+diff --git a/crates/base/src/text/block_gap_tests.rs b/crates/base/src/text/block_gap_tests.rs
+new file mode 100644
+index 0000000..c21df97
+--- /dev/null
++++ b/crates/base/src/text/block_gap_tests.rs
+@@ -0,0 +1,71 @@
++//! The height of empty lines and of the gaps between list items.
++use gpui::{
++    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
++    Pixels, Render, Styled as _, TestAppContext, Window, div, px, rems,
++};
++
++use super::{TextView, TextViewState, TextViewStyle};
++
++const GAP: f32 = 12.;
++
++struct Root(Entity<TextViewState>, Option<f32>);
++
++impl Render for Root {
++    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++        let style = TextViewStyle::default()
++            .with_paragraph_gap(rems(GAP / f32::from(window.rem_size())))
++            .with_prose_line_height(self.1);
++        div().w(px(500.)).text_size(px(16.)).child(
++            div()
++                .debug_selector(|| "view".into())
++                .child(TextView::new(&self.0).style(style)),
++        )
++    }
++}
++
++/// The height `source` takes, with the line height of the prose as given.
++fn height(source: &str, line_height: Option<f32>, cx: &mut TestAppContext) -> Pixels {
++    cx.update(crate::init);
++    let (_, cx) =
++        cx.add_window_view(|_, cx| Root(cx.new(|cx| TextViewState::markdown(source, cx)), line_height));
++    for _ in 0..2 {
++        cx.run_until_parked();
++        cx.update(|window, cx| window.draw(cx).clear(cx));
++    }
++    cx.debug_bounds("view").unwrap().size.height
++}
++
++#[track_caller]
++fn assert_close(actual: Pixels, expected: Pixels, what: &str) {
++    assert!((actual - expected).abs() < px(1.), "{what}: {actual:?}, expected {expected:?}");
++}
++
++#[gpui::test]
++fn items_of_a_loose_list_are_a_paragraph_gap_further_apart(cx: &mut TestAppContext) {
++    for (tight, loose, gaps) in [
++        ("- a\n- b", "- a\n\n- b", 1.),
++        ("- a\n- b\n- c", "- a\n\n- b\n- c", 2.),
++        ("1. a\n2. b", "1. a\n\n2. b", 1.),
++    ] {
++        let more = height(loose, None, cx) - height(tight, None, cx);
++        assert_close(more, px(GAP * gaps), loose);
++    }
++}
++
++#[gpui::test]
++fn each_break_on_a_line_of_its_own_is_one_empty_line(cx: &mut TestAppContext) {
++    for line_height in [None, Some(1.55)] {
++        let plain = height("a\n\nb", line_height, cx);
++        let line = height("a  \nb", line_height, cx) - height("a", line_height, cx);
++        assert!(line > px(10.), "control: {line:?}");
++        for (source, lines) in [
++            ("a\n\n<br>\n\nb", 1.),
++            ("a\n\n<br />\n<br />\n<br />\n\nb", 3.),
++        ] {
++            assert_close(height(source, line_height, cx) - plain, line * lines, source);
++        }
++        // Control: a paragraph with only a no-break space keeps its own gap.
++        let entity = height("a\n\n&nbsp;\n\nb", line_height, cx) - plain;
++        assert_close(entity, line + px(GAP), "&nbsp;");
++    }
++}
+diff --git a/crates/base/src/text/mod.rs b/crates/base/src/text/mod.rs
+index d41ddec..fcd342d 100644
+--- a/crates/base/src/text/mod.rs
++++ b/crates/base/src/text/mod.rs
+@@ -1,5 +1,7 @@
+ #[cfg(test)]
+ mod block_surface_tests;
++#[cfg(test)]
++mod block_gap_tests;
+ mod caret;
+ mod decorations;
+ mod document;
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index d7a7c80..e2eeba7 100644
+--- a/crates/base/src/text/node.rs
++++ b/crates/base/src/text/node.rs
+@@ -5419,9 +5419,12 @@ impl BlockNode {
+                 div()
+                     .w_full()
+                     .min_w_0()
+-                    // Items breathe a little apart, less than paragraphs do.
+-                    .when(ix > 0, |this| this.pt(body * 0.25))
+-                    .when(*spread, |this| this.child(div()))
++                    // Items breathe a little apart, less than paragraphs do;
++                    // those of a loose list a paragraph gap more.
++                    .when(ix > 0, |this| {
++                        let gap = node_cx.style.paragraph_gap().to_pixels(window.rem_size());
++                        this.pt(body * 0.25 + if *spread { gap } else { px(0.) })
++                    })
+                     .children({
+                         let mut items: Vec<Div> = Vec::with_capacity(children.len());
+ 
+@@ -6120,6 +6123,20 @@ impl BlockNode {
+                     window,
+                     cx,
+                 );
++                // `<br>`s on lines of their own are the empty lines between two
++                // blocks: one line each. As text, n breaks would take n + 1.
++                let text = paragraph.text();
++                if !text.is_empty() && text.chars().all(|c| c == '\n') {
++                    let line = match node_cx.style.prose_line_height() {
++                        Some(height) => body_font_size(node_cx, window) * height,
++                        None => window.line_height(),
++                    };
++                    return div()
++                        .h(line * text.len() as f32)
++                        .overflow_hidden()
++                        .child(rendered)
++                        .into_any_element();
++                }
+                 // A right-to-left paragraph aligns right, as in the editor
+                 // (S6c); list items wait for a bullet-side decision (#1053).
+                 let rendered = if !options.in_list && rtl(&paragraph.text()) {

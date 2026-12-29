@@ -106,8 +106,12 @@ What changed against upstream's design:
   behaviour; the diff changes that one assertion (`<strong>unclosed` is
   bold).
 - **0165** sets `spread` on every item of a loose list instead of adding a
-  list-level field to 17 upstream struct literals; upstream already draws an
-  item's spread.
+  list-level field to 17 upstream struct literals. Upstream only adds an empty
+  child for an item's spread, which draws nothing: from 17 December to 0243 a
+  loose list looked like a tight one (#4509).
+- **0243** draws the paragraph gap between the items of a loose list and gives
+  `<br>`s on lines of their own one line each; as text, n breaks took n + 1
+  lines and a gap (#4510). Its tests measure heights, not only the parsed tree.
 - **0167** checks a CSS text colour against the theme background
   (`theme.colors.background`), where the pin guessed the page from the text
   colour.
