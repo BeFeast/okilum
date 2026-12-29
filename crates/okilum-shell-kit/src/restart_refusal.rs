@@ -15,6 +15,12 @@ impl std::fmt::Display for EditsUnprotected {
 
 impl std::error::Error for EditsUnprotected {}
 
+/// Refuses the restart unless every edit is `protected`.
+pub fn edits(protected: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(protected, EditsUnprotected);
+    Ok(())
+}
+
 /// A failed write inside `serde_json::to_writer` is not in the error's chain.
 fn disk_is_full(error: &anyhow::Error) -> bool {
     storage_failure::reason(error) == Some(Reason::Full)
@@ -103,17 +109,14 @@ mod tests {
 
     #[test]
     fn only_edits_that_could_not_be_saved_speak_of_a_note() {
-        let refused = || -> anyhow::Result<()> {
-            anyhow::ensure!(false, EditsUnprotected);
-            Ok(())
-        };
+        assert!(edits(true).is_ok());
         assert_eq!(
-            text(&refused().unwrap_err(), None),
+            text(&edits(false).unwrap_err(), None),
             "Could not restart to update: Your latest edits could not be protected. \
              Okilum will stay open. Save or close the affected note, then try again."
         );
         // The type decides, also below a context, and never the text.
-        let context = refused().context("Restart").unwrap_err();
+        let context = edits(false).context("Restart").unwrap_err();
         assert!(text(&context, None).contains("affected note"));
         let same_text = anyhow::anyhow!(EditsUnprotected.to_string());
         assert!(!text(&same_text, None).contains("affected note"));

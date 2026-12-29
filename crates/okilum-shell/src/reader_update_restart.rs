@@ -90,12 +90,7 @@ pub(crate) fn arguments(cx: &App) -> Vec<OsString> {
 
 /// Shared final save boundary for Windows, AppImage and Sparkle.
 pub(crate) fn protect_editors(cx: &mut App) -> anyhow::Result<()> {
-    let protected = crate::reader_editor::protect_all_for_quit(cx);
-    anyhow::ensure!(
-        protected,
-        okilum_shell_kit::restart_refusal::EditsUnprotected
-    );
-    Ok(())
+    okilum_shell_kit::restart_refusal::edits(crate::reader_editor::protect_all_for_quit(cx))
 }
 
 #[cfg(any(target_os = "linux", test))]
