@@ -377,6 +377,19 @@ impl DisplayLines {
             }
             marked.push((rel, mark));
         }
+        // The text of a finished task, where the theme draws the task box. Its
+        // range runs over the prefix of every further line, which is no text.
+        let mut finished = Vec::new();
+        if let (Some(deco), Some((_, _, checked))) = (decorations, &self.decoration_hits) {
+            if deco.slots.task_box.is_some() && key & PREFIX_LEAF == 0 {
+                for r in checked.on(ix).map(|at| &deco.checked_tasks[at]) {
+                    finished.extend(clip_to_line(&(r.start.0..r.end.0), line_start, line_end));
+                }
+            }
+        }
+        for rel in &finished {
+            marked.push((rel.clone(), TextMark::default().strikethrough()));
+        }
         let mut pos = 0usize;
         let has_code = marked.iter().any(|(_, mark)| mark.code);
         let mut code_from = 0usize;
@@ -409,6 +422,12 @@ impl DisplayLines {
             }
         }
 
+        // Before the overlays: what they hide stays hidden.
+        if let Some(task_box) = decorations.and_then(|deco| deco.slots.task_box) {
+            let muted = opaque_over(self.background_color, task_box.checked_text);
+            markers.extend(finished.into_iter().map(|rel| (rel, muted)));
+        }
+
         let mut line_overlays = Vec::new();
         for (range, src_range, kind) in self.overlay_hits.on(ix).map(|at| &self.overlays[at]) {
             if let Some(rel) = clip_to_line(range, line_start, line_end) {
@@ -429,7 +448,7 @@ impl DisplayLines {
         let mut tag_ranges = Vec::new();
         let mut link_ranges = Vec::new();
         let mut heading_rule = false;
-        if let (Some(deco), Some((tags, links, checked))) = (decorations, &self.decoration_hits) {
+        if let (Some(deco), Some((tags, links, _))) = (decorations, &self.decoration_hits) {
             for r in tags.on(ix).map(|at| &deco.tags[at]) {
                 if let Some(rel) = clip_to_line(&(r.start.0..r.end.0), line_start, line_end) {
                     tag_ranges.push(rel);
@@ -438,13 +457,6 @@ impl DisplayLines {
             for r in links.on(ix).map(|at| &deco.links[at]) {
                 if let Some(rel) = clip_to_line(&(r.start.0..r.end.0), line_start, line_end) {
                     link_ranges.push(rel);
-                }
-            }
-            if let Some(task_box) = deco.slots.task_box {
-                for r in checked.on(ix).map(|at| &deco.checked_tasks[at]) {
-                    if let Some(rel) = clip_to_line(&(r.start.0..r.end.0), line_start, line_end) {
-                        markers.push((rel, task_box.checked_text));
-                    }
                 }
             }
             heading_rule =

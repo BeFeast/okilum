@@ -195,11 +195,41 @@ fn lines_draw_what_a_scan_of_every_range_draws() {
         let prefix = leaf.prefix.as_deref().expect("a hanging prefix");
         assert_eq!(prefix.overlay_markers.len(), 2);
         assert!(leaf.markers.iter().any(|(_, color)| *color == CHECKED));
+        // #4525: the text of a finished task is struck through, nothing else is.
+        let drawn = format!("{:?}", leaf.block);
+        assert_eq!(drawn.matches("strikethrough: true").count(), 1, "{drawn}");
         assert_eq!(leaf.tag_ranges.len(), 1);
         assert_eq!(leaf.link_ranges.len(), 1);
         assert_eq!(leaf.spelling_ranges.len(), 1);
     }
     assert_eq!(leaves, reference);
+}
+
+/// The range of a finished task of two quoted lines runs over the `> ` of the
+/// second one, which stays hidden and is not struck (#4525).
+#[test]
+fn a_finished_task_leaves_the_prefix_of_its_next_line_alone() {
+    let (mut shown, spelling) = shown(2);
+    let text = LINE.find("some").unwrap();
+    shown.decorations.checked_tasks = vec![ProjectedByte(text)..ProjectedByte(2 * LINE.len() + 1)];
+    let rope = shown.source.text.rope().clone();
+    let display = DisplayLines::new(
+        &rope,
+        Some(Arc::new(shown)),
+        false,
+        gpui::white(),
+        &spelling,
+    );
+    let second = display.leaf(1);
+    let finished = |leaf: &ProjectedLeaf| {
+        (
+            leaf.markers.iter().any(|(_, color)| *color == CHECKED),
+            format!("{:?}", leaf.block).contains("strikethrough: true"),
+        )
+    };
+    assert_eq!(finished(&second), (true, true), "control: its text");
+    let prefix = second.prefix.as_deref().expect("a hanging prefix");
+    assert_eq!(finished(prefix), (false, false));
 }
 
 #[test]
