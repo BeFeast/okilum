@@ -1244,6 +1244,7 @@ void okilum_updater_forget_beta(void) {
     [NSUserDefaults.standardUserDefaults removeObjectForKey:TSBetaKey];
 }
 
+#define TS_HAS_TERMINATING_FOR_UPDATE 1
 bool okilum_updater_terminating(void) {
     return TSTerminatingForUpdate;
 }
