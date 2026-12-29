@@ -13,9 +13,28 @@ import hashlib
 import json
 from pathlib import Path
 
+SHELL_STREAM = 'OrchestrationV2ShellStreamItem.decoded'
 STREAM = 'OrchestrationV2ThreadStreamItem.decoded'
 BOUNDED = 'OrchestrationV2ThreadBoundedSnapshot.decoded'
 CONSUMER_EXPECTATIONS = (
+    {'root': SHELL_STREAM, 'variants': {
+        'synchronized': {'kind': 'string'},
+        'snapshot': {'kind': 'string', 'snapshot': 'object',
+                     'snapshot.snapshotSequence': 'integer',
+                     'snapshot.threads': 'array',
+                     'snapshot.projects': 'array'},
+        'thread.updated': {'kind': 'string', 'sequence': 'integer',
+                           'location': 'string', 'thread': 'object',
+                           'thread.id': 'string', 'thread.projectId': 'string',
+                           'thread.title': 'string', 'thread.status': 'string'},
+        'thread.removed': {'kind': 'string', 'sequence': 'integer',
+                           'threadId': 'string'},
+        'project.updated': {'kind': 'string', 'sequence': 'integer',
+                            'project': 'object', 'project.id': 'string',
+                            'project.workspaceRoot': 'string'},
+        'project.removed': {'kind': 'string', 'sequence': 'integer',
+                            'projectId': 'string'},
+    }},
     {'root': STREAM, 'variants': {
         'synchronized': {'kind': 'string'},
         'snapshot': {'kind': 'string', 'snapshotSequence': 'integer',
@@ -532,7 +551,7 @@ def load_baseline(path=None):
         raise SchemaError('historical baseline must be a nonempty root mapping')
     result = dict(historical)
     for snapshot in (
-            _load_snapshot(directory, 'consumer-baseline.json', {STREAM, BOUNDED}),
+            _load_snapshot(directory, 'consumer-baseline.json', {SHELL_STREAM, STREAM, BOUNDED}),
             _load_snapshot(directory, 'manager-rpc-baseline.json')):
         for root, document in snapshot.items():
             result.setdefault(root, document)
