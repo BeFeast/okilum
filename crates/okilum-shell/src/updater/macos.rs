@@ -251,10 +251,7 @@ pub(crate) fn protect_verified_install(
             }
             Ok(())
         },
-        |_| {
-            reader_instance::stay_closed();
-            commit().inspect_err(|_| reader_instance::update_failed())
-        },
+        |_| commit().inspect(|()| reader_instance::stay_closed()),
         |_| {
             if let Ok(directory) = &directory {
                 crate::reader_update_restart::clear(directory);
