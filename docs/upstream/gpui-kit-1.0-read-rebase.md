@@ -115,6 +115,11 @@ What changed against upstream's design:
 - **0244** gives the code block of an HTML `<pre>` its text to copy. Upstream
   parses `<pre>` itself since v1.0.0, and 0027 filled that text only for
   Markdown code, so these blocks had no Copy button (#4518).
+- **0245** counts the arrow of an external link (0025) in the width of a table
+  column. The column was measured from its text alone, so the arrow of its
+  longest link went to a second line (#4520). It also gives the arrow the
+  baseline of its line: an object without text falls back to the middle of the
+  line, which made every line with an external link about 6 px taller.
 - **0167** checks a CSS text colour against the theme background
   (`theme.colors.background`), where the pin guessed the page from the text
   colour.
