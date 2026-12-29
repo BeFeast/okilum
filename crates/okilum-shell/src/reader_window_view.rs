@@ -575,13 +575,14 @@ impl Reader {
         cx: &mut Context<Self>,
     ) -> TextView {
         let entity = cx.entity().downgrade();
+        let (content, identities) = surface.typed.or(&surface.content, &surface.link_identities);
         reader_plugins(
             self.vault_root.clone(),
-            self.document_view(&surface.content, None, window, cx),
+            self.document_view(content, None, window, cx),
             entity.clone(),
             self.sel_format,
             surface.link_presentations.clone(),
-            &surface.link_identities,
+            identities,
             self.agent_document_in(surface, cx),
         )
         .table_actions(move |data, _, _| {

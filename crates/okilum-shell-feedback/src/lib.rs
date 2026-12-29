@@ -13,6 +13,7 @@ pub mod identity;
 pub mod images;
 pub mod live_logs;
 pub mod model;
+pub mod sprint_bundle;
 pub mod video;
 
 pub use image;

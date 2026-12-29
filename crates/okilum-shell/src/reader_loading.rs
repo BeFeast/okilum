@@ -1715,7 +1715,7 @@ mod source_open_probe {
 }
 
 impl Reader {
-    fn stage_document_content(
+    pub(super) fn stage_document_content(
         &self,
         rel: &str,
         document: &prepared_links::PreparedDocument,

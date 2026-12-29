@@ -111,6 +111,8 @@ pub(super) struct Surface {
     // Editor and recovery for this document. The handle is pane-owned; which
     // pane may edit a note is decided window-wide (stage 3, #773).
     pub editing: Option<reader_editor::Editing>,
+    /// What this pane draws of its editor while another pane has the focus.
+    pub typed: okilum_shell_text::typed_preview::TypedPreview,
     #[cfg(any(unix, windows))]
     pub agent_edit_queue: okilum_core::agent_edit_queue::DocumentQueue,
     #[cfg(any(unix, windows))]
@@ -201,6 +203,7 @@ impl Surface {
             hover_preview: Default::default(),
             link_card: Default::default(),
             editing: None,
+            typed: Default::default(),
             #[cfg(any(unix, windows))]
             agent_edit_queue: Default::default(),
             #[cfg(any(unix, windows))]
@@ -636,8 +639,45 @@ impl Reader {
         {
             return;
         }
+        self.show_typed_text(cx);
         self.swap_panes();
         self.pane_activated(window, cx);
+    }
+
+    /// The active pane is about to lose the focus while it edits a note: it
+    /// then draws the typed text, not the document from before the edit (#4514).
+    fn show_typed_text(&mut self, cx: &mut Context<Self>) {
+        use okilum_shell_text::typed_preview::{land, prepare, TypedPreview};
+        let editing = match &self.pane.editing {
+            Some(editing) if self.pane.file_preview.is_none() && !self.pane.use_html => editing,
+            _ => return,
+        };
+        let text = editing.input().read(cx).value();
+        if self.pane.note_canonical_source.as_deref() == Some(&*text) {
+            return;
+        }
+        let line = editing.top_visible_line(cx);
+        let (vault, rel) = (self.vault.clone(), self.pane.current_rel.clone());
+        let pane = self.pane.id;
+        self.pane.typed = TypedPreview::preparing(cx.spawn(async move |this, cx| {
+            let target = rel.clone();
+            let work = async move { prepare(&vault, &target, &text, line) };
+            let (document, block) = cx.background_executor().spawn(work).await;
+            let staged = this.update(cx, |this, cx| {
+                this.swap_panes(); // Staged for its own pane, still without the focus.
+                let content = this.stage_document_content(&rel, &document, cx);
+                this.swap_panes();
+                content
+            });
+            let Ok(content) = staged else { return };
+            land(&content, block, cx).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(surface) = this.surface_mut(pane) {
+                    surface.typed.document = Some((content, Arc::new(document.identities)));
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     pub(super) fn focus_other_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -665,6 +705,7 @@ impl Reader {
     /// Linked from, the window title, the session record and the document
     /// itself, re-read in case the source changed while the pane was inactive.
     pub(super) fn pane_activated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pane.typed = Default::default();
         // A recent-notes gesture and its deferred Control release belong to the
         // pane that started them, never to the newly active one.
         self.recent_switcher.cancel();
