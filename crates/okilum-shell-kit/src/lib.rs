@@ -97,6 +97,7 @@ pub mod reading_density;
 pub mod recent_gallery_ui;
 pub mod recent_hover;
 pub mod recent_switcher_ui;
+pub mod restart_refusal;
 pub mod search_label;
 // #2755/#2770: the Settings window caption and its macOS drag workaround.
 pub mod edit_editor_spelling;

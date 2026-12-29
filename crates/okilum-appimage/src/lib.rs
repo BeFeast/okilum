@@ -736,6 +736,11 @@ impl Staged {
         &self.release
     }
 
+    /// The folder of the installed file, where arming writes too.
+    pub fn folder(&self) -> Option<&Path> {
+        self.target.path.parent()
+    }
+
     pub fn prepare(target: Target, release: Release, beta: bool, gpgv: &Path) -> Result<Self> {
         release.validate(if beta { "beta" } else { "stable" })?;
         Self::prepare_with(target, release, gpgv, KEY, FINGERPRINT, download)
