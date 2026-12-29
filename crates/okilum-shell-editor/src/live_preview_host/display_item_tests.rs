@@ -195,6 +195,9 @@ fn lines_draw_what_a_scan_of_every_range_draws() {
         let prefix = leaf.prefix.as_deref().expect("a hanging prefix");
         assert_eq!(prefix.overlay_markers.len(), 2);
         assert!(leaf.markers.iter().any(|(_, color)| *color == CHECKED));
+        // #4525: the text of a finished task is struck through, nothing else is.
+        let drawn = format!("{:?}", leaf.block);
+        assert_eq!(drawn.matches("strikethrough: true").count(), 1, "{drawn}");
         assert_eq!(leaf.tag_ranges.len(), 1);
         assert_eq!(leaf.link_ranges.len(), 1);
         assert_eq!(leaf.spelling_ranges.len(), 1);

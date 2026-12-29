@@ -377,6 +377,18 @@ impl DisplayLines {
             }
             marked.push((rel, mark));
         }
+        // The text of a finished task, where the theme draws the task box.
+        let mut finished = Vec::new();
+        if let (Some(deco), Some((_, _, checked))) = (decorations, &self.decoration_hits) {
+            if deco.slots.task_box.is_some() {
+                for r in checked.on(ix).map(|at| &deco.checked_tasks[at]) {
+                    finished.extend(clip_to_line(&(r.start.0..r.end.0), line_start, line_end));
+                }
+            }
+        }
+        for rel in &finished {
+            marked.push((rel.clone(), TextMark::default().strikethrough()));
+        }
         let mut pos = 0usize;
         let has_code = marked.iter().any(|(_, mark)| mark.code);
         let mut code_from = 0usize;
@@ -429,7 +441,7 @@ impl DisplayLines {
         let mut tag_ranges = Vec::new();
         let mut link_ranges = Vec::new();
         let mut heading_rule = false;
-        if let (Some(deco), Some((tags, links, checked))) = (decorations, &self.decoration_hits) {
+        if let (Some(deco), Some((tags, links, _))) = (decorations, &self.decoration_hits) {
             for r in tags.on(ix).map(|at| &deco.tags[at]) {
                 if let Some(rel) = clip_to_line(&(r.start.0..r.end.0), line_start, line_end) {
                     tag_ranges.push(rel);
@@ -441,11 +453,8 @@ impl DisplayLines {
                 }
             }
             if let Some(task_box) = deco.slots.task_box {
-                for r in checked.on(ix).map(|at| &deco.checked_tasks[at]) {
-                    if let Some(rel) = clip_to_line(&(r.start.0..r.end.0), line_start, line_end) {
-                        markers.push((rel, task_box.checked_text));
-                    }
-                }
+                let muted = opaque_over(self.background_color, task_box.checked_text);
+                markers.extend(finished.into_iter().map(|rel| (rel, muted)));
             }
             heading_rule =
                 hi == full_line.len() && deco.heading_rule_lines.binary_search(&ix).is_ok();
