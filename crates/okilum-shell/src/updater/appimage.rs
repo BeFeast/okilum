@@ -194,7 +194,7 @@ pub(super) fn check(download: bool) -> bool {
                         status::set(CheckStatus::Ready);
                         return Ok(());
                     }
-                    {
+                    let previous = {
                         let mut pending = PENDING.lock().unwrap();
                         replacing = pending.is_some();
                         // Keep the authenticated old identity as evidence of
@@ -204,12 +204,11 @@ pub(super) fn check(download: bool) -> bool {
                             !pending.as_ref().is_some_and(|staged| staged.release().build == release.build),
                             "The signed identity for this update build changed. Check for updates again"
                         );
-                        *pending = None;
-                    }
-                    // Dropping an unarmed superseded stage releases its lock.
-                    // The next prepare reacquires it and rechecks the original
-                    // inode/hash before any payload or installation work.
+                        pending.take()
+                    };
                     if !download {
+                        // Dropping an unarmed superseded stage releases its lock.
+                        drop(previous);
                         status::set(CheckStatus::Available(release.version.clone()));
                         if replacing {
                             super::restart_feedback::offer(format!(
@@ -228,6 +227,7 @@ pub(super) fn check(download: bool) -> bool {
                     let token = super::policy::DOWNLOAD.begin();
                     status::set(CheckStatus::Downloading(Some(0)));
                     let staged = okilum_appimage::Staged::prepare_cancellable(
+                        previous,
                         target,
                         release,
                         beta,
