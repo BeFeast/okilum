@@ -84,4 +84,21 @@ impl ClipboardReader {
     pub fn save_source(&self, cx: &mut App) -> bool {
         self.entity.update(cx, |r, cx| r.save_source(cx))
     }
+
+    pub fn live_host(
+        &self,
+        cx: &App,
+    ) -> Option<Entity<okilum_shell_editor::live_preview_host::LivePreviewHost>> {
+        self.entity
+            .read(cx)
+            .pane
+            .editing
+            .as_ref()
+            .map(|e| e.live_host.clone())
+    }
+
+    pub fn open_note(&self, rel: &str, window: &mut Window, cx: &mut App) {
+        self.entity
+            .update(cx, |r, cx| r.open_note(rel, None, window, cx));
+    }
 }

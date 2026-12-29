@@ -139,7 +139,7 @@ impl PasteJobsReader {
                 plan.image_options = options;
                 FollowUp::Files { plan, anchor }
             };
-            reader.run_paste_follow_up(input, follow_up, None, window, cx);
+            reader.run_paste_follow_up(input, follow_up, None, None, window, cx);
         });
     }
 

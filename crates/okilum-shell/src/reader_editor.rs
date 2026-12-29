@@ -1574,10 +1574,30 @@ impl Reader {
         // never clipboard text); one that inserts nothing also says why.
         #[cfg(all(feature = "reader-test-support", not(test)))]
         let test_paste_outbox = paste_outbox.clone();
+        struct EditingLiveGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for EditingLiveGuard {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let editing_live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let orphaned_live = editing_live.clone();
+        input.update(cx, |state, _| {
+            state.set_exact_clipboard_orphaned_cancel(Some(std::rc::Rc::new(move |window, cx| {
+                if !orphaned_live.load(std::sync::atomic::Ordering::Acquire) {
+                    diagnostic_error!("Paste: nothing inserted (Cancelled; editor closed)");
+                    if let Some(text) = paste_failure_text(&ClipboardReadError::Cancelled, false) {
+                        reader_toast::error(text, window, cx);
+                    }
+                }
+            })));
+        });
+        let editing_guard = EditingLiveGuard(editing_live);
         let pasted = cx.subscribe_in(
             &input,
             window,
             move |this, input, event: &ClipboardPasteEvent, window, cx| {
+                let _ = &editing_guard;
                 // #1611: the paste's notice and background work (file copies,
                 // a page title) run whatever was inserted now.
                 let pending = paste_outbox
@@ -1596,18 +1616,27 @@ impl Reader {
                     Some(crate::note_paste::router::FollowUp::RemoteImages { .. })
                 );
                 if let Some(mut follow_up) = pending.follow_up {
-                    // #4532: retarget deferred follow-ups (files, image, title,
-                    // rich) to the tracked paste position in the current text,
-                    // instead of the stale anchor captured before the async read.
-                    if matches!(event, ClipboardPasteEvent::Applied { .. }) {
-                        if let Some(span) = input.read(cx).last_exact_paste_range() {
-                            let current = input.read(cx).value();
-                            okilum_shell_platform::reader_paste_jobs::retarget(
-                                &mut follow_up,
-                                crate::note_paste::anchor::Anchor::at(current.as_ref(), span.start),
-                            );
-                        }
-                    }
+                    // #4532: track the active paste target through later edits
+                    // inside this editor and retarget the text fallback anchor
+                    // to the active target (not the first target in the doc).
+                    let tracked = if matches!(event, ClipboardPasteEvent::Applied { .. }) {
+                        input
+                            .read(cx)
+                            .last_exact_paste_active_range()
+                            .map(|active_range| {
+                                let current = input.read(cx).value();
+                                okilum_shell_platform::reader_paste_jobs::retarget(
+                                    &mut follow_up,
+                                    crate::note_paste::anchor::Anchor::at(
+                                        current.as_ref(),
+                                        active_range.start,
+                                    ),
+                                );
+                                input.update(cx, |state, _| state.track_paste_anchor(active_range))
+                            })
+                    } else {
+                        None
+                    };
                     // Decided and tracked at the paste, run after the downloads.
                     let upload_after = match event {
                         ClipboardPasteEvent::Applied { bytes, .. } if downloads => {
@@ -1628,7 +1657,14 @@ impl Reader {
                         }
                         _ => None,
                     };
-                    this.run_paste_follow_up(input.clone(), follow_up, upload_after, window, cx);
+                    this.run_paste_follow_up(
+                        input.clone(),
+                        follow_up,
+                        tracked,
+                        upload_after,
+                        window,
+                        cx,
+                    );
                 }
                 match event {
                     ClipboardPasteEvent::Applied { bytes, .. } => {

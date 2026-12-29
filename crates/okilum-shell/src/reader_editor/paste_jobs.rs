@@ -48,6 +48,8 @@ pub(super) struct Target {
     slot: bool,
     /// Whether this paste uploads (#1073), decided when it happened.
     upload: Option<reader_ui_state::UploadDecision>,
+    /// Edit-tracked position inside `self.input` for a deferred paste follow-up (#4532).
+    tracked: Option<gpui_component::input::clipboard::TrackedPasteAnchor>,
 }
 
 impl Target {
@@ -598,7 +600,7 @@ impl Reader {
         }
         if let Some(follow_up) = routed.follow_up {
             // Only drops come here.
-            self.run_follow_up(input, follow_up, slot, true, upload_after, window, cx);
+            self.run_follow_up(input, follow_up, slot, true, None, upload_after, window, cx);
         }
     }
 
@@ -614,11 +616,21 @@ impl Reader {
         &mut self,
         input: Entity<EditorState>,
         follow_up: FollowUp,
+        tracked: Option<gpui_component::input::clipboard::TrackedPasteAnchor>,
         upload_after: Option<super::paste_upload::Pending>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.run_follow_up(input, follow_up, false, false, upload_after, window, cx);
+        self.run_follow_up(
+            input,
+            follow_up,
+            false,
+            false,
+            tracked,
+            upload_after,
+            window,
+            cx,
+        );
     }
 
     /// The editor a background result goes into.
@@ -644,6 +656,7 @@ impl Reader {
             slot,
             // Read at the paste: later background results carry it.
             upload: reader_ui_state::upload_decision(cx),
+            tracked: None,
         }
     }
 
@@ -654,11 +667,13 @@ impl Reader {
         follow_up: FollowUp,
         slot: bool,
         drop: bool,
+        tracked: Option<gpui_component::input::clipboard::TrackedPasteAnchor>,
         upload_after: Option<super::paste_upload::Pending>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let input = self.follow_up_target(input, slot, drop, cx);
+        let mut input = self.follow_up_target(input, slot, drop, cx);
+        input.tracked = tracked;
         match follow_up {
             FollowUp::Files { plan, anchor } => {
                 if plan.ask {
@@ -954,15 +969,28 @@ fn fetch_title(input: Target, url: String, anchor: Anchor, window: &mut Window, 
             return;
         };
         let _ = cx.update_window(handle, |_, window, cx| {
-            let Some(input) = input.live(cx) else {
+            let Some(live_input) = input.live(cx) else {
                 return;
             };
-            input.update(cx, |state, cx| {
+            let tracked = (live_input == input.input)
+                .then_some(input.tracked)
+                .flatten();
+            live_input.update(cx, |state, cx| {
                 let current = state.value().to_string();
                 // Only the URL as pasted: one the user extended stays as typed.
-                let at = anchor
-                    .locate_text(&current, &url)
-                    .filter(|at| title::url_ends_before(&current[at + url.len()..]));
+                let at = if let Some(id) = tracked {
+                    state
+                        .take_paste_anchor(id)
+                        .filter(|range| {
+                            current.get(range.clone()) == Some(url.as_str())
+                                && title::url_ends_before(&current[range.end..])
+                        })
+                        .map(|range| range.start)
+                } else {
+                    anchor
+                        .locate_text(&current, &url)
+                        .filter(|at| title::url_ends_before(&current[at + url.len()..]))
+                };
                 if let Some(at) = at {
                     let link = title::markdown_link(&title, &url);
                     state.replace_source_range(at..at + url.len(), &link, window, cx);
@@ -994,8 +1022,20 @@ fn insert_at_anchor(
         return Err(Missed::Closed);
     };
     let current = input.read(cx).value().to_string();
-    // A block drop only while its block is still there (#1615).
-    let located = if target.slot {
+    // Prefer the edit-tracked position inside the same editor (#4532); fall
+    // back to text-context search only when the place cannot be tracked
+    // (drops, or a note that was closed and reopened in a new editor).
+    let located = if input == target.input {
+        if let Some(id) = target.tracked {
+            input
+                .update(cx, |state, _| state.take_paste_anchor(id))
+                .map(|r| r.start)
+        } else if target.slot {
+            anchor.locate_block(&current)
+        } else {
+            anchor.locate(&current)
+        }
+    } else if target.slot {
         anchor.locate_block(&current)
     } else {
         anchor.locate(&current)
