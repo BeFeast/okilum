@@ -1844,7 +1844,12 @@ fn a_late_edit_keeps_the_caret_where_the_person_types(cx: &mut TestAppContext) {
         assert!(state.replace_source_range(url.clone(), link, window, cx));
         assert_eq!(state.selected_range(), 0..3);
         assert!(state.is_selection_reversed());
-        // Text put in at the caret goes before it, as a finished paste does.
+        // A finished paste at the end of a selected word stays out of the
+        // selection: the next key would delete it.
+        state.set_selected_range(0..3, cx);
+        assert!(state.replace_source_range(3..3, " also", window, cx));
+        assert_eq!(state.selected_range(), 0..3);
+        // Text put in at the caret goes before it.
         state.set_selected_range(0..0, cx);
         assert!(state.replace_source_range(0..0, "Now: ", window, cx));
         assert_eq!(state.selected_range(), 5..5);
