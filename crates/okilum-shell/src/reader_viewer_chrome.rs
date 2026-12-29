@@ -1122,8 +1122,7 @@ fn window_slot(
     let width_applies = plan.width_applies;
     let hidden_width = width_applies && !plan.shows("width");
     let hidden_maximize = !plan.shows("maximize");
-    let hidden_copy = !plan.shows("copy");
-    let hidden_open = !plan.shows("open-with");
+    let (hidden_copy, hidden_open) = (!plan.shows("copy"), !plan.shows("open-with"));
     let overflow: Vec<_> = chrome
         .actions
         .iter()
