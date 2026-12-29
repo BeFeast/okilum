@@ -1,0 +1,70 @@
+# #4245. State: a vault with one pinned note. Action: start Okilum while the
+# saved sidebar cannot be read, give the access back, pin another note and start
+# again. Visible: the first pin is back as soon as the file can be read, and both
+# notes are pinned at the end. Without the fix the first pin does not come back.
+appearance: light
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+  pinned: [Harbor.md]
+note: |
+  # Workspace entry
+
+  Lanterns hang along the quay.
+generate:
+  - path: Harbor.md
+    kind: text
+    text: |
+      # Harbor ledger
+rig:
+  persistent_pointer: true
+region: [0, 0, 1366, 768]
+ready_text: Lanterns hang along
+wait_for_vault: 20
+steps:
+  - id: one-pin
+    click: [180, 22]
+    wait: 1
+    region: &menu [130, 42, 350, 58]
+    text: Harbor ledger
+    text_absent: Workspace entry
+  - id: close-menu
+    keys: [Escape]
+  - id: sidebar-cannot-be-read
+    state_chmod: {sidebar: '000'}
+  - id: start-without-the-sidebar
+    restart: session
+    wait: 2
+    text: Lanterns hang along
+  - id: no-pins-shown
+    click: [180, 22]
+    wait: 1
+    region: *menu
+    text_absent: Harbor ledger
+  - id: close-menu-again
+    keys: [Escape]
+  - id: access-comes-back
+    state_chmod: {sidebar: '700'}
+    wait: 2
+    # The row of pins above the note.
+    region: [280, 45, 800, 34]
+    text: Harbor ledger
+  - id: open-note-menu
+    click: [1058, 104]
+    wait: 1
+    region: [840, 114, 280, 620]
+    text: Pin
+  - id: pin-this-note
+    click_word: {word: Pin, region: [840, 114, 280, 620]}
+    wait: 2
+  - id: start-again
+    restart: session
+    wait: 2
+    text: Lanterns hang along
+  - id: both-pins
+    click: [180, 22]
+    wait: 1
+    region: *menu
+    text: [Harbor ledger, Workspace entry]
