@@ -290,6 +290,128 @@ pub fn quit(cx: &mut App) {
     cx.quit();
 }
 
+/// Requests already acknowledged by this process before an update helper is
+/// armed (#4363). While this guard lives, the listener answers no new requests;
+/// [`commit`] keeps the process closed for the update, while dropping it
+/// without `commit` puts every drained request back in order and lets the
+/// listener answer again.
+pub struct UpdateRestartHandoff {
+    queue: Option<Rc<Queue>>,
+    taken: Vec<Request>,
+    committed: bool,
+}
+
+/// Freeze new acknowledgements and drain every already-acknowledged request
+/// from the running instance queue before arming an update helper (#4363).
+pub fn begin_update_restart(cx: &mut App) -> UpdateRestartHandoff {
+    stay_closed();
+    let queue = cx.try_global::<Serving>().map(|serving| serving.0.clone());
+    let mut taken = Vec::new();
+    if let Some(queue) = &queue {
+        // Synchronize with the listener thread: every request that already
+        // passed `takes_nothing` finishes `try_send` and "OK\n" before this
+        // lock is acquired, and no later request can pass `takes_nothing`.
+        let lock = queue.lock.borrow();
+        let _room = lock.as_ref().map(Ownership::room);
+        taken = queue.late.take();
+        taken.extend(std::iter::from_fn(|| queue.requests.try_recv().ok()));
+    }
+    UpdateRestartHandoff {
+        queue,
+        taken,
+        committed: false,
+    }
+}
+
+impl UpdateRestartHandoff {
+    /// Append `--reopen <json>` to `args` for the drained requests, bounded by
+    /// the same `LIMIT` as an ordinary quit. Anything that cannot be carried is
+    /// logged rather than dropped silently.
+    pub fn append_reopen_args(&self, args: &mut Vec<OsString>) {
+        if self.taken.is_empty() {
+            return;
+        }
+        let (mut free, mut invalid, mut overflow) = (LIMIT, 0usize, 0usize);
+        let mut kept = Vec::new();
+        for request in &self.taken {
+            if !request.is_launch() {
+                invalid += 1;
+                continue;
+            }
+            if let Some(left) = free.checked_sub(cost(request)) {
+                free = left;
+                kept.push(request.clone());
+            } else {
+                overflow += 1;
+            }
+        }
+        if invalid > 0 {
+            diagnostic_error!("Cannot reopen {invalid} invalid requests across the update restart");
+        }
+        if overflow > 0 {
+            diagnostic_error!(
+                "Too much arrived before the update restart: {overflow} not reopened"
+            );
+        }
+        if kept.is_empty() {
+            return;
+        }
+        match serde_json::to_string(&kept) {
+            Ok(json) => args.extend([OsString::from("--reopen"), OsString::from(json)]),
+            Err(error) => {
+                let lost = kept.len();
+                diagnostic_error!(
+                    "Cannot serialize {lost} requests for the update restart: {error:#}"
+                );
+            }
+        }
+    }
+
+    /// The update helper is armed and carries the `--reopen` arguments: keep
+    /// the instance closed for the update without requeuing on drop.
+    pub fn commit(mut self) {
+        self.committed = true;
+        self.taken.clear();
+    }
+}
+
+impl Drop for UpdateRestartHandoff {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if let Some(queue) = self.queue.take() {
+            let lock = queue.lock.borrow();
+            if let Some(lock) = lock.as_ref() {
+                // Hold `room` while `STAY_CLOSED` is still set so the listener
+                // cannot interleave new requests ahead of the drained ones.
+                let _room = lock.room();
+                for request in self.taken.drain(..) {
+                    let _ = lock.requeue.try_send(request);
+                }
+                update_failed();
+                return;
+            }
+        }
+        update_failed();
+    }
+}
+
+/// Run an update restart's preparation and arming while carrying every request
+/// acknowledged before arming into `--reopen` (#4363).
+pub fn run_update_restart<T>(
+    cx: &mut App,
+    prepare: impl FnOnce(&mut App) -> anyhow::Result<Vec<OsString>>,
+    arm: impl FnOnce(&[OsString]) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let mut args = prepare(cx)?;
+    let handoff = begin_update_restart(cx);
+    handoff.append_reopen_args(&mut args);
+    let result = arm(&args)?;
+    handoff.commit();
+    Ok(result)
+}
+
 /// Replace this process: systemd ends every other process of a user service
 /// with its main one, so a child would not survive (#3077).
 #[cfg(target_os = "linux")]

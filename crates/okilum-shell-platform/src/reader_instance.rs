@@ -11,8 +11,10 @@ use std::time::{Duration, Instant};
 pub mod close_wait;
 #[path = "reader_instance/quit.rs"]
 mod quit;
-pub use quit::{closing_for_update, parse_reopen, quit, quit_cancelled, session_ended};
-pub use quit::{stay_closed, update_failed, Queue};
+pub use quit::{
+    begin_update_restart, closing_for_update, parse_reopen, quit, quit_cancelled,
+    run_update_restart, session_ended, stay_closed, update_failed, Queue, UpdateRestartHandoff,
+};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Endpoint {
@@ -158,6 +160,8 @@ pub struct Ownership {
     index_dir: Option<PathBuf>,
     /// Set once a quit has begun: what its restart can still carry.
     room: Room,
+    /// Puts requests back into the UI queue if arming an update fails (#4363).
+    requeue: async_channel::Sender<Request>,
     directory: PathBuf,
     _lock: std::fs::File,
 }
@@ -267,6 +271,7 @@ pub fn connect_reopening(
     );
     if matches!(ownership, Err(std::fs::TryLockError::WouldBlock)) {
         let ordinary = reopen.is_empty();
+        let mut appended_refusal = false;
         if ordinary {
             reopen.push(intent.request(&directory)?);
         } else if okilum_shell_kit::reader_history::recording_disabled() {
@@ -274,6 +279,11 @@ pub fn connect_reopening(
             let lost = reopen.len();
             diagnostic_error!("Another Okilum started first: {lost} requests not reopened");
             return Ok(Instance::Forwarded);
+        } else if let Some(code) = sanitize_update_refused(intent.update_refused.clone()) {
+            // Helper refused the update before swap and relaunched with --reopen (#4363, #4289):
+            // forward the refusal notice too, after the reopened requests.
+            reopen.push(refusal_request(code, &directory));
+            appended_refusal = true;
         }
         if hand_over(&directory, &lock, &mut reopen)? == HandedOver::All {
             return Ok(Instance::Forwarded);
@@ -282,6 +292,9 @@ pub fn connect_reopening(
         if ordinary {
             // The app opens what it was started with itself, not from the queue.
             reopen.clear();
+        } else if appended_refusal {
+            // This process became primary, so its own launch notice shows the refusal.
+            reopen.pop();
         }
     }
     match ownership {
@@ -295,6 +308,7 @@ pub fn connect_reopening(
             let descriptor = serde_json::to_vec(&endpoint)?;
             let unpublished = publish_or_withdraw(&directory, &descriptor)?;
             let (send, receive) = async_channel::unbounded();
+            let requeue = send.clone();
             // Their senders may ask again too, if the answer was lost.
             let mut delivered_drafts: std::collections::VecDeque<_> = reopen
                 .iter()
@@ -369,6 +383,7 @@ pub fn connect_reopening(
                 retry: None,
                 index_dir,
                 room,
+                requeue,
                 directory: own_directory,
                 _lock: lock,
             };
@@ -400,6 +415,26 @@ pub fn connect_reopening(
             Ok(Instance::Primary(owner, receive))
         }
         Err(error) => Err(std::io::Error::from(error).into()),
+    }
+}
+
+fn refusal_request(code: String, directory: &Path) -> Request {
+    Request {
+        nonce: String::new(),
+        vault: None,
+        path: None,
+        note: None,
+        index_dir: None,
+        session_directory: Some(directory.to_owned()),
+        query: None,
+        use_html: false,
+        copy_source: false,
+        jump: false,
+        link: None,
+        single_file: false,
+        new_draft: None,
+        draft_activation_token: None,
+        update_refused: Some(code),
     }
 }
 
@@ -595,6 +630,10 @@ mod handover_tests;
 #[cfg(test)]
 #[path = "reader_instance/quit_tests.rs"]
 mod quit_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "reader_instance/update_restart_tests.rs"]
+mod update_restart_tests;
 
 #[cfg(test)]
 mod tests {
