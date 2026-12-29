@@ -57,7 +57,7 @@ extern "C" fn report(kind: c_int, text: *const c_char) {
         1 => CheckStatus::Available(text),
         2 => {
             if !unsafe { okilum_updater_terminating() } {
-                reader_instance::quit_cancelled();
+                reader_instance::update_failed();
             }
             CheckStatus::Failed(text)
         }
@@ -253,7 +253,7 @@ pub(crate) fn protect_verified_install(
         },
         |_| {
             reader_instance::stay_closed();
-            commit().inspect_err(|_| reader_instance::quit_cancelled())
+            commit().inspect_err(|_| reader_instance::update_failed())
         },
         |_| {
             if let Ok(directory) = &directory {

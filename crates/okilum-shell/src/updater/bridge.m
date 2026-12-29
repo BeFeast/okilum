@@ -221,9 +221,9 @@ static BOOL TSCancelledCycle;
 static BOOL TSScheduledCheckSkipped;
 static BOOL TSInstallOnQuitArmed;
 static BOOL TSQuittingForInstall;
-// Set once AppKit's applicationShouldTerminate accepts an update quit
-// (NSTerminateNow or NSTerminateLater); cleared only if a delayed termination
-// is later cancelled (NSTerminateLater -> NO).
+// AppKit's applicationShouldTerminate accepted the quit for an update: this
+// process ends, so an error that still arrives does not mean it stays open. The
+// app's own delegate never answers NSTerminateLater, so nothing takes this back.
 static BOOL TSTerminatingForUpdate;
 // #3805 / #2679: ordinary Quit was chosen while armed, but the feed already
 // offers a newer build. Carry quit intent to the newest verified Ready.
@@ -729,11 +729,6 @@ static TSTerminationDelegate *TSTermination;
     // Sparkle explicitly permits repeated use; each attempt still needs a new
     // user action, signed freshness and the final Rust editor guard.
     self.retryTermination = terminated ? nil : retry;
-    if (!terminated && TSTerminatingForUpdate) {
-        // Delayed termination (NSTerminateLater -> NO) was cancelled: Okilum stays open.
-        TSTerminatingForUpdate = NO;
-        TSSend(16, nil);
-    }
     TSSend(terminated ? 6 : 10, nil);
 }
 - (void)cancel {

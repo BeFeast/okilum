@@ -59,15 +59,24 @@ pub fn quit_cancelled() {
     SESSION_ENDED.store(false, Ordering::SeqCst);
 }
 
+/// The update could not be installed: no helper waits for the end of this
+/// process. A quit that somebody asked for, or a SIGTERM, still stands.
+pub fn update_failed() {
+    STAY_CLOSED.store(false, Ordering::SeqCst);
+}
+
 /// No quit of this process starts Okilum again.
 fn ends_for_good() -> bool {
     closing_for_update() || SESSION_ENDED.load(Ordering::SeqCst)
 }
 
 /// Whether the listener may take nothing more. The flags are set before the quit
-/// observers run, and one that saves can hold up [`Queue::begin`] for long.
-pub(super) fn takes_nothing() -> bool {
-    ends_for_good()
+/// observers run, and one that saves can hold up [`Queue::begin`] for long. On
+/// macOS an installation that fails leaves Okilum open with the mark of the
+/// update, so there that mark counts only once the quit has `begun`.
+pub(super) fn takes_nothing(begun: bool) -> bool {
+    SESSION_ENDED.load(Ordering::SeqCst)
+        || closing_for_update() && (begun || !cfg!(target_os = "macos"))
 }
 
 /// Whether the end of this quit opens what is left. Only then may a request be
