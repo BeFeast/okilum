@@ -3322,7 +3322,14 @@ def run_app(args, scenario, output, result):
                             require(check['pixel_differences']
                                     and min(check['pixel_differences']) >= rule['min_difference'], check)
                         if 'window_title' in step:
-                            check['window_title'] = (rig.window() or {}).get('name')
+                            # A new window gets the focus a moment after it is drawn.
+                            deadline = time.monotonic() + 10
+                            while True:
+                                check['window_title'] = (rig.window() or {}).get('name')
+                                if (check['window_title'] == step['window_title']
+                                        or time.monotonic() > deadline):
+                                    break
+                                time.sleep(.2)
                             require(check['window_title'] == step['window_title'], check)
                         if 'window' in step:
                             # Compositor-side window box (logical px): `rect` is

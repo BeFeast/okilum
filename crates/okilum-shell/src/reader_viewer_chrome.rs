@@ -1122,8 +1122,7 @@ fn window_slot(
     let width_applies = plan.width_applies;
     let hidden_width = width_applies && !plan.shows("width");
     let hidden_maximize = !plan.shows("maximize");
-    let hidden_copy = !plan.shows("copy");
-    let hidden_open = !plan.shows("open-with");
+    let (hidden_copy, hidden_open) = (!plan.shows("copy"), !plan.shows("open-with"));
     let overflow: Vec<_> = chrome
         .actions
         .iter()
@@ -1134,6 +1133,7 @@ fn window_slot(
         reader_icon_button("document-more", IconName::Ellipsis, "Document actions", cx)
             .debug_selector(|| "document-more".into())
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut m, w, cx| {
+                m = m.max_h((w.viewport_size().height - px(80.)).max(px(40.)));
                 m = m.menu_with_icon(
                     "Reveal in sidebar",
                     Icon::default().path(brand::READER_FOCUS_ICON),

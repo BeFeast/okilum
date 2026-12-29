@@ -1,3 +1,6 @@
+# Red on purpose since 6 December: the markers are switched off together with the
+# edit-mode code chrome (EDIT_CODE_CHROME, #3695, caret jumps). Run it only when
+# they are switched on again.
 # #3639: only surplus separators receive source hints. Read and on-disk
 # source stay the same after opening and closing the editor.
 appearance: light

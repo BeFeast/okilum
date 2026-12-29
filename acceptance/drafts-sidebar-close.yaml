@@ -75,10 +75,10 @@ steps:
     trash_text:
       'okilum-*-3f053a27-4166-4f7c-9f04-98b14e026b51/Untitled.md': "Lantern Report\n"
   - id: discard-shows-undo
-    region: [968, 680, 275, 58]
+    region: [968, 646, 275, 48]
     text: Draft discarded
   - id: undo-restores-draft
-    click: [1299, 706]
+    click: [1299, 668]
     region: [0, 78, 277, 270]
     wait: .9
     text: Lantern Report
