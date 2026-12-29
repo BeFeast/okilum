@@ -1,0 +1,70 @@
+# #4263. State: four paragraphs start with the same word, and an edit is queued
+# in Read mode for the third. Action: another program deletes the first one, so
+# the old place now holds the word of the fourth; then the batch is sent to the
+# mock. Visible: the proposal changes "Lantern six". Without the fix it changed
+# "Lantern ten".
+appearance: light
+preferences:
+  note_open_mode: read
+note: |
+  # Harbor tasks
+
+  Lantern one
+
+  Lantern two
+
+  Lantern six
+
+  Lantern ten
+rig:
+  persistent_pointer: true
+region: &note [280, 42, 806, 700]
+ready_text: Lantern ten
+wait_for_vault: 20
+env:
+  OKILUM_AGENT_EDIT_QUEUE_MOCK: '1'
+state_files:
+  - path: agent-edit-queue/mock-response.json
+    text: |
+      {"items": [{"replacement": "Beacon", "rationale": "shorter"}]}
+steps:
+  - id: select-third
+    click_word: {word: Lantern, below: two, count: 2}
+    wait: .5
+  - id: open-palette
+    keys: [k]
+    mods: [ctrl]
+    wait: .8
+  - id: find-command
+    type: 'agent: queue edit'
+    type_delay_ms: 30
+    wait: 1
+    region: [365, 45, 640, 450]
+    text: Queue edit
+  - id: prompt
+    keys: [Return]
+    wait: 1
+    text_order: ['Agent: Queue edit', Lantern, Cancel]
+  - id: instruction
+    type: Choose a shorter word
+    wait: .5
+  # The Queue button. In builds before #4265 Enter here closed the app.
+  - id: queued
+    click: [320, 199]
+    wait: 1
+    text_order: [Agent queue, Choose a shorter word, Lantern, Lantern six]
+  - id: first-deleted-outside
+    vault_replace:
+      path: scenario.md
+      before: "Lantern one\n\n"
+      after: ''
+    wait: 3
+    text_order: [Agent queue, Lantern two, Lantern six, Lantern ten]
+    text_absent: Lantern one
+  - id: send
+    click: [962, 114]
+    wait: 2
+    text: [Lantern six, Beacon six]
+    text_absent: Beacon ten
+    proposal_edits:
+      - {path: scenario.md, quote: Lantern, nth: 2, replacement: Beacon}
