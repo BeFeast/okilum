@@ -767,6 +767,29 @@ impl Reader {
         cx.notify();
     }
 
+    /// Folder link target (#4534): reuse [`Self::reveal_in_tree`] for visible
+    /// vault folders, and show a clear notice instead of silently doing nothing
+    /// when a folder is hidden from the tree (dot/ignored folders).
+    pub(super) fn reveal_folder_link(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_tree();
+        if self.tree.hidden_by_preference(path)
+            || (!self.tree.contains(path) && self.vault.nested_boundary(path).is_none())
+        {
+            self.pane.link_choices.clear();
+            self.link_notice = Some("This folder is hidden from the tree.".into());
+            cx.notify();
+            return;
+        }
+        self.link_notice = None;
+        self.pane.link_choices.clear();
+        self.reveal_in_tree(path, window, cx);
+    }
+
     pub(super) fn tree_return(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Return retains inline rename for notes/folders. Attachments cannot
         // be renamed here, so activate their viewer instead of refusing it.

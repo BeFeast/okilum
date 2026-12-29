@@ -173,6 +173,11 @@ impl<'a> IndexedResolver<'a> {
         } else {
             decode(raw)
         };
+        if !wiki && raw.ends_with('/') {
+            if let Some(dir) = super::folder(target, wiki, self.vault, from, true) {
+                return dir;
+            }
+        }
         let path = self.path(&raw);
         let native_absolute = !wiki && Path::new(&raw).is_absolute();
         let in_root = self
@@ -183,8 +188,17 @@ impl<'a> IndexedResolver<'a> {
             .any(|root| !root.as_os_str().is_empty() && Path::new(&raw).starts_with(root));
         let attachment = self.file_link(target, wiki);
         let (resolution, heading) = if attachment {
-            (self.asset(&path, wiki, from), None)
+            let asset_res = self.asset(&path, wiki, from);
+            if asset_res == Resolution::Unresolved {
+                if let Some(dir) = super::folder(target, wiki, self.vault, from, true) {
+                    return dir;
+                }
+            }
+            (asset_res, None)
         } else {
+            if let Some(dir) = super::folder(target, wiki, self.vault, from, true) {
+                return dir;
+            }
             let normalized_target = if !wiki && path.as_ref() != raw {
                 format!(
                     "{}{}",

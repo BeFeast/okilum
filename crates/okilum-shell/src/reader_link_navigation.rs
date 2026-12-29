@@ -118,6 +118,10 @@ pub(super) fn handle_link_to(
         let _ = entity.update(cx, |this, cx| {
             this.preview_file(&okilum_core::document_links::decode(rest), window, cx)
         });
+    } else if let Some(rest) = url.strip_prefix("okilum://folder/") {
+        let _ = entity.update(cx, |this, cx| {
+            this.reveal_folder_link(&okilum_core::document_links::decode(rest), window, cx)
+        });
     } else if let Some(rest) = url.strip_prefix(WIKI_SCHEME) {
         // `[[note#Heading]]` carries the heading past the rewrite (#49). An
         // empty path is `[[#Heading]]` in a file outside the vault: the note

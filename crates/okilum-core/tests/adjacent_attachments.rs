@@ -105,13 +105,22 @@ fn windows_adjacent_attachment_links_open_the_exact_file_or_say_why_not() {
     let (resolved, state) = prep.link("shared.csv", false);
     assert_eq!(state.status, LinkStatus::Ambiguous, "{state:?}");
     assert_eq!(resolved.candidates, ["a/shared.csv", "b/shared.csv"]);
-    // Folders and extensionless files are refused in plain words.
-    for target in ["sub/", "sub", "README"] {
-        let (_, state) = prep.link(target, false);
-        assert_eq!(state.status, LinkStatus::Unsupported, "{target}: {state:?}");
-        assert!(state.reason.starts_with("Links open notes"), "{state:?}");
-        assert!(!state.reason.contains("extensionless"), "{state:?}");
+    // Existing vault folders reveal in the tree (#4534).
+    for target in ["sub/", "sub"] {
+        let (resolved, state) = prep.link(target, false);
+        assert_eq!(state.status, LinkStatus::Resolved, "{target}: {state:?}");
+        assert_eq!(resolved.candidates, ["notes/sub"], "{target}");
+        assert_eq!(
+            state.action_url.as_deref(),
+            Some("okilum://folder/notes/sub"),
+            "{target}"
+        );
     }
+    // Extensionless files are refused in plain words.
+    let (_, state) = prep.link("README", false);
+    assert_eq!(state.status, LinkStatus::Unsupported, "README: {state:?}");
+    assert!(state.reason.starts_with("Links open notes"), "{state:?}");
+    assert!(!state.reason.contains("extensionless"), "{state:?}");
     let (_, state) = prep.link("nope.md", false);
     assert_eq!(state.status, LinkStatus::MissingDocument, "{state:?}");
 }

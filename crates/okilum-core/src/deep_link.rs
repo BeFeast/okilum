@@ -271,6 +271,7 @@ pub fn resolve(
 const INTERNAL: &[&str] = &[
     "open",
     "attachment",
+    "folder",
     "footnote",
     "footnote-back",
     "outside-file",

@@ -54,6 +54,9 @@ pub(super) fn prepare(
     if !markdown && path.extension().is_none() && !file_uri && !path.is_absolute() {
         return None;
     }
+    if !wiki && !file_uri && raw.ends_with('/') {
+        return None;
+    }
     let root = vault.root.canonicalize().ok()?;
     let direct = if path.is_absolute() {
         path.clone()
@@ -111,6 +114,9 @@ pub(super) fn prepare(
                 format!("{spelling}#{heading}")
             });
         let resolved = resolve(&spelling, wiki, vault, from);
+        if resolved.status == "folder" {
+            return None;
+        }
         if matches!(resolved.status, "attachment" | "resolved" | "ambiguous") {
             let status = if resolved.status == "ambiguous" {
                 LinkStatus::Ambiguous

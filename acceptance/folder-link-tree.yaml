@@ -1,0 +1,77 @@
+# Issue #4534: clicking a Markdown link whose target is an existing folder
+# inside the vault reveals and expands that folder in the left tree (opening
+# the sidebar if hidden) while keeping the current note open, in both Read
+# and Live Preview.
+# State: `docs/source.md` is open in Read; `docs/Anthropic(ANT)/inside-note.md`
+# and `other/TargetFolder/deep-child.md` exist in the vault.
+# Action: hide the sidebar, click the folder link in Read, hide the sidebar
+# again, switch to Live Preview (Ctrl+E), and Ctrl+click a relative parent
+# folder link.
+# Visible: each target folder's child appears in the sidebar tree while the
+# source note remains open in the note pane.
+appearance: light
+open: docs/source.md
+note: |
+  # Starter
+
+  This starter is not the source note.
+generate:
+  - path: docs/source.md
+    kind: text
+    text: |
+      # Folder Link Source
+
+      [Open Anthropic(ANT)](<Anthropic(ANT)/>)
+
+      [Parent Target](../other/TargetFolder/)
+  - path: docs/Anthropic(ANT)/inside-note.md
+    kind: text
+    text: "# Inside Note\n\nChild inside Anthropic folder.\n"
+  - path: other/TargetFolder/deep-child.md
+    kind: text
+    text: "# Deep Child\n\nChild inside parent target folder.\n"
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+rig:
+  persistent_pointer: true
+region: [280, 90, 900, 540]
+ready_text: Folder Link Source
+wait_for_vault: 30
+steps:
+  - id: links-visible
+    text: Parent Target
+  - id: hide-sidebar-before-read
+    keys: [bar]
+    mods: [ctrl, shift]
+    wait: 1
+    region: &sidebar [0, 65, 260, 540]
+    text_absent: inside-note
+  - id: read-click-folder-link
+    click_word: Open
+    wait: 2
+    region: *sidebar
+    text: inside-note
+  - id: read-note-stays-open
+    text: Folder Link Source
+  - id: hide-sidebar-before-edit
+    keys: [bar]
+    mods: [ctrl, shift]
+    wait: 1
+    region: *sidebar
+    text_absent: deep-child
+  - id: enter-edit-mode
+    keys: [e]
+    mods: [ctrl]
+    wait: 1
+    region: [100, 90, 900, 540]
+    text: TargetFolder
+  - id: edit-click-folder-link
+    click_word: {word: Parent, hold: ctrl, region: [100, 90, 900, 540]}
+    wait: 2
+    region: *sidebar
+    text: deep-child
+  - id: edit-note-stays-open
+    text: Folder Link Source

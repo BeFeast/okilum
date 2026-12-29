@@ -2042,6 +2042,28 @@ impl Vault {
                 .any(|parent| self.non_directory_paths.contains(&note_path(parent)))
     }
 
+    pub(crate) fn find_directory(&self, key: &str, from: &str) -> Option<String> {
+        if self.paths_complete()
+            && !self.occupied_paths.is_empty()
+            && (!self.occupied_paths.contains(key) || self.non_directory_paths.contains(key))
+        {
+            return None;
+        }
+        let mut matches: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|e| {
+                e.kind == EntryKind::Directory
+                    && e.path.link_key() == key
+                    && !self.crosses_nested_boundary(Path::new(&e.path), from)
+            })
+            .map(|e| e.path.clone())
+            .collect();
+        matches.sort();
+        matches.dedup();
+        (matches.len() == 1).then(|| matches.pop().unwrap())
+    }
+
     /// A Markdown link written in a note of a nested vault names a file of that
     /// same nested vault, verified on disk (#3950). The outer inventory has no
     /// entries there, so there is no suffix or root-namesake fallback. A leading
