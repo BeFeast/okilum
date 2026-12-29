@@ -26,6 +26,28 @@ pub enum BeginCheck {
     Busy,
 }
 
+/// What status the UI should hold right after a launch refusal arrives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefuseStatus {
+    /// Keep the current status (a user-requested check, queued manual check,
+    /// or user-clicked Restart is in progress).
+    Keep,
+    /// Restore `Ready` (a user-requested stage is still waiting, and a
+    /// suppressed automatic check had overwritten the status with `Checking`).
+    RestoreReady,
+    /// Show the refusal reason (no user-requested work or stage remains).
+    Refused,
+}
+
+/// Derived UI action passed to [`RefusalGuard::refuse`]'s callback under the lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefuseOutcome {
+    pub status: RefuseStatus,
+    /// True when no user-requested update remains, so stale "Update ready"
+    /// notices from a dropped automatic stage must be cleared in other windows.
+    pub clear_other_windows: bool,
+}
+
 /// Outcome of checking whether a discovered release matches the waiting stage.
 pub enum StageClaim<S> {
     /// This automatic check was suppressed by a refusal.
@@ -223,7 +245,13 @@ impl<S> RefusalGuard<S> {
         {
             return StageClaim::BuildConflict;
         }
-        StageClaim::Replace(inner.pending.take().map(|(staged, _)| staged))
+        let previous = inner.pending.take();
+        if let Some((_, true)) = previous {
+            if let Some(active) = inner.active.as_mut() {
+                active.manual = true;
+            }
+        }
+        StageClaim::Replace(previous.map(|(staged, _)| staged))
     }
 
     /// Emit [`CheckNotice::Available`] under the lock if not suppressed.
@@ -347,16 +375,15 @@ impl<S> RefusalGuard<S> {
     /// Record a helper refusal under the lock:
     /// - Suppresses and cancels any in-flight automatic check.
     /// - Drops any waiting stage from an automatic check (releasing its lock).
-    /// - Preserves any in-flight, queued, or waiting user-requested check/stage.
-    /// - Calls `publish(user_wins)` while holding the lock.
-    pub fn refuse(&self, publish: impl FnOnce(bool)) {
+    /// - Preserves any in-flight, queued, or waiting user-requested check/stage
+    ///   and any user-clicked Restart (`restart_requested`).
+    /// - Derives the true post-refusal status and calls `publish(outcome)`
+    ///   while holding the lock.
+    pub fn refuse(&self, restart_requested: bool, publish: impl FnOnce(RefuseOutcome)) {
         let dropped = {
             let mut inner = self.inner.lock().unwrap();
-            let mut user_wins = inner.queued_manual.is_some();
             if let Some(active) = inner.active.as_mut() {
-                if active.manual {
-                    user_wins = true;
-                } else {
+                if !active.manual {
                     active.suppressed = true;
                     if let Some(token) = active.download.as_ref() {
                         token.store(true, Ordering::Release);
@@ -364,17 +391,38 @@ impl<S> RefusalGuard<S> {
                 }
             }
             let mut dropped = None;
-            if let Some((_, manual)) = inner.pending.as_ref() {
-                if *manual {
-                    user_wins = true;
-                } else {
-                    dropped = inner.pending.take().map(|(s, _)| s);
-                }
+            if inner.pending.as_ref().is_some_and(|(_, manual)| !manual) {
+                dropped = inner.pending.take().map(|(s, _)| s);
             }
-            publish(user_wins);
+            let outcome = Self::derive_refuse_outcome(&inner, restart_requested);
+            publish(outcome);
             dropped
         };
         drop(dropped);
+    }
+
+    fn derive_refuse_outcome(inner: &Inner<S>, restart_requested: bool) -> RefuseOutcome {
+        let active_manual = inner
+            .active
+            .as_ref()
+            .is_some_and(|c| c.manual && !c.suppressed);
+        let pending_manual = inner.pending.as_ref().is_some_and(|(_, manual)| *manual);
+        if active_manual || inner.queued_manual.is_some() || restart_requested {
+            RefuseOutcome {
+                status: RefuseStatus::Keep,
+                clear_other_windows: false,
+            }
+        } else if pending_manual {
+            RefuseOutcome {
+                status: RefuseStatus::RestoreReady,
+                clear_other_windows: false,
+            }
+        } else {
+            RefuseOutcome {
+                status: RefuseStatus::Refused,
+                clear_other_windows: true,
+            }
+        }
     }
 
     pub fn is_ready(&self) -> bool {
@@ -541,9 +589,20 @@ mod tests {
         }
 
         fn refuse(&self, message: &'static str) {
-            self.guard.refuse(|user_wins| {
-                if !user_wins {
-                    *self.status.lock().unwrap() = Status::Refused(message);
+            self.refuse_with_restart(false, message);
+        }
+
+        fn refuse_with_restart(&self, restart_requested: bool, message: &'static str) {
+            self.guard.refuse(restart_requested, |outcome| {
+                match outcome.status {
+                    RefuseStatus::Keep => {}
+                    RefuseStatus::RestoreReady => {
+                        *self.status.lock().unwrap() =
+                            Status::Notice(CheckNotice::Ready { replacing: false });
+                    }
+                    RefuseStatus::Refused => {
+                        *self.status.lock().unwrap() = Status::Refused(message);
+                    }
                 }
                 self.notices.lock().unwrap().push(message);
             });
@@ -941,5 +1000,99 @@ mod tests {
             h.status(),
             Status::Notice(CheckNotice::Ready { replacing: false })
         );
+    }
+
+    #[test]
+    fn waiting_manual_stage_with_suppressed_automatic_check_restores_ready() {
+        let h = Harness::new();
+        let (stage, dropped) = Stage::new();
+        h.guard.set_pending(stage, true);
+        let in_discovery = Arc::new(Barrier::new(2));
+        let after_refusal = Arc::new(Barrier::new(2));
+        let (h_w, b1, b2) = (h.clone(), in_discovery.clone(), after_refusal.clone());
+        let worker = std::thread::spawn(move || {
+            let id = h_w.begin(false);
+            b1.wait();
+            b2.wait();
+            assert!(h_w.guard.suppressed(id));
+            assert_eq!(h_w.end(id), None);
+        });
+        in_discovery.wait();
+        assert_eq!(h.status(), Status::Notice(CheckNotice::Checking));
+        h.refuse("disk-full");
+        after_refusal.wait();
+        worker.join().unwrap();
+        assert!(!dropped.load(Ordering::SeqCst), "manual stage kept");
+        assert!(h.guard.is_ready());
+        assert_eq!(
+            h.status(),
+            Status::Notice(CheckNotice::Ready { replacing: false })
+        );
+        assert_eq!(h.notices(), ["disk-full"]);
+    }
+
+    #[test]
+    fn automatic_replacement_of_manual_stage_keeps_manual_mark_through_download_and_ready() {
+        let h = Harness::new();
+        let (stage_a, dropped_a) = Stage::new();
+        let (stage_b, dropped_b) = Stage::new();
+        h.guard.set_pending(stage_a, true);
+        let in_download = Arc::new(Barrier::new(2));
+        let after_refusal = Arc::new(Barrier::new(2));
+        let (h_w, b1, b2) = (h.clone(), in_download.clone(), after_refusal.clone());
+        let worker = std::thread::spawn(move || {
+            let id = h_w.begin(false);
+            let StageClaim::Replace(Some(old)) =
+                h_w.guard
+                    .claim_stage(id, |_| false, |_| false, |n| h_w.publish(n))
+            else {
+                panic!("expected Replace");
+            };
+            drop(old);
+            let token = Arc::new(AtomicBool::new(false));
+            assert!(h_w
+                .guard
+                .begin_download(id, token.clone(), true, |n| h_w.publish(n)));
+            b1.wait();
+            b2.wait();
+            assert!(!token.load(Ordering::Acquire), "replacement not cancelled");
+            h_w.guard
+                .finish_download::<&str>(id, Ok(stage_b), false, true, |n| h_w.publish(n));
+            assert_eq!(h_w.end(id), None);
+        });
+        in_download.wait();
+        h.refuse("disk-full");
+        after_refusal.wait();
+        worker.join().unwrap();
+        assert!(dropped_a.load(Ordering::SeqCst));
+        assert!(!dropped_b.load(Ordering::SeqCst), "stage B kept");
+        assert_eq!(
+            h.status(),
+            Status::Notice(CheckNotice::Ready { replacing: true })
+        );
+        // A later refusal after B is Ready still keeps B because it inherited manual.
+        h.refuse("write-failed");
+        assert!(!dropped_b.load(Ordering::SeqCst));
+        assert!(h.guard.is_ready());
+        assert_eq!(h.notices(), ["disk-full", "write-failed"]);
+    }
+
+    #[test]
+    fn refusal_in_ask_mode_gap_after_available_keeps_status_for_clicked_restart() {
+        let h = Harness::new();
+        let id = h.begin(false);
+        h.guard
+            .publish_available(id, "0.1.999".into(), false, |n| h.publish(n));
+        assert_eq!(h.end(id), None);
+        // User clicked Restart; refusal arrives before the next poll.
+        h.refuse_with_restart(true, "disk-full");
+        assert_eq!(
+            h.status(),
+            Status::Notice(CheckNotice::Available {
+                version: "0.1.999".into(),
+                replacing: false,
+            })
+        );
+        assert_eq!(h.notices(), ["disk-full"]);
     }
 }

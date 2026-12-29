@@ -32,7 +32,9 @@ pub use launch_notice::{take_launch_notice, LaunchNotice, Refusal};
 pub use recovery::{
     cli_restore_previous_update, enter_managed, EnterManaged, RESTORE_FLAG, ROLLED_BACK_ENV,
 };
-pub use refusal_guard::{BeginCheck, CheckId, CheckNotice, RefusalGuard, StageClaim};
+pub use refusal_guard::{
+    BeginCheck, CheckId, CheckNotice, RefusalGuard, RefuseOutcome, RefuseStatus, StageClaim,
+};
 
 pub const FINGERPRINT: &str = "7FFE9F27ECC8E253E45BAEA08AACBFB2C9E47882";
 const ORIGIN: &str = "https://updates.befeast.com/";

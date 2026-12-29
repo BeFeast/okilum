@@ -2,7 +2,7 @@
 use super::status::{self, CheckStatus};
 use okilum_appimage::{
     channel::{self, Channel},
-    BeginCheck, CheckNotice, LaunchNotice, RefusalGuard, StageClaim,
+    BeginCheck, CheckNotice, LaunchNotice, RefusalGuard, RefuseStatus, StageClaim,
 };
 use std::{
     path::PathBuf,
@@ -96,12 +96,14 @@ fn start_rolled_back() {
 /// the same update and replacing this notice with "Update ready".
 pub(crate) fn start_refused(refusal: okilum_appimage::Refusal) {
     super::hold_automatic_checks();
-    GUARD.refuse(|user_wins| {
+    GUARD.refuse(RESTART.requested(), |outcome| {
         super::restart_feedback::record("refused_before_swap", refusal.code());
-        if !user_wins {
-            status::set(CheckStatus::Note(refusal.message().into()));
+        match outcome.status {
+            RefuseStatus::Keep => {}
+            RefuseStatus::RestoreReady => status::set(CheckStatus::Ready),
+            RefuseStatus::Refused => status::set(CheckStatus::Note(refusal.message().into())),
         }
-        super::restart_feedback::refused_at_launch(refusal.message());
+        super::restart_feedback::refused_at_launch(refusal.message(), outcome.clear_other_windows);
     });
 }
 
@@ -151,11 +153,7 @@ fn publish(notice: CheckNotice) {
             ));
         }
         CheckNotice::Ready { replacing } => {
-            if replacing {
-                super::restart_feedback::latest_ready();
-            } else {
-                super::restart_feedback::clear_pending();
-            }
+            super::restart_feedback::ready_settled(replacing);
             status::set(CheckStatus::Ready);
         }
         CheckNotice::UpToDate { .. } => {
@@ -585,10 +583,10 @@ mod restart_tests {
 
     #[test]
     fn each_launch_notice_is_published_once_and_an_ordinary_start_has_none() {
-        use super::super::restart_feedback::{clear_pending, pending_message, TEST_LOCK};
+        use super::super::restart_feedback::{clear_all_pending, pending_message, TEST_LOCK};
         let _guard = TEST_LOCK.lock().unwrap();
         let publish = |notice| {
-            clear_pending();
+            clear_all_pending();
             status::set(CheckStatus::Idle);
             *LAUNCH_NOTICE.lock().unwrap() = notice;
             start();
@@ -608,14 +606,14 @@ mod restart_tests {
                 .unwrap()
                 .on_user_action();
             // Taken: nothing is left for a second start in this process.
-            clear_pending();
+            clear_all_pending();
             start();
             assert_eq!(pending_message(), None);
         }
         assert!(publish(Some(LaunchNotice::RolledBack))
             .is_some_and(|message| message.contains("restored the previous version")));
         assert!(!super::super::automatic_checks_held());
-        clear_pending();
+        clear_all_pending();
         status::set(CheckStatus::Idle);
     }
 }
