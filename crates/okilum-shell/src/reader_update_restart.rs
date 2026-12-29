@@ -1,56 +1,11 @@
 //! Exact update relaunch targets, independent of the ordinary saved session.
 use crate::{reader_open, reader_open_windows as list, reader_startup, Opts};
 use gpui::{App, Task};
-use okilum_shell_kit::reader_open_windows::{as_saved, Recorded};
-use serde::{Deserialize, Serialize};
+use okilum_shell_kit::reader_open_windows::{as_saved, Recorded, RestartWindow};
 #[cfg(any(windows, target_os = "linux", test))]
 use std::ffi::OsString;
-use std::path::PathBuf;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum Window {
-    Vault {
-        root: PathBuf,
-        note: Option<String>,
-    },
-    /// A target written by builds before #3124: the file alone, so its parent
-    /// becomes the root. Still read from an older build's restart handoff.
-    File {
-        path: PathBuf,
-    },
-    /// A quick viewer or folder view with the folder it was opened with
-    /// (#3124): a document in a subfolder does not narrow the root.
-    Quick {
-        root: PathBuf,
-        note: Option<String>,
-    },
-}
-
-impl Window {
-    /// This window as the list of open windows holds it.
-    fn recorded(self) -> Recorded {
-        match self {
-            Window::Vault { root, note } => ((root, note), false),
-            // The folder the window was opened with stays its root (#3124);
-            // a folder view has no note and comes back as a folder view.
-            Window::Quick { root, note } => ((root, note), true),
-            Window::File { path } => {
-                let note = path.file_name().map(|name| name.to_string_lossy().into());
-                let root = path.parent().unwrap_or(&path).to_path_buf();
-                ((root, note), true)
-            }
-        }
-    }
-}
-
-impl From<Recorded> for Window {
-    fn from(((root, note), single_file): Recorded) -> Self {
-        match single_file {
-            true => Window::Quick { root, note },
-            false => Window::Vault { root, note },
-        }
-    }
-}
+pub(crate) type Window = RestartWindow;
 
 /// The open windows. One that still loads shows no note yet: the saved window
 /// it opens stands for it, with its note (#4384).
@@ -62,9 +17,41 @@ pub(crate) fn capture(cx: &App) -> Vec<Window> {
         .and_then(|reader| reader.upgrade())
         .map(|reader| reader.read(cx).reader_window);
     windows.sort_by_key(|(window, _)| Some(*window) == front);
+    let readers = reader_open::readers(cx);
     windows
         .into_iter()
-        .map(|(window, shown)| list::standing(window, cx).unwrap_or(shown).into())
+        .map(|(window, shown)| {
+            let live = readers
+                .iter()
+                .find(|r| r.read(cx).reader_window == window)
+                .and_then(|r| {
+                    let r = r.read(cx);
+                    let prep = r
+                        .pane
+                        .navigation
+                        .preparing_note
+                        .as_ref()
+                        .map(|(g, n)| (*g, n.as_str()));
+                    let load = r.loading.as_ref().filter(|l| l.active).map(|l| {
+                        (
+                            l.opts.vault.as_deref(),
+                            l.opts.note.as_deref(),
+                            l.opts.single_file,
+                        )
+                    });
+                    crate::reader_instance::pending_window_target(
+                        &r.vault_root,
+                        r.single_file,
+                        r.pane.queued_open_note.as_deref(),
+                        prep,
+                        r.pane.navigation.preparation_generation,
+                        load,
+                    )
+                });
+            live.or_else(|| list::standing(window, cx))
+                .unwrap_or(shown)
+                .into()
+        })
         .collect()
 }
 
@@ -72,19 +59,7 @@ pub(crate) fn capture(cx: &App) -> Vec<Window> {
 pub(crate) fn arguments(cx: &App) -> Vec<OsString> {
     capture(cx)
         .into_iter()
-        .flat_map(|window| match window {
-            Window::Vault { root, note } => vec![
-                "--restore-vault-window".into(),
-                root.into_os_string(),
-                note.unwrap_or_default().into(),
-            ],
-            Window::File { path } => vec!["--restore-file-window".into(), path.into_os_string()],
-            Window::Quick { root, note } => vec![
-                "--restore-quick-window".into(),
-                root.into_os_string(),
-                note.unwrap_or_default().into(),
-            ],
-        })
+        .flat_map(RestartWindow::into_args)
         .collect()
 }
 

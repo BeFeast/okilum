@@ -135,7 +135,6 @@ impl Reader {
         if self.pane.editing.is_some() {
             return;
         }
-        reader_instance::settle_window_note(self.reader_window, cx);
         self.clear_hover(cx);
         if request.rel != self.pane.current_rel {
             self.archive_lookup_notice = None;

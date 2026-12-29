@@ -791,9 +791,9 @@ fn r2_no_history_is_carried_across_update_restart(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn r2_ordinary_quit_carries_in_flight_request_and_not_after_settle(cx: &mut TestAppContext) {
+fn r3_ordinary_quit_with_in_flight_prompt_does_not_restart_okilum(cx: &mut TestAppContext) {
     if !crate::full_disk::in_child(
-        "reader_instance::update_restart_tests::r2_ordinary_quit_carries_in_flight_request_and_not_after_settle",
+        "reader_instance::update_restart_tests::r3_ordinary_quit_with_in_flight_prompt_does_not_restart_okilum",
     ) {
         return;
     }
@@ -822,17 +822,12 @@ fn r2_ordinary_quit_carries_in_flight_request_and_not_after_settle(cx: &mut Test
     send_link(&state, A);
     cx.run_until_parked();
     assert!(held.borrow().is_some(), "control: request is in flight");
-    // Ordinary quit while the request is still in flight must carry it in --reopen.
+    // Ordinary quit with a prompt/in-flight request open must NOT restart Okilum.
     cx.update(quit);
     cx.quit();
     queue.restart();
-    let launched = started.borrow();
-    assert_eq!(launched.len(), 1);
-    let reopened = extract_reopen(&launched[0]);
-    assert_eq!(
-        reopened.len(),
-        1,
-        "in-flight request must survive ordinary quit"
+    assert!(
+        started.borrow().is_empty(),
+        "ordinary quit with an open prompt must not restart Okilum"
     );
-    assert_eq!(reopened[0].link.as_deref(), Some(A));
 }

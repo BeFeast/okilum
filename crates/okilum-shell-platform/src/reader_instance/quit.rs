@@ -68,10 +68,6 @@ impl Global for ActiveInFlight {}
 struct WindowFlights(Vec<(WindowId, InFlight)>);
 impl Global for WindowFlights {}
 
-#[derive(Default)]
-struct NoteFlights(Vec<(WindowId, InFlight)>);
-impl Global for NoteFlights {}
-
 /// Take the currently dispatching request's in-flight guard so an async open
 /// or prompt window can hold it until settled.
 pub fn take_in_flight(cx: &mut App) -> Option<InFlight> {
@@ -136,30 +132,33 @@ fn drop_window_flight(window: WindowId, cx: &mut App) {
     }
 }
 
-/// Attach an in-flight request to an existing Reader window whose requested
-/// note is still loading or queued.
-pub fn hold_for_note(window: AnyWindowHandle, flight: Option<InFlight>, cx: &mut App) {
-    let Some(flight) = flight else {
-        return;
-    };
-    let id = window.window_id();
-    let flights = &mut cx.default_global::<NoteFlights>().0;
-    flights.retain(|(handle, _)| *handle != id);
-    flights.push((id, flight));
-}
-
-/// Settle any in-flight note request targeting `window` once the note is
-/// accepted or refused.
-pub fn settle_window_note(window: AnyWindowHandle, cx: &mut App) {
-    drop_note_flight(window.window_id(), cx);
-}
-
-fn drop_note_flight(window: WindowId, cx: &mut App) {
-    if cx.has_global::<NoteFlights>() {
-        cx.global_mut::<NoteFlights>()
-            .0
-            .retain(|(handle, _)| *handle != window);
+/// Live target of an open Reader window that is still loading a vault, switching
+/// vaults, preparing a note, or holding a queued note behind an initial load (#4363).
+pub fn pending_window_target(
+    vault_root: &Path,
+    single_file: bool,
+    queued_note: Option<&str>,
+    preparing_note: Option<(u64, &str)>,
+    preparation_generation: u64,
+    active_load: Option<(Option<&Path>, Option<&str>, bool)>,
+) -> Option<((std::path::PathBuf, Option<String>), bool)> {
+    let root = active_load
+        .and_then(|(vault, _, _)| vault)
+        .unwrap_or(vault_root)
+        .to_path_buf();
+    if let Some(note) = queued_note.filter(|note| !note.is_empty()) {
+        return Some(((root, Some(note.to_owned())), single_file));
     }
+    if let Some((gen, note)) = preparing_note {
+        if gen == preparation_generation && !note.is_empty() {
+            return Some(((root, Some(note.to_owned())), single_file));
+        }
+    }
+    if let Some((_, note, load_single)) = active_load {
+        let note = note.filter(|note| !note.is_empty()).map(str::to_owned);
+        return Some(((root, note), load_single));
+    }
+    None
 }
 
 /// Hold dispatching queued requests until the returned guard is dropped.
@@ -345,7 +344,6 @@ impl Queue {
         }
         let (mut free, mut lost) = (LIMIT, 0);
         let mut late = self.late.borrow_mut();
-        late.extend(self.in_flight_requests());
         late.extend(std::iter::from_fn(|| self.requests.try_recv().ok()));
         late.retain(|request| {
             let left = free.checked_sub(cost(request));
@@ -393,7 +391,6 @@ impl Queue {
         .detach();
         cx.on_window_closed(|cx, window| {
             drop_window_flight(window, cx);
-            drop_note_flight(window, cx);
         })
         .detach();
         cx.spawn(async move |cx| loop {

@@ -3,9 +3,8 @@
 //! open intents. Canonical path selection remains in reader_open.
 use super::*;
 pub(crate) use okilum_shell_platform::reader_instance::{
-    hold_for_note, hold_for_window, hold_serve, parse_reopen, pass_window_flight,
-    settle_window_note, take_in_flight, with_in_flight, Instance, LaunchIntent, Queue, Request,
-    StartupReservation,
+    hold_for_window, hold_serve, parse_reopen, pass_window_flight, pending_window_target,
+    take_in_flight, with_in_flight, Instance, LaunchIntent, Queue, Request, StartupReservation,
 };
 
 /// Parse only to choose the same IPC profile as the later normal launch. Fast

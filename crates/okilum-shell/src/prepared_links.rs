@@ -195,6 +195,7 @@ impl Reader {
     ) {
         let ticket = self.pane.preparation_ticket();
         let generation = self.pane.navigation.preparation_generation;
+        self.pane.navigation.preparing_note = Some((generation, rel.to_owned()));
         #[cfg(any(test, feature = "reader-test-support"))]
         let hold = self.pane.preparation_hold.take();
         let request = DocumentRequest {
@@ -417,6 +418,7 @@ impl Reader {
                 let navigation = this.pane.navigation.generation;
                 let now = cx.background_executor().now();
                 this.pane.navigation.scrolling.arrive(now);
+                this.pane.navigation.preparing_note = None;
                 this.accept_prepared_document(request, document, window, cx);
                 this.pane.navigation.flash_pending = flash_block;
                 if let Some(line) = landing_line {

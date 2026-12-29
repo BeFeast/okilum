@@ -34,6 +34,66 @@ pub fn as_saved(((root, note), single_file): &Recorded) -> Recorded {
     ((root.clone(), note), *single_file)
 }
 
+/// One window carried across an update restart, independent of the ordinary saved session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RestartWindow {
+    Vault {
+        root: PathBuf,
+        note: Option<String>,
+    },
+    /// A target written by builds before #3124: the file alone, so its parent
+    /// becomes the root. Still read from an older build's restart handoff.
+    File {
+        path: PathBuf,
+    },
+    /// A quick viewer or folder view with the folder it was opened with
+    /// (#3124): a document in a subfolder does not narrow the root.
+    Quick {
+        root: PathBuf,
+        note: Option<String>,
+    },
+}
+
+impl RestartWindow {
+    /// This window as the list of open windows holds it.
+    pub fn recorded(self) -> Recorded {
+        match self {
+            Self::Vault { root, note } => ((root, note), false),
+            Self::Quick { root, note } => ((root, note), true),
+            Self::File { path } => {
+                let note = path.file_name().map(|name| name.to_string_lossy().into());
+                let root = path.parent().unwrap_or(&path).to_path_buf();
+                ((root, note), true)
+            }
+        }
+    }
+
+    pub fn into_args(self) -> Vec<std::ffi::OsString> {
+        match self {
+            Self::Vault { root, note } => vec![
+                "--restore-vault-window".into(),
+                root.into_os_string(),
+                note.unwrap_or_default().into(),
+            ],
+            Self::File { path } => vec!["--restore-file-window".into(), path.into_os_string()],
+            Self::Quick { root, note } => vec![
+                "--restore-quick-window".into(),
+                root.into_os_string(),
+                note.unwrap_or_default().into(),
+            ],
+        }
+    }
+}
+
+impl From<Recorded> for RestartWindow {
+    fn from(((root, note), single_file): Recorded) -> Self {
+        match single_file {
+            true => Self::Quick { root, note },
+            false => Self::Vault { root, note },
+        }
+    }
+}
+
 /// The saved windows that no window of this session stands for (#4240, #4346).
 /// An entry leaves only when a window has opened on it or the user gave it up.
 #[derive(Default)]

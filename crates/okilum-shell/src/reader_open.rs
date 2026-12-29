@@ -1276,6 +1276,7 @@ fn finish_open_from(
 }
 
 fn replace_vault(source: WeakEntity<super::Reader>, opts: super::Opts, cx: &mut App) {
+    let flight = inst::take_in_flight(cx);
     let Some(reader) = source.upgrade() else {
         return;
     };
@@ -1300,6 +1301,7 @@ fn replace_vault(source: WeakEntity<super::Reader>, opts: super::Opts, cx: &mut 
     };
     const MAX_FLUSHES: usize = 4;
     cx.spawn(async move |cx| {
+        let _flight = flight;
         for attempt in 1..=MAX_FLUSHES {
             let result = flush_task
                 .await
@@ -1361,6 +1363,7 @@ use okilum_shell_kit::open_prompts::{
 };
 
 fn ask_vault_destination(source: WeakEntity<super::Reader>, opts: super::Opts, cx: &mut App) {
+    let flight = inst::take_in_flight(cx);
     let result = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(super::window_state::default_bounds(
@@ -1380,10 +1383,9 @@ fn ask_vault_destination(source: WeakEntity<super::Reader>, opts: super::Opts, c
             cx.new(|cx| Root::new(view, window, cx))
         },
     );
-    cx.spawn(async move |cx| {
-        if let Err(error) = result.await {
-            cx.update(|cx| show_error(error, cx));
-        }
+    cx.spawn(async move |cx| match result.await {
+        Ok(handle) => cx.update(|cx| inst::hold_for_window(handle.into(), flight, cx)),
+        Err(error) => cx.update(|cx| show_error(error, cx)),
     })
     .detach();
 }
@@ -1414,11 +1416,13 @@ impl VaultDestination {
         if self.remember {
             super::reader_ui_state::set_vault_open(if current { "current" } else { "new" }, cx);
         }
-        if current {
-            replace_vault(self.source.clone(), self.opts.clone(), cx);
-        } else if let Err(error) = create_window(self.opts.clone(), None, None, cx) {
-            show_error(error, cx);
-        }
+        inst::pass_window_flight(window.window_handle(), cx, |cx| {
+            if current {
+                replace_vault(self.source.clone(), self.opts.clone(), cx);
+            } else if let Err(error) = create_window(self.opts.clone(), None, None, cx) {
+                show_error(error, cx);
+            }
+        });
         window.remove_window();
     }
 }
@@ -1531,12 +1535,6 @@ fn focus_existing(opts: &super::Opts, cx: &mut App) -> bool {
         .is_err()
     {
         return false;
-    }
-    if note
-        .as_deref()
-        .is_some_and(|n| n != reader.read(cx).selected_file())
-    {
-        inst::hold_for_note(handle, inst::take_in_flight(cx), cx);
     }
     super::reader_startup::supersede(cx);
     cx.activate(true);
