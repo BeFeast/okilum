@@ -23,6 +23,7 @@ pub mod desktop;
 mod doh;
 pub mod installation;
 mod launch_notice;
+pub mod refusal_guard;
 pub mod unpacked;
 #[macro_use]
 pub mod recovery;
@@ -31,6 +32,7 @@ pub use launch_notice::{take_launch_notice, LaunchNotice, Refusal};
 pub use recovery::{
     cli_restore_previous_update, enter_managed, EnterManaged, RESTORE_FLAG, ROLLED_BACK_ENV,
 };
+pub use refusal_guard::{CheckId, CheckNotice, RefusalGuard, StageClaim};
 
 pub const FINGERPRINT: &str = "7FFE9F27ECC8E253E45BAEA08AACBFB2C9E47882";
 const ORIGIN: &str = "https://updates.befeast.com/";

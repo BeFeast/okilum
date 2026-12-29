@@ -2,7 +2,7 @@
 use super::status::{self, CheckStatus};
 use okilum_appimage::{
     channel::{self, Channel},
-    LaunchNotice,
+    CheckNotice, LaunchNotice, RefusalGuard, StageClaim,
 };
 use std::{
     path::PathBuf,
@@ -20,7 +20,7 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 static STARTUP_CONFIRMED: AtomicBool = AtomicBool::new(false);
 static CHANNEL: Mutex<Option<Channel>> = Mutex::new(None);
 static LAUNCH_NOTICE: Mutex<Option<LaunchNotice>> = Mutex::new(None);
-static PENDING: Mutex<Option<okilum_appimage::Staged>> = Mutex::new(None);
+static GUARD: RefusalGuard<okilum_appimage::Staged> = RefusalGuard::new();
 static RESTART: super::restart_intent::RestartIntent = super::restart_intent::RestartIntent::new();
 
 fn preference() -> anyhow::Result<PathBuf> {
@@ -60,7 +60,7 @@ pub(super) fn set_beta(enabled: bool) {
         RESTART.cancel();
         super::restart_feedback::clear_pending();
         *CHANNEL.lock().unwrap() = Some(chosen);
-        *PENDING.lock().unwrap() = None;
+        drop(GUARD.take_pending());
         status::set(CheckStatus::Idle);
         Ok(())
     })();
@@ -76,13 +76,13 @@ fn gpgv() -> anyhow::Result<PathBuf> {
         .join("gpgv"))
 }
 pub(super) fn ready_package() -> Option<String> {
-    PENDING.lock().unwrap().as_ref().map(|staged| {
+    GUARD.map_pending(|staged| {
         let release = staged.release();
         format!("{}:{}:{}", release.channel, release.build, release.sha256)
     })
 }
 pub(super) fn ready() -> bool {
-    PENDING.lock().unwrap().is_some()
+    GUARD.is_ready()
 }
 fn start_rolled_back() {
     let message = "The update could not open, so Okilum restored the previous version.";
@@ -94,10 +94,14 @@ fn start_rolled_back() {
 /// started again (#4235). The hold keeps an automatic check from downloading
 /// the same update and replacing this notice with "Update ready".
 pub(crate) fn start_refused(refusal: okilum_appimage::Refusal) {
-    super::hold_automatic_checks();
-    super::restart_feedback::record("refused_before_swap", refusal.code());
-    status::set(CheckStatus::Note(refusal.message().into()));
-    super::restart_feedback::refused_at_launch(refusal.message());
+    GUARD.refuse(|user_wins| {
+        super::hold_automatic_checks();
+        super::restart_feedback::record("refused_before_swap", refusal.code());
+        if !user_wins {
+            status::set(CheckStatus::Note(refusal.message().into()));
+        }
+        super::restart_feedback::refused_at_launch(refusal.message());
+    });
 }
 
 /// Take the helper's one-launch notice out of the environment; only as the first
@@ -126,21 +130,67 @@ pub(super) fn start() {
         super::startup_check();
     }
 }
-pub(super) fn check(download: bool) -> bool {
+fn publish(notice: CheckNotice) {
+    if let Some(offer) = notice.offer_message() {
+        super::restart_feedback::offer(offer);
+    }
+    match notice {
+        CheckNotice::Checking => status::set(CheckStatus::Checking),
+        CheckNotice::Available { version, .. } => status::set(CheckStatus::Available(version)),
+        CheckNotice::StartDownload { replacing } => {
+            if replacing {
+                super::restart_feedback::notify("downloading", "Downloading the latest update…");
+            }
+            status::set(CheckStatus::Downloading(Some(0)));
+        }
+        CheckNotice::Progress(percent) => status::set(CheckStatus::Downloading(Some(percent))),
+        CheckNotice::Cancelled { .. } => {
+            status::set(CheckStatus::Note(
+                "Update cancelled. Nothing was installed.".into(),
+            ));
+        }
+        CheckNotice::Ready { replacing } => {
+            if replacing {
+                super::restart_feedback::latest_ready();
+            } else {
+                super::restart_feedback::clear_pending();
+            }
+            status::set(CheckStatus::Ready);
+        }
+        CheckNotice::UpToDate { .. } => {
+            status::set(CheckStatus::UpToDate(std::time::SystemTime::now()));
+        }
+        CheckNotice::Failed { reason, replacing } => {
+            status::set(CheckStatus::Failed(reason.clone()));
+            if replacing {
+                super::restart_feedback::refused(reason);
+            }
+        }
+    }
+}
+
+pub(super) fn check(download: bool, manual: bool) -> bool {
     if !packaged()
         // A focus event can arrive before the receipt writer. Do not recover
         // an update that this process has not yet confirmed (#2387/#2455).
         || (std::env::var_os("OKILUM_APPIMAGE_UPDATE_RECEIPT").is_some()
             && !STARTUP_CONFIRMED.load(Ordering::SeqCst))
-        || BUSY
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
     {
         return false;
     }
+    if manual {
+        GUARD.promote_to_manual();
+    }
+    if BUSY
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return false;
+    }
+    let manual = manual || RESTART.requested();
     let download = download || RESTART.requested();
     let deadline = Instant::now() + CHECK_TIMEOUT;
-    status::set(CheckStatus::Checking);
+    let id = GUARD.begin(manual, publish);
     let worker = std::thread::Builder::new().spawn(move || {
         let mut replacing = false;
         let result = (|| -> anyhow::Result<()> {
@@ -171,6 +221,9 @@ pub(super) fn check(download: bool) -> bool {
             status::set_fallback_dns(http.used_fallback_dns());
             let chosen = resolution.commit(&preference)?;
             *CHANNEL.lock().unwrap() = Some(chosen);
+            if GUARD.suppressed(id) {
+                return Ok(());
+            }
             let beta = chosen == Channel::Beta;
             let release = {
                 let verifier = verifier.clone();
@@ -181,51 +234,30 @@ pub(super) fn check(download: bool) -> bool {
             };
             match release {
                 Some(release) => {
-                    // A retained stage owns the install lock. Rechecking an
-                    // unchanged signed identity must neither acquire it again
-                    // nor download the archive again (#2706).
-                    if PENDING
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .is_some_and(|staged| staged.release() == &release)
-                    {
-                        super::restart_feedback::clear_pending();
-                        status::set(CheckStatus::Ready);
-                        return Ok(());
-                    }
-                    let previous = {
-                        let mut pending = PENDING.lock().unwrap();
-                        replacing = pending.is_some();
-                        // Keep the authenticated old identity as evidence of
-                        // the conflict. Neither a retry nor a timer can silently
-                        // choose different bytes for that same build.
-                        anyhow::ensure!(
-                            !pending.as_ref().is_some_and(|staged| staged.release().build == release.build),
+                    let previous = match GUARD.claim_stage(
+                        id,
+                        |staged| staged.release() == &release,
+                        |staged| staged.release().build == release.build,
+                        publish,
+                    ) {
+                        StageClaim::Suppressed | StageClaim::Unchanged => return Ok(()),
+                        StageClaim::BuildConflict => anyhow::bail!(
                             "The signed identity for this update build changed. Check for updates again"
-                        );
-                        pending.take()
+                        ),
+                        StageClaim::Replace(previous) => previous,
                     };
+                    replacing = previous.is_some();
                     if !download {
-                        // Dropping an unarmed superseded stage releases its lock.
                         drop(previous);
-                        status::set(CheckStatus::Available(release.version.clone()));
-                        if replacing {
-                            super::restart_feedback::offer(format!(
-                                "An update ({}) is available. Download it to update.",
-                                release.version
-                            ));
-                        }
+                        GUARD.publish_available(id, release.version, replacing, publish);
                         return Ok(());
-                    }
-                    if replacing {
-                        super::restart_feedback::notify(
-                            "downloading",
-                            "Downloading the latest update…",
-                        );
                     }
                     let token = super::policy::DOWNLOAD.begin();
-                    status::set(CheckStatus::Downloading(Some(0)));
+                    if !GUARD.begin_download(id, token.clone(), replacing, publish) {
+                        drop(previous);
+                        super::policy::DOWNLOAD.finish(|_| {});
+                        return Ok(());
+                    }
                     let staged = okilum_appimage::Staged::prepare_cancellable(
                         previous,
                         target,
@@ -234,72 +266,27 @@ pub(super) fn check(download: bool) -> bool {
                         &verifier,
                         &http,
                         &token,
-                        |percent| {
-                            if !token.load(Ordering::Acquire) {
-                                status::set(CheckStatus::Downloading(Some(percent)));
-                            }
-                        },
+                        |percent| GUARD.progress(id, &token, percent, publish),
                     );
                     super::policy::DOWNLOAD.finish(|cancelled| {
-                        if cancelled {
-                            // Drop the unarmed stage before releasing BUSY.
-                            drop(staged);
-                            status::set(CheckStatus::Note(
-                                "Update cancelled. Nothing was installed.".into(),
-                            ));
-                            if replacing {
-                                super::restart_feedback::offer(
-                                    "Update cancelled. Nothing was installed.",
-                                );
-                            }
-                        } else {
-                            match staged {
-                                Ok(staged) => {
-                                    *PENDING.lock().unwrap() = Some(staged);
-                                    if replacing {
-                                        super::restart_feedback::latest_ready();
-                                    } else {
-                                        super::restart_feedback::clear_pending();
-                                    }
-                                    status::set(CheckStatus::Ready);
-                                }
-                                Err(error) => {
-                                    let reason = format!(
-                                        "{error}. The original AppImage has been retained."
-                                    );
-                                    status::set(CheckStatus::Failed(reason.clone()));
-                                    if replacing {
-                                        super::restart_feedback::refused(reason);
-                                    }
-                                }
-                            }
-                        }
+                        GUARD.finish_download(id, staged, cancelled, replacing, publish);
                     });
                 }
-                None => {
-                    if PENDING.lock().unwrap().take().is_some() {
-                        super::restart_feedback::offer(
-                            "The update offer changed. No newer update is currently available.",
-                        );
-                    }
-                    status::set(CheckStatus::UpToDate(std::time::SystemTime::now()));
-                }
+                None => GUARD.publish_up_to_date(id, publish),
             }
             Ok(())
         })();
         if let Err(error) = result {
             let reason = format!("{error}. The original AppImage has been retained.");
-            status::set(CheckStatus::Failed(reason.clone()));
-            if replacing {
-                super::restart_feedback::refused(reason);
-            }
+            GUARD.publish_error(id, reason, replacing, publish);
         }
+        GUARD.end(id);
         BUSY.store(false, Ordering::SeqCst);
     });
     if let Err(error) = worker {
-        status::set(CheckStatus::Failed(format!(
-            "The update check could not start: {error}"
-        )));
+        let reason = format!("The update check could not start: {error}");
+        GUARD.publish_error(id, reason, false, publish);
+        GUARD.end(id);
         BUSY.store(false, Ordering::SeqCst);
         return false;
     }
@@ -349,11 +336,13 @@ pub(super) fn restart(cx: &mut gpui::App) {
     if !RESTART.request() {
         return;
     }
+    super::note_explicit_update_action();
+    GUARD.promote_to_manual();
     super::restart_feedback::attempt();
     super::restart_feedback::notify("verifying", "Checking the latest update before restarting…");
     // Explicit restart authorizes downloading a superseding update, including
     // Ask/Off mode. The final editor/state guards still run on the UI thread.
-    if !check(true) && !BUSY.load(Ordering::SeqCst) {
+    if !check(true, true) && !BUSY.load(Ordering::SeqCst) {
         RESTART.cancel();
         super::restart_feedback::refused(
             "The update could not be checked. Choose Restart now to retry.",
@@ -369,7 +358,7 @@ pub(super) fn finish_requested_restart(cx: &mut gpui::App) {
         Next::Wait => {}
         Next::Download => {
             super::restart_feedback::notify("downloading", "Downloading the latest update…");
-            check(true);
+            check(true, true);
         }
         Next::Apply => restart_verified(cx),
         Next::Refuse(reason) => super::restart_feedback::refused(reason),
@@ -406,10 +395,8 @@ fn restart_verified(cx: &mut gpui::App) {
         let mut args = prepare_restart(cx)?;
         #[cfg(feature = "appimage-acceptance-harness")]
         crate::appimage_acceptance::restart_arguments(&mut args);
-        let staged = PENDING
-            .lock()
-            .unwrap()
-            .take()
+        let staged = GUARD
+            .take_pending()
             .ok_or_else(|| anyhow::anyhow!("Check for updates again"))?;
         folder = staged.folder().map(Into::into);
         let recovery = staged.arm(&args)?;
@@ -629,7 +616,7 @@ mod restart_tests {
 
 #[cfg(feature = "appimage-acceptance-harness")]
 pub(crate) fn acceptance_stage(staged: okilum_appimage::Staged) {
-    *PENDING.lock().unwrap() = Some(staged);
+    GUARD.set_pending(staged, true);
     status::set(CheckStatus::Ready);
 }
 
@@ -644,7 +631,7 @@ mod sprint_tests {
         assert!(!packaged());
         assert!(!crate::updater::available());
         start();
-        check(true);
+        check(true, true);
         confirm_startup();
         assert_eq!(status::generation(), generation);
         assert!(!ready());

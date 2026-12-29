@@ -43,12 +43,13 @@ pub(crate) fn connect_reserved(
     opts: &Opts,
     reservation: Option<StartupReservation>,
 ) -> anyhow::Result<Instance> {
-    let dir = match &opts.session_directory {
-        Some(dir) => dir.clone(),
-        None => reader_history::state_directory()?,
-    };
+    let directory = opts
+        .session_directory
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(reader_history::state_directory)?;
     okilum_shell_platform::reader_instance::connect_reopening(
-        dir,
+        directory,
         LaunchIntent {
             vault: opts.vault.clone(),
             open_path: opts.open_path.clone(),

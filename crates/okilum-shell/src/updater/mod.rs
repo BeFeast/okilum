@@ -151,7 +151,7 @@ pub(super) fn finish_restart_reconciliation(
     }
     ok
 }
-#[cfg(windows)]
+#[cfg(any(target_os = "linux", windows))]
 pub(super) fn note_explicit_update_action() {
     AUTO_CHECK_HOLD.lock().unwrap().on_user_action();
 }
@@ -195,7 +195,10 @@ fn automatic_checks_enabled() -> bool {
 
 fn start_check(trigger: Trigger) -> bool {
     #[cfg(target_os = "linux")]
-    return appimage::check(mode().download(matches!(trigger, Trigger::Download)));
+    return appimage::check(
+        mode().download(matches!(trigger, Trigger::Download)),
+        trigger.manual(),
+    );
     #[cfg(not(target_os = "linux"))]
     let _ = trigger;
     #[cfg(target_os = "macos")]
