@@ -2495,8 +2495,11 @@ write_context
 
 bundle_stage="$root/$STAGE_DIR/Okilum.app"
 check_target_writable "$app" || exit 1
+# An update can be installed while a finished build waits for the next run.
+# Reusing that build would then lower the installed build number (#4297).
 if bundle_is_valid "$staged_next" &&
-        [[ $last_build != 0 && ${OKILUM_SPRINT_BUILD:-$last_build} == "$last_build" ]] &&
+        ((last_build > installed_build)) &&
+        [[ ${OKILUM_SPRINT_BUILD:-$last_build} == "$last_build" ]] &&
         python3 "$reporter" --verify-staged-build "$staged_next" "$last_build" "$sha" &&
         draft_shortcut_is_staged "$staged_next" &&
         codesign --verify --deep --strict "$staged_next"; then
@@ -2507,6 +2510,9 @@ else
         if staged_next_holds_previous_bundle; then
             echo 'Sprint deferred: staged path still holds a rollback bundle.'
             exit "$SPRINT_DEFERRED"
+        fi
+        if ((last_build != 0 && last_build <= installed_build)); then
+            printf 'Staged Sprint build %s is not above the installed %s; building again.\n' "$last_build" "$installed_build"
         fi
         rm -rf "$staged_next"
     fi

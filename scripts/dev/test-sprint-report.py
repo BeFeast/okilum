@@ -2053,7 +2053,6 @@ exec {shlex.quote(sys.executable)} "$@"
             self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
             self.assertTrue(next_app.is_dir(), result.stdout + result.stderr)
             self.assertEqual((next_app / 'Contents/marker').read_text(), 'built-101')
-            self.make_bundle(app, build='102', marker='sparkle-102')
             appcast = home / 'appcast'
             appcast.write_text(appcast.read_text().replace('>100<', '>102<'))
             (home / 'app-open').unlink()
@@ -2061,6 +2060,22 @@ exec {shlex.quote(sys.executable)} "$@"
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual((app / 'Contents/marker').read_text(), 'built-101')
             self.assertEqual((home / 'events').read_text().splitlines().count('compile'), 1)
+
+    def test_retry_builds_again_above_an_update_installed_since_the_staged_build(self):
+        # #4297: 101 waits, then Sparkle installs 101 (another build) or 105.
+        for installed, built in (('101', '102'), ('105', '106')):
+            with self.subTest(installed=installed), self.sprint_flow() as (home, app, next_app, run):
+                result = run()
+                self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+                self.assertEqual((next_app / 'Contents/marker').read_text(), 'built-101')
+                self.make_bundle(app, build=installed, marker='sparkle-' + installed)
+                (home / 'app-open').unlink()
+                result = run(no_launch=True)
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, output)
+                self.assertEqual((app / 'Contents/marker').read_text(), 'built-' + built)
+                self.assertIn(f'Staged Sprint build 101 is not above the installed {installed}', output)
+                self.assertEqual((home / 'events').read_text().splitlines().count('compile'), 2)
 
     def test_staged_build_verification_rejects_each_changed_plist_field(self):
         with tempfile.TemporaryDirectory() as directory:
