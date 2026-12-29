@@ -1622,7 +1622,7 @@ fn arming_replaces_an_older_launcher_or_refuses() {
             directory,
             target: crate::Target::open(&install.image).unwrap(),
             release,
-            _lock: lock.unwrap().unwrap(),
+            lock: crate::UpdateLock::from_file(lock.unwrap().unwrap()),
         }
     };
     let launcher = older_launcher(&install);
