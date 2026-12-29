@@ -377,10 +377,11 @@ impl DisplayLines {
             }
             marked.push((rel, mark));
         }
-        // The text of a finished task, where the theme draws the task box.
+        // The text of a finished task, where the theme draws the task box. Its
+        // range runs over the prefix of every further line, which is no text.
         let mut finished = Vec::new();
         if let (Some(deco), Some((_, _, checked))) = (decorations, &self.decoration_hits) {
-            if deco.slots.task_box.is_some() {
+            if deco.slots.task_box.is_some() && key & PREFIX_LEAF == 0 {
                 for r in checked.on(ix).map(|at| &deco.checked_tasks[at]) {
                     finished.extend(clip_to_line(&(r.start.0..r.end.0), line_start, line_end));
                 }
@@ -421,6 +422,12 @@ impl DisplayLines {
             }
         }
 
+        // Before the overlays: what they hide stays hidden.
+        if let Some(task_box) = decorations.and_then(|deco| deco.slots.task_box) {
+            let muted = opaque_over(self.background_color, task_box.checked_text);
+            markers.extend(finished.into_iter().map(|rel| (rel, muted)));
+        }
+
         let mut line_overlays = Vec::new();
         for (range, src_range, kind) in self.overlay_hits.on(ix).map(|at| &self.overlays[at]) {
             if let Some(rel) = clip_to_line(range, line_start, line_end) {
@@ -451,10 +458,6 @@ impl DisplayLines {
                 if let Some(rel) = clip_to_line(&(r.start.0..r.end.0), line_start, line_end) {
                     link_ranges.push(rel);
                 }
-            }
-            if let Some(task_box) = deco.slots.task_box {
-                let muted = opaque_over(self.background_color, task_box.checked_text);
-                markers.extend(finished.into_iter().map(|rel| (rel, muted)));
             }
             heading_rule =
                 hi == full_line.len() && deco.heading_rule_lines.binary_search(&ix).is_ok();

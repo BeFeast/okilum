@@ -205,6 +205,33 @@ fn lines_draw_what_a_scan_of_every_range_draws() {
     assert_eq!(leaves, reference);
 }
 
+/// The range of a finished task of two quoted lines runs over the `> ` of the
+/// second one, which stays hidden and is not struck (#4525).
+#[test]
+fn a_finished_task_leaves_the_prefix_of_its_next_line_alone() {
+    let (mut shown, spelling) = shown(2);
+    let text = LINE.find("some").unwrap();
+    shown.decorations.checked_tasks = vec![ProjectedByte(text)..ProjectedByte(2 * LINE.len() + 1)];
+    let rope = shown.source.text.rope().clone();
+    let display = DisplayLines::new(
+        &rope,
+        Some(Arc::new(shown)),
+        false,
+        gpui::white(),
+        &spelling,
+    );
+    let second = display.leaf(1);
+    let finished = |leaf: &ProjectedLeaf| {
+        (
+            leaf.markers.iter().any(|(_, color)| *color == CHECKED),
+            format!("{:?}", leaf.block).contains("strikethrough: true"),
+        )
+    };
+    assert_eq!(finished(&second), (true, true), "control: its text");
+    let prefix = second.prefix.as_deref().expect("a hanging prefix");
+    assert_eq!(finished(prefix), (false, false));
+}
+
 #[test]
 fn ranges_looked_at_per_line_do_not_grow_with_the_note() {
     let (_, short) = build(20, false);
