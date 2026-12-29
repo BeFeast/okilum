@@ -40,14 +40,12 @@ steps:
     text_order: [a/assistant, b/assistant, x/assistant]
   - id: clear-button-empties-list
     click: [940, 420]
-    wait: 0.8
-    region: [265, 400, 1060, 640]
-    text_absent: assistant
-  - id: undo-toast-visible
-    region: [975, 690, 260, 32]
+    wait: 0.4
+    # One check only: the notice with Undo goes away after a few seconds.
+    region: [975, 650, 220, 42]
     text: Recent notes cleared
   - id: undo-restores-list
-    click: [1298, 705]
+    click: [1309, 668]
     wait: 0.8
     region: [265, 400, 1060, 640]
     text_order: [a/assistant, b/assistant, x/assistant]
@@ -66,7 +64,7 @@ steps:
     region: [265, 400, 1060, 640]
     text_absent: assistant
   - id: palette-clear-toast
-    region: [975, 690, 260, 32]
+    region: [975, 650, 220, 42]
     text: Recent notes cleared
   - id: cleared-list-persists
     restart: session

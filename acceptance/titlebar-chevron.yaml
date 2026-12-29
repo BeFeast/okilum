@@ -18,10 +18,10 @@ generate:
     text: '{"version": 1, "name": "OrchardVault"}'
 steps:
   - id: vault-and-projects-visible
-    region: [0, 0, 1366, 44]
+    region: [50, 8, 1310, 28]
     text_order: [OrchardVault, Projects, Pinned, Search OrchardVault, Everywhere]
   - id: no-chevron-between-vault-and-projects
-    region: [0, 0, 1366, 44]
+    region: [50, 8, 1310, 28]
     layout:
       # The decorative chevron added ~12 px between the vault label and Projects (fail at ~75).
       - {a: OrchardVault, b: Projects, axis: x, max: 68}

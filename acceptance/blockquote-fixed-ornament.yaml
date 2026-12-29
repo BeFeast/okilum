@@ -17,7 +17,7 @@ steps:
   - id: reader-ornament
     gate: reader-ornament
     pixels:
-      region: [363, 176, 14, 20]
+      region: [368, 186, 9, 18]
       expression: 'r<0.25 && g>0.6 && b>0.7 ? 1 : 0'
       min: 40
       max: 56

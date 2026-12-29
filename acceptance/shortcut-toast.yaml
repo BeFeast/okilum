@@ -21,7 +21,7 @@ steps:
     mods: [ctrl, shift]
     wait: 0.45
     ui_scale: 1.05
-    region: &toast_region [955, 682, 390, 38]
+    region: &toast_region [955, 646, 390, 42]
     text_absent: ["Zoom in UI", "Ctrl+Shift"]
   - id: reset-zoom-while-off
     keys: [parenright]

@@ -51,7 +51,7 @@ steps:
     wait: 1
     hover: [700, 400]
     text_order: [AlphaVault, Pinned, Search AlphaVault, Everywhere]
-    region: [0, 0, 1366, 44]
+    region: [50, 8, 1310, 28]
   - id: open-vault-menu
     click: [90, 22]
     wait: 0.5
@@ -60,6 +60,8 @@ steps:
   - id: vault-menu-opens-scoped-gallery
     click_word: View
     click_region: [44, 95, 435, 100]
+    # Off the tree row under the menu, whose hover card would cover the gallery.
+    hover: [1150, 600]
     wait: 1
     region: [260, 60, 840, 640]
     text_order: [Opened files in AlphaVault, Autumn Orchard Notes, Cedar Cabin]
