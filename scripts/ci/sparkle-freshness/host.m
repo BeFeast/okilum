@@ -541,6 +541,7 @@ int main(int argc, const char *argv[]) {
         }
         NSString *version = [bundle objectForInfoDictionaryKey:@"CFBundleVersion"];
         if (![version isEqualToString:@"1"]) {
+            TSSweepWarmRuns();
             Trace([@"relaunched " stringByAppendingString:version]);
             NSString *receipt = [bundle objectForInfoDictionaryKey:@"TSReceipt"];
             [version writeToFile:receipt atomically:YES encoding:NSUTF8StringEncoding error:NULL];
