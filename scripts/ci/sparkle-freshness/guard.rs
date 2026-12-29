@@ -8,7 +8,7 @@ extern "C" {
     fn fixture_protect_current_editor() -> bool;
     fn fixture_persist_ui_state() -> bool;
     fn okilum_updater_finish_restart() -> bool;
-    fn okilum_updater_refuse_restart();
+    fn okilum_updater_refuse_restart(reason: *const std::ffi::c_char);
 }
 
 #[no_mangle]
@@ -18,7 +18,7 @@ pub extern "C" fn fixture_finish_verified_install() -> bool {
         |_| unsafe { fixture_protect_current_editor().then_some(()).ok_or(()) },
         |_| unsafe { fixture_persist_ui_state().then_some(()).ok_or(()) },
         |_| unsafe { okilum_updater_finish_restart().then_some(()).ok_or(()) },
-        |_| unsafe { okilum_updater_refuse_restart() },
+        |_| unsafe { okilum_updater_refuse_restart(std::ptr::null()) },
     )
     .is_ok()
 }

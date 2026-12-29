@@ -400,6 +400,7 @@ fn restart_verified(cx: &mut gpui::App) {
         );
         return;
     }
+    let mut folder = crate::reader_history::state_directory().ok();
     let result = (|| -> anyhow::Result<()> {
         #[allow(unused_mut)]
         let mut args = prepare_restart(cx)?;
@@ -410,6 +411,7 @@ fn restart_verified(cx: &mut gpui::App) {
             .unwrap()
             .take()
             .ok_or_else(|| anyhow::anyhow!("Check for updates again"))?;
+        folder = staged.folder().map(Into::into);
         let recovery = staged.arm(&args)?;
         okilum_shell_platform::reader_instance::stay_closed();
         diagnostic_error!("AppImage update recovery directory: {}", recovery.display());
@@ -421,10 +423,9 @@ fn restart_verified(cx: &mut gpui::App) {
         Ok(())
     })();
     if let Err(error) = result {
-        super::restart_feedback::refused(format!(
-            "Could not restart to update: {error}. Save or close the affected note, then try again."
-        ));
-        let reason = format!("Could not restart to update: {error}");
+        let reason = okilum_shell_kit::restart_refusal::text(&error, folder.as_deref());
+        super::restart_feedback::record("error", &format!("{error:#}"));
+        super::restart_feedback::refused(reason.as_str());
         status::set(if ready() {
             CheckStatus::RestartRetry(reason)
         } else {

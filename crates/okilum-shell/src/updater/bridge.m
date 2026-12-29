@@ -1317,14 +1317,16 @@ bool okilum_updater_ready(void) {
 bool okilum_updater_guard_requested(void) { return TSGuardRequested; }
 // Ordinary AppKit Quit uses the same save guard but does not relaunch.
 bool okilum_updater_restart_relaunches(void) { return TSDriver.quitReply == nil; }
-void okilum_updater_refuse_restart(void) {
+// `reason` is what a person reads; without one only the editor guard can refuse.
+void okilum_updater_refuse_restart(const char *reason) {
     TSGuardRequested = NO;
+    NSString *text = reason ? [NSString stringWithUTF8String:reason] : nil;
     if (TSDriver.restartReply) {
-        NSError *error = [NSError errorWithDomain:@"OkilumUpdate" code:4 userInfo:@{NSLocalizedDescriptionKey:@"Your edits could not be protected. Nothing was installed."}];
+        NSError *error = [NSError errorWithDomain:@"OkilumUpdate" code:4 userInfo:@{NSLocalizedDescriptionKey:text ?: @"Your edits could not be protected. Nothing was installed."}];
         [TSDriver cancelForReplacement:TSDriver.restartReply error:error];
     } else if (TSDriver.retryTermination) {
         TSDriver.verifiedRestart = NO;
         if (TSDriver.quitReply) { void (^quit)(BOOL) = TSDriver.quitReply; TSDriver.quitReply = nil; quit(NO); }
-        TSSend(10, @"Your latest edits could not be protected. Okilum will stay open. Try Restart now again after resolving the error.");
+        TSSend(10, text ?: @"Your latest edits could not be protected. Okilum will stay open. Try Restart now again after resolving the error.");
     }
 }

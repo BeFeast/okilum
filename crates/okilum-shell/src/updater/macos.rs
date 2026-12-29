@@ -1,7 +1,7 @@
 #[path = "install_guard.rs"]
 mod install_guard;
 use super::status::{self, CheckStatus};
-use std::ffi::{c_char, c_int, CStr};
+use std::ffi::{c_char, c_int, CStr, CString};
 
 extern "C" {
     fn okilum_updater_start();
@@ -19,7 +19,7 @@ extern "C" {
     fn okilum_updater_ready() -> bool;
     fn okilum_updater_guard_requested() -> bool;
     fn okilum_updater_restart_relaunches() -> bool;
-    fn okilum_updater_refuse_restart();
+    fn okilum_updater_refuse_restart(reason: *const c_char);
     fn okilum_updater_beta() -> bool;
     fn okilum_updater_set_beta(enabled: bool);
     #[cfg(test)]
@@ -231,11 +231,16 @@ pub(super) fn finish_requested_restart(cx: &mut gpui::App) {
             );
             Ok(())
         },
-        || unsafe { okilum_updater_refuse_restart() },
+        || {},
     );
     if let Err(error) = result {
-        // Shown inside the single update notice, not as a second toast.
-        super::restart_feedback::refused(format!("Could not restart to update: {error}. Save or close the affected note, then try again."));
+        // One text for the single update notice and the status in Settings.
+        let folder = crate::reader_history::state_directory().ok();
+        let reason = okilum_shell_kit::restart_refusal::text(&error, folder.as_deref());
+        super::restart_feedback::record("error", &format!("{error:#}"));
+        let shown = CString::new(reason.as_str()).unwrap_or_default();
+        unsafe { okilum_updater_refuse_restart(shown.as_ptr()) };
+        super::restart_feedback::refused(reason);
     }
 }
 
