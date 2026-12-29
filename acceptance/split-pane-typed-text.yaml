@@ -1,0 +1,65 @@
+# #4514. State: one note in both panes, edited on the left. Action: type a few
+# words and go to the right pane at once. Visible: the left pane, now without
+# the focus, shows those words too, and still does after the automatic save.
+appearance: light
+preferences:
+  note_open_mode: read
+note: |-
+  # Harbor notes
+
+  Kilo lima mike
+region: [260, 60, 1100, 700]
+ready_text: Kilo lima mike
+steps:
+  - id: split
+    keys: [backslash]
+    mods: [ctrl]
+    wait: 1
+    text: Kilo lima mike
+  - id: focus-left
+    keys: [Left]
+    mods: [ctrl, alt]
+    wait: 0.5
+  - id: edit-left
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 1
+  - id: go-to-end
+    keys: [End]
+    mods: [ctrl]
+  - id: type-left
+    type: ' november'
+    region: [285, 90, 395, 300]
+    text: Kilo lima mike november
+  - id: focus-right
+    keys: [Right]
+    mods: [ctrl, alt]
+    wait: 0.8
+    region: [285, 90, 395, 300]
+    text: Kilo lima mike november
+  - id: after-the-save
+    wait: 3
+    region: [285, 90, 395, 300]
+    text: Kilo lima mike november
+    vault_text:
+      scenario.md: |-
+        # Harbor notes
+
+        Kilo lima mike november
+  - id: focus-left-again
+    keys: [Left]
+    mods: [ctrl, alt]
+    wait: 1
+  - id: undo
+    keys: [z]
+    mods: [ctrl]
+    wait: 0.5
+    region: [285, 90, 395, 300]
+    text_absent: november
+  - id: undone-without-the-focus
+    keys: [Right]
+    mods: [ctrl, alt]
+    wait: 0.8
+    region: [285, 90, 395, 300]
+    text: Kilo lima mike
+    text_absent: november

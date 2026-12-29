@@ -190,6 +190,14 @@ impl PaneReader {
             .update_in(visual, |r, window, cx| r.focus_other_pane(window, cx));
     }
 
+    pub fn other_drawn(&self, visual: &mut VisualTestContext) -> String {
+        self.entity.read_with(visual, |r, cx| {
+            let other = &r.split.as_ref().unwrap().other;
+            let (content, _) = other.typed.or(&other.content, &other.link_identities);
+            content.read(cx).document_source().unwrap().to_string()
+        })
+    }
+
     pub fn toggle_split(&self, visual: &mut VisualTestContext) {
         self.entity
             .update_in(visual, |r, window, cx| r.toggle_split(window, cx));
