@@ -135,7 +135,7 @@ pub fn destination(target: &str, wiki: bool) -> Destination {
         return Destination::Unsupported("This URI or filesystem link is not supported.");
     }
     if !wiki && !path.is_empty() && !path.to_lowercase().ends_with(".md") {
-        return Destination::Unsupported("Links open notes, folders, and files that have an extension. Files without an extension can’t be opened from a link.");
+        return Destination::Unsupported("Links open notes, existing folders, and files that have an extension. Files without an extension can’t be opened from a link.");
     }
     if path.is_empty() && heading.is_none() {
         return Destination::Unsupported("This link has no destination.");
@@ -730,6 +730,12 @@ pub(crate) fn folder(
     }
     if let Some(dir) = find_vault_directory(vault, &relative_key, from) {
         return Some(resolved_folder(dir));
+    }
+    if indexed && vault.is_directory_symlink(&relative_key) {
+        return Some(unsupported_folder(
+            target,
+            "This folder is outside the vault.",
+        ));
     }
     if !indexed {
         let candidate = vault.root.join(&relative_raw);

@@ -84,6 +84,7 @@ impl Clone for Vault {
             publication: Default::default(),
             publication_id: next_id(),
             attachment_index: self.attachment_index.share(),
+            directory_index: self.directory_index.share(),
         }
     }
 }

@@ -723,6 +723,7 @@ pub struct Vault {
     pub(crate) graph_os_paths: std::sync::Arc<std::sync::Mutex<HashMap<String, Option<String>>>>,
     /// Attachment suffix lookup for this exact inventory (#2803).
     attachment_index: attachment_index::Slot,
+    directory_index: attachment_index::DirectorySlot,
 }
 
 fn available_link_candidates(
@@ -1195,6 +1196,7 @@ impl Vault {
             graph_root: None,
             graph_os_paths: Default::default(),
             attachment_index: Default::default(),
+            directory_index: Default::default(),
         })
     }
 
@@ -1429,6 +1431,7 @@ impl Vault {
             graph_root: None,
             graph_os_paths: Default::default(),
             attachment_index: Default::default(),
+            directory_index: Default::default(),
         };
         for entry in entries {
             let path = &entry.path;
@@ -2049,19 +2052,21 @@ impl Vault {
         {
             return None;
         }
-        let mut matches: Vec<String> = self
-            .entries
-            .iter()
-            .filter(|e| {
-                e.kind == EntryKind::Directory
-                    && e.path.link_key() == key
-                    && !self.crosses_nested_boundary(Path::new(&e.path), from)
-            })
-            .map(|e| e.path.clone())
+        let index = self.directory_index();
+        let mut matches: Vec<String> = index
+            .paths(self, key)
+            .filter(|path| !self.crosses_nested_boundary(Path::new(path), from))
+            .cloned()
             .collect();
-        matches.sort();
-        matches.dedup();
         (matches.len() == 1).then(|| matches.pop().unwrap())
+    }
+
+    pub(crate) fn is_directory_symlink(&self, key: &str) -> bool {
+        self.symlink_paths.contains(key)
+            && !self
+                .entries
+                .iter()
+                .any(|e| e.kind != EntryKind::Directory && e.path.link_key() == key)
     }
 
     /// A Markdown link written in a note of a nested vault names a file of that

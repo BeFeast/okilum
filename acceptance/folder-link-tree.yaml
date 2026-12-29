@@ -1,14 +1,9 @@
 # Issue #4534: clicking a Markdown link whose target is an existing folder
-# inside the vault reveals and expands that folder in the left tree (opening
-# the sidebar if hidden) while keeping the current note open, in both Read
-# and Live Preview.
-# State: `docs/source.md` is open in Read; `docs/Anthropic(ANT)/inside-note.md`
-# and `other/TargetFolder/deep-child.md` exist in the vault.
-# Action: hide the sidebar, click the folder link in Read, hide the sidebar
-# again, switch to Live Preview (Ctrl+E), and Ctrl+click a relative parent
-# folder link.
-# Visible: each target folder's child appears in the sidebar tree while the
-# source note remains open in the note pane.
+# inside the vault switches the left panel from Now to Tree (opening it if
+# hidden), expands the folder and its parents, and keeps the current note open
+# in Read, raw Source (Ctrl+E), and Live Preview (Ctrl+Shift+E).
+# Missing folders (`Nope/`) show "Folder not found." without creating anything,
+# and dot folders (`.secret/`) show "This folder is hidden from the tree.".
 appearance: light
 open: docs/source.md
 note: |
@@ -24,17 +19,29 @@ generate:
       [Open Anthropic(ANT)](<Anthropic(ANT)/>)
 
       [Parent Target](../other/TargetFolder/)
+
+      [Live Target](<LiveFolder/>)
+
+      [Missing Folder](Nope/)
+
+      [Hidden Folder](.secret/)
   - path: docs/Anthropic(ANT)/inside-note.md
     kind: text
     text: "# Inside Note\n\nChild inside Anthropic folder.\n"
   - path: other/TargetFolder/deep-child.md
     kind: text
     text: "# Deep Child\n\nChild inside parent target folder.\n"
+  - path: docs/LiveFolder/live-child.md
+    kind: text
+    text: "# Live Child\n\nChild inside Live Preview target folder.\n"
+  - path: docs/.secret/hidden-child.md
+    kind: text
+    text: "# Hidden Child\n\nChild inside dot folder.\n"
 preferences:
   note_open_mode: read
 sidebar_state:
-  left_mode: tree
-  now_enabled: false
+  left_mode: now
+  now_enabled: true
 rig:
   persistent_pointer: true
 region: [280, 90, 900, 540]
@@ -42,12 +49,15 @@ ready_text: Folder Link Source
 wait_for_vault: 30
 steps:
   - id: links-visible
-    text: Parent Target
+    text: Hidden Folder
+  - id: sidebar-starts-in-now
+    region: &sidebar [0, 65, 260, 540]
+    text_absent: inside-note
   - id: hide-sidebar-before-read
     keys: [bar]
     mods: [ctrl, shift]
     wait: 1
-    region: &sidebar [0, 65, 260, 540]
+    region: *sidebar
     text_absent: inside-note
   - id: read-click-folder-link
     click_word: Open
@@ -56,22 +66,52 @@ steps:
     text: inside-note
   - id: read-note-stays-open
     text: Folder Link Source
-  - id: hide-sidebar-before-edit
+  - id: read-missing-folder
+    click_word: Missing
+    wait: 1.5
+    region: &notice [700, 580, 660, 180]
+    text: Folder not found
+  - id: read-hidden-folder
+    click_word: Hidden
+    wait: 1.5
+    region: *notice
+    text: hidden from the tree
+  - id: hide-sidebar-before-source
     keys: [bar]
     mods: [ctrl, shift]
     wait: 1
     region: *sidebar
     text_absent: deep-child
-  - id: enter-edit-mode
+  - id: enter-source-mode
     keys: [e]
     mods: [ctrl]
     wait: 1
-    region: [100, 90, 900, 540]
+    region: &editor [100, 90, 900, 540]
     text: TargetFolder
-  - id: edit-click-folder-link
+  - id: source-click-folder-link
     click_word: {word: Parent, hold: ctrl, region: [100, 90, 900, 540]}
     wait: 2
     region: *sidebar
     text: deep-child
-  - id: edit-note-stays-open
+  - id: source-note-stays-open
+    text: Folder Link Source
+  - id: hide-sidebar-before-live
+    keys: [bar]
+    mods: [ctrl, shift]
+    wait: 1
+    region: *sidebar
+    text_absent: live-child
+  - id: enter-live-preview
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 1.5
+    region: *editor
+    text: Live Target
+    text_absent: LiveFolder
+  - id: live-click-folder-link
+    click_word: {word: Live, hold: ctrl, region: [100, 90, 900, 540]}
+    wait: 2
+    region: *sidebar
+    text: live-child
+  - id: live-note-stays-open
     text: Folder Link Source

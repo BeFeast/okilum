@@ -171,6 +171,93 @@ impl Slot {
     }
 }
 
+/// Vault-wide normalized directory lookup, built lazily once per inventory so
+/// folder link resolution stays O(1) even in large vaults with many links (#4534).
+pub(crate) struct DirectoryIndex {
+    entries: usize,
+    map: HashMap<Box<str>, Vec<u32>>,
+}
+
+impl DirectoryIndex {
+    pub(crate) fn paths<'v>(
+        &'v self,
+        vault: &'v Vault,
+        key: &str,
+    ) -> impl Iterator<Item = &'v String> + 'v {
+        self.map
+            .get(key)
+            .into_iter()
+            .flatten()
+            .map(move |&at| &vault.entries[at as usize].path)
+    }
+
+    fn build(vault: &Vault) -> Self {
+        let mut map: HashMap<Box<str>, Vec<u32>> = HashMap::new();
+        for (at, entry) in vault.entries.iter().enumerate() {
+            if entry.kind != EntryKind::Directory {
+                continue;
+            }
+            let at = u32::try_from(at).expect("vault inventory exceeds u32 entries");
+            let key = entry.path.link_key();
+            map.entry(key.into_boxed_str()).or_default().push(at);
+        }
+        for positions in map.values_mut() {
+            positions.sort_by(|a, b| {
+                vault.entries[*a as usize]
+                    .path
+                    .cmp(&vault.entries[*b as usize].path)
+            });
+            positions.dedup_by(|a, b| {
+                vault.entries[*a as usize].path == vault.entries[*b as usize].path
+            });
+        }
+        Self {
+            entries: vault.entries.len(),
+            map,
+        }
+    }
+
+    fn describes(&self, vault: &Vault) -> bool {
+        self.entries == vault.entries.len()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct DirectorySlot(Arc<RwLock<Option<Arc<DirectoryIndex>>>>);
+
+impl DirectorySlot {
+    pub(crate) fn get_or_build(&self, vault: &Vault) -> Arc<DirectoryIndex> {
+        if let Some(index) = self
+            .0
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .filter(|index| index.describes(vault))
+            .cloned()
+        {
+            return index;
+        }
+        let mut slot = self
+            .0
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(index) = slot.as_ref().filter(|index| index.describes(vault)) {
+            return index.clone();
+        }
+        let index = Arc::new(DirectoryIndex::build(vault));
+        *slot = Some(index.clone());
+        index
+    }
+
+    pub(crate) fn share(&self) -> Self {
+        Self(self.0.clone())
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0 = Arc::default();
+    }
+}
+
 impl Vault {
     /// Build the attachment index now if this inventory has none. Background
     /// publication calls this so UI renders never pay for the vault-wide walk.
@@ -190,6 +277,11 @@ impl Vault {
     /// Drop the index after changing attachment or symlink identities.
     pub fn invalidate_attachment_index(&mut self) {
         self.attachment_index.clear();
+        self.directory_index.clear();
+    }
+
+    pub(crate) fn directory_index(&self) -> Arc<DirectoryIndex> {
+        self.directory_index.get_or_build(self)
     }
 
     /// The identity of the shared index, for tests that prove reuse.

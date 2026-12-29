@@ -178,18 +178,21 @@ fn note_beside_folder_keeps_existing_behavior_without_slash() {
 fn missing_outside_hidden_extensionless_and_backslash_links_refuse_clearly() {
     let (root, outside) = make_vault();
     let vault = Vault::scan(root.path()).unwrap();
+    let indexed = IndexedResolver::new(&vault);
     let from = "docs/source.md";
 
     // Missing folder: refuses with a short message and never creates it.
     let missing = links::resolve("NoSuchFolder/", false, &vault, from);
     assert_eq!(missing.status, "unsupported");
     assert_eq!(missing.reason, Some("Folder not found."));
+    assert_eq!(indexed.resolve("NoSuchFolder/", false, from), missing);
     assert!(!root.path().join("docs/NoSuchFolder").exists());
 
     // Outside vault via `..`.
     let escaped = links::resolve("../../outside/", false, &vault, from);
     assert_eq!(escaped.status, "unsupported");
     assert_eq!(escaped.reason, Some("This folder is outside the vault."));
+    assert_eq!(indexed.resolve("../../outside/", false, from), escaped);
 
     // Outside vault via absolute path.
     let abs_outside = format!(
@@ -200,7 +203,7 @@ fn missing_outside_hidden_extensionless_and_backslash_links_refuse_clearly() {
     assert_eq!(abs_res.status, "unsupported");
     assert_eq!(abs_res.reason, Some("This folder is outside the vault."));
 
-    // Outside vault via symlink.
+    // Outside vault via symlink (both live and indexed resolvers agree).
     #[cfg(unix)]
     {
         for target in ["escape-link/", "escape-link"] {
@@ -211,6 +214,11 @@ fn missing_outside_hidden_extensionless_and_backslash_links_refuse_clearly() {
                 Some("This folder is outside the vault."),
                 "{target}"
             );
+            assert_eq!(
+                indexed.resolve(target, false, from),
+                sym,
+                "indexed {target}"
+            );
         }
     }
 
@@ -218,6 +226,7 @@ fn missing_outside_hidden_extensionless_and_backslash_links_refuse_clearly() {
     let nested = links::resolve("../nested/sub/", false, &vault, from);
     assert_eq!(nested.status, "unsupported");
     assert_eq!(nested.reason, Some("This folder is outside the vault."));
+    assert_eq!(indexed.resolve("../nested/sub/", false, from), nested);
 
     // Service / ignored folders hidden from the tree.
     for target in [".git/", "node_modules/"] {
@@ -228,22 +237,39 @@ fn missing_outside_hidden_extensionless_and_backslash_links_refuse_clearly() {
             Some("This folder is hidden from the tree."),
             "{target}"
         );
+        assert_eq!(
+            indexed.resolve(target, false, from),
+            hidden,
+            "indexed {target}"
+        );
     }
 
-    // Extensionless file keeps refusal, and message no longer says folders cannot be opened.
-    let makefile = links::resolve("Makefile", false, &vault, from);
-    assert_eq!(makefile.status, "unsupported");
-    let reason = makefile.reason.expect("refusal message");
-    assert!(
-        !reason
-            .to_lowercase()
-            .contains("folders and files without an extension"),
-        "stale message still says folders cannot be opened: {reason}"
-    );
-    assert!(
-        reason.to_lowercase().contains("files without an extension"),
-        "refusal message should still explain extensionless files: {reason}"
-    );
+    // Extensionless file and missing extensionless target keep a true refusal
+    // message that mentions existing folders and files without an extension.
+    for target in ["Makefile", "NoSuchThing"] {
+        let res = links::resolve(target, false, &vault, from);
+        assert_eq!(res.status, "unsupported", "{target}");
+        let reason = res.reason.expect("refusal message");
+        assert!(
+            !reason
+                .to_lowercase()
+                .contains("folders and files without an extension"),
+            "stale message still says folders cannot be opened: {reason}"
+        );
+        assert!(
+            reason.to_lowercase().contains("existing folders"),
+            "refusal message should stay true for missing targets too: {reason}"
+        );
+        assert!(
+            reason.to_lowercase().contains("files without an extension"),
+            "refusal message should still explain extensionless files: {reason}"
+        );
+        assert_eq!(
+            indexed.resolve(target, false, from),
+            res,
+            "indexed {target}"
+        );
+    }
 
     // Backslash links keep existing refusal.
     let backslash = links::resolve("Anthropic(ANT)\\", false, &vault, from);
@@ -251,5 +277,51 @@ fn missing_outside_hidden_extensionless_and_backslash_links_refuse_clearly() {
     assert_eq!(
         backslash.reason,
         Some("This URI or filesystem link is not supported.")
+    );
+    assert_eq!(indexed.resolve("Anthropic(ANT)\\", false, from), backslash);
+}
+
+#[test]
+fn directory_index_scales_for_many_links_and_entries() {
+    use okilum_core::vault::{EntryKind, VaultEntry};
+
+    let mut vault = Vault::from_note_paths(["docs/source.md".into()]);
+    for i in 0..2_000 {
+        vault.entries.push(VaultEntry {
+            path: format!("docs/folder-{i:04}"),
+            kind: EntryKind::Directory,
+        });
+    }
+    for i in 0..18_000 {
+        vault.entries.push(VaultEntry {
+            path: format!("assets/item-{i:05}.bin"),
+            kind: EntryKind::Attachment,
+        });
+    }
+    let indexed = IndexedResolver::new(&vault);
+    let started = std::time::Instant::now();
+    for i in 0..1_000 {
+        let target = if i % 2 == 0 {
+            format!("folder-{i:04}/")
+        } else {
+            format!("missing-{i:04}/")
+        };
+        let resolved = indexed.resolve(&target, false, "docs/source.md");
+        if i % 2 == 0 {
+            assert_eq!(resolved.status, "folder");
+        } else {
+            assert_eq!(resolved.status, "unsupported");
+            assert_eq!(resolved.reason, Some("Folder not found."));
+        }
+    }
+    let elapsed = started.elapsed();
+    eprintln!(
+        "folder_links_perf: 1000 links over {} entries took {:.2} ms",
+        vault.entries.len(),
+        elapsed.as_secs_f64() * 1000.0
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "expected O(1) directory lookups, took {elapsed:?}"
     );
 }
