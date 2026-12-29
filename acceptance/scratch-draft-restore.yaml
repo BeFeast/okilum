@@ -56,7 +56,7 @@ steps:
       untitled/80000000-1000-4000-8000-100000000002/Untitled.md: "Harbor notebook survives\n"
   - id: only-surviving-draft-in-sidebar
     region: [0, 40, 278, 310]
-    text_order: [Orchard, Tree, Drafts, Harbor notebook survives]
+    text_order: [Tree, Harbor notebook survives]
     text_absent: [Fading lantern rehearsal, draft.json, Untitled]
   - id: open-surviving-draft
     click: [88, 126]

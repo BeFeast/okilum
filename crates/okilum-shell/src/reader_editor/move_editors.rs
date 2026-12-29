@@ -342,6 +342,7 @@ impl Reader {
         }
         let open = self.pane.editing.is_none() && (reopen.is_some() || (file && next != shown));
         if !active {
+            self.show_typed_text(cx); // The move may have rewritten its links.
             self.swap_panes();
         }
         if open {

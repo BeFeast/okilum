@@ -1,6 +1,6 @@
 {
-  "decoded_json_sha256": "3ce1b27999d746723b22138265f0be7ecb4d345757fab6f7ac2a9df12cc81b46",
-  "effect": "4.1.6",
+  "decoded_json_sha256": "0cbbf6ac4473bf44a5f4e9b7567825b2cf7f3bdb7d26887fda38f1873fd1ebfe",
+  "effect": "4.2.2",
   "roots": [
     "GET /api/orchestration/shell.output.decoded",
     "GET /api/orchestration/shell.registered",
@@ -22,9 +22,9 @@
     "orchestration.subscribeThread.registered",
     "server.getConfig.registered"
   ],
-  "sha256": "d4f09f434b7b231051d60aca0fd27094473f0b212cf813edb55c090710cb5e64",
+  "sha256": "d430b602b11e02dd0985d2537237a256af9fd66297aed996ba95c5f6618f12fd",
   "snapshot": "manager-rpc-snapshot.json.gz",
-  "source_commit": "e5e6ac0e2c6d464db7280af67f343e10c6b621d7",
-  "tag": "v0.1.14-nightly.20261128.5413",
+  "source_commit": "f639fc460d0caf1ef154575f172d4320dced6e48",
+  "tag": "v0.1.19-nightly.20261228.6952",
   "upstream": "https://github.com/pingdotgg/t3code"
 }

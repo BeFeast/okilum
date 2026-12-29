@@ -36,6 +36,7 @@ steps:
     wait: 0.7
     text: Golden Scratch
   - id: confirm-shows-age
+    region: [440, 80, 480, 170]
     text: Draft age
   - id: confirm-discard
     click: [872, 219]
@@ -47,7 +48,7 @@ steps:
     text: Recent (all vaults)
     text_absent: Golden Scratch
   - id: undo-discard
-    click: [1299, 706]
+    click: [1299, 668]
     wait: 1
     text: Draft restored
   - id: restored-draft-in-recent
