@@ -807,44 +807,16 @@ impl Staged {
         release.validate(if beta { "beta" } else { "stable" })?;
         Self::prepare_with(target, release, gpgv, KEY, FINGERPRINT, download)
     }
-    /// Cancellation removes the private unarmed stage and releases its lock.
-    /// Nothing is applied until the separate explicit `arm` operation.
-    pub fn prepare_cancellable(
-        target: Target,
-        release: Release,
-        beta: bool,
-        gpgv: &Path,
-        http: &UpdateHttp,
-        cancelled: &std::sync::atomic::AtomicBool,
-        progress: impl Fn(u8),
-    ) -> Result<Self> {
-        release.validate(if beta { "beta" } else { "stable" })?;
-        let image_key = release.key.clone();
-        Self::prepare_with(
-            target,
-            release,
-            gpgv,
-            KEY,
-            FINGERPRINT,
-            |key, path, limit| {
-                download_controlled(key, path, limit, http, cancelled, |percent| {
-                    if key == image_key {
-                        progress(percent);
-                    }
-                })
-            },
-        )
-    }
-    /// Replace this unarmed waiting stage with a newer release, handing its
-    /// held update lock directly to the new preparation so a concurrent fork
-    /// before `exec` cannot block reacquiring the lock and no competing
-    /// updater can enter between stages (#4460).
+    /// Prepare `release`, in place of the unarmed `waiting` update if there is
+    /// one: its held lock goes straight to the new preparation. So a child
+    /// forked meanwhile, which holds a copy until `exec`, cannot refuse it, and
+    /// no other updater can enter in between (#4460).
     ///
-    /// On failure or cancellation, the old unarmed stage is discarded, the
-    /// lock is released, and the installed AppImage is untouched.
+    /// Failure or cancellation removes both private stages and releases the
+    /// lock. Nothing is applied until the separate explicit `arm` operation.
     #[allow(clippy::too_many_arguments)]
-    pub fn replace_cancellable(
-        self,
+    pub fn prepare_cancellable(
+        waiting: Option<Self>,
         target: Target,
         release: Release,
         beta: bool,
@@ -855,20 +827,17 @@ impl Staged {
     ) -> Result<Self> {
         release.validate(if beta { "beta" } else { "stable" })?;
         let image_key = release.key.clone();
-        self.replace_with(
-            target,
-            release,
-            gpgv,
-            KEY,
-            FINGERPRINT,
-            |key, path, limit| {
-                download_controlled(key, path, limit, http, cancelled, |percent| {
-                    if key == image_key {
-                        progress(percent);
-                    }
-                })
-            },
-        )
+        let fetch = |key: &str, path: &Path, limit: u64| {
+            download_controlled(key, path, limit, http, cancelled, |percent| {
+                if key == image_key {
+                    progress(percent);
+                }
+            })
+        };
+        match waiting {
+            Some(waiting) => waiting.replace_with(target, release, gpgv, KEY, FINGERPRINT, fetch),
+            None => Self::prepare_with(target, release, gpgv, KEY, FINGERPRINT, fetch),
+        }
     }
     fn prepare_with(
         target: Target,

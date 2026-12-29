@@ -226,34 +226,20 @@ pub(super) fn check(download: bool) -> bool {
                     }
                     let token = super::policy::DOWNLOAD.begin();
                     status::set(CheckStatus::Downloading(Some(0)));
-                    let progress = |percent| {
-                        if !token.load(Ordering::Acquire) {
-                            status::set(CheckStatus::Downloading(Some(percent)));
-                        }
-                    };
-                    // Hand the held lock directly to the replacement stage so a
-                    // concurrent child process before exec cannot block
-                    // reacquiring it (#4460).
-                    let staged = match previous {
-                        Some(previous) => previous.replace_cancellable(
-                            target,
-                            release,
-                            beta,
-                            &verifier,
-                            &http,
-                            &token,
-                            progress,
-                        ),
-                        None => okilum_appimage::Staged::prepare_cancellable(
-                            target,
-                            release,
-                            beta,
-                            &verifier,
-                            &http,
-                            &token,
-                            progress,
-                        ),
-                    };
+                    let staged = okilum_appimage::Staged::prepare_cancellable(
+                        previous,
+                        target,
+                        release,
+                        beta,
+                        &verifier,
+                        &http,
+                        &token,
+                        |percent| {
+                            if !token.load(Ordering::Acquire) {
+                                status::set(CheckStatus::Downloading(Some(percent)));
+                            }
+                        },
+                    );
                     super::policy::DOWNLOAD.finish(|cancelled| {
                         if cancelled {
                             // Drop the unarmed stage before releasing BUSY.
