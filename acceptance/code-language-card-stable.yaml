@@ -27,10 +27,10 @@ region: [350, 100, 665, 620]
 ready_text: Closing paragraph
 steps:
   - id: before-hover
-    region: &card1 [830, 132, 165, 58]
+    region: &card1 [830, 136, 165, 58]
     text_absent: Markdown
   - id: hover-01
-    hover_direct: [970, 199]
+    hover_direct: [967, 204]
     wait: 0.2
     region: *card1
     text: Markdown
@@ -58,14 +58,14 @@ steps:
     hover_direct: [970, 164]
     wait: 0.5
     pixels:
-      region: [875, 132, 70, 6]
+      region: [875, 137, 70, 6]
       expression: "abs(r-58/255)<0.003 && abs(g-53/255)<0.003 && abs(b-80/255)<0.003"
       min: 60
       max: 80
   - id: glyph-2
-    hover_direct: [970, 285]
+    hover_direct: [967, 291]
     wait: 0.2
-    region: &card2 [830, 218, 165, 58]
+    region: &card2 [830, 223, 165, 58]
     text: Markdown
   - id: glyph-2-no-card1
     wait: 0
@@ -73,7 +73,7 @@ steps:
     text_absent: Markdown
   - id: glyph-2-no-card3
     wait: 0
-    region: &card3 [830, 304, 165, 58]
+    region: &card3 [830, 310, 165, 58]
     text_absent: Markdown
   - id: glyph-2-stable
     wait: 0.5
@@ -84,7 +84,7 @@ steps:
     region: *card1
     text_absent: Markdown
   - id: glyph-2-again
-    hover_direct: [970, 285]
+    hover_direct: [967, 291]
     wait: 0.3
     region: *card2
     text: Markdown

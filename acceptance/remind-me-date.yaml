@@ -44,7 +44,7 @@ steps:
     wait: 0.5
     text: Remind me on Mon, 1 Nov 2027
   - id: confirm-dialog
-    click: [580, 315]
+    click_word: Remind
     wait: 0.5
     text: Add reminder
   - id: confirm-enter

@@ -108,7 +108,7 @@ steps:
     region: [339, 233, 350, 249]
     text_absent: [Distant foghorn, example.org]
   - id: row-still-visible
-    region: [298, 205, 770, 26]
+    region: [320, 203, 700, 24]
     text: [Harbor Beacon, CoastalVault]
     text_absent: [Distant foghorn, example.org]
   - id: flip-up

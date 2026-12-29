@@ -40,10 +40,10 @@ steps:
   - id: unavailable-reason-on-hover
     hover: [270, 343]
     wait: 1
-    region: [143, 357, 560, 42]
+    region: [143, 357, 800, 42]
     text_order: [Folder was moved or deleted, cold archives/OfflineCabin]
   - id: row-actions
-    click: [423, 351]
+    click: [423, 326]
     wait: 0.5
     region: *menu
     text: Remove from list

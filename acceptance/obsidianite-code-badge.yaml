@@ -24,7 +24,7 @@ steps:
       min: 8
       max: 400
   - id: language-tooltip
-    hover: [971, 192]
+    hover: [966, 204]
     wait: 1.2
-    region: [900, 165, 165, 90]
-    text: rust
+    region: [890, 138, 110, 56]
+    text: Rust

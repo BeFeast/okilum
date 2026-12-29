@@ -1,6 +1,6 @@
 # The gardener's Grove layout block (roots, domains, nested_roots) on a
 # Grove-shaped vault. Layout never hides a file: the sidebar is the plain
-# file tree with every root (#3723 removed the Areas grouping).
+# file tree with every root behind "All files"; such a vault opens on its areas.
 open: state/dev/okilum/assistant/state.md
 appearance: light
 preferences:
@@ -64,10 +64,10 @@ generate:
       }
 steps:
   - id: tree-unchanged
+    click: [80, 680]
     wait: 2
     region: [0, 90, 280, 400]
     text_order: [inbox, knowledge, log, sources, state]
-    text_absent: Areas
   - id: domain-folders
     # The disclosure of the state root expands it in place.
     click: [15, 250]

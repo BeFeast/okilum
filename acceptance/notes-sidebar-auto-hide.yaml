@@ -19,10 +19,10 @@ steps:
     text: scenario
   - id: notes-menu
     right_click: [26, 22]
-    region: [0, 25, 315, 180]
+    region: [45, 28, 110, 18]
     text: hide Notes
   - id: enable-auto-hide
-    click: [85, 39]
+    click: [85, 37]
     region: *sidebar
     text_absent: scenario
   - id: edge-reveals
@@ -57,10 +57,10 @@ steps:
     text: scenario
   - id: disable-menu
     right_click: [26, 22]
-    region: [0, 25, 315, 180]
+    region: [45, 28, 110, 18]
     text: hide Notes
   - id: disable-auto-hide
-    click: [85, 39]
+    click: [85, 37]
     region: *sidebar
     text: scenario
   - id: manual-stays-open
