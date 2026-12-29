@@ -237,6 +237,7 @@ pub(super) fn finish_requested_restart(cx: &mut gpui::App) {
         // Shown inside the single update notice, not as a second toast.
         let folder = crate::reader_history::state_directory().ok();
         let reason = okilum_shell_kit::restart_refusal::text(&error, folder.as_deref());
+        super::restart_feedback::record("error", &format!("{error:#}"));
         super::restart_feedback::refused(reason);
     }
 }

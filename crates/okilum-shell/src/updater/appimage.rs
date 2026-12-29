@@ -424,6 +424,7 @@ fn restart_verified(cx: &mut gpui::App) {
     })();
     if let Err(error) = result {
         let reason = okilum_shell_kit::restart_refusal::text(&error, folder.as_deref());
+        super::restart_feedback::record("error", &format!("{error:#}"));
         super::restart_feedback::refused(reason.as_str());
         status::set(if ready() {
             CheckStatus::RestartRetry(reason)
