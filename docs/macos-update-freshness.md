@@ -326,6 +326,10 @@ state directory and none of the parent's `OKILUM_` variables. Two unpacked build
 of the same version, or an entry that cannot be read, are ambiguous: nothing runs. The update shares a process
 group with a small guard that kills the group when Okilum closes its pipe or
 exits, so cancel, a new cycle, Quit and a crash all end the run without waiting.
+Its folder `okilum-update-warm-…` holds a lock for as long as Okilum looks after the
+run. If Okilum ended first, the next start or the next run removes the folder; it
+never follows links, crosses to another volume or touches a locked folder or one of
+any other name. A folder without a lock must be a day old (#4504).
 
 Hosted regressions: `warm-run` requires exactly one such run of version 2 before
 Restart, then installs it; its negative control removes the call. Every other

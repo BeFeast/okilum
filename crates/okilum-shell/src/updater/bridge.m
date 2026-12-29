@@ -3,8 +3,11 @@
 #import <AppKit/AppKit.h>
 #import <Security/Security.h>
 #import <Sparkle/Sparkle.h>
+#include <dirent.h>
 #include <errno.h>
 #include <pthread.h>
+#include <string.h>
+#include <sys/file.h>
 #include <time.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -618,43 +621,136 @@ static BOOL TSResumeWarmRun(NSUInteger ticket, pid_t pid) {
     return resumed;
 }
 static double TSUptimeMs(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6; }
+// #4504: remove the contents of an already-opened directory without ever
+// following symlinks, leaving that directory descriptor or entering a volume
+// mounted inside it.
+static void TSRemoveDirectoryContents(int dirfd, dev_t device, int depth) {
+    if (depth > 16) return;
+    int copy = fcntl(dirfd, F_DUPFD_CLOEXEC, 0);
+    if (copy < 0) return;
+    DIR *dir = fdopendir(copy);
+    if (!dir) { close(copy); return; }
+    for (struct dirent *entry = readdir(dir); entry; entry = readdir(dir)) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
+        struct stat st;
+        if (fstatat(dirfd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || st.st_dev != device) continue;
+        if (S_ISDIR(st.st_mode)) {
+            int child = openat(dirfd, entry->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            struct stat opened;
+            if (child >= 0) {
+                if (fstat(child, &opened) == 0 && opened.st_dev == device)
+                    TSRemoveDirectoryContents(child, device, depth + 1);
+                close(child);
+                unlinkat(dirfd, entry->d_name, AT_REMOVEDIR);
+            }
+        } else {
+            unlinkat(dirfd, entry->d_name, 0);
+        }
+    }
+    closedir(dir);
+}
+static const char TSWarmPrefix[] = "okilum-update-warm-";
+// Exactly the name TSRunOnce gives its folder. A name that only begins like it,
+// such as a copy somebody made, is not ours to delete.
+static BOOL TSIsWarmRunName(const char *name) {
+    if (strncmp(name, TSWarmPrefix, sizeof(TSWarmPrefix) - 1) != 0) return NO;
+    NSString *identifier = [NSString stringWithUTF8String:name + sizeof(TSWarmPrefix) - 1];
+    return identifier && [[[NSUUID alloc] initWithUUIDString:identifier].UUIDString isEqualToString:identifier];
+}
+// #4504: sweep ended warm-run folders left behind when an earlier process quit
+// before its background thread deleted them. Never touches live runs (locked
+// via flock), symlinks, or anything outside the user's temporary directory.
+#define TS_HAS_SWEEP_WARM_RUNS 1
+static void TSSweepWarmRuns(void) {
+    const char *tempPath = NSTemporaryDirectory().fileSystemRepresentation;
+    if (!tempPath || !tempPath[0]) return;
+    int tempfd = open(tempPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (tempfd < 0) return;
+    struct stat temp;
+    if (fstat(tempfd, &temp) != 0) { close(tempfd); return; }
+    int copy = fcntl(tempfd, F_DUPFD_CLOEXEC, 0);
+    DIR *dir = copy >= 0 ? fdopendir(copy) : NULL;
+    if (!dir) {
+        if (copy >= 0) close(copy);
+        close(tempfd);
+        return;
+    }
+    uid_t me = geteuid();
+    time_t now = time(NULL);
+    for (struct dirent *entry = readdir(dir); entry; entry = readdir(dir)) {
+        if (!TSIsWarmRunName(entry->d_name)) continue;
+        struct stat st;
+        if (fstatat(tempfd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+        if (!S_ISDIR(st.st_mode) || st.st_uid != me || st.st_dev != temp.st_dev) continue;
+        int entryfd = openat(tempfd, entry->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (entryfd < 0) continue;
+        struct stat est;
+        if (fstat(entryfd, &est) != 0 || est.st_uid != me || est.st_dev != temp.st_dev) { close(entryfd); continue; }
+        int lockfd = openat(entryfd, "lock", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        BOOL removable = NO;
+        if (lockfd >= 0) {
+            struct stat lst;
+            removable = fstat(lockfd, &lst) == 0 && S_ISREG(lst.st_mode) && lst.st_uid == me
+                && flock(lockfd, LOCK_EX | LOCK_NB) == 0;
+        } else if (errno == ENOENT) {
+            // From a version without the lock, or a run about to take it.
+            removable = now - est.st_mtime >= 24 * 60 * 60;
+        }
+        if (removable) {
+            TSRemoveDirectoryContents(entryfd, temp.st_dev, 0);
+            unlinkat(tempfd, entry->d_name, AT_REMOVEDIR);
+        }
+        if (lockfd >= 0) close(lockfd);
+        close(entryfd);
+    }
+    closedir(dir);
+    close(tempfd);
+}
 // Only this thread reaps the two children, so their ids stay valid until then.
 static BOOL TSRunOnce(NSUInteger ticket, NSURL *bundle, NSString *executable, NSString *version) {
+    TSSweepWarmRuns();
     NSFileManager *files = NSFileManager.defaultManager;
     NSURL *state = [[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES]
-        URLByAppendingPathComponent:[@"okilum-update-warm-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+        URLByAppendingPathComponent:[@(TSWarmPrefix) stringByAppendingString:NSUUID.UUID.UUIDString]];
     SecRequirementRef requirement = TSCopyHostRequirement();
     NSData *identity = TSBundleIdentity(bundle);
     BOOL finished = NO;
+    int lockFd = -1;
     if (requirement && identity && [files createDirectoryAtURL:state withIntermediateDirectories:YES attributes:nil error:nil]) {
-        double started = TSUptimeMs();
-        pid_t guard = TSStartWarmGuard(ticket, state);
-        pid_t pid = guard > 0 && TSWarmRunCurrent(ticket) ? TSSpawnSuspended([bundle.path stringByAppendingPathComponent:
-            [@"Contents/MacOS" stringByAppendingPathComponent:executable]], state, guard) : -1;
-        if (pid > 0) {
-            BOOL resumed = TSProcessSatisfies(pid, requirement, identity, version) && TSResumeWarmRun(ticket, pid);
-            if (!resumed) kill(pid, SIGKILL);
-            double running = TSUptimeMs();
-            int status = 0;
-            pid_t reaped = 0;
-            while ((reaped = waitpid(pid, &status, WNOHANG)) == 0 || (reaped < 0 && errno == EINTR)) {
-                if (!TSWarmRunCurrent(ticket) || TSUptimeMs() - running > 30000) kill(pid, SIGKILL);
-                usleep(20000);
+        const char *lockPath = [state URLByAppendingPathComponent:@"lock"].fileSystemRepresentation;
+        // Created and locked in one step: a sweep never finds it unlocked.
+        lockFd = open(lockPath, O_CREAT | O_EXCL | O_EXLOCK | O_NONBLOCK | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (lockFd >= 0) {
+            double started = TSUptimeMs();
+            pid_t guard = TSStartWarmGuard(ticket, state);
+            pid_t pid = guard > 0 && TSWarmRunCurrent(ticket) ? TSSpawnSuspended([bundle.path stringByAppendingPathComponent:
+                [@"Contents/MacOS" stringByAppendingPathComponent:executable]], state, guard) : -1;
+            if (pid > 0) {
+                BOOL resumed = TSProcessSatisfies(pid, requirement, identity, version) && TSResumeWarmRun(ticket, pid);
+                if (!resumed) kill(pid, SIGKILL);
+                double running = TSUptimeMs();
+                int status = 0;
+                pid_t reaped = 0;
+                while ((reaped = waitpid(pid, &status, WNOHANG)) == 0 || (reaped < 0 && errno == EINTR)) {
+                    if (!TSWarmRunCurrent(ticket) || TSUptimeMs() - running > 30000) kill(pid, SIGKILL);
+                    usleep(20000);
+                }
+                finished = resumed && reaped == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+                NSLog(@"Okilum update %@ %@ before install: %.0f ms", version,
+                    finished ? @"ran once" : @"did not run", TSUptimeMs() - started);
             }
-            finished = resumed && reaped == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
-            NSLog(@"Okilum update %@ %@ before install: %.0f ms", version,
-                finished ? @"ran once" : @"did not run", TSUptimeMs() - started);
+            if (guard > 0) {
+                kill(guard, SIGKILL);
+                while (waitpid(guard, NULL, 0) < 0 && errno == EINTR) {}
+            }
+            pthread_mutex_lock(&TSWarmLock);
+            if (ticket == TSWarmTicket && TSWarmPipe >= 0) { close(TSWarmPipe); TSWarmPipe = -1; }
+            pthread_mutex_unlock(&TSWarmLock);
         }
-        if (guard > 0) {
-            kill(guard, SIGKILL);
-            while (waitpid(guard, NULL, 0) < 0 && errno == EINTR) {}
-        }
-        pthread_mutex_lock(&TSWarmLock);
-        if (ticket == TSWarmTicket && TSWarmPipe >= 0) { close(TSWarmPipe); TSWarmPipe = -1; }
-        pthread_mutex_unlock(&TSWarmLock);
     }
     if (requirement) CFRelease(requirement);
     [files removeItemAtURL:state error:nil];
+    if (lockFd >= 0) close(lockFd);
     return finished;
 }
 static void TSWarmStagedUpdate(NSString *version) {
@@ -1081,6 +1177,7 @@ static void TSStart(NSBundle *bundle, TSUserDriver *driver, TSUpdaterDelegate *d
     TSUpdater.updateCheckInterval = 28 * 60 + arc4random_uniform(2 * 60 + 1);
     NSError *error = nil;
     if (![TSUpdater startUpdater:&error]) TSSend(2, error.localizedDescription);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ TSSweepWarmRuns(); });
 }
 void okilum_updater_start(void) {
     // A separate Reader profile does not own this bundle's installation.
