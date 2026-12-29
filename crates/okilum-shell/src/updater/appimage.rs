@@ -2,7 +2,7 @@
 use super::status::{self, CheckStatus};
 use okilum_appimage::{
     channel::{self, Channel},
-    CheckNotice, LaunchNotice, RefusalGuard, StageClaim,
+    BeginCheck, CheckNotice, LaunchNotice, RefusalGuard, StageClaim,
 };
 use std::{
     path::PathBuf,
@@ -20,6 +20,7 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 static STARTUP_CONFIRMED: AtomicBool = AtomicBool::new(false);
 static CHANNEL: Mutex<Option<Channel>> = Mutex::new(None);
 static LAUNCH_NOTICE: Mutex<Option<LaunchNotice>> = Mutex::new(None);
+// Lock order: SCHEDULE -> AUTO_CHECK_HOLD -> GUARD (never take earlier locks in GUARD callbacks).
 static GUARD: RefusalGuard<okilum_appimage::Staged> = RefusalGuard::new();
 static RESTART: super::restart_intent::RestartIntent = super::restart_intent::RestartIntent::new();
 
@@ -94,8 +95,8 @@ fn start_rolled_back() {
 /// started again (#4235). The hold keeps an automatic check from downloading
 /// the same update and replacing this notice with "Update ready".
 pub(crate) fn start_refused(refusal: okilum_appimage::Refusal) {
+    super::hold_automatic_checks();
     GUARD.refuse(|user_wins| {
-        super::hold_automatic_checks();
         super::restart_feedback::record("refused_before_swap", refusal.code());
         if !user_wins {
             status::set(CheckStatus::Note(refusal.message().into()));
@@ -178,19 +179,22 @@ pub(super) fn check(download: bool, manual: bool) -> bool {
     {
         return false;
     }
-    if manual {
-        GUARD.promote_to_manual();
-    }
-    if BUSY
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return false;
-    }
     let manual = manual || RESTART.requested();
     let download = download || RESTART.requested();
+    let id = match GUARD.begin_or_queue(
+        download,
+        manual,
+        || {
+            BUSY.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        },
+        publish,
+    ) {
+        BeginCheck::Started(id) => id,
+        BeginCheck::Queued => return true,
+        BeginCheck::Busy => return false,
+    };
     let deadline = Instant::now() + CHECK_TIMEOUT;
-    let id = GUARD.begin(manual, publish);
     let worker = std::thread::Builder::new().spawn(move || {
         let mut replacing = false;
         let result = (|| -> anyhow::Result<()> {
@@ -280,14 +284,16 @@ pub(super) fn check(download: bool, manual: bool) -> bool {
             let reason = format!("{error}. The original AppImage has been retained.");
             GUARD.publish_error(id, reason, replacing, publish);
         }
-        GUARD.end(id);
-        BUSY.store(false, Ordering::SeqCst);
+        if let Some(download) = GUARD.end(id, || BUSY.store(false, Ordering::SeqCst)) {
+            check(download, true);
+        }
     });
     if let Err(error) = worker {
         let reason = format!("The update check could not start: {error}");
         GUARD.publish_error(id, reason, false, publish);
-        GUARD.end(id);
-        BUSY.store(false, Ordering::SeqCst);
+        if let Some(download) = GUARD.end(id, || BUSY.store(false, Ordering::SeqCst)) {
+            check(download, true);
+        }
         return false;
     }
     true

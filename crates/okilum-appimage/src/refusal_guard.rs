@@ -3,7 +3,8 @@
 //!
 //! Every transition runs under one mutex so an automatic check that is already
 //! past its last poll of the hold cannot slip through and overwrite the refusal
-//! status or notice.
+//! status or notice, and a manual click arriving while a suppressed check is
+//! still winding down is never lost.
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
@@ -12,6 +13,18 @@ use std::sync::{
 /// Identifies one in-flight update check within [`RefusalGuard`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CheckId(u64);
+
+/// Outcome of requesting a check under [`RefusalGuard`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BeginCheck {
+    /// This caller claimed the busy gate and must run the check.
+    Started(CheckId),
+    /// A suppressed automatic check is winding down; this manual wish was
+    /// queued and will start once the worker calls [`RefusalGuard::end`].
+    Queued,
+    /// Another non-suppressed operation already owns the busy gate.
+    Busy,
+}
 
 /// Outcome of checking whether a discovered release matches the waiting stage.
 pub enum StageClaim<S> {
@@ -69,13 +82,17 @@ struct ActiveCheck {
 struct Inner<S> {
     next_id: u64,
     active: Option<ActiveCheck>,
+    /// A manual check requested while a suppressed automatic check was still
+    /// finishing (`Some(download)`, where `true` wins over `false`).
+    queued_manual: Option<bool>,
     /// The waiting staged update and whether it was requested by the user
     /// (manual check, explicit download, or clicked Restart).
     pending: Option<(S, bool)>,
 }
 
-/// Serializes check publication, download cancellation and late launch refusals
-/// under one lock. Discarded stages are always dropped outside the lock.
+/// Serializes check publication, download cancellation, queued manual retries
+/// and late launch refusals under one lock. Discarded stages are always dropped
+/// outside the lock.
 pub struct RefusalGuard<S> {
     inner: Mutex<Inner<S>>,
 }
@@ -92,14 +109,39 @@ impl<S> RefusalGuard<S> {
             inner: Mutex::new(Inner {
                 next_id: 0,
                 active: None,
+                queued_manual: None,
                 pending: None,
             }),
         }
     }
 
-    /// Start tracking a check and emit [`CheckNotice::Checking`] under the lock.
-    pub fn begin(&self, manual: bool, publish: impl FnOnce(CheckNotice)) -> CheckId {
+    /// Start tracking a check, or queue a manual wish when a suppressed
+    /// automatic check is still releasing the busy gate.
+    pub fn begin_or_queue(
+        &self,
+        download: bool,
+        manual: bool,
+        claim_busy: impl FnOnce() -> bool,
+        publish: impl FnOnce(CheckNotice),
+    ) -> BeginCheck {
         let mut inner = self.inner.lock().unwrap();
+        if manual {
+            if let Some((_, pending_manual)) = inner.pending.as_mut() {
+                *pending_manual = true;
+            }
+            if let Some(active) = inner.active.as_mut() {
+                if active.suppressed {
+                    inner.queued_manual = Some(inner.queued_manual.unwrap_or(false) || download);
+                    publish(CheckNotice::Checking);
+                    return BeginCheck::Queued;
+                }
+                active.manual = true;
+                return BeginCheck::Busy;
+            }
+        }
+        if !claim_busy() {
+            return BeginCheck::Busy;
+        }
         inner.next_id = inner.next_id.wrapping_add(1);
         let id = inner.next_id;
         inner.active = Some(ActiveCheck {
@@ -109,27 +151,34 @@ impl<S> RefusalGuard<S> {
             download: None,
         });
         publish(CheckNotice::Checking);
-        CheckId(id)
+        BeginCheck::Started(CheckId(id))
     }
 
     /// The user explicitly asked to check, download, or restart: keep any
-    /// in-flight check or waiting stage from being suppressed by a late refusal.
+    /// non-suppressed in-flight check or waiting stage from being suppressed.
     pub fn promote_to_manual(&self) {
         let mut inner = self.inner.lock().unwrap();
         if let Some(active) = inner.active.as_mut() {
-            active.manual = true;
+            if !active.suppressed {
+                active.manual = true;
+            }
         }
         if let Some((_, manual)) = inner.pending.as_mut() {
             *manual = true;
         }
     }
 
-    /// Finish tracking a check.
-    pub fn end(&self, id: CheckId) {
+    /// Finish tracking a check and release the busy gate under the lock so no
+    /// manual click can land between clearing `active` and freeing `busy`.
+    /// Returns `Some(download)` when a manual check was queued while suppressed.
+    pub fn end(&self, id: CheckId, release_busy: impl FnOnce()) -> Option<bool> {
         let mut inner = self.inner.lock().unwrap();
         if inner.active.as_ref().is_some_and(|c| c.id == id.0) {
             inner.active = None;
         }
+        let queued = inner.queued_manual.take();
+        release_busy();
+        queued
     }
 
     pub fn suppressed(&self, id: CheckId) -> bool {
@@ -150,6 +199,8 @@ impl<S> RefusalGuard<S> {
             return StageClaim::Suppressed;
         }
         let manual = inner.active.as_ref().is_some_and(|c| c.manual);
+        // A retained stage owns the install lock. Rechecking an unchanged signed
+        // identity must neither acquire it again nor download the archive again (#2706).
         if inner
             .pending
             .as_ref()
@@ -163,6 +214,8 @@ impl<S> RefusalGuard<S> {
             publish(CheckNotice::Ready { replacing: false });
             return StageClaim::Unchanged;
         }
+        // Keep the authenticated old identity as evidence of the conflict. Neither
+        // a retry nor a timer can silently choose different bytes for that same build.
         if inner
             .pending
             .as_ref()
@@ -294,12 +347,12 @@ impl<S> RefusalGuard<S> {
     /// Record a helper refusal under the lock:
     /// - Suppresses and cancels any in-flight automatic check.
     /// - Drops any waiting stage from an automatic check (releasing its lock).
-    /// - Preserves any in-flight or waiting user-requested check/stage.
+    /// - Preserves any in-flight, queued, or waiting user-requested check/stage.
     /// - Calls `publish(user_wins)` while holding the lock.
     pub fn refuse(&self, publish: impl FnOnce(bool)) {
         let dropped = {
             let mut inner = self.inner.lock().unwrap();
-            let mut user_wins = false;
+            let mut user_wins = inner.queued_manual.is_some();
             if let Some(active) = inner.active.as_mut() {
                 if active.manual {
                     user_wins = true;
@@ -402,17 +455,73 @@ mod tests {
 
     struct Harness {
         guard: RefusalGuard<Stage>,
+        busy: AtomicBool,
         status: Mutex<Status>,
         notices: Mutex<Vec<&'static str>>,
+        manual_runs: Mutex<Vec<bool>>,
     }
 
     impl Harness {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 guard: RefusalGuard::new(),
+                busy: AtomicBool::new(false),
                 status: Mutex::new(Status::Idle),
                 notices: Mutex::new(Vec::new()),
+                manual_runs: Mutex::new(Vec::new()),
             })
+        }
+
+        fn begin(&self, manual: bool) -> CheckId {
+            match self.begin_or_queue(true, manual) {
+                BeginCheck::Started(id) => id,
+                other => panic!("expected Started, got {other:?}"),
+            }
+        }
+
+        fn begin_or_queue(&self, download: bool, manual: bool) -> BeginCheck {
+            self.guard.begin_or_queue(
+                download,
+                manual,
+                || {
+                    self.busy
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                },
+                |n| self.publish(n),
+            )
+        }
+
+        fn end(&self, id: CheckId) -> Option<bool> {
+            self.guard
+                .end(id, || self.busy.store(false, Ordering::SeqCst))
+        }
+
+        /// Mirrors `appimage::check`'s follow-up launch after `GUARD.end`.
+        fn end_and_follow_up(&self, id: CheckId) {
+            if let Some(download) = self.end(id) {
+                self.run_manual(download);
+            }
+        }
+
+        fn run_manual(&self, download: bool) {
+            let BeginCheck::Started(id) = self.begin_or_queue(download, true) else {
+                return;
+            };
+            self.manual_runs.lock().unwrap().push(download);
+            if download {
+                let (stage, _) = Stage::new();
+                let token = Arc::new(AtomicBool::new(false));
+                assert!(self
+                    .guard
+                    .begin_download(id, token, false, |n| self.publish(n)));
+                self.guard
+                    .finish_download::<&str>(id, Ok(stage), false, false, |n| self.publish(n));
+            } else {
+                self.guard
+                    .publish_available(id, "0.1.999".into(), false, |n| self.publish(n));
+            }
+            assert_eq!(self.end(id), None);
         }
 
         fn publish(&self, notice: CheckNotice) {
@@ -425,6 +534,10 @@ mod tests {
 
         fn notices(&self) -> Vec<&'static str> {
             self.notices.lock().unwrap().clone()
+        }
+
+        fn manual_runs(&self) -> Vec<bool> {
+            self.manual_runs.lock().unwrap().clone()
         }
 
         fn refuse(&self, message: &'static str) {
@@ -446,7 +559,7 @@ mod tests {
         let downloaded = Arc::new(AtomicBool::new(false));
         let dl = downloaded.clone();
         let worker = std::thread::spawn(move || {
-            let id = h_w.guard.begin(false, |n| h_w.publish(n));
+            let id = h_w.begin(false);
             b1.wait();
             b2.wait();
             if !h_w.guard.suppressed(id) {
@@ -458,7 +571,7 @@ mod tests {
                     dl.store(true, Ordering::SeqCst);
                 }
             }
-            h_w.guard.end(id);
+            assert_eq!(h_w.end(id), None);
         });
         in_discovery.wait();
         h.refuse("disk-full");
@@ -478,7 +591,7 @@ mod tests {
         let (h_w, b1, b2) = (h.clone(), in_download.clone(), after_refusal.clone());
         let (stage, dropped) = Stage::new();
         let worker = std::thread::spawn(move || {
-            let id = h_w.guard.begin(false, |n| h_w.publish(n));
+            let id = h_w.begin(false);
             let token = Arc::new(AtomicBool::new(false));
             assert!(h_w
                 .guard
@@ -490,7 +603,7 @@ mod tests {
             h_w.guard.progress(id, &token, 50, |n| h_w.publish(n));
             h_w.guard
                 .finish_download::<&str>(id, Ok(stage), cancelled, false, |n| h_w.publish(n));
-            h_w.guard.end(id);
+            assert_eq!(h_w.end(id), None);
             cancelled
         });
         in_download.wait();
@@ -514,7 +627,7 @@ mod tests {
         let (h_w, b1, b2) = (h.clone(), before_publish.clone(), after_refusal.clone());
         let (stage, dropped) = Stage::new();
         let worker = std::thread::spawn(move || {
-            let id = h_w.guard.begin(false, |n| h_w.publish(n));
+            let id = h_w.begin(false);
             let token = Arc::new(AtomicBool::new(false));
             assert!(h_w
                 .guard
@@ -526,7 +639,7 @@ mod tests {
             b2.wait();
             h_w.guard
                 .finish_download::<&str>(id, Ok(stage), cancelled, false, |n| h_w.publish(n));
-            h_w.guard.end(id);
+            assert_eq!(h_w.end(id), None);
         });
         before_publish.wait();
         h.refuse("disk-full");
@@ -545,12 +658,12 @@ mod tests {
     fn refusal_after_automatic_ready_replaces_notice_and_drops_stage() {
         let h = Harness::new();
         let (stage, dropped) = Stage::new();
-        let id = h.guard.begin(false, |n| h.publish(n));
+        let id = h.begin(false);
         let token = Arc::new(AtomicBool::new(false));
         assert!(h.guard.begin_download(id, token, false, |n| h.publish(n)));
         h.guard
             .finish_download::<&str>(id, Ok(stage), false, false, |n| h.publish(n));
-        h.guard.end(id);
+        assert_eq!(h.end(id), None);
         assert!(h.guard.is_ready());
         assert_eq!(
             h.status(),
@@ -573,7 +686,7 @@ mod tests {
         let (h_w, w1, w2) = (h.clone(), b1.clone(), b2.clone());
         let (stage, dropped) = Stage::new();
         let worker = std::thread::spawn(move || {
-            let id = h_w.guard.begin(true, |n| h_w.publish(n));
+            let id = h_w.begin(true);
             w1.wait();
             w2.wait();
             assert!(!h_w.guard.suppressed(id));
@@ -583,7 +696,7 @@ mod tests {
                 .begin_download(id, token, false, |n| h_w.publish(n)));
             h_w.guard
                 .finish_download::<&str>(id, Ok(stage), false, false, |n| h_w.publish(n));
-            h_w.guard.end(id);
+            assert_eq!(h_w.end(id), None);
         });
         b1.wait();
         h.refuse("disk-full");
@@ -604,7 +717,7 @@ mod tests {
         let (h_w, w1, w2) = (h.clone(), b1.clone(), b2.clone());
         let (stage, dropped) = Stage::new();
         let worker = std::thread::spawn(move || {
-            let id = h_w.guard.begin(true, |n| h_w.publish(n));
+            let id = h_w.begin(true);
             let token = Arc::new(AtomicBool::new(false));
             assert!(h_w
                 .guard
@@ -614,7 +727,7 @@ mod tests {
             assert!(!token.load(Ordering::Acquire), "manual download cancelled");
             h_w.guard
                 .finish_download::<&str>(id, Ok(stage), false, false, |n| h_w.publish(n));
-            h_w.guard.end(id);
+            assert_eq!(h_w.end(id), None);
         });
         b1.wait();
         h.refuse("write-failed");
@@ -634,7 +747,7 @@ mod tests {
         let (h_w, w1, w2) = (h.clone(), b1.clone(), b2.clone());
         let (stage, dropped) = Stage::new();
         let worker = std::thread::spawn(move || {
-            let id = h_w.guard.begin(true, |n| h_w.publish(n));
+            let id = h_w.begin(true);
             let token = Arc::new(AtomicBool::new(false));
             assert!(h_w
                 .guard
@@ -644,7 +757,7 @@ mod tests {
             w2.wait();
             h_w.guard
                 .finish_download::<&str>(id, Ok(stage), cancelled, false, |n| h_w.publish(n));
-            h_w.guard.end(id);
+            assert_eq!(h_w.end(id), None);
         });
         b1.wait();
         h.refuse("unsafe-files");
@@ -672,12 +785,12 @@ mod tests {
     fn clicked_restart_promotes_automatic_stage_so_late_refusal_does_not_drop_it() {
         let h = Harness::new();
         let (stage, dropped) = Stage::new();
-        let id = h.guard.begin(false, |n| h.publish(n));
+        let id = h.begin(false);
         let token = Arc::new(AtomicBool::new(false));
         assert!(h.guard.begin_download(id, token, false, |n| h.publish(n)));
         h.guard
             .finish_download::<&str>(id, Ok(stage), false, false, |n| h.publish(n));
-        h.guard.end(id);
+        assert_eq!(h.end(id), None);
         // User clicks Restart before the late refusal arrives.
         h.guard.promote_to_manual();
         h.refuse("disk-full");
@@ -694,7 +807,7 @@ mod tests {
     fn user_cancel_without_refusal_still_reports_cancelled_and_drops_stage() {
         let h = Harness::new();
         let (stage, dropped) = Stage::new();
-        let id = h.guard.begin(false, |n| h.publish(n));
+        let id = h.begin(false);
         let token = Arc::new(AtomicBool::new(false));
         assert!(h
             .guard
@@ -702,12 +815,131 @@ mod tests {
         token.store(true, Ordering::Release);
         h.guard
             .finish_download::<&str>(id, Ok(stage), true, false, |n| h.publish(n));
-        h.guard.end(id);
+        assert_eq!(h.end(id), None);
         assert!(dropped.load(Ordering::SeqCst));
         assert!(!h.guard.is_ready());
         assert_eq!(
             h.status(),
             Status::Notice(CheckNotice::Cancelled { replacing: false })
+        );
+    }
+
+    #[test]
+    fn manual_check_after_refusal_during_discovery_runs_once_and_shows_result() {
+        let h = Harness::new();
+        let in_discovery = Arc::new(Barrier::new(2));
+        let after_click = Arc::new(Barrier::new(2));
+        let (h_w, b1, b2) = (h.clone(), in_discovery.clone(), after_click.clone());
+        let worker = std::thread::spawn(move || {
+            let id = h_w.begin(false);
+            b1.wait();
+            b2.wait();
+            assert!(h_w.guard.suppressed(id));
+            h_w.end_and_follow_up(id);
+        });
+        in_discovery.wait();
+        h.refuse("disk-full");
+        assert_eq!(h.begin_or_queue(false, true), BeginCheck::Queued);
+        assert_eq!(h.status(), Status::Notice(CheckNotice::Checking));
+        after_click.wait();
+        worker.join().unwrap();
+        assert_eq!(h.manual_runs(), [false]);
+        assert_eq!(
+            h.status(),
+            Status::Notice(CheckNotice::Available {
+                version: "0.1.999".into(),
+                replacing: false,
+            })
+        );
+    }
+
+    #[test]
+    fn manual_check_after_refusal_during_cancelled_download_runs_once_and_shows_result() {
+        let h = Harness::new();
+        let in_download = Arc::new(Barrier::new(2));
+        let after_click = Arc::new(Barrier::new(2));
+        let (h_w, b1, b2) = (h.clone(), in_download.clone(), after_click.clone());
+        let (stage, dropped) = Stage::new();
+        let worker = std::thread::spawn(move || {
+            let id = h_w.begin(false);
+            let token = Arc::new(AtomicBool::new(false));
+            assert!(h_w
+                .guard
+                .begin_download(id, token.clone(), false, |n| h_w.publish(n)));
+            b1.wait();
+            b2.wait();
+            let cancelled = token.load(Ordering::Acquire);
+            assert!(cancelled);
+            h_w.guard
+                .finish_download::<&str>(id, Ok(stage), cancelled, false, |n| h_w.publish(n));
+            h_w.end_and_follow_up(id);
+        });
+        in_download.wait();
+        h.refuse("disk-full");
+        assert_eq!(h.begin_or_queue(true, true), BeginCheck::Queued);
+        assert_eq!(h.status(), Status::Notice(CheckNotice::Checking));
+        after_click.wait();
+        worker.join().unwrap();
+        assert!(dropped.load(Ordering::SeqCst), "suppressed stage dropped");
+        assert_eq!(h.manual_runs(), [true]);
+        assert!(h.guard.is_ready());
+        assert_eq!(
+            h.status(),
+            Status::Notice(CheckNotice::Ready { replacing: false })
+        );
+    }
+
+    #[test]
+    fn manual_check_after_refusal_just_before_end_runs_once_and_shows_result() {
+        let h = Harness::new();
+        let before_end = Arc::new(Barrier::new(2));
+        let after_click = Arc::new(Barrier::new(2));
+        let (h_w, b1, b2) = (h.clone(), before_end.clone(), after_click.clone());
+        let worker = std::thread::spawn(move || {
+            let id = h_w.begin(false);
+            b1.wait();
+            b2.wait();
+            h_w.end_and_follow_up(id);
+        });
+        before_end.wait();
+        h.refuse("disk-full");
+        assert_eq!(h.begin_or_queue(true, true), BeginCheck::Queued);
+        after_click.wait();
+        worker.join().unwrap();
+        assert_eq!(h.manual_runs(), [true]);
+        assert!(h.guard.is_ready());
+        assert_eq!(
+            h.status(),
+            Status::Notice(CheckNotice::Ready { replacing: false })
+        );
+    }
+
+    #[test]
+    fn second_manual_click_during_suppressed_check_merges_stronger_wish_without_second_check() {
+        let h = Harness::new();
+        let in_discovery = Arc::new(Barrier::new(2));
+        let after_clicks = Arc::new(Barrier::new(2));
+        let (h_w, b1, b2) = (h.clone(), in_discovery.clone(), after_clicks.clone());
+        let worker = std::thread::spawn(move || {
+            let id = h_w.begin(false);
+            b1.wait();
+            b2.wait();
+            h_w.end_and_follow_up(id);
+        });
+        in_discovery.wait();
+        h.refuse("disk-full");
+        // First click: Check (download = false); second click: Download/Restart (download = true).
+        assert_eq!(h.begin_or_queue(false, true), BeginCheck::Queued);
+        assert_eq!(h.begin_or_queue(true, true), BeginCheck::Queued);
+        // A third click (download = false) must not downgrade the stronger download wish.
+        assert_eq!(h.begin_or_queue(false, true), BeginCheck::Queued);
+        after_clicks.wait();
+        worker.join().unwrap();
+        assert_eq!(h.manual_runs(), [true], "exactly one manual check");
+        assert!(h.guard.is_ready());
+        assert_eq!(
+            h.status(),
+            Status::Notice(CheckNotice::Ready { replacing: false })
         );
     }
 }
