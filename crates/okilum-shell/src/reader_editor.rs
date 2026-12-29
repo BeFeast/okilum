@@ -1599,12 +1599,16 @@ impl Reader {
                     // Decided and tracked at the paste, run after the downloads.
                     let upload_after = match event {
                         ClipboardPasteEvent::Applied { bytes, .. } if downloads => {
-                            let caret = input.read(cx).cursor();
+                            let span =
+                                input.read(cx).last_exact_paste_range().unwrap_or_else(|| {
+                                    let caret = input.read(cx).cursor();
+                                    caret.saturating_sub(*bytes)..caret
+                                });
                             let target = this.paste_target(input.clone(), cx);
                             paste_upload::track(
                                 target,
                                 input,
-                                caret.saturating_sub(*bytes)..caret,
+                                span,
                                 &pending.saved_files,
                                 window,
                                 cx,
@@ -1616,11 +1620,15 @@ impl Reader {
                 }
                 match event {
                     ClipboardPasteEvent::Applied { bytes, .. } => {
-                        // #1073: the pasted text ends at the caret; its links
-                        // to the files this paste saved may be uploaded.
+                        // #1073: track the exact pasted span (which may be
+                        // before the current caret if the user typed or moved
+                        // while an async clipboard read was in flight, #4532).
                         if !pending.saved_files.is_empty() && !downloads {
-                            let caret = input.read(cx).cursor();
-                            let span = caret.saturating_sub(*bytes)..caret;
+                            let span =
+                                input.read(cx).last_exact_paste_range().unwrap_or_else(|| {
+                                    let caret = input.read(cx).cursor();
+                                    caret.saturating_sub(*bytes)..caret
+                                });
                             let target = this.paste_target(input.clone(), cx);
                             paste_upload::start(
                                 target,

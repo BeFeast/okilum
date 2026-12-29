@@ -458,7 +458,27 @@ pub fn provider_for_note(
         note_rel,
         notice,
         outbox,
+        #[cfg(debug_assertions)]
+        deferred: Mutex::new(None),
     }))
+}
+
+#[cfg(debug_assertions)]
+type DeferredPaste = (
+    u64,
+    Result<Option<String>, ClipboardReadError>,
+    Option<Notice>,
+    Option<FollowUp>,
+    Vec<PathBuf>,
+    Option<String>,
+);
+
+#[cfg(debug_assertions)]
+fn verify_async_paste_ms() -> Option<u64> {
+    std::env::var("OKILUM_VERIFY_ASYNC_PASTE_MS")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .filter(|ms| (1..=5000).contains(ms))
 }
 
 struct NotePaste {
@@ -468,6 +488,8 @@ struct NotePaste {
     note_rel: Option<String>,
     notice: PasteNotice,
     outbox: PasteOutbox,
+    #[cfg(debug_assertions)]
+    deferred: Mutex<Option<DeferredPaste>>,
 }
 
 impl ExactClipboardProvider for NotePaste {
@@ -476,6 +498,36 @@ impl ExactClipboardProvider for NotePaste {
         request: ClipboardReadRequest,
         cx: &App,
     ) -> Task<Result<Option<String>, ClipboardReadError>> {
+        #[cfg(debug_assertions)]
+        if let Some((delay_ms, result, notice, follow_up, saved_files, fail_notice)) =
+            self.deferred.lock().ok().and_then(|mut slot| slot.take())
+        {
+            let outbox = self.outbox.clone();
+            let notice_slot = self.notice.clone();
+            return cx.background_executor().spawn(async move {
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(delay_ms);
+                while std::time::Instant::now() < deadline {
+                    if request.is_cancelled() {
+                        return Err(ClipboardReadError::Cancelled);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                if request.is_cancelled() {
+                    return Err(ClipboardReadError::Cancelled);
+                }
+                if let (Ok(mut slot), Some(text)) = (notice_slot.lock(), fail_notice) {
+                    *slot = Some(text);
+                }
+                if let Ok(mut slot) = outbox.lock() {
+                    slot.request = Some(request);
+                    slot.notice = notice;
+                    slot.follow_up = follow_up;
+                    slot.saved_files = saved_files;
+                }
+                result
+            });
+        }
         match &self.text {
             Some(text) => text.read_text(request, cx),
             None => Task::ready(Err(ClipboardReadError::Unsupported)),
@@ -560,6 +612,33 @@ impl ExactClipboardProvider for NotePaste {
                     .notice
                     .as_ref()
                     .is_some_and(|notice| notice.error && insert.is_none());
+                #[cfg(debug_assertions)]
+                if let Some(delay_ms) = verify_async_paste_ms() {
+                    let result = if failed {
+                        Err(ClipboardReadError::Io)
+                    } else {
+                        Ok(insert)
+                    };
+                    let fail_notice = failed
+                        .then(|| routed.notice.as_ref().map(|n| n.text.clone()))
+                        .flatten();
+                    let (notice, follow_up, saved_files) = if failed {
+                        (None, None, Vec::new())
+                    } else {
+                        (routed.notice, routed.follow_up, routed.saved_files)
+                    };
+                    if let Ok(mut slot) = self.deferred.lock() {
+                        *slot = Some((
+                            delay_ms,
+                            result,
+                            notice,
+                            follow_up,
+                            saved_files,
+                            fail_notice,
+                        ));
+                    }
+                    return None;
+                }
                 if failed {
                     if let (Ok(mut slot), Some(notice)) = (self.notice.lock(), &routed.notice) {
                         *slot = Some(notice.text.clone());

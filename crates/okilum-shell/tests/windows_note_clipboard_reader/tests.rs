@@ -330,3 +330,350 @@ fn empty_caret_large_html_commits_deferred_paste(cx: &mut gpui::TestAppContext) 
 fn empty_caret_data_image_commits_deferred_paste(cx: &mut gpui::TestAppContext) {
     deferred_offer_reaches_editor(cx, true);
 }
+
+#[gpui::test]
+fn async_paste_while_typing_at_caret_lands_before_typed_text_and_keeps_caret(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui_component::input::clipboard::{
+        ClipboardPasteEvent, ClipboardReadRequest, ExactClipboardProvider,
+    };
+    use gpui_component::input::{EditorState, Paste, Redo, Undo};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+
+    type ClipboardResult = Result<Option<String>, Error>;
+    struct HeldClipboard {
+        receiver: Mutex<Option<futures::channel::oneshot::Receiver<ClipboardResult>>>,
+        calls: AtomicUsize,
+    }
+    impl ExactClipboardProvider for HeldClipboard {
+        fn read_text(
+            &self,
+            _: ClipboardReadRequest,
+            cx: &gpui::App,
+        ) -> gpui::Task<Result<Option<String>, Error>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let rx = self
+                .receiver
+                .lock()
+                .unwrap()
+                .take()
+                .expect("held clipboard called once");
+            cx.background_executor()
+                .spawn(async move { rx.await.unwrap() })
+        }
+    }
+
+    cx.update(|cx| {
+        harness::init(cx);
+        note_paste::install_menu(cx);
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("vault");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("note.md"), "alpha beta\n").unwrap();
+    let (reader, visual) = ClipboardReader::open(
+        root.clone(),
+        root.join("note.md"),
+        temp.path().join("index"),
+        temp.path().join("state"),
+        cx,
+    );
+    visual.run_until_parked();
+    visual.update(|w, cx| reader.toggle_source(w, cx));
+    visual.run_until_parked();
+    let input: gpui::Entity<EditorState> = visual.update(|_, cx| reader.source_input(cx).unwrap());
+    let (tx, rx) = futures::channel::oneshot::channel();
+    let provider = Arc::new(HeldClipboard {
+        receiver: Mutex::new(Some(rx)),
+        calls: AtomicUsize::new(0),
+    });
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let captured = events.clone();
+    let _sub = visual.update(|_, cx| {
+        cx.subscribe(&input, move |_, event: &ClipboardPasteEvent, _| {
+            captured.borrow_mut().push(event.clone());
+        })
+    });
+    input.update(visual, |state, cx| {
+        state.set_exact_clipboard_provider(Some(provider.clone()), cx);
+        state.set_selected_range(6..6, cx);
+    });
+    visual.run_until_parked();
+
+    // Press Paste: clipboard read is held open on the oneshot channel.
+    visual.dispatch_action(Paste);
+    visual.run_until_parked();
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+
+    // Type immediately at the caret while the clipboard read is still in flight.
+    visual.simulate_input("TYPED ");
+    visual.run_until_parked();
+    assert_eq!(
+        input.read_with(visual, |s, _| s.value().to_string()),
+        "alpha TYPED beta\n"
+    );
+
+    // Release the clipboard answer.
+    tx.send(Ok(Some("PASTED ".into()))).unwrap();
+    visual.run_until_parked();
+
+    // Rule 1: pasted text lands first, typed text stays after it, caret stays after typed text.
+    assert_eq!(
+        input.read_with(visual, |s, _| s.value().to_string()),
+        "alpha PASTED TYPED beta\n",
+        "events: {:?}",
+        events.borrow()
+    );
+    assert_eq!(
+        input.read_with(visual, |s, _| s.selected_range()),
+        19..19,
+        "caret must stay after the typed text"
+    );
+
+    // Rule 4: one Undo takes back the paste alone; Redo brings it back.
+    visual.dispatch_action(Undo);
+    visual.run_until_parked();
+    assert_eq!(
+        input.read_with(visual, |s, _| s.value().to_string()),
+        "alpha TYPED beta\n",
+        "one Undo must remove only the paste, keeping typed text"
+    );
+    visual.dispatch_action(Redo);
+    visual.run_until_parked();
+    assert_eq!(
+        input.read_with(visual, |s, _| s.value().to_string()),
+        "alpha PASTED TYPED beta\n",
+        "one Redo must restore only the paste without doubling typed text"
+    );
+}
+
+#[gpui::test]
+fn async_paste_rules_1_to_5_move_caret_cancel_ime_busy_and_modes(cx: &mut gpui::TestAppContext) {
+    use gpui::EntityInputHandler as _;
+    use gpui_component::input::clipboard::{
+        ClipboardPasteEvent, ClipboardReadRequest, ExactClipboardProvider, PasteMode,
+    };
+    use gpui_component::input::{EditorState, Paste};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+
+    type ClipboardResult = Result<Option<String>, Error>;
+    struct HeldClipboard {
+        receiver: Mutex<Option<futures::channel::oneshot::Receiver<ClipboardResult>>>,
+        calls: AtomicUsize,
+    }
+    impl HeldClipboard {
+        fn new() -> (
+            Arc<Self>,
+            futures::channel::oneshot::Sender<Result<Option<String>, Error>>,
+        ) {
+            let (tx, rx) = futures::channel::oneshot::channel();
+            (
+                Arc::new(Self {
+                    receiver: Mutex::new(Some(rx)),
+                    calls: AtomicUsize::new(0),
+                }),
+                tx,
+            )
+        }
+    }
+    impl ExactClipboardProvider for HeldClipboard {
+        fn read_text(
+            &self,
+            _: ClipboardReadRequest,
+            cx: &gpui::App,
+        ) -> gpui::Task<Result<Option<String>, Error>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let rx = self
+                .receiver
+                .lock()
+                .unwrap()
+                .take()
+                .expect("held clipboard called once");
+            cx.background_executor()
+                .spawn(async move { rx.await.unwrap() })
+        }
+    }
+
+    cx.update(|cx| {
+        harness::init(cx);
+        note_paste::install_menu(cx);
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("vault");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("note.md"), "alpha beta\n").unwrap();
+    std::fs::write(root.join("other.md"), "other note\n").unwrap();
+    let (reader, visual) = ClipboardReader::open(
+        root.clone(),
+        root.join("note.md"),
+        temp.path().join("index"),
+        temp.path().join("state"),
+        cx,
+    );
+    visual.run_until_parked();
+    visual.update(|w, cx| reader.toggle_source(w, cx));
+    visual.run_until_parked();
+    let input: gpui::Entity<EditorState> = visual.update(|_, cx| reader.source_input(cx).unwrap());
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let captured = events.clone();
+    let _sub = visual.update(|_, cx| {
+        cx.subscribe(&input, move |_, event: &ClipboardPasteEvent, _| {
+            captured.borrow_mut().push(event.clone());
+        })
+    });
+
+    // Rule 1b: Move caret to end right after Paste (the #4532 Ctrl+End repro).
+    let (provider, tx) = HeldClipboard::new();
+    input.update(visual, |state, cx| {
+        state.set_exact_clipboard_provider(Some(provider.clone()), cx);
+        state.set_selected_range(6..6, cx);
+    });
+    visual.dispatch_action(Paste);
+    visual.run_until_parked();
+    let end = input.read_with(visual, |s, _| s.value().len());
+    input.update(visual, |state, cx| state.set_selected_range(end..end, cx));
+    tx.send(Ok(Some("URL ".into()))).unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        input.read_with(visual, |s, _| s.value().to_string()),
+        "alpha URL beta\n"
+    );
+    let expected_end = "alpha URL beta\n".len();
+    assert_eq!(
+        input.read_with(visual, |s, _| s.selected_range()),
+        expected_end..expected_end
+    );
+
+    // Rule 1c: Type before a non-empty selection while Paste is in flight;
+    // the untouched selection is still replaced and the caret stays where typed.
+    let (provider, tx) = HeldClipboard::new();
+    input.update(visual, |state, cx| {
+        state.set_exact_clipboard_provider(Some(provider.clone()), cx);
+        state.set_selected_range(10..14, cx); // "beta"
+    });
+    visual.dispatch_action(Paste);
+    visual.run_until_parked();
+    input.update(visual, |state, cx| state.set_selected_range(0..0, cx));
+    visual.simulate_input("HEAD ");
+    visual.run_until_parked();
+    tx.send(Ok(Some("GAMMA".into()))).unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        input.read_with(visual, |s, _| s.value().to_string()),
+        "HEAD alpha URL GAMMA\n"
+    );
+    assert_eq!(input.read_with(visual, |s, _| s.selected_range()), 5..5);
+
+    // Rule 2a: Editing inside the selection to be replaced cancels the paste.
+    events.borrow_mut().clear();
+    let (provider, tx) = HeldClipboard::new();
+    input.update(visual, |state, cx| {
+        state.set_exact_clipboard_provider(Some(provider.clone()), cx);
+        state.set_selected_range(15..20, cx); // "GAMMA"
+    });
+    visual.dispatch_action(Paste);
+    visual.run_until_parked();
+    visual.simulate_input("DELTA");
+    visual.run_until_parked();
+    tx.send(Ok(Some("SHOULD_NOT_LAND".into()))).unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        input.read_with(visual, |s, _| s.value().to_string()),
+        "HEAD alpha URL DELTA\n"
+    );
+    assert!(events
+        .borrow()
+        .contains(&ClipboardPasteEvent::Failed(Error::Cancelled)));
+
+    // Rule 2b: Read-only editor cancels the paste.
+    events.borrow_mut().clear();
+    let (provider, tx) = HeldClipboard::new();
+    input.update(visual, |state, cx| {
+        state.set_exact_clipboard_provider(Some(provider.clone()), cx);
+        state.set_selected_range(0..0, cx);
+    });
+    visual.dispatch_action(Paste);
+    visual.run_until_parked();
+    input.update(visual, |state, cx| state.set_readonly(true, cx));
+    tx.send(Ok(Some("READONLY".into()))).unwrap();
+    visual.run_until_parked();
+    assert_eq!(
+        input.read_with(visual, |s, _| s.value().to_string()),
+        "HEAD alpha URL DELTA\n"
+    );
+    assert!(events
+        .borrow()
+        .contains(&ClipboardPasteEvent::Failed(Error::Cancelled)));
+    input.update(visual, |state, cx| state.set_readonly(false, cx));
+
+    // Rule 3: Running IME composition is neither broken nor committed unfinished.
+    events.borrow_mut().clear();
+    let (provider, tx) = HeldClipboard::new();
+    input.update(visual, |state, cx| {
+        state.set_exact_clipboard_provider(Some(provider.clone()), cx);
+        state.set_selected_range(5..5, cx);
+    });
+    visual.dispatch_action(Paste);
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        input.update(cx, |state, cx| {
+            state.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+        });
+    });
+    assert!(input.read_with(visual, |s, _| s.is_composing()));
+    tx.send(Ok(Some("DURING_IME".into()))).unwrap();
+    visual.run_until_parked();
+    assert!(
+        input.read_with(visual, |s, _| s.is_composing()),
+        "running IME composition must stay active"
+    );
+    assert_eq!(
+        input.read_with(visual, |s, _| s.value().to_string()),
+        "HEAD nialpha URL DELTA\n"
+    );
+    assert!(events
+        .borrow()
+        .contains(&ClipboardPasteEvent::Failed(Error::Cancelled)));
+    // Finish IME composition cleanly.
+    visual.update(|window, cx| {
+        input.update(cx, |state, cx| {
+            state.replace_text_in_range(None, "你", window, cx);
+        });
+    });
+    assert!(!input.read_with(visual, |s, _| s.is_composing()));
+
+    // Rule 4 (second paste while busy) + Rule 5 (PasteMode::Plain & TitledLink).
+    events.borrow_mut().clear();
+    let (provider, tx) = HeldClipboard::new();
+    input.update(visual, |state, cx| {
+        state.set_exact_clipboard_provider(Some(provider.clone()), cx);
+        state.set_selected_range(0..0, cx);
+    });
+    visual.update(|window, cx| {
+        input.update(cx, |state, cx| {
+            state.paste_with_mode(PasteMode::TitledLink, window, cx);
+            state.paste_with_mode(PasteMode::Plain, window, cx);
+        });
+    });
+    visual.run_until_parked();
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    assert!(events
+        .borrow()
+        .contains(&ClipboardPasteEvent::Failed(Error::Busy)));
+    tx.send(Ok(Some("FIRST ".into()))).unwrap();
+    visual.run_until_parked();
+    assert!(input
+        .read_with(visual, |s, _| s.value().to_string())
+        .starts_with("FIRST HEAD "));
+}
