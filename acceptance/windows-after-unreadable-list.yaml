@@ -1,0 +1,63 @@
+# #4240. State: two notes open in two windows. Action: start Okilum while the
+# saved list of windows cannot be read, give the access back, quit and start
+# again. Visible: Okilum says that the list is kept, and both notes are open
+# again at the end. Without the fix only one window comes back.
+appearance: light
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+note: |
+  # Workspace entry
+
+  Lanterns hang along the quay.
+generate:
+  - path: Harbor.md
+    kind: text
+    text: |
+      # Harbor ledger
+
+      Boats return to the harbor.
+rig:
+  persistent_pointer: true
+region: [0, 0, 1366, 768]
+ready_text: Lanterns hang along
+wait_for_vault: 20
+steps:
+  - id: second-window
+    keys: [n]
+    mods: [ctrl, shift]
+    wait: 3
+    text: Lanterns hang along
+  - id: find-harbor
+    keys: [k]
+    mods: [ctrl]
+    wait: 1
+  - id: type-harbor
+    type: Harbor
+    type_delay_ms: 60
+    wait: 1
+  - id: open-harbor
+    keys: [Return]
+    wait: 1
+    text: [Lanterns hang along, Boats return]
+  # Quit saves the list; the next quit then has nothing new to save.
+  - id: both-saved
+    restart: session
+    wait: 3
+    text: [Lanterns hang along, Boats return]
+  - id: list-cannot-be-read
+    state_chmod: {open-windows.json: '000'}
+  - id: start-without-the-list
+    restart: session
+    wait: 3
+    text: [which windows were open, The saved list is kept]
+    text_absent: Boats return
+  - id: access-comes-back
+    state_chmod: {open-windows.json: '600'}
+    wait: 2
+  - id: start-again
+    restart: session
+    wait: 3
+    text: [Lanterns hang along, Boats return]
