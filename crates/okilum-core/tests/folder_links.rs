@@ -30,9 +30,13 @@ fn make_vault() -> (tempfile::TempDir, tempfile::TempDir) {
         "docs/Why",
         "docs/What",
         "docs/Really?",
+        "docs/C",
         "docs/C#",
+        "docs/F#",
         "docs/What is Rust",
         "Rooted",
+        "a",
+        "b",
         "other/TargetFolder",
         "other/x",
         "docs/.git",
@@ -49,8 +53,12 @@ fn make_vault() -> (tempfile::TempDir, tempfile::TempDir) {
 
     for (path, body) in [
         ("root.md", "# Root\n"),
+        ("Top.md", "# Top\n\n## a/b/\n"),
         ("Rooted.md", "# Rooted Note\n"),
-        ("docs/source.md", "# Source\n"),
+        (
+            "docs/source.md",
+            "# Source\n\n## src/\n\n[t](../Top.md#a/b/)\n",
+        ),
         ("docs/Anthropic(ANT)/inside.md", "# Inside\n"),
         ("docs/Topic.md", "# Topic Note\n"),
         ("docs/Projects/Projects.md", "# Folder Note\n"),
@@ -58,6 +66,10 @@ fn make_vault() -> (tempfile::TempDir, tempfile::TempDir) {
         ("docs/Why?.md", "# Why Note\n"),
         ("docs/Plain/?.md", "# Question Note\n"),
         ("docs/What is Rust?.md", "# Rust Note\n"),
+        ("docs/my note.md", "# My Note\n\n## a/b/\n"),
+        ("docs/C#.md", "# C Sharp\n"),
+        ("a/dup.md", "# A\n\n## a/b/\n"),
+        ("b/dup.md", "# B\n\n## a/b/\n"),
         ("docs/Makefile", "all:\n"),
         ("docs/pic.png", "png"),
         ("nested/a.md", "# Nested\n"),
@@ -379,13 +391,22 @@ fn folder_links_table_live_and_indexed() {
             "folder",
             Some("docs/C#"),
         ),
+        (from, "C#", "unsupported", None, "unsupported", None),
         (
             from,
-            "C#",
+            "F#/",
             "folder",
-            Some("docs/C#"),
+            Some("docs/F#"),
             "folder",
-            Some("docs/C#"),
+            Some("docs/F#"),
+        ),
+        (
+            from,
+            "F#",
+            "folder",
+            Some("docs/F#"),
+            "folder",
+            Some("docs/F#"),
         ),
         (
             from,
@@ -394,6 +415,50 @@ fn folder_links_table_live_and_indexed() {
             Some("docs/Plain"),
             "folder",
             Some("docs/Plain"),
+        ),
+        // Round 5: headings ending in `/` are never stolen by folder resolution;
+        // `.md` without trailing slash is never a folder (`C#.md`); `//` agrees in both.
+        (
+            from,
+            "#src/",
+            "resolved",
+            Some("docs/source.md"),
+            "resolved",
+            Some("docs/source.md"),
+        ),
+        (
+            from,
+            "../Top.md#a/b/",
+            "resolved",
+            Some("Top.md"),
+            "resolved",
+            Some("Top.md"),
+        ),
+        (
+            from,
+            "/Top.md#a/b/",
+            "resolved",
+            Some("Top.md"),
+            "resolved",
+            Some("Top.md"),
+        ),
+        (
+            from,
+            "my note.md#a/b/",
+            "resolved",
+            Some("docs/my note.md"),
+            "resolved",
+            Some("docs/my note.md"),
+        ),
+        (from, "C#.md", "unsupported", None, "unsupported", None),
+        (from, "//", "unsupported", None, "unsupported", None),
+        (
+            "nested/a.md",
+            "../docs/pic.png/",
+            "unresolved",
+            None,
+            "attachment",
+            Some("docs/pic.png"),
         ),
         // Extension + slash without matching folder keeps main behavior
         (from, "gone.d/", "unresolved", None, "unresolved", None),
@@ -532,6 +597,35 @@ fn folder_links_table_live_and_indexed() {
     );
     assert!(!root.path().join("docs/NoSuchFolder").exists());
 
+    assert_eq!(
+        links::resolve("dup.md#a/b/", false, &vault, from).candidates,
+        ["a/dup.md", "b/dup.md"]
+    );
+    assert_eq!(
+        indexed.resolve("dup.md#a/b/", false, from).candidates,
+        ["a/dup.md", "b/dup.md"]
+    );
+    assert_eq!(
+        links::resolve("#src/", false, &vault, from)
+            .heading
+            .as_deref(),
+        Some("src/")
+    );
+    assert_eq!(
+        links::resolve("../Top.md#a/b/", false, &vault, from)
+            .heading
+            .as_deref(),
+        Some("a/b/")
+    );
+    assert!(
+        vault
+            .backlinks("Top.md")
+            .iter()
+            .any(|b| b.path == "docs/source.md"),
+        "backlinks must include ../Top.md#a/b/: {:?}",
+        vault.backlinks("Top.md")
+    );
+
     // Extensionless file and missing extensionless target keep a true refusal message.
     for target in ["Makefile", "NoSuchThing"] {
         let res = links::resolve(target, false, &vault, from);
@@ -588,11 +682,17 @@ fn main_resolved_targets_stay_identical_to_ef0ecc208() {
     fs::create_dir_all(root.path().join("docs/case")).unwrap();
 
     for (path, body) in [
-        ("docs/source.md", "# Source\n"),
+        ("Top.md", "# Top\n\n## a/b/\n"),
+        (
+            "docs/source.md",
+            "# Source\n\n## src/\n\n[t](../Top.md#a/b/)\n[m](my note.md#a/b/)\n[w](What is Rust?.md#a/b/)\n",
+        ),
         ("docs/Why?.md", "# Why\n"),
         ("docs/Plain/?.md", "# Q\n"),
         ("docs/percent%23.md", "# Pct\n"),
         ("docs/Space Note.md", "# Space\n"),
+        ("docs/my note.md", "# My Note\n\n## a/b/\n"),
+        ("docs/What is Rust?.md", "# Rust\n\n## a/b/\n"),
         ("docs/v1.0.txt", "ver"),
         ("docs/pic.png", "png"),
         ("a/dup.md", "# A\n"),
@@ -607,69 +707,118 @@ fn main_resolved_targets_stay_identical_to_ef0ecc208() {
     let indexed = IndexedResolver::new(&vault);
     let from = "docs/source.md";
 
-    // Expected results recorded on base `ef0ecc208`:
-    type Expected<'a> = (&'a str, bool, &'a str, &'a [&'a str], Option<&'a str>);
-    let expected_on_ef0ecc208: &[Expected<'_>] = &[
-        ("Why?.md", false, "resolved", &["docs/Why?.md"], None),
-        ("Plain/?.md", false, "resolved", &["docs/Plain/?.md"], None),
+    // Generated product of note bases × fragments (including trailing `/`, `?`, `#`).
+    let note_bases: &[(&str, bool, &str, &[&str])] = &[
+        ("", false, "resolved", &["docs/source.md"]),
+        ("../Top.md", false, "resolved", &["Top.md"]),
+        ("/Top.md", false, "resolved", &["Top.md"]),
+        ("Why?.md", false, "resolved", &["docs/Why?.md"]),
+        ("Plain/?.md", false, "resolved", &["docs/Plain/?.md"]),
         (
             "percent%2523.md",
             false,
             "resolved",
             &["docs/percent%23.md"],
-            None,
         ),
         (
             "Space%20Note.md",
             false,
             "resolved",
             &["docs/Space Note.md"],
-            None,
         ),
-        (
-            "Space Note.md",
-            false,
-            "resolved",
-            &["docs/Space Note.md"],
-            None,
-        ),
-        (
-            "Why?.md#Intro",
-            false,
-            "resolved",
-            &["docs/Why?.md"],
-            Some("Intro"),
-        ),
-        ("v1.0.txt", false, "attachment", &["docs/v1.0.txt"], None),
-        ("pic.png", false, "attachment", &["docs/pic.png"], None),
-        (
-            "dup.md",
-            false,
-            "ambiguous",
-            &["a/dup.md", "b/dup.md"],
-            None,
-        ),
-        ("dup", true, "ambiguous", &["a/dup.md", "b/dup.md"], None),
-        (
-            "dup.png",
-            false,
-            "ambiguous",
-            &["a/dup.png", "b/dup.png"],
-            None,
-        ),
-        ("https://example.com/?a=1#b", false, "external", &[], None),
+        ("Space Note.md", false, "resolved", &["docs/Space Note.md"]),
+        ("my note.md", false, "resolved", &["docs/my note.md"]),
+        ("dup.md", false, "ambiguous", &["a/dup.md", "b/dup.md"]),
+        ("Top", true, "resolved", &["Top.md"]),
+        ("dup", true, "ambiguous", &["a/dup.md", "b/dup.md"]),
     ];
+    let fragments: &[&str] = &["", "Intro", "src/", "a/b/", "a?b", "part#2"];
 
-    for &(target, wiki, status, cands, heading) in expected_on_ef0ecc208 {
-        let live = links::resolve(target, wiki, &vault, from);
-        let idx = indexed.resolve(target, wiki, from);
-        assert_eq!(live.status, status, "live({target:?}, wiki={wiki})");
-        assert_eq!(live.candidates, cands, "live({target:?}, wiki={wiki})");
-        assert_eq!(live.heading.as_deref(), heading, "live({target:?})");
-        assert_eq!(idx.status, status, "idx({target:?}, wiki={wiki})");
-        assert_eq!(idx.candidates, cands, "idx({target:?}, wiki={wiki})");
-        assert_eq!(idx.heading.as_deref(), heading, "idx({target:?})");
+    let mut checked = 0usize;
+    for &(base, wiki, expected_status, expected_cands) in note_bases {
+        for &frag in fragments {
+            if base.is_empty() && frag.is_empty() {
+                continue;
+            }
+            let target = if frag.is_empty() {
+                base.to_owned()
+            } else {
+                format!("{base}#{frag}")
+            };
+            let expected_heading = (!frag.is_empty()).then_some(frag);
+            let live = links::resolve(&target, wiki, &vault, from);
+            let idx = indexed.resolve(&target, wiki, from);
+            assert_eq!(
+                live.status, expected_status,
+                "live({target:?}, wiki={wiki})"
+            );
+            assert_eq!(
+                live.candidates, expected_cands,
+                "live({target:?}, wiki={wiki})"
+            );
+            assert_eq!(
+                live.heading.as_deref(),
+                expected_heading,
+                "live({target:?})"
+            );
+            assert_eq!(idx.status, expected_status, "idx({target:?}, wiki={wiki})");
+            assert_eq!(
+                idx.candidates, expected_cands,
+                "idx({target:?}, wiki={wiki})"
+            );
+            assert_eq!(idx.heading.as_deref(), expected_heading, "idx({target:?})");
+            checked += 1;
+        }
     }
+
+    // Attachments & external URLs × fragments.
+    let other_bases: &[(&str, bool, &str, &[&str])] = &[
+        ("v1.0.txt", false, "attachment", &["docs/v1.0.txt"]),
+        ("pic.png", false, "attachment", &["docs/pic.png"]),
+        ("dup.png", false, "ambiguous", &["a/dup.png", "b/dup.png"]),
+        ("https://example.com/?a=1", false, "external", &[]),
+    ];
+    for &(base, wiki, expected_status, expected_cands) in other_bases {
+        for &frag in fragments {
+            let target = if frag.is_empty() {
+                base.to_owned()
+            } else {
+                format!("{base}#{frag}")
+            };
+            let live = links::resolve(&target, wiki, &vault, from);
+            let idx = indexed.resolve(&target, wiki, from);
+            assert_eq!(live.status, expected_status, "live({target:?})");
+            assert_eq!(live.candidates, expected_cands, "live({target:?})");
+            assert_eq!(idx.status, expected_status, "idx({target:?})");
+            assert_eq!(idx.candidates, expected_cands, "idx({target:?})");
+            checked += 1;
+        }
+    }
+    assert!(checked >= 90, "positive control: {checked}");
+
+    // Backlinks and rename preview for heading-with-trailing-slash links.
+    assert!(vault.backlinks("Top.md").iter().any(|b| b.path == from));
+    assert!(vault
+        .backlinks("docs/my note.md")
+        .iter()
+        .any(|b| b.path == from));
+    let rename_space = okilum_core::link_rewrite::Preview::prepare(
+        root.path(),
+        "docs/my note.md",
+        "docs/renamed.md",
+    )
+    .expect("rename preview");
+    assert!(
+        rename_space.skipped.is_empty(),
+        "{:?}",
+        rename_space.skipped
+    );
+    assert_eq!(rename_space.changes.len(), 1, "{:?}", rename_space.changes);
+    assert!(
+        rename_space.changes[0].after.ends_with("#a/b/"),
+        "{:?}",
+        rename_space.changes[0]
+    );
 }
 
 #[test]

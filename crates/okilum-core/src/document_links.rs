@@ -597,6 +597,12 @@ fn folder_inner(
     if decoded.is_empty() || decoded.contains(['\0', ':', '\\']) || decoded.starts_with('!') {
         return None;
     }
+    if decoded.starts_with("//") {
+        return Some(unsupported_folder(
+            original_target,
+            "This folder is outside the vault.",
+        ));
+    }
     let explicit_folder = decoded.ends_with('/');
 
     let mut unmapped_absolute = false;
@@ -834,12 +840,16 @@ pub(crate) fn folder(
     if wiki || is_external_url(target) {
         return None;
     }
+    let decoded_full = decode(target);
+    if !decoded_full.ends_with('/') && decoded_full.to_ascii_lowercase().ends_with(".md") {
+        return None;
+    }
     let full = folder_inner(target, target, vault, from, indexed);
     if full.as_ref().is_some_and(|r| r.status == "folder") {
         return full;
     }
     if let Some((before_hash, _)) = target.split_once('#') {
-        if !before_hash.is_empty() {
+        if !before_hash.is_empty() && decode(before_hash).ends_with('/') {
             let trimmed = folder_inner(before_hash, target, vault, from, indexed);
             if trimmed.is_some() {
                 return trimmed;
@@ -850,10 +860,8 @@ pub(crate) fn folder(
 }
 
 pub(crate) fn has_trailing_folder_slash(target: &str) -> bool {
-    decode(target).ends_with('/')
-        || target.split_once('#').is_some_and(|(before_hash, _)| {
-            !before_hash.is_empty() && decode(before_hash).ends_with('/')
-        })
+    let path = target.split('#').next().unwrap_or(target);
+    !path.is_empty() && decode(path).ends_with('/')
 }
 
 pub fn resolve(target: &str, wiki: bool, vault: &Vault, from: &str) -> ResolvedLink {
@@ -868,7 +876,9 @@ pub fn resolve(target: &str, wiki: bool, vault: &Vault, from: &str) -> ResolvedL
     );
     if !wiki {
         if has_trailing_folder_slash(target) {
-            if let Some(dir) = folder(target, wiki, vault, from, false) {
+            if let Some(dir) =
+                folder(target, wiki, vault, from, false).filter(|r| r.status == "folder")
+            {
                 return dir;
             }
         }
@@ -903,11 +913,16 @@ pub fn resolve(target: &str, wiki: bool, vault: &Vault, from: &str) -> ResolvedL
             }
         }
         Destination::Unsupported(reason) => {
+            if let Some(file) = att {
+                if let Some(dir) =
+                    folder(target, wiki, vault, from, false).filter(|r| r.status == "folder")
+                {
+                    return dir;
+                }
+                return file;
+            }
             if let Some(dir) = folder(target, wiki, vault, from, false) {
                 return dir;
-            }
-            if let Some(file) = att {
-                return file;
             }
             return ResolvedLink {
                 url: format!(

@@ -174,7 +174,9 @@ impl<'a> IndexedResolver<'a> {
             decode(raw)
         };
         if !wiki && super::has_trailing_folder_slash(target) {
-            if let Some(dir) = super::folder(target, wiki, self.vault, from, true) {
+            if let Some(dir) =
+                super::folder(target, wiki, self.vault, from, true).filter(|r| r.status == "folder")
+            {
                 return dir;
             }
         }
@@ -218,6 +220,11 @@ impl<'a> IndexedResolver<'a> {
                     }
                 }
                 Destination::Unsupported(_) if native_absolute && !in_root => {
+                    if super::has_trailing_folder_slash(target) {
+                        if let Some(dir) = super::folder(target, wiki, self.vault, from, true) {
+                            return dir;
+                        }
+                    }
                     return outside_file(&raw, None);
                 }
                 Destination::Unsupported(reason) => {
