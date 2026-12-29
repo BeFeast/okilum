@@ -1229,6 +1229,12 @@ void okilum_updater_forget_beta(void) {
     [NSUserDefaults.standardUserDefaults removeObjectForKey:TSBetaKey];
 }
 
+// Tests only: simulate whether AppKit termination for an update is under way.
+static BOOL TSTerminatingForUpdate;
+void okilum_updater_set_terminating_for_test(bool terminating) {
+    TSTerminatingForUpdate = terminating;
+}
+
 // Called on main only after the Rust save/recovery guards succeed.
 bool okilum_updater_restart(void) {
     if (!TSUpdater || TSPreparingAbandoned) return false;

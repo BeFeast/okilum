@@ -24,6 +24,8 @@ extern "C" {
     fn okilum_updater_set_beta(enabled: bool);
     #[cfg(test)]
     fn okilum_updater_forget_beta();
+    #[cfg(test)]
+    fn okilum_updater_set_terminating_for_test(terminating: bool);
 }
 
 /// Sparkle calls this on the main thread with a probe's outcome.
@@ -91,72 +93,45 @@ pub(super) fn start() {
 /// off the launch path. Failures are logged and never affect app or updater.
 #[cfg(not(test))]
 pub(super) fn refresh_sync_helper(access: okilum_t3::NetworkAccess) {
-    use okilum_sync_controller::sidecar::macos::replaced::{Kick, Outcome};
-    let spawned = std::thread::Builder::new()
-        .name("sync-helper-refresh".into())
-        .spawn(move || {
-            // Keep the cold launch free of launchd, process and signature reads.
-            std::thread::sleep(std::time::Duration::from_secs(5));
-            // A moved app (for example /Applications → ~/Applications) takes
-            // Sync with it before anything else inspects the helper. It
-            // registers the agent, so only while Sync is on in this Reader.
-            if access.allowed() {
-                let _scope = access.enter();
-                use okilum_sync_controller::sidecar::macos::relocation::Outcome as Moved;
-                match crate::reader_settings_sync::relocate_moved_app() {
-                    Ok(Some(Moved::Relocated {
-                        from,
-                        approval_required,
-                    })) => log::warn!(
-                        "Sync moved with the app from {from}; agent registered from this bundle{}",
-                        if approval_required {
-                            ", waiting for approval in System Settings → Login Items"
-                        } else {
-                            ""
-                        }
-                    ),
-                    Ok(Some(Moved::OtherCopy(helper))) => log::warn!(
-                        "Sync stays with the Okilum copy whose helper is {helper}"
-                    ),
-                    Ok(Some(Moved::NotNeeded) | None) => {}
-                    Err(error) => log::warn!("Sync relocation with the app failed: {error:#}"),
+    use crate::reader_settings_sync as sync;
+    use okilum_sync_controller::sidecar::macos::{
+        relocation::Outcome as Moved,
+        replaced::{Kick, Outcome},
+    };
+    let spawned = std::thread::Builder::new().name("sync-helper-refresh".into()).spawn(move || {
+        // Keep the cold launch free of launchd, process and signature reads.
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        if access.allowed() {
+            let _scope = access.enter();
+            match sync::relocate_moved_app() {
+                Ok(Some(Moved::Relocated { from, approval_required })) => log::warn!(
+                    "Sync moved with the app from {from}; agent registered from this bundle{}",
+                    if approval_required { ", waiting for approval in System Settings → Login Items" } else { "" }
+                ),
+                Ok(Some(Moved::OtherCopy(helper))) => log::warn!("Sync stays with the Okilum copy whose helper is {helper}"),
+                Ok(Some(Moved::NotNeeded) | None) => {}
+                Err(error) => log::warn!("Sync relocation with the app failed: {error:#}"),
+            }
+        }
+        match sync::restart_replaced_helper(&access) {
+            Ok(Some(Outcome::Restarted { old, signalled, kick })) => {
+                let how = if signalled {
+                    "its runtime stopped, then SIGTERM so launchd restarts it from this bundle"
+                } else {
+                    "it exited before SIGTERM"
+                };
+                log::warn!("Sync helper pid {} (started {}) ran the replaced app; {how}", old.pid, old.started.0);
+                if kick != Kick::Started {
+                    log::warn!("Sync helper kickstart after update: {kick:?}; launchd restarts it by itself");
                 }
             }
-            match crate::reader_settings_sync::restart_replaced_helper(&access) {
-                Ok(Some(Outcome::Restarted {
-                    old,
-                    signalled,
-                    kick,
-                })) => {
-                    log::warn!(
-                        "Sync helper pid {} (started {}) ran the replaced app; {}",
-                        old.pid,
-                        old.started.0,
-                        if signalled {
-                            "its runtime stopped, then SIGTERM so launchd restarts it from this bundle"
-                        } else {
-                            "it exited before SIGTERM"
-                        }
-                    );
-                    if kick != Kick::Started {
-                        log::warn!("Sync helper kickstart after update: {kick:?}; launchd restarts it by itself");
-                    }
-                }
-                Ok(Some(Outcome::RuntimeRunning { old })) => log::warn!(
-                    "Sync helper pid {}: its runtime is still shutting down; helper not signalled, retried next launch",
-                    old.pid
-                ),
-                Ok(Some(Outcome::LeftRunning { old })) => log::warn!(
-                    "Sync helper pid {} still runs the replaced app after SIGTERM; left running, no SIGKILL, retried next launch",
-                    old.pid
-                ),
-                Ok(Some(Outcome::Unknown(reason))) => {
-                    log::warn!("Sync helper after update left running, retried next launch: {reason}")
-                }
-                Ok(Some(Outcome::Gone | Outcome::Current) | None) => {}
-                Err(error) => log::warn!("Sync helper refresh after update failed: {error:#}"),
-            }
-        });
+            Ok(Some(Outcome::RuntimeRunning { old })) => log::warn!("Sync helper pid {}: its runtime is still shutting down; helper not signalled, retried next launch", old.pid),
+            Ok(Some(Outcome::LeftRunning { old })) => log::warn!("Sync helper pid {} still runs the replaced app after SIGTERM; left running, no SIGKILL, retried next launch", old.pid),
+            Ok(Some(Outcome::Unknown(reason))) => log::warn!("Sync helper after update left running, retried next launch: {reason}"),
+            Ok(Some(Outcome::Gone | Outcome::Current) | None) => {}
+            Err(error) => log::warn!("Sync helper refresh after update failed: {error:#}"),
+        }
+    });
     if let Err(error) = spawned {
         log::warn!("Sync helper refresh after update not started: {error}");
     }
@@ -334,6 +309,31 @@ mod tests {
         // Queued retry starting after cycle completion reopens Checking.
         report(9, std::ptr::null());
         assert_eq!(status::get(), CheckStatus::Checking);
+        status::set(CheckStatus::Idle);
+    }
+
+    #[test]
+    fn sparkle_error_clears_closing_mark_unless_terminating() {
+        use okilum_shell_platform::reader_instance::{
+            closing_for_update, quit_cancelled, stay_closed,
+        };
+        quit_cancelled();
+        unsafe { okilum_updater_set_terminating_for_test(false) };
+        stay_closed();
+        report(2, c"installer failed".as_ptr());
+        assert!(
+            !closing_for_update(),
+            "error after agreement clears update mark"
+        );
+        stay_closed();
+        unsafe { okilum_updater_set_terminating_for_test(true) };
+        report(2, c"late error".as_ptr());
+        assert!(
+            closing_for_update(),
+            "error during real update restart keeps mark"
+        );
+        unsafe { okilum_updater_set_terminating_for_test(false) };
+        quit_cancelled();
         status::set(CheckStatus::Idle);
     }
 }

@@ -28,7 +28,7 @@ pub fn session_ended() {
     SESSION_ENDED.store(true, Ordering::SeqCst);
 }
 
-pub(super) fn closing_for_update() -> bool {
+pub fn closing_for_update() -> bool {
     STAY_CLOSED.load(Ordering::SeqCst)
 }
 
