@@ -235,7 +235,9 @@ pub(super) fn finish_requested_restart(cx: &mut gpui::App) {
     );
     if let Err(error) = result {
         // Shown inside the single update notice, not as a second toast.
-        super::restart_feedback::refused(format!("Could not restart to update: {error}. Save or close the affected note, then try again."));
+        let folder = crate::reader_history::state_directory().ok();
+        let reason = okilum_shell_kit::restart_refusal::text(&error, folder.as_deref());
+        super::restart_feedback::refused(reason);
     }
 }
 

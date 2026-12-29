@@ -92,7 +92,7 @@ pub(crate) fn arguments(cx: &App) -> Vec<OsString> {
 pub(crate) fn protect_editors(cx: &mut App) -> anyhow::Result<()> {
     anyhow::ensure!(
         crate::reader_editor::protect_all_for_quit(cx),
-        "Your latest edits could not be protected. Okilum will stay open."
+        okilum_shell_kit::restart_refusal::EditsUnprotected
     );
     Ok(())
 }
