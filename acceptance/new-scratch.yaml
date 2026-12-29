@@ -28,7 +28,7 @@ steps:
     wait: 1.5
     region: [0, 50, 1366, 650]
     text: scratch
-    text_order: [Lantern rehearsal Unsaved]
+    text_order: [Lantern rehearsal, Unsaved]
     vault_files:
       scenario.md: 1
       '**/*.md': 1

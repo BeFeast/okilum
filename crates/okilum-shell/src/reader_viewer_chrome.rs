@@ -1134,6 +1134,7 @@ fn window_slot(
         reader_icon_button("document-more", IconName::Ellipsis, "Document actions", cx)
             .debug_selector(|| "document-more".into())
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut m, w, cx| {
+                m = m.max_h((w.viewport_size().height - px(80.)).max(px(40.)));
                 m = m.menu_with_icon(
                     "Reveal in sidebar",
                     Icon::default().path(brand::READER_FOCUS_ICON),

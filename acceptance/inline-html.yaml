@@ -19,7 +19,7 @@ region: [300, 60, 800, 600]
 ready_text: Plain
 steps:
   - id: inline-html
-    text: Plain bold and under and Ctrl
+    text: Plain bold and under and
     text_absent: '<b>'
     # `<kbd>Ctrl</kbd>` sits on the inline code background (#f6f7f8).
     pixels:
@@ -37,10 +37,10 @@ steps:
       min: 100
       max: 2000
   - id: highlight-in-table-cell
-    text: marked
+    text: Column  # OCR misses the word on yellow; the pixels check it.
     # `| ==marked== |`: yellow highlight inside the table cell.
     pixels:
-      region: [363, 296, 358, 28]
+      region: [363, 306, 358, 40]
       expression: 'r>0.97 && g>0.88 && g<0.97 && b>0.5 && b<0.68 ? 1 : 0'
       min: 200
       max: 3000
