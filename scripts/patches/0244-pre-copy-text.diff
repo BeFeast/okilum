@@ -1,0 +1,30 @@
+diff --git a/crates/base/src/text/format/html.rs b/crates/base/src/text/format/html.rs
+index da545d55..55094bf6 100644
+--- a/crates/base/src/text/format/html.rs
++++ b/crates/base/src/text/format/html.rs
+@@ -879,11 +879,11 @@ fn parse_node(
+ 
+                 let mut children = vec![];
+                 consume_paragraph(&mut children, paragraph);
+-                let code_block = BlockNode::CodeBlock(CodeBlock::new(
+-                    code.to_string().into(),
+-                    pre_lang(node, attrs).map(Into::into),
+-                    None::<Span>,
+-                ));
++                let code: SharedString = code.to_string().into();
++                let lang = pre_lang(node, attrs).map(Into::into);
++                let code_block = BlockNode::CodeBlock(
++                    CodeBlock::new(code.clone(), lang, None::<Span>).with_copy_code(code),
++                );
+                 if children.is_empty() {
+                     Some(code_block)
+                 } else {
+@@ -1103,6 +1103,8 @@ mod tests {
+         let BlockNode::CodeBlock(code_block) = &document.blocks[0] else {
+             panic!("expected one code block, got {:?}", document.blocks);
+         };
++        // Without the text to copy, the block gets no Copy button.
++        assert_eq!(code_block.copy_code(), Some(code_block.code()));
+         (
+             code_block.code().to_string(),
+             code_block.lang().map(|lang| lang.to_string()),

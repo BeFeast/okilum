@@ -3,7 +3,7 @@
 #   drawn on the header background (#f6f7f8 in the light theme).
 # - A table with blank lines inside is one table: Echo and Foxtrot share a row.
 # - `<pre>` is a code block, newlines and indentation exactly as written, with
-#   or without `<code>`.
+#   or without `<code>`, and has the Copy button (#4518).
 # - `<span style="color:red">` and `<font color>` colour the text.
 appearance: light
 note: |
@@ -75,7 +75,7 @@ steps:
     # `<pre>` alone is a code block too: on the code background (#f6f7f8),
     # in the code font, indentation kept.
     pixels:
-      region: [560, 362, 380, 40]
+      region: [560, 392, 380, 40]
       expression: 'r>0.955 && r<0.985 && b>=r ? 1 : 0'
       min: 10000
       max: 15500
@@ -85,8 +85,13 @@ steps:
   - id: pre-code-block
     text: kilo
     layout:
-      # Three lines, each below the last and indented 8 more columns.
-      - {a: kilo, b: Lima, min: 15}
-      - {a: Lima, b: mike, min: 15}
-      - {a: kilo, b: Lima, axis: x, min: 15}
-      - {a: Lima, b: mike, axis: x, min: 15}
+      # Two lines and 16 columns apart. OCR reads the line between as "Lima" or "lima".
+      - {a: kilo, b: mike, min: 35}
+      - {a: kilo, b: mike, axis: x, min: 60}
+  - id: pre-copy-button
+    # The Copy glyph in the top right corner of the first `<pre>`.
+    pixels:
+      region: [976, 390, 28, 28]
+      expression: 'r<0.6 && g<0.6 && b<0.6 ? 1 : 0'
+      min: 12
+      max: 200
