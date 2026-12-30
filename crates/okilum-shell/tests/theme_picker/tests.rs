@@ -1,5 +1,5 @@
 //! Theme picker tests that mount Reader (`tests/reader.rs`, `mod theme_picker`) (#3241).
-use gpui::{Modifiers, TestAppContext, VisualTestContext};
+use gpui::{AppContext, Modifiers, TestAppContext, VisualTestContext};
 use gpui_component::{Root, ThemeMode};
 use okilum_shell::reader_settings_fixture as fixture;
 use okilum_shell_kit::appearance::AppearancePreference;
