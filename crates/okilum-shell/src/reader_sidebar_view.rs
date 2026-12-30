@@ -926,6 +926,12 @@ impl Reader {
         if self.renaming.is_some() || self.creation.is_some() {
             return;
         }
+        if event.keystroke.key == "space" && event.keystroke.modifiers == Modifiers::shift() {
+            if self.scroll_tree_open_read(-1., cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
         let Some(text) = okilum_shell_kit::tree_typeahead::printable_key_text(&event.keystroke)
         else {
             return;

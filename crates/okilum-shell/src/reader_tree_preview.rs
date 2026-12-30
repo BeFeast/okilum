@@ -82,6 +82,9 @@ impl Reader {
     }
 
     pub(super) fn toggle_tree_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.scroll_tree_open_read(1., cx) {
+            return;
+        }
         let attachment = self
             .tree
             .cursor_index()
