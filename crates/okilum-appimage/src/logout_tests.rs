@@ -64,6 +64,8 @@ fn path_without_systemd(bin: &Path) -> String {
         "sha256sum",
         "base64",
         "dirname",
+        "awk",
+        "readlink",
         "grep",
         "tr",
         "mktemp",
@@ -2496,5 +2498,228 @@ fn hanging_python3_probe_is_disabled_after_first_timeout() {
         elapsed < Duration::from_secs(6),
         "hanging python3 probe took {:?}, expected bounded (< 6s)",
         elapsed
+    );
+}
+
+#[test]
+fn stale_socket_without_python3_is_unreachable_while_live_listener_is_reachable() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime_dir = dir.path().join("runtime");
+    fs::create_dir(&runtime_dir).unwrap();
+
+    // Create a stale socket file: bind and drop listener without unlinking.
+    let stale_sock = runtime_dir.join("wayland-stale");
+    {
+        let _listener = UnixListener::bind(&stale_sock).unwrap();
+    }
+    assert!(
+        fs::symlink_metadata(&stale_sock).is_ok(),
+        "control: stale socket node must remain on disk after listener closes"
+    );
+
+    // Positive control: a live listening socket on the same runtime_dir.
+    let live_sock = runtime_dir.join("wayland-live");
+    let _live_listener = UnixListener::bind(&live_sock).unwrap();
+
+    let target = dir.path().join("Okilum.AppImage");
+    let new_marker = dir.path().join("new-ran");
+    let dialog_marker = dir.path().join("dialog-ran");
+    executable(&target, b"#!/bin/sh\nexit 0\n");
+    let orig_bytes = fs::read(&target).unwrap();
+    let original_sha = sha(&target).unwrap();
+
+    let stage = stage_directory(&target).unwrap();
+    fs::hard_link(&target, stage.path().join("previous.AppImage")).unwrap();
+    executable(
+        &stage.path().join("new.AppImage"),
+        format!("#!/bin/sh\n: > \"{}\"\nexit 0\n", new_marker.display()).as_bytes(),
+    );
+    let new_sha = sha(&stage.path().join("new.AppImage")).unwrap();
+
+    let bin = fake_bin_dir(dir.path(), &dialog_marker, None, None);
+    let path_env = path_without_systemd(&bin);
+    // Remove python3 from PATH so display_reachable_sh uses its non-python3 fallback.
+    let _ = fs::remove_file(bin.join("python3"));
+
+    // 1. Stale socket without python3 must be detected as unreachable -> stop before swap.
+    let script = apply_script()
+        .replace("display_poll_sleep=0.5", "display_poll_sleep=0.05")
+        .replace("display_unknown_polls=20", "display_unknown_polls=4");
+    let log = File::create(stage.path().join("apply.log")).unwrap();
+    let status = Command::new("/bin/sh")
+        .env("PATH", &path_env)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("WAYLAND_DISPLAY", "wayland-stale")
+        .env_remove("XDG_SESSION_ID")
+        .env_remove("DISPLAY")
+        .args(["-c", &script, "okilum-appimage-update", "2147483647"])
+        .arg(&target)
+        .arg(stage.path())
+        .arg(&new_sha)
+        .arg(&original_sha)
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .status()
+        .unwrap();
+    let apply_log = fs::read_to_string(stage.path().join("apply.log")).unwrap_or_default();
+    assert!(
+        status.success() && fs::read(&target).unwrap() == orig_bytes && !new_marker.exists(),
+        "stale socket without python3 must stop before swap; log:\n{apply_log}"
+    );
+
+    // 2. Positive control: live listener without python3 must still count as reachable.
+    let live_stage = stage_directory(&target).unwrap();
+    fs::hard_link(&target, live_stage.path().join("previous.AppImage")).unwrap();
+    let live_new_marker = dir.path().join("live-new-ran");
+    executable(
+        &live_stage.path().join("new.AppImage"),
+        format!(
+            "#!/bin/sh\n: > \"{}\"\n: > \"{}\"\nexit 0\n",
+            live_new_marker.display(),
+            live_stage.path().join("started").display()
+        )
+        .as_bytes(),
+    );
+    let live_new_sha = sha(&live_stage.path().join("new.AppImage")).unwrap();
+    let live_log = File::create(live_stage.path().join("apply.log")).unwrap();
+    let live_status = Command::new("/bin/sh")
+        .env("PATH", &path_env)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("WAYLAND_DISPLAY", "wayland-live")
+        .env_remove("XDG_SESSION_ID")
+        .env_remove("DISPLAY")
+        .args(["-c", &script, "okilum-appimage-update", "2147483647"])
+        .arg(&target)
+        .arg(live_stage.path())
+        .arg(&live_new_sha)
+        .arg(&original_sha)
+        .stdout(live_log.try_clone().unwrap())
+        .stderr(live_log)
+        .status()
+        .unwrap();
+    assert!(
+        live_status.success() && live_new_marker.exists(),
+        "live listener without python3 must remain reachable and complete update"
+    );
+
+    // 3. Doubt control: without python3 AND without awk, stale socket keeps today's
+    // conservative answer (alive) so a missing tool never causes a false logout.
+    let _ = fs::remove_file(bin.join("awk"));
+    let doubt_target = dir.path().join("Okilum-doubt.AppImage");
+    executable(&doubt_target, b"#!/bin/sh\nexit 0\n");
+    let doubt_orig_sha = sha(&doubt_target).unwrap();
+    let doubt_stage = stage_directory(&doubt_target).unwrap();
+    fs::hard_link(&doubt_target, doubt_stage.path().join("previous.AppImage")).unwrap();
+    let doubt_marker = dir.path().join("doubt-new-ran");
+    executable(
+        &doubt_stage.path().join("new.AppImage"),
+        format!(
+            "#!/bin/sh\n: > \"{}\"\n: > \"{}\"\nexit 0\n",
+            doubt_marker.display(),
+            doubt_stage.path().join("started").display()
+        )
+        .as_bytes(),
+    );
+    let doubt_new_sha = sha(&doubt_stage.path().join("new.AppImage")).unwrap();
+    let doubt_log = File::create(doubt_stage.path().join("apply.log")).unwrap();
+    let doubt_status = Command::new("/bin/sh")
+        .env("PATH", &path_env)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("WAYLAND_DISPLAY", "wayland-stale")
+        .env_remove("XDG_SESSION_ID")
+        .env_remove("DISPLAY")
+        .args(["-c", &script, "okilum-appimage-update", "2147483647"])
+        .arg(&doubt_target)
+        .arg(doubt_stage.path())
+        .arg(&doubt_new_sha)
+        .arg(&doubt_orig_sha)
+        .stdout(doubt_log.try_clone().unwrap())
+        .stderr(doubt_log)
+        .status()
+        .unwrap();
+    assert!(
+        doubt_status.success() && doubt_marker.exists(),
+        "without python3 or awk, stale socket must fail open as alive"
+    );
+}
+
+#[test]
+fn slow_session_bus_respects_wall_clock_budget_during_display_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime_dir = dir.path().join("runtime");
+    fs::create_dir(&runtime_dir).unwrap();
+
+    let target = dir.path().join("Okilum.AppImage");
+    let new_marker = dir.path().join("new-ran");
+    let dialog_marker = dir.path().join("dialog-ran");
+    executable(&target, b"#!/bin/sh\nexit 0\n");
+    let orig_bytes = fs::read(&target).unwrap();
+    let original_sha = sha(&target).unwrap();
+
+    let stage = stage_directory(&target).unwrap();
+    fs::hard_link(&target, stage.path().join("previous.AppImage")).unwrap();
+    executable(
+        &stage.path().join("new.AppImage"),
+        format!("#!/bin/sh\n: > \"{}\"\nexit 0\n", new_marker.display()).as_bytes(),
+    );
+    let new_sha = sha(&stage.path().join("new.AppImage")).unwrap();
+
+    // Fake systemctl: instant `active` on initial snapshot, then slow (0.35 s,
+    // well below the 2 s timeout so it is not disabled) `active` on every poll.
+    let sc_count = dir.path().join("sc-count");
+    let sc_init = dir.path().join("sc-init");
+    let bin = fake_bin_dir(
+        dir.path(),
+        &dialog_marker,
+        None,
+        Some(&format!(
+            "#!/bin/sh\n\
+             printf 'x\\n' >> \"{}\"\n\
+             if [ ! -f \"{}\" ]; then\n\
+                 : > \"{}\"\n\
+                 echo active\n\
+                 exit 0\n\
+             fi\n\
+             sleep 0.35\n\
+             echo active\n\
+             exit 0\n",
+            sc_count.display(),
+            sc_init.display(),
+            sc_init.display(),
+        )),
+    );
+    let path_env = path_without_systemd(&bin);
+
+    // Budget = 12 * 0.1 s = 1.2 s. Counting 12 polls with a 0.35 s bus takes ~5.4 s;
+    // a wall-clock budget stops near 1.2 s (well under 3 s).
+    let script = apply_script()
+        .replace("display_poll_sleep=0.5", "display_poll_sleep=0.1")
+        .replace("display_active_polls=120", "display_active_polls=12");
+    let start = Instant::now();
+    let log = File::create(stage.path().join("apply.log")).unwrap();
+    let status = Command::new("/bin/sh")
+        .env("PATH", &path_env)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("WAYLAND_DISPLAY", "wayland-missing")
+        .env_remove("XDG_SESSION_ID")
+        .env_remove("DISPLAY")
+        .args(["-c", &script, "okilum-appimage-update", "2147483647"])
+        .arg(&target)
+        .arg(stage.path())
+        .arg(&new_sha)
+        .arg(&original_sha)
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .status()
+        .unwrap();
+    let elapsed = start.elapsed();
+    let apply_log = fs::read_to_string(stage.path().join("apply.log")).unwrap_or_default();
+    assert!(
+        status.success() && fs::read(&target).unwrap() == orig_bytes && !new_marker.exists(),
+        "missing display with slow bus must stop before swap; log:\n{apply_log}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "slow session bus stretched 1.2s display wait to {elapsed:?}"
     );
 }
