@@ -1,0 +1,157 @@
+# Issue #4538: Live Preview conceals Markdown links whose destination is in
+# angle brackets (including spaces, parentheses, folders, and titles), reveals
+# exact source when the caret enters the link, opens the target on Ctrl+click,
+# and draws standalone angle-bracket and escaped-alt image embeds in both Live
+# Preview and Read mode.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+open: scenario.md
+note: |-
+  # Angle Links
+
+  [Missing Folder](Nope/)
+
+  [Live Target](<LiveFolder/>)
+
+  [a b](<a b.md>)
+
+  [X(Y)](<X(Y)/>)
+
+  [Titled Note](<a b.md> "Hover title")
+generate:
+  - path: a b.md
+    kind: text
+    text: "# Space Target Opened\n\nTarget note with a space in its name.\n\n[Open Images](<images.md>)\n"
+  - path: plain.png
+    kind: png
+    size: 120x60
+    color: "#e02020"
+  - path: my image.png
+    kind: png
+    size: 120x60
+    color: "#20c040"
+  - path: pic(1).png
+    kind: png
+    size: 120x60
+    color: "#f09010"
+  - path: escaped.png
+    kind: png
+    size: 120x60
+    color: "#d020c0"
+  - path: images.md
+    kind: text
+    text: |
+      # Angle Images
+
+      ![control](plain.png)
+
+      ![space](<my image.png>)
+
+      ![parens](<pic(1).png> "Image title")
+
+      ![a\]b](escaped.png)
+region: [285, 48, 1081, 720]
+ready_text: Angle Links
+wait_for_vault: 30
+steps:
+  - id: read-mode
+    text: [Angle Links, Missing Folder, Live Target, Titled Note]
+  # Show raw destinations in Source mode first so OCR proves it can read them
+  # before Live Preview asserts they are concealed.
+  - id: source-mode
+    keys: [e]
+    mods: [ctrl]
+    wait: 1
+    text: [LiveFolder, a b.md, Hover title]
+  - id: back-to-read
+    keys: [e]
+    mods: [ctrl]
+    wait: 1
+    text: Angle Links
+  # Live Preview with caret at the top heading: every angle-bracket link is
+  # concealed just like the plain link, and the file bytes stay unchanged.
+  - id: live-preview-concealed
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 1
+    text: [Angle Links, Missing Folder, Live Target, Titled Note]
+    text_absent: [LiveFolder, a b.md, Hover title]
+    vault_text:
+      scenario.md: |-
+        # Angle Links
+
+        [Missing Folder](Nope/)
+
+        [Live Target](<LiveFolder/>)
+
+        [a b](<a b.md>)
+
+        [X(Y)](<X(Y)/>)
+
+        [Titled Note](<a b.md> "Hover title")
+  # Caret on the titled link reveals its exact source.
+  - id: live-preview-reveal
+    click_word: {word: Titled}
+    wait: 0.7
+    text: [Hover title, a b.md]
+  # Moving caret back to the top conceals it again.
+  - id: live-preview-conceal-again
+    keys: [Home]
+    mods: [ctrl]
+    wait: 0.7
+    text: [Angle Links, Titled Note]
+    text_absent: [Hover title, a b.md]
+  # Ctrl+click on an angle-bracket note link opens the target note.
+  - id: live-preview-open-note
+    click_word: {word: Titled, hold: ctrl}
+    wait: 2
+    text: [Space Target Opened, Open Images]
+  # Open images.md via another angle-bracket link (lands in Live Preview with
+  # caret on `# Angle Images`): verify all four images draw (control red,
+  # space-in-angle green, parens+title-in-angle orange, escaped-alt magenta).
+  - id: live-images-plain
+    click_word: {word: Images, hold: ctrl}
+    wait: 2
+    text: Angle Images
+    pixels: {region: [285, 90, 750, 620], expression: 'r>0.75 && g<0.25 && b<0.25 ? 1 : 0', min: 2000, max: 20000}
+  - id: live-images-space
+    wait: 0.3
+    pixels: {region: [285, 90, 750, 620], expression: 'g>0.65 && r<0.25 && b<0.35 ? 1 : 0', min: 2000, max: 20000}
+  - id: live-images-parens
+    wait: 0.3
+    pixels: {region: [285, 90, 750, 620], expression: 'r>0.85 && g>0.45 && g<0.70 && b<0.20 ? 1 : 0', min: 2000, max: 20000}
+  - id: live-images-escaped
+    wait: 0.3
+    pixels: {region: [285, 90, 750, 620], expression: 'r>0.70 && g<0.25 && b>0.65 ? 1 : 0', min: 2000, max: 20000}
+    vault_text:
+      images.md: |
+        # Angle Images
+
+        ![control](plain.png)
+
+        ![space](<my image.png>)
+
+        ![parens](<pic(1).png> "Image title")
+
+        ![a\]b](escaped.png)
+  # Switch to Read mode (Ctrl+E exits Live Preview to Read) and confirm all
+  # four images draw identically there.
+  - id: read-images-plain
+    keys: [e]
+    mods: [ctrl]
+    wait: 1.5
+    text: Angle Images
+    text_absent: "# Angle Images"
+    pixels: {region: [285, 90, 750, 620], expression: 'r>0.75 && g<0.25 && b<0.25 ? 1 : 0', min: 2000, max: 20000}
+  - id: read-images-space
+    wait: 0.3
+    pixels: {region: [285, 90, 750, 620], expression: 'g>0.65 && r<0.25 && b<0.35 ? 1 : 0', min: 2000, max: 20000}
+  - id: read-images-parens
+    wait: 0.3
+    pixels: {region: [285, 90, 750, 620], expression: 'r>0.85 && g>0.45 && g<0.70 && b<0.20 ? 1 : 0', min: 2000, max: 20000}
+  - id: read-images-escaped
+    wait: 0.3
+    pixels: {region: [285, 90, 750, 620], expression: 'r>0.70 && g<0.25 && b>0.65 ? 1 : 0', min: 2000, max: 20000}

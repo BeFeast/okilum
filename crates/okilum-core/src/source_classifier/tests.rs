@@ -156,9 +156,8 @@ fn unsupported_and_malformed_blocks_have_positive_neighbor() {
         "**bold** [broken",
         "**bold** `broken",
         "**bold** ~single~",
-        "**bold** [label](dest \"title\")",
-        "**bold** [label](a(b)c)",
-        "**bold** [label](a\\)b)",
+        "**bold** [label](<a<b.md>)",
+        "**bold** [label](<a\nb.md>)",
         "**bold** <https://example.test>",
         "**bold** [[Target|]]",
         "**bold** [[A|B|C]]",
@@ -759,4 +758,99 @@ fn issue3487_inline_tags_match_facets_on_the_same_fixture() {
     let facets = crate::facets::extract(fixture);
     assert_eq!(classified_tags, facets.tags);
     assert_eq!(classified_tags, vec!["inline-tag", "project/alpha", "v2"]);
+}
+
+#[test]
+fn issue4538_angle_bracket_links_project_reveal_and_match_reader_parsing() {
+    for (source, expected_display, expected_label) in [
+        (
+            "[Missing Folder](Nope/)",
+            "Missing Folder",
+            "Missing Folder",
+        ),
+        ("[Live Target](<LiveFolder/>)", "Live Target", "Live Target"),
+        ("[a b](<a b.md>)", "a b", "a b"),
+        ("[X(Y)](<X(Y)/>)", "X(Y)", "X(Y)"),
+        ("[Web](<https://example.test/a b>)", "Web", "Web"),
+        ("[Titled](<a b.md> \"My title\")", "Titled", "Titled"),
+        ("[Single](<a b.md> 'Single title')", "Single", "Single"),
+        (
+            "[Paren title](<a b.md> (Paren title))",
+            "Paren title",
+            "Paren title",
+        ),
+        (
+            "[Plain titled](dest.md \"Plain title\")",
+            "Plain titled",
+            "Plain titled",
+        ),
+        ("[Parens](a(b)c)", "Parens", "Parens"),
+        ("[Escaped](a\\)b)", "Escaped", "Escaped"),
+    ] {
+        let snap = snapshot(source);
+        let classified = classify(&snap);
+        assert_eq!(display(source), expected_display, "{source:?}");
+        let links = classified.links_for(&snap).unwrap();
+        assert_eq!(links.len(), 1, "{source:?}");
+        assert_eq!(
+            &source[links[0].label.clone()],
+            expected_label,
+            "{source:?}"
+        );
+        assert_eq!(links[0].range, 0..source.len(), "{source:?}");
+        assert!(!links[0].wiki, "{source:?}");
+        let reader_links = crate::document_links::parse(source);
+        assert_eq!(reader_links.len(), 1, "{source:?}");
+        assert_eq!(links[0].target, reader_links[0].target, "{source:?}");
+        assert!(
+            classified
+                .styles_for(&snap)
+                .unwrap()
+                .iter()
+                .any(|s| s.style == Style::Link && s.range == links[0].label),
+            "{source:?}"
+        );
+        let active = Active {
+            selection: Some(links[0].label.start..links[0].label.start),
+            composition: None,
+        };
+        assert_eq!(
+            project(&snap, classified.plan(), &active)
+                .unwrap()
+                .display(),
+            source,
+            "caret on link must reveal exact source: {source:?}"
+        );
+        assert_eq!(snap.copy_source(0..source.len()).unwrap(), source);
+    }
+
+    // Reference link whose definition uses angle brackets with spaces.
+    let ref_source = "[a b][sp]\n\n[sp]: <a b.md>\n";
+    let ref_snap = snapshot(ref_source);
+    let ref_classified = classify(&ref_snap);
+    assert_eq!(display(ref_source), "a b\n\n[sp]: <a b.md>\n");
+    let ref_links = ref_classified.links_for(&ref_snap).unwrap();
+    assert_eq!(ref_links.len(), 1);
+    assert_eq!(
+        ref_links[0].target,
+        crate::document_links::parse(ref_source)[0].target
+    );
+
+    // Non-links must stay text and emit no NoteLink.
+    for (raw, expected_display) in [
+        ("`[a b](<a b.md>)`", "[a b](<a b.md>)"),
+        ("```\n[a b](<a b.md>)\n```", "```\n[a b](<a b.md>)\n```"),
+        ("\\[a b](<a b.md>)", "\\[a b](<a b.md>)"),
+        ("[a b](<a\nb.md>)", "[a b](<a\nb.md>)"),
+        ("[a b](<a<b.md>)", "[a b](<a<b.md>)"),
+        ("[a b](<>)", "[a b](<>)"),
+    ] {
+        let snap = snapshot(raw);
+        let classified = classify(&snap);
+        assert_eq!(display(raw), expected_display, "{raw:?}");
+        assert!(
+            classified.links_for(&snap).unwrap().is_empty(),
+            "non-link must not produce a NoteLink: {raw:?}"
+        );
+    }
 }
