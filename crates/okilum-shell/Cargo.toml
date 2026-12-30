@@ -74,7 +74,14 @@ welcome-ui-harness = []
 # Non-publishing Reader integration test support (#3517): exposes fixture entry
 # points on okilum_shell for tests/*.rs harnesses. Never a release feature;
 # normal app builds exclude test support.
-reader-test-support = ["gpui/test-support", "okilum-write-authority/test-isolation", "okilum-shell-platform/test-support", "okilum-shell-kit/test-support", "okilum-shell-viewers/test-support"]
+reader-test-support = [
+  "gpui/test-support",
+  "okilum-write-authority/test-isolation",
+  "okilum-shell-platform/test-support",
+  "okilum-shell-kit/test-support",
+  "okilum-shell-project/test-support",
+  "okilum-shell-viewers/test-support",
+]
 
 [dependencies]
 oklabs-feedback-client = { path = "../oklabs-feedback-client" }

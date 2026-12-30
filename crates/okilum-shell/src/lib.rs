@@ -360,9 +360,16 @@ fn set_appearance(
     save_appearance(vault, cx);
 }
 /// One app-wide color theme (#349); Light/Dark/System stays a separate choice.
-fn set_theme(theme: brand::ThemeId, vault: Option<&Path>, window: &mut Window, cx: &mut App) {
+pub(crate) fn set_theme(
+    theme: brand::ThemeId,
+    vault: Option<&Path>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     #[cfg(all(feature = "reader-test-support", not(test)))]
-    cx.set_global(theme_picker::ThemeActionVault(vault.map(Path::to_path_buf)));
+    cx.set_global(okilum_shell_kit::theme_picker::ThemeActionVault(
+        vault.map(Path::to_path_buf),
+    ));
     cx.set_global(brand::ThemeChoice(theme));
     sync_appearance(window, cx);
     window.refresh();
@@ -404,25 +411,13 @@ fn save_appearance(vault: Option<&Path>, cx: &App) {
         }
     }
 }
-#[cfg(any(test, not(feature = "reader-test-support")))]
 fn appearance_settings_json(appearance: &str, theme: brand::ThemeId) -> serde_json::Value {
-    serde_json::json!({ "appearance": appearance, "theme": theme.key() })
+    okilum_shell_kit::appearance_settings::appearance_settings_json(appearance, theme)
 }
-/// Unknown or missing values fall back to System and the default theme; a file
-/// written before #349 has no `theme` key.
 fn parse_appearance_settings(
     value: &serde_json::Value,
 ) -> (AppearancePreference, brand::ThemeChoice) {
-    let mode = match value["appearance"].as_str() {
-        Some("light") => Some(gpui_component::ThemeMode::Light),
-        Some("dark") => Some(gpui_component::ThemeMode::Dark),
-        _ => None,
-    };
-    let theme = value["theme"]
-        .as_str()
-        .and_then(brand::ThemeId::from_key)
-        .unwrap_or_default();
-    (AppearancePreference(mode), brand::ThemeChoice(theme))
+    okilum_shell_kit::appearance_settings::parse_appearance_settings(value)
 }
 /// The saved Light/Dark/System choice and theme. A start after a crash keeps
 /// them too (#956): safe startup resets layout (panels stay closed), but two
@@ -2063,6 +2058,9 @@ pub use reader_settings::fixture as reader_settings_fixture;
 /// Fixture entry points of `tests/reader.rs` (`reader_tree_follow`) (#4000, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_tree_follow::fixture as reader_tree_follow_fixture;
+/// Version line helpers for `tests/reader.rs` (`mod version_info`) (#3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use version_info::reader_harness;
 /// Publication identity check for `tests/reader.rs` (`agent_publication_tests`) (#4004, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub fn agent_publication_is_current<T>(

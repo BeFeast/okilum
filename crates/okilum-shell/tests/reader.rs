@@ -504,6 +504,15 @@ mod reader_tree {
 }
 
 mod reader_tree_breadcrumbs {
+    mod compact_tests;
+    mod tests;
+}
+
+mod theme_picker {
+    mod tests;
+}
+
+mod version_info {
     mod tests;
 }
 

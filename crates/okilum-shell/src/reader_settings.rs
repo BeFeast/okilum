@@ -536,7 +536,7 @@ impl Settings {
             },
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             sync: None,
-            theme_picker: cx.new(|cx| theme_picker::ThemePicker::new(None, cx)),
+            theme_picker: cx.new(|cx| theme_picker::ThemePicker::new(None, crate::set_theme, cx)),
             font_picker: cx.new(|_| reader_fonts::Picker::default()),
             keyboard: None,
             spelling: None,

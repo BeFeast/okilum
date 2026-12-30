@@ -13,6 +13,7 @@ mod diagnostic_io;
 pub mod actions;
 pub mod agent_write_settings;
 pub mod appearance;
+pub mod appearance_settings;
 pub mod attachment_settings;
 pub mod brand;
 pub mod clock;
@@ -110,6 +111,7 @@ pub mod spelling_settings;
 pub mod load_failure;
 // #4232: one notice for every state file a full or read-only disk refuses.
 pub mod storage_failure;
+pub mod theme_picker;
 pub mod theme_picker_card;
 pub mod ui_zoom;
 pub mod ui_zoom_diagnostics;
