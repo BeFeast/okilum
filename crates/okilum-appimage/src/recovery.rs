@@ -226,45 +226,6 @@ read_apply_state_sh() {
     is_uint "$as_pid" && is_uint "$as_start" || return 1
     return 0
 }
-# Returns 0 if /proc/net/unix lists a listening Unix stream socket for $1 (or
-# $2 when non-empty), or on any doubt (/proc/net/unix unreadable, awk missing,
-# unexpected header). Returns 1 only when /proc/net/unix is readable with the
-# expected header and has no listening stream socket for those paths (#4564).
-unix_socket_listening_sh() {
-    test -r /proc/net/unix || return 0
-    command -v awk >/dev/null 2>&1 || return 0
-    _usl_rc=0
-    awk -v p1="$1" -v p2="${2:-}" '
-        BEGIN { rc = 1; seen = 0 }
-        NR == 1 {
-            if ($1 != "Num" || $4 != "Flags" || $5 != "Type" || $6 != "St") {
-                rc = 2
-                exit
-            }
-            seen = 1
-            next
-        }
-        $4 == "00010000" && $5 == "0001" && $6 == "01" {
-            line = $0
-            for (i = 1; i <= 7; i++) {
-                sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+/, "", line)
-            }
-            if (line == p1 || (p2 != "" && line == p2)) {
-                rc = 0
-                exit
-            }
-        }
-        END {
-            if (!seen && rc != 2) rc = 2
-            exit rc
-        }
-    ' /proc/net/unix 2>/dev/null || _usl_rc=$?
-    case $_usl_rc in
-        0) return 0 ;;
-        1) return 1 ;;
-        *) return 0 ;;
-    esac
-}
 # Whether the display backend GPUI will select still accepts a socket
 # connection (#4303). GPUI picks Wayland whenever WAYLAND_DISPLAY is non-empty
 # and X11 only when WAYLAND_DISPLAY is unset/empty (`gpui::guess_compositor`),
@@ -277,7 +238,7 @@ display_reachable_sh() {
     if test -n "${WAYLAND_DISPLAY:-}"; then
         case $WAYLAND_DISPLAY in
             /*) _dr_wl=$WAYLAND_DISPLAY ;;
-            *) _dr_wl=${XDG_RUNTIME_DIR:+${XDG_RUNTIME_DIR%/}/$WAYLAND_DISPLAY} ;;
+            *) _dr_wl=${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY} ;;
         esac
         test -n "$_dr_wl" || return 0
     elif test -n "${DISPLAY:-}"; then
@@ -360,23 +321,14 @@ PY
         esac
     fi
     if test -n "$_dr_wl"; then
-        test -S "$_dr_wl" || return 1
-        _dr_wl_real=$(readlink -f "$_dr_wl" 2>/dev/null || :)
-        unix_socket_listening_sh "$_dr_wl" "$_dr_wl_real"
+        test -S "$_dr_wl"
         return
     fi
     if test -n "$_dr_xnum"; then
-        if test -S "/tmp/.X11-unix/X$_dr_xnum"; then
-            _dr_xreal=$(readlink -f "/tmp/.X11-unix/X$_dr_xnum" 2>/dev/null || :)
-            unix_socket_listening_sh "/tmp/.X11-unix/X$_dr_xnum" "$_dr_xreal" && return 0
-            unix_socket_listening_sh "@/tmp/.X11-unix/X$_dr_xnum" && return 0
-            return 1
+        if test -S "/tmp/.X11-unix/X$_dr_xnum" ||
+            grep -qF "@/tmp/.X11-unix/X$_dr_xnum" /proc/net/unix 2>/dev/null; then
+            return 0
         fi
-        if test -r /proc/net/unix && command -v awk >/dev/null 2>&1; then
-            unix_socket_listening_sh "@/tmp/.X11-unix/X$_dr_xnum" && return 0
-            return 1
-        fi
-        grep -qF "@/tmp/.X11-unix/X$_dr_xnum" /proc/net/unix 2>/dev/null && return 0
         return 1
     fi
     return 0
