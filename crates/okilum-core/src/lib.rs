@@ -66,6 +66,7 @@ pub mod local_copy;
 pub mod log;
 pub mod maestro_observation;
 pub mod markdown_registration;
+pub mod note_check;
 #[cfg(any(unix, windows))]
 pub mod note_files;
 #[cfg(unix)]
