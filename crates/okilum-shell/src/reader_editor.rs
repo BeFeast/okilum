@@ -90,8 +90,6 @@ pub(crate) fn external_editor_label(cx: &App) -> String {
     external_edit::editor_label(cx)
 }
 
-/// What a paste that inserted nothing tells the user (#1602); it is never
-/// silent. `None` for a second paste while the first is still reading.
 #[cfg(test)]
 fn source_link_at(source: &str, offset: usize) -> Option<okilum_core::document_links::ParsedLink> {
     if !source.is_char_boundary(offset) {

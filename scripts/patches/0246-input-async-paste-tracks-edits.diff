@@ -1,5 +1,5 @@
 diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
-index 5f5ba2c..f8a99ae 100644
+index 5f5ba2c..69ce7a2 100644
 --- a/crates/base/src/input/base/state.rs
 +++ b/crates/base/src/input/base/state.rs
 @@ -587,6 +587,10 @@ pub struct InputBaseState<M: InputModeKind> {
@@ -524,16 +524,17 @@ index 5f5ba2c..f8a99ae 100644
          let old_text = text.slice(range.clone()).to_string();
          let new_range = range.start..range.start + new_text.len();
  
-@@ -5111,7 +5474,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -5111,7 +5474,8 @@ impl<M: InputModeKind> InputBaseState<M> {
              let old_text = self.text.clone();
              self.text.replace(range.clone(), new_text);
              self.document_revision = self.document_revision.wrapping_add(1);
 -            self.exact_clipboard.invalidate();
-+            self.exact_clipboard.adjust_for_edit(&range, new_text.len());
++            self.exact_clipboard
++                .adjust_for_replay_edit(&range, new_text.len());
              if token_aware {
                  self.replay_tokens(
                      &raw_range,
-@@ -5264,7 +5627,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -5264,7 +5628,7 @@ impl<M: InputModeKind> InputBaseState<M> {
          if active.start != start || active.end != end {
              active.start = start;
              active.end = end;
@@ -542,7 +543,7 @@ index 5f5ba2c..f8a99ae 100644
          }
      }
  
-@@ -5277,7 +5640,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -5277,7 +5641,7 @@ impl<M: InputModeKind> InputBaseState<M> {
              active.start = offset;
              active.end = offset;
              active.reversed = false;
@@ -551,7 +552,7 @@ index 5f5ba2c..f8a99ae 100644
          }
      }
  
-@@ -5530,7 +5893,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -5530,7 +5894,7 @@ impl<M: InputModeKind> InputBaseState<M> {
          self.active_selection_mut().reversed = false;
          self.selected_unit = None;
          self.select_to(head, cx);
@@ -560,7 +561,7 @@ index 5f5ba2c..f8a99ae 100644
      }
  
      /// Add `range` as an additional selection, keeping the existing ones —
-@@ -5567,6 +5930,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -5567,6 +5931,7 @@ impl<M: InputModeKind> InputBaseState<M> {
          selection.column_anchor = self.preferred_column_for(end);
          self.selections.add(selection);
          self.selections.merge_overlapping();
@@ -568,7 +569,7 @@ index 5f5ba2c..f8a99ae 100644
          self.scroll_to(end, None, cx);
          cx.notify();
      }
-@@ -5893,7 +6257,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -5893,7 +6258,7 @@ impl<M: InputModeKind> InputBaseState<M> {
          M::clear_inline_completion(self, cx);
  
          if self.cursor_line_end_affinity != line_end_affinity {
@@ -577,7 +578,7 @@ index 5f5ba2c..f8a99ae 100644
          }
          self.cursor_line_end_affinity = line_end_affinity;
          let offset = self.cursor_boundary(offset, Bias::Left);
-@@ -6845,7 +7209,6 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
+@@ -6845,7 +7210,6 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
          let had_marked_range = self.ime_marked_range.take().is_some();
          if had_marked_range {
              self.note_ime_commit(cx);
@@ -585,7 +586,7 @@ index 5f5ba2c..f8a99ae 100644
          }
          self.undo_manager.commit_transaction();
          // Unmarking keeps the preedit as committed text, which marked edits
-@@ -6947,12 +7310,22 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
+@@ -6947,12 +7311,22 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
                  && !self.selections.is_single();
              if multi_cursor {
                  self.selections.merge_overlapping();
@@ -611,7 +612,7 @@ index 5f5ba2c..f8a99ae 100644
                  // One keystroke across several cursors is one batch, committed
                  // with the intent of the keystroke so a run of them coalesces
                  // into one undo just like single-cursor typing.
-@@ -7057,6 +7430,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
+@@ -7057,6 +7431,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
          if mask_changed {
              // Masking rewrites the whole document, so ranges recorded against
              // the old text no longer point at anything.
@@ -619,7 +620,7 @@ index 5f5ba2c..f8a99ae 100644
              M::reset_annotations(self);
          } else {
              M::adjust_annotations(self, &range, new_text.len());
-@@ -7250,10 +7624,8 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
+@@ -7250,10 +7625,8 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
              // Cancel selection, when cancel IME input.
              self.set_cursor_to(range.start);
              self.ime_marked_range = None;
@@ -630,7 +631,7 @@ index 5f5ba2c..f8a99ae 100644
              let new_range = new_selected_range_utf16
                  .as_ref()
                  .map(|range_utf16| {
-@@ -17699,14 +18071,22 @@ mod tests {
+@@ -17699,14 +18072,22 @@ mod tests {
              v.update(|_, cx| {
                  view.input.update(cx, |state, _| {
                      let expected = match scenario {
@@ -656,7 +657,7 @@ index 5f5ba2c..f8a99ae 100644
                  })
              });
              assert!(
-@@ -17904,8 +18284,16 @@ mod tests {
+@@ -17904,8 +18285,16 @@ mod tests {
              }
              v.update(|window, cx| {
                  view.input.update(cx, |state, cx| {
@@ -676,10 +677,10 @@ index 5f5ba2c..f8a99ae 100644
                          state.undo(&Undo, window, cx);
                          assert_eq!(state.value().as_ref(), "ac");
 diff --git a/crates/base/src/input/clipboard.rs b/crates/base/src/input/clipboard.rs
-index 8f61ffe..ff8846f 100644
+index 8f61ffe..697b280 100644
 --- a/crates/base/src/input/clipboard.rs
 +++ b/crates/base/src/input/clipboard.rs
-@@ -91,38 +91,166 @@ pub struct PasteContext {
+@@ -91,38 +91,185 @@ pub struct PasteContext {
      pub selection: std::ops::Range<usize>,
  }
  
@@ -784,8 +785,9 @@ index 8f61ffe..ff8846f 100644
 -            request.cancel();
 +        if let Some(pending) = &self.pending {
 +            pending.request.cancel();
-+        }
-+    }
+         }
+     }
+-    pub(super) fn begin(&mut self) -> Result<(u64, u64, ClipboardReadRequest), ClipboardReadError> {
 +    pub(super) fn note_selection_changed(&mut self) {
 +        if let Some(pending) = &mut self.pending {
 +            pending.user_moved_or_edited = true;
@@ -805,10 +807,28 @@ index 8f61ffe..ff8846f 100644
 +                    return;
 +                }
 +            }
-         }
++        }
 +        pending.targets = updated;
-     }
--    pub(super) fn begin(&mut self) -> Result<(u64, u64, ClipboardReadRequest), ClipboardReadError> {
++    }
++    /// Adjust pending paste targets for an Undo/Redo replay edit. Unlike
++    /// ordinary typing at a pending place, a replay that inserts text right at
++    /// a collapsed target or at an edge of a selected target cancels the paste
++    /// so text typed before Paste is never reordered across it (#4532).
++    pub(super) fn adjust_for_replay_edit(&mut self, edit: &std::ops::Range<usize>, new_len: usize) {
++        if new_len > 0 && edit.start == edit.end {
++            if let Some(pending) = &self.pending {
++                if pending
++                    .targets
++                    .iter()
++                    .any(|t| edit.start == t.start || edit.start == t.end)
++                {
++                    self.invalidate();
++                    return;
++                }
++            }
++        }
++        self.adjust_for_edit(edit, new_len);
++    }
 +    pub(super) fn begin(
 +        &mut self,
 +        targets: Vec<std::ops::Range<usize>>,
@@ -856,7 +876,7 @@ index 8f61ffe..ff8846f 100644
      }
  }
  
-@@ -132,15 +260,55 @@ mod tests {
+@@ -132,15 +279,83 @@ mod tests {
      #[test]
      fn projection_clipboard_busy_preserves_first_and_aba_cancels() {
          let mut session = ClipboardSession::default();
@@ -916,5 +936,33 @@ index 8f61ffe..ff8846f 100644
 +        session.adjust_for_edit(&(5..6), 1);
 +        assert!(req.is_cancelled());
 +        assert_eq!(session.complete(id, rev, &[(6..6, false)]), None);
++
++        // Undo/Redo replay inserting right at a pending place (collapsed or selection edge) cancels;
++        // replay elsewhere still shifts the target cleanly.
++        let (id, rev, req) = session.begin(vec![10..10], 0, vec![(10..10, false)]).unwrap();
++        session.adjust_for_replay_edit(&(6..10), 0); // Undo `see ` -> target moves to 6..6
++        assert!(!req.is_cancelled());
++        session.adjust_for_replay_edit(&(6..6), 4); // Redo `see ` right at 6..6 -> cancels!
++        assert!(req.is_cancelled());
++        assert_eq!(session.complete(id, rev, &[(10..10, false)]), None);
++
++        let (id, rev, req) = session.begin(vec![6..10], 0, vec![(6..10, false)]).unwrap();
++        session.adjust_for_replay_edit(&(6..6), 2); // Replay insert at selection start -> cancels!
++        assert!(req.is_cancelled());
++        assert_eq!(session.complete(id, rev, &[(8..12, false)]), None);
++
++        let (id, rev, req) = session.begin(vec![6..10], 0, vec![(6..10, false)]).unwrap();
++        session.adjust_for_replay_edit(&(10..10), 2); // Replay insert at selection end -> cancels!
++        assert!(req.is_cancelled());
++        assert_eq!(session.complete(id, rev, &[(6..10, false)]), None);
++
++        let (id, rev, req) = session.begin(vec![11..11], 0, vec![(11..11, false)]).unwrap();
++        session.adjust_for_replay_edit(&(0..5), 0); // Undo elsewhere -> shifts to 6..6
++        session.adjust_for_replay_edit(&(0..0), 5); // Redo elsewhere -> shifts back to 11..11
++        assert!(!req.is_cancelled());
++        assert_eq!(
++            session.complete(id, rev, &[(11..11, false)]),
++            Some((vec![11..11], 0, true))
++        );
      }
  }

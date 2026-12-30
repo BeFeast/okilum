@@ -437,8 +437,7 @@ fn matrix_05_reload_elsewhere_async(cx: &mut gpui::TestAppContext) {
 }
 
 fn run_case_reload_at_place(quick: bool, cx: &mut gpui::TestAppContext) {
-    // Both first and last lines change in one reload, so `diff_single_edit`
-    // spans across `at` and triggers `FallbackSearch`, while the 48-byte
+    // Both first and last lines change in one reload, while the 48-byte
     // surrounding context around `at` stays recognizable in the reloaded note.
     let mid_before = "context before the paste point in the middle: alpha ";
     let mid_after = "beta gamma :context after the paste point in the middle\n";
@@ -1254,4 +1253,52 @@ fn r6_04_undo_redo_during_async_read_moves_pending_target(cx: &mut gpui::TestApp
         text, "alpha PASTEDbeta",
         "Undo during async read must shift pending paste target cleanly"
     );
+}
+
+// --- Round 7: Undo+Redo at a pending place during async read cancels ---
+
+fn run_r7_undo_redo_at_pending_place_during_read_cancels(
+    live_preview: bool,
+    cx: &mut gpui::TestAppContext,
+) {
+    let (_temp, _root, reader, visual, input) = open_note("alpha beta gamma", cx);
+    if live_preview {
+        visual.update(|w, cx| reader.toggle_live_preview(w, cx));
+        visual.run_until_parked();
+        assert!(visual.update(|_, cx| reader.live_preview_shown(cx)));
+    }
+    input.update(visual, |s, cx| s.set_selected_range(6..6, cx));
+    fg_type("see ", &input, visual);
+    let outbox = visual.update(|_, cx| reader.source_paste_outbox(cx));
+    let (provider, tx) = MatrixProvider::delayed(outbox, None);
+    input.update(visual, |s, cx| {
+        s.set_exact_clipboard_provider(Some(provider), cx)
+    });
+    visual.update(|w, cx| w.dispatch_action(Box::new(Paste), cx));
+    // Undo and Redo `see ` while the background clipboard read is still in flight.
+    fg_undo(visual);
+    fg_redo(visual);
+    let _ = tx.send(Ok(Some("PP ".into())));
+    visual.run_until_parked();
+    let text = input.read_with(visual, |s, _| s.value().to_string());
+    assert_eq!(
+        text, "alpha see beta gamma",
+        "live_preview={live_preview}: Undo+Redo at pending place during read must cancel paste"
+    );
+    assert!(
+        visual.debug_bounds("reader-error-toast").is_some(),
+        "live_preview={live_preview}: cancelled paste must show error toast"
+    );
+}
+
+#[gpui::test]
+fn r7_01_undo_redo_at_pending_place_during_read_cancels_source(cx: &mut gpui::TestAppContext) {
+    run_r7_undo_redo_at_pending_place_during_read_cancels(false, cx);
+}
+
+#[gpui::test]
+fn r7_02_undo_redo_at_pending_place_during_read_cancels_live_preview(
+    cx: &mut gpui::TestAppContext,
+) {
+    run_r7_undo_redo_at_pending_place_during_read_cancels(true, cx);
 }

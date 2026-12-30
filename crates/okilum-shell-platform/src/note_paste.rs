@@ -119,7 +119,8 @@ impl Outbox {
 }
 pub type PasteOutbox = Arc<Mutex<Outbox>>;
 
-/// User-facing message for a failed exact-clipboard paste (#1602, #4532).
+/// What a paste that inserted nothing tells the user (#1602, #4532); it is
+/// never silent — including a second paste while the first is still reading.
 pub fn paste_failure_text(error: &ClipboardReadError, image: bool) -> Option<&'static str> {
     use ClipboardReadError as E;
     Some(match error {
