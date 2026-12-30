@@ -52,6 +52,10 @@ pub struct Request {
     /// omitted when absent so older receivers keep working without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_refused: Option<String>,
+    /// Linux AppImage rollback signal from the helper's relaunch (#4314);
+    /// omitted when false so older receivers keep working without it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update_rolled_back: bool,
 }
 
 /// Maximum byte length of an `update_refused` code carried over the instance
@@ -93,6 +97,7 @@ pub struct LaunchIntent {
     pub single_file: bool,
     pub new_draft: bool,
     pub update_refused: Option<String>,
+    pub update_rolled_back: bool,
 }
 
 pub enum Instance {
@@ -287,6 +292,11 @@ pub fn connect_reopening(
             // forward the refusal notice too, after the reopened requests.
             reopen.push(refusal_request(code, &directory));
             appended_refusal = true;
+        } else if intent.update_rolled_back {
+            // Helper rolled back and relaunched with --reopen (#4314):
+            // forward the rollback signal too, after the reopened requests.
+            reopen.push(rolled_back_request(&directory));
+            appended_refusal = true;
         }
         if hand_over(&directory, &lock, &mut reopen)? == HandedOver::All {
             return Ok(Instance::Forwarded);
@@ -438,6 +448,28 @@ fn refusal_request(code: String, directory: &Path) -> Request {
         new_draft: None,
         draft_activation_token: None,
         update_refused: Some(code),
+        update_rolled_back: false,
+    }
+}
+
+fn rolled_back_request(directory: &Path) -> Request {
+    Request {
+        nonce: String::new(),
+        vault: None,
+        path: None,
+        note: None,
+        index_dir: None,
+        session_directory: Some(directory.to_path_buf()),
+        query: None,
+        use_html: false,
+        copy_source: false,
+        jump: false,
+        link: None,
+        single_file: false,
+        new_draft: None,
+        draft_activation_token: None,
+        update_refused: None,
+        update_rolled_back: true,
     }
 }
 
@@ -463,6 +495,7 @@ impl LaunchIntent {
                 .then(|| std::env::var("XDG_ACTIVATION_TOKEN").ok())
                 .flatten(),
             update_refused: sanitize_update_refused(self.update_refused),
+            update_rolled_back: self.update_rolled_back,
         })
     }
 }
@@ -657,6 +690,7 @@ mod tests {
             single_file: false,
             new_draft: false,
             update_refused: None,
+            update_rolled_back: false,
         }
     }
 

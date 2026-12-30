@@ -10,6 +10,16 @@ use std::sync::{
     Arc, Mutex,
 };
 
+/// A manual check wish queued while a suppressed automatic check winds down.
+/// Carries the policy download mode and explicit download permission separately
+/// so a queued Background "Check for Updates" does not auto-download a failed
+/// build (#4314).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueuedManual {
+    pub download: bool,
+    pub explicit_download: bool,
+}
+
 /// Identifies one in-flight update check within [`RefusalGuard`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CheckId(u64);
@@ -65,15 +75,25 @@ pub enum StageClaim<S> {
 pub enum CheckNotice {
     Checking,
     Available { version: String, replacing: bool },
+    AvailableFailedLastTime { version: String, replacing: bool },
     StartDownload { replacing: bool },
     Progress(u8),
     Cancelled { replacing: bool },
     Ready { replacing: bool },
+    ReadyFailedLastTime { replacing: bool },
+    SkippedFailed,
     UpToDate { had_pending: bool },
     Failed { reason: String, replacing: bool },
 }
 
 impl CheckNotice {
+    pub fn failed_last_time(&self) -> bool {
+        matches!(
+            self,
+            Self::AvailableFailedLastTime { .. } | Self::ReadyFailedLastTime { .. }
+        )
+    }
+
     /// Optional user-facing offer/cancellation message when replacing a stage.
     pub fn offer_message(&self) -> Option<String> {
         match self {
@@ -82,6 +102,10 @@ impl CheckNotice {
                 replacing: true,
             } => Some(format!(
                 "An update ({version}) is available. Download it to update."
+            )),
+            Self::AvailableFailedLastTime { version, .. } => Some(format!(
+                "An update ({version}) is available. {}",
+                crate::failed_update::FAILED_LAST_TIME_SENTENCE
             )),
             Self::Cancelled { replacing: true } => {
                 Some("Update cancelled. Nothing was installed.".into())
@@ -105,8 +129,9 @@ struct Inner<S> {
     next_id: u64,
     active: Option<ActiveCheck>,
     /// A manual check requested while a suppressed automatic check was still
-    /// finishing (`Some(download)`, where `true` wins over `false`).
-    queued_manual: Option<bool>,
+    /// finishing; download mode and explicit download permission merge
+    /// independently.
+    queued_manual: Option<QueuedManual>,
     /// The waiting staged update and whether it was requested by the user
     /// (manual check, explicit download, or clicked Restart).
     pending: Option<(S, bool)>,
@@ -146,6 +171,19 @@ impl<S> RefusalGuard<S> {
         claim_busy: impl FnOnce() -> bool,
         publish: impl FnOnce(CheckNotice),
     ) -> BeginCheck {
+        self.begin_or_queue_with_explicit(download, manual, download, claim_busy, publish)
+    }
+
+    /// Same as [`Self::begin_or_queue`], carrying `download` (policy mode) and
+    /// `explicit_download` (user clicked Download / Restart) separately (#4314).
+    pub fn begin_or_queue_with_explicit(
+        &self,
+        download: bool,
+        manual: bool,
+        explicit_download: bool,
+        claim_busy: impl FnOnce() -> bool,
+        publish: impl FnOnce(CheckNotice),
+    ) -> BeginCheck {
         let mut inner = self.inner.lock().unwrap();
         if manual {
             if let Some((_, pending_manual)) = inner.pending.as_mut() {
@@ -153,7 +191,14 @@ impl<S> RefusalGuard<S> {
             }
             if let Some(active) = inner.active.as_mut() {
                 if active.suppressed {
-                    inner.queued_manual = Some(inner.queued_manual.unwrap_or(false) || download);
+                    let prev = inner.queued_manual.unwrap_or(QueuedManual {
+                        download: false,
+                        explicit_download: false,
+                    });
+                    inner.queued_manual = Some(QueuedManual {
+                        download: prev.download || download,
+                        explicit_download: prev.explicit_download || explicit_download,
+                    });
                     publish(CheckNotice::Checking);
                     return BeginCheck::Queued;
                 }
@@ -194,6 +239,11 @@ impl<S> RefusalGuard<S> {
     /// manual click can land between clearing `active` and freeing `busy`.
     /// Returns `Some(download)` when a manual check was queued while suppressed.
     pub fn end(&self, id: CheckId, release_busy: impl FnOnce()) -> Option<bool> {
+        self.end_queued(id, release_busy).map(|q| q.download)
+    }
+
+    /// Same as [`Self::end`], preserving both `download` and `explicit_download`.
+    pub fn end_queued(&self, id: CheckId, release_busy: impl FnOnce()) -> Option<QueuedManual> {
         let mut inner = self.inner.lock().unwrap();
         if inner.active.as_ref().is_some_and(|c| c.id == id.0) {
             inner.active = None;
@@ -216,6 +266,19 @@ impl<S> RefusalGuard<S> {
         same_build: impl FnOnce(&S) -> bool,
         publish: impl FnOnce(CheckNotice),
     ) -> StageClaim<S> {
+        self.claim_stage_with_failure(id, false, matches, same_build, publish)
+    }
+
+    /// Same as [`Self::claim_stage`], publishing [`CheckNotice::ReadyFailedLastTime`]
+    /// once under the lock when an unchanged stage previously failed to open (#4314).
+    pub fn claim_stage_with_failure(
+        &self,
+        id: CheckId,
+        failed_last_time: bool,
+        matches: impl FnOnce(&S) -> bool,
+        same_build: impl FnOnce(&S) -> bool,
+        publish: impl FnOnce(CheckNotice),
+    ) -> StageClaim<S> {
         let mut inner = self.inner.lock().unwrap();
         if Self::is_suppressed(&inner, id) {
             return StageClaim::Suppressed;
@@ -233,7 +296,11 @@ impl<S> RefusalGuard<S> {
                     *pending_manual = true;
                 }
             }
-            publish(CheckNotice::Ready { replacing: false });
+            publish(if failed_last_time {
+                CheckNotice::ReadyFailedLastTime { replacing: false }
+            } else {
+                CheckNotice::Ready { replacing: false }
+            });
             return StageClaim::Unchanged;
         }
         // Keep the authenticated old identity as evidence of the conflict. Neither
@@ -265,6 +332,35 @@ impl<S> RefusalGuard<S> {
         let inner = self.inner.lock().unwrap();
         if !Self::is_suppressed(&inner, id) {
             publish(CheckNotice::Available { version, replacing });
+        }
+    }
+
+    /// Emit [`CheckNotice::Available`] or [`CheckNotice::AvailableFailedLastTime`]
+    /// under the lock if not suppressed.
+    pub fn publish_available_outcome(
+        &self,
+        id: CheckId,
+        version: String,
+        replacing: bool,
+        failed_last_time: bool,
+        publish: impl FnOnce(CheckNotice),
+    ) {
+        let inner = self.inner.lock().unwrap();
+        if !Self::is_suppressed(&inner, id) {
+            publish(if failed_last_time {
+                CheckNotice::AvailableFailedLastTime { version, replacing }
+            } else {
+                CheckNotice::Available { version, replacing }
+            });
+        }
+    }
+
+    /// Automatic check skipped the remembered failed build without downloading
+    /// or offering it (#4314).
+    pub fn publish_skipped_failed(&self, id: CheckId, publish: impl FnOnce(CheckNotice)) {
+        let inner = self.inner.lock().unwrap();
+        if !Self::is_suppressed(&inner, id) {
+            publish(CheckNotice::SkippedFailed);
         }
     }
 
@@ -313,6 +409,20 @@ impl<S> RefusalGuard<S> {
         replacing: bool,
         publish: impl FnOnce(CheckNotice),
     ) {
+        self.finish_download_with_failure(id, staged, cancelled, replacing, false, publish);
+    }
+
+    /// Same as [`Self::finish_download`], noting when the downloaded build
+    /// previously failed to open (#4314).
+    pub fn finish_download_with_failure<E: std::fmt::Display>(
+        &self,
+        id: CheckId,
+        staged: Result<S, E>,
+        cancelled: bool,
+        replacing: bool,
+        failed_last_time: bool,
+        publish: impl FnOnce(CheckNotice),
+    ) {
         let mut discarded: Option<S> = None;
         {
             let mut inner = self.inner.lock().unwrap();
@@ -330,7 +440,11 @@ impl<S> RefusalGuard<S> {
                 match staged {
                     Ok(staged) => {
                         discarded = inner.pending.replace((staged, manual)).map(|(s, _)| s);
-                        publish(CheckNotice::Ready { replacing });
+                        publish(if failed_last_time {
+                            CheckNotice::ReadyFailedLastTime { replacing }
+                        } else {
+                            CheckNotice::Ready { replacing }
+                        });
                     }
                     Err(error) => publish(CheckNotice::Failed {
                         reason: format!("{error}. The original AppImage has been retained."),
@@ -1094,5 +1208,116 @@ mod tests {
             })
         );
         assert_eq!(h.notices(), ["disk-full"]);
+    }
+
+    #[test]
+    fn failed_last_time_available_and_ready_carry_plain_sentence_and_skip_publishes_skipped() {
+        let h = Harness::new();
+        let id = h.begin(true);
+        h.guard
+            .publish_available_outcome(id, "0.1.8761".into(), false, true, |n| {
+                assert!(n.failed_last_time());
+                let msg = n.offer_message().expect("manual failed offer has message");
+                assert!(msg.contains("0.1.8761"), "{msg}");
+                assert!(
+                    msg.contains(crate::failed_update::FAILED_LAST_TIME_SENTENCE),
+                    "{msg}"
+                );
+                h.publish(n);
+            });
+        h.end(id);
+
+        let id = h.begin(false);
+        h.guard.publish_skipped_failed(id, |n| {
+            assert_eq!(n, CheckNotice::SkippedFailed);
+            assert!(!n.failed_last_time());
+            assert_eq!(n.offer_message(), None);
+            h.publish(n);
+        });
+        h.end(id);
+
+        let id = h.begin(true);
+        let (stage, _) = Stage::new();
+        h.guard
+            .finish_download_with_failure::<&str>(id, Ok(stage), false, false, true, |n| {
+                assert_eq!(n, CheckNotice::ReadyFailedLastTime { replacing: false });
+                assert!(n.failed_last_time());
+                h.publish(n);
+            });
+        h.end(id);
+    }
+
+    #[test]
+    fn r2_queued_manual_check_in_background_mode_does_not_become_explicit_download() {
+        let h = Harness::new();
+        let id = h.begin(false);
+        h.refuse("disk-full");
+        // Background mode "Check for Updates": download=true, explicit_download=false.
+        let queued = h.guard.begin_or_queue_with_explicit(
+            true,
+            true,
+            false,
+            || panic!("busy"),
+            |n| h.publish(n),
+        );
+        assert_eq!(queued, BeginCheck::Queued);
+        assert_eq!(
+            h.guard
+                .end_queued(id, || h.busy.store(false, Ordering::SeqCst)),
+            Some(QueuedManual {
+                download: true,
+                explicit_download: false,
+            })
+        );
+
+        // Merging a second click with explicit_download=true upgrades only that bit.
+        let id2 = h.begin(false);
+        h.refuse("disk-full");
+        assert_eq!(
+            h.guard.begin_or_queue_with_explicit(
+                false,
+                true,
+                false,
+                || panic!("busy"),
+                |n| h.publish(n),
+            ),
+            BeginCheck::Queued
+        );
+        assert_eq!(
+            h.guard.begin_or_queue_with_explicit(
+                true,
+                true,
+                true,
+                || panic!("busy"),
+                |n| h.publish(n),
+            ),
+            BeginCheck::Queued
+        );
+        assert_eq!(
+            h.guard
+                .end_queued(id2, || h.busy.store(false, Ordering::SeqCst)),
+            Some(QueuedManual {
+                download: true,
+                explicit_download: true,
+            })
+        );
+    }
+
+    #[test]
+    fn r2_claim_stage_unchanged_publishes_failed_last_time_once_under_lock() {
+        let h = Harness::new();
+        let (stage, _) = Stage::new();
+        h.guard.set_pending(stage, true);
+        let id = h.begin(true);
+        let mut emitted = Vec::new();
+        let claim =
+            h.guard
+                .claim_stage_with_failure(id, true, |_| true, |_| true, |n| emitted.push(n));
+        assert!(matches!(claim, StageClaim::Unchanged));
+        assert_eq!(
+            emitted,
+            vec![CheckNotice::ReadyFailedLastTime { replacing: false }]
+        );
+        h.end(id);
     }
 }

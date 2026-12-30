@@ -530,6 +530,78 @@ fn a_refused_update_relaunch_forwards_its_reason_to_the_running_instance() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn r2_rolled_back_second_start_forwards_notice_and_persists_record() {
+    use std::io::BufRead as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = tempfile::tempdir().unwrap();
+    let state = home.path().join("state/okilum");
+    std::fs::create_dir_all(&state).unwrap();
+    let stage = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(home.path())
+        .unwrap();
+    let expected = serde_json::json!({
+        "schema": 1,
+        "platform": "linux-appimage",
+        "channel": "beta",
+        "build": 8761,
+        "version": "0.1.8761",
+        "source": "1".repeat(40),
+        "filename": "Okilum-x86_64.AppImage",
+        "sha256": "a".repeat(64),
+        "size": 1024,
+        "key": "okilum/linux/builds/8761/Okilum-x86_64.AppImage",
+        "fingerprint": okilum_appimage::FINGERPRINT,
+        "provenance_sha256": "c".repeat(64),
+    });
+    std::fs::write(
+        stage.path().join("expected.json"),
+        serde_json::to_vec(&expected).unwrap(),
+    )
+    .unwrap();
+
+    let lock = std::fs::File::create(state.join("reader-instance.lock")).unwrap();
+    lock.lock().unwrap();
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let endpoint =
+        serde_json::json!({ "port": port, "pid": std::process::id(), "nonce": "running" });
+    std::fs::write(state.join("reader-instance.json"), endpoint.to_string()).unwrap();
+
+    let mut child = okilum(home.path(), false)
+        .env("OKILUM_APPIMAGE_ROLLED_BACK", stage.path())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let (mut stream, _) = listener.accept().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(&mut stream)
+        .read_line(&mut line)
+        .unwrap();
+    stream.write_all(b"OK\n").unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+
+    let payload: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(payload["nonce"].as_str(), Some("running"));
+    assert_eq!(
+        payload["update_rolled_back"].as_bool(),
+        Some(true),
+        "forwarded request omitted update_rolled_back: {line}"
+    );
+    let saved = okilum_appimage::FailedUpdate::load(
+        &state.join(okilum_appimage::failed_update::RECORD_FILE),
+    )
+    .expect("rollback record must be saved before instance handover");
+    assert_eq!(saved.build, 8761);
+    assert!(saved.notice_unread);
+}
+
 /// #4289: opposite order — the helper's start owns the lock first, and the
 /// user's ordinary start (or deep link) forwards to it without any refusal.
 #[cfg(target_os = "linux")]
@@ -637,6 +709,7 @@ mod update_restart_round2 {
             single_file: false,
             new_draft: false,
             update_refused: None,
+            update_rolled_back: false,
         }
     }
 
@@ -892,6 +965,7 @@ mod update_restart_round2 {
             new_draft: None,
             draft_activation_token: None,
             update_refused: None,
+            update_rolled_back: false,
         };
         let Instance::Primary(lock, rx) =
             connect_reopening(state.clone(), bare_intent(), None, vec![dashboard_req]).unwrap()
@@ -952,6 +1026,7 @@ mod update_restart_round2 {
             new_draft: None,
             draft_activation_token: None,
             update_refused: None,
+            update_rolled_back: false,
         };
         let Instance::Primary(lock, rx) =
             connect_reopening(state.clone(), bare_intent(), None, vec![topic_req]).unwrap()
@@ -2275,6 +2350,7 @@ mod update_restart_round2 {
             new_draft: None,
             draft_activation_token: None,
             update_refused: None,
+            update_rolled_back: false,
         };
         let Instance::Primary(lock, rx) =
             connect_reopening(state.clone(), bare_intent(), None, vec![reopen_req]).unwrap()

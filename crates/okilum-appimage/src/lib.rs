@@ -21,6 +21,7 @@ use std::{
 pub mod channel;
 pub mod desktop;
 mod doh;
+pub mod failed_update;
 pub mod installation;
 mod launch_notice;
 pub mod refusal_guard;
@@ -28,12 +29,17 @@ pub mod unpacked;
 #[macro_use]
 pub mod recovery;
 pub mod xdg;
+pub use failed_update::{
+    decide_release, FailedUpdate, FailedUpdateTracker, ReleasePolicy, FAILED_LAST_TIME_SENTENCE,
+    RESTORED_MESSAGE,
+};
 pub use launch_notice::{take_launch_notice, LaunchNotice, Refusal};
 pub use recovery::{
     cli_restore_previous_update, enter_managed, EnterManaged, RESTORE_FLAG, ROLLED_BACK_ENV,
 };
 pub use refusal_guard::{
-    BeginCheck, CheckId, CheckNotice, RefusalGuard, RefuseOutcome, RefuseStatus, StageClaim,
+    BeginCheck, CheckId, CheckNotice, QueuedManual, RefusalGuard, RefuseOutcome, RefuseStatus,
+    StageClaim,
 };
 
 pub const FINGERPRINT: &str = "7FFE9F27ECC8E253E45BAEA08AACBFB2C9E47882";
@@ -1905,6 +1911,252 @@ pub fn confirm_startup(
         }
     }
     Ok(true)
+}
+
+/// Path to the bundled `gpgv` binary beside the running executable.
+pub fn gpgv_path() -> Result<PathBuf> {
+    Ok(std::env::current_exe()?
+        .parent()
+        .context("Missing AppDir")?
+        .join("gpgv"))
+}
+
+/// Run a blocking network/check step on a helper thread with a hard deadline.
+pub fn check_before<T: Send + 'static>(
+    deadline: Instant,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    ensure!(Instant::now() < deadline, "The update check timed out");
+    let (finished, result) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new().spawn(move || {
+        let _ = finished.send(work());
+    })?;
+    match result.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(result) if Instant::now() < deadline => result,
+        Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            anyhow::bail!("The update check timed out")
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            anyhow::bail!("The update check stopped unexpectedly")
+        }
+    }
+}
+
+/// Run recovery, target detection, HTTP setup and channel discovery under `deadline`.
+pub fn discover_channel_for_check(
+    preference: &Path,
+    current: u64,
+    source_commit: &str,
+    verifier: &Path,
+    allow_doh: bool,
+    deadline: Instant,
+    metadata_deadline: Instant,
+) -> Result<(Target, UpdateHttp, channel::Resolution)> {
+    let preference = preference.to_path_buf();
+    let verifier = verifier.to_path_buf();
+    let source = source_commit.to_owned();
+    check_before(deadline, move || {
+        recover_interrupted()?;
+        let target = Target::detect()?;
+        let http = UpdateHttp::for_check(allow_doh, metadata_deadline)?;
+        let resolution = channel::discover(
+            &preference,
+            current,
+            &source,
+            &verifier,
+            &http,
+            metadata_deadline,
+        )?;
+        Ok((target, http, resolution))
+    })
+}
+
+/// Run recovery, target detection, HTTP setup, channel resolution and release
+/// check under `deadline`, returning `None` if `is_suppressed()` became true
+/// before the release check.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn discover_and_check_release(
+    preference: &Path,
+    current: u64,
+    source_commit: &str,
+    verifier: &Path,
+    allow_doh: bool,
+    deadline: Instant,
+    metadata_deadline: Instant,
+    on_channel: impl FnOnce(channel::Channel, bool),
+    is_suppressed: impl FnOnce() -> bool,
+) -> Result<Option<(Target, UpdateHttp, bool, Option<Release>)>> {
+    let (target, http, resolution) = discover_channel_for_check(
+        preference,
+        current,
+        source_commit,
+        verifier,
+        allow_doh,
+        deadline,
+        metadata_deadline,
+    )?;
+    let used_fallback_dns = http.used_fallback_dns();
+    let chosen = resolution.commit(preference)?;
+    on_channel(chosen, used_fallback_dns);
+    if is_suppressed() {
+        return Ok(None);
+    }
+    let beta = chosen == channel::Channel::Beta;
+    let (v, h) = (verifier.to_path_buf(), http.clone());
+    let release = check_before(deadline, move || {
+        check(beta, current, &v, &h, metadata_deadline)
+    })?;
+    Ok(Some((target, http, beta, release)))
+}
+
+/// Run one AppImage check/download cycle inside `GUARD`, applying the
+/// remembered failed-update policy and emitting all status updates via `publish`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_check_worker(
+    id: CheckId,
+    guard: &RefusalGuard<Staged>,
+    failed: &FailedUpdateTracker,
+    preference: PathBuf,
+    current_version: &str,
+    source_commit: &str,
+    allow_doh: bool,
+    download: bool,
+    manual: bool,
+    explicit_download: bool,
+    deadline: Instant,
+    metadata_deadline: Instant,
+    on_channel: impl FnOnce(channel::Channel, bool),
+    begin_download: impl FnOnce() -> std::sync::Arc<std::sync::atomic::AtomicBool>,
+    finish_download: impl FnOnce(Box<dyn FnOnce(bool) + '_>),
+    publish: impl Fn(CheckNotice),
+) {
+    let publish = &publish;
+    let mut replacing = false;
+    let result = (|| -> Result<()> {
+        let verifier = gpgv_path()?;
+        let Some((target, http, beta, release)) = discover_and_check_release(
+            &preference,
+            current_version.parse()?,
+            source_commit,
+            &verifier,
+            allow_doh,
+            deadline,
+            metadata_deadline,
+            on_channel,
+            || guard.suppressed(id),
+        )?
+        else {
+            return Ok(());
+        };
+        match release {
+            Some(release) => {
+                let (should_download, failed_last_time) =
+                    match failed.decide(&release, manual, explicit_download) {
+                        ReleasePolicy::SkipFailedAuto => {
+                            guard.publish_skipped_failed(id, publish);
+                            return Ok(());
+                        }
+                        ReleasePolicy::OfferFailedManual { download } => (download, true),
+                        ReleasePolicy::Proceed => (download, false),
+                    };
+                let previous = match guard.claim_stage_with_failure(
+                    id,
+                    failed_last_time,
+                    |staged| staged.release() == &release,
+                    |staged| staged.release().build == release.build,
+                    publish,
+                ) {
+                    StageClaim::Suppressed | StageClaim::Unchanged => return Ok(()),
+                    StageClaim::BuildConflict => anyhow::bail!(
+                        "The signed identity for this update build changed. Check for updates again"
+                    ),
+                    StageClaim::Replace(previous) => previous,
+                };
+                replacing = previous.is_some();
+                if !should_download {
+                    drop(previous);
+                    guard.publish_available_outcome(
+                        id,
+                        release.version,
+                        replacing,
+                        failed_last_time,
+                        publish,
+                    );
+                    return Ok(());
+                }
+                let token = begin_download();
+                if !guard.begin_download(id, token.clone(), replacing, publish) {
+                    drop(previous);
+                    finish_download(Box::new(|_| {}));
+                    return Ok(());
+                }
+                let staged = Staged::prepare_cancellable(
+                    previous,
+                    target,
+                    release,
+                    beta,
+                    &verifier,
+                    &http,
+                    &token,
+                    |percent| guard.progress(id, &token, percent, publish),
+                );
+                let mut staged = Some(staged);
+                finish_download(Box::new(move |cancelled| {
+                    if let Some(staged) = staged.take() {
+                        guard.finish_download_with_failure(
+                            id,
+                            staged,
+                            cancelled,
+                            replacing,
+                            failed_last_time,
+                            publish,
+                        );
+                    }
+                }));
+            }
+            None => guard.publish_up_to_date(id, publish),
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let reason = format!("{error}. The original AppImage has been retained.");
+        guard.publish_error(id, reason, replacing, publish);
+    }
+}
+
+/// Confirm an update start and report delayed/failed messages to `on_error`.
+/// Returns `Some(was_delayed)` on confirmation, `None` on fatal failure.
+pub fn confirm_startup_messages(
+    build: &str,
+    source: &str,
+    mut on_error: impl FnMut(String),
+) -> Option<bool> {
+    let mut delayed = false;
+    let confirmed = confirm_startup(build, source, |error| {
+        delayed = true;
+        on_error(format!(
+            "Okilum could not record that this update works: {error:#}. It keeps trying. If you quit before that, the previous version may come back."
+        ));
+    });
+    if let Err(error) = confirmed {
+        on_error(format!(
+            "Update startup confirmation failed: {error}. Run with {RESTORE_FLAG} or restore previous.AppImage beside this file."
+        ));
+        return None;
+    }
+    Some(delayed)
+}
+
+/// Record the running managed build after `confirm_startup` succeeds (#2455).
+pub fn record_confirmed_running(build: &str) -> Result<()> {
+    if let (Some(home), Some(image), Ok(build)) = (
+        std::env::var_os("HOME"),
+        std::env::var_os("APPIMAGE"),
+        build.parse::<u64>(),
+    ) {
+        installation::record_running(Path::new(&home), Path::new(&image), build)?;
+    }
+    Ok(())
 }
 
 /// The installed AppImage and its build, if the receipt directory expects
