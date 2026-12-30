@@ -753,7 +753,7 @@ def write_fixtures(vault, specs):
             target.write_bytes(data)
             continue
         if kind == 'png':
-            command('convert', '-size', '400x500', f'xc:{spec["color"]}', str(target))
+            command('convert', '-size', spec.get('size', '400x500'), f'xc:{spec["color"]}', str(target))
             continue
         if kind == 'pdf':
             command(sys.executable, str(ROOT / 'scripts/qa/make-pdf-fixture.py'),
