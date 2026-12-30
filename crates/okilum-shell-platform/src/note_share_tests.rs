@@ -152,6 +152,11 @@ fn a_share_uploads_the_note_publicly_for_30_days_and_returns_the_short_link() {
     assert!(body.contains("filename=\"Trip plan.md\""), "{body}");
     assert!(body.contains("text/markdown"), "{body}");
     assert!(body.contains("# Trip plan\n\nPack the tent.\n"), "{body}");
+    let page = server
+        .seen
+        .recv_timeout(Duration::from_secs(2))
+        .expect("sharing should attempt to publish a readable page");
+    assert!(page.head.starts_with("PUT /t/"), "{}", page.head);
     assert_eq!(
         snapshot(vault.path()),
         before,
