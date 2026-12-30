@@ -57,6 +57,7 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.dismiss_link_click_notices(window, cx);
         self.cancel_workspace_restore();
         self.ui_state.now_page = false;
         #[cfg(target_os = "macos")]

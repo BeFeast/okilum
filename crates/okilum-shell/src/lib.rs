@@ -695,12 +695,14 @@ struct Reader {
     /// Transient "− 110% + Reset" overlay after a note text zoom (#1652).
     zoom_hud: reader_text_zoom::Hud,
     link_notice: Option<reader_toast::Notice>,
+    link_click_notice: Option<reader_toast::Notice>,
     displayed_deleted_notice: Option<(String, reader_deleted_note::Disk)>,
     deleted_notice_generation: u64,
     /// «Save the deleted note?» is open; a second navigation does not stack another.
     deleted_note_asking: bool,
     /// The active pane's notice and the other pane's, as last shown.
     displayed_notice: [Option<reader_toast::Notice>; 2],
+    displayed_link_click_notice: Option<reader_toast::Notice>,
     displayed_choices: Vec<(String, Option<String>)>,
     displayed_recovery: Option<(String, u64)>,
     /// The «Restore unsaved edits» notice on screen, removed as soon as the
@@ -717,6 +719,7 @@ struct Reader {
     displayed_history_notice: Option<(uuid::Uuid, uuid::Uuid, String)>,
     history_notice_generation: u64,
     notice_generation: u64,
+    link_click_generation: u64,
     #[allow(dead_code)]
     toast_subscription: Option<Subscription>,
     /// The active document's pane-owned state (#773).

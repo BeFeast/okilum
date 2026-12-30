@@ -80,6 +80,7 @@ pub mod platform;
 pub mod reader_cache;
 pub mod reader_capture;
 pub mod reader_confirm;
+pub mod startup_vault;
 // The source edit to painted frame timings in the diagnostic log.
 pub mod reader_editor_latency;
 pub mod reader_feedback;

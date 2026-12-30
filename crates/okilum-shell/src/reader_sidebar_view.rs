@@ -777,7 +777,7 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.link_notice = None;
+        self.link_click_notice = None;
         self.pane.link_choices.clear();
         if path.is_empty() {
             if self.project_navigation.active.is_some() {
@@ -807,7 +807,7 @@ impl Reader {
         }
         self.sync_tree();
         if self.tree.hidden_by_preference(path) {
-            self.link_notice = Some("This folder is hidden from the tree.".into());
+            self.set_link_click_notice("This folder is hidden from the tree.");
             cx.notify();
             return;
         }
@@ -819,7 +819,7 @@ impl Reader {
             } else {
                 "This folder is not in the tree yet."
             };
-            self.link_notice = Some(notice.into());
+            self.set_link_click_notice(notice);
             cx.notify();
             return;
         }

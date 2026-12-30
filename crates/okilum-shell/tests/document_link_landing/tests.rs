@@ -856,7 +856,7 @@ fn reader_properties_parse_on_open_and_links_navigate(cx: &mut gpui::TestAppCont
         // for the navigation below).
         v.open_property_link("nowhere");
         assert_eq!(v.current_rel(), "plan.md");
-        assert!(v.link_notice_shown());
+        assert!(v.link_click_notice_shown());
         v.open_property_link("menu");
     });
     visual.run_until_parked();
@@ -865,6 +865,74 @@ fn reader_properties_parse_on_open_and_links_navigate(cx: &mut gpui::TestAppCont
         assert!(v.properties().as_ref().unwrap().is_empty(), "menu has none");
     });
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[gpui::test]
+fn ambiguous_property_link_offers_choices_in_link_click_toast(cx: &mut gpui::TestAppContext) {
+    use okilum_core::vault::Resolution;
+    use std::time::Duration;
+    cx.update(|cx| {
+        harness::test_init(cx);
+        harness::bind_keys(cx);
+    });
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("vault");
+    std::fs::create_dir_all(root.join("a")).unwrap();
+    std::fs::create_dir_all(root.join("b")).unwrap();
+    std::fs::write(root.join("a/ambig.md"), "# In A\n").unwrap();
+    std::fs::write(root.join("b/ambig.md"), "# In B\n").unwrap();
+    std::fs::write(
+        root.join("start.md"),
+        "---\npick: \"[[ambig]]\"\n---\n# Start\n",
+    )
+    .unwrap();
+    let (view, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root.clone()),
+            note: Some("start.md".into()),
+            index_dir: Some(fixture.path().join("index")),
+            session_directory: Some(fixture.path().join("state")),
+            ..Launch::default()
+        },
+    );
+    visual.run_until_parked();
+    for _ in 0..600 {
+        if view.read_with(visual, |v| v.vault().inventory_scanned) {
+            break;
+        }
+        visual.executor().advance_clock(Duration::from_millis(50));
+        visual.run_until_parked();
+    }
+    view.read_with(visual, |v| {
+        assert!(v.vault().inventory_scanned);
+        assert!(matches!(
+            v.vault().resolve_from("ambig", "start.md"),
+            Resolution::Ambiguous { .. }
+        ));
+    });
+    view.update(visual, |v| v.open_property_link("ambig"));
+    visual.run_until_parked();
+    view.read_with(visual, |v| {
+        assert_eq!(v.current_rel(), "start.md");
+        assert!(v.link_click_notice_shown());
+        assert_eq!(v.link_choice_count(), 2);
+    });
+    assert!(visual.debug_bounds("reader-link-click-toast").is_some());
+    // The next dead link does not keep the choices of this one.
+    view.update(visual, |v| v.open_property_link("nowhere"));
+    view.read_with(visual, |v| assert_eq!(v.link_choice_count(), 0));
+    view.update(visual, |v| v.open_property_link("ambig"));
+    visual.run_until_parked();
+    view.update(visual, |v| v.activate_link_choice(0));
+    visual.run_until_parked();
+    view.read_with(visual, |v| {
+        assert!(
+            matches!(v.current_rel(), "a/ambig.md" | "b/ambig.md"),
+            "chooser opens a candidate"
+        );
+        assert!(!v.link_click_notice_shown());
+    });
 }
 
 #[gpui::test]
