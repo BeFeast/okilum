@@ -1,15 +1,16 @@
 --- a/src/window.rs
 +++ b/src/window.rs
-@@ -2359,3 +2359,5 @@
+@@ -2359,3 +2359,6 @@
                      || scene_animation_interval.get().is_some()
 -                    || high_rate_input;
-+                    // Keep ProMotion at high refresh during input. On Wayland an
-+                    // empty present arms another callback and delays the next input.
-+                    || (cfg!(target_os = "macos") && high_rate_input);
++                    // An empty present arms a Wayland callback or restarts the
++                    // X11 refresh interval, delaying the next input frame.
++                    || (high_rate_input
++                        && !cfg!(any(target_os = "linux", target_os = "freebsd")));
                  if should_draw {
-@@ -10358,2 +10360,32 @@
+@@ -10358,2 +10361,35 @@
      #[gpui::test]
-+    fn input_burst_presents_only_for_redraw_or_promotion(cx: &mut TestAppContext) {
++    fn input_burst_respects_platform_presentation_policy(cx: &mut TestAppContext) {
 +        let window = cx.add_window(|_, _| Empty);
 +        let platform = cx.test_window(window.into());
 +        assert!(platform.simulate_scheduled_frame());
@@ -29,7 +30,10 @@
 +        assert!(platform.simulate_scheduled_frame());
 +        assert!(platform.frame_scheduled(), "dirty frame must present");
 +        assert!(platform.simulate_scheduled_frame());
-+        assert_eq!(platform.frame_scheduled(), cfg!(target_os = "macos"));
++        assert_eq!(
++            platform.frame_scheduled(),
++            !cfg!(any(target_os = "linux", target_os = "freebsd"))
++        );
 +
 +        platform.simulate_frame_request(RequestFrameOptions {
 +            require_presentation: true,

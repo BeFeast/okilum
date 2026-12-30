@@ -30,7 +30,7 @@
         },
         {
           "path": "../patches/gpui/0006-input-burst-presentation.diff",
-          "sha256": "b545421f103deb22ecb05845df6ded983af4dc462406d86a0177d41f850accd9"
+          "sha256": "aae1e301fb4e0c3186faca5f0aed06375f67dd36150d49732b7754f4fa09a41b"
         }
       ],
       "changed_files": [
@@ -41,7 +41,7 @@
         "src/window.rs"
       ],
       "generated_path": "vendor/gpui-0.3.0",
-      "tree_sha256": "e722624af31cd5a144aa360c7e16d339536ff6197c82d3dafa3ee92b3a9525d6"
+      "tree_sha256": "44060c35702c0b8cddebaa7af7b9f4c1c26bb8c4d37e40b38e66e9867be83607"
     },
     {
       "package": "gpui_platform_linux",

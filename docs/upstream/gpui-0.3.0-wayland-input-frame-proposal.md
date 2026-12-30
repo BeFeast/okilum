@@ -7,11 +7,19 @@ separate approval.
 ## Implementation
 
 [`0006-input-burst-presentation.diff`](../../scripts/patches/gpui/0006-input-burst-presentation.diff)
-limits the final input-only reason to present to macOS. GPUI 0.3.0 exposes no
-per-display VRR capability here. A target check preserves ProMotion without
-extending the platform API or guessing from a nominal refresh rate. It also
-keeps the previous behavior on fixed-rate Mac displays and skips input-only
-presents on all other targets, including X11 and Windows with VRR.
+skips input-only presents on Linux and FreeBSD, covering Wayland and X11.
+GPUI 0.3.0 exposes no per-display VRR capability here. A target check keeps
+the existing behavior on macOS (including ProMotion), Windows and every other
+target without extending the platform API. On Linux and FreeBSD the check
+also applies to VRR displays.
+
+On X11 an empty present can delay the next input frame as well as cost work.
+After `renderer.draw(scene)`, `X11Window::draw` updates `last_present_finished`.
+The [X11 input patch](../../scripts/patches/gpui_platform_linux/0003-x11-frame-after-input.diff)
+calls `refresh_after_input` after the event batch. Its `should_defer_input_frame`
+defers an early frame to the periodic timer when less than one refresh interval
+has elapsed since that present. This follows from the code. The latency
+measurements below cover Wayland only.
 
 The tracker still participates in pacing and inactive-window throttling.
 Callbacks run before the decision as before. Dirty and forced draws still
@@ -19,11 +27,11 @@ present, as do pending scenes, animations and explicit presentation requests.
 The [manifest](../../scripts/gpui-0.3.0/manifest.json) pins both the diff and
 the resulting source tree.
 
-The GPUI test `input_burst_presents_only_for_redraw_or_promotion` records six
+The GPUI test `input_burst_respects_platform_presentation_policy` records six
 inputs and checks that the tracker is active. The test window schedules a
 compositor callback on every present. After the dirty frame the callback must
-run, then the clean window must park except on macOS. An explicit request must
-still present. Compare separate builds of the parent and patched trees for
+run, then the clean window must park on Linux and FreeBSD and keep presenting
+elsewhere. An explicit request must still present. Compare separate builds for
 latency. The target check has no runtime switch.
 
 ## Problem
