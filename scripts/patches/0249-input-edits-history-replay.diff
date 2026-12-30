@@ -1,0 +1,108 @@
+diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
+--- a/crates/base/src/input/base/state.rs
++++ b/crates/base/src/input/base/state.rs
+@@ -184,10 +184,16 @@
+ /// this snapshot remains associated with its event when updates are queued.
+ #[derive(Clone)]
+ pub struct InputEditsEvent {
++    history_replay: bool,
+     edits: Vec<(InputEdit, Rope)>,
+ }
+ 
+ impl InputEditsEvent {
++    /// Whether this change was emitted while replaying undo or redo.
++    pub fn is_history_replay(&self) -> bool {
++        self.history_replay
++    }
++
+     /// The edits and the text after each edit, in application order.
+     pub fn edits(&self) -> &[(InputEdit, Rope)] {
+         &self.edits
+@@ -689,6 +695,7 @@
+     pub(super) last_gutter_bounds: Option<Bounds<Pixels>>,
+     pub(super) last_selected_range: Option<CursorSelection>,
+     /// The current edit batch, copied into an event when a change is emitted.
++    emitting_replay: bool,
+     pub(super) last_input_edits: Vec<(InputEdit, Rope)>,
+     pub(super) selecting: bool,
+     /// Source carets sharing the pressed X at a bidi run boundary, with their
+@@ -1468,6 +1475,7 @@
+             revealed_viewport: None,
+             last_gutter_bounds: None,
+             last_selected_range: None,
++            emitting_replay: false,
+             last_input_edits: Vec::new(),
+             column_select_start: None,
+             last_cursor: None,
+@@ -2681,6 +2689,7 @@
+             )];
+         }
+         cx.emit(InputEditsEvent {
++            history_replay: self.emitting_replay,
+             edits: self.last_input_edits.clone(),
+         });
+         cx.emit(InputEvent::Change);
+@@ -5279,6 +5288,14 @@
+     }
+ 
+     fn replay_history(&mut self, undo: bool, window: &mut Window, cx: &mut Context<Self>) {
++        // Capture the origin on the event itself, before queued delivery.
++        // replaying_history only controls normalization for token-aware inputs.
++        let previous = std::mem::replace(&mut self.emitting_replay, true);
++        self.apply_history(undo, window, cx);
++        self.emitting_replay = previous;
++    }
++
++    fn apply_history(&mut self, undo: bool, window: &mut Window, cx: &mut Context<Self>) {
+         if !self.is_editable() {
+             cx.propagate();
+             return;
+@@ -13182,6 +13199,48 @@
+     }
+ 
+     #[gpui::test]
++    fn input_edits_report_replay_even_for_autoformat_backspace(cx: &mut TestAppContext) {
++        cx.update(crate::init);
++        let view = InputView::build_editor(cx, |state| state);
++        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
++        let input = view.input;
++        let events = Rc::new(std::cell::RefCell::new(Vec::new()));
++        let seen = events.clone();
++        let _subscription = cx.update(|_, cx| {
++            cx.subscribe(&input, move |_, event: &InputEditsEvent, _| {
++                seen.borrow_mut().push(event.is_history_replay());
++            })
++        });
++        cx.update(|window, cx| {
++            cx.write_to_clipboard(ClipboardItem::new_string("p".into()));
++            input.update(cx, |state, cx| {
++                state.replace_text_in_range(None, "a", window, cx);
++                state.backspace(&Backspace, window, cx);
++                state.paste(&Paste, window, cx);
++                state.trigger_undo(window, cx);
++                state.trigger_redo(window, cx);
++                assert_eq!(state.value().as_ref(), "p");
++                state.set_typed_text_hook(Some(Rc::new(|ctx, _| {
++                    let pos = ctx.selection.start + 1;
++                    Some(TypedEdit {
++                        insert_typed: true,
++                        edits: vec![(pos..pos, ")".into())],
++                        selection: pos..pos,
++                    })
++                })));
++                state.replace_text_in_range(None, "(", window, cx);
++                assert_eq!(state.value().as_ref(), "p()");
++                state.backspace(&Backspace, window, cx);
++                assert_eq!(state.value().as_ref(), "p(");
++            });
++        });
++        assert_eq!(
++            events.borrow().as_slice(),
++            &[false, false, false, true, true, false, false, true]
++        );
++    }
++
++    #[gpui::test]
+     fn input_edits_events_preserve_queued_changes_and_undo(cx: &mut TestAppContext) {
+         let view = InputView::build_textarea(cx, |state| state.default_value("hello"));
+         let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
