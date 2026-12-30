@@ -130,6 +130,10 @@ fn appimage_can_extract() -> bool {
         return false;
     }
     #[cfg(test)]
+    if std::env::var_os("OKILUM_TEST_EXTRACT_NOEXEC").is_some() {
+        return false;
+    }
+    #[cfg(test)]
     if let Some(kib) = std::env::var_os("OKILUM_TEST_EXTRACT_FREE_KIB")
         .and_then(|v| v.to_str().and_then(|s| s.parse::<u64>().ok()))
     {
@@ -138,6 +142,10 @@ fn appimage_can_extract() -> bool {
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) } != 0 {
         return true;
+    }
+    // The runtime runs the extracted AppRun from there.
+    if stat.f_flag & libc::ST_NOEXEC != 0 {
+        return false;
     }
     (stat.f_bavail as u128) * (stat.f_frsize as u128) >= u128::from(EXTRACT_FALLBACK_MIN_KIB) * 1024
 }
@@ -678,6 +686,12 @@ unpacked_complete_sh() {
 appimage_can_extract_sh() {
     if test "${TMPDIR+x}" = x; then _ae_dir=$TMPDIR; else _ae_dir=/tmp; fi
     test -n "$_ae_dir" && test -d "$_ae_dir" && test -w "$_ae_dir" && test -x "$_ae_dir" || return 1
+    # The runtime runs the extracted AppRun from there: not on a noexec mount.
+    _ae_probe=$(mktemp "$_ae_dir/.okilum-exec.XXXXXX" 2>/dev/null) || return 1
+    _ae_rc=0
+    { printf '#!/bin/sh\n' > "$_ae_probe" && chmod 700 "$_ae_probe" && "$_ae_probe"; } 2>/dev/null || _ae_rc=$?
+    rm -f -- "$_ae_probe"
+    test "$_ae_rc" -eq 0 || return 1
     _ae_out=$(df -kP -- "$_ae_dir" 2>/dev/null) || return 0
     _ae_line=${_ae_out##*'
 '}

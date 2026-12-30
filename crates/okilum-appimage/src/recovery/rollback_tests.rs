@@ -167,6 +167,14 @@ fn template() -> &'static Path {
                         .into(),
                 );
             }
+            // A noexec mount needs root: without the mode bit the kernel answers alike.
+            for bin in ["bin", "bin-all"] {
+                script(
+                    root.join(bin).join("chmod"),
+                    "#!/bin/sh\n[ -z \"${FAKE_NOEXEC:-}\" ] || exit 0\nexec /usr/bin/chmod \"$@\"\n"
+                        .into(),
+                );
+            }
             // Reached only by a test that sets DISPLAY.
             script(
                 root.join("bin/notify-send"),
@@ -1990,6 +1998,36 @@ fn proofless_sealed_tree_starts_when_extract_dir_is_full_or_unwritable() {
     );
     assert!(ro_rust_ready, "Rust tree_ready when TMPDIR is not writable");
 
+    // 1b'. A noexec extraction directory with room: AppRun could not run there.
+    let noexec = Fault {
+        env: vec![
+            ("TMPDIR", tmp_ok.display().to_string()),
+            ("FAKE_DF_AVAIL_KIB", "1048576".into()),
+            ("FAKE_NOEXEC", "1".into()),
+        ],
+        ..NONE
+    };
+    assert_eq!(
+        install
+            .start(How::Launcher, &[], &noexec)
+            .unwrap_or_default(),
+        [format!("unpacked-{SEALED_OLD}")],
+        "shell: noexec TMPDIR"
+    );
+    unsafe {
+        std::env::set_var("TMPDIR", &tmp_ok);
+        std::env::set_var("OKILUM_TEST_EXTRACT_NOEXEC", "1");
+    }
+    let program = image_command(&install.image, &[], None)
+        .get_program()
+        .to_owned();
+    unsafe { std::env::remove_var("OKILUM_TEST_EXTRACT_NOEXEC") };
+    assert_eq!(
+        program,
+        crate::unpacked::runtime_binary(&install.tree(SEALED_OLD)).as_os_str(),
+        "Rust: noexec TMPDIR"
+    );
+
     // 1c. With room in TMPDIR: both shell and Rust still start the AppImage.
     let room_fault = Fault {
         env: vec![
@@ -2004,6 +2042,11 @@ fn proofless_sealed_tree_starts_when_extract_dir_is_full_or_unwritable() {
             .unwrap_or_default(),
         [format!("image-{SEALED_OLD}")],
         "shell: proofless 8785 with room must start AppImage"
+    );
+    assert_eq!(
+        fs::read_dir(&tmp_ok).unwrap().count(),
+        0,
+        "the probe is removed"
     );
     unsafe {
         std::env::set_var("TMPDIR", &tmp_ok);

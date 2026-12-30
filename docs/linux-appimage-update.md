@@ -200,7 +200,8 @@ proof is a `.unpacked-active` that names the build, as it was for them, or,
 during a restore, the stage that recorded the build as usable. Builds from
 `8785` onward must carry `.okilum-tree`; without it, the AppImage runs and the
 background unpack replaces the tree (#4272), except when the extraction folder
-(`TMPDIR` if set, else `/tmp`) is not writable or has less than 512 MiB free:
+(`TMPDIR` if set, else `/tmp`) is not writable, is mounted `noexec` or has less
+than 512 MiB free:
 then a selected or stage-proven tree with no proof at all still starts so an
 upgrade from a pre-8785 helper keeps opening. A present but mismatched
 `.okilum-tree` still always rejects the tree. The background unpack repairs a
