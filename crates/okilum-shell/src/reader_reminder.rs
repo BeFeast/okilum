@@ -233,10 +233,9 @@ pub(super) fn editor_menu(menu: NativeMenu, facts: &MenuFacts, cx: &App) -> Nati
             .is_some_and(|clipboard| clipboard.0.has_content());
     let code_block = code_block.zip(editor.as_deref());
     let (markdown, web_search) = facts.2.borrow().as_ref().map_or((false, None), |s| {
-        let live = s.markdown
-            && s.reader
-                .upgrade()
-                .is_some_and(|e| e.read(cx).live_preview_shown());
+        let live = s.reader.upgrade().filter(|_| s.markdown);
+        let live = live.and_then(|reader| reader.read(cx).live_preview_parse());
+        let live = live.as_ref().map(|parsed| parsed.as_deref());
         (
             s.markdown,
             okilum_shell_text::web_search::editor_search_url(&s.source, s.selection.clone(), live),

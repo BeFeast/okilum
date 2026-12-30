@@ -4,11 +4,13 @@ use std::ops::Range;
 
 use okilum_core::{
     source_classifier::{self, decorations, Classification},
-    source_projection::{self, Active, Snapshot},
+    source_projection::Projection,
 };
 use okilum_shell_editor::projection::SourceSnapshot;
 use unicode_segmentation::UnicodeSegmentation as _;
 use url::Url;
+
+use crate::source_presentation::CachedProvider;
 
 pub const LABEL: &str = "Search the Web";
 pub const MAX_QUERY_CHARS: usize = 1000;
@@ -16,11 +18,6 @@ pub const MAX_QUERY_CHARS: usize = 1000;
 /// takes six characters of it.
 const MAX_URL_BYTES: usize = 2000;
 const SEARCH_BASE: &str = "https://www.google.com/search";
-/// The menu is built on the UI thread: classify only this much of a long note.
-const CLASSIFY_BYTES: usize = 64 * 1024;
-/// Otherwise only the paragraphs from the start of the selection, up to this
-/// much and the end of the paragraph there: far more than a query holds.
-const WINDOW_BYTES: usize = 8 * 1024;
 
 /// Normalize selected text and build `https://www.google.com/search?q=<text>`.
 ///
@@ -75,103 +72,45 @@ pub fn search_url(selected: &str) -> Option<String> {
         .map(String::from)
 }
 
-/// Build the search URL for an editor selection in either Live Preview
-/// (visible text without Markdown syntax) or Source (exact selected source).
+/// Build the search URL for an editor selection. `live` is `None` in Source,
+/// which searches for the selected source, and in Live Preview the parse that
+/// draws the note, if there is one.
+///
+/// Live Preview never parses here, on the UI thread, and never guesses: a part
+/// of a note parsed alone can show the hidden address of a link. Without a parse
+/// of exactly this text there is no search. A note beyond the parse limits is
+/// drawn as source, so its visible text is the source.
 pub fn editor_search_url(
     source: &SourceSnapshot,
     range: Range<usize>,
-    live_preview: bool,
+    live: Option<Option<&CachedProvider>>,
 ) -> Option<String> {
     let text: &str = &source.text;
     let range = clamp_char_range(text, range)?;
-    if !live_preview {
+    let Some(parsed) = live.filter(|_| text.len() <= source_classifier::MAX_BYTES) else {
         return search_url(&text[range]);
-    }
-    search_url(&visible_markdown_selection(text, range))
+    };
+    let parsed = parsed.filter(|parsed| parsed.source().stamp == source.stamp)?;
+    search_url(&parsed.visible_text(range)?)
 }
 
-/// Extract the visible text of `range` in a Markdown document by projecting
-/// with no active reveal (all Markdown markers concealed).
-pub fn visible_markdown_selection(source: &str, range: Range<usize>) -> String {
-    let Some(range) = clamp_char_range(source, range) else {
-        return String::new();
-    };
-    let visible = |window: &str, range: Range<usize>| {
-        let snapshot = Snapshot::new("web-search", 0, window);
-        visible_slice_from_classification(&source_classifier::classify(&snapshot), range)
-    };
-    if source.len() <= CLASSIFY_BYTES {
-        if let Some(text) = visible(source, range.clone()) {
-            return text;
-        }
-    }
-    // Blank lines must not use up the window.
-    let blank = source[range.clone()].len() - source[range.clone()].trim_start().len();
-    let start = range.start + blank;
-    let wanted = range.end.min(start + WINDOW_BYTES);
-    if start >= range.end {
-        return String::new();
-    }
-    // Whole paragraphs only: a link cut in two shows its hidden address. When
-    // that is too much to parse, nothing is searched, never the raw source.
-    let Some(window) = paragraphs_around(source, start, floor_char_boundary(source, wanted)) else {
-        return String::new();
-    };
-    let end = range.end.min(window.end);
-    let local = start - window.start..end - window.start;
-    visible(&source[window], local).unwrap_or_default()
-}
-
-/// The paragraphs that hold `start..end`, from blank line to blank line, or
-/// `None` when they are longer than [`CLASSIFY_BYTES`].
-fn paragraphs_around(source: &str, start: usize, end: usize) -> Option<Range<usize>> {
-    let mut first = source[..start].rfind('\n').map_or(0, |i| i + 1);
-    while first > 0 {
-        let previous = source[..first - 1].rfind('\n').map_or(0, |i| i + 1);
-        if source[previous..first].trim().is_empty() {
-            break;
-        }
-        first = previous;
-        if end - first > CLASSIFY_BYTES {
-            return None;
-        }
-    }
-    let mut last = end;
-    for line in source[end..].split_inclusive('\n') {
-        // The rest of the line that holds `end` belongs to the window.
-        if last > end && line.trim().is_empty() {
-            break;
-        }
-        last += line.len();
-        if last - first > CLASSIFY_BYTES {
-            return None;
-        }
-    }
-    (last - first <= CLASSIFY_BYTES).then_some(first..last)
-}
-
-pub(crate) fn visible_slice_from_classification(
+/// The text of `range` with every Markdown marker concealed, from the complete
+/// projection of the same revision.
+pub(crate) fn visible_slice(
     classification: &Classification,
+    projection: &Projection,
     range: Range<usize>,
 ) -> Option<String> {
-    let projection = source_projection::project(
-        classification.snapshot(),
-        classification.plan(),
-        &Active::default(),
-    )
-    .ok()?;
     let snapshot = projection.snapshot();
+    let markers = classification.decorations_for(snapshot).ok()?;
     let d_start = projection.source_to_display(snapshot, range.start).ok()?;
     let d_end = projection.source_to_display(snapshot, range.end).ok()?;
     if d_start >= d_end {
         return Some(String::new());
     }
     let display = projection.display();
-    let mut hidden: Vec<Range<usize>> = classification
-        .decorations_for(snapshot)
-        .ok()
-        .into_iter()
-        .flatten()
+    let mut hidden: Vec<Range<usize>> = markers
+        .iter()
         .filter(|marker| {
             matches!(
                 marker.kind,
@@ -303,83 +242,6 @@ mod tests {
     }
 
     #[test]
-    fn long_note_is_searched_from_the_selected_lines() {
-        let filler = "Filler line with **bold** text\n".repeat(5000);
-        assert!(filler.len() > CLASSIFY_BYTES);
-        let doc = format!("{filler}Alpha **bravo** delta\n{filler}");
-        let start = filler.len();
-        let end = start + "Alpha **bravo** delta".len();
-        assert_eq!(
-            visible_markdown_selection(&doc, start..end),
-            "Alpha bravo delta"
-        );
-        // Selecting everything still gives a query from the beginning.
-        let all = visible_markdown_selection(&doc, 0..doc.len());
-        assert!(all.starts_with("Filler line with bold text"));
-
-        // So does a note small enough to classify whole but too dense for it.
-        let dense = "**a** b\n\n".repeat(6000);
-        assert!(dense.len() <= CLASSIFY_BYTES);
-        let all = visible_markdown_selection(&dense, 0..dense.len());
-        assert!(
-            all.starts_with("a b\n\na b"),
-            "{:?}",
-            &all[..all.len().min(40)]
-        );
-    }
-
-    #[test]
-    fn hidden_address_of_a_link_is_never_searched() {
-        let long = "p".repeat(3 * WINDOW_BYTES);
-        let pad = "Some words here.\n".repeat(CLASSIFY_BYTES / 8);
-        for (label, address) in [
-            ("label", "https://private.example/secret".to_owned()),
-            ("label", format!("https://private.example/{long}")),
-            ("two\nlines", format!("https://private.example/{long}")),
-        ] {
-            let link = format!("[{label}]({address}) tail");
-            for before in [
-                String::new(),
-                "x ".repeat(3000),
-                "x ".repeat(CLASSIFY_BYTES),
-            ] {
-                let doc = format!("{pad}\n{before}{link}\n\n{pad}");
-                let from = pad.len() + 1;
-                let at = from + before.len();
-                let end = at + link.len();
-                // From the paragraph, the link, inside the label and inside the
-                // address; to the end of the link and of the note.
-                for start in [from, at, at + 2, at + 7, at + 40] {
-                    for stop in [end, doc.len()] {
-                        let text = visible_markdown_selection(&doc, start..stop);
-                        assert!(
-                            !text.contains("private") && !text.contains("ppp"),
-                            "{label:?} {} {}: {:?}",
-                            before.len(),
-                            start - from,
-                            &text[..text.len().min(80)]
-                        );
-                    }
-                }
-            }
-            // The usual size is still found.
-            let doc = format!("{pad}\nSee {link}\n\n{pad}");
-            let at = pad.len() + 1;
-            let text = visible_markdown_selection(&doc, at..at + 4 + link.len());
-            assert_eq!(text, format!("See {label} tail"));
-        }
-    }
-
-    #[test]
-    fn blank_lines_before_the_text_do_not_hide_it() {
-        let doc = format!("{}First **words**\nmore", "\n".repeat(2 * CLASSIFY_BYTES));
-        assert_eq!(
-            visible_markdown_selection(&doc, 0..doc.len()),
-            "First words\nmore"
-        );
-    }
-
-    #[test]
     fn huge_selection_gives_the_same_query_as_its_beginning() {
         for unit in ["word ", "слово ", "нет\n\n", "x"] {
             let huge = unit.repeat(1_000_000);
@@ -420,61 +282,112 @@ mod tests {
         assert_eq!(decoded_query(&url), "a".repeat(999));
     }
 
-    #[test]
-    fn live_preview_strips_markdown_markers_while_source_keeps_them() {
-        let doc = "Alpha **bravo** *charlie* [delta](https://example.com) [[Note|Echo]] `fox`";
-        let snapshot = SourceSnapshot {
+    fn snapshot(doc: &str) -> SourceSnapshot {
+        SourceSnapshot {
             stamp: okilum_shell_editor::projection::SourceStamp {
                 document: 0,
                 generation: 0,
             },
             text: doc.into(),
-        };
-        let live_url = editor_search_url(&snapshot, 0..doc.len(), true).unwrap();
-        assert_eq!(
-            decoded_query(&live_url),
-            "Alpha bravo charlie delta Echo fox"
-        );
+        }
+    }
 
-        let source_url = editor_search_url(&snapshot, 0..doc.len(), false).unwrap();
+    fn live_query(doc: &str, range: Range<usize>) -> Option<String> {
+        let source = snapshot(doc);
+        let parsed = CachedProvider::classify(source.clone());
+        editor_search_url(&source, range, Some(Some(&parsed))).map(|url| decoded_query(&url))
+    }
+
+    #[test]
+    fn live_preview_strips_markdown_markers_while_source_keeps_them() {
+        let doc = "Alpha **bravo** *charlie* [delta](https://example.com) [[Note|Echo]] `fox`";
+        assert_eq!(
+            live_query(doc, 0..doc.len()).as_deref(),
+            Some("Alpha bravo charlie delta Echo fox")
+        );
+        let source_url = editor_search_url(&snapshot(doc), 0..doc.len(), None).unwrap();
         assert_eq!(decoded_query(&source_url), doc);
     }
 
     #[test]
     fn live_preview_strips_list_and_quote_prefixes() {
         let doc = "# Heading\n\n- **item** one\n> *quoted* text\n- [x] done";
-        let visible = visible_markdown_selection(doc, 0..doc.len());
-        assert!(
-            !visible.contains(['#', '*', '>', '-', '[']),
-            "unexpected markdown marks in visible text: {visible:?}"
+        assert_eq!(
+            live_query(doc, 0..doc.len()).as_deref(),
+            Some("Heading item one quoted text done")
         );
-        let snapshot = SourceSnapshot {
-            stamp: okilum_shell_editor::projection::SourceStamp {
-                document: 0,
-                generation: 0,
-            },
-            text: doc.into(),
-        };
-        let url = editor_search_url(&snapshot, 0..doc.len(), true).unwrap();
-        assert_eq!(decoded_query(&url), "Heading item one quoted text done");
     }
 
     #[test]
     fn live_preview_selecting_only_markdown_markers_returns_none() {
         let doc = "Hello **bold** world";
-        let snapshot = SourceSnapshot {
-            stamp: okilum_shell_editor::projection::SourceStamp {
-                document: 0,
-                generation: 0,
-            },
-            text: doc.into(),
-        };
         // Bytes 6..8 are the opening `**`.
-        assert_eq!(editor_search_url(&snapshot, 6..8, true), None);
+        assert_eq!(live_query(doc, 6..8), None);
         // In Source mode, `**` is searched literally.
+        let url = editor_search_url(&snapshot(doc), 6..8, None).unwrap();
+        assert_eq!(decoded_query(&url), "**");
+    }
+
+    #[test]
+    fn live_preview_without_a_parse_of_this_text_has_no_search() {
+        let source = snapshot("See [label](https://private.example/secret)");
+        let all = 0..source.text.len();
+        assert_eq!(editor_search_url(&source, all.clone(), Some(None)), None);
+        let mut older = source.clone();
+        older.stamp.generation = 7;
+        let parsed = CachedProvider::classify(older);
+        assert_eq!(editor_search_url(&source, all, Some(Some(&parsed))), None);
+    }
+
+    #[test]
+    fn hidden_address_of_a_link_is_never_searched() {
+        let long = "p".repeat(24 * 1024);
+        let pad = format!("{}\n", "Some words here. ".repeat(8 * 1024));
+        let label = "label";
+        for address in ["https://private.example/secret".to_owned(), long.clone()] {
+            let link = format!("[{label}]({address}) tail");
+            for before in [String::new(), "x ".repeat(64 * 1024)] {
+                let doc = format!("{pad}\n{before}{link}\n\n{pad}");
+                let source = snapshot(&doc);
+                let parsed = CachedProvider::classify(source.clone());
+                assert!(!parsed.limited());
+                let query = |range: Range<usize>| {
+                    editor_search_url(&source, range, Some(Some(&parsed)))
+                        .map(|url| decoded_query(&url))
+                };
+                let at = pad.len() + 1 + before.len();
+                let end = at + link.len();
+                let shown = format!("{label} tail");
+                assert_eq!(query(at..end), Some(shown.clone()));
+                assert_eq!(query(at + 3..end), Some(shown[2..].to_owned()));
+                // From inside the address, and to the end of the note.
+                assert_eq!(query(at + 40..end).as_deref(), Some("tail"));
+                let rest = query(at..doc.len()).unwrap();
+                assert!(rest.starts_with(&format!("{shown} Some words here.")));
+            }
+        }
+    }
+
+    #[test]
+    fn literal_link_in_a_code_block_is_searched_as_shown() {
+        let doc = "```\nfirst\n\n[label](https://example.org)\n```\n";
+        let at = doc.find('[').unwrap();
+        let end = doc.rfind("\n```").unwrap();
         assert_eq!(
-            decoded_query(&editor_search_url(&snapshot, 6..8, false).unwrap()),
-            "**"
+            live_query(doc, at..end).as_deref(),
+            Some("[label](https://example.org)")
         );
+    }
+
+    #[test]
+    fn note_beyond_the_parse_limits_is_searched_as_the_source_it_shows() {
+        let doc = "**a** b\n".repeat(6000);
+        let source = snapshot(&doc);
+        assert!(CachedProvider::classify(source).limited());
+        assert_eq!(live_query(&doc, 0..15).as_deref(), Some("**a** b **a** b"));
+        // Too large for the editor to parse at all.
+        let huge = "**a** b\n".repeat(source_classifier::MAX_BYTES / 8 + 1);
+        let url = editor_search_url(&snapshot(&huge), 0..7, Some(None)).unwrap();
+        assert_eq!(decoded_query(&url), "**a** b");
     }
 }

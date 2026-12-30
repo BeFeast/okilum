@@ -366,6 +366,12 @@ impl CachedProvider {
     pub fn source(&self) -> &SourceSnapshot {
         &self.source
     }
+    /// The text of `range` without Markdown markers, from the projection kept
+    /// for this revision: nothing is parsed (#4555).
+    pub fn visible_text(&self, range: Range<usize>) -> Option<String> {
+        let retained = self.retained.lock().ok()?;
+        crate::web_search::visible_slice(&self.classified, retained.base_projection()?, range)
+    }
     // Used by the isolated native evidence fixture.
     #[allow(dead_code)]
     pub fn reasons(&self) -> String {
