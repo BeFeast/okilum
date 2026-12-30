@@ -323,6 +323,13 @@ fn read_nondumpable_cmdline(pid_dir: &Path, cmdlines: &mut Vec<Vec<u8>>) -> bool
 /// same user (e.g. `gpg-agent`, `ssh-agent`, `sshd-session`, whose `exe`
 /// returns `EACCES`/`EPERM`) are judged by their readable `cmdline` only; an
 /// unreadable `cmdline` or unreadable `/proc` fails closed (keep everything).
+///
+/// Keeping everything while any process is unreadable would switch the cleanup
+/// off: sandboxed browser processes, `gpg-agent` and `sshd-session` run on most
+/// desktops. Okilum's only unreadable child is the GPU warm-up helper. It dies
+/// with its readable parent and after 10 s at the latest, well before
+/// [`DEFAULT_MIN_AGE`]. What remains is a foreign unreadable process that works
+/// in a dead extraction by relative path.
 fn collect_in_use_paths(proc_root: &Path, expected_uid: u32) -> Option<InUseSnapshot> {
     let entries = fs::read_dir(proc_root).ok()?;
     let mut paths = Vec::new();
