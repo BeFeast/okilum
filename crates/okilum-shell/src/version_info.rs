@@ -211,7 +211,7 @@ pub(crate) fn load_linux_install(cx: &mut App) {
 /// Preserve non-system channel labels, including development and Sprint.
 #[cfg(target_os = "linux")]
 pub(crate) fn display_channel(channel: &str) -> &str {
-    use okilum_shell_platform::linux_install_display::{self, SystemRepo};
+    use okilum_shell_platform::linux_install_display;
     if std::env::var_os("APPIMAGE").is_some() {
         return channel;
     }

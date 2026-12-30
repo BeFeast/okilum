@@ -398,7 +398,11 @@ fn save_appearance(vault: Option<&Path>, cx: &App) {
                 .ok_or_else(|| std::io::Error::other("missing settings directory"))?;
             std::fs::create_dir_all(parent)?;
             let temporary = parent.join(format!(".appearance-{}.json", uuid::Uuid::new_v4()));
-            let json = appearance_settings_json(value, brand::theme_id(cx)).to_string();
+            let json = okilum_shell_kit::appearance_settings::appearance_settings_json(
+                value,
+                brand::theme_id(cx),
+            )
+            .to_string();
             okilum_shell_kit::storage_failure::replace_file(
                 "appearance",
                 &temporary,
@@ -410,9 +414,6 @@ fn save_appearance(vault: Option<&Path>, cx: &App) {
             diagnostic_error!("Could not save appearance: {error}");
         }
     }
-}
-fn appearance_settings_json(appearance: &str, theme: brand::ThemeId) -> serde_json::Value {
-    okilum_shell_kit::appearance_settings::appearance_settings_json(appearance, theme)
 }
 fn parse_appearance_settings(
     value: &serde_json::Value,
