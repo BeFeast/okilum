@@ -1500,6 +1500,7 @@ session_ended_sh() {
         done
         if display_reachable_sh; then
             had_live_session=0
+            had_graphical_target=0
             return 1
         fi
     fi
@@ -1883,6 +1884,7 @@ if test "$target_name" = Okilum.AppImage && is_owned_regular_0600 "$stage/expect
             *[!0-9]*|'')
                 reason='Invalid expected build for unpacked activation'
                 printf '%s\n' "$reason" >&2 || :
+                session_ended_sh || clear_interrupted_marker
                 restore_previous_copy || exit 1
                 relaunch_previous "$@"
                 exit 0
@@ -1892,6 +1894,7 @@ if test "$target_name" = Okilum.AppImage && is_owned_regular_0600 "$stage/expect
             ! publish_unpacked_build_sh "$expected_build" "$stage"; then
             reason='Unpacked activation failed'
             printf '%s\n' "$reason; restoring previous AppImage" >&2 || :
+            session_ended_sh || clear_interrupted_marker
             restore_previous_copy || exit 1
             relaunch_previous "$@"
             exit 0
@@ -1929,12 +1932,12 @@ write_state probing "$child" "$child_start"
 n=0
 while test ! -f "$stage/started" && child_alive "$child" "$child_start"; do
     n=$((n+1)); test "$n" -le 60 || {
-        write_state timed_out "$child" "$child_start"
-        echo 'Startup confirmation timed out; application remains open, previous copy retained for manual recovery' || :
         if session_ended_sh; then
             stop_on_logout_after_swap 'Session ended during startup confirmation; leaving apply state for next start'
         fi
         clear_interrupted_marker
+        write_state timed_out "$child" "$child_start"
+        echo 'Startup confirmation timed out; application remains open, previous copy retained for manual recovery' || :
         exec 9>&-
         if offer_live_recovery_sh "$target" "$stage" "$child"; then
             if test ! -L "$lock" && test -f "$lock" && is_owned_regular_0600 "$lock"; then
