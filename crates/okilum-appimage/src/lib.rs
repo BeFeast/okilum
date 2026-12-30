@@ -30,16 +30,16 @@ pub mod unpacked;
 pub mod recovery;
 pub mod xdg;
 pub use failed_update::{
-    decide_release, FailedUpdate, FailedUpdateTracker, ReleasePolicy, FAILED_LAST_TIME_SENTENCE,
-    RESTORED_MESSAGE,
+    decide_release, BuildIdentity, FailedUpdate, FailedUpdateTracker, ReleasePolicy,
+    RollbackEventOutcome, FAILED_LAST_TIME_SENTENCE, RESTORED_MESSAGE,
 };
 pub use launch_notice::{take_launch_notice, LaunchNotice, Refusal};
 pub use recovery::{
     cli_restore_previous_update, enter_managed, EnterManaged, RESTORE_FLAG, ROLLED_BACK_ENV,
 };
 pub use refusal_guard::{
-    BeginCheck, CheckId, CheckNotice, QueuedManual, RefusalGuard, RefuseOutcome, RefuseStatus,
-    StageClaim,
+    BeginCheck, CheckId, CheckNotice, GuardDecision, QueuedManual, RefusalGuard, RefuseOutcome,
+    RefuseStatus, StageClaim,
 };
 
 pub const FINGERPRINT: &str = "7FFE9F27ECC8E253E45BAEA08AACBFB2C9E47882";
@@ -2021,8 +2021,6 @@ pub fn run_check_worker(
     source_commit: &str,
     allow_doh: bool,
     download: bool,
-    manual: bool,
-    explicit_download: bool,
     deadline: Instant,
     metadata_deadline: Instant,
     on_channel: impl FnOnce(channel::Channel, bool),
@@ -2050,18 +2048,20 @@ pub fn run_check_worker(
         };
         match release {
             Some(release) => {
-                let (should_download, failed_last_time) =
-                    match failed.decide(&release, manual, explicit_download) {
-                        ReleasePolicy::SkipFailedAuto => {
-                            if guard.publish_skipped_failed(id, publish) {
-                                return Ok(());
-                            }
-                            // "Check for Updates" was clicked meanwhile.
-                            (false, true)
-                        }
-                        ReleasePolicy::OfferFailedManual { download } => (download, true),
-                        ReleasePolicy::Proceed => (download, false),
-                    };
+                let (should_download, failed_last_time) = match guard.decide_release(
+                    id,
+                    &release,
+                    failed,
+                    download,
+                    |staged, f| f.matches_release(staged.release()),
+                    publish,
+                ) {
+                    GuardDecision::Done => return Ok(()),
+                    GuardDecision::Proceed {
+                        should_download,
+                        failed_last_time,
+                    } => (should_download, failed_last_time),
+                };
                 let previous = match guard.claim_stage_with_failure(
                     id,
                     failed_last_time,
@@ -2125,6 +2125,178 @@ pub fn run_check_worker(
         let reason = format!("{error}. The original AppImage has been retained.");
         guard.publish_error(id, reason, replacing, publish);
     }
+}
+
+/// Read and cache the current AppImage update channel label.
+pub fn channel_label(
+    cache: &std::sync::Mutex<Option<channel::Channel>>,
+    preference: Result<PathBuf>,
+) -> &'static str {
+    let mut current = cache.lock().unwrap();
+    if current.is_none() {
+        *current = preference
+            .ok()
+            .and_then(|p| channel::read(&p).ok().flatten());
+    }
+    current.map_or("Not determined", channel::Channel::label)
+}
+
+/// Take the waiting staged update from `guard`, record its folder for error
+/// reporting, and arm the apply helper with `args`.
+pub fn arm_pending(
+    guard: &RefusalGuard<Staged>,
+    args: &[OsString],
+    folder: &mut Option<PathBuf>,
+) -> Result<PathBuf> {
+    let staged = guard
+        .take_pending()
+        .ok_or_else(|| anyhow::anyhow!("Check for updates again"))?;
+    *folder = staged.folder().map(Into::into);
+    staged.arm(args)
+}
+
+/// Format the waiting staged update's identity key (`channel:build:sha256`).
+pub fn ready_package_key(guard: &RefusalGuard<Staged>) -> Option<String> {
+    guard.map_pending(|staged| {
+        let r = staged.release();
+        format!("{}:{}:{}", r.channel, r.build, r.sha256)
+    })
+}
+
+/// Record or reload a rollback event under `guard`, invalidating matching
+/// automatic work and invoking `on_outcome` while holding `guard`'s lock.
+pub fn handle_rollback_event(
+    guard: &RefusalGuard<Staged>,
+    restart_requested: bool,
+    load: impl FnOnce() -> (Option<FailedUpdate>, RollbackEventOutcome),
+    on_outcome: impl FnOnce(RefuseOutcome, RollbackEventOutcome),
+) -> bool {
+    let mut hold = false;
+    guard.rollback_failed_build(
+        restart_requested,
+        load,
+        |s, f| f.matches_release(s.release()),
+        |outcome, ev| {
+            hold = !ev.identity_known && ev.show_notice;
+            on_outcome(outcome, ev);
+        },
+    );
+    hold
+}
+
+/// Save a Beta/Stable channel selection to `preference` and return the chosen [`channel::Channel`].
+pub fn save_channel_choice(preference: &Path, beta: bool) -> Result<channel::Channel> {
+    let chosen = if beta {
+        channel::Channel::Beta
+    } else {
+        channel::Channel::Stable
+    };
+    channel::save(preference, chosen)?;
+    Ok(chosen)
+}
+
+/// Spawn the background AppImage check worker, handling thread-spawn failure
+/// and queued manual follow-ups via `on_follow_up`.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_check_worker(
+    id: CheckId,
+    guard: &'static RefusalGuard<Staged>,
+    failed: &'static FailedUpdateTracker,
+    busy: &'static std::sync::atomic::AtomicBool,
+    preference: Result<PathBuf>,
+    current_version: &'static str,
+    source_commit: &'static str,
+    allow_doh: bool,
+    download: bool,
+    check_timeout: Duration,
+    metadata_timeout: Duration,
+    on_channel: impl FnOnce(channel::Channel, bool) + Send + 'static,
+    begin_download: impl FnOnce() -> std::sync::Arc<std::sync::atomic::AtomicBool> + Send + 'static,
+    finish_download: impl FnOnce(Box<dyn FnOnce(bool) + '_>) + Send + 'static,
+    publish: fn(CheckNotice),
+    on_follow_up: fn(QueuedManual),
+) -> bool {
+    let deadline = Instant::now() + check_timeout;
+    let worker = std::thread::Builder::new().spawn(move || {
+        match preference {
+            Ok(pref) => run_check_worker(
+                id,
+                guard,
+                failed,
+                pref,
+                current_version,
+                source_commit,
+                allow_doh,
+                download,
+                deadline,
+                deadline - (check_timeout - metadata_timeout),
+                on_channel,
+                begin_download,
+                finish_download,
+                publish,
+            ),
+            Err(error) => guard.publish_error(
+                id,
+                format!("{error}. The original AppImage has been retained."),
+                false,
+                publish,
+            ),
+        }
+        if let Some(q) = guard.end_queued(id, || {
+            busy.store(false, std::sync::atomic::Ordering::SeqCst)
+        }) {
+            on_follow_up(q);
+        }
+    });
+    if let Err(error) = worker {
+        guard.publish_error(
+            id,
+            format!("The update check could not start: {error}"),
+            false,
+            publish,
+        );
+        if let Some(q) = guard.end_queued(id, || {
+            busy.store(false, std::sync::atomic::Ordering::SeqCst)
+        }) {
+            on_follow_up(q);
+        }
+        return false;
+    }
+    true
+}
+
+/// Spawn the one-time startup confirmation thread for an update receipt start.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_confirm_startup(
+    started: &'static std::sync::atomic::AtomicBool,
+    confirmed: &'static std::sync::atomic::AtomicBool,
+    failed: &'static FailedUpdateTracker,
+    failed_path: Option<PathBuf>,
+    build: &'static str,
+    source: &'static str,
+    on_error: fn(String),
+    on_delayed_cleared: fn(),
+    on_install_record_error: fn(&anyhow::Error),
+) {
+    use std::sync::atomic::Ordering;
+    if std::env::var_os("OKILUM_APPIMAGE_UPDATE_RECEIPT").is_none()
+        || started.swap(true, Ordering::SeqCst)
+    {
+        return;
+    }
+    std::thread::spawn(move || {
+        let Some(delayed) = confirm_startup_messages(build, source, on_error) else {
+            return;
+        };
+        if delayed {
+            on_delayed_cleared();
+        }
+        if let Err(error) = record_confirmed_running(build) {
+            on_install_record_error(&error);
+        }
+        failed.clear_if_running(build.parse().ok(), source, failed_path.as_deref());
+        confirmed.store(true, Ordering::SeqCst);
+    });
 }
 
 /// Confirm an update start and report delayed/failed messages to `on_error`.

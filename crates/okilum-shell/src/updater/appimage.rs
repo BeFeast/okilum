@@ -1,10 +1,8 @@
 //! AppImage uses the same Settings/About and protected restart flow as Windows.
 use super::status::{self, CheckStatus};
 use okilum_appimage::{
-    channel::{self, Channel},
-    failed_update::RECORD_FILE,
-    BeginCheck, CheckNotice, FailedUpdateTracker, LaunchNotice, RefusalGuard, RefuseStatus,
-    RESTORED_MESSAGE,
+    channel::Channel, failed_update::RECORD_FILE, BeginCheck, CheckNotice, FailedUpdateTracker,
+    LaunchNotice, RefusalGuard, RefuseStatus, RESTORED_MESSAGE,
 };
 use std::{
     path::PathBuf,
@@ -12,7 +10,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Mutex,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(12);
@@ -54,13 +52,7 @@ pub(super) fn packaged() -> bool {
     crate::linux_sprint::allows_updates() && std::env::var_os("APPIMAGE").is_some()
 }
 pub(super) fn channel() -> &'static str {
-    let mut current = CHANNEL.lock().unwrap();
-    if current.is_none() {
-        *current = preference()
-            .ok()
-            .and_then(|p| channel::read(&p).ok().flatten());
-    }
-    current.map_or("Not determined", Channel::label)
+    okilum_appimage::channel_label(&CHANNEL, preference())
 }
 pub(super) fn set_beta(enabled: bool) {
     // Serialize channel changes with checks/downloads/restart. A stale channel
@@ -75,12 +67,7 @@ pub(super) fn set_beta(enabled: bool) {
         return;
     }
     let result = (|| -> anyhow::Result<()> {
-        let chosen = if enabled {
-            Channel::Beta
-        } else {
-            Channel::Stable
-        };
-        channel::save(&preference()?, chosen)?;
+        let chosen = okilum_appimage::save_channel_choice(&preference()?, enabled)?;
         acknowledge_restored_notice();
         RESTART.cancel();
         super::restart_feedback::clear_pending();
@@ -95,22 +82,48 @@ pub(super) fn set_beta(enabled: bool) {
     BUSY.store(false, Ordering::SeqCst);
 }
 pub(super) fn ready_package() -> Option<String> {
-    GUARD.map_pending(|staged| {
-        let release = staged.release();
-        format!("{}:{}:{}", release.channel, release.build, release.sha256)
-    })
+    okilum_appimage::ready_package_key(&GUARD)
 }
 pub(super) fn ready() -> bool {
     GUARD.is_ready()
 }
-fn start_rolled_back(stage: Option<PathBuf>) {
-    let known = FAILED.record_rollback(stage.as_deref(), failed_path().as_deref());
-    activate_restored_notice(!known);
+fn apply_rollback_event(
+    load: impl FnOnce() -> (
+        Option<okilum_appimage::FailedUpdate>,
+        okilum_appimage::RollbackEventOutcome,
+    ),
+) {
+    if okilum_appimage::handle_rollback_event(&GUARD, RESTART.requested(), load, |o, ev| {
+        match o.status {
+            RefuseStatus::Keep => {}
+            RefuseStatus::RestoreReady => status::set(CheckStatus::Ready),
+            RefuseStatus::Refused => status::set(if ev.show_notice {
+                CheckStatus::Note(RESTORED_MESSAGE.into())
+            } else {
+                CheckStatus::Idle
+            }),
+        }
+        if o.clear_other_windows {
+            super::restart_feedback::clear_update_windows();
+        }
+        if ev.show_notice {
+            super::restart_feedback::restored_at_launch(RESTORED_MESSAGE);
+        }
+    }) {
+        super::hold_automatic_checks();
+    }
 }
-
-pub(crate) fn start_rolled_back_forwarded() {
-    let known = FAILED.reload_after_forwarded_rollback(failed_path().as_deref());
-    activate_restored_notice(!known);
+fn start_rolled_back(stage: Option<PathBuf>) {
+    apply_rollback_event(|| {
+        let ev = FAILED.record_rollback(stage.as_deref(), failed_path().as_deref());
+        (FAILED.current(), ev)
+    });
+}
+pub(crate) fn start_rolled_back_forwarded(stage: Option<&str>) {
+    apply_rollback_event(|| {
+        let ev = FAILED.reload_after_forwarded_rollback(stage, failed_path().as_deref());
+        (FAILED.current(), ev)
+    });
 }
 
 /// The helper refused the update before the swap: the installed version simply
@@ -155,6 +168,12 @@ pub(crate) fn rolled_back_at_launch() -> bool {
         *LAUNCH_NOTICE.lock().unwrap(),
         Some(LaunchNotice::RolledBack(_))
     )
+}
+pub(crate) fn rolled_back_stage() -> Option<String> {
+    match LAUNCH_NOTICE.lock().unwrap().as_ref()? {
+        LaunchNotice::RolledBack(Some(p)) => okilum_appimage::FailedUpdate::stage_event_id(p),
+        _ => None,
+    }
 }
 
 pub(super) fn start() {
@@ -259,50 +278,29 @@ pub(super) fn check(download: bool, manual: bool, explicit_download: bool) -> bo
         BeginCheck::Queued => return true,
         BeginCheck::Busy => return false,
     };
-    let deadline = Instant::now() + CHECK_TIMEOUT;
-    let worker = std::thread::Builder::new().spawn(move || {
-        match preference() {
-            Ok(pref) => okilum_appimage::run_check_worker(
-                id,
-                &GUARD,
-                &FAILED,
-                pref,
-                env!("OKILUM_BUILD_VERSION"),
-                env!("OKILUM_SOURCE_COMMIT"),
-                super::policy::fallback_dns_enabled(),
-                download,
-                manual,
-                explicit_download,
-                deadline,
-                deadline - (CHECK_TIMEOUT - METADATA_TIMEOUT),
-                |chosen, fallback_dns| {
-                    status::set_fallback_dns(fallback_dns);
-                    *CHANNEL.lock().unwrap() = Some(chosen);
-                },
-                || super::policy::DOWNLOAD.begin(),
-                |f| super::policy::DOWNLOAD.finish(f),
-                publish,
-            ),
-            Err(error) => GUARD.publish_error(
-                id,
-                format!("{error}. The original AppImage has been retained."),
-                false,
-                publish,
-            ),
-        }
-        if let Some(q) = GUARD.end_queued(id, || BUSY.store(false, Ordering::SeqCst)) {
+    okilum_appimage::spawn_check_worker(
+        id,
+        &GUARD,
+        &FAILED,
+        &BUSY,
+        preference(),
+        env!("OKILUM_BUILD_VERSION"),
+        env!("OKILUM_SOURCE_COMMIT"),
+        super::policy::fallback_dns_enabled(),
+        download,
+        CHECK_TIMEOUT,
+        METADATA_TIMEOUT,
+        |chosen, fallback_dns| {
+            status::set_fallback_dns(fallback_dns);
+            *CHANNEL.lock().unwrap() = Some(chosen);
+        },
+        || super::policy::DOWNLOAD.begin(),
+        |f| super::policy::DOWNLOAD.finish(f),
+        publish,
+        |q| {
             check(q.download, true, q.explicit_download);
-        }
-    });
-    if let Err(error) = worker {
-        let reason = format!("The update check could not start: {error}");
-        GUARD.publish_error(id, reason, false, publish);
-        if let Some(q) = GUARD.end_queued(id, || BUSY.store(false, Ordering::SeqCst)) {
-            check(q.download, true, q.explicit_download);
-        }
-        return false;
-    }
-    true
+        },
+    )
 }
 
 pub(super) fn restart(cx: &mut gpui::App) {
@@ -391,13 +389,7 @@ fn restart_verified(cx: &mut gpui::App) {
                 crate::appimage_acceptance::restart_arguments(&mut args);
                 Ok(args)
             },
-            |args| {
-                let staged = GUARD
-                    .take_pending()
-                    .ok_or_else(|| anyhow::anyhow!("Check for updates again"))?;
-                folder = staged.folder().map(Into::into);
-                staged.arm(args)
-            },
+            |args| okilum_appimage::arm_pending(&GUARD, args, &mut folder),
         )?;
         diagnostic_error!("AppImage update recovery directory: {}", recovery.display());
         super::restart_feedback::record(
@@ -433,37 +425,23 @@ pub(super) fn confirm_startup() {
         return;
     }
     static STARTED: AtomicBool = AtomicBool::new(false);
-    if std::env::var_os("OKILUM_APPIMAGE_UPDATE_RECEIPT").is_none()
-        || STARTED.swap(true, Ordering::SeqCst)
-    {
-        return;
-    }
-    std::thread::spawn(|| {
-        let Some(delayed) = okilum_appimage::confirm_startup_messages(
-            env!("OKILUM_BUILD_VERSION"),
-            env!("OKILUM_SOURCE_COMMIT"),
-            |message| {
-                status::set(CheckStatus::Failed(message.clone()));
-                super::restart_feedback::refused(message);
-            },
-        ) else {
-            return;
-        };
-        if delayed {
+    okilum_appimage::spawn_confirm_startup(
+        &STARTED,
+        &STARTUP_CONFIRMED,
+        &FAILED,
+        failed_path(),
+        env!("OKILUM_BUILD_VERSION"),
+        env!("OKILUM_SOURCE_COMMIT"),
+        |message| {
+            status::set(CheckStatus::Failed(message.clone()));
+            super::restart_feedback::refused(message);
+        },
+        || {
             super::restart_feedback::clear_pending();
             status::set(CheckStatus::Idle);
-        }
-        if let Err(error) = okilum_appimage::record_confirmed_running(env!("OKILUM_BUILD_VERSION"))
-        {
-            diagnostic_error!("AppImage installation record: {error:#}");
-        }
-        FAILED.clear_if_running(
-            env!("OKILUM_BUILD_VERSION").parse().ok(),
-            env!("OKILUM_SOURCE_COMMIT"),
-            failed_path().as_deref(),
-        );
-        STARTUP_CONFIRMED.store(true, Ordering::SeqCst);
-    });
+        },
+        |error| diagnostic_error!("AppImage installation record: {error:#}"),
+    );
 }
 
 /// Shared by the production Restart action and real-editor regression tests.
@@ -612,8 +590,8 @@ mod restart_tests {
             .env_remove("OKILUM_APPIMAGE_UPDATE_RECEIPT")
             .spawn()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while Instant::now() < deadline {
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
             if let Some(status) = child.try_wait().unwrap() {
                 assert!(status.success(), "child failed: {status}");
                 return;

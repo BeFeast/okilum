@@ -13,7 +13,7 @@
 //! - a newer/different build or a later successful start of the remembered
 //!   build clears the record;
 //! - a damaged, missing or unwritable record never blocks startup or updates.
-use crate::{hex, is_private_stage_dir, Release};
+use crate::{hex, is_private_stage_dir, Release, STAGE_PREFIX};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -35,6 +35,35 @@ pub const RECORD_FILE: &str = "appimage-failed-update.json";
 const MAX_EXPECTED_JSON_BYTES: u64 = 8192;
 const MAX_RECORD_BYTES: u64 = 4096;
 
+/// Minimal signed identity of an AppImage release, used to match in-flight
+/// checks and staged updates against a remembered failed build (#4314).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildIdentity {
+    pub build: u64,
+    pub sha256: String,
+    pub source: String,
+}
+
+impl BuildIdentity {
+    pub fn from_release(release: &Release) -> Self {
+        Self {
+            build: release.build,
+            sha256: release.sha256.clone(),
+            source: release.source.clone(),
+        }
+    }
+}
+
+/// Outcome of recording or reloading a rollback event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RollbackEventOutcome {
+    /// True when the failed build identity was extracted or loaded.
+    pub identity_known: bool,
+    /// True when the restored-version notice should be shown (false when this
+    /// exact rollback event was already acknowledged by the user).
+    pub show_notice: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct FailedUpdate {
     pub schema: u64,
@@ -44,6 +73,12 @@ pub struct FailedUpdate {
     pub source: String,
     pub sha256: String,
     pub notice_unread: bool,
+    /// Stage directory basename (`.okilum-update-...`) identifying this exact
+    /// rollback event so a second write or delayed forward never resurrects an
+    /// already-acknowledged notice, while a real second rollback of the same
+    /// build gets a fresh stage name and shows again (#4314).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,7 +106,19 @@ impl FailedUpdate {
             source: release.source.clone(),
             sha256: release.sha256.clone(),
             notice_unread: true,
+            stage: None,
         }
+    }
+
+    /// Extract a safe, bounded event identifier from a stage directory path.
+    pub fn stage_event_id(stage: &Path) -> Option<String> {
+        let name = stage.file_name()?.to_str()?;
+        (name.starts_with(STAGE_PREFIX)
+            && name.len() <= 128
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))
+        .then(|| name.to_owned())
     }
 
     /// Extract the failed build identity from a rolled-back stage directory
@@ -91,7 +138,9 @@ impl FailedUpdate {
         let bytes = read_owned_regular_file(&stage.join("expected.json"), MAX_EXPECTED_JSON_BYTES)?;
         let release: Release = serde_json::from_slice(&bytes).ok()?;
         release.validate(&release.channel).ok()?;
-        Some(Self::from_release(&release))
+        let mut record = Self::from_release(&release);
+        record.stage = Self::stage_event_id(stage);
+        Some(record)
     }
 
     /// Load a previously persisted record. Missing, unsafe or damaged files
@@ -133,6 +182,12 @@ impl FailedUpdate {
         self.build == release.build
             && self.sha256 == release.sha256
             && self.source == release.source
+    }
+
+    pub fn matches_identity(&self, identity: &BuildIdentity) -> bool {
+        self.build == identity.build
+            && self.sha256 == identity.sha256
+            && self.source == identity.source
     }
 
     /// Matches the currently running binary's compiled identity.
@@ -207,32 +262,81 @@ impl FailedUpdateTracker {
         self.unread.load(Ordering::Acquire)
     }
 
-    /// Record a rollback launch. Returns `true` when the failed build's
-    /// identity was extracted from `stage`, or `false` when the identity could
-    /// not be read (callers hold automatic checks only in that unknown case).
-    pub fn record_rollback(&self, stage: Option<&Path>, path: Option<&Path>) -> bool {
-        self.unread.store(true, Ordering::Release);
-        if let Some(failed) = stage.and_then(FailedUpdate::from_rolled_back_stage) {
-            if let Some(path) = path {
-                let _ = failed.save(path);
+    /// Record a rollback launch once per event (keyed by stage directory name).
+    /// If the same stage was already recorded on disk, preserves its existing
+    /// `notice_unread` state so a second write or takeover never resurrects an
+    /// acknowledged notice. A real second rollback of the same build has a new
+    /// stage name and shows the notice again (#4314).
+    pub fn record_rollback(
+        &self,
+        stage: Option<&Path>,
+        path: Option<&Path>,
+    ) -> RollbackEventOutcome {
+        if let Some(incoming) = stage.and_then(FailedUpdate::from_rolled_back_stage) {
+            if let Some(existing) = path.and_then(FailedUpdate::load) {
+                if incoming.stage.is_some() && existing.stage == incoming.stage {
+                    let show_notice = existing.notice_unread;
+                    *self.record.lock().unwrap() = Some(existing);
+                    self.unread.store(show_notice, Ordering::Release);
+                    return RollbackEventOutcome {
+                        identity_known: true,
+                        show_notice,
+                    };
+                }
             }
-            *self.record.lock().unwrap() = Some(failed);
-            true
+            if let Some(path) = path {
+                let _ = incoming.save(path);
+            }
+            *self.record.lock().unwrap() = Some(incoming);
+            self.unread.store(true, Ordering::Release);
+            RollbackEventOutcome {
+                identity_known: true,
+                show_notice: true,
+            }
         } else {
-            false
+            self.unread.store(true, Ordering::Release);
+            RollbackEventOutcome {
+                identity_known: false,
+                show_notice: true,
+            }
         }
     }
 
     /// Reload a persisted failure record (e.g. forwarded from a second launch)
-    /// and mark the restored notice unread. Returns `true` if a valid record
-    /// was loaded.
-    pub fn reload_after_forwarded_rollback(&self, path: Option<&Path>) -> bool {
-        self.unread.store(true, Ordering::Release);
-        if let Some(failed) = path.and_then(FailedUpdate::load) {
-            *self.record.lock().unwrap() = Some(failed);
-            true
+    /// without resurrecting an already-acknowledged notice. When `expected_stage`
+    /// is supplied and disagrees with the persisted stage, treats the forward
+    /// as stale and leaves the current state untouched (#4314).
+    pub fn reload_after_forwarded_rollback(
+        &self,
+        expected_stage: Option<&str>,
+        path: Option<&Path>,
+    ) -> RollbackEventOutcome {
+        if let Some(existing) = path.and_then(FailedUpdate::load) {
+            if expected_stage.is_some() && existing.stage.as_deref() != expected_stage {
+                let known = self.record.lock().unwrap().is_some();
+                return RollbackEventOutcome {
+                    identity_known: known,
+                    show_notice: false,
+                };
+            }
+            let show_notice = existing.notice_unread;
+            *self.record.lock().unwrap() = Some(existing);
+            self.unread.store(show_notice, Ordering::Release);
+            RollbackEventOutcome {
+                identity_known: true,
+                show_notice,
+            }
+        } else if self.record.lock().unwrap().is_some() {
+            RollbackEventOutcome {
+                identity_known: true,
+                show_notice: self.unread.load(Ordering::Acquire),
+            }
         } else {
-            self.record.lock().unwrap().is_some()
+            self.unread.store(true, Ordering::Release);
+            RollbackEventOutcome {
+                identity_known: false,
+                show_notice: true,
+            }
         }
     }
 
@@ -501,7 +605,10 @@ mod tests {
 
         // Process 1: rollback launch records build and marks notice unread.
         let t1 = FailedUpdateTracker::new();
-        assert!(t1.record_rollback(Some(stage.path()), Some(&record_path)));
+        assert!(
+            t1.record_rollback(Some(stage.path()), Some(&record_path))
+                .identity_known
+        );
         assert!(t1.notice_unread());
         assert_eq!(
             t1.decide(&failed_rel, false, true),
@@ -556,7 +663,11 @@ mod tests {
         assert_eq!(t_success.current(), None);
 
         // Re-record and verify a newer build proceeds without erasing until confirmed start.
-        assert!(t_success.record_rollback(Some(stage.path()), Some(&record_path)));
+        assert!(
+            t_success
+                .record_rollback(Some(stage.path()), Some(&record_path))
+                .identity_known
+        );
         t_success.acknowledge(Some(&record_path));
         assert_eq!(
             t_success.decide(&newer_rel, false, true),
@@ -609,7 +720,10 @@ mod tests {
         .unwrap();
 
         let t = FailedUpdateTracker::new();
-        assert!(t.record_rollback(Some(stage.path()), Some(&record_path)));
+        assert!(
+            t.record_rollback(Some(stage.path()), Some(&record_path))
+                .identity_known
+        );
         t.acknowledge(Some(&record_path));
 
         // Switch to Stable 8102 and check: 8102 proceeds, 8103 stays remembered.
@@ -688,7 +802,10 @@ mod tests {
         .unwrap();
         let record = dir.path().join(RECORD_FILE);
         let t1 = FailedUpdateTracker::new();
-        assert!(t1.record_rollback(Some(stage.path()), Some(&record)));
+        assert!(
+            t1.record_rollback(Some(stage.path()), Some(&record))
+                .identity_known
+        );
         assert!(t1.notice_unread());
         assert_eq!(t1.decide(&rel, false, true), ReleasePolicy::SkipFailedAuto);
         // After a restart without closing the notice, it returns unread and still skips the build.
@@ -696,5 +813,71 @@ mod tests {
         assert!(t2.load_at_start(Some(&record), false, Some(8760), &"0".repeat(40)));
         assert!(t2.notice_unread());
         assert_eq!(t2.decide(&rel, false, true), ReleasePolicy::SkipFailedAuto);
+    }
+
+    #[test]
+    fn r3_acknowledged_rollback_is_not_resurrected_by_second_record_or_forward() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = tempfile::Builder::new()
+            .prefix(
+                ".okilum-update-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-",
+            )
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(dir.path())
+            .unwrap();
+        let rel = sample_release(8761, 'a', '1');
+        fs::write(
+            stage.path().join("expected.json"),
+            serde_json::to_vec(&rel).unwrap(),
+        )
+        .unwrap();
+        let record = dir.path().join(RECORD_FILE);
+        let t = FailedUpdateTracker::new();
+        assert!(
+            t.record_rollback(Some(stage.path()), Some(&record))
+                .show_notice
+        );
+        t.acknowledge(Some(&record));
+        assert!(!t.notice_unread());
+
+        // Same stage recorded again (e.g. take_launch_notice then start()) must NOT resurrect unread.
+        let t_takeover = FailedUpdateTracker::new();
+        let ev = t_takeover.record_rollback(Some(stage.path()), Some(&record));
+        assert!(ev.identity_known && !ev.show_notice);
+        assert!(
+            !t_takeover.notice_unread(),
+            "same rollback event resurrected acknowledged notice on second record"
+        );
+        // Forwarded delivery after user already closed the notice must NOT resurrect unread.
+        let stage_id = FailedUpdate::stage_event_id(stage.path());
+        let t_fwd = FailedUpdateTracker::new();
+        let ev_fwd = t_fwd.reload_after_forwarded_rollback(stage_id.as_deref(), Some(&record));
+        assert!(ev_fwd.identity_known && !ev_fwd.show_notice);
+        assert!(
+            !t_fwd.notice_unread(),
+            "forwarded rollback resurrected acknowledged notice"
+        );
+
+        // A real second rollback of the SAME build has a new stage directory and shows again.
+        let stage2 = tempfile::Builder::new()
+            .prefix(
+                ".okilum-update-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-",
+            )
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(dir.path())
+            .unwrap();
+        fs::write(
+            stage2.path().join("expected.json"),
+            serde_json::to_vec(&rel).unwrap(),
+        )
+        .unwrap();
+        let ev2 = t.record_rollback(Some(stage2.path()), Some(&record));
+        assert!(ev2.identity_known && ev2.show_notice);
+        assert!(t.notice_unread());
+
+        // A delayed forward for the older stage1 does not clobber stage2.
+        let ev_stale = t.reload_after_forwarded_rollback(stage_id.as_deref(), Some(&record));
+        assert!(!ev_stale.show_notice);
+        assert!(t.notice_unread());
     }
 }

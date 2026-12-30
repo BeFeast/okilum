@@ -96,6 +96,7 @@ struct Slots {
     restored_text: Option<String>,
     restored_shown: Option<HashSet<WindowId>>,
     restored_dismiss_pending: bool,
+    clear_update_windows_pending: bool,
     message: Option<NoticeMessage>,
 }
 
@@ -124,6 +125,7 @@ impl UpdateNoticeQueue {
                 restored_text: None,
                 restored_shown: None,
                 restored_dismiss_pending: false,
+                clear_update_windows_pending: false,
                 message: None,
             }),
         }
@@ -158,6 +160,20 @@ impl UpdateNoticeQueue {
 
     pub fn is_restored_unread(&self) -> bool {
         self.slots.lock().unwrap().restored_text.is_some()
+    }
+
+    /// Remove any stale `UpdateNotice` (such as a dropped automatic "Update
+    /// ready" for a rolled-back build) from every window on the next tick.
+    pub fn clear_update_windows(&self) {
+        let mut slots = self.slots.lock().unwrap();
+        slots.message = None;
+        slots.clear_update_windows_pending = true;
+    }
+
+    /// True while a launch refusal is queued or still within its 5-second dwell.
+    pub fn has_active_refusal(&self) -> bool {
+        let slots = self.slots.lock().unwrap();
+        slots.launch_refusal.is_some() || slots.refusal_until.is_some()
     }
 
     /// True while a recently presented launch refusal is still within its
@@ -230,6 +246,7 @@ impl UpdateNoticeQueue {
         slots.restored_text = None;
         slots.restored_shown = None;
         slots.restored_dismiss_pending = false;
+        slots.clear_update_windows_pending = false;
         slots.message = None;
     }
 
@@ -287,32 +304,50 @@ impl UpdateNoticeQueue {
 
         // 2. Ordinary / refusal update notices on UpdateId.
         let now = cx.background_executor().now();
-        let next = {
+        let (clear_all_update, refusal_expired, next) = {
             let mut slots = self.slots.lock().unwrap();
+            let clear_all = std::mem::take(&mut slots.clear_update_windows_pending);
             if let Some(refusal) = slots.launch_refusal.take() {
                 slots.refusal_until = Some(now + LAUNCH_REFUSAL_MIN_DISPLAY);
-                Some((
-                    NoticeMessage {
-                        text: refusal.text,
-                        actionable: true,
-                        ready: false,
-                        one_window: true,
-                        failed_last_time: false,
-                    },
-                    refusal.clear_other_windows,
-                ))
+                (
+                    clear_all,
+                    false,
+                    Some((
+                        NoticeMessage {
+                            text: refusal.text,
+                            actionable: true,
+                            ready: false,
+                            one_window: true,
+                            failed_last_time: false,
+                        },
+                        refusal.clear_other_windows,
+                    )),
+                )
             } else if slots.refusal_until.is_some_and(|until| now < until)
                 && slots.message.as_ref().is_some_and(|m| m.ready)
             {
-                None
+                (clear_all, false, None)
             } else {
+                let expired = slots.refusal_until.is_some_and(|until| now >= until);
                 let taken = slots.message.take();
-                if taken.is_some() || slots.refusal_until.is_some_and(|until| now >= until) {
+                if taken.is_some() || expired {
                     slots.refusal_until = None;
                 }
-                taken.map(|message| (message, false))
+                (clear_all, expired, taken.map(|message| (message, false)))
             }
         };
+        if clear_all_update && next.is_none() {
+            for handle in &windows {
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.defer(cx, |window, cx| {
+                        window.remove_notification::<UpdateId>(cx);
+                    });
+                });
+            }
+        }
+        if refusal_expired {
+            cx.refresh_windows();
+        }
         let Some((message, clear_other_windows)) = next else {
             return;
         };
@@ -752,5 +787,41 @@ mod tests {
                 "closing in one window clears both windows"
             );
         }
+    }
+
+    #[gpui::test]
+    fn r3_ready_held_during_refusal_dwell_appears_on_periodic_tick_without_redraw(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        init_gpui(cx);
+        let w1 = cx.add_window(|window, cx| {
+            let host = cx.new(|_| NoticeHost);
+            Root::new(host, window, cx)
+        });
+        let queue = UpdateNoticeQueue::new();
+        queue.set_launch_refusal("The update was not installed.".into(), false);
+        cx.update(|cx| queue.present::<TestNotice>(cx, push_test_notice));
+        cx.run_until_parked();
+        assert!(queue.has_active_refusal());
+        // Manual non-replacing download finishes 1 s into the 5 s dwell.
+        cx.executor().advance_clock(Duration::from_secs(1));
+        assert!(queue.has_active_refusal());
+        queue.set_message(NoticeMessage::ready(false));
+        cx.update(|cx| queue.present::<TestNotice>(cx, push_test_notice));
+        cx.run_until_parked();
+        assert_eq!(queue.pending_text().as_deref(), Some("Update ready"));
+        // Only advance the clock and run periodic ticks — no redraw from elsewhere.
+        for _ in 0..5 {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.update(|cx| queue.present::<TestNotice>(cx, push_test_notice));
+            cx.run_until_parked();
+        }
+        assert_eq!(queue.pending_text(), None);
+        assert!(!queue.has_active_refusal());
+        assert_eq!(
+            w1.update(cx, |_, window, cx| window.notifications(cx).len())
+                .unwrap(),
+            1
+        );
     }
 }

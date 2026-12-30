@@ -757,6 +757,19 @@ mod tests {
             w1.run_until_parked();
             assert_eq!(w1.debug_bounds("restart-update").is_some(), expected);
         }
+        // Periodic tick alone (no redraw) presents Ready after a 5 s dwell.
+        restart_feedback::clear_all_pending();
+        restart_feedback::refused_at_launch("The update was not installed.", false);
+        app.update(restart_feedback::present);
+        w1.run_until_parked();
+        w1.executor().advance_clock(Duration::from_secs(1));
+        restart_feedback::ready_settled(false, false);
+        for (tick, expected) in [(0, false), (5, true)] {
+            w1.executor().advance_clock(Duration::from_secs(tick));
+            app.update(restart_feedback::present);
+            w1.run_until_parked();
+            assert_eq!(w1.debug_bounds("restart-update").is_some(), expected);
+        }
         restart_feedback::clear_all_pending();
     }
 

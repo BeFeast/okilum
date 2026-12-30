@@ -540,6 +540,7 @@ fn r2_rolled_back_second_start_forwards_notice_and_persists_record() {
     let state = home.path().join("state/okilum");
     std::fs::create_dir_all(&state).unwrap();
     let stage = tempfile::Builder::new()
+        .prefix(".okilum-update-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-")
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(home.path())
         .unwrap();
@@ -593,6 +594,11 @@ fn r2_rolled_back_second_start_forwards_notice_and_persists_record() {
         payload["update_rolled_back"].as_bool(),
         Some(true),
         "forwarded request omitted update_rolled_back: {line}"
+    );
+    assert_eq!(
+        payload["update_rolled_back_stage"].as_str(),
+        okilum_appimage::FailedUpdate::stage_event_id(stage.path()).as_deref(),
+        "forwarded request omitted update_rolled_back_stage: {line}"
     );
     let saved = okilum_appimage::FailedUpdate::load(
         &state.join(okilum_appimage::failed_update::RECORD_FILE),
@@ -710,6 +716,7 @@ mod update_restart_round2 {
             new_draft: false,
             update_refused: None,
             update_rolled_back: false,
+            update_rolled_back_stage: None,
         }
     }
 
@@ -966,6 +973,7 @@ mod update_restart_round2 {
             draft_activation_token: None,
             update_refused: None,
             update_rolled_back: false,
+            update_rolled_back_stage: None,
         };
         let Instance::Primary(lock, rx) =
             connect_reopening(state.clone(), bare_intent(), None, vec![dashboard_req]).unwrap()
@@ -1027,6 +1035,7 @@ mod update_restart_round2 {
             draft_activation_token: None,
             update_refused: None,
             update_rolled_back: false,
+            update_rolled_back_stage: None,
         };
         let Instance::Primary(lock, rx) =
             connect_reopening(state.clone(), bare_intent(), None, vec![topic_req]).unwrap()
@@ -2351,6 +2360,7 @@ mod update_restart_round2 {
             draft_activation_token: None,
             update_refused: None,
             update_rolled_back: false,
+            update_rolled_back_stage: None,
         };
         let Instance::Primary(lock, rx) =
             connect_reopening(state.clone(), bare_intent(), None, vec![reopen_req]).unwrap()

@@ -69,7 +69,7 @@ pub(super) fn clear_pending() {
     QUEUE.clear_message();
 }
 
-#[cfg(all(test, target_os = "linux", not(feature = "linux-sprint")))]
+#[cfg(all(test, target_os = "linux"))]
 pub(super) fn clear_all_pending() {
     QUEUE.clear_all();
 }
@@ -86,11 +86,16 @@ pub(super) fn ready_settled(replacing: bool, failed_last_time: bool) {
     if failed_last_time {
         record("ready", "The latest update is ready");
         QUEUE.set_message(Message::ready(true));
-    } else if replacing || QUEUE.has_launch_refusal() {
+    } else if replacing || QUEUE.has_active_refusal() {
         latest_ready();
     } else {
         clear_pending();
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn clear_update_windows() {
+    QUEUE.clear_update_windows();
 }
 
 #[cfg(target_os = "linux")]
@@ -435,8 +440,7 @@ mod tests {
             w1.run_until_parked();
             w2.run_until_parked();
             let pos = w1.debug_bounds("restored-notice-action").unwrap().center();
-            w1.simulate_mouse_down(pos, gpui::MouseButton::Left, gpui::Modifiers::default());
-            w1.simulate_mouse_up(pos, gpui::MouseButton::Left, gpui::Modifiers::default());
+            w1.simulate_click(pos, gpui::Modifiers::default());
             super::super::status::set(outcome);
             for _ in 0..2 {
                 w1.executor()

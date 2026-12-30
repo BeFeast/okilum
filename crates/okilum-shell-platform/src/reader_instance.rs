@@ -56,6 +56,9 @@ pub struct Request {
     /// omitted when false so older receivers keep working without it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub update_rolled_back: bool,
+    /// Stage directory basename identifying the rolled-back update event (#4314).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_rolled_back_stage: Option<String>,
 }
 
 /// Maximum byte length of an `update_refused` code carried over the instance
@@ -83,6 +86,16 @@ fn sanitize_update_refused(value: Option<String>) -> Option<String> {
     }
 }
 
+fn sanitize_rolled_back_stage(value: Option<String>) -> Option<String> {
+    let stage = value?;
+    (stage.starts_with(".okilum-update-")
+        && stage.len() <= 128
+        && stage
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))
+    .then_some(stage)
+}
+
 /// Forwarded launch intent extracted from the CLI options without depending on `Opts`.
 pub struct LaunchIntent {
     pub vault: Option<PathBuf>,
@@ -98,6 +111,7 @@ pub struct LaunchIntent {
     pub new_draft: bool,
     pub update_refused: Option<String>,
     pub update_rolled_back: bool,
+    pub update_rolled_back_stage: Option<String>,
 }
 
 pub enum Instance {
@@ -295,7 +309,8 @@ pub fn connect_reopening(
         } else if intent.update_rolled_back {
             // Helper rolled back and relaunched with --reopen (#4314):
             // forward the rollback signal too, after the reopened requests.
-            reopen.push(rolled_back_request(&directory));
+            let stage = sanitize_rolled_back_stage(intent.update_rolled_back_stage.clone());
+            reopen.push(rolled_back_request(stage, &directory));
             appended_refusal = true;
         }
         if hand_over(&directory, &lock, &mut reopen)? == HandedOver::All {
@@ -330,6 +345,8 @@ pub fn connect_reopening(
             for mut request in reopen {
                 request.session_directory = Some(directory.clone());
                 request.update_refused = sanitize_update_refused(request.update_refused);
+                request.update_rolled_back_stage =
+                    sanitize_rolled_back_stage(request.update_rolled_back_stage);
                 let _ = send.try_send(request);
             }
             let room = Room::default();
@@ -359,6 +376,8 @@ pub fn connect_reopening(
                         }
                         request.session_directory = Some(profile.clone());
                         request.update_refused = sanitize_update_refused(request.update_refused);
+                        request.update_rolled_back_stage =
+                            sanitize_rolled_back_stage(request.update_rolled_back_stage);
                         let draft = request.new_draft;
                         // If the first acknowledgement was lost, retrying this
                         // request must not allocate a second scratch draft.
@@ -449,10 +468,11 @@ fn refusal_request(code: String, directory: &Path) -> Request {
         draft_activation_token: None,
         update_refused: Some(code),
         update_rolled_back: false,
+        update_rolled_back_stage: None,
     }
 }
 
-fn rolled_back_request(directory: &Path) -> Request {
+fn rolled_back_request(stage: Option<String>, directory: &Path) -> Request {
     Request {
         nonce: String::new(),
         vault: None,
@@ -470,6 +490,7 @@ fn rolled_back_request(directory: &Path) -> Request {
         draft_activation_token: None,
         update_refused: None,
         update_rolled_back: true,
+        update_rolled_back_stage: stage,
     }
 }
 
@@ -496,6 +517,7 @@ impl LaunchIntent {
                 .flatten(),
             update_refused: sanitize_update_refused(self.update_refused),
             update_rolled_back: self.update_rolled_back,
+            update_rolled_back_stage: sanitize_rolled_back_stage(self.update_rolled_back_stage),
         })
     }
 }
@@ -691,6 +713,7 @@ mod tests {
             new_draft: false,
             update_refused: None,
             update_rolled_back: false,
+            update_rolled_back_stage: None,
         }
     }
 

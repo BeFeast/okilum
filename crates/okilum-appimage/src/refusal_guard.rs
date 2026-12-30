@@ -5,10 +5,28 @@
 //! past its last poll of the hold cannot slip through and overwrite the refusal
 //! status or notice, and a manual click arriving while a suppressed check is
 //! still winding down is never lost.
+use crate::failed_update::{
+    decide_release, BuildIdentity, FailedUpdate, FailedUpdateTracker, ReleasePolicy,
+    RollbackEventOutcome,
+};
+use crate::Release;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
+
+/// Result of deciding how an active check handles a discovered release under
+/// [`RefusalGuard`]'s lock (#4314).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuardDecision {
+    /// Suppressed or skipped a remembered failed build on an automatic check.
+    Done,
+    /// Proceed with the discovered release.
+    Proceed {
+        should_download: bool,
+        failed_last_time: bool,
+    },
+}
 
 /// A manual check wish queued while a suppressed automatic check winds down.
 /// Carries the policy download mode and explicit download permission separately
@@ -121,7 +139,13 @@ impl CheckNotice {
 struct ActiveCheck {
     id: u64,
     manual: bool,
+    explicit_download: bool,
+    /// True once the worker has already chosen its post-discovery outcome
+    /// without starting a download (e.g. SkipFailedAuto or Available-only),
+    /// so a late manual/Download click queues a follow-up instead of being lost.
+    decided: bool,
     suppressed: bool,
+    release: Option<BuildIdentity>,
     download: Option<Arc<AtomicBool>>,
 }
 
@@ -190,7 +214,7 @@ impl<S> RefusalGuard<S> {
                 *pending_manual = true;
             }
             if let Some(active) = inner.active.as_mut() {
-                if active.suppressed {
+                if active.suppressed || active.decided {
                     let prev = inner.queued_manual.unwrap_or(QueuedManual {
                         download: false,
                         explicit_download: false,
@@ -203,6 +227,7 @@ impl<S> RefusalGuard<S> {
                     return BeginCheck::Queued;
                 }
                 active.manual = true;
+                active.explicit_download |= explicit_download;
                 return BeginCheck::Busy;
             }
         }
@@ -214,7 +239,10 @@ impl<S> RefusalGuard<S> {
         inner.active = Some(ActiveCheck {
             id,
             manual,
+            explicit_download,
+            decided: false,
             suppressed: false,
+            release: None,
             download: None,
         });
         publish(CheckNotice::Checking);
@@ -228,6 +256,7 @@ impl<S> RefusalGuard<S> {
         if let Some(active) = inner.active.as_mut() {
             if !active.suppressed {
                 active.manual = true;
+                active.explicit_download = true;
             }
         }
         if let Some((_, manual)) = inner.pending.as_mut() {
@@ -355,6 +384,142 @@ impl<S> RefusalGuard<S> {
         }
     }
 
+    /// Single decision point under `GUARD`'s lock for automatic, manual, and
+    /// explicit-download checks against the remembered failed build (#4314).
+    ///
+    /// Records the discovered release on the active check so a late forwarded
+    /// rollback can cancel an in-flight automatic download of the failed build,
+    /// and marks non-downloading outcomes `decided` so a late click queues.
+    pub fn decide_release(
+        &self,
+        id: CheckId,
+        release: &Release,
+        failed: &FailedUpdateTracker,
+        policy_download: bool,
+        stage_matches: impl Fn(&S, &FailedUpdate) -> bool,
+        publish: impl FnOnce(CheckNotice),
+    ) -> GuardDecision {
+        let mut dropped: Option<S> = None;
+        let decision = {
+            let mut inner = self.inner.lock().unwrap();
+            if Self::is_suppressed(&inner, id) {
+                return GuardDecision::Done;
+            }
+            let (manual, explicit_download) = {
+                let active = inner.active.as_mut().unwrap();
+                active.release = Some(BuildIdentity::from_release(release));
+                (active.manual, active.explicit_download)
+            };
+            let current_failed = failed.current();
+            match decide_release(current_failed.as_ref(), release, manual, explicit_download) {
+                ReleasePolicy::SkipFailedAuto => {
+                    inner.active.as_mut().unwrap().decided = true;
+                    if let Some(f) = current_failed.as_ref() {
+                        if inner
+                            .pending
+                            .as_ref()
+                            .is_some_and(|(s, m)| !*m && stage_matches(s, f))
+                        {
+                            dropped = inner.pending.take().map(|(s, _)| s);
+                        }
+                    }
+                    publish(CheckNotice::SkippedFailed);
+                    GuardDecision::Done
+                }
+                ReleasePolicy::OfferFailedManual { download } => {
+                    if !download {
+                        inner.active.as_mut().unwrap().decided = true;
+                    }
+                    GuardDecision::Proceed {
+                        should_download: download,
+                        failed_last_time: true,
+                    }
+                }
+                ReleasePolicy::Proceed => {
+                    let should_download = policy_download || explicit_download;
+                    if !should_download {
+                        inner.active.as_mut().unwrap().decided = true;
+                    }
+                    GuardDecision::Proceed {
+                        should_download,
+                        failed_last_time: false,
+                    }
+                }
+            }
+        };
+        drop(dropped);
+        decision
+    }
+
+    /// Record a rollback under `GUARD`'s lock: installs/reloads the failed-build
+    /// record, suppresses and cancels any automatic in-flight check/download of
+    /// that failed build, drops any automatic waiting stage of that failed build
+    /// (preserving newer builds and user-requested work), and calls `publish`
+    /// with the derived status/window outcome (#4314).
+    pub fn rollback_failed_build(
+        &self,
+        restart_requested: bool,
+        load_failed: impl FnOnce() -> (Option<FailedUpdate>, RollbackEventOutcome),
+        stage_matches: impl Fn(&S, &FailedUpdate) -> bool,
+        publish: impl FnOnce(RefuseOutcome, RollbackEventOutcome),
+    ) {
+        let dropped = {
+            let mut inner = self.inner.lock().unwrap();
+            let (failed, event) = load_failed();
+            let mut suppressed_active = false;
+            if let Some(active) = inner.active.as_mut() {
+                if !active.manual {
+                    let matches_active = match failed.as_ref() {
+                        None => true,
+                        Some(f) => active
+                            .release
+                            .as_ref()
+                            .is_some_and(|r| f.matches_identity(r)),
+                    };
+                    if matches_active {
+                        active.suppressed = true;
+                        suppressed_active = true;
+                        if let Some(token) = active.download.as_ref() {
+                            token.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            }
+            let mut dropped = None;
+            let should_drop_pending = inner.pending.as_ref().is_some_and(|(s, manual)| {
+                !*manual && failed.as_ref().is_none_or(|f| stage_matches(s, f))
+            });
+            if should_drop_pending {
+                dropped = inner.pending.take().map(|(s, _)| s);
+            }
+            let active_kept = inner.active.as_ref().is_some_and(|c| !c.suppressed);
+            let pending_kept = inner.pending.is_some();
+            let outcome = if active_kept || inner.queued_manual.is_some() || restart_requested {
+                RefuseOutcome {
+                    status: RefuseStatus::Keep,
+                    clear_other_windows: false,
+                }
+            } else if pending_kept {
+                RefuseOutcome {
+                    status: if suppressed_active {
+                        RefuseStatus::RestoreReady
+                    } else {
+                        RefuseStatus::Keep
+                    },
+                    clear_other_windows: false,
+                }
+            } else {
+                RefuseOutcome {
+                    status: RefuseStatus::Refused,
+                    clear_other_windows: dropped.is_some(),
+                }
+            };
+            publish(outcome, event);
+            dropped
+        };
+        drop(dropped);
+    }
+
     /// Automatic check skipped the remembered failed build without downloading
     /// or offering it (#4314).
     ///
@@ -474,6 +639,9 @@ impl<S> RefusalGuard<S> {
             let mut inner = self.inner.lock().unwrap();
             if Self::is_suppressed(&inner, id) {
                 return;
+            }
+            if let Some(active) = inner.active.as_mut().filter(|c| c.id == id.0) {
+                active.decided = true;
             }
             let old = inner.pending.take().map(|(s, _)| s);
             publish(CheckNotice::UpToDate {
@@ -1344,5 +1512,289 @@ mod tests {
             vec![CheckNotice::ReadyFailedLastTime { replacing: false }]
         );
         h.end(id);
+    }
+
+    fn test_release(build: u64, sha_char: char, src_char: char) -> Release {
+        Release {
+            schema: 1,
+            platform: "linux-appimage".into(),
+            channel: "beta".into(),
+            build,
+            version: format!("0.1.{build}"),
+            source: std::iter::repeat_n(src_char, 40).collect(),
+            filename: "Okilum-x86_64.AppImage".into(),
+            sha256: std::iter::repeat_n(sha_char, 64).collect(),
+            size: 1024,
+            key: format!("okilum/linux/builds/{build}/Okilum-x86_64.AppImage"),
+            fingerprint: crate::FINGERPRINT.into(),
+            provenance_sha256: std::iter::repeat_n('c', 64).collect(),
+        }
+    }
+
+    #[test]
+    fn r3_forwarded_rollback_stops_in_flight_auto_download_and_drops_failed_stage_only() {
+        struct BuildStage {
+            build: u64,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for BuildStage {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+        let guard: RefusalGuard<BuildStage> = RefusalGuard::new();
+        let failed_tracker = FailedUpdateTracker::new();
+        let failed_rel = test_release(8761, 'a', '1');
+        let newer_rel = test_release(8762, 'b', '2');
+        let failed_rec = FailedUpdate::from_release(&failed_rel);
+        let stage_matches = |s: &BuildStage, f: &FailedUpdate| s.build == f.build;
+
+        // Case 1: automatic check has already passed decide_release and is downloading 8761.
+        let id = match guard.begin_or_queue_with_explicit(true, false, false, || true, |_| {}) {
+            BeginCheck::Started(id) => id,
+            _ => panic!("expected Started"),
+        };
+        assert_eq!(
+            guard.decide_release(
+                id,
+                &failed_rel,
+                &failed_tracker,
+                true,
+                stage_matches,
+                |_| {}
+            ),
+            GuardDecision::Proceed {
+                should_download: true,
+                failed_last_time: false,
+            }
+        );
+        let token = Arc::new(AtomicBool::new(false));
+        assert!(guard.begin_download(id, token.clone(), false, |_| {}));
+        let mut outcome_seen = None;
+        guard.rollback_failed_build(
+            false,
+            || {
+                (
+                    Some(failed_rec.clone()),
+                    RollbackEventOutcome {
+                        identity_known: true,
+                        show_notice: true,
+                    },
+                )
+            },
+            stage_matches,
+            |outcome, _| outcome_seen = Some(outcome),
+        );
+        assert!(
+            token.load(Ordering::Acquire),
+            "in-flight auto download of failed build must cancel"
+        );
+        assert!(guard.suppressed(id));
+        assert_eq!(
+            outcome_seen,
+            Some(RefuseOutcome {
+                status: RefuseStatus::Refused,
+                clear_other_windows: false,
+            })
+        );
+        let dropped_late = Arc::new(AtomicBool::new(false));
+        guard.finish_download::<&str>(
+            id,
+            Ok(BuildStage {
+                build: 8761,
+                dropped: dropped_late.clone(),
+            }),
+            true,
+            false,
+            |n| panic!("suppressed auto download must not publish {n:?}"),
+        );
+        assert!(dropped_late.load(Ordering::SeqCst));
+        assert!(!guard.is_ready());
+        guard.end_queued(id, || {});
+
+        // Case 2: automatic Ready stage of failed build 8761 is dropped and other windows cleared.
+        let dropped_8761 = Arc::new(AtomicBool::new(false));
+        guard.set_pending(
+            BuildStage {
+                build: 8761,
+                dropped: dropped_8761.clone(),
+            },
+            false,
+        );
+        let mut outcome_8761 = None;
+        guard.rollback_failed_build(
+            false,
+            || {
+                (
+                    Some(failed_rec.clone()),
+                    RollbackEventOutcome {
+                        identity_known: true,
+                        show_notice: true,
+                    },
+                )
+            },
+            stage_matches,
+            |outcome, _| outcome_8761 = Some(outcome),
+        );
+        assert!(dropped_8761.load(Ordering::SeqCst));
+        assert!(!guard.is_ready());
+        assert_eq!(
+            outcome_8761,
+            Some(RefuseOutcome {
+                status: RefuseStatus::Refused,
+                clear_other_windows: true,
+            })
+        );
+
+        // Case 3: automatic Ready stage of a NEWER build 8762 stays Ready.
+        let dropped_8762 = Arc::new(AtomicBool::new(false));
+        guard.set_pending(
+            BuildStage {
+                build: newer_rel.build,
+                dropped: dropped_8762.clone(),
+            },
+            false,
+        );
+        let mut outcome_8762 = None;
+        guard.rollback_failed_build(
+            false,
+            || {
+                (
+                    Some(failed_rec.clone()),
+                    RollbackEventOutcome {
+                        identity_known: true,
+                        show_notice: true,
+                    },
+                )
+            },
+            stage_matches,
+            |outcome, _| outcome_8762 = Some(outcome),
+        );
+        assert!(!dropped_8762.load(Ordering::SeqCst));
+        assert!(guard.is_ready());
+        assert_eq!(
+            outcome_8762,
+            Some(RefuseOutcome {
+                status: RefuseStatus::Keep,
+                clear_other_windows: false,
+            })
+        );
+        drop(guard.take_pending());
+
+        // Case 4: user-requested (manual) Ready stage of 8761 stays Ready.
+        let dropped_manual = Arc::new(AtomicBool::new(false));
+        guard.set_pending(
+            BuildStage {
+                build: 8761,
+                dropped: dropped_manual.clone(),
+            },
+            true,
+        );
+        guard.rollback_failed_build(
+            false,
+            || {
+                (
+                    Some(failed_rec),
+                    RollbackEventOutcome {
+                        identity_known: true,
+                        show_notice: true,
+                    },
+                )
+            },
+            stage_matches,
+            |outcome, _| {
+                assert_eq!(outcome.status, RefuseStatus::Keep);
+                assert!(!outcome.clear_other_windows);
+            },
+        );
+        assert!(!dropped_manual.load(Ordering::SeqCst));
+        assert!(guard.is_ready());
+    }
+
+    #[test]
+    fn r3_explicit_download_during_auto_check_and_click_after_skip_are_honoured() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let stage = tempfile::Builder::new()
+            .prefix(
+                ".okilum-update-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-",
+            )
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(dir.path())
+            .unwrap();
+        let failed_rel = test_release(8761, 'a', '1');
+        std::fs::write(
+            stage.path().join("expected.json"),
+            serde_json::to_vec(&failed_rel).unwrap(),
+        )
+        .unwrap();
+        let tracker = FailedUpdateTracker::new();
+        tracker.record_rollback(Some(stage.path()), None);
+        tracker.acknowledge(None);
+
+        let h = Harness::new();
+        // Automatic check starts; user clicks "Download update" before decide_release.
+        let id = h.begin(false);
+        assert_eq!(
+            h.guard.begin_or_queue_with_explicit(
+                true,
+                true,
+                true,
+                || panic!("busy"),
+                |n| h.publish(n),
+            ),
+            BeginCheck::Busy
+        );
+        assert_eq!(
+            h.guard.decide_release(
+                id,
+                &failed_rel,
+                &tracker,
+                true,
+                |_, _| false,
+                |n| h.publish(n)
+            ),
+            GuardDecision::Proceed {
+                should_download: true,
+                failed_last_time: true,
+            }
+        );
+        assert_eq!(
+            h.guard
+                .end_queued(id, || h.busy.store(false, Ordering::SeqCst)),
+            None
+        );
+
+        // Automatic check decides SkipFailedAuto; user clicks Check for Updates before end_queued.
+        let id2 = h.begin(false);
+        assert_eq!(
+            h.guard.decide_release(
+                id2,
+                &failed_rel,
+                &tracker,
+                true,
+                |_, _| false,
+                |n| h.publish(n)
+            ),
+            GuardDecision::Done
+        );
+        assert_eq!(
+            h.guard.begin_or_queue_with_explicit(
+                true,
+                true,
+                false,
+                || panic!("busy"),
+                |n| h.publish(n),
+            ),
+            BeginCheck::Queued
+        );
+        assert_eq!(
+            h.guard
+                .end_queued(id2, || h.busy.store(false, Ordering::SeqCst)),
+            Some(QueuedManual {
+                download: true,
+                explicit_download: false,
+            })
+        );
     }
 }
