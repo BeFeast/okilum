@@ -1293,3 +1293,177 @@ fn r7_02_undo_redo_at_pending_place_during_read_cancels_live_preview(
 ) {
     run_r7_undo_redo_at_pending_place_during_read_cancels(true, cx);
 }
+
+/// The prompt keeps the actual copy pending while we drive the editor.
+fn hold_copy(
+    name: &str,
+    root: &Path,
+    reader: &ClipboardReader,
+    input: &gpui::Entity<EditorState>,
+    visual: &mut gpui::VisualTestContext,
+) -> note_paste::anchor::Anchor {
+    let file = root.parent().unwrap().join(name);
+    std::fs::write(&file, b"hello").unwrap();
+    let (source, sel) = input.read_with(visual, |s, _| (s.value(), s.selected_range()));
+    let anchor = note_paste::anchor::Anchor::at(&source, sel.start);
+    let routed = route_file(root, "note.md", &source, sel, &file, Some(1));
+    let pending = start_file_paste(true, routed, reader, input, visual);
+    finish_paste(pending, visual);
+    anchor
+}
+
+fn finish_copy(input: &gpui::Entity<EditorState>, visual: &mut gpui::VisualTestContext) -> String {
+    visual.simulate_prompt_answer("Copy into Vault");
+    visual.run_until_parked();
+    input.read_with(visual, |s, _| s.value().to_string())
+}
+
+/// The untracked path on main, including the caret fallback and line fitting.
+fn original_result(
+    source: &str,
+    cursor: usize,
+    anchor: &note_paste::anchor::Anchor,
+    link: &str,
+) -> String {
+    let mut text = source.to_owned();
+    let found = anchor.locate(source);
+    let at = found.unwrap_or(cursor);
+    let block = found.is_some() && anchor.typed_at(source, at);
+    text.insert_str(at, &note_paste::context::fit(link, block, source, at..at));
+    text
+}
+
+#[gpui::test]
+fn reload_repeated_lines_uses_original_search(cx: &mut gpui::TestAppContext) {
+    let (_temp, root, reader, visual, input) = open_note("Hi\nlast", cx);
+    input.update(visual, |s, cx| s.set_selected_range(2..2, cx));
+    let anchor = hold_copy("clip.txt", &root, &reader, &input, visual);
+    let reloaded = "Hi\nHi\nlast";
+    visual.update(|w, cx| {
+        input.update(cx, |s, cx| s.set_value(reloaded, w, cx));
+    });
+    assert_eq!(anchor.locate(reloaded), Some(5));
+    let expected = original_result(reloaded, 0, &anchor, "[[clip.txt]]");
+    assert_eq!(finish_copy(&input, visual), expected);
+}
+
+#[gpui::test]
+fn reading_round_trip_during_copy_uses_original_search(cx: &mut gpui::TestAppContext) {
+    let (_temp, root, reader, visual, input) = open_note("Hi\nlast", cx);
+    input.update(visual, |s, cx| s.set_selected_range(2..2, cx));
+    let anchor = hold_copy("clip.txt", &root, &reader, &input, visual);
+    for _ in 0..2 {
+        visual.update(|w, cx| reader.toggle_source(w, cx));
+        visual.run_until_parked();
+    }
+    let reopened = visual.update(|_, cx| reader.source_input(cx).unwrap());
+    assert_ne!(input.entity_id(), reopened.entity_id());
+    reopened.update(visual, |s, cx| s.set_selected_range(2..2, cx));
+    fg_type("X", &reopened, visual);
+    let expected = original_result("HiX\nlast", 3, &anchor, "[[clip.txt]]");
+    assert_eq!(finish_copy(&reopened, visual), expected);
+}
+
+#[gpui::test]
+fn composition_started_during_copy_uses_original_search(cx: &mut gpui::TestAppContext) {
+    let (_temp, root, reader, visual, input) = open_note("Hi\nlast", cx);
+    input.update(visual, |s, cx| s.set_selected_range(2..2, cx));
+    let anchor = hold_copy("clip.txt", &root, &reader, &input, visual);
+    visual.update(|w, cx| {
+        input.update(cx, |s, cx| {
+            s.replace_and_mark_text_in_range(None, "ni", None, w, cx)
+        });
+    });
+    fg_type("你", &input, visual);
+    let expected = original_result("Hi你\nlast", 5, &anchor, "[[clip.txt]]");
+    assert_eq!(finish_copy(&input, visual), expected);
+}
+
+#[gpui::test]
+fn backspace_replaying_autoformat_uses_original_search(cx: &mut gpui::TestAppContext) {
+    let (_temp, root, reader, visual, input) = open_note("x \nlast", cx);
+    input.update(visual, |s, cx| s.set_selected_range(2..2, cx));
+    let anchor = hold_copy("clip.txt", &root, &reader, &input, visual);
+    fg_type("(", &input, visual);
+    assert_eq!(
+        input.read_with(visual, |s, _| s.value().to_string()),
+        "x ()\nlast"
+    );
+    fg_backspace(&input, visual);
+    let expected = original_result("x (\nlast", 3, &anchor, "[[clip.txt]]");
+    assert_eq!(finish_copy(&input, visual), expected);
+}
+
+/// Model the place as a separator between two strings. Undo and Redo are
+/// performed by the real editor. After either one only the original search
+/// decides the result, even if further ordinary edits follow.
+#[gpui::test]
+fn generated_copy_edits_and_history(cx: &mut gpui::TestAppContext) {
+    let initial = "abcDEF";
+    let (_temp, root, reader, visual, input) = open_note(initial, cx);
+    for seed in 1..=24u32 {
+        visual.update(|w, cx| {
+            input.update(cx, |s, cx| {
+                s.set_value(initial, w, cx);
+                s.set_selected_range(3..3, cx);
+            });
+        });
+        let name = format!("case{seed}.txt");
+        let link = format!("[[{name}]]");
+        let anchor = hold_copy(&name, &root, &reader, &input, visual);
+        let mut left = "abc".to_string();
+        let mut right = "DEF".to_string();
+        let mut random = seed;
+        for _ in 0..10 {
+            random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+            let at = left.len();
+            let (range, typed) = match random >> 30 {
+                0 => {
+                    left.insert(0, 'j');
+                    (0..0, "j")
+                }
+                1 if !left.is_empty() => {
+                    left.pop();
+                    (at - 1..at, "")
+                }
+                2 if !right.is_empty() => {
+                    right.remove(0);
+                    (at..at + 1, "")
+                }
+                _ => {
+                    right.insert(0, 'k');
+                    (at..at, "k")
+                }
+            };
+            input.update(visual, |s, cx| s.set_selected_range(range, cx));
+            if typed.is_empty() {
+                fg_backspace(&input, visual);
+            } else {
+                fg_type(typed, &input, visual);
+            }
+        }
+        let current = input.read_with(visual, |s, _| s.value().to_string());
+        assert_eq!(current, format!("{left}{right}"), "seed {seed}");
+        let expected = if seed % 3 == 0 {
+            format!("{left}{link}{right}")
+        } else {
+            fg_undo(visual);
+            assert_ne!(
+                input.read_with(visual, |s, _| s.value().to_string()),
+                current
+            );
+            if seed % 3 == 1 {
+                fg_redo(visual);
+                assert_eq!(
+                    input.read_with(visual, |s, _| s.value().to_string()),
+                    current
+                );
+            }
+            fg_type("z", &input, visual);
+            input.read_with(visual, |s, _| {
+                original_result(&s.value(), s.cursor(), &anchor, &link)
+            })
+        };
+        assert_eq!(finish_copy(&input, visual), expected, "seed {seed}");
+    }
+}
