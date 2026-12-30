@@ -1,0 +1,76 @@
+# Issue #4560: in Read, clicking a context menu item (Copy, Copy as Markdown,
+# Search the Web) must keep the text selection visible, while a plain click in
+# the text still removes it.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+note: |-
+  # Heading
+
+  Alpha **bravo charlie** delta echo
+
+  Second line below
+region: [260, 60, 1080, 640]
+ready_text: Alpha bravo charlie delta echo
+steps:
+  - id: before
+    wait: 0.5
+    text: [Heading, Second line below]
+    pixels: &no_selection
+      region: [280, 90, 800, 260]
+      expression: &selection_expr 'r>0.74 && r<0.84 && g>0.83 && g<0.91 && b>0.94 ? 1 : 0'
+      min: 0
+      max: 0
+  - id: select-words
+    # Drag over a few words in the middle paragraph (not Select all).
+    drag: [350, 190, 560, 190]
+    hover: [700, 450]
+    wait: 0.5
+    text: Second line below
+    pixels: &selected
+      region: [280, 90, 800, 260]
+      expression: *selection_expr
+      min: 800
+      max: 15000
+  - id: open-menu-for-copy
+    right_click: [460, 190]
+    wait: 0.5
+    text: [Copy as Markdown, Search the Web]
+    opened_url_absent: true
+  - id: click-copy
+    click_word: {word: Copy, below: agent}
+    hover: [700, 450]
+    wait: 0.5
+    text_absent: Search the Web
+    pixels: *selected
+    opened_url_absent: true
+  - id: open-menu-for-markdown
+    right_click: [460, 190]
+    wait: 0.5
+    text: [Copy as Markdown, Search the Web]
+    opened_url_absent: true
+  - id: click-copy-markdown
+    click_word: Markdown
+    hover: [700, 450]
+    wait: 0.5
+    text_absent: Search the Web
+    pixels: *selected
+    opened_url_absent: true
+  - id: open-menu-for-search
+    right_click: [460, 190]
+    wait: 0.5
+    text: [Copy as Markdown, Search the Web]
+    opened_url_absent: true
+  - id: click-search-web
+    click_word: Search
+    hover: [700, 450]
+    wait: 0.8
+    text_absent: Search the Web
+    pixels: *selected
+  - id: click-in-text-clears
+    click_word: Second
+    hover: [700, 450]
+    wait: 0.5
+    pixels: *no_selection
