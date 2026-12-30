@@ -229,6 +229,7 @@ impl Reader {
             deleted_notice_generation: 0,
             deleted_note_asking: false,
             displayed_notice: [None, None],
+            displayed_link_click_notice: None,
             displayed_choices: Vec::new(),
             displayed_recovery: None,
             recovery_toast: None,
@@ -238,6 +239,7 @@ impl Reader {
             displayed_history_notice: None,
             history_notice_generation: 0,
             notice_generation: 0,
+            link_click_generation: 0,
             toast_subscription: None,
             pane: reader_pane::Surface::new(
                 content,
