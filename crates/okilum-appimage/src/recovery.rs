@@ -226,21 +226,22 @@ read_apply_state_sh() {
     is_uint "$as_pid" && is_uint "$as_start" || return 1
     return 0
 }
-# Whether a configured local Wayland or X11 display still accepts a socket
-# connection (#4303). Returns 0 when no display variable is set (non-GUI /
-# tests), when DISPLAY names a remote X server, or when any local socket is
-# listening (including busy/slow compositors returning EAGAIN/ETIMEDOUT).
+# Whether the display backend GPUI will select still accepts a socket
+# connection (#4303). GPUI picks Wayland whenever WAYLAND_DISPLAY is non-empty
+# and X11 only when WAYLAND_DISPLAY is unset/empty (`gpui::guess_compositor`),
+# so only that chosen backend is checked. Returns 0 on any doubt (no display
+# variable set, remote TCP DISPLAY, busy/slow compositor, or python3 error).
 display_reachable_sh() {
     test -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" || return 0
     _dr_wl=
+    _dr_xnum=
     if test -n "${WAYLAND_DISPLAY:-}"; then
         case $WAYLAND_DISPLAY in
             /*) _dr_wl=$WAYLAND_DISPLAY ;;
             *) _dr_wl=${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY} ;;
         esac
-    fi
-    _dr_xnum=
-    if test -n "${DISPLAY:-}"; then
+        test -n "$_dr_wl" || return 0
+    elif test -n "${DISPLAY:-}"; then
         _dr_d=$DISPLAY
         case $_dr_d in
             unix/*) _dr_d=${_dr_d#unix/} ;;
@@ -261,11 +262,13 @@ display_reachable_sh() {
                 ;;
         esac
     fi
-    if test -z "$_dr_wl" && test -z "$_dr_xnum"; then
-        return 1
-    fi
     if command -v python3 >/dev/null 2>&1; then
-        python3 - "$_dr_wl" "$_dr_xnum" <<'PY'
+        _dr_rc=0
+        set -- env -u LD_LIBRARY_PATH -u LD_PRELOAD -u PYTHONHOME -u PYTHONPATH
+        if command -v timeout >/dev/null 2>&1; then
+            set -- "$@" timeout 2
+        fi
+        "$@" python3 -I - "$_dr_wl" "$_dr_xnum" <<'PY' >/dev/null 2>&1 || _dr_rc=$?
 import errno, socket, sys
 
 wl = sys.argv[1]
@@ -273,7 +276,7 @@ xnum = sys.argv[2]
 targets = []
 if wl:
     targets.append(wl)
-if xnum:
+elif xnum:
     targets.append(f"/tmp/.X11-unix/X{xnum}")
     targets.append(f"\0/tmp/.X11-unix/X{xnum}")
 
@@ -285,7 +288,14 @@ busy_or_ok = {
     errno.EACCES,
     errno.EPERM,
 }
+refused = {
+    errno.ENOENT,
+    errno.ECONNREFUSED,
+    errno.ENOTSOCK,
+    errno.ECONNRESET,
+}
 
+saw_refused = False
 for addr in targets:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(1.0)
@@ -295,22 +305,33 @@ for addr in targets:
     except OSError as exc:
         if exc.errno in busy_or_ok:
             sys.exit(0)
+        if exc.errno in refused:
+            saw_refused = True
+        else:
+            sys.exit(0)
     finally:
         s.close()
-sys.exit(1)
+sys.exit(42 if saw_refused else 0)
 PY
-        return
+        case $_dr_rc in
+            0) return 0 ;;
+            42) return 1 ;;
+            # Any other exit (127 pyenv shim, 1 crash, 124 timeout, etc.) is
+            # unknown: fall through to the POSIX socket file check below.
+        esac
     fi
-    if test -n "$_dr_wl" && test -S "$_dr_wl"; then
-        return 0
+    if test -n "$_dr_wl"; then
+        test -S "$_dr_wl"
+        return
     fi
     if test -n "$_dr_xnum"; then
         if test -S "/tmp/.X11-unix/X$_dr_xnum" ||
             grep -qF "@/tmp/.X11-unix/X$_dr_xnum" /proc/net/unix 2>/dev/null; then
             return 0
         fi
+        return 1
     fi
-    return 1
+    return 0
 }
 recovery_notice_sh() {
     test -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" && display_reachable_sh || return 0
@@ -839,6 +860,9 @@ if test "$restore" = 1 || test -e "$state" || test -L "$state"; then
         if test ! -L "$stage/apply.log" && test -w "$stage"; then
             printf '%s\n' 'Recovered interrupted AppImage update; restored previous AppImage' >> "$stage/apply.log" 2>/dev/null || :
         fi
+        if is_owned_regular_0600 "$stage/stopped-on-logout"; then
+            start_selected "$@"
+        fi
         {ROLLED_BACK_ENV}="$stage" start_selected "$@"
     fi
     if test "$restore" = 0; then
@@ -1222,6 +1246,15 @@ fn validate_stage_dir(target: &Path, stage_name: &str) -> Result<PathBuf> {
 fn is_confirmed(stage: &Path) -> bool {
     fs::symlink_metadata(stage.join("started")).is_ok_and(|m| m.is_file())
         || fs::symlink_metadata(stage.join("completed")).is_ok_and(|m| m.is_file())
+}
+
+pub(crate) fn is_logout_stop_stage(stage: &Path) -> bool {
+    fs::symlink_metadata(stage.join("stopped-on-logout")).is_ok_and(|m| {
+        m.is_file()
+            && m.nlink() == 1
+            && m.uid() == unsafe { libc::geteuid() }
+            && m.mode() & 0o777 == 0o600
+    })
 }
 
 pub(crate) fn commit_and_clear_state(stage: &Path, target: &Path, parent: &Path) -> Result<()> {
@@ -2239,14 +2272,15 @@ pub fn enter_managed(
                 )));
             }
         };
+        let notice_stage = (!is_logout_stop_stage(&stage)).then_some(stage);
         if !running_target {
-            rolled_back_stage = Some(stage);
+            rolled_back_stage = notice_stage;
             break;
         }
         // Launch directly so the failed process cannot stamp its build on the
         // restored image before the previous version has started. If that is
         // impossible, stop: this process is the build that was replaced (#4238).
-        let error = exec_image(source, &args, Some(&stage), refused);
+        let error = exec_image(source, &args, notice_stage.as_deref(), refused);
         return EnterManaged::Exit {
             code: 1,
             message: format!("Cannot launch restored AppImage: {error}"),

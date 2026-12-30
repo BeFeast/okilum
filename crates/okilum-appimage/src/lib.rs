@@ -1413,23 +1413,35 @@ close_give_up=3600
 display_grace_polls=6
 display_poll_sleep=0.5
 had_graphical_target=0
+had_live_session=0
+run_bus_cmd_sh() {
+    if command -v timeout >/dev/null 2>&1; then
+        env -u LD_LIBRARY_PATH -u LD_PRELOAD timeout 2 "$@"
+    else
+        env -u LD_LIBRARY_PATH -u LD_PRELOAD "$@"
+    fi
+}
 session_control_ended_sh() {
-    if test -n "${XDG_SESSION_ID:-}" && command -v loginctl >/dev/null 2>&1; then
+    if test "$had_live_session" = 1 && test -n "${XDG_SESSION_ID:-}" && command -v loginctl >/dev/null 2>&1; then
         _sc_rc=0
-        _sc_out=$(loginctl show-session "$XDG_SESSION_ID" -p State 2>&1) || _sc_rc=$?
+        _sc_out=$(run_bus_cmd_sh loginctl show-session "$XDG_SESSION_ID" -p State 2>&1) || _sc_rc=$?
         if test "$_sc_rc" -eq 0; then
             case $_sc_out in
                 State=closing|State=closing*) return 0 ;;
             esac
-        elif loginctl list-sessions >/dev/null 2>&1; then
+        elif test "$_sc_rc" -ne 124 && test "$_sc_rc" -ne 137 &&
+            run_bus_cmd_sh loginctl list-sessions >/dev/null 2>&1; then
             return 0
         fi
     fi
     if test "$had_graphical_target" = 1 && command -v systemctl >/dev/null 2>&1; then
-        _sc_gt=$(systemctl --user is-active graphical-session.target 2>/dev/null || :)
-        case $_sc_gt in
-            inactive|deactivating|failed) return 0 ;;
-        esac
+        _sc_rc=0
+        _sc_gt=$(run_bus_cmd_sh systemctl --user is-active graphical-session.target 2>/dev/null) || _sc_rc=$?
+        if test "$_sc_rc" -ne 124 && test "$_sc_rc" -ne 137; then
+            case $_sc_gt in
+                inactive|deactivating|failed) return 0 ;;
+            esac
+        fi
     fi
     return 1
 }
@@ -1454,6 +1466,17 @@ session_ended_sh() {
     done
     return 0
 }
+mark_stopped_on_logout() {
+    if test ! -L "$stage" && test -d "$stage"; then
+        (
+            umask 077
+            printf 'logout\n' > "$stage/stopped-on-logout.tmp"
+        ) 2>/dev/null &&
+            sync -- "$stage/stopped-on-logout.tmp" 2>/dev/null &&
+            mv -f -- "$stage/stopped-on-logout.tmp" "$stage/stopped-on-logout" 2>/dev/null &&
+            sync -- "$stage" 2>/dev/null || rm -f -- "$stage/stopped-on-logout.tmp" 2>/dev/null || :
+    fi
+}
 stop_on_logout_before_swap() {
     trap - EXIT
     echo 'Session ended before replacement; stopping update helper without replacing AppImage' >&2 || :
@@ -1463,6 +1486,7 @@ stop_on_logout_before_swap() {
 }
 stop_on_logout_after_swap() {
     trap - EXIT
+    mark_stopped_on_logout
     printf '%s\n' "$1" >&2 || :
     exec 9>&-
     exit 0
@@ -1699,8 +1723,14 @@ if test -e /dev/fd/8; then
     exec 8<&-
 fi
 if command -v systemctl >/dev/null 2>&1 &&
-    test "$(systemctl --user is-active graphical-session.target 2>/dev/null || :)" = active; then
+    test "$(run_bus_cmd_sh systemctl --user is-active graphical-session.target 2>/dev/null || :)" = active; then
     had_graphical_target=1
+fi
+if test -n "${XDG_SESSION_ID:-}" && command -v loginctl >/dev/null 2>&1; then
+    _sc_init=$(run_bus_cmd_sh loginctl show-session "$XDG_SESSION_ID" -p State 2>/dev/null || :)
+    case $_sc_init in
+        State=active|State=online|State=active*|State=online*) had_live_session=1 ;;
+    esac
 fi
 # A pending save can take longer than the limit and is never interrupted. The
 # update is refused then, but the user still asked for a restart: start the
