@@ -822,4 +822,162 @@ mod tests {
             .debug_bounds("reader-code-language-ext-txt")
             .is_none());
     }
+
+    #[gpui::test]
+    fn two_pre_blocks_with_accessibility_active_do_not_collide(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::test_init);
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let text = cx.new(|cx| {
+                TextViewState::markdown(
+                    "# Two pre\n\n<pre>\nalpha\n</pre>\n\nMiddle\n\n<pre>\nbravo\n</pre>\n",
+                    cx,
+                )
+            });
+            let view = cx.new(|_| Fixture {
+                text,
+                copies: Default::default(),
+            });
+            Root::new(view, window, cx)
+        });
+        visual.simulate_accessibility_activation();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    #[gpui::test]
+    fn pre_blocks_keep_independent_copy_state_and_nested_ids(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::test_init);
+        // Two top-level `<pre>` blocks must not share `CopyState`.
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let text = cx.new(|cx| {
+                TextViewState::markdown(
+                    "<pre>\nalpha\n</pre>\n\nMiddle\n\n<pre>\nbravo\n</pre>\n",
+                    cx,
+                )
+            });
+            let view = cx.new(|_| Fixture {
+                text,
+                copies: Default::default(),
+            });
+            Root::new(view, window, cx)
+        });
+        visual.simulate_accessibility_activation();
+        visual.run_until_parked();
+        let first = visual.debug_bounds("reader-code-copy-0").unwrap();
+        visual.simulate_click(first.center(), Modifiers::default());
+        visual.run_until_parked();
+        let copied = visual
+            .debug_bounds("reader-code-copied-0")
+            .expect("clicked <pre> switches to Copied");
+        let other = visual
+            .debug_bounds("reader-code-copy-0")
+            .expect("sibling <pre> must stay uncopied");
+        assert_ne!(copied, other, "Copied feedback must belong to one block");
+        visual.simulate_click(other.center(), Modifiers::default());
+        visual.run_until_parked();
+        assert!(
+            visual.debug_bounds("reader-code-copy-0").is_none(),
+            "clicking the second <pre> switches it to Copied too"
+        );
+
+        // `<pre>`, `<pre><code>`, and fenced blocks nested in quotes, lists,
+        // and callouts must all render with accessibility active.
+        let nested = concat!(
+            "```\nzero\n```\n\n",
+            "<pre>\ntop-one\n</pre>\n\n",
+            "<pre><code>\ntop-two\n</code></pre>\n\n",
+            "> <pre>\n> quote-one\n> </pre>\n>\n> <pre>\n> quote-two\n> </pre>\n\n",
+            "- <pre>\n  list-one\n  </pre>\n\n  <pre>\n  list-two\n  </pre>\n",
+            "- <pre>\n  list-three\n  </pre>\n\n",
+            "> [!note]+\n> <pre>\n> callout-one\n> </pre>\n>\n> ```\n> fence-c1\n> ```\n\n",
+            "> [!tip]+\n> <pre>\n> callout-two\n> </pre>\n>\n> ```\n> fence-c2\n> ```\n",
+        );
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let text = cx.new(|cx| TextViewState::markdown(nested, cx));
+            let view = cx.new(|_| Fixture {
+                text,
+                copies: Default::default(),
+            });
+            Root::new(view, window, cx)
+        });
+        visual.simulate_accessibility_activation();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    #[gpui::test]
+    fn every_block_kind_twice_top_level_and_nested_with_accessibility_active(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(crate::test_init);
+        struct FullFixture {
+            text: Entity<TextViewState>,
+            scrollable: bool,
+        }
+        impl Render for FullFixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let view = markdown_plugins(
+                    TextView::new(&self.text).scrollable(self.scrollable),
+                    Arc::new(|_, _, _, _| {}),
+                    Arc::new(|url| {
+                        url.starts_with("okilum://unavailable/")
+                            .then_some(crate::markdown_style::MarkdownImage::Unavailable)
+                    }),
+                    SelectionFormat::Plain,
+                )
+                .table_actions(|data, _, _| {
+                    h_flex().justify_end().child(
+                        Button::new("expand-table")
+                            .small()
+                            .ghost()
+                            .label(format!("{} columns", data.headers.len())),
+                    )
+                });
+                div().w(px(700.)).h(px(2400.)).child(view)
+            }
+        }
+
+        let raw = concat!(
+            "```rs\nfn a() {}\n```\n\n",
+            "```rs\nfn b() {}\n```\n\n",
+            "<pre>\npre-a\n</pre>\n\n",
+            "<pre><code>\npre-b\n</code></pre>\n\n",
+            "<div><pre>inner-a</pre><pre>inner-b</pre></div>\n\n",
+            "<table><tr><td>h1</td><td>h2</td></tr><tr><td>a</td><td>b</td></tr></table>\n\n",
+            "<table><tr><td>h3</td><td>h4</td></tr><tr><td>c</td><td>d</td></tr></table>\n\n",
+            "| A | B | C |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n\n",
+            "| D | E | F |\n| --- | --- | --- |\n| 4 | 5 | 6 |\n\n",
+            "- [ ] Task one\n- [x] Task two\n\n",
+            "![img-a](okilum://unavailable/a.png)\n\n",
+            "![img-b](okilum://unavailable/b.png)\n\n",
+            "![[missing-embed-a]]\n\n",
+            "![[missing-embed-b]]\n\n",
+            "> [!note]+ Callout one\n> <pre>\n> c1-pre\n> </pre>\n>\n> | X | Y |\n> | - | - |\n> | 1 | 2 |\n\n",
+            "> [!tip]+ Callout two\n> <pre>\n> c2-pre\n> </pre>\n>\n> | P | Q |\n> | - | - |\n> | 3 | 4 |\n\n",
+            "> [!warning]- Closed one\n> Hidden 1\n\n",
+            "> [!warning]- Closed two\n> Hidden 2\n\n",
+            "```mermaid\ngraph TD\n  A --> B\n```\n\n",
+            "```mermaid\ngraph TD\n  C --> D\n```\n\n",
+            "$$\nx^2 + y^2 = z^2\n$$\n\n",
+            "$$\na^2 + b^2 = c^2\n$$\n\n",
+            "> Quote\n>\n> <pre>\n> q-pre-1\n> </pre>\n>\n> <pre>\n> q-pre-2\n> </pre>\n>\n> <table><tr><td>q1</td></tr></table>\n>\n> <table><tr><td>q2</td></tr></table>\n\n",
+            "- List item\n\n  <pre>\n  l-pre-1\n  </pre>\n\n  <pre>\n  l-pre-2\n  </pre>\n",
+            "- Second item\n\n  <pre>\n  l-pre-3\n  </pre>\n\n",
+            "Footnote refs[^f1] and[^f2].\n\n",
+            "[^f1]: First note\n\n    ```\n    fn-code-1\n    ```\n\n",
+            "[^f2]: Second note\n\n    ```\n    fn-code-2\n    ```\n",
+        );
+        let mut vault = okilum_core::Vault::from_note_paths([]);
+        vault.root = std::env::temp_dir().join("okilum-a11y-all-blocks-empty-vault");
+        let rendered =
+            okilum_core::render::reader_document_from_source(&vault, "note.md", raw).rendered;
+
+        for scrollable in [false, true] {
+            let (_, visual) = cx.add_window_view(|window, cx| {
+                let text = cx.new(|cx| TextViewState::markdown(&rendered, cx));
+                let view = cx.new(|_| FullFixture { text, scrollable });
+                Root::new(view, window, cx)
+            });
+            visual.simulate_accessibility_activation();
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+        }
+    }
 }
