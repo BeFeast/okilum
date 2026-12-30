@@ -413,6 +413,7 @@ impl Reader {
         let palette = &self.quick_open;
         let commands = PaletteCommandContext {
             read_copy_available: self.read_copy_available(),
+            can_check_note: self.can_check_note(),
             use_html: self.pane.use_html,
             markdown_editing: self.pane.editing.as_ref().is_some_and(|e| e.is_markdown()),
             read_only: !self.can_switch_window_mode(),
@@ -801,6 +802,10 @@ impl Reader {
                 self.close_quick_open(window, cx);
                 self.copy_link_to_block(None, window, cx);
             }
+            PaletteItem::CheckNote => {
+                self.close_quick_open(window, cx);
+                self.check_note(window, cx);
+            }
             PaletteItem::ShareNote => {
                 self.close_quick_open(window, cx);
                 self.share_note(window, cx);
@@ -1063,7 +1068,8 @@ impl Reader {
                 ),
                 PaletteItem::CopyForAgent
                 | PaletteItem::CopyLinkToBlock
-                | PaletteItem::ShareNote => None,
+                | PaletteItem::ShareNote
+                | PaletteItem::CheckNote => None,
                 PaletteItem::AgentQueueEdit => Some(
                     reader_shortcuts::all_shortcuts(&reader_agent_edit_queue::QueueAgentEdit, cx)
                         .into_any_element(),

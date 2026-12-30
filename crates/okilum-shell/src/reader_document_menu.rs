@@ -458,6 +458,7 @@ impl Reader {
         let width_label = (width_applies && !show_width).then(|| note_width_label(cx));
         let read_only = self.read_only;
         let pin_reader = cx.entity().downgrade();
+        let can_check = self.can_check_note();
         let draft_file = self
             .current_draft()
             .and_then(|folder| reader_untitled::document(&folder));
@@ -550,8 +551,19 @@ impl Reader {
                                     }),
                             )
                             .menu("Move to…", Box::new(reader_move_picker::MoveToFolder))
-                            .menu("Note history", Box::new(NoteSourceHistory))
-                            .separator();
+                            .menu("Note history", Box::new(NoteSourceHistory));
+                        if can_check {
+                            let reader = reader.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(okilum_shell_text::note_check::LABEL).on_click(
+                                    move |_, window, cx| {
+                                        let _ = reader
+                                            .update(cx, |this, cx| this.check_note(window, cx));
+                                    },
+                                ),
+                            );
+                        }
+                        menu = menu.separator();
                     }
                     for (label, action) in [
                         (Os::CURRENT.reveal(), reader_files::FileAction::Reveal),

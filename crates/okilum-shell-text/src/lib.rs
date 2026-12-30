@@ -22,6 +22,7 @@ pub mod inline_completion;
 pub mod inline_completion_ui;
 pub mod markdown_style;
 pub mod math_layout;
+pub mod note_check;
 pub mod now_workbench_ui;
 pub mod prepared_links;
 pub mod reader_agent_imports;

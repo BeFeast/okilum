@@ -1,0 +1,62 @@
+# Read a note with a missing destination, check it, and jump to its source.
+# Replace the note in Edit, then check the unsaved text before saving.
+appearance: light
+preferences:
+  note_open_mode: read
+note: |-
+  # Release plan
+
+  See [the draft](missing-release.md).
+region: [0, 0, 1366, 768]
+ready_text: Release plan
+steps:
+  - id: open-palette
+    keys: [k]
+    mods: [ctrl]
+    wait: 0.5
+  - id: find-check-note
+    type: Check note
+    wait: 0.5
+    text: Check note
+  - id: report-missing-document
+    keys: [Return]
+    wait: 0.8
+    text:
+      - Line 3
+      - Document not found
+  - id: jump-to-diagnostic
+    click_word: {word: Document, below: Check}
+    wait: 0.8
+    text: missing-release.md
+  - id: close-source-location
+    keys: [Escape]
+    wait: 0.4
+  - id: open-edit
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 0.8
+    text: missing-release.md
+  - id: select-source
+    keys: [a]
+    mods: [ctrl]
+    wait: 0.2
+  - id: replace-in-edit
+    type: Updated release plan.
+    text: Updated release plan
+  - id: reopen-palette
+    keys: [k]
+    mods: [ctrl]
+    wait: 0.5
+  - id: find-check-edited-note
+    type: Check note
+    wait: 0.5
+    text: Check note
+  - id: report-clean-unsaved-source
+    keys: [Return]
+    wait: 0.8
+    text: No issues found
+    vault_text:
+      scenario.md: |-
+        # Release plan
+
+        See [the draft](missing-release.md).

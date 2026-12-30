@@ -350,6 +350,7 @@ impl QuickOpenReader {
                         PaletteItem::ShareNote => "Share note".into(),
                         PaletteItem::AgentQueueEdit => "Agent: Queue edit…".into(),
                         PaletteItem::PasteFromJira => "Paste as Markdown from Jira".into(),
+                        PaletteItem::CheckNote => "Check note".into(),
                         PaletteItem::SwitchWindowMode => v.window_mode_label().into(),
                         PaletteItem::OpenTerminal => "Open terminal".into(),
                         PaletteItem::OpenInTerminal => reader_files::TERMINAL_LABEL.into(),
