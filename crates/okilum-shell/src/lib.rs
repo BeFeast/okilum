@@ -1368,6 +1368,10 @@ pub fn run() {
         if publish_unpacked {
             app_footprint::publish_unpacked_after_first_frame(cx);
         }
+        #[cfg(target_os = "linux")]
+        after_first_frame::run_once(after_first_frame::Moment::FirstFrame, cx, |_| {
+            okilum_appimage::spawn_cleanup_stale_extractions();
+        });
         let recovery_phase = diagnostics.phase("recovery_and_window_state");
         let preloaded_keymap = match preloaded_state.and_then(|handle| handle.join().ok()) {
             Some(preloaded) => {

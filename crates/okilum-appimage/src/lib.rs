@@ -27,6 +27,7 @@ mod launch_notice;
 #[cfg(test)]
 mod logout_tests;
 pub mod refusal_guard;
+pub mod tmp_cleanup;
 pub mod unpacked;
 #[macro_use]
 pub mod recovery;
@@ -43,6 +44,7 @@ pub use refusal_guard::{
     BeginCheck, CheckId, CheckNotice, GuardDecision, QueuedManual, RefusalGuard, RefuseOutcome,
     RefuseStatus, StageClaim,
 };
+pub use tmp_cleanup::{cleanup_stale_extractions, spawn_cleanup_stale_extractions};
 
 pub const FINGERPRINT: &str = "7FFE9F27ECC8E253E45BAEA08AACBFB2C9E47882";
 const ORIGIN: &str = "https://updates.befeast.com/";

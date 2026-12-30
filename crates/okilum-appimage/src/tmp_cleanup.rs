@@ -1,0 +1,913 @@
+//! Safe background cleanup of stale `appimage_extracted_*` directories left by
+//! killed AppImage starts (#4303, Part 2).
+use std::{
+    ffi::{CStr, CString, OsStr},
+    fs::{self, File},
+    io::{ErrorKind, Read},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
+
+/// Minimum age before an `appimage_extracted_*` directory may be considered
+/// stale (protects concurrent starts that are still unpacking).
+pub const DEFAULT_MIN_AGE: Duration = Duration::from_secs(10 * 60);
+
+const PREFIX: &str = "appimage_extracted_";
+const MAX_PROOF_FILE_BYTES: u64 = 16 * 1024;
+const DELETED_SUFFIX: &str = " (deleted)";
+
+/// Spawn a detached background thread to remove stale Okilum
+/// `appimage_extracted_*` directories from the user's temporary folder.
+/// Never delays or fails startup.
+pub fn spawn_cleanup_stale_extractions() {
+    let _ = std::thread::Builder::new()
+        .name("appimage-tmp-cleanup".into())
+        .spawn(|| {
+            let _ = cleanup_stale_extractions();
+        });
+}
+
+/// Remove stale Okilum `appimage_extracted_*` directories from `std::env::temp_dir()`.
+/// Returns the number of directories removed. Errors are swallowed; when in
+/// doubt a directory is kept.
+pub fn cleanup_stale_extractions() -> usize {
+    let uid = unsafe { libc::geteuid() };
+    cleanup_in_as_uid(
+        &std::env::temp_dir(),
+        Path::new("/proc"),
+        uid,
+        SystemTime::now(),
+        DEFAULT_MIN_AGE,
+    )
+}
+
+fn is_hex32(s: &str) -> bool {
+    s.len() == 32
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Exact name forms produced by the AppImage runtime:
+/// - Okilum patched per-user runtime: `appimage_extracted_<uid>_<32-hex>_<6-alnum>`
+/// - Legacy upstream runtime: `appimage_extracted_<32-hex>`
+fn is_appimage_extracted_name(name: &str, expected_uid: u32) -> bool {
+    let Some(rest) = name.strip_prefix(PREFIX) else {
+        return false;
+    };
+    if is_hex32(rest) {
+        return true;
+    }
+    let mut parts = rest.split('_');
+    let (Some(uid_str), Some(digest), Some(suffix), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    uid_str.parse::<u32>().ok() == Some(expected_uid)
+        && is_hex32(digest)
+        && suffix.len() == 6
+        && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn open_dir_nofollow(parent_fd: RawFd, name: &CStr) -> Option<OwnedFd> {
+    let fd = unsafe {
+        libc::openat(
+            parent_fd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        None
+    } else {
+        Some(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+fn open_reg_nofollow(parent_fd: RawFd, name: &CStr) -> Option<OwnedFd> {
+    let fd = unsafe {
+        libc::openat(
+            parent_fd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        None
+    } else {
+        Some(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+fn fstat_fd(fd: RawFd) -> Option<libc::stat> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } == 0 {
+        Some(st)
+    } else {
+        None
+    }
+}
+
+fn is_old_enough(st: &libc::stat, now: SystemTime, min_age: Duration) -> bool {
+    if st.st_mtime < 0 {
+        return false;
+    }
+    let mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(st.st_mtime as u64);
+    now.duration_since(mtime).is_ok_and(|age| age >= min_age)
+}
+
+fn read_small_owned_file(
+    parent_fd: RawFd,
+    name: &CStr,
+    expected_uid: u32,
+    expected_dev: u64,
+    require_exec: bool,
+) -> Option<String> {
+    let fd = open_reg_nofollow(parent_fd, name)?;
+    let st = fstat_fd(fd.as_raw_fd())?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || st.st_uid != expected_uid
+        || st.st_dev != expected_dev
+        || st.st_size <= 0
+        || (st.st_size as u64) > MAX_PROOF_FILE_BYTES
+    {
+        return None;
+    }
+    if require_exec && (st.st_mode & 0o111) == 0 {
+        return None;
+    }
+    let file = File::from(fd);
+    let mut bytes = Vec::new();
+    file.take(MAX_PROOF_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_PROOF_FILE_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Prove by content that `cand_fd` is an extracted Okilum AppImage owned by
+/// `expected_uid` on the same device, without following any symlinks.
+fn is_okilum_extraction(
+    cand_fd: RawFd,
+    expected_uid: u32,
+    expected_dev: u64,
+    now: SystemTime,
+    min_age: Duration,
+) -> bool {
+    let Some(desktop) = read_small_owned_file(
+        cand_fd,
+        c"okilum.desktop",
+        expected_uid,
+        expected_dev,
+        false,
+    ) else {
+        return false;
+    };
+    if !desktop.contains("Name=Okilum")
+        || !desktop.contains("Exec=okilum")
+        || !desktop.contains("StartupWMClass=okilum")
+    {
+        return false;
+    }
+    let Some(apprun) = read_small_owned_file(cand_fd, c"AppRun", expected_uid, expected_dev, true)
+    else {
+        return false;
+    };
+    if !apprun.contains("usr/bin/okilum") {
+        return false;
+    }
+    let Some(usr_fd) = open_dir_nofollow(cand_fd, c"usr") else {
+        return false;
+    };
+    let Some(usr_st) = fstat_fd(usr_fd.as_raw_fd()) else {
+        return false;
+    };
+    if usr_st.st_uid != expected_uid || usr_st.st_dev != expected_dev {
+        return false;
+    }
+    let Some(bin_fd) = open_dir_nofollow(usr_fd.as_raw_fd(), c"bin") else {
+        return false;
+    };
+    let Some(bin_st) = fstat_fd(bin_fd.as_raw_fd()) else {
+        return false;
+    };
+    if bin_st.st_uid != expected_uid
+        || bin_st.st_dev != expected_dev
+        || !is_old_enough(&bin_st, now, min_age)
+    {
+        return false;
+    }
+    let Some(exe_fd) = open_reg_nofollow(bin_fd.as_raw_fd(), c"okilum") else {
+        return false;
+    };
+    let Some(exe_st) = fstat_fd(exe_fd.as_raw_fd()) else {
+        return false;
+    };
+    (exe_st.st_mode & libc::S_IFMT) == libc::S_IFREG
+        && exe_st.st_uid == expected_uid
+        && exe_st.st_dev == expected_dev
+        && (exe_st.st_mode & 0o111) != 0
+        && exe_st.st_size > 0
+}
+
+fn strip_deleted_suffix(path: PathBuf) -> PathBuf {
+    let bytes = path.as_os_str().as_bytes();
+    if let Some(stripped) = bytes.strip_suffix(DELETED_SUFFIX.as_bytes()) {
+        PathBuf::from(OsStr::from_bytes(stripped))
+    } else {
+        path
+    }
+}
+
+fn is_vanished(err: &std::io::Error) -> bool {
+    err.kind() == ErrorKind::NotFound || err.raw_os_error() == Some(libc::ESRCH)
+}
+
+/// Collect all paths referenced by running processes of `expected_uid` via
+/// `exe`, `cwd`, open `fd/*`, and `maps`. Returns `None` if `/proc` cannot be
+/// inspected safely (fail closed: keep everything).
+fn collect_in_use_paths(proc_root: &Path, expected_uid: u32) -> Option<Vec<PathBuf>> {
+    let entries = fs::read_dir(proc_root).ok()?;
+    let mut paths = Vec::new();
+    if let Some(appdir) = std::env::var_os("APPDIR") {
+        paths.push(PathBuf::from(appdir));
+    }
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(|s| s.parse::<u32>().is_ok()) {
+            continue;
+        }
+        let pid_dir = entry.path();
+        let meta = match fs::symlink_metadata(&pid_dir) {
+            Ok(meta) => meta,
+            Err(err) if is_vanished(&err) => continue,
+            Err(_) => return None,
+        };
+        if meta.uid() != expected_uid {
+            continue;
+        }
+        for link_name in ["exe", "cwd"] {
+            match fs::read_link(pid_dir.join(link_name)) {
+                Ok(target) => paths.push(strip_deleted_suffix(target)),
+                Err(err) if is_vanished(&err) => {}
+                Err(_) => return None,
+            }
+        }
+        match fs::read_dir(pid_dir.join("fd")) {
+            Ok(fds) => {
+                for fd_entry in fds {
+                    let Ok(fd_entry) = fd_entry else {
+                        continue;
+                    };
+                    match fs::read_link(fd_entry.path()) {
+                        Ok(target) => paths.push(strip_deleted_suffix(target)),
+                        Err(err) if is_vanished(&err) => {}
+                        Err(_) => return None,
+                    }
+                }
+            }
+            Err(err) if is_vanished(&err) => {}
+            Err(_) => return None,
+        }
+        match fs::read_to_string(pid_dir.join("maps")) {
+            Ok(maps) => {
+                for line in maps.lines() {
+                    // Format: addr perms offset dev inode [pathname]
+                    let mut fields = line.splitn(6, char::is_whitespace);
+                    let Some(rest) = fields.nth(5) else {
+                        continue;
+                    };
+                    let trimmed = rest.trim_start();
+                    if trimmed.starts_with('/') {
+                        paths.push(strip_deleted_suffix(PathBuf::from(trimmed)));
+                    }
+                }
+            }
+            Err(err) if is_vanished(&err) => {}
+            Err(_) => return None,
+        }
+    }
+    Some(paths)
+}
+
+fn is_path_in_use(raw_path: &Path, canonical_path: Option<&Path>, in_use: &[PathBuf]) -> bool {
+    in_use.iter().any(|p| {
+        p.starts_with(raw_path) || canonical_path.is_some_and(|canon| p.starts_with(canon))
+    })
+}
+
+/// Recursively remove directory `name` under `parent_fd` without ever
+/// following symlinks or crossing devices/mountpoints or foreign owners.
+fn remove_dir_tree_safe(
+    parent_fd: RawFd,
+    name: &CStr,
+    expected_uid: u32,
+    expected_dev: u64,
+    expected_ino: Option<u64>,
+) -> bool {
+    let Some(dir_fd) = open_dir_nofollow(parent_fd, name) else {
+        return false;
+    };
+    let Some(st) = fstat_fd(dir_fd.as_raw_fd()) else {
+        return false;
+    };
+    if st.st_uid != expected_uid
+        || st.st_dev != expected_dev
+        || expected_ino.is_some_and(|ino| st.st_ino != ino)
+    {
+        return false;
+    }
+    let dup_fd = unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return false;
+    }
+    let dir_ptr = unsafe { libc::fdopendir(dup_fd) };
+    if dir_ptr.is_null() {
+        unsafe { libc::close(dup_fd) };
+        return false;
+    }
+    let mut children = Vec::new();
+    loop {
+        let entry = unsafe { libc::readdir(dir_ptr) };
+        if entry.is_null() {
+            break;
+        }
+        let c_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if c_name == c"." || c_name == c".." {
+            continue;
+        }
+        children.push(c_name.to_owned());
+    }
+    unsafe { libc::closedir(dir_ptr) };
+
+    for child in &children {
+        let mut child_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::fstatat(
+                dir_fd.as_raw_fd(),
+                child.as_ptr(),
+                &mut child_st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            if std::io::Error::last_os_error().kind() == ErrorKind::NotFound {
+                continue;
+            }
+            return false;
+        }
+        if (child_st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+            if child_st.st_dev != expected_dev || child_st.st_uid != expected_uid {
+                return false;
+            }
+            if !remove_dir_tree_safe(
+                dir_fd.as_raw_fd(),
+                child,
+                expected_uid,
+                expected_dev,
+                Some(child_st.st_ino),
+            ) {
+                return false;
+            }
+        } else if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), child.as_ptr(), 0) } != 0
+            && std::io::Error::last_os_error().kind() != ErrorKind::NotFound
+        {
+            return false;
+        }
+    }
+    drop(dir_fd);
+    unsafe { libc::unlinkat(parent_fd, name.as_ptr(), libc::AT_REMOVEDIR) == 0 }
+}
+
+pub(crate) fn cleanup_in_as_uid(
+    temp_dir: &Path,
+    proc_root: &Path,
+    expected_uid: u32,
+    now: SystemTime,
+    min_age: Duration,
+) -> usize {
+    let Ok(c_temp) = CString::new(temp_dir.as_os_str().as_bytes()) else {
+        return 0;
+    };
+    let raw_temp_fd = unsafe {
+        libc::open(
+            c_temp.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if raw_temp_fd < 0 {
+        return 0;
+    }
+    let temp_fd = unsafe { OwnedFd::from_raw_fd(raw_temp_fd) };
+    let Some(temp_st) = fstat_fd(temp_fd.as_raw_fd()) else {
+        return 0;
+    };
+    let temp_dev = temp_st.st_dev;
+    let Ok(entries) = fs::read_dir(temp_dir) else {
+        return 0;
+    };
+
+    let mut candidates: Vec<(CString, PathBuf, u64)> = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let os_name = entry.file_name();
+        let Some(name_str) = os_name.to_str() else {
+            continue;
+        };
+        if !is_appimage_extracted_name(name_str, expected_uid) {
+            continue;
+        }
+        let Ok(c_name) = CString::new(os_name.as_bytes()) else {
+            continue;
+        };
+        let Some(cand_fd) = open_dir_nofollow(temp_fd.as_raw_fd(), &c_name) else {
+            continue;
+        };
+        let Some(cand_st) = fstat_fd(cand_fd.as_raw_fd()) else {
+            continue;
+        };
+        if cand_st.st_uid != expected_uid
+            || cand_st.st_dev != temp_dev
+            || !is_old_enough(&cand_st, now, min_age)
+        {
+            continue;
+        }
+        if !is_okilum_extraction(cand_fd.as_raw_fd(), expected_uid, temp_dev, now, min_age) {
+            continue;
+        }
+        candidates.push((c_name, temp_dir.join(&os_name), cand_st.st_ino));
+    }
+    if candidates.is_empty() {
+        return 0;
+    }
+    let Some(in_use) = collect_in_use_paths(proc_root, expected_uid) else {
+        return 0;
+    };
+    let canonical_temp = fs::canonicalize(temp_dir).ok();
+    let mut removed = 0;
+    for (c_name, raw_path, ino) in candidates {
+        let canon_path = canonical_temp
+            .as_ref()
+            .and_then(|c| raw_path.file_name().map(|n| c.join(n)));
+        if is_path_in_use(&raw_path, canon_path.as_deref(), &in_use) {
+            continue;
+        }
+        if remove_dir_tree_safe(
+            temp_fd.as_raw_fd(),
+            &c_name,
+            expected_uid,
+            temp_dev,
+            Some(ino),
+        ) {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        os::unix::fs::{symlink, PermissionsExt},
+        path::PathBuf,
+    };
+
+    const SAMPLE_DIGEST: &str = "0123456789abcdef0123456789abcdef";
+    const SAMPLE_DESKTOP: &str = "\
+[Desktop Entry]
+Type=Application
+Name=Okilum
+Exec=okilum %u
+StartupWMClass=okilum
+";
+    const SAMPLE_APPRUN: &str = "\
+#!/bin/sh
+set -eu
+exec \"$APPDIR/usr/bin/okilum\" \"$@\"
+";
+
+    fn my_uid() -> u32 {
+        unsafe { libc::geteuid() }
+    }
+
+    fn set_dir_mtime_ago(path: &Path, ago: Duration) {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let target = now.saturating_sub(ago);
+        let ts = libc::timespec {
+            tv_sec: target.as_secs() as libc::time_t,
+            tv_nsec: 0,
+        };
+        let times = [ts, ts];
+        let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            unsafe {
+                libc::utimensat(
+                    libc::AT_FDCWD,
+                    c_path.as_ptr(),
+                    times.as_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            },
+            0
+        );
+    }
+
+    fn set_dir_mtime_future(path: &Path, ahead: Duration) {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let target = now + ahead;
+        let ts = libc::timespec {
+            tv_sec: target.as_secs() as libc::time_t,
+            tv_nsec: 0,
+        };
+        let times = [ts, ts];
+        let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            unsafe {
+                libc::utimensat(
+                    libc::AT_FDCWD,
+                    c_path.as_ptr(),
+                    times.as_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            },
+            0
+        );
+    }
+
+    fn create_okilum_extraction(parent: &Path, name: &str, age: Duration) -> PathBuf {
+        let root = parent.join(name);
+        let usr_bin = root.join("usr/bin");
+        fs::create_dir_all(&usr_bin).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(root.join("okilum.desktop"), SAMPLE_DESKTOP).unwrap();
+        let apprun = root.join("AppRun");
+        fs::write(&apprun, SAMPLE_APPRUN).unwrap();
+        fs::set_permissions(&apprun, fs::Permissions::from_mode(0o755)).unwrap();
+        let bin = usr_bin.join("okilum");
+        fs::write(&bin, b"\x7fELFokilum-test-binary").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        set_dir_mtime_ago(&usr_bin, age);
+        set_dir_mtime_ago(&root, age);
+        root
+    }
+
+    fn valid_name(suffix: &str) -> String {
+        format!("appimage_extracted_{}_{}_{suffix}", my_uid(), SAMPLE_DIGEST)
+    }
+
+    #[test]
+    fn removes_stale_dead_okilum_extraction_both_runtime_name_forms() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc_dir = tempfile::tempdir().unwrap();
+        let patched =
+            create_okilum_extraction(dir.path(), &valid_name("Ab12Cd"), Duration::from_secs(3600));
+        let legacy = create_okilum_extraction(
+            dir.path(),
+            &format!("appimage_extracted_{SAMPLE_DIGEST}"),
+            Duration::from_secs(3600),
+        );
+
+        let removed = cleanup_in_as_uid(
+            dir.path(),
+            proc_dir.path(),
+            my_uid(),
+            SystemTime::now(),
+            DEFAULT_MIN_AGE,
+        );
+        assert_eq!(
+            removed, 2,
+            "both stale Okilum extraction forms must be removed"
+        );
+        assert!(!patched.exists());
+        assert!(!legacy.exists());
+    }
+
+    #[test]
+    fn keeps_non_matching_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc_dir = tempfile::tempdir().unwrap();
+        let age = Duration::from_secs(3600);
+        let control = create_okilum_extraction(dir.path(), &valid_name("Ctrl01"), age);
+
+        let other_uid = my_uid().wrapping_add(1);
+        let bad_names = [
+            "appimage_extracted_foo".to_string(),
+            format!("appimage_extracted_{other_uid}_{SAMPLE_DIGEST}_Ab12Cd"),
+            format!("appimage_extracted_{SAMPLE_DIGEST}_extra"),
+            format!("prefix_appimage_extracted_{SAMPLE_DIGEST}"),
+            "appimage_extracted_shorthex".to_string(),
+            format!("appimage_extracted_{}_{SAMPLE_DIGEST}_toolong7", my_uid()),
+        ];
+        let kept: Vec<_> = bad_names
+            .iter()
+            .map(|n| create_okilum_extraction(dir.path(), n, age))
+            .collect();
+
+        let removed = cleanup_in_as_uid(
+            dir.path(),
+            proc_dir.path(),
+            my_uid(),
+            SystemTime::now(),
+            DEFAULT_MIN_AGE,
+        );
+        assert_eq!(
+            removed, 1,
+            "only the valid positive-control extraction may be removed"
+        );
+        assert!(!control.exists());
+        for path in kept {
+            assert!(
+                path.is_dir(),
+                "non-matching name must be kept: {}",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_symlink_directory_and_never_follows_internal_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let proc_dir = tempfile::tempdir().unwrap();
+        let age = Duration::from_secs(3600);
+
+        // 1. Top-level symlink pointing to an outside Okilum-looking directory: must be kept.
+        let outside_target = create_okilum_extraction(outside.path(), "real-target", age);
+        let top_symlink = dir.path().join(valid_name("SymTop"));
+        symlink(&outside_target, &top_symlink).unwrap();
+
+        // 2. Removable extraction containing a symlink to an outside folder:
+        //    extraction is removed, symlink is unlinked, outside folder & sentinel stay intact.
+        let outside_victim = outside.path().join("do-not-delete");
+        fs::create_dir(&outside_victim).unwrap();
+        let sentinel = outside_victim.join("keep.txt");
+        fs::write(&sentinel, b"precious").unwrap();
+        let removable = create_okilum_extraction(dir.path(), &valid_name("RmSafe"), age);
+        symlink(&outside_victim, removable.join("escape-link")).unwrap();
+        set_dir_mtime_ago(&removable, age);
+
+        let removed = cleanup_in_as_uid(
+            dir.path(),
+            proc_dir.path(),
+            my_uid(),
+            SystemTime::now(),
+            DEFAULT_MIN_AGE,
+        );
+        assert_eq!(removed, 1);
+        assert!(!removable.exists(), "safe extraction must be removed");
+        assert!(
+            fs::symlink_metadata(&top_symlink)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "top-level symlink must not be removed"
+        );
+        assert!(
+            outside_target.is_dir(),
+            "top-level symlink target must stay intact"
+        );
+        assert_eq!(
+            fs::read(&sentinel).unwrap(),
+            b"precious",
+            "internal symlink target must never be traversed or deleted"
+        );
+    }
+
+    #[test]
+    fn keeps_folder_owned_by_different_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc_dir = tempfile::tempdir().unwrap();
+        let age = Duration::from_secs(3600);
+
+        // Positive control for our own uid.
+        let control = create_okilum_extraction(dir.path(), &valid_name("Own001"), age);
+        let removed_own = cleanup_in_as_uid(
+            dir.path(),
+            proc_dir.path(),
+            my_uid(),
+            SystemTime::now(),
+            DEFAULT_MIN_AGE,
+        );
+        assert_eq!(removed_own, 1);
+        assert!(!control.exists());
+
+        // Now ask cleanup to act as a different uid on a directory owned by my_uid(): must keep.
+        let other_uid = my_uid().wrapping_add(1);
+        let foreign = create_okilum_extraction(
+            dir.path(),
+            &format!("appimage_extracted_{other_uid}_{SAMPLE_DIGEST}_For001"),
+            age,
+        );
+        let removed_other = cleanup_in_as_uid(
+            dir.path(),
+            proc_dir.path(),
+            other_uid,
+            SystemTime::now(),
+            DEFAULT_MIN_AGE,
+        );
+        assert_eq!(
+            removed_other, 0,
+            "directory owned by another user must never be removed"
+        );
+        assert!(foreign.is_dir());
+    }
+
+    #[test]
+    fn keeps_non_okilum_appimage_and_symlinked_proof_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let proc_dir = tempfile::tempdir().unwrap();
+        let age = Duration::from_secs(3600);
+        let control = create_okilum_extraction(dir.path(), &valid_name("Okil01"), age);
+
+        // Other AppImage (different desktop file).
+        let other_app = create_okilum_extraction(dir.path(), &valid_name("Other1"), age);
+        fs::write(
+            other_app.join("okilum.desktop"),
+            "[Desktop Entry]\nName=OtherApp\nExec=other\n",
+        )
+        .unwrap();
+        set_dir_mtime_ago(&other_app, age);
+
+        // Missing okilum.desktop.
+        let no_desktop = create_okilum_extraction(dir.path(), &valid_name("NoDsk1"), age);
+        fs::remove_file(no_desktop.join("okilum.desktop")).unwrap();
+        set_dir_mtime_ago(&no_desktop, age);
+
+        // AppRun doesn't reference usr/bin/okilum.
+        let bad_apprun = create_okilum_extraction(dir.path(), &valid_name("BadRun"), age);
+        fs::write(bad_apprun.join("AppRun"), "#!/bin/sh\nexec /bin/true\n").unwrap();
+        set_dir_mtime_ago(&bad_apprun, age);
+
+        // usr/bin/okilum is a symlink to an outside file.
+        let sym_bin = create_okilum_extraction(dir.path(), &valid_name("SymBin"), age);
+        let real_bin = outside.path().join("okilum");
+        fs::write(&real_bin, b"\x7fELFfake").unwrap();
+        fs::set_permissions(&real_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_file(sym_bin.join("usr/bin/okilum")).unwrap();
+        symlink(&real_bin, sym_bin.join("usr/bin/okilum")).unwrap();
+        set_dir_mtime_ago(&sym_bin.join("usr/bin"), age);
+        set_dir_mtime_ago(&sym_bin, age);
+
+        let removed = cleanup_in_as_uid(
+            dir.path(),
+            proc_dir.path(),
+            my_uid(),
+            SystemTime::now(),
+            DEFAULT_MIN_AGE,
+        );
+        assert_eq!(removed, 1, "only genuine Okilum extraction may be removed");
+        assert!(!control.exists());
+        for kept in [other_app, no_desktop, bad_apprun, sym_bin] {
+            assert!(
+                kept.is_dir(),
+                "unproven folder must be kept: {}",
+                kept.display()
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_brand_new_and_future_mtime_extractions() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc_dir = tempfile::tempdir().unwrap();
+        let control =
+            create_okilum_extraction(dir.path(), &valid_name("Old001"), Duration::from_secs(3600));
+        let fresh =
+            create_okilum_extraction(dir.path(), &valid_name("New001"), Duration::from_secs(30));
+        let future =
+            create_okilum_extraction(dir.path(), &valid_name("Fut001"), Duration::from_secs(0));
+        set_dir_mtime_future(&future, Duration::from_secs(600));
+
+        let removed = cleanup_in_as_uid(
+            dir.path(),
+            proc_dir.path(),
+            my_uid(),
+            SystemTime::now(),
+            DEFAULT_MIN_AGE,
+        );
+        assert_eq!(removed, 1, "only old extraction may be removed");
+        assert!(!control.exists());
+        assert!(fresh.is_dir(), "brand new extraction must be kept");
+        assert!(future.is_dir(), "future-mtime extraction must be kept");
+    }
+
+    #[test]
+    fn keeps_extraction_used_by_running_process_exe_cwd_fd_or_maps() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc_dir = tempfile::tempdir().unwrap();
+        let age = Duration::from_secs(3600);
+
+        let by_exe = create_okilum_extraction(dir.path(), &valid_name("UseExe"), age);
+        let by_cwd = create_okilum_extraction(dir.path(), &valid_name("UseCwd"), age);
+        let by_fd = create_okilum_extraction(dir.path(), &valid_name("UseFd1"), age);
+        let by_maps = create_okilum_extraction(dir.path(), &valid_name("UseMap"), age);
+        let unused = create_okilum_extraction(dir.path(), &valid_name("Dead01"), age);
+
+        let make_pid = |pid: &str| {
+            let p = proc_dir.path().join(pid);
+            fs::create_dir_all(p.join("fd")).unwrap();
+            fs::write(p.join("maps"), "").unwrap();
+            p
+        };
+
+        // PID 101: executable inside by_exe
+        let p101 = make_pid("101");
+        symlink(by_exe.join("usr/bin/okilum"), p101.join("exe")).unwrap();
+        symlink("/", p101.join("cwd")).unwrap();
+
+        // PID 102: cwd inside by_cwd
+        let p102 = make_pid("102");
+        symlink("/usr/bin/true", p102.join("exe")).unwrap();
+        symlink(&by_cwd, p102.join("cwd")).unwrap();
+
+        // PID 103: open fd inside by_fd
+        let p103 = make_pid("103");
+        symlink("/usr/bin/true", p103.join("exe")).unwrap();
+        symlink("/", p103.join("cwd")).unwrap();
+        symlink(by_fd.join("okilum.desktop"), p103.join("fd/7")).unwrap();
+
+        // PID 104: mapped library inside by_maps (with " (deleted)" suffix too)
+        let p104 = make_pid("104");
+        symlink("/usr/bin/true", p104.join("exe")).unwrap();
+        symlink("/", p104.join("cwd")).unwrap();
+        fs::write(
+            p104.join("maps"),
+            format!(
+                "7f000000-7f001000 r-xp 00000000 00:1a 12345 {}/usr/lib/libfoo.so (deleted)\n",
+                by_maps.display()
+            ),
+        )
+        .unwrap();
+
+        let removed = cleanup_in_as_uid(
+            dir.path(),
+            proc_dir.path(),
+            my_uid(),
+            SystemTime::now(),
+            DEFAULT_MIN_AGE,
+        );
+        assert_eq!(
+            removed, 1,
+            "only the unreferenced dead extraction may be removed"
+        );
+        assert!(!unused.exists());
+        assert!(by_exe.is_dir(), "in-use via exe must be kept");
+        assert!(by_cwd.is_dir(), "in-use via cwd must be kept");
+        assert!(by_fd.is_dir(), "in-use via open fd must be kept");
+        assert!(by_maps.is_dir(), "in-use via mapped library must be kept");
+    }
+
+    #[test]
+    fn keeps_all_when_proc_unreadable_or_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc_dir = tempfile::tempdir().unwrap();
+        let age = Duration::from_secs(3600);
+        let control = create_okilum_extraction(dir.path(), &valid_name("PrCtrl"), age);
+        let candidate = create_okilum_extraction(dir.path(), &valid_name("PrKeep"), age);
+
+        // With unreadable/missing /proc, nothing may be deleted.
+        let missing_proc = dir.path().join("no-such-proc");
+        assert_eq!(
+            cleanup_in_as_uid(
+                dir.path(),
+                &missing_proc,
+                my_uid(),
+                SystemTime::now(),
+                DEFAULT_MIN_AGE
+            ),
+            0
+        );
+        assert!(control.is_dir());
+        assert!(candidate.is_dir());
+
+        // Positive control: with readable /proc, both stale extractions are removed.
+        assert_eq!(
+            cleanup_in_as_uid(
+                dir.path(),
+                proc_dir.path(),
+                my_uid(),
+                SystemTime::now(),
+                DEFAULT_MIN_AGE
+            ),
+            2
+        );
+        assert!(!control.exists());
+        assert!(!candidate.exists());
+    }
+}
