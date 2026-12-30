@@ -19,29 +19,35 @@ pub(crate) fn entry() -> bool {
             bind_keys(cx);
             brand::load_fonts(cx).unwrap();
             brand::apply_theme(cx);
-            let mut reader = None;
-            let handle = cx
-                .open_window(WindowOptions::default(), |window, cx| {
-                    let entity = cx.new(|cx| {
-                        Reader::new(
-                            Opts {
-                                vault: Some(root.clone()),
-                                note: Some("note.md".into()),
-                                session_directory: Some(directory.join("state")),
-                                index_dir: Some(directory.join("index")),
-                                ..Default::default()
-                            },
-                            window,
-                            cx,
-                        )
-                    });
-                    reader = Some(entity.clone());
-                    cx.new(|cx| Root::new(entity, window, cx))
-                })
-                .unwrap();
-            let reader = reader.unwrap();
+            // GPUI 0.3 opens windows asynchronously with a 'static builder.
+            let built = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let (slot, vault, state, index) = (
+                built.clone(),
+                root.clone(),
+                directory.join("state"),
+                directory.join("index"),
+            );
+            let opened = cx.open_window(WindowOptions::default(), move |window, cx| {
+                let entity = cx.new(|cx| {
+                    Reader::new(
+                        Opts {
+                            vault: Some(vault),
+                            note: Some("note.md".into()),
+                            session_directory: Some(state),
+                            index_dir: Some(index),
+                            ..Default::default()
+                        },
+                        window,
+                        cx,
+                    )
+                });
+                *slot.borrow_mut() = Some(entity.clone());
+                cx.new(|cx| Root::new(entity, window, cx))
+            });
             cx.activate(true);
             cx.spawn(async move |cx| {
+                let handle = opened.await.unwrap();
+                let reader = built.borrow_mut().take().unwrap();
                 cx.background_executor().timer(Duration::from_secs(3)).await;
                 for (phase, command) in [
                     ("relative", Command::CopyRelative),

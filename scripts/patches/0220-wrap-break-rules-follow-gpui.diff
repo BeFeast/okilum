@@ -1,0 +1,160 @@
+diff --git a/crates/base/Cargo.toml b/crates/base/Cargo.toml
+index 93d704d2..9cb4871d 100644
+--- a/crates/base/Cargo.toml
++++ b/crates/base/Cargo.toml
+@@ -62,6 +62,8 @@ smallvec.workspace = true
+ sum-tree.workspace = true
+ tracing.workspace = true
+ sys-locale = "0.3"
++# The editor wrapper breaks where gpui's LineWrapper does (#4007).
++icu_segmenter = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
+ unicode-bidi = "0.3.18"
+ unicode-linebreak = "0.1.5"
+ unicode-properties = "0.1.3"
+diff --git a/crates/base/src/input/editor/display_map/text_wrapper.rs b/crates/base/src/input/editor/display_map/text_wrapper.rs
+index 8054dc2f..3e2d549d 100644
+--- a/crates/base/src/input/editor/display_map/text_wrapper.rs
++++ b/crates/base/src/input/editor/display_map/text_wrapper.rs
+@@ -57,6 +57,14 @@ pub enum WrappingIndent {
+     Same,
+ }
+ 
++/// Byte offsets where `text` may break: gpui's own rule (`LineWrapper::break_indices`, UAX #14 as
++/// ICU implements it), so the editor breaks where gpui's wrapper and the Reader break (#4007).
++/// `unicode_linebreak` follows an older UAX #14: it allows no break between a quotation mark,
++/// spaces and an opening bracket (`"q" [x]`), so a row ended a word early there.
++fn break_opportunities(text: &str) -> impl Iterator<Item = usize> + '_ {
++    icu_segmenter::LineSegmenter::new_for_non_complex_scripts(Default::default()).segment_str(text)
++}
++
+ /// Unmodified upstream character-first algorithm is the independent differential-test oracle.
+ #[cfg(test)]
+ fn measured_wrap_boundaries(
+@@ -78,8 +86,7 @@ fn measured_wrap_boundaries(
+         .grapheme_indices(true)
+         .map(|(ix, grapheme)| ix + grapheme.len())
+         .collect();
+-    let opportunities: Vec<usize> = unicode_linebreak::linebreaks(text)
+-        .map(|(ix, _)| ix)
++    let opportunities: Vec<usize> = break_opportunities(text)
+         .filter(|ix| ends.binary_search(ix).is_ok())
+         .collect();
+     let mut result = Vec::new();
+@@ -120,7 +127,8 @@ fn measured_wrap_boundaries(
+         let end = candidate
+             .checked_sub(1)
+             .map(|ix| opportunities[ix])
+-            .filter(|&ix| ix > start && (start != 0 || ix > indent))
++            // The production rule (#4007): never before the first non-space character.
++            .filter(|&ix| ix > start && ix > text.bytes().take_while(|&b| b == b' ').count())
+             .unwrap_or(fitting_end);
+         result.push(gpui::Boundary {
+             ix: end,
+@@ -214,6 +222,10 @@ fn measured_wrap_ranges(
+         0
+     };
+     let indent_width = measure(0..indent);
++    // As gpui's wrapper: no break before the first non-space character, in either indent
++    // mode, so a line whose first word does not fit never gets a row of only its leading
++    // spaces (#4007).
++    let leading_spaces = text.bytes().take_while(|&b| b == b' ').count();
+     let WrapScratch {
+         ends,
+         opportunities,
+@@ -221,9 +233,7 @@ fn measured_wrap_ranges(
+     let ends = GraphemeEnds::new(text, ends);
+     opportunities.clear();
+     opportunities.extend(
+-        unicode_linebreak::linebreaks(text)
+-            .map(|(ix, _)| ix)
+-            .filter(|&ix| ends.contains(ix)),
++        break_opportunities(text).filter(|&ix| ends.contains(ix)),
+     );
+     let opportunities = opportunities.as_slice();
+     let mut result = Vec::new();
+@@ -255,8 +265,7 @@ fn measured_wrap_ranges(
+                 if start == 0 { px(0.) } else { indent_width },
+             ))
+         };
+-        let first_word =
+-            opportunities.partition_point(|&ix| ix <= start || (start == 0 && ix <= indent));
++        let first_word = opportunities.partition_point(|&ix| ix <= start || ix <= leading_spaces);
+         let words = &opportunities[first_word..];
+         let end = if let Some(word_count) =
+             fitting_count(words.len(), |ix| fits(words[ix], Some(word_probe_end)))
+@@ -2673,7 +2682,9 @@ mod tests {
+         assert_eq!(wrap("hello world", 8., WrappingIndent::None), vec![6]);
+         assert_eq!(wrap("a👩‍💻b", 2., WrappingIndent::None), vec!["a👩‍💻".len()]);
+         assert_eq!(wrap("  abcdefgh", 5., WrappingIndent::Same), vec![5, 8]);
+-        assert_eq!(wrap("  abcdefgh", 5., WrappingIndent::None), vec![2, 7]);
++        // No break before the first non-space character (#4007, gpui's rule): the leading
++        // spaces stay on the first row instead of making a row of their own (was `[2, 7]`).
++        assert_eq!(wrap("  abcdefgh", 5., WrappingIndent::None), vec![5]);
+         assert!(wrap("", 0., WrappingIndent::None).is_empty());
+         assert_eq!(wrap("abc", 0., WrappingIndent::None), vec![1, 2]);
+         // Closing punctuation stays with the preceding Chinese character.
+@@ -2969,6 +2980,64 @@ mod tests {
+         });
+     }
+ 
++    /// A line whose first word does not fit after its leading spaces never gets a row of only
++    /// those spaces, in either indent mode (#4007): as in gpui's wrapper, there is no break
++    /// before the first non-space character, so the first row is filled by characters. The
++    /// line without leading spaces is the control: its first row is cut the same way.
++    #[gpui::test]
++    fn leading_spaces_never_wrap_onto_a_row_of_their_own(cx: &mut gpui::TestAppContext) {
++        cx.update(|cx| {
++            let font = test_font();
++            let font_size = px(13.);
++            let font_id = cx.text_system().resolve_font(&font);
++            let width = cx.text_system().layout_width(font_id, font_size, 'm') * 9.5;
++            for (line, first_row) in [
++                ("    averyveryverylongword and more", 0..9),
++                ("averyveryverylongword and more", 0..9),
++            ] {
++                for indent in [WrappingIndent::None, WrappingIndent::Same] {
++                    let text = Rope::from(line);
++                    let mut wrapper = TextWrapper::new(font.clone(), font_size, Some(width));
++                    wrapper.wrapping_indent = indent;
++                    wrapper.update(&text, &(0..0), &text, cx);
++                    let rows = wrapper.line(0).unwrap().wrapped_lines.to_vec();
++                    assert_eq!(rows[0], first_row, "{line:?}, {indent:?}: {rows:?}");
++                    assert!(
++                        rows.iter().all(|row| !line[row.clone()].trim().is_empty()),
++                        "{line:?}, {indent:?}: a row of only spaces in {rows:?}"
++                    );
++                }
++            }
++        });
++    }
++
++    /// A row breaks before an opening bracket after a quotation mark and a space, as gpui's
++    /// wrapper does (#4007). Kit took its break opportunities from `unicode_linebreak`, whose
++    /// older UAX #14 joins `"q" [x]`, so the row ended at the word before the quote (28, not
++    /// 32). The same row with the bracket's word plain is the control: it already broke at 32.
++    #[gpui::test]
++    fn a_row_breaks_before_a_bracket_after_a_quote(cx: &mut gpui::TestAppContext) {
++        cx.update(|cx| {
++            let font = test_font();
++            let font_size = px(13.);
++            let font_id = cx.text_system().resolve_font(&font);
++            let width = cx.text_system().layout_width(font_id, font_size, 'm') * 33.5;
++            for line in [
++                "[x] a/b #tag (see) c*d 100% \"q\" [x]  a+b{y} more words",
++                "[x] a/b #tag (see) c*d 100% \"q\" xyz  a+b{y} more words",
++            ] {
++                for indent in [WrappingIndent::None, WrappingIndent::Same] {
++                    let text = Rope::from(line);
++                    let mut wrapper = TextWrapper::new(font.clone(), font_size, Some(width));
++                    wrapper.wrapping_indent = indent;
++                    wrapper.update(&text, &(0..0), &text, cx);
++                    let rows = wrapper.line(0).unwrap().wrapped_lines.to_vec();
++                    assert_eq!(rows[0], 0..32, "{line:?}, {indent:?}: {rows:?}");
++                }
++            }
++        });
++    }
++
+     /// Font spans move over edits by the same rule as the decorations they come from.
+     #[test]
+     fn font_spans_follow_edits_like_decorations() {

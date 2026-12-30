@@ -37,7 +37,7 @@ state_mtime:
   untitled/40000000-0000-4000-8000-000000000000/Untitled.md: 31
 steps:
   - id: archive-count
-    click: [86, 23]
+    click: [1197, 22]
     wait: 1.5
     text: Archived drafts (2)
     text_absent: Amber Archive Scratch

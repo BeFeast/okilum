@@ -22,6 +22,31 @@ pub use structure::Structure;
 use view::copy_text_node;
 pub use view::{bind_keys, Availability, View};
 
+#[cfg(test)]
+mod find_review_tests;
+#[cfg(test)]
+mod find_tests;
+#[cfg(test)]
+mod fold_all_scroll_tests;
+#[cfg(test)]
+mod native_tests;
+#[cfg(test)]
+mod review_tests;
+#[cfg(test)]
+mod structure_tests;
+#[cfg(test)]
+mod view_tests;
+
+/// Find in a code view takes precedence over the toolkit input binding.
+pub fn find_binding(context: &str) -> KeyBinding {
+    let key = if cfg!(target_os = "macos") {
+        "cmd-f"
+    } else {
+        "ctrl-f"
+    };
+    gpui::key_binding(key, FindInNote, Some(context))
+}
+
 /// Bounded preview loading. JSON editing shares the 64 MiB source-tool budget
 /// (#2804); other code formats keep the smaller UI editing cap.
 pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -52,56 +77,7 @@ actions!(
 /// Key context of code views and code editors; ⌥Z / Alt+Z binds only here.
 pub const KEY_CONTEXT: &str = "ReaderCode";
 
-/// The tree-sitter grammar for a source file, from its name or extension.
-/// `text` means a known code file without a compiled grammar. Content is
-/// never sniffed: a wrong guess would colour prose as code.
-pub fn language(rel: &str) -> Option<&'static str> {
-    let path = Path::new(rel);
-    let name = path.file_name()?.to_str()?.to_ascii_lowercase();
-    match name.as_str() {
-        "makefile" | "gnumakefile" => return Some("make"),
-        "cmakelists.txt" => return Some("cmake"),
-        "dockerfile" | "containerfile" | "justfile" | ".env" => return Some("text"),
-        _ => {}
-    }
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    Some(match ext.as_str() {
-        "py" | "pyw" | "pyi" => "python",
-        "rs" => "rust",
-        "js" | "mjs" | "cjs" | "jsx" => "javascript",
-        "ts" | "mts" | "cts" => "typescript",
-        "tsx" => "tsx",
-        "go" => "go",
-        "sh" | "bash" | "zsh" => "bash",
-        "json" | "jsonc" | "okilog" | "har" => "json",
-        "yaml" | "yml" => "yaml",
-        "toml" => "toml",
-        "xml" | "xsd" | "xsl" => "xml",
-        "txt" | "csv" | "tsv" => "text",
-        "sql" => "sql",
-        "c" | "h" => "c",
-        "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" => "cpp",
-        "cs" => "csharp",
-        "swift" => "swift",
-        "kt" | "kts" => "kotlin",
-        "java" => "java",
-        "rb" => "ruby",
-        "php" => "php",
-        "lua" => "lua",
-        "html" | "htm" => "html",
-        "css" | "scss" => "css",
-        "scala" => "scala",
-        "zig" => "zig",
-        "ex" | "exs" => "elixir",
-        "proto" => "proto",
-        "graphql" | "gql" => "graphql",
-        "diff" | "patch" => "diff",
-        "cmake" => "cmake",
-        "mk" => "make",
-        "ini" | "cfg" | "conf" | "env" | "fish" | "ps1" | "bat" | "dockerfile" => "text",
-        _ => return None,
-    })
-}
+pub use okilum_core::code_language::for_path as language;
 
 pub fn eligible(rel: &str) -> bool {
     language(rel).is_some()
@@ -280,9 +256,9 @@ struct NodeCopyKey {
 }
 
 enum Loaded {
-    Text(String),
+    Text(String, okilum_core::text_encoding::TextEncoding),
     TooLarge(u64),
-    Unsupported,
+    Unsupported(okilum_core::text_encoding::DecodeError),
 }
 
 /// Identifies a failure of the *document location*, not private recovery state.
@@ -891,6 +867,23 @@ impl CodePreview {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #4373: the probe of an Edit attempt is not a change of the vault.
+    #[test]
+    fn the_edit_probe_starts_no_index_update() {
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        let file = root.join("tool.py");
+        std::fs::write(&file, "one = 1\n").unwrap();
+        let mut watcher = okilum_core::VaultWatcher::new(&root).unwrap();
+        // Registration can still deliver the write above.
+        while watcher.wait(Duration::from_secs(1)).is_some() {}
+        check_edit_location(&file).unwrap();
+        assert_eq!(watcher.wait(Duration::from_secs(1)), None);
+        // Control: the same watcher reports an ordinary file beside it.
+        std::fs::write(root.join("other.py"), "two = 2\n").unwrap();
+        assert!(watcher.wait(Duration::from_secs(5)).is_some());
+    }
 
     #[test]
     fn xml2887_only_a_non_utf8_declaration_refuses_editing() {

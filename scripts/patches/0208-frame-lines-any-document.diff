@@ -1,0 +1,77 @@
+diff --git a/crates/base/src/input/base/element.rs b/crates/base/src/input/base/element.rs
+index 2bf08b14..e5dab873 100644
+--- a/crates/base/src/input/base/element.rs
++++ b/crates/base/src/input/base/element.rs
+@@ -4670,13 +4670,14 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
+             .deferred_scroll_offset
+             .map_or_else(|| state.scroll_handle.offset().x, |offset| offset.x);
+         let text_window = Self::text_window(&state, scroll_x, text_width, window);
+-        // A large unwrapped document repainted with the same inputs reuses
+-        // the last frame's lines (Okilum #2803: caret blink, popup hover).
++        // A document repainted with the same inputs reuses the last frame's
++        // lines (Okilum #2803: caret blink, popup hover), whatever its size
++        // and wrapping, as the retained source shapes did before Kit 1.0.
+         let frame_key = (state.is_multi_line()
+-            && !state.soft_wrap
+             && !state.masked
+             && !state.tokens_visible()
+-            && state.text.len() > 256 * 1024
++            && state.text.len() > 0
++            && M::inlay_hints(&state).is_empty()
+             && state.ime_marked_range.is_none()
+             && document_colors.is_empty()
+             && whitespace_indicators.is_none())
+@@ -4684,6 +4685,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
+             let advance = state.long_lines.borrow_mut().advance(window);
+             super::layout::FrameLinesKey {
+                 document_revision: state.document_revision,
++                display_version: state.display_map.version(),
++                soft_wrap: state.soft_wrap,
++                font: style.font(),
+                 visible_buffer_lines: last_layout.visible_buffer_lines.clone(),
+                 shaped_display_rows: shaped_display_rows.clone(),
+                 columns: text_window
+diff --git a/crates/base/src/input/base/layout.rs b/crates/base/src/input/base/layout.rs
+index 15e1fb42..e9a92845 100644
+--- a/crates/base/src/input/base/layout.rs
++++ b/crates/base/src/input/base/layout.rs
+@@ -138,10 +138,14 @@ pub(super) struct LastLayout {
+     pub(super) document_revision: u64,
+ }
+ 
+-/// What shapes the lines of one frame of a large unwrapped document.
++/// What shapes the lines of one frame of a document.
+ #[derive(PartialEq)]
+ pub(super) struct FrameLinesKey {
+     pub(super) document_revision: u64,
++    /// Wrapping and folding: changes whenever the rows are laid out again.
++    pub(super) display_version: usize,
++    pub(super) soft_wrap: bool,
++    pub(super) font: gpui::Font,
+     pub(super) visible_buffer_lines: Vec<usize>,
+     pub(super) shaped_display_rows: Range<usize>,
+     pub(super) columns: Option<Range<usize>>,
+@@ -153,7 +157,7 @@ pub(super) struct FrameLinesKey {
+     pub(super) runs: Vec<gpui::TextRun>,
+ }
+ 
+-/// The last frame's shaped lines of a large unwrapped document. A repaint
++/// The last frame's shaped lines of a document. A repaint
+ /// with the same inputs (caret blink, popup hover) reuses them instead of
+ /// laying the visible lines out again. `lines` were shaped for the key's
+ /// columns, `painted` for `painted_columns` after the caret moved the window.
+diff --git a/crates/base/src/input/base/row_copy_tests.rs b/crates/base/src/input/base/row_copy_tests.rs
+index d193faf7..f8e839ed 100644
+--- a/crates/base/src/input/base/row_copy_tests.rs
++++ b/crates/base/src/input/base/row_copy_tests.rs
+@@ -144,6 +144,10 @@ fn large2803_row_full_actual_layout_avoids_intermediate_string(cx: &mut gpui::Te
+     let input = handle
+         .read_with(&visual, |fixture, _| fixture.0.clone())
+         .unwrap();
++    // Opening the window already drew this text once; a repaint with the
++    // same inputs would reuse that frame's lines (Okilum #2803), so drop
++    // them to measure the actual layout_lines row conversion.
++    input.read_with(&visual, |state, _| state.frame_lines.borrow_mut().take());
+     take();
+     visual.update(|window, cx| {
+         window.draw(cx).clear(cx);

@@ -23,6 +23,10 @@ pub trait RegistrationProof {
 /// host registration. This port never launches a child as a fallback.
 pub trait RegistrationPort {
     fn status(&mut self, deadline: Instant) -> Result<Status>;
+    /// Whether the native runtime currently has a live helper process.
+    /// Returning `Ok(false)` is required before retrying an unconfirmed
+    /// `Dispatched` registration; `Ok(true)` or `Err(_)` fails closed.
+    fn helper_running(&mut self, deadline: Instant) -> Result<bool>;
     fn register(&mut self, deadline: Instant) -> Result<()>;
 }
 
@@ -103,6 +107,70 @@ impl<D: StateDir, P: RegistrationProof, A: RegistrationPort> RegistrationGuard<D
     /// Failures consume any committed dispatch; never retry/re-arm automatically.
     pub fn register_prepared(&mut self) -> Result<ManagedStatus> {
         self.register_until(None)
+    }
+    /// Serialized Connect entry point: retries an unconfirmed `Dispatched`
+    /// transition with the same identity once both the native record and helper
+    /// are verified absent. If a native record already exists, observes it
+    /// without duplicating registration.
+    pub fn register_or_retry_prepared(&mut self) -> Result<ManagedStatus> {
+        let deadline = Instant::now() + self.budget;
+        self.proof.verify(&self.binding, deadline)?;
+        ensure!(Instant::now() < deadline, "registration deadline elapsed");
+        if !unregistered(self.service.status(deadline)?) {
+            return Ok(self.status_until(deadline));
+        }
+        ensure!(Instant::now() < deadline, "registration deadline elapsed");
+        let phase = {
+            let tx = self.store.begin(deadline)?;
+            let saved = tx
+                .current()?
+                .context("recovery pending: missing launch journal")?;
+            ensure!(
+                saved.binding() == &self.binding,
+                "recovery pending: launch binding changed"
+            );
+            saved
+                .launch_registration()
+                .context("recovery pending: missing launch generation")?
+                .phase()
+        };
+        let dispatch = match phase {
+            Phase::Ready => self.store.dispatch_launch(&self.binding, deadline)?,
+            Phase::Dispatched => {
+                ensure!(
+                    !self.service.helper_running(deadline)?,
+                    "recovery pending: Sync helper is running without a confirmed registration"
+                );
+                ensure!(Instant::now() < deadline, "registration deadline elapsed");
+                ensure!(
+                    unregistered(self.service.status(deadline)?),
+                    "recovery pending: registration appeared before retry"
+                );
+                self.store
+                    .retry_dispatched_launch(&self.binding, deadline)?
+            }
+            Phase::Claimed => {
+                anyhow::bail!("recovery pending: launch permission already consumed");
+            }
+        };
+        // The journal transaction has dropped BEFORE any validation/native call:
+        // the helper may now take the same lock to claim.
+        dispatch.execute(|_| {
+            self.proof.verify(&self.binding, deadline)?;
+            ensure!(Instant::now() < deadline, "registration deadline elapsed");
+            ensure!(
+                unregistered(self.service.status(deadline)?),
+                "recovery pending: registration changed after dispatch"
+            );
+            if phase == Phase::Dispatched {
+                ensure!(
+                    !self.service.helper_running(deadline)?,
+                    "recovery pending: Sync helper appeared before retry registration"
+                );
+            }
+            self.service.register(deadline)
+        })?;
+        Ok(self.status_until(deadline))
     }
     pub fn native_status(&mut self) -> Result<Status> {
         self.service.status(Instant::now() + self.budget)
@@ -206,6 +274,12 @@ mod native {
                 Self::Isolated(port) => port.status(deadline),
             }
         }
+        fn helper_running(&mut self, deadline: Instant) -> Result<bool> {
+            match self {
+                Self::Account(port) => port.helper_running(deadline),
+                Self::Isolated(port) => port.helper_running(deadline),
+            }
+        }
         fn register(&mut self, deadline: Instant) -> Result<()> {
             match self {
                 Self::Account(port) => port.register(deadline),
@@ -274,6 +348,9 @@ mod native {
         }
         pub fn register_prepared(&mut self) -> Result<ManagedStatus> {
             self.0.register_prepared()
+        }
+        pub fn register_or_retry_prepared(&mut self) -> Result<ManagedStatus> {
+            self.0.register_or_retry_prepared()
         }
         pub fn native_status(&mut self) -> Result<Status> {
             self.0.native_status()

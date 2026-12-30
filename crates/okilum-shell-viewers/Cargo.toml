@@ -31,19 +31,26 @@ gpui-component = { workspace = true, features = ["tree-sitter-languages"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "tiff", "webp"] }
 log = "0.4"
 okilum-core = { workspace = true, default-features = false }
+okilum-http = { path = "../okilum-http" }
+okilum-paste = { path = "../okilum-paste" }
+okilum-shell-editor = { path = "../okilum-shell-editor" }
 okilum-shell-kit = { path = "../okilum-shell-kit" }
 okilum-shell-platform = { path = "../okilum-shell-platform" }
 okilum-shell-text = { path = "../okilum-shell-text" }
 percent-encoding = "2"
 regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 resvg = "=0.45.1"
 rodio = { version = "=0.21.1", default-features = false, features = ["playback", "mp3", "wav", "flac", "vorbis", "mp4", "symphonia-alac"] }
+# Direct use of the rodio 0.21.1 Symphonia stack for the MP4 audio track (#4002).
+symphonia = { version = "=0.5.5", default-features = false, features = ["isomp4", "aac"] }
 serde.workspace = true
 serde_json = "1"
 serde_yaml = "0.9"
 sha2 = "0.10"
+similar = { version = "=2.7.0", default-features = false }
 tempfile = "3"
-tree-sitter = "0.26"
+tree-sitter = "0.27"
 unicode-bidi = "0.3.18"
 unicode-linebreak = "0.1.5"
 unicode-segmentation = "1.12.0"
@@ -74,7 +81,7 @@ tar = "0.4"
 zip = { version = "9.5", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-gpui_wgpu = { package = "gpui-pre-wgpu", version = "0.3.3" }
+gpui_wgpu = { package = "gpui_renderer_wgpu", version = "=0.3.0" }
 
 [[test]]
 name = "macos_video_session"

@@ -129,6 +129,14 @@ pub fn shared(window: &mut Window, cx: &mut App) -> Entity<SyncSettings> {
     cx.set_global(BackgroundSync(view.clone()));
     view
 }
+/// Makes `controller` the running one, without a window or a refresh.
+#[cfg(any(test, feature = "test-support"))]
+pub fn install_controller(controller: Controller, cx: &mut App) {
+    let mut settings = SyncSettings::idle();
+    settings.controller = Some(controller);
+    let view = cx.new(|_| settings);
+    cx.set_global(BackgroundSync(view));
+}
 /// Reuse an already running controller; a conflict never starts Sync or
 /// discovers credentials on the UI thread merely to decorate a notice.
 pub fn active_controller(cx: &App) -> Option<Controller> {
@@ -601,9 +609,22 @@ impl SyncSettings {
                     }
                     this.busy = false;
                     this.refreshing = false;
+                    #[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
+                    {
+                        this.presentation.helper_notice = health::helper_notice();
+                    }
                     let succeeded = result.is_ok();
                     match result {
                         Ok(output) => {
+                            if let Some((trace, details)) =
+                                trace.as_ref().zip(refresh_failure_event(
+                                    action,
+                                    this.presentation.error_details.as_deref(),
+                                    output.diagnostic.as_deref(),
+                                ))
+                            {
+                                trace.event("sync_action_failed", details);
+                            }
                             if action == "reject" {
                                 this.presentation.wizard = None;
                             }
@@ -678,7 +699,8 @@ impl SyncSettings {
             .notice
             .filter(|shown| current != Some(*shown))
         {
-            cx.dismiss_system_notification(&presentation::approval_tag(shown));
+            cx.dismiss_system_notification(&presentation::approval_tag(shown))
+                .detach();
             self.presentation.notice = None;
         }
     }
@@ -721,8 +743,11 @@ impl SyncSettings {
                 }
             }
         }
+        // A pairing journal change never replaces a review someone opened from
+        // this computer's own vault list (#3764).
         if self.presentation.wizard.is_some()
             && self.presentation.wizard != Some(presentation::Step::Computer)
+            && self.presentation.wizard != Some(presentation::Step::Existing)
         {
             if output.snapshot.offer_url.is_some() && output.snapshot.pending.is_none() {
                 self.presentation.wizard = Some(presentation::Step::Link);
@@ -1276,6 +1301,23 @@ fn refresh_settings_snapshot(
         }
     }
 }
+/// Open the journal, or reuse the open controller. One opened before this
+/// computer had any Sync connection keeps that empty inventory; it adopts the
+/// connections found now, as a fresh open would, so Share on a synced vault
+/// inspects the real configuration instead of none (#3764).
+fn open_or_reuse(
+    controller: Option<Controller>,
+    state: &Path,
+    configs: &[PathBuf],
+) -> anyhow::Result<Controller> {
+    let Some(controller) = controller else {
+        return Controller::open(state.to_owned(), configs.to_vec());
+    };
+    if !configs.is_empty() && controller.configuration_paths()?.is_empty() {
+        controller.set_configurations(configs.to_vec())?;
+    }
+    Ok(controller)
+}
 fn perform_with_locations(
     controller: Option<Controller>,
     operation: Operation,
@@ -1333,19 +1375,17 @@ fn perform_with_locations(
         #[cfg(target_os = "linux")]
         let configs = runtime.configs.clone();
         ticket.check()?;
-        let controller = match controller {
-            Some(c) => c,
-            None => Controller::open(state.clone(), configs.clone())?,
-        };
+        let controller = open_or_reuse(controller, &state, &configs)?;
         let guard = ControllerGuard {
             ticket: ticket.clone(),
             controller: controller.clone(),
         };
         guard.check()?;
         #[cfg(target_os = "macos")]
-        if matches!(operation, Operation::Restart) {
-            health::repair_or_restart(&controller)?;
-        }
+        let stop_finished =
+            matches!(operation, Operation::Restart) && health::repair_or_restart(&controller)?;
+        #[cfg(any(target_os = "macos", windows))]
+        let operation = route_existing_share(&controller, operation)?;
         #[cfg(any(target_os = "macos", windows))]
         prepare_native_runtime(&controller, &operation, connect_managed_runtime)?;
         let first_sync_recovery_read =
@@ -1501,6 +1541,8 @@ fn perform_with_locations(
             }
             Operation::Remove(device) => controller.remove_computer(&device)?,
             Operation::Retention(path, days) => controller.set_history_retention(&path, days)?,
+            #[cfg(target_os = "macos")]
+            Operation::Restart if stop_finished => controller.snapshot()?,
             #[cfg(target_os = "macos")]
             Operation::Restart => controller.refresh()?,
             // Repair already ran. The snapshot is the same read as Settings refresh.
@@ -1664,7 +1706,27 @@ fn connect_managed_runtime(controller: &Controller) -> anyhow::Result<()> {
     let identity = okilum_sync_controller::sidecar::windows::bootstrap::connect_current_app(true)?;
     controller.set_configurations(vec![identity.config_file])
 }
+/// The refusals `vault_descriptor::Lifecycle::check_ancestors` reports.
+const ARCHIVE_REFUSAL: &str = "This vault is a read-only archive: ";
+const UNVERIFIABLE_REFUSAL: &str =
+    "Vault writes are blocked because the lifecycle cannot be verified: ";
 fn user_error(error: &anyhow::Error) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        use okilum_sync_controller::sidecar::macos::StopExitUnconfirmed;
+        if error.is::<StopExitUnconfirmed>() {
+            return StopExitUnconfirmed.to_string();
+        }
+        if error.is::<health::PendingStop>() {
+            return health::PendingStop.to_string();
+        }
+    }
+    #[cfg(any(target_os = "macos", all(unix, test)))]
+    if let Some(owner) = error.chain().find_map(|cause| {
+        cause.downcast_ref::<okilum_sync_controller::sidecar::macos::bundle::UntrustedBundleOwner>()
+    }) {
+        return owner.user_message();
+    }
     #[cfg(target_os = "linux")]
     if error.is::<legacy::PreviousConnection>() {
         return legacy::MESSAGE.into();
@@ -1673,9 +1735,24 @@ fn user_error(error: &anyhow::Error) -> String {
     if error.is::<linux_runtime::UnreachableManaged>() {
         return linux_runtime::UNREACHABLE_MANAGED.into();
     }
+    // #3764: the vault's own lifecycle refuses the change, not the connection.
+    // One error in the chain must start with the refusal. These exact checks
+    // come before every whole-chain substring check below, so a folder name in
+    // the reported path cannot select another message.
+    let refused = |prefix: &str| {
+        error
+            .chain()
+            .any(|cause| cause.to_string().starts_with(prefix))
+    };
+    if refused(UNVERIFIABLE_REFUSAL) {
+        return "Sync leaves this vault unchanged because its lifecycle cannot be verified. Check .okilum/vault.json in the vault and its enclosing folders, then refresh.".into();
+    }
+    if refused(ARCHIVE_REFUSAL) {
+        return "This vault is a read-only archive and cannot be modified by Sync.".into();
+    }
     let text = format!("{error:#}").to_lowercase();
     if text.contains("sync is disabled") {
-        "Sync is disabled. Enable Sync in Settings → Features, then try Add computer again.".into()
+        "Sync is disabled. Enable Sync in Settings → Modules, then try Add computer again.".into()
     } else if cfg!(windows)
         && (text.contains("authenticode")
             || text.contains("signed build")
@@ -1690,17 +1767,19 @@ fn user_error(error: &anyhow::Error) -> String {
         "Sync setup could not verify the bundled connection. Refresh to retry.".into()
     } else if text.starts_with("not connected to ") {
         "The other computer could not be reached. Keep Okilum open there and check that both computers have a network connection.".into()
-    } else if cfg!(target_os = "linux") && text.contains("ignore policy") {
+    } else if text.contains("ignore policy") {
         "This vault’s .stignore needs review before sharing. Required exclusions: .okilum-index, .okilum-save-*, /.claude/worktrees and /worktrees. Includes and negated rules need a separately reviewed policy.".into()
-    } else if cfg!(target_os = "linux") && text.contains("existing synced vault") {
+    } else if text.contains("existing synced vault") {
         "This vault already belongs to Syncthing. Use Choose existing synced vault below.".into()
-    } else if cfg!(target_os = "linux") && text.contains("foreign managed sync runtime") {
+    } else if text.contains("foreign managed sync runtime") {
         "The managed Sync runtime was changed outside Okilum and was left untouched. Restore that runtime, or remove the connection and set Sync up again.".into()
-    } else if cfg!(target_os = "linux") && text.contains("existing managed sync runtime refused") {
+    } else if text.contains("existing managed sync runtime refused") {
         "The managed Sync runtime could not be updated safely and was left untouched.".into()
     } else if cfg!(target_os = "linux") && text.contains("packaged") {
         "This build does not include the verified Sync runtime. Install a Linux beta with Sync and try again.".into()
-    } else if cfg!(target_os = "linux") && text.contains("managed") {
+    } else if text.contains("select the managed sync connection")
+        || cfg!(target_os = "linux") && text.contains("managed")
+    {
         "Sharing an ordinary vault requires the bundled Sync connection. Keep existing Syncthing vaults on Choose existing synced vault.".into()
     } else if text.contains("choose a sync connection") {
         "Choose which existing Sync connection to use below, then try again.".into()
@@ -1717,6 +1796,10 @@ fn user_error(error: &anyhow::Error) -> String {
     {
         "This Syncthing version is not supported. Check again after using Syncthing v2.1.6 or v2.1.7."
             .into()
+    } else if text.contains("owned replica") || text.contains("destination directory identity") {
+        // #3764: a received vault's own Syncthing folder no longer matches what
+        // Okilum set up. Nothing is wrong with the connection; the folder was left alone.
+        "A received vault's Sync settings changed outside Okilum, so Okilum left that vault untouched. Open Details to see what changed.".into()
     } else if text.contains("daemon")
         || text.contains("configuration")
         || text.contains("syncthing")
@@ -1741,6 +1824,36 @@ fn user_error(error: &anyhow::Error) -> String {
     }
 }
 
+/// #3764: a Sync read that completed with a failed refresh still shows its
+/// banner, so its redacted cause must reach `reader-diagnostic.log` too. The
+/// same unchanged cause is logged once, not on every background re-check.
+fn refresh_failure_event(
+    action: &str,
+    shown: Option<&str>,
+    diagnostic: Option<&str>,
+) -> Option<serde_json::Value> {
+    let diagnostic = diagnostic.filter(|d| shown != Some(*d))?;
+    Some(serde_json::json!({
+        "action": action,
+        "stage": "refresh",
+        "error": diagnostic,
+    }))
+}
+/// #3764: Share on a vault Syncthing already syncs opens the existing-vault
+/// review, as Linux `route_share` does, before managed-runtime preparation or
+/// `share_vault` can refuse it with an error.
+#[cfg(any(target_os = "macos", windows, test))]
+fn route_existing_share(
+    controller: &Controller,
+    operation: Operation,
+) -> anyhow::Result<Operation> {
+    match operation {
+        Operation::Share(path) if controller.is_existing_synced_vault(&path)? => {
+            Ok(Operation::Inspect(path))
+        }
+        other => Ok(other),
+    }
+}
 #[cfg(any(target_os = "macos", windows, test))]
 fn prepare_native_runtime(
     controller: &Controller,
@@ -1860,7 +1973,9 @@ mod isolated_helper_lifecycle {
         Ok(None)
     }
 
-    pub fn restart_replaced_helper() -> anyhow::Result<Option<replaced::Outcome>> {
+    pub fn restart_replaced_helper(
+        _: &okilum_t3::NetworkAccess,
+    ) -> anyhow::Result<Option<replaced::Outcome>> {
         Ok(None)
     }
 }

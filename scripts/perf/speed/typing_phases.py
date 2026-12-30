@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""#3564 phase breakdown of the #2094 typing metric (key -> post-frame), Linux/Xvfb.
+"""#3564 phase breakdown of the #2094 typing metric (key -> presented_ns), Linux/Xvfb.
 
 Runs the speed collector's tiny-note typing sample (``probe.run_once``, unchanged
-boundary and controls) ROUNDS times and splits each sample with the app's own
-CLOCK_MONOTONIC stamps from the ``editor_latency_frame`` event:
+controls) ROUNDS times and splits each sample with the app's own CLOCK_MONOTONIC
+stamps from the ``editor_latency_frame`` event:
 
-  inject    xdotool spawn + X server + event loop until GPUI key dispatch
-  apply     key dispatch -> source mutation (key bindings, edit, observers)
-  tick      mutation -> start of the frame that carries the edit (timer wait)
-  frame     that frame's callbacks + draw + present, until the event loop runs
-            the next foreground task
-  pacing    post-present -> the metric's endpoint (the nested next-frame
-            callback, i.e. the following frame tick)
+  inject     xdotool spawn + X server + event loop until GPUI key dispatch
+  apply      key dispatch -> source mutation (key bindings, edit, observers)
+  tick       mutation -> start of the frame that carries the edit (timer wait)
+  frame      that frame's callbacks + draw + present, until the event loop runs
+             the next foreground task (``presented_ns``)
+  pacing     post-present -> the nested next-frame callback (the following
+             frame tick, ``monotonic_ns``)
+  typing_ms  ``sent_ns`` -> ``presented_ns`` (``inject + apply + tick + frame``),
+             the #2094 typing endpoint; falls back to ``monotonic_ns`` when
+             ``presented_ns == 0`` (next tick ran before the foreground task)
+  total      ``sent_ns`` -> ``monotonic_ns`` (``typing_ms + pacing``)
 
 With a frame-trace build (scripts/perf/build-linux-trace.sh) and ``--trace``,
 the frame is split further into request_layout/layout/prepaint/paint/present
@@ -34,20 +38,40 @@ sys.path.insert(0, str(HERE.parent / "editor"))
 import notes  # noqa: E402
 import probe  # noqa: E402
 
-PHASES = ("inject", "apply", "tick", "frame", "pacing", "total")
+PHASES = ("inject", "apply", "tick", "frame", "pacing", "typing_ms", "total")
+
+
+def _stamp(mapping, name, *, allow_zero=False):
+    if not isinstance(mapping, dict) or name not in mapping:
+        raise probe.NoEvidence(f"edit frame lacks {name}")
+    value = mapping[name]
+    if type(value) is not int or value < 0 or (not allow_zero and value == 0):
+        raise probe.NoEvidence(f"invalid {name}: {value!r}")
+    return value
 
 
 def phases(edited, sent_ns):
-    key, mutation = edited["key_received_ns"], edited["mutation_ns"]
-    start, presented, end = edited["frame_start_ns"], edited["presented_ns"], edited["monotonic_ns"]
+    if type(sent_ns) is not int or sent_ns <= 0:
+        raise probe.NoEvidence(f"invalid sent_ns: {sent_ns!r}")
+    key = _stamp(edited, "key_received_ns")
+    mutation = _stamp(edited, "mutation_ns")
+    start = _stamp(edited, "frame_start_ns")
+    presented = _stamp(edited, "presented_ns", allow_zero=True)
+    end = _stamp(edited, "monotonic_ns")
     # 0: the following frame tick ran before the queued foreground task, so the
     # frame and pacing cannot be separated; count the whole span as the frame.
-    presented = presented or end
-    if not (sent_ns <= key <= mutation <= start <= presented <= end):
-        raise probe.NoEvidence(f"stamps out of order: {sent_ns} {key} {mutation} {start} {presented} {end}")
+    endpoint = presented or end
+    if not (sent_ns <= key <= mutation <= start <= endpoint <= end):
+        raise probe.NoEvidence(f"stamps out of order: {sent_ns} {key} {mutation} {start} {endpoint} {end}")
     ms = lambda a, b: (b - a) / 1e6  # noqa: E731
     return {"inject": ms(sent_ns, key), "apply": ms(key, mutation), "tick": ms(mutation, start),
-            "frame": ms(start, presented), "pacing": ms(presented, end), "total": ms(sent_ns, end)}
+            "frame": ms(start, endpoint), "pacing": ms(endpoint, end),
+            "typing_ms": ms(sent_ns, endpoint), "total": ms(sent_ns, end)}
+
+
+def typing_ms(edited, sent_ns):
+    """#2094 typing metric (key -> presented_ns), with conservative monotonic_ns fallback when 0."""
+    return phases(edited, sent_ns)["typing_ms"]
 
 
 def trace_frames(path, wall_minus_mono_us, start_ns, end_ns):
@@ -100,8 +124,9 @@ def main():
             sample, proof = run(args.binary, base, files, rnd, deadline,
                                 trace if args.trace else None)
         edited = proof["edited"]
-        row = {"round": rnd, "load1": os.getloadavg()[0], "metric_ms": sample["input_frame_ms"],
-               **phases(edited, proof["sent_ns"])}
+        split = phases(edited, proof["sent_ns"])
+        row = {"round": rnd, "load1": os.getloadavg()[0], "metric_ms": split["typing_ms"],
+               "post_frame_ms": sample["input_frame_ms"], **split}
         if args.trace:
             row["trace"] = trace_frames(trace, wall_minus_mono_us, edited["frame_start_ns"],
                                         edited["monotonic_ns"])

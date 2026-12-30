@@ -15,6 +15,7 @@ fn offline_view(cx: &mut App) -> Entity<NotesView> {
             unavailable: Some(model::Unavailable::FetchFailed),
             ..Range::default()
         }),
+        history: "",
         _task: None,
     })
 }
@@ -22,13 +23,8 @@ struct Surface {
     focus: FocusHandle,
 }
 impl Render for Surface {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .track_focus(&self.focus)
-            .size_full()
-            .child("Document")
-            .children(Root::render_sheet_layer(window, cx))
-            .children(Root::render_notification_layer(window, cx))
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().track_focus(&self.focus).size_full().child("Document")
     }
 }
 
@@ -166,6 +162,7 @@ fn unpublished_and_failed_ranges_show_changes_link_and_only_total_failures_offer
     ] {
         for partial in [false, true] {
             view.update(visual, |view, cx| {
+                view.history = "Repair typing on fence lines";
                 view.notes = Some(Range {
                     unavailable: Some(reason),
                     builds: if partial {
@@ -190,12 +187,13 @@ fn unpublished_and_failed_ranges_show_changes_link_and_only_total_failures_offer
             );
             assert_eq!(
                 visual.debug_bounds("whats-new-unpublished").is_some(),
-                reason == model::Unavailable::NotPublished
+                reason == model::Unavailable::NotPublished && partial
             );
             assert_eq!(
                 visual.debug_bounds("whats-new-offline").is_some(),
-                reason == model::Unavailable::FetchFailed
+                reason == model::Unavailable::FetchFailed && partial
             );
+            assert_eq!(visual.debug_bounds("whats-new-history").is_some(), !partial);
             let changes = visual.debug_bounds("whats-new-source").unwrap();
             let releases = visual.debug_bounds("whats-new-releases").unwrap();
             assert_eq!(

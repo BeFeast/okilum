@@ -61,7 +61,8 @@ cargo build --release --locked -p okilum-shell -p okilum-cored
 ```
 
 The executables are `target/release/okilum` and `target/release/okilum-cored`.
-Run them in the appropriate role; opening the GUI does not start or replace an
+`okilum cored …` offers the commands of `okilum-cored` except `brain`; packages
+contain only `okilum`. Run them in the appropriate role; opening the GUI does not start or replace an
 existing Brain backend.
 
 ## macOS Apple Silicon

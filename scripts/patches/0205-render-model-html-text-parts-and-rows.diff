@@ -1,0 +1,239 @@
+diff --git a/crates/base/src/text/document.rs b/crates/base/src/text/document.rs
+index 1d59ca2d..4822e3bb 100644
+--- a/crates/base/src/text/document.rs
++++ b/crates/base/src/text/document.rs
+@@ -281,7 +281,8 @@ impl ParsedDocument {
+             return div()
+                 .pt(node_cx.style.top_padding())
+                 .children(self.blocks.iter().enumerate().map(move |(ix, node)| {
+-                let is_last = ix + 1 == blocks_len;
++                let is_last =
++                    ix + 1 == blocks_len || node.joins_bare_text(&self.blocks[ix + 1]);
+                 let (is_first, prev) = flow_position(&self.blocks, ix);
+                 node.render_block(
+                     NodeRenderOptions {
+@@ -312,7 +313,8 @@ impl ParsedDocument {
+             let node_cx = node_cx.clone();
+             let blocks = blocks.clone();
+             move |ix, window, cx| {
+-                let is_last = ix + 1 == blocks.len();
++                // Bare raw HTML text running on into more of it has no gap.
++                let is_last = ix + 1 == blocks.len() || blocks[ix].joins_bare_text(&blocks[ix + 1]);
+                 let (is_first, prev) = flow_position(&blocks, ix);
+                 let block = blocks[ix]
+                     .render_block(
+diff --git a/crates/base/src/text/format/html.rs b/crates/base/src/text/format/html.rs
+index 51876867..da545d55 100644
+--- a/crates/base/src/text/format/html.rs
++++ b/crates/base/src/text/format/html.rs
+@@ -915,7 +915,15 @@ fn parse_node(
+                             inner.push(child_node);
+                         }
+                     }
++                    let before = inner.len();
+                     consume_paragraph(&mut inner, paragraph);
++                    // The text a `<p>` encloses is a paragraph, with its gap.
++                    if name.local == local_name!("p")
++                        && inner.len() > before
++                        && let Some(BlockNode::Paragraph(text)) = inner.last_mut()
++                    {
++                        text.bare = false;
++                    }
+ 
+                     let align = block_align(attrs);
+                     let indent = name.local == local_name!("dd");
+@@ -1016,16 +1024,21 @@ fn consume_paragraph(children: &mut Vec<BlockNode>, paragraph: &mut HtmlParagrap
+         return;
+     }
+ 
+-    children.push(BlockNode::Paragraph(paragraph.take()));
++    // Loose text, not (yet) known to be inside a `<p>`: see `Paragraph::bare`.
++    let mut text = paragraph.take();
++    text.bare = true;
++    children.push(BlockNode::Paragraph(text));
+ }
+ 
+ /// Drops one trailing HTML break after the parser has established its
+ /// provenance. The break may be a separate node or part of a marked run.
+ /// A standalone break is retained for Markdown's inline-HTML parser.
+ fn trim_trailing_break(paragraph: &mut Paragraph) {
+-    if let [only] = paragraph.children.as_slice()
+-        && only.text == "\n"
+-    {
++    // Breaks with no text between them (`<br>`, or `<br />` lines in a raw
++    // HTML block) are the blank lines themselves: one line each, none dropped.
++    if paragraph.children.iter().all(|node| {
++        node.image.is_none() && !node.text.is_empty() && node.text.chars().all(|c| c == '\n')
++    }) {
+         return;
+     }
+     let Some(last) = paragraph.children.last_mut() else {
+@@ -1520,6 +1533,8 @@ mod tests {
+         assert_eq!(paragraph_text("<p>one<br><br></p>"), "one\n");
+         // Markdown parses inline HTML one tag at a time and needs the break.
+         assert_eq!(paragraph_text("<br>"), "\n");
++        // `<br />` lines alone are one blank line each (#4007).
++        assert_eq!(paragraph_text("<br />\n<br />"), "\n\n");
+     }
+ 
+     #[test]
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index 483c6a6c..5f9381e4 100644
+--- a/crates/base/src/text/node.rs
++++ b/crates/base/src/text/node.rs
+@@ -492,6 +492,29 @@ impl BlockNode {
+         }
+     }
+ 
++    /// Whether this block ends with, and `next` starts with, bare raw HTML
++    /// text: `<div>a</div>` then `<div>b</div>` are two lines with no
++    /// paragraph gap between them, as in a browser. Before a Markdown
++    /// paragraph, heading or list the gap stays (their own top margin in a
++    /// browser).
++    pub(crate) fn joins_bare_text(&self, next: &BlockNode) -> bool {
++        fn edge(block: &BlockNode, last: bool) -> bool {
++            match block {
++                BlockNode::Paragraph(paragraph) => paragraph.bare,
++                BlockNode::Root { children, .. } => {
++                    let child = if last {
++                        children.last()
++                    } else {
++                        children.first()
++                    };
++                    child.is_some_and(|child| edge(child, last))
++                }
++                _ => false,
++            }
++        }
++        edge(self, true) && edge(next, false)
++    }
++
+     /// Get the span of the node.
+     pub fn span(&self) -> Option<Span> {
+         match self {
+@@ -1821,6 +1844,10 @@ pub struct Paragraph {
+     /// concatenated text of `children`) was parsed from the source bytes at
+     /// `source`. Used to place source-range decorations (#3928).
+     pub(crate) source_runs: Vec<SourceRun>,
++    /// Text of a raw HTML block that no `<p>` encloses (`<div>\n*foo*\n</div>`).
++    /// A browser gives it no paragraph margin of its own, so it sits directly
++    /// against the next such text; see [`BlockNode::joins_bare_text`].
++    pub(crate) bare: bool,
+ 
+     pub(crate) state: Arc<Mutex<InlineState>>,
+     /// What the render paths derive from `children`, kept between frames;
+@@ -1981,6 +2008,7 @@ impl PartialEq for Paragraph {
+             && self.children == other.children
+             && self.link_refs == other.link_refs
+             && self.source_runs == other.source_runs
++            && self.bare == other.bare
+     }
+ }
+ 
+@@ -1992,6 +2020,7 @@ impl Paragraph {
+             link_refs: HashMap::new(),
+             state: Arc::new(Mutex::new(InlineState::default())),
+             source_runs: Vec::new(),
++            bare: false,
+             render_cache: ParagraphRenderCache::default(),
+         }
+     }
+@@ -2728,6 +2757,7 @@ impl Paragraph {
+                 link_refs: Default::default(),
+                 state: Arc::new(Mutex::new(InlineState::default())),
+                 source_runs: Vec::new(),
++            bare: false,
+             render_cache: ParagraphRenderCache::default(),
+             },
+         )
+@@ -5974,7 +6004,13 @@ impl BlockNode {
+                             ix,
+                             is_first,
+                             prev,
+-                            is_last: options.is_last && ix + 1 == children.len(),
++                            // Only the last child takes the container's
++                            // place; the others keep their own gap, except
++                            // bare text running on into more bare text.
++                            is_last: match children.get(ix + 1) {
++                                Some(next) => node.joins_bare_text(next),
++                                None => options.is_last,
++                            },
+                             ..options
+                         },
+                         node_cx,
+@@ -8015,6 +8051,7 @@ mod tests {
+             link_refs: HashMap::new(),
+             state: Arc::new(Mutex::new(InlineState::default())),
+             source_runs: Vec::new(),
++            bare: false,
+             render_cache: ParagraphRenderCache::default(),
+         };
+         if let Ok(mut state) = paragraph.state.lock() {
+@@ -8838,6 +8875,7 @@ mod tests {
+             link_refs: HashMap::new(),
+             state: Arc::new(Mutex::new(InlineState::default())),
+             source_runs: Vec::new(),
++            bare: false,
+             render_cache: ParagraphRenderCache::default(),
+         }
+     }
+diff --git a/crates/base/src/text/render_model.rs b/crates/base/src/text/render_model.rs
+index 6a26947d..c6615b68 100644
+--- a/crates/base/src/text/render_model.rs
++++ b/crates/base/src/text/render_model.rs
+@@ -34,7 +34,7 @@ pub(crate) fn write_block(out: &mut String, block: &BlockNode, cx: &NodeContext,
+             }
+         }
+         BlockNode::Paragraph(paragraph) => {
+-            if tight {
++            if tight || paragraph.bare {
+                 write_inline(out, paragraph, cx);
+                 out.push('\n');
+             } else {
+@@ -113,7 +113,19 @@ pub(crate) fn write_block(out: &mut String, block: &BlockNode, cx: &NodeContext,
+         }
+         BlockNode::Custom { node, .. } => {
+             out.push_str(&format!("<x-{}>", node.name()));
+-            out.push_str(&escape(node.as_text()));
++            // A node with declared parts draws those (a callout's title and
++            // body), not its source text.
++            if node.parts.is_empty() {
++                out.push_str(&escape(node.as_text()));
++            } else {
++                let mut node = node.clone();
++                node.prepare_parts(cx);
++                for part in &node.parts {
++                    for block in part.document.blocks.iter() {
++                        write_block(out, block, cx, false);
++                    }
++                }
++            }
+             out.push_str(&format!("</x-{}>\n", node.name()));
+         }
+         BlockNode::Table(table) => {
+@@ -121,6 +133,8 @@ pub(crate) fn write_block(out: &mut String, block: &BlockNode, cx: &NodeContext,
+             // A header table has `<thead>` and `<tbody>`; one without a
+             // header is plain rows, as the HTML it came from writes it.
+             let first_body = if table.headerless { usize::MAX } else { 1 };
++            // GFM fixes the column count with the delimiter row.
++            let columns = table.column_aligns.len();
+             for (row_ix, row) in table.children.iter().enumerate() {
+                 let header = table.is_header_row(row_ix);
+                 let cell = if header { "th" } else { "td" };
+@@ -140,6 +154,16 @@ pub(crate) fn write_block(out: &mut String, block: &BlockNode, cx: &NodeContext,
+                     write_inline(out, &value.children, cx);
+                     out.push_str(&format!("</{cell}>\n"));
+                 }
++                // The parser leaves a short row's missing cells implicit and
++                // the grid draws them empty, to the header's width.
++                for column in row.children.len()..columns {
++                    let align = match table.column_aligns.get(column) {
++                        Some(ColumnumnAlign::Center) => " align=\"center\"",
++                        Some(ColumnumnAlign::Right) => " align=\"right\"",
++                        _ => "",
++                    };
++                    out.push_str(&format!("<{cell}{align}></{cell}>\n"));
++                }
+                 out.push_str("</tr>\n");
+                 if header {
+                     out.push_str("</thead>\n");

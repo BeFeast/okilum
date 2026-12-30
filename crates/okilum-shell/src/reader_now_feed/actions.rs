@@ -8,7 +8,7 @@ use okilum_core::{
     ideas_ranked::Proposal,
     now_actions::{Action, IdeaChoice, Receipt, Submission, Target},
 };
-use okilum_t3::projects::waiting::{Row, Source};
+use okilum_t3::projects::waiting::{Answers, Row, Source};
 use std::collections::BTreeSet;
 
 pub(super) struct InlineForm {
@@ -200,7 +200,7 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.sidebar.now_enabled() || self.sidebar.left_mode != reader_sidebar::LeftMode::Now {
+        if !self.showing_now_feed() {
             return;
         }
         let Some(target) = self.now_feed.ideas.current_target(id, proposal).cloned() else {
@@ -474,7 +474,8 @@ impl Reader {
         let root = self.vault_root.clone();
         let permit = okilum_t3::NetworkAccess::new(true);
         let revoke = permit.clone();
-        let expected = row.clone();
+        let records = Answers::new(self.session_directory.clone());
+        let (expected, shown) = (row.clone(), row.clone());
         let expected_root = root.clone();
         let subscription = cx.observe_self(move |this, cx| {
             if this.vault_root != expected_root || !this.now_live_current(&expected, cx) {
@@ -484,18 +485,9 @@ impl Reader {
         let revoke = permit.clone();
         let release = cx.on_release(move |_, _| revoke.revoke());
         cx.spawn_in(window, async move |reader, cx| {
-            let (source, request) = key.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    anyhow::ensure!(
-                        permit.allowed(),
-                        "The manager question is no longer current"
-                    );
-                    let _scope = permit.enter();
-                    gateway.respond_pending_request(&source.thread_id, &request, &answers)?;
-                    Ok::<_, anyhow::Error>(())
-                })
+                .spawn(async move { records.send(&*gateway, &permit, &shown, &answers) })
                 .await;
             drop(subscription);
             drop(release);
@@ -509,7 +501,13 @@ impl Reader {
                         this.confirm_waiting_answer(key);
                         this.refresh_waiting(window, cx);
                     }
-                    Err(error) => reader_toast::error(format!("Reply failed: {error}"), window, cx),
+                    Err(error) => {
+                        // A retryable failure keeps the form and its text.
+                        if !error.retryable() {
+                            this.refresh_waiting(window, cx);
+                        }
+                        reader_toast::error(format!("Reply failed: {error}"), window, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -651,8 +649,7 @@ impl Reader {
 
     fn now_live_current(&self, row: &Row, cx: &App) -> bool {
         self.now_feed_ready()
-            && self.sidebar.left_mode == reader_sidebar::LeftMode::Now
-            && self.sidebar.now_enabled()
+            && self.showing_now_feed()
             && reader_features::enabled(reader_features::Feature::Agents, cx)
             && okilum_t3::projects::waiting::sources(&self.project_navigation.discovery.projects)
                 .into_iter()

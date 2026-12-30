@@ -24,7 +24,7 @@ is left untouched; native pairing neither migrates nor revokes that session.
 Open in T3 uses the OS handler or the configured server's web fallback.
 
 A Mac with only the old webview session now shows the same native connect state
-as Linux for Board/Projects. Existing Settings > T3 sign-in can connect MCP;
+as Linux for Board/Projects. Existing Settings > Agents and T3 sign-in can connect MCP;
 explicit native pairing stores its separate bearer through #2519's Keychain
 path. Installing a newly paired native client also replaces the current Board gateway
 immediately and refreshes the Reader's cached project/icon gateways; Board does

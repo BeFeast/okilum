@@ -1,0 +1,64 @@
+# #3690: hovering a fenced language glyph shows an immediate card with the
+# large glyph, the language name, and its extension. The card is above the
+# controls and does not change the code line. An unknown fence shows its own
+# label and no extension.
+appearance: dark
+preferences: {theme: obsidianite, note_open_mode: read}
+rig: {persistent_pointer: true}
+note: |
+  C++ sample
+
+  ```cpp
+  Amber
+  ```
+
+  Python sample
+
+  ```py
+  Cedar
+  ```
+
+  Unknown sample
+
+  ```quuxlang
+  Birch
+  ```
+
+  Closing paragraph
+region: [350, 100, 665, 620]
+ready_text: Closing paragraph
+steps:
+  - id: blocks
+    text_order: ["C++ sample", "Python sample", "Unknown sample", "Closing paragraph"]
+  - id: cpp-tooltip
+    gate: cpp-tooltip
+    hover: [970, 199]
+    region: [900, 138, 100, 44]
+    text: ["C+", "Cpp"]
+    max_ms: 120
+    changed_from: blocks
+    diff_regions: [[368, 196, 48, 14]]
+    min_changed_pixels: 0
+    max_changed_pixels: 0
+  - id: cpp-tooltip-dismissed
+    hover: [700, 199]
+    wait: 0
+    region: [900, 138, 100, 44]
+    text_absent: ["cpp"]
+  - id: python-tooltip
+    gate: python-tooltip
+    hover: [970, 300]
+    region: [890, 242, 100, 34]
+    text: ["Python", "py"]
+    max_ms: 120
+    changed_from: blocks
+    diff_regions: [[368, 298, 48, 14]]
+    min_changed_pixels: 0
+    max_changed_pixels: 0
+  - id: unknown-tooltip
+    gate: unknown-tooltip
+    hover: [970, 401]
+    region: [870, 348, 120, 28]
+    text: ["quuxlang"]
+    text_absent: [".txt", ".quux"]
+    max_ms: 120

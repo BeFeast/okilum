@@ -350,3 +350,85 @@ fn preparation_runtime_authenticates_without_private_state_or_binding() -> Resul
     run(&current)?; // Positive control after restoring exactly the trusted bytes.
     Ok(())
 }
+
+#[test]
+fn issue3328_foreign_owner_error_names_bundle_path_and_install_requirement() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let helper = fixture.app.join(HELPER);
+
+    // Whole bundle owned by admin UID 501 opened by regular user UID 502 (independent of runner UID).
+    let error = inspect_entry_with_owner(&fixture.app, Path::new(HELPER), false, 502, |_, _| 501)
+        .expect_err("bundle owned by another non-root user must still be rejected");
+    let typed = error
+        .downcast_ref::<UntrustedBundleOwner>()
+        .expect("foreign-owner rejection must return UntrustedBundleOwner");
+    assert_eq!(typed.bundle_path, fixture.app);
+    assert_eq!(typed.entry_path, fixture.app);
+    assert_eq!(typed.owner_uid, 501);
+    assert_eq!(typed.current_uid, 502);
+    let text = error.to_string();
+    assert!(
+        text.contains(&fixture.app.display().to_string()),
+        "foreign-owner error must include the bundle install path: {text}"
+    );
+    assert!(
+        text.contains("root-owned") && text.contains("this account"),
+        "foreign-owner error must explain root-owned vs current-account requirement: {text}"
+    );
+
+    // Root-owned bundle with a helper owned by another non-root user names the descendant entry.
+    let descendant_err =
+        inspect_entry_with_owner(&fixture.app, Path::new(HELPER), false, 502, |path, _| {
+            if path == helper {
+                501
+            } else {
+                0
+            }
+        })
+        .expect_err("foreign-owned helper inside root-owned bundle must be rejected");
+    let descendant_typed = descendant_err
+        .downcast_ref::<UntrustedBundleOwner>()
+        .expect("foreign-owned descendant must return UntrustedBundleOwner");
+    assert_eq!(descendant_typed.bundle_path, fixture.app);
+    assert_eq!(descendant_typed.entry_path, helper);
+    assert_eq!(descendant_typed.owner_uid, 501);
+    assert_eq!(descendant_typed.current_uid, 502);
+    let descendant_msg = descendant_typed.user_message();
+    assert!(
+        descendant_msg.contains(&fixture.app.display().to_string())
+            && descendant_msg.contains(HELPER)
+            && descendant_msg.contains("inside it is owned by another user"),
+        "descendant owner error must distinguish entry from bundle root: {descendant_msg}"
+    );
+
+    // Shared /Applications install owned by admin UID 501 opened by regular user UID 502.
+    let shared_path = Path::new("/Applications/Okilum.app");
+    let shared_err = check_entry_owner(shared_path, shared_path, 501, 502)
+        .expect_err("admin-owned shared install must still be rejected for another user");
+    let shared_typed = shared_err
+        .downcast_ref::<UntrustedBundleOwner>()
+        .expect("expected UntrustedBundleOwner");
+    assert_eq!(shared_typed.bundle_path, shared_path);
+    assert_eq!(shared_typed.entry_path, shared_path);
+    assert!(check_entry_owner(shared_path, shared_path, 0, 502).is_ok());
+    assert!(check_entry_owner(shared_path, shared_path, 502, 502).is_ok());
+
+    // Negative controls: real filesystem world-writable and signature failures stay distinct.
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o777))?;
+    let writable_err = inspect_entry(&fixture.app, Path::new(HELPER), false)
+        .expect_err("world-writable helper must be rejected");
+    assert!(writable_err
+        .downcast_ref::<UntrustedBundleOwner>()
+        .is_none());
+    assert!(writable_err.to_string().contains("writable by other users"));
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755))?;
+
+    let guard = fixture.guard()?;
+    *fixture.signatures.refusal.borrow_mut() = Some(fixture.app.clone());
+    let sig_err = guard
+        .verify(&fixture.binding)
+        .expect_err("unsigned/refused bundle must be rejected");
+    assert!(sig_err.downcast_ref::<UntrustedBundleOwner>().is_none());
+    assert!(sig_err.to_string().contains("injected signature refusal"));
+    Ok(())
+}

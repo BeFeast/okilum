@@ -1,0 +1,36 @@
+# #3758: long Recent titles in the vault menu end in an ellipsis before the
+# folder label; the label and root rows stay inside the menu.
+appearance: light
+preferences:
+  note_open_mode: read
+  vault_open: current
+rig:
+  persistent_pointer: true
+region: [270, 50, 900, 500]
+note: |
+  # Orchard Entrance
+
+  Apples ripen beside the quiet meadow.
+ready_text: Apples ripen beside the quiet meadow
+generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"version": 1, "name": "OrchardVault"}'
+  - path: reference/harvest.md
+    kind: text
+    text: '# Quarterly harvest planning overview with orchard maintenance schedule and irrigation notes'
+  - path: meadow.md
+    kind: text
+    text: '# Meadow restoration diary covering wildflower seeding and pollinator surveys in spring'
+sidebar_state:
+  recent:
+    - [reference/harvest.md, 1795000300]
+    - [meadow.md, 1795000200]
+steps:
+  - id: long-recent-rows
+    click: [90, 22]
+    wait: 1
+    region: [44, 43, 399, 200]
+    text_order: [Recent in OrchardVault, Quarterly, reference, Meadow, View full history]
+    layout:
+      - {a: Quarterly, b: reference, axis: x, min: 150}

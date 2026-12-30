@@ -1,3 +1,4 @@
+open: null
 # An all-empty Now feed snapshot shows one centred empty-state line with the
 # snapshot time and keeps + Intention reachable, without the five zero-count
 # headings (#3495). Adding an item restores the five-group layout.
@@ -42,12 +43,12 @@ generate:
 appearance: light
 preferences:
   note_open_mode: read
-region: [300, 90, 800, 540]
-ready_text: Empty feed fixture
+region: [280, 40, 1060, 705]
+ready_text: Nothing needs you now
 steps:
   - id: empty-state-and-intention
     wait: 2.5
-    region: [0, 45, 279, 700]
+    region: [280, 40, 1060, 705]
     text_order: ["Nothing needs you now", "Intention"]
     text_absent: Urgent
   - id: item-restores-headings
@@ -56,6 +57,6 @@ steps:
       before: '{"id": "urgent", "items": []}'
       after: '{"id": "urgent", "items": [{"id": "u1", "group": "urgent", "kind": "task", "title": "Ship patch", "area": "lab", "project": "alpha", "source_path": "notes/ship-patch.md", "due": null, "next_check": null, "overdue": true, "waiting_on": null, "decider": "owner", "response": "act"}]}'
     wait: 2.5
-    region: [0, 45, 279, 700]
+    region: [280, 40, 1060, 705]
     text_order: ["Urgent", "Ship patch", "Waiting on others"]
     text_absent: Nothing needs you now

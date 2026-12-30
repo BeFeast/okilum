@@ -38,15 +38,28 @@ the sidebar cursor at the open document, without a mouse.
 The Tree cursor (focus outline) and the open document are independent. Up/Down
 move the cursor without opening a document. Right expands a folder or enters its
 first child; Left collapses it or selects its parent. Arrow navigation replaces
-a multiple selection. These keys leave focus in the Tree.
+a multiple selection. Typing a letter or digit in the focused Tree (or Now feed)
+jumps to the next visible matching folder (or note/file if no folder matches),
+wrapping around without opening notes or expanding folders; fast typing builds a
+prefix and repeating the same letter cycles through matches (#4540). While the
+Tree or Now feed has focus, `j` and `k` act as ordinary letters for type-ahead;
+elsewhere in the Reader they keep `ListNext` / `ListPrev`, and `Ctrl+Up` /
+`Ctrl+Down` keep working in the Tree. These keys leave focus in the Tree.
+
+In Read mode, with focus on the page, Space scrolls one page down and
+Shift+Space scrolls one page up (matching Page Down / Page Up) without taking
+Space away from focused buttons, checkboxes, links, media players, Quick Look,
+the Tree or text fields (#4541).
 
 Space opens a read-only preview of an attachment. While that preview is open,
 Up/Down follow the cursor without adding document history or changing the open
 document. Space or Escape closes the preview and restores the document. macOS
 prefers native Quick Look; if the system cannot provide a controller, the bounded
 Reader preview takes over for that session. Its existing format/size limits and
-explicit unsupported/decode messages still apply. Space on a note opens it;
-Space on a folder expands/collapses it using ordinary folder activation.
+explicit unsupported/decode messages still apply. Space on a note opens it; when the selected row is the currently open note in
+Read mode, Space scrolls one page down and Shift+Space scrolls one page up
+while keeping focus in the Tree (#4553). Space on a folder expands/collapses it
+using ordinary folder activation.
 
 Enter opens an attachment in the Reader, including formats that only have a
 file card. Enter on a note/folder retains inline rename, as does F2; input fields
@@ -82,16 +95,26 @@ and can be rebound here.
 ## Open in terminal
 
 **Open in terminal (#2837, #3134):** Option+Command+T on macOS, Alt+Super+T on
-Linux (next to Reveal, Option+Command+R) and Ctrl+Shift+A on Windows opens the
+Linux (next to Reveal, Option+Command+R) and Alt+C on Windows opens the
 system terminal in the folder of the open file, or of the sidebar item under the
 tree cursor; a folder opens itself. Windows does not get Win+Alt+T: the Xbox
 Game Bar shows or hides its recording timer on it and the key never reaches
-Okilum, and Ctrl+Shift+U is Reveal. The same item is in the sidebar row menu, the
+Okilum, Ctrl+Shift+U is Reveal and Ctrl+Shift+A is Open in default code editor
+(#4333). The same item is in the sidebar row menu, the
 file header's Open with menu, note Document actions and the palette
 (type «terminal»); menus show the live key. The action is
 `project_terminal::OpenInTerminal` in the Reader context and can be rebound
 here. It is unrelated to Open terminal (Ctrl+J / Cmd+J), which opens the active
 project's terminal (docs/project-terminal.md).
+
+## Agent: Queue edit
+
+**Queue edit (#3970, #4333):** Shift+Command+A on macOS and Alt+Q on Linux and
+Windows adds the selected text to the note's agent edit queue (docs/agents.md),
+in Read mode and in the editor. Ctrl+Shift+A is Open in default code editor
+there. The action is `reader_agent_edit_queue::QueueAgentEdit` and can be
+rebound here; the palette («Agent: Queue edit…») shows the live key. Escape
+closes the prompt, queues nothing and returns the focus to the note (#4339).
 
 ## New scratch draft
 
@@ -216,7 +239,8 @@ on macOS use Control+1…4 to avoid the Option text-input layer. A view the file
 does not offer is a no-op. Ctrl+Shift+[ / ] folds/unfolds the active view without
 switching views. Linux accepts both unshifted bracket+Shift and the reported
 shifted character; macOS accepts Control+{ / } as reported by its event layer.
-Ctrl+Shift+C copies a node in the code context; notes retain Copy as Markdown
+Ctrl+Shift+C copies a node in the read-only code context, not while the file is
+edited (#4338); notes retain Copy as Markdown
 on their existing platform shortcut. Alt/Option+PageUp and PageDown selects the
 previous/next text part. All commands are listed and rebindable; hints use the
 live keymap. macOS Mission Control priority requires installed-beta verification.
@@ -237,13 +261,16 @@ Reset table sort, Open in DuckDB, Load more rows and Go to table error. Copy
 selected table cells keeps Ctrl+C (Cmd+C on Mac) inside the grid. YAML, TOML and
 XML use the same Alt+1…4 / Control+1…4 view keys and Tree keys (#2813). No new
 default uses Ctrl+Alt+letter, which AltGr layouts produce for printable keys.
-On Windows no default contains Ctrl+Alt (AltGr there, which types characters
-with or without Shift) or is Alt+Shift+key (the input-language switch). Those
-defaults use Ctrl+Shift there:
+On Windows no default is Ctrl+Alt with a key that can type a character
+(letters, digits, punctuation, Space): Ctrl+Alt is AltGr there, with or without
+Shift. The arrow keys type nothing with AltGr, so Ctrl+Alt+Left/Right (Focus
+left/right pane) stay. No Windows default is Alt+Shift+key either (the
+input-language switch). The defaults that would break these rules use
+Ctrl+Shift there:
 
 | Action | macOS | Linux | Windows |
 |---|---|---|---|
-| Copy as Rich Text | ⌥⌘C | Ctrl+Alt+C | Ctrl+Shift+H |
+| Copy as Rich Text | ⇧⌘H | Ctrl+Alt+C | Ctrl+Shift+H |
 | Note width | ⌥⌘W | Ctrl+Alt+W | Ctrl+Shift+W |
 | Projects | ⌥⌘P | Ctrl+Alt+P | Ctrl+Shift+P |
 | Open code block externally | ⌥⌘E | Ctrl+Alt+E | Ctrl+Shift+D |
@@ -255,6 +282,9 @@ defaults use Ctrl+Shift there:
 The Windows column also avoids Ctrl+Shift+B and Ctrl+Shift+F, which
 Microsoft Pinyin takes for its emoji panel and its Simplified/Traditional
 switch.
+
+⌥⌘C on macOS is Copy vault path, as Finder's Copy as Pathname; Copy as Rich
+Text used it too and moved to ⇧⌘H (#4338).
 
 The Mac Copy node binding intentionally follows parent manager default 17
 (Ctrl+Shift+C), overriding #2810 Original item 14's Shift+Cmd+C wording. The
@@ -276,7 +306,7 @@ Oleg, 2026-11-17: the Notes sidebar toggles with ⇧⌘\\ (Ctrl+Shift+\\ on
 Linux and Windows; Ctrl+| where the layout reports the bar itself). ⌘\\ /
 Ctrl+\\ is reserved for split view. Now / Tree,
 which used ⇧⌘\\ before, keeps its View menu item and toolbar button and has no
-default shortcut; Settings → Keyboard Shortcuts can assign one.
+default shortcut; Settings → Shortcuts can assign one.
 
 ## File code operations
 

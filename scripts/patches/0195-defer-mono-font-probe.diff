@@ -1,0 +1,57 @@
+diff --git a/crates/component/src/theme/mod.rs b/crates/component/src/theme/mod.rs
+index c8066bcf..b3b77cd0 100644
+--- a/crates/component/src/theme/mod.rs
++++ b/crates/component/src/theme/mod.rs
+@@ -350,16 +350,25 @@ impl Theme {
+             // Probed once the current update is done, so an app that names its
+             // own UI font right after `init` is never probed: GPUI logs a
+             // warning resolving `.SystemUIFont` where its platform font is not
+-            // installed (#4125).
++            // installed (#4125). The monospace probe waits too: an app that
++            // names its own code font right after `init` skips its lookups
++            // (the default family, a missing one and GPUI's fallback stack),
++            // which cost milliseconds on the start-up path. A missing family
++            // falls back instead of panicking, so a frame drawn before the
++            // probe only shows the fallback font.
+             cx.defer(|cx| {
+-                let before = Theme::global(cx).font_family.clone();
++                let before = {
++                    let theme = Theme::global(cx);
++                    (theme.font_family.clone(), theme.mono_font_family.clone())
++                };
+                 system_font::resolve_default_font(cx);
+-                if Theme::global(cx).font_family != before {
++                mono_font::resolve_default_mono_font(cx);
++                let theme = Theme::global(cx);
++                if (&theme.font_family, &theme.mono_font_family) != (&before.0, &before.1) {
+                     Self::sync_base(cx);
+                     cx.refresh_windows();
+                 }
+             });
+-            mono_font::resolve_default_mono_font(cx);
+         }
+         Self::sync_base(cx);
+         cx.refresh_windows();
+diff --git a/crates/component/src/theme/mono_font.rs b/crates/component/src/theme/mono_font.rs
+index 2c58ef68..6fbcea22 100644
+--- a/crates/component/src/theme/mono_font.rs
++++ b/crates/component/src/theme/mono_font.rs
+@@ -1,11 +1,14 @@
+ //! Keeps the theme's default monospace family on a font the machine has.
+ //!
+-//! GPUI panics on the first line it lays out in a family it cannot find, and
++//! GPUI draws a family it cannot find in the first family of its own fallback
++//! stack that loads (a proportional face such as Helvetica), and
+ //! `Font::fallbacks` does not help there: it is a cascade list for missing
+ //! glyphs, consulted only after the family itself has loaded. The theme's
+-//! platform default is a bare name, so a machine without that font would crash
+-//! on its first code block. This probe swaps the default for an installed
+-//! alternative before any text is laid out.
++//! platform default is a bare name, so a machine without that font would show
++//! code in a proportional face. This probe swaps the default for an installed
++//! monospace alternative. `Theme` runs it deferred, once the current update is
++//! done, so an application that names its own code font right after `init`
++//! never pays for the lookups.
+ //!
+ //! Only the platform default is probed. A family the application or a theme
+ //! file chose explicitly is used as-is: it is usually embedded through

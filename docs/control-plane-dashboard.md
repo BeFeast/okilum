@@ -133,7 +133,8 @@ Answers always leave through T3.
   they correct.
 - **Projects** (replaces Notes on Grove): one row per project with urgent, to
   answer and new results. Sorted by oldest blocking item. Projects with all
-  counts at zero collapse into one row («N проектов без новостей»).
+  counts at zero are listed by title under «Простой · N» (#3582), so idle
+  projects stay visible.
 - **Hidden by default**: resolved and superseded items, read results older than
   48 h, topics idle for 14 days.
 - **Filters**: kind, blocking only, area, project, text. «Пройти вопросы» walks
@@ -152,12 +153,32 @@ other fields already present in that file. For a descriptor without a
 "start": { "dashboard": true }
 ```
 
-Normal vault launches and session restores open the root Пульт with Agents
-enabled. Direct opens of a note or deep link keep their destination. The root
-can show vault data before T3 connects. When the T3 entry for that root arrives
-it supplies the live snapshot and Manager pane. Set `start.dashboard` to
-`false` or remove the key to restore normal startup. Okilum only reads this
-setting.
+With Agents enabled, the root Пульт is the default on the first open of a vault.
+A session restore reopens the last view that was active when the session was
+saved — Files, the vault Dashboard, or a project (#3648, #4061). A lone vault
+window reopens the note saved with its layout. Multiple windows on the same
+vault each keep their own recorded note. Direct opens of a note or deep link
+keep their destination. The root can show vault data before T3 connects. When
+the T3 entry for that root arrives it supplies the live snapshot and Manager
+pane. Set `start.dashboard` to `false` or remove the key to disable the root
+dashboard default. Okilum only reads this setting.
+
+### Back to the Пульт (#3582)
+
+When the vault has `start.dashboard`, the Пульт is one action away from any
+note or project: the «Пульт» button in the title bar, OpenVaultDashboard
+(⇧⌘D on macOS, Ctrl+Shift+D on Linux, Alt+D on Windows), «Пульт <vault>» at
+the top of Projects, «Пульт» in Quick Open, and the `okilum://dashboard` link
+(the most recent window whose vault has a Пульт).
+
+The Projects card names a project by the rollup's `title` (`Sonereli
+(Karaoke)` for `karaoke`). Every row opens something: the project's T3 entry
+(the one bound to the rollup `folder`, then one whose manager runs, then the
+local one), else its latest topic, else the folder's `@index.md` or the
+folder in Files. A project that T3 has on more than one computer names the
+computer (`OK Player (macOS · local-manager)` and `OK Player (<linked
+label>)`), so a Mac and a server project are never shown as one. A linked
+computer is named by its T3 label; Okilum does not know its OS.
 
 ### S5-min delivery
 
@@ -168,7 +189,7 @@ for its counts and order. v1 provides `blocking` and `open`; it does not publish
 separate question and new-result counts or an oldest-blocking timestamp. The
 card shows the available counts and orders blocking projects by the earliest
 last-activity timestamp of a blocking topic. Zero-count projects in the
-rollup share one row.
+rollup are listed by title under «Простой».
 
 The rollup loads independently on a background worker and refreshes if the
 overseer replaces or edits it. The first three cards load the fold on a
@@ -225,16 +246,55 @@ revision would bring its open revision back to «Ждёт тебя»: `via` may 
 string or missing (unknown channels are kept as written), `operation_id` may
 be `null` or missing (the overseer writes `null` for answers that did not
 come from Okilum), and other answer fields are ignored. A dangling
-`supersedes` is reported too. The fold is rebuilt on every load; there is no index on disk to delete. Check it with:
+`supersedes` is reported too.
+
+Options are read leniently too (#4146: the overseer wrote options without
+`key` on 2026-12, and each such line hid its item, among them an open
+blocking question). An option without a `key` gets its position key (`a`,
+`b`, …; answers name an option by position, the key is only shown), and the
+line reads as usual. When the options cannot be keyed safely (a position key
+equals a written one, an option has no label or is not an object, the
+options are not a list), the item is still shown, read-only, with the reason
+(`options_problem` in the `okilum cored control-plane` output); its answer goes through T3.
+A bad line keeps the item `id` when it can be read (`item_id`). The Пульт
+names unreadable lines in one line at the top of «Нужно от меня» / «Waiting
+for you» (how many, and the first file and line). The fold is rebuilt on every load; there is no index on disk to delete. Check it with:
 
 ```sh
-okilum-cored control-plane --vault <vault> [--project <slug>] --format json
+okilum cored control-plane --vault <vault> [--project <slug>] --format json
 ```
 
 ### Topic column (#3578)
 
 The Пульт's vault worker loads the fold with the other dashboard blocks and
 reloads it when any `ops/items/` log changes.
+
+A card of the vault-root Пульт says that there is nothing only after its
+sources (item logs, T3 sessions, and Launch's queue for «В работе») were read
+without rows (#4233). Until then it shows «Загрузка…»; an unreadable source is
+named («Не удалось прочитать …»). The cards of a project's own Пульт follow the
+same rule in English, with `ops/oleg-questions.md` as one more source of
+«Waiting for you».
+
+T3 sessions have one rule for both (`t3_picker/reading.rs`, #4266–#4268):
+
+| State | When | Card |
+|---|---|---|
+| Loading | The current connection has not read a source yet: T3 itself, or a linked computer that is new or answers again | Known rows and «Загрузка…» |
+| Failed | T3, the discovery of linked computers, one computer or the threads of one project failed | Known rows and the failure; the vault names each project or computer |
+| Complete | Every source was read, or there is none: no T3 connection is chosen, T3 has no environment links | Rows, or that there is nothing |
+
+The vault counts every project and computer; a project counts its own computer
+and itself. A reconnect to the same server is a new read that keeps the known
+rows; another server drops them.
+
+A refresh keeps the rows already read from the vault until the new read
+arrives, and a read that fails as a whole keeps them next to the error. While
+the Пульт is open, a failed read (item logs, questions, Launch's queue, the
+rollup) is tried again after 4, 8, 16 … 60 seconds, and Retry for T3 reads the
+vault again too (#4269). A closed Пульт reads nothing and has
+no timer; shown again, it reads at once what is still unread (#4316).
+
 Choices made here (the simplest that fits the PRD):
 
 - **Which projects a Пульт shows.** The folder's own name plus every
@@ -248,8 +308,13 @@ Choices made here (the simplest that fits the PRD):
   and waiting threads stay below it unchanged, so a new question shows before
   its log line arrives.
 - **Done today.** One row per topic with results written today (local
-  date), superseded and withdrawn results left out; settled threads stay
-  below.
+  date), superseded and withdrawn results left out (a `resolved` result is
+  listed: the overseer writes outcomes resolved, #4147); settled threads stay
+  below. The Grove card uses the same rule. A question or decision written
+  `resolved` today without an answer is inconsistent (both kinds wait for
+  Oleg's answer): its topic row is marked «без ответа» / «closed unanswered»
+  with that item's title. Its status is kept as written; it is not moved to
+  «Нужно от меня».
 - **Topics** replaces Notes when the folder's projects have items; every
   topic, last activity first. Notes stays for projects without logs.
 - **Topic column.** A row opens the topic in the dashboard's centered
@@ -265,7 +330,8 @@ Choices made here (the simplest that fits the PRD):
   or `not opened`. `okilum://` links and the overseer's
   `https://oklb.uk/okl/v/…` note redirects open in Okilum (as `okilum://v/…`),
   `t3-thread://v2/<env>/<thread>` opens the thread in the reading column when
-  it is one of this project's threads, everything else opens in the browser.
+  it belongs to this project or another loaded T3 project (switching to that
+  project when needed), everything else opens in the browser.
 - **Topic link.** `okilum://control-plane?v=1&topic=<percent-encoded
   topic.id>` (the overseer's «тема в Пульте») opens the topic in the most
   recently used vault window. The Пульт is the active one if its fold has the
@@ -273,6 +339,38 @@ Choices made here (the simplest that fits the PRD):
   project key (`apertune/issue-2` → `…/apertune`), otherwise the vault-root
   project. A link that arrives before the T3 project list waits for it. Another
   `v`, no topic or two topics are refused with a message.
+
+### Earlier on a project Пульт (#3582)
+
+Oleg, 18.12 evening: about two thirds of the Okilum Пульт were old
+messages, so current items sat below them. On the live data, «Waiting for
+you» carried seven `ops/oleg-questions.md` lines that the manager had already
+marked `**ANSWERED …**` or `**CLOSED …**` in place (long paragraphs), «Topics»
+listed all 53 topics (50 of them settled), and the 89-item manager topic
+opened on its 13.12 history. The simplest rule that fits decision 4 (only
+what blocks reaches the first screen):
+
+- **Current**: an open item that no correction replaced, of any age, and
+  anything written today (local date). Everything else is **Earlier**.
+- «Waiting for you»: a `## Open` line with a bold `ANSWERED`, `CLOSED`,
+  `RESOLVED` or `WITHDRAWN` marker (or the Russian equivalents) is not a
+  question any more; such lines sit behind one «Earlier · N answered
+  questions ▸» line, muted, without Reply. Plain words («the 14 closed
+  issues») do not count. The file itself is not changed.
+- «Topics»: topics with a current item or activity today, last activity
+  first; the rest behind «Earlier · N topics ▸».
+- Topic column: open blocking items, then the other open items, then today's
+  settled items, each newest first, a correction staying under the item it
+  corrects; older history behind «Earlier · N items ▸», oldest first as
+  before. The overseer chains a topic's day through `supersedes` (18.12: one
+  chain of 26 items under a struck-through head of 00:53), so in the current
+  part the corrections run newest first and the live item sits right under
+  the head. Only corrections in the same topic make an entry current; a live
+  correction filed elsewhere is current in its own topic. A topic with
+  nothing current (opened from a link) shows its whole history in order.
+- Each Earlier line expands in place and stays expanded for the session.
+  Nothing is resolved, dropped or written; the overseer's files and format
+  are unchanged. The Grove first screen keeps its 48-hour rule (#4022).
 
 ### Inline answers (S3-min, #3579)
 
@@ -305,8 +403,11 @@ On the matching paired T3 connection, the dashboard flushes queued replies
 when the live directory connects. Answers are delivered one at a time, and the
 vault's item logs are reloaded right before each dispatch. Only answers whose
 retained revision is still the open, unsuperseded revision with the same reply
-target are sent. While any item log is unreadable or has an unreadable line,
-nothing is sent: that line may be the item's newer revision. The topic shows
+target are sent. While a line that may be the item's newer revision is
+unreadable, its answer is not sent: a bad line of the same item `id`, or a
+line, file or folder whose item cannot be told in the `ops/items` folder of
+the item's winning revision (#4146). A bad line of another item, or in
+another project's folder, does not hold the answer. The topic shows
 why the answer is held, and the next flush or «Retry answer» checks again. A
 queued pending-request response is also checked against T3's live request
 right before dispatch. An item that was answered elsewhere (another
@@ -384,7 +485,7 @@ under the same command ID; that revision must be answered in T3.
 ## Phase 2 slices (Linux on idunn and Mac M4 are both P0)
 
 1. **Contract reader (#3577).** `okilum-core` folds the logs and the rollup, reports
-   bad lines per line, and `okilum-cored` prints the fold for checks.
+   bad lines per line, and `okilum cored control-plane` prints the fold for checks.
 2. **Topic column (#3578).** Card rows group by topic and open the topic history in
    the Пульт's reading column, with corrections and «Где посмотреть».
 3. **Inline answer (#3579).** Options and text in the topic column through the

@@ -11,6 +11,47 @@ pub const ACTIONS: [(Choice, &str); 3] = [
     (Choice::KeepBoth, "Keep both"),
 ];
 
+/// Conflict copies beside one open note, as its banner shows them.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NoteConflicts {
+    pub root: PathBuf,
+    pub rel: String,
+    pub copies: Vec<PathBuf>,
+    /// False when the folder could not be listed completely.
+    pub complete: bool,
+}
+impl NoteConflicts {
+    /// Lists the note's folder. Run off the UI thread.
+    pub fn inspect(root: PathBuf, rel: String) -> Self {
+        let (copies, complete) = match conflicts::inspect_note(&root, Path::new(&rel)) {
+            Ok(inventory) => (inventory.copies, inventory.complete),
+            Err(_) => (vec![], false),
+        };
+        Self {
+            root,
+            rel,
+            copies,
+            complete,
+        }
+    }
+
+    /// Whether the banner has something to show.
+    pub fn needs_review(&self) -> bool {
+        !self.copies.is_empty() || !self.complete
+    }
+
+    /// Stores `next` and returns whether the view must be drawn again. A clean
+    /// note has no banner, so its first inventory changes nothing on screen.
+    pub fn update(state: &mut Option<Self>, next: Self) -> bool {
+        if state.as_ref() == Some(&next) {
+            return false;
+        }
+        let drawn = next.needs_review() || state.as_ref().is_some_and(Self::needs_review);
+        *state = Some(next);
+        drawn
+    }
+}
+
 pub struct Pane {
     pub byte_encoding: &'static str,
     pub path: PathBuf,
@@ -221,6 +262,28 @@ fn comparison(preview: &Preview) -> Comparison {
 mod tests {
     use super::*;
     const COPY: &str = "note.sync-conflict-20261007-123456-ABCDEFG.md";
+
+    #[test]
+    fn note_conflicts_ask_for_a_redraw_only_when_the_banner_changes() {
+        let vault = tempfile::tempdir().unwrap();
+        std::fs::write(vault.path().join("note.md"), "this").unwrap();
+        let inspect = |rel: &str| NoteConflicts::inspect(vault.path().into(), rel.into());
+        let mut state = None;
+        assert!(!NoteConflicts::update(&mut state, inspect("note.md")));
+        assert!(state.is_some(), "the clean inventory is still recorded");
+        std::fs::write(vault.path().join(COPY), "that").unwrap();
+        assert!(NoteConflicts::update(&mut state, inspect("note.md")));
+        assert_eq!(state.as_ref().unwrap().copies, [PathBuf::from(COPY)]);
+        assert!(!NoteConflicts::update(&mut state, inspect("note.md")));
+        std::fs::remove_file(vault.path().join(COPY)).unwrap();
+        assert!(NoteConflicts::update(&mut state, inspect("note.md")));
+        assert!(NoteConflicts::update(
+            &mut state,
+            inspect("missing/note.md")
+        ));
+        assert!(!state.unwrap().complete, "a failed listing is shown");
+    }
+
     #[test]
     fn panel_composes_diff_explicit_choice_worker_and_success_without_losing_bom_or_crlf() {
         let vault = tempfile::tempdir().unwrap();

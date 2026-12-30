@@ -1,0 +1,20 @@
+--- a/crates/component/src/text/compat.rs
++++ b/crates/component/src/text/compat.rs
+@@ -248,6 +248,17 @@
+         self.inner = self.inner.on_link_click(f);
+         self
+     }
++    /// Notifies when pointer hover enters or leaves a link.
++    pub fn on_link_hover<F>(mut self, f: F) -> Self
++    where
++        F: Fn(&SharedString, bool, gpui::Point<Pixels>, &mut Window, &mut App)
++            + Send
++            + Sync
++            + 'static,
++    {
++        self.inner = self.inner.on_link_hover(f);
++        self
++    }
+     /// Replaces each link before it is drawn; `None` draws it as plain text.
+     /// See [`gpui_base::text::TextView::link`].
+     pub fn link<F>(mut self, f: F) -> Self

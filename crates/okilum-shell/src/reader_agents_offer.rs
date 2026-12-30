@@ -1,5 +1,6 @@
-//! Contextual, folder-scoped Agents opt-in. Relevance never contacts T3.
+//! Contextual, folder-scoped offers in the sidebar footer.
 use super::*;
+use reader_features::Feature;
 
 #[derive(Default)]
 pub(super) struct Offer {
@@ -9,6 +10,20 @@ pub(super) struct Offer {
     checking: bool,
     generation: u64,
     rules: Option<RulesUi>,
+}
+
+#[derive(Default)]
+pub(super) struct LogsOffer {
+    root: Option<PathBuf>,
+    relevant: bool,
+    _check: Option<Task<()>>,
+}
+
+/// Pending `okilum://logs` link awaiting inline user confirmation while Logs is
+/// off (#3599).
+pub(super) struct LogsLinkOffer {
+    pub(super) root: PathBuf,
+    pub(super) link: okilum_core::remote_log::link::RemoteLink,
 }
 
 struct RulesUi {
@@ -88,13 +103,13 @@ impl Reader {
         .detach();
     }
 
-    pub(super) fn agents_offer_slot(&self, cx: &App) -> bool {
+    fn agents_offer_slot(&self, cx: &App) -> bool {
         self.has_rules_offer(cx)
             || (!self.single_file
                 && !reader_features::enabled(reader_features::Feature::Agents, cx))
     }
 
-    pub(super) fn show_agents_offer(&self, cx: &App) -> bool {
+    fn show_agents_offer(&self, cx: &App) -> bool {
         self.has_rules_offer(cx)
             || (self.agents_offer_slot(cx)
                 && !self.sidebar.agents_offer_answered
@@ -102,57 +117,110 @@ impl Reader {
                 && self.agents_offer.relevant)
     }
 
-    pub(super) fn render_agents_offer(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.has_rules_offer(cx) {
-            return self.render_rules_offer(cx);
+    pub(super) fn refresh_logs_offer(&mut self, cx: &mut Context<Self>) {
+        let enabled = reader_features::enabled(Feature::Logs, cx);
+        if enabled || self.logs_offer.root.as_ref() != Some(&self.vault_root) {
+            self.logs_offer = LogsOffer::default();
         }
-        h_flex()
-            .id("agents-offer")
-            .debug_selector(|| "agents-offer".into())
-            .w_full()
-            .h(px(32.))
-            .px_2()
-            .gap_1()
-            .items_center()
-            .bg(cx.theme().sidebar)
-            .child(
-                div()
-                    .id("agents-offer-label")
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(11.))
-                    .truncate()
-                    .child("Enable Projects?")
-                    .tooltip(|window, cx| {
-                        gpui_component::tooltip::Tooltip::new(
-                            "Show Projects in the title bar. Connect to T3 when you first use it.",
-                        )
-                        .build(window, cx)
-                    }),
-            )
-            .child(
-                Button::new("agents-offer-enable")
-                    .debug_selector(|| "agents-offer-enable".into())
-                    .ghost()
-                    .small()
-                    .label("Enable")
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.enable_agents_offer(window, cx)),
-                    ),
-            )
-            .child(
-                Button::new("agents-offer-dismiss")
-                    .debug_selector(|| "agents-offer-dismiss".into())
-                    .ghost()
-                    .small()
-                    .label("Not now")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.sidebar.agents_offer_answered = true;
-                        this.save_sidebar(cx);
+        if enabled
+            || self.single_file
+            || self.sidebar.logs_offer_answered
+            || self.logs_offer.root.as_ref() == Some(&self.vault_root)
+        {
+            return;
+        }
+        let Ok(state) = reader_ui_state::state_directory(cx) else {
+            return;
+        };
+        let root = self.vault_root.clone();
+        let folder = root.clone();
+        let check = cx.background_executor().spawn(async move {
+            okilum_shell_logs::reader_log::has_saved_remote_sources(&state, &folder)
+        });
+        self.logs_offer = LogsOffer {
+            root: Some(root.clone()),
+            relevant: false,
+            _check: Some(cx.spawn(async move |this, cx| {
+                let relevant = check.await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.vault_root == root && this.logs_offer.root.as_ref() == Some(&root) {
+                        this.logs_offer.relevant = relevant;
                         cx.notify();
-                    })),
-            )
-            .into_any_element()
+                    }
+                });
+            })),
+        };
+    }
+
+    pub(super) fn contextual_offer_slot(&self, cx: &App) -> bool {
+        self.agents_offer_slot(cx)
+            || (!self.single_file
+                && (!reader_features::enabled(Feature::Logs, cx)
+                    || self.sidebar.logs_offer_answered))
+    }
+
+    fn show_logs_offer(&self, cx: &App) -> bool {
+        !self.single_file
+            && !reader_features::enabled(Feature::Logs, cx)
+            && !self.sidebar.logs_offer_answered
+            && self.logs_offer.root.as_ref() == Some(&self.vault_root)
+            && self.logs_offer.relevant
+    }
+
+    pub(super) fn render_contextual_offer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.has_rules_offer(cx) {
+            return Some(self.render_rules_offer(cx));
+        }
+        let (feature, id, label_id, enable_id, dismiss_id, question, action, hint) =
+            if self.show_agents_offer(cx) {
+                (
+                    Feature::Agents,
+                    "agents-offer",
+                    "agents-offer-label",
+                    "agents-offer-enable",
+                    "agents-offer-dismiss",
+                    "Enable Projects?",
+                    "Enable",
+                    "Show Projects in the title bar. Connect to T3 when you first use it.",
+                )
+            } else if self.show_logs_offer(cx) {
+                (
+                    Feature::Logs,
+                    "logs-offer",
+                    "logs-offer-label",
+                    "logs-offer-enable",
+                    "logs-offer-dismiss",
+                    "Turn on Logs?",
+                    "Turn on",
+                    "Show Logs in the menu to access this vault's saved log sources.",
+                )
+            } else {
+                return None;
+            };
+        let enable_reader = cx.entity().downgrade();
+        let dismiss_reader = cx.entity().downgrade();
+        Some(okilum_shell_kit::reader_offers_ui::render_contextual_offer(
+            okilum_shell_kit::reader_offers_ui::ContextualOfferProps {
+                id,
+                label_id,
+                enable_id,
+                dismiss_id,
+                question,
+                action,
+                hint,
+                on_enable: Rc::new(move |window, cx| {
+                    let _ = enable_reader.update(cx, |this, cx| {
+                        this.enable_contextual_offer(feature, window, cx);
+                    });
+                }),
+                on_dismiss: Rc::new(move |cx| {
+                    let _ = dismiss_reader.update(cx, |this, cx| {
+                        this.answer_contextual_offer(feature, cx);
+                    });
+                }),
+            },
+            cx,
+        ))
     }
 
     /// Whether a save of this absolute path belongs to the open project's
@@ -276,37 +344,15 @@ impl Reader {
             Err(project::RulesUnready::Offline) => Some(("Connect", "rules-refresh-connect")),
             Err(project::RulesUnready::NoManager) => None,
         };
-        h_flex()
-            .id("rules-refresh-offer")
-            .debug_selector(|| "rules-refresh-offer".into())
-            .w_full()
-            .px_2()
-            .gap_1()
-            .items_center()
-            .child(
-                div()
-                    .id("rules-refresh-label")
-                    .debug_selector(|| "rules-refresh-label".into())
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(12.))
-                    .whitespace_normal()
-                    .child(label),
-            )
-            .when_some(action, |view, (label, id)| {
-                view.child(
-                    Button::new(id)
-                        .debug_selector(move || id.into())
-                        .ghost()
-                        .small()
-                        .label(label)
-                        .disabled(ui.busy || (acknowledged && !pending))
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.send_rules_offer(window, cx)),
-                        ),
-                )
-            })
-            .into_any_element()
+        let reader = cx.entity().downgrade();
+        okilum_shell_kit::reader_offers_ui::render_rules_offer(
+            label,
+            action,
+            ui.busy || (acknowledged && !pending),
+            Rc::new(move |window, cx| {
+                let _ = reader.update(cx, |this, cx| this.send_rules_offer(window, cx));
+            }),
+        )
     }
 
     fn send_rules_offer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -398,22 +444,91 @@ impl Reader {
         cx.notify();
     }
 
-    fn enable_agents_offer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.show_agents_offer(cx) {
+    fn enable_contextual_offer(
+        &mut self,
+        feature: Feature,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match feature {
+            Feature::Agents if self.show_agents_offer(cx) => {}
+            Feature::Logs if self.show_logs_offer(cx) => {}
+            _ => return,
+        }
+        reader_features::set_enabled(feature, true, cx);
+        if !reader_features::enabled(feature, cx) {
+            reader_toast::error(reader_features::enable_failed(feature), window, cx);
             return;
         }
-        reader_features::set_enabled(reader_features::Feature::Agents, true, cx);
-        if !reader_features::enabled(reader_features::Feature::Agents, cx) {
-            reader_toast::error(
-                "Could not enable Agents. Check Settings → Features.",
-                window,
-                cx,
-            );
-            return;
+        self.answer_contextual_offer(feature, cx);
+    }
+
+    fn answer_contextual_offer(&mut self, feature: Feature, cx: &mut Context<Self>) {
+        match feature {
+            Feature::Agents => self.sidebar.agents_offer_answered = true,
+            Feature::Logs => self.sidebar.logs_offer_answered = true,
+            _ => return,
         }
-        self.sidebar.agents_offer_answered = true;
         self.save_sidebar(cx);
         cx.notify();
+    }
+
+    pub(super) fn offer_logs_link(
+        &mut self,
+        root: PathBuf,
+        link: okilum_core::remote_log::link::RemoteLink,
+        cx: &mut Context<Self>,
+    ) {
+        self.logs_link_offer = Some(LogsLinkOffer { root, link });
+        cx.notify();
+    }
+
+    pub(super) fn show_logs_link_offer(&self, cx: &App) -> bool {
+        !reader_features::enabled(Feature::Logs, cx) && self.logs_link_offer.is_some()
+    }
+
+    pub(super) fn render_logs_link_offer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.show_logs_link_offer(cx) {
+            return None;
+        }
+        let enable_reader = cx.entity().downgrade();
+        let dismiss_reader = cx.entity().downgrade();
+        Some(okilum_shell_kit::reader_offers_ui::render_logs_link_offer(
+            Rc::new(move |window, cx| {
+                let _ = enable_reader.update(cx, |this, cx| {
+                    this.accept_logs_link_offer(window, cx);
+                });
+            }),
+            Rc::new(move |cx| {
+                let _ = dismiss_reader.update(cx, |this, cx| {
+                    this.dismiss_logs_link_offer(cx);
+                });
+            }),
+            cx,
+        ))
+    }
+
+    fn accept_logs_link_offer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.logs_link_offer.is_none() {
+            return;
+        }
+        reader_features::set_enabled(Feature::Logs, true, cx);
+        if !reader_features::enabled(Feature::Logs, cx) {
+            reader_toast::error(reader_features::enable_failed(Feature::Logs), window, cx);
+            return;
+        }
+        let Some(offer) = self.logs_link_offer.take() else {
+            return;
+        };
+        self.logs_offer = LogsOffer::default();
+        cx.notify();
+        reader_log::remote::show_link(offer.root, offer.link, crate::linux_sprint::app_id(), cx);
+    }
+
+    fn dismiss_logs_link_offer(&mut self, cx: &mut Context<Self>) {
+        if self.logs_link_offer.take().is_some() {
+            cx.notify();
+        }
     }
 }
 
@@ -423,29 +538,7 @@ fn should_recheck(offer: &Offer, root: &Path, answered: bool) -> bool {
     offer.root.as_deref() == Some(root) && !offer.relevant && !offer.checking && !answered
 }
 
-/// Plain copy for the saved-rules notice. It never claims the Manager was told.
-pub(super) fn rules_notice(
-    path: &str,
-    unready: Option<project::RulesUnready>,
-    older_pending: bool,
-) -> String {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    if older_pending {
-        return "An earlier rules request is unconfirmed. Retry it before sending the latest saved rules.".into();
-    }
-    let start = format!("{name} saved. The running Manager reads its rules only when it starts.");
-    match unready {
-        None => format!("{start} Ask it to re-read them?"),
-        Some(project::RulesUnready::Offline) => {
-            format!(
-                "{start} It is not connected, so it was not told. Connect to ask it to re-read."
-            )
-        }
-        Some(project::RulesUnready::NoManager) => {
-            format!("{start} This project has no Manager set up, so nobody was told.")
-        }
-    }
-}
+pub(super) use okilum_shell_project::project::rules_reread::rules_notice;
 
 #[cfg(test)]
 mod tests {
@@ -521,7 +614,7 @@ mod tests {
                     view.vault = Arc::new(Vault::from_note_paths(["note.md".into()]));
                     view.panels.open(reader_layout::Panel::Notes);
                     view.sync_tree();
-                    view.load_sidebar_state();
+                    view.load_sidebar_state(cx);
                     // Hold the result so the test observes the exact arrival boundary.
                     view.agents_offer = Offer {
                         root: Some(root.clone()),

@@ -1,0 +1,58 @@
+# #4442: a tag, a link and a highlight keep their color in lines that mix
+# Hebrew and English, whichever side the line is read from.
+appearance: light
+preferences:
+  note_open_mode: read
+note: |
+  Harbor ledger
+
+  `2034 נמל` and [2035 נמל](Tower.md) and #tag 2036 נמל
+
+  Boats at נמל [קטן](Tower.md) גבוה #חוף גדול and home
+
+  נמל קטן על החוף ==light== גבוה
+
+  Boats at נמל ==קטן== גבוה גדול and home
+
+  Boats at the ==harbor== and home
+
+  Last words
+generate:
+  - {path: Tower.md, kind: text, text: Tall light}
+
+region: [290, 90, 780, 640]
+ready_text: Harbor ledger
+steps:
+  # Black text has up to 26 such blue pixels here, from the smoothing of its edges.
+  - id: tag-in-a-line-read-from-the-right
+    wait: 1
+    text: [Harbor ledger, Last words]
+    pixels: {region: [762, 184, 38, 24], expression: 'b-r>0.45 ? 1 : 0', min: 70, max: 400}
+  - id: link-in-a-line-read-from-the-left
+    # Above its underline.
+    text: Last words
+    pixels: {region: [526, 227, 29, 16], expression: 'b-r>0.45 ? 1 : 0', min: 42, max: 300}
+  - id: tag-in-a-line-read-from-the-left
+    text: Last words
+    pixels: {region: [455, 227, 37, 22], expression: 'b-r>0.45 ? 1 : 0', min: 70, max: 400}
+  - id: word-between-them
+    text: Last words
+    pixels: {region: [496, 227, 28, 18], expression: 'b-r>0.45 ? 1 : 0', min: 0, max: 35}
+  - id: highlight-in-a-line-read-from-the-right
+    text: Last words
+    pixels: {region: [840, 270, 80, 22], expression: 'r>0.9 && b<0.75 ? 1 : 0', min: 450, max: 760}
+  - id: highlight-in-a-line-read-from-the-left
+    text: Last words
+    pixels: {region: [470, 313, 70, 22], expression: 'r>0.9 && b<0.75 ? 1 : 0', min: 350, max: 600}
+  - id: highlight-in-english
+    text: Last words
+    pixels: {region: [430, 356, 100, 22], expression: 'r>0.9 && b<0.75 ? 1 : 0', min: 750, max: 1150}
+  - id: live-link
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 2
+    text: [Harbor ledger, Last words]
+    pixels: {region: [526, 197, 29, 18], expression: 'b-r>0.45 ? 1 : 0', min: 45, max: 300}
+  - id: live-tag
+    text: Last words
+    pixels: {region: [455, 195, 37, 22], expression: 'b-r>0.45 ? 1 : 0', min: 70, max: 400}

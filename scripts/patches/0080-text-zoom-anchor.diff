@@ -1,128 +1,291 @@
+diff --git a/crates/base/src/input/base/element.rs b/crates/base/src/input/base/element.rs
+index fbf80bd1..06d3373d 100644
 --- a/crates/base/src/input/base/element.rs
 +++ b/crates/base/src/input/base/element.rs
-@@ -1982,7 +1982,7 @@
-         let mut trace = TraceSpan::new("editor_prepaint", TraceIdentity::new(initial.source_stamp(), initial.presentation_epoch(), initial.projection.current.is_some()));
-         // Read the old shaped geometry before installing a new projection. The
-         // anchor is canonical source, not a display-row index that rewrap moves.
--        let source_anchor = (|| {
-+        let source_anchor = initial.zoom_anchor.or_else(|| {
-             if !initial.projection.enabled || initial.selecting || initial.deferred_scroll_offset.is_some_and(|offset| offset != initial.scroll_handle.offset())
-                 || initial.text.len() > 256 * 1024 { return None; }
-             let last = initial.last_layout.as_ref().or(initial.projection_anchor_layout.as_ref())?;
-@@ -2028,7 +2028,7 @@
-                 }
-             }
-             None
--        })();
+@@ -4242,6 +4242,14 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
+         // is wrapped to this width and before anything is laid out by row.
+         self.ask_for_spacers(cx);
+         self.state.update(cx, |state, _| {
++            if let Some((offset, old_y_f64, affinity)) = state.zoom_anchor.take() {
++                let row = state.display_map.offset_to_display_row(offset, affinity);
++                let new_y_f64 = row as f64 * f64::from(f32::from(line_height));
++                let target_y_f64 = state.effective_scroll_y_f64() - (new_y_f64 - old_y_f64);
++                let x = state.scroll_handle.offset().x;
++                state.deferred_scroll_y_f64 = Some(target_y_f64);
++                state.deferred_scroll_offset = Some(point(x, px(target_y_f64 as f32)));
++            }
+             // A requested top line wins over the current offset (#1296). It
+             // waits for a layout that has lines; an empty one does not drop it.
+             let count = state.display_map.buffer_line_count();
+@@ -11759,4 +11767,88 @@ mod tests {
+             "scroll_line_to_top must place the requested buffer line at the viewport top"
+         );
+     }
++
++    #[gpui::test]
++    fn editor_zoom_anchor_keeps_anchored_line_in_place_after_font_size_change(
++        cx: &mut TestAppContext,
++    ) {
++        struct ZoomHarness {
++            editor: Entity<EditorState>,
++            font_size: Pixels,
++        }
++        impl Render for ZoomHarness {
++            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++                div()
++                    .size_full()
++                    .text_size(self.font_size)
++                    .line_height(self.font_size * 1.5)
++                    .child(Editor::new(&self.editor))
++            }
++        }
++
++        cx.update(crate::init);
++        let text: String = (0..160).map(|i| format!("line {i} content\n")).collect();
++        let mut editor = None;
++        let window = cx.open_window(size(px(400.), px(200.)), |window, cx| {
++            let state = cx.new(|cx| {
++                let mut state = EditorState::new(window, cx);
++                state.set_value(text, window, cx);
++                state
++            });
++            editor = Some(state.clone());
++            ZoomHarness {
++                editor: state,
++                font_size: px(12.),
++            }
 +        });
-         let style = window.text_style();
-         let font = style.font();
-         let text_size = style.font_size.to_pixels(window.rem_size());
-@@ -2145,6 +2145,7 @@
-                 state.scroll_handle.set_offset(scroll);
-                 state.deferred_scroll_offset = Some(scroll);
-             }
-+            state.zoom_anchor = None;
-             if let Some((offset, old_y, affinity)) = source_anchor {
-                 let row = state.display_map.offset_to_wrap_display_point_with_affinity(
-                     offset, affinity).row;
++        let editor = editor.unwrap();
++        let mut visual = VisualTestContext::from_window(window.into(), cx);
++        visual.run_until_parked();
++
++        // Scroll to line 60 and place caret on visible line 62.
++        visual.update(|_, cx| {
++            editor.update(cx, |state, cx| {
++                let offset = state.text().line_start_offset(62);
++                state.set_selected_range(offset..offset, cx);
++                state.scroll_line_to_top(60, cx);
++            });
++        });
++        visual.run_until_parked();
++
++        let (before_screen_y, before_lh) = editor.read_with(&visual, |state, _| {
++            let lh = f64::from(f32::from(state.last_layout.as_ref().unwrap().line_height));
++            let row = state.display_map.buffer_line_to_display_row(62);
++            (row as f64 * lh + state.scroll_y_f64(), lh)
++        });
++        assert!(
++            before_screen_y > 0.0 && before_screen_y < 100.0,
++            "positive control: line 62 is visible in viewport ({before_screen_y})"
++        );
++
++        // Preserve anchor and double font size.
++        visual.update(|_, cx| {
++            editor.update(cx, |state, _| state.preserve_zoom_anchor(None));
++        });
++        window
++            .update(&mut visual, |harness, _, cx| {
++                harness.font_size = px(24.);
++                cx.notify();
++            })
++            .unwrap();
++        visual.run_until_parked();
++
++        let (after_screen_y, after_lh) = editor.read_with(&visual, |state, _| {
++            let lh = f64::from(f32::from(state.last_layout.as_ref().unwrap().line_height));
++            let row = state.display_map.buffer_line_to_display_row(62);
++            (row as f64 * lh + state.scroll_y_f64(), lh)
++        });
++        assert!(
++            after_lh > before_lh * 1.5,
++            "positive control: line height grew from {before_lh} to {after_lh}"
++        );
++        assert!(
++            (after_screen_y - before_screen_y).abs() <= 1.0,
++            "zoom anchor must keep line 62 at the same viewport y: before={before_screen_y}, after={after_screen_y}"
++        );
++    }
+ }
+diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
+index df35eee3..46bf48de 100644
 --- a/crates/base/src/input/base/state.rs
 +++ b/crates/base/src/input/base/state.rs
-@@ -396,6 +396,7 @@
-     pub(super) last_layout: Option<LastLayout>,
-     // Previous painted geometry for anchoring only; never used for hit testing.
-     pub(super) projection_anchor_layout: Option<LastLayout>,
-+    pub(super) zoom_anchor: Option<(usize, Pixels, bool)>,
-     // Temporary scroll extent required by a presentation anchor, never source rows.
-     pub(super) projection_anchor_tail: Pixels,
-     pub(super) last_cursor: Option<usize>,
-@@ -793,6 +794,7 @@
-             mode: LayoutMode::default(),
-             last_layout: None,
-             projection_anchor_layout: None,
+@@ -585,6 +585,9 @@ pub struct InputBaseState<M: InputModeKind> {
+     pub(crate) deferred_scroll_offset: Option<Point<Pixels>>,
+     /// A buffer line to scroll to the top of the viewport at the next layout.
+     pub(super) pending_top_line: Option<usize>,
++    /// Canonical source byte, its pre-zoom content y (`f64`), and wrap affinity
++    /// held across a font/zoom change.
++    pub(super) zoom_anchor: Option<(usize, f64, bool)>,
+     /// Authoritative `f64` vertical scroll offset (`<= 0.0`) to preserve precision past `2^24` px.
+     pub(crate) scroll_y_f64: f64,
+     pub(crate) deferred_scroll_y_f64: Option<f64>,
+@@ -1181,6 +1184,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+             editor_paddings: Edges::default(),
+             deferred_scroll_offset: None,
+             pending_top_line: None,
 +            zoom_anchor: None,
-             projection_anchor_tail: px(0.),
-             last_bounds: None,
-             last_selected_range: None,
-@@ -2942,6 +2944,27 @@
-     /// Current scroll offset of the editor viewport.
-     pub fn scroll_offset(&self) -> gpui::Point<gpui::Pixels> {
-         self.scroll_handle.offset()
-+    }
-+
-+    /// Retain canonical source under the pointer (or the caret) during a font change.
-+    pub fn preserve_zoom_anchor(&mut self, pointer: Option<Point<Pixels>>) {
-+        let Some(last) = self.last_layout.as_ref() else { return; };
-+        let source = pointer.and_then(|p| self.index_for_mouse_position(p).map(|h| h.0))
-+            .unwrap_or_else(|| self.cursor());
-+        let Some(projected) = last.project(source, ConcealBias::Right) else { return; };
-+        let mut y = last.visible_top;
-+        for (line, start) in last.lines.iter().zip(&last.visible_line_byte_offsets) {
-+            if projected >= *start {
-+                if let Some(pos) = line.position_for_index(projected - start, last, false) {
-+                    let screen_y = y + pos.y + self.scroll_handle.offset().y;
-+                    if screen_y >= px(0.) && screen_y < self.input_bounds.size.height {
-+                        self.zoom_anchor = Some((source, y + pos.y, false));
-+                        return;
-+                    }
-+                }
-+            }
-+            y += line.size(&last.rows).height;
-+        }
+             placeholder: SharedString::default(),
+             mask_pattern: MaskPattern::default(),
+             mask_pattern_set: false,
+@@ -4510,6 +4514,23 @@ impl<M: InputModeKind> InputBaseState<M> {
+         offset
      }
  
++    /// Retain canonical source under the pointer (or the caret) during a font change.
++    pub fn preserve_zoom_anchor(&mut self, pointer: Option<Point<Pixels>>) {
++        let Some(last) = self.last_layout.as_ref() else {
++            return;
++        };
++        let (source, affinity) = pointer
++            .map(|p| self.index_for_mouse_position(p))
++            .unwrap_or_else(|| (self.cursor(), self.cursor_line_end_affinity));
++        let display_row = self.display_map.offset_to_display_row(source, affinity);
++        let content_y = display_row as f64 * f64::from(f32::from(last.line_height));
++        let screen_y = content_y + self.effective_scroll_y_f64();
++        let viewport_h = f64::from(f32::from(self.input_bounds.size.height));
++        if screen_y >= 0.0 && screen_y < viewport_h {
++            self.zoom_anchor = Some((source, content_y, affinity));
++        }
++    }
++
      /// Set scroll offset of the editor viewport.
+     ///
+     /// The offset will be clamped to the valid range, and applied after the next layout.
+diff --git a/crates/base/src/text/inline.rs b/crates/base/src/text/inline.rs
+index bc8fc2ba..d1c60957 100644
+--- a/crates/base/src/text/inline.rs
++++ b/crates/base/src/text/inline.rs
+@@ -1499,12 +1499,14 @@ impl Element for Inline {
+                 .search_scroll
+                 .as_ref()
+                 .map(|handle| handle.read(cx).clone());
++            let text_align = window.text_style().text_align;
+             view.update(cx, |view, _| {
+                 view.record_search_geometry(
+                     self.search_segment,
+                     self.search_offset,
+                     self.text.len(),
+                     &text_layout,
++                    text_align,
+                     horizontal.as_ref(),
+                 )
+             });
+@@ -2163,7 +2165,7 @@ fn aligned_offset_at(offsets: &[(Pixels, Pixels)], y: Pixels) -> Pixels {
+     at.checked_sub(1).map_or(Pixels::ZERO, |i| offsets[i].1)
+ }
+ 
+-fn aligned_index_for_position(
++pub(super) fn aligned_index_for_position(
+     layout: &TextLayout,
+     align: TextAlign,
+     position: Point<Pixels>,
+@@ -2198,7 +2200,7 @@ fn aligned_index_for_position(
+     layout.index_for_position(point(position.x - offset, position.y))
+ }
+ 
+-fn aligned_position_for_index(
++pub(super) fn aligned_position_for_index(
+     layout: &TextLayout,
+     align: TextAlign,
+     index: usize,
+diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
+index 36120c47..93fd4c7b 100644
 --- a/crates/base/src/text/state.rs
 +++ b/crates/base/src/text/state.rs
-@@ -161,10 +161,62 @@
+@@ -230,6 +230,8 @@ pub struct TextViewState {
      parsed_error: Option<SharedString>,
      tx: Sender<UpdateOptions>,
      _parse_task: Task<()>,
-+    zoom_geometry: Vec<(usize, usize, usize, super::inline_geometry::AlignedLayout)>,
++    zoom_geometry: Vec<(usize, usize, usize, gpui::TextLayout, gpui::TextAlign)>,
 +    zoom_anchor: Option<(usize, usize, Pixels)>,
      _receive_task: Task<()>,
  }
  
- impl TextViewState {
+@@ -352,6 +354,8 @@ impl TextViewState {
+             layout_text_style: None,
+             tx,
+             _parse_task,
++            zoom_geometry: Vec::new(),
++            zoom_anchor: None,
+             _receive_task,
+         };
+         this.increment_update(&text, false, cx);
+@@ -434,14 +438,101 @@ impl TextViewState {
+         }
+     }
+ 
 +    /// Capture a rendered text byte without changing the selection or document.
-+    pub fn rendered_source_at(&self, pointer: Option<Point<Pixels>>) -> Option<(usize, usize, Point<Pixels>)> {
++    pub fn rendered_source_at(
++        &self,
++        pointer: Option<Point<Pixels>>,
++    ) -> Option<(usize, usize, Point<Pixels>)> {
 +        let point = pointer.unwrap_or(self.bounds.origin + gpui::point(px(1.), px(1.)));
-+        let candidate = self.zoom_geometry.iter().filter(|(_, _, _, layout)| {
-+            layout.bounds().bottom() >= self.bounds.top() && layout.bounds().top() < self.bounds.bottom()
-+        }).min_by(|a, b| {
-+            let distance = |layout: &super::inline_geometry::AlignedLayout| {
-+                let bounds = layout.bounds();
-+                if bounds.contains(&point) { 0. } else { f32::from(bounds.top() - point.y).abs() }
-+            };
-+            distance(&a.3).total_cmp(&distance(&b.3))
-+        });
-+        if let Some((segment, start, len, layout)) = candidate {
-+            let local = layout.index_for_position(point).unwrap_or_else(|index| index).min(*len);
-+            if let Some(position) = layout.position_for_index(local) {
++        let candidate = self
++            .zoom_geometry
++            .iter()
++            .filter(|(_, _, _, layout, _)| {
++                layout.bounds().bottom() >= self.bounds.top()
++                    && layout.bounds().top() < self.bounds.bottom()
++            })
++            .min_by(|a, b| {
++                let distance = |layout: &gpui::TextLayout| {
++                    let bounds = layout.bounds();
++                    if bounds.contains(&point) {
++                        0.
++                    } else {
++                        f32::from(bounds.top() - point.y).abs()
++                    }
++                };
++                distance(&a.3).total_cmp(&distance(&b.3))
++            });
++        if let Some((segment, start, len, layout, align)) = candidate {
++            let local = super::inline::aligned_index_for_position(layout, *align, point)
++                .unwrap_or_else(|index| index)
++                .min(*len);
++            if let Some(position) = super::inline::aligned_position_for_index(layout, *align, local)
++            {
 +                return Some((*segment, start + local, position));
 +            }
 +        }
 +        None
 +    }
 +
-+    pub fn rendered_position_for_source(&self, segment: usize, source: usize) -> Option<Point<Pixels>> {
-+        self.zoom_geometry.iter().find_map(|(part, start, len, layout)| {
-+            (*part == segment && (*start..=*start + *len).contains(&source))
-+                .then(|| layout.position_for_index(source - start)).flatten()
-+        })
++    pub fn rendered_position_for_source(
++        &self,
++        segment: usize,
++        source: usize,
++    ) -> Option<Point<Pixels>> {
++        self.zoom_geometry
++            .iter()
++            .find_map(|(part, start, len, layout, align)| {
++                (*part == segment && (*start..=*start + *len).contains(&source))
++                    .then(|| {
++                        super::inline::aligned_position_for_index(layout, *align, source - start)
++                    })
++                    .flatten()
++            })
 +    }
 +
 +    pub fn preserve_zoom_anchor(&mut self, pointer: Option<Point<Pixels>>) {
-+        self.zoom_anchor = self.rendered_source_at(pointer).map(|(part, source, point)| (part, source, point.y));
++        self.zoom_anchor = self
++            .rendered_source_at(pointer)
++            .map(|(part, source, point)| (part, source, point.y));
 +    }
 +
-+    pub(super) fn begin_zoom_frame(&mut self) { self.zoom_geometry.clear(); }
++    pub(super) fn begin_zoom_frame(&mut self) {
++        self.zoom_geometry.clear();
++    }
 +
 +    pub(super) fn finish_zoom_frame(&mut self, cx: &mut Context<Self>) {
-+        let Some((segment, source, old_y)) = self.zoom_anchor.take() else { return; };
-+        for (part, start, len, layout) in &self.zoom_geometry {
++        let Some((segment, source, old_y)) = self.zoom_anchor.take() else {
++            return;
++        };
++        for (part, start, len, layout, align) in &self.zoom_geometry {
 +            if *part == segment && (*start..=*start + *len).contains(&source) {
-+                if let Some(position) = layout.position_for_index(source - start) {
++                if let Some(position) =
++                    super::inline::aligned_position_for_index(layout, *align, source - start)
++                {
 +                    let delta = position.y - old_y;
 +                    if delta.abs() > px(0.1) {
 +                        self.list_state.scroll_by(delta);
@@ -134,48 +297,27 @@
 +        }
 +    }
 +
-     /// Create a Markdown TextViewState.
-     pub fn markdown(text: &str, cx: &mut Context<Self>) -> Self {
-         Self::new(TextViewFormat::Markdown, text, cx)
-@@ -228,6 +280,8 @@
-         let mut this = Self {
-             focus_handle,
-             bounds: Bounds::default(),
-+            zoom_geometry: Vec::new(),
-+            zoom_anchor: None,
-             multi_click_selection: None,
-             selected_text_override: None,
-             select_all: false,
-@@ -369,6 +423,9 @@
-         layout: &super::inline_geometry::AlignedLayout,
+     pub(super) fn record_search_geometry(
+         &mut self,
+         segment: usize,
+         source_offset: usize,
+         text_len: usize,
+         layout: &gpui::TextLayout,
++        align: gpui::TextAlign,
          horizontal: Option<&gpui::ScrollHandle>,
      ) {
 +        if self.scrollable && self.zoom_geometry.len() < 512 {
-+            self.zoom_geometry.push((segment, source_offset, text_len, layout.clone()));
++            self.zoom_geometry
++                .push((segment, source_offset, text_len, layout.clone(), align));
 +        }
          if !self.search_geometry_pending || self.search_reveal_pending {
              return;
          }
-@@ -776,7 +833,7 @@
-     /// `remeasure_items` re-arms the latch and marks the items unmeasured
-     /// while keeping their old sizes as hints, so the scrollbar does not
-     /// collapse in the frame before the next layout measures the real heights.
--    fn invalidate_measured_heights(&self) {
-+    pub(super) fn invalidate_measured_heights(&self) {
-         let count = self.list_state.item_count();
-         if count > 0 {
-             self.list_state.remeasure_items(0..count);
+diff --git a/crates/base/src/text/text_view.rs b/crates/base/src/text/text_view.rs
+index e5b77307..d8f6b0b9 100644
 --- a/crates/base/src/text/text_view.rs
 +++ b/crates/base/src/text/text_view.rs
-@@ -653,6 +653,7 @@
-             // not invalidate an existing selection during window resizing.
-             if state.text_view_style.clone().with_bottom_padding(text_view_style.bottom_padding()) != text_view_style {
-                 state.selection_revision = state.selection_revision.wrapping_add(1);
-+                state.invalidate_measured_heights();
-             }
-             state.text_view_style = text_view_style.clone();
- 
-@@ -723,6 +724,7 @@
+@@ -1208,6 +1208,7 @@ impl Element for TextView {
          cx: &mut App,
      ) -> Self::PrepaintState {
          let state = request_layout.state.clone();
@@ -183,11 +325,81 @@
          let max_lines_active = state.read(cx).max_lines.is_some();
          if max_lines_active {
              if let Ok(mut line_spans) = state.read(cx).line_spans.lock() {
-@@ -736,6 +738,7 @@
-             .push(state.clone());
+@@ -1221,6 +1222,7 @@ impl Element for TextView {
+         GlobalState::global(cx).push_text_view_state(state.clone());
          request_layout.element.prepaint(window, cx);
-         GlobalState::global_mut(cx).text_view_state_stack.pop();
+         GlobalState::global(cx).pop_text_view_state();
 +        state.update(cx, |state, cx| state.finish_zoom_frame(cx));
  
          let mut clip_bottom = None;
          if max_lines_active {
+@@ -2321,6 +2323,69 @@ mod tests {
+         );
+     }
+ 
++    #[gpui::test]
++    fn zoom_anchor_scrolls_to_keep_anchored_line_in_place_after_font_size_change(
++        cx: &mut TestAppContext,
++    ) {
++        struct ZoomRoot {
++            tv: Entity<TextViewState>,
++            font_size: Pixels,
++        }
++        impl Render for ZoomRoot {
++            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++                div()
++                    .w(px(320.))
++                    .h(px(200.))
++                    .text_size(self.font_size)
++                    .overflow_hidden()
++                    .child(TextView::new(&self.tv).scrollable(true))
++            }
++        }
++        cx.update(crate::init);
++        let (root, cx) = cx.add_window_view(|_, cx| ZoomRoot {
++            tv: cx.new(|cx| TextViewState::markdown(&document_of(40, 4), cx)),
++            font_size: px(14.),
++        });
++        let settle = |cx: &mut VisualTestContext| {
++            for _ in 0..4 {
++                cx.run_until_parked();
++                cx.update(|w, cx| w.draw(cx).clear(cx));
++            }
++        };
++        settle(cx);
++        root.update(cx, |r, cx| {
++            r.tv.read(cx).list_state().scroll_to(gpui::ListOffset {
++                item_ix: 12,
++                offset_in_item: px(0.),
++            });
++            cx.notify();
++        });
++        settle(cx);
++        let anchor = root.update(cx, |r, cx| {
++            r.tv.update(cx, |state, _| {
++                let captured = state.rendered_source_at(None).expect("visible anchor");
++                state.preserve_zoom_anchor(None);
++                captured
++            })
++        });
++        root.update(cx, |r, cx| {
++            r.font_size = px(24.);
++            cx.notify();
++        });
++        settle(cx);
++        let after = root.read_with(cx, |r, cx| {
++            r.tv.read(cx)
++                .rendered_position_for_source(anchor.0, anchor.1)
++                .expect("anchored source still rendered")
++        });
++        assert!(
++            (after.y - anchor.2.y).abs() <= px(2.),
++            "zoom anchor must hold line y steady: before={:?}, after={:?}",
++            anchor.2.y,
++            after.y
++        );
++    }
++
+     fn document_of(count: usize, words: usize) -> String {
+         (1..=count)
+             .map(|i| format!("Block {i}: {}", "lorem ipsum dolor ".repeat(words)))

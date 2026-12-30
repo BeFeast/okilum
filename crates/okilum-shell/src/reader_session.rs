@@ -28,6 +28,7 @@ struct Published {
 
 pub(crate) struct Session {
     published: Published,
+    outside_notes: Option<OutsideNoteSnapshot>,
     state: Option<Baseline>,
     watcher: Option<VaultWatcher>,
     network_poll_unavailable: bool,
@@ -39,13 +40,13 @@ pub(crate) struct Session {
     index: Option<PathBuf>,
     // Pin the cache for every window and all outstanding workers.
     lease: Option<Arc<reader_cache::Lease>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     pub(crate) hold: Option<async_channel::Receiver<()>>,
 }
 
 pub(crate) type Shared = Arc<Mutex<Session>>;
 
-#[cfg(test)]
+#[cfg(all(feature = "reader-test-support", not(test)))]
 pub(crate) fn with_worker_baseline_detached(session: &Shared, f: impl FnOnce()) {
     let state = session
         .lock()
@@ -108,6 +109,7 @@ impl Reader {
                     .unwrap_or_default(),
             },
             state: Some(state),
+            outside_notes: self.outside_notes.clone(),
             watcher: self.watcher.take(),
             network_poll_unavailable: self
                 .loading
@@ -120,7 +122,7 @@ impl Reader {
             reload_owner: None,
             index: self.index_dir.clone(),
             lease: self.cache_lease.clone(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "reader-test-support"))]
             hold: None,
         }));
         self.shared_version = 1;
@@ -132,6 +134,7 @@ impl Reader {
         &mut self,
         session: Shared,
         note: String,
+        explicit_selection: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -140,6 +143,7 @@ impl Reader {
             self.vault_root = shared.published.vault.root.clone();
             self.index_dir = shared.index.clone();
             self.cache_lease = shared.lease.clone();
+            self.outside_notes = shared.outside_notes.clone();
         }
         self.shared_session = Some(session);
         self.sync_shared_session(window, cx);
@@ -148,10 +152,15 @@ impl Reader {
             load.opts.note = Some(note.clone());
         }
         reader_open::register(cx.entity().downgrade(), self.vault_root.clone(), cx);
-        self.open_note(&note, None, window, cx);
+        if explicit_selection {
+            self.open_selected_note(&note, None, None, window, cx);
+        } else {
+            self.open_note(&note, None, window, cx);
+        }
         // Markdown restores after asynchronous publication; previews/empty views
         // are ready synchronously. The store restore is idempotent per root.
         if note.is_empty() || self.pane.file_preview.is_some() {
+            self.window_opened(Some(self.selected_file()), cx);
             self.restore_ui_state(window, cx);
         }
     }
@@ -172,7 +181,7 @@ impl Reader {
             self.shared_service_version = published.service_version;
             self.refresh_service_metadata(window, cx);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "reader-test-support"))]
         let _work = reader_editor::work::scope();
         if self.loading.is_none() {
             self.loading = Some(reader_loading::Loading {
@@ -185,6 +194,7 @@ impl Reader {
                 published: true,
                 warm: true,
                 show_progress: false,
+                warm_progress_scheduled: false,
                 opts: Opts {
                     vault: Some(self.vault_root.clone()),
                     index_dir: self.index_dir.clone(),
@@ -198,6 +208,7 @@ impl Reader {
                 network_poll_unavailable: false,
                 progress_revision: 0,
                 replaced_root: None,
+                failure: None,
             });
         }
         if let Some(load) = self.loading.as_mut().filter(|load| !load.active) {
@@ -229,6 +240,7 @@ impl Reader {
         self.backlink_titles = published.titles.clone();
         reader_drawing::invalidate(&self.vault_root, cx);
         self.invalidate_links();
+        self.sync_layout_search(window, cx);
         self.refresh_quick_open(cx);
         let source = published.sources.get(&self.pane.current_rel);
         let source_changed =
@@ -387,13 +399,13 @@ impl Reader {
         let navigation = self.navigation_paths();
         let state_directory = self.session_directory.clone();
         let index = shared.index.clone();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "reader-test-support"))]
         let hold = shared.hold.take();
         shared.busy = true;
         drop(shared);
         cx.background_executor()
             .spawn(async move {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "reader-test-support"))]
                 if let Some(hold) = hold {
                     let _ = hold.recv().await;
                 }
@@ -540,11 +552,12 @@ fn update(
     }
     for path in &batch.affected {
         if let Some(raw) = state.snapshot.source(path) {
-            let verified = !state
-                .vault
-                .unreadable
-                .iter()
-                .any(|entry| entry.path == state.vault.root.join(path))
+            let verified = !state.vault.note_encoding(path).read_only()
+                && !state
+                    .vault
+                    .unreadable
+                    .iter()
+                    .any(|entry| entry.path == state.vault.root.join(path))
                 && !state
                     .vault
                     .cloud_placeholders
@@ -599,7 +612,7 @@ fn persist(
     state.persist_delta(index)
 }
 
-#[cfg(test)]
+#[cfg(all(feature = "reader-test-support", not(test)))]
 pub(crate) fn has_native_watcher(session: &Shared) -> bool {
     session.lock().unwrap().watcher.is_some()
 }

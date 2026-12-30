@@ -1,227 +1,13 @@
-//! Title-bar navigation (#1508, variant A): the project switcher
-//! «<project> ▾» (#1519), then Recent ▾ and Pinned ▾ (#1517), then search.
-//!
-//! Recent and Pinned left the sidebar, which is now only the tree. Inside a
-//! project both menus list that project's notes unless its This project /
-//! All vault switch, remembered per project, says otherwise. The stores are
-//! the vault-wide `reader_sidebar::State` lists; a project is a path prefix.
+//! Toolbar path (#3669, #3720): vault, project, then Pinned; Everywhere sits
+//! at the right edge, before Feedback.
 use super::*;
-use std::cell::Cell;
-
-gpui::actions!(
-    title_nav,
-    [
-        NavMenuNext,
-        NavMenuPrevious,
-        NavMenuCycleNext,
-        NavMenuCyclePrevious,
-        NavMenuOpen
-    ]
-);
-
-const MENU_CONTEXT: &str = "TitleNavMenu";
-/// Below this window width Recent and Pinned shrink to their glyphs.
-const COMPACT_BELOW: f32 = 960.;
-const MENU_WIDTH: f32 = 350.;
-/// The Recent footer's words after its key caps (#1517).
-const CYCLE_HINT: &str = "cycles recent";
-
-pub(super) fn bind_menu_keys(cx: &mut App) {
-    cx.bind_keys([
-        // The open menu owns Ctrl+Tab, the key its footer names (#1517): without
-        // these the Reader-wide recent switcher took it behind the menu.
-        KeyBinding::new("ctrl-tab", NavMenuCycleNext, Some(MENU_CONTEXT)),
-        KeyBinding::new("ctrl-shift-tab", NavMenuCyclePrevious, Some(MENU_CONTEXT)),
-        KeyBinding::new("down", NavMenuNext, Some(MENU_CONTEXT)),
-        KeyBinding::new("up", NavMenuPrevious, Some(MENU_CONTEXT)),
-        KeyBinding::new("enter", NavMenuOpen, Some(MENU_CONTEXT)),
-    ]);
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Menu {
-    Recent,
-    Pinned,
-}
-
-impl Menu {
-    fn id(self) -> &'static str {
-        match self {
-            Menu::Recent => "recent",
-            Menu::Pinned => "pinned",
-        }
-    }
-}
-
-/// What Recent and Pinned list inside a project.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Scope {
-    Project,
-    Vault,
-}
-
-#[derive(Clone, Copy, Default)]
-struct Triggers {
-    switcher: Bounds<Pixels>,
-    recent: Bounds<Pixels>,
-    pinned: Bounds<Pixels>,
-}
-
-#[derive(Default)]
-pub(super) struct State {
-    pub menu: Option<Menu>,
-    pub selected: usize,
-    pub show_all: bool,
-    pub switcher_open: bool,
-    switcher_origin: Point<Pixels>,
-    /// Painted trigger bounds: menus open below them, and a press on a
-    /// trigger is the trigger's click, not an outside press.
-    triggers: Rc<Cell<Triggers>>,
-    focus: Option<FocusHandle>,
-    scroll: ScrollHandle,
-}
-
-impl State {
-    pub fn close(&mut self) {
-        self.menu = None;
-        self.switcher_open = false;
-        self.show_all = false;
-    }
-
-    pub fn on_switcher(&self, position: Point<Pixels>) -> bool {
-        self.triggers.get().switcher.contains(&position)
-    }
-
-    fn on_trigger(&self, position: Point<Pixels>) -> bool {
-        let t = self.triggers.get();
-        [t.switcher, t.recent, t.pinned]
-            .iter()
-            .any(|bounds| bounds.contains(&position))
-    }
-}
-
-/// One row of the Recent or Pinned menu.
-pub(super) use okilum_shell_kit::quick_open::NavEntry as Entry;
-
-/// `path` is `folder` or lies inside it; an empty folder is the whole vault.
-pub(super) fn in_folder(path: &str, folder: &str) -> bool {
-    folder.is_empty()
-        || path
-            .strip_prefix(folder)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-}
-
-/// The parent folder's name, shown under the title; nothing for a note at
-/// the root of what the menu lists.
-pub(super) fn location(path: &str, folder: &str) -> Option<String> {
-    let (parent, _) = path.rsplit_once('/')?;
-    if parent == folder {
-        return None;
-    }
-    parent.rsplit('/').next().map(str::to_owned)
-}
-
-/// The folders between `folder` and a note, outermost first. Empty for a note
-/// at the root of what the list shows.
-fn parent_parts<'a>(path: &'a str, folder: &str) -> Vec<&'a str> {
-    let inside = if folder.is_empty() {
-        path
-    } else {
-        path.strip_prefix(folder)
-            .and_then(|rest| rest.strip_prefix('/'))
-            .unwrap_or(path)
-    };
-    let mut parts: Vec<&str> = inside.split('/').collect();
-    parts.pop();
-    parts
-}
-
-/// The context label of every `(display name, path)` row of one list, in
-/// order. A name that is unique keeps what [`location`] gives: the parent
-/// folder's name. When rows share a display name, each of them gets the
-/// shortest folder-path suffix no other row of that name shares, like the
-/// tab titles of an editor: `assistant/state.md` in three projects reads
-/// «karaoke/assistant», «ok-player/assistant», «x/assistant». Two rows
-/// that no folder tells apart, the same name in one folder, end in their file
-/// names. Rows listing the same path are one note, never a collision.
-pub(super) fn contexts(rows: &[(&str, &str)], folder: &str) -> Vec<Option<String>> {
-    let parts: Vec<Vec<&str>> = rows
-        .iter()
-        .map(|(_, path)| parent_parts(path, folder))
-        .collect();
-    let suffix = |row: usize, depth: usize| {
-        let parts = &parts[row];
-        parts[parts.len().saturating_sub(depth)..].join("/")
-    };
-    rows.iter()
-        .enumerate()
-        .map(|(row, (name, path))| {
-            let rivals: Vec<usize> = (0..rows.len())
-                .filter(|&other| rows[other].0 == *name && rows[other].1 != *path)
-                .collect();
-            let Some(nearest) = parts[row].last() else {
-                // At the scope's root: no label, unless another root note
-                // has the same name.
-                let twin = rivals.iter().any(|&other| parts[other].is_empty());
-                return twin.then(|| file_name(path).to_owned());
-            };
-            if rivals.is_empty() {
-                return Some((*nearest).to_owned());
-            }
-            let told_apart = (1..=parts[row].len()).find(|&depth| {
-                rivals
-                    .iter()
-                    .all(|&other| suffix(other, depth) != suffix(row, depth))
-            });
-            let whole = suffix(row, parts[row].len());
-            Some(match told_apart {
-                Some(depth) => suffix(row, depth),
-                // Every folder of this row is also the tail of a longer
-                // rival's: the shorter path reads as itself. Only a note in
-                // the very same folder needs its file name.
-                None if rivals.iter().any(|&other| parts[other] == parts[row]) => {
-                    format!("{whole}/{}", file_name(path))
-                }
-                None => whole,
-            })
-        })
-        .collect()
-}
-
-fn file_name(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
-}
-
-/// [`contexts`] applied to a menu's entries.
-fn disambiguate(entries: &mut [Entry], folder: &str) {
-    let rows: Vec<(&str, &str)> = entries
-        .iter()
-        .map(|entry| (entry.label.as_str(), entry.path.as_str()))
-        .collect();
-    let locations = contexts(&rows, folder);
-    for (entry, location) in entries.iter_mut().zip(locations) {
-        entry.location = location;
-    }
-}
-
-/// The switcher's label, icon and tooltip. Inside a project the picture is
-/// the project's avatar (#1627), drawn by the caller; no icon here.
-pub(super) fn switcher_face(
-    active: Option<&okilum_t3::projects::Project>,
-) -> (SharedString, Option<Icon>, &'static str) {
-    use okilum_shell_kit::projects_picker::PROJECTS_ICON;
-    match active {
-        Some(project) => (project.name.clone().into(), None, "Switch or leave project"),
-        None => (
-            "Projects".into(),
-            Some(Icon::default().path(PROJECTS_ICON)),
-            "Projects",
-        ),
-    }
-}
-
-/// The switcher's avatar inside a project.
-pub(super) const SWITCHER_AVATAR: f32 = 16.;
+use okilum_shell_kit::quick_open::disambiguate;
+pub(super) use okilum_shell_kit::quick_open::{in_folder, location, NavEntry as Entry};
+#[allow(unused_imports)]
+pub(super) use okilum_shell_text::reader_title_nav::{
+    bind_menu_keys, switcher_face, Menu, NavMenuCycleNext, NavMenuCyclePrevious, NavMenuNext,
+    NavMenuOpen, NavMenuPrevious, Scope, State, TitleNavHost, COMPACT_BELOW, SWITCHER_AVATAR,
+};
 
 impl Reader {
     /// The active project's folder, vault-relative.
@@ -245,6 +31,8 @@ impl Reader {
         let Some(folder) = self.project_folder() else {
             return;
         };
+        self.sidebar
+            .chose(reader_sidebar::recovery::Choice::NavVault, &folder);
         let all = &mut self.sidebar.nav_all_vault;
         let changed = match scope {
             Scope::Vault => all.insert(folder),
@@ -295,13 +83,14 @@ impl Reader {
                         && (path == okilum_core::agent_imports::ROOT_CONTRACT
                             || !crate::reader_tree::hidden(path))))
         };
-        let entry = |path: &str, age: Option<String>| Entry {
+        let entry = |path: &str, at: Option<u64>| Entry {
             path: path.to_owned(),
             label: self.shortcut_label(path),
             location: location(path, &folder),
-            age,
+            age: at.map(|at| reader_sidebar::age_label(at, now)),
+            at,
             folder: self.tree.is_directory(path),
-            unsaved: false,
+            ..Entry::default()
         };
         let mut entries: Vec<_> = match menu {
             Menu::Recent => self
@@ -309,7 +98,7 @@ impl Reader {
                 .recent
                 .iter()
                 .filter(|(path, _)| shown(path))
-                .map(|(path, at)| entry(path, Some(reader_sidebar::age_label(*at, now))))
+                .map(|(path, at)| entry(path, (*at > 0).then_some(*at)))
                 .collect(),
             // A pin gone from the inventory stays listed only in the pinned
             // row, which says it is missing (#2789).
@@ -329,18 +118,22 @@ impl Reader {
         disambiguate(&mut entries, &folder);
         if folder.is_empty() {
             if let Some(archive) = &self.sidebar.archive_shortcuts {
-                let archived = |path: &str, age| Entry {
+                let archived = |path: &str, at: Option<u64>| Entry {
                     path: archive.root.join(path).to_string_lossy().into_owned(),
+                    vault_root: Some(archive.root.clone()),
                     label: format!("(moved?) {}", self.note_label(path)),
                     location: Some(vault_name::folder_name(&archive.root)),
-                    age,
-                    folder: false,
-                    unsaved: false,
+                    age: at.map(|at| reader_sidebar::age_label(at, now)),
+                    at,
+                    ..Entry::default()
                 };
                 match menu {
-                    Menu::Recent => entries.extend(archive.recent.iter().map(|(path, at)| {
-                        archived(path, Some(reader_sidebar::age_label(*at, now)))
-                    })),
+                    Menu::Recent => entries.extend(
+                        archive
+                            .recent
+                            .iter()
+                            .map(|(path, at)| archived(path, (*at > 0).then_some(*at))),
+                    ),
                     Menu::Pinned => {
                         entries.extend(archive.pinned.iter().map(|path| archived(path, None)))
                     }
@@ -456,382 +249,141 @@ impl Reader {
         }
     }
 
-    /// The left group of the title bar (#3434): Recent ▾ (all vaults, top of
-    /// the hierarchy), then [switcher] and Pinned ▾. The vault menu lives only
-    /// in the sidebar header (#3588).
-    /// The caller adds the panel toggle before it and search after it.
     pub(super) fn render_title_nav(&self, available: f32, cx: &mut Context<Self>) -> Div {
-        let compact = available < COMPACT_BELOW;
-        let mut row = header_controls();
-        // Each control is built in its own frame (#2825).
-        row = row.child(self.render_title_menu_button(
-            Menu::Recent,
-            "Recent files",
-            brand::READER_CLOCK_ICON,
-            compact,
-            cx,
-        ));
-        if self.single_file {
-            // Files opened on their own have no vault, project or pins, but
-            // Recent lists every file opened anywhere and the unsaved drafts (#1528, #3434).
-            return row;
-        }
-        if reader_features::enabled(reader_features::Feature::Agents, cx) {
-            row = row.child(self.render_title_switcher(cx));
-        }
-        row = row.child(self.render_title_menu_button(
-            Menu::Pinned,
-            "Pinned",
-            brand::READER_PIN_ICON,
-            compact,
-            cx,
-        ));
-        row
+        okilum_shell_text::reader_title_nav::render_title_nav(self, available, cx)
     }
 
-    #[inline(never)]
-    fn render_title_switcher(&self, cx: &mut Context<Self>) -> AnyElement {
-        // «Projects ▾» outside a project, «◆ <project> ▾» inside (#1519).
-        // The vault's own name lives in the sidebar header, not here.
-        let active = self.project_navigation.active.as_ref();
-        let (label, icon, tip) = switcher_face(active);
-        let avatar = active.map(|project| {
-            if self.project_navigation.t3.active_id.is_some() {
-                okilum_shell_kit::projects_picker::t3_icon(project, SWITCHER_AVATAR, cx)
-            } else {
-                okilum_shell_kit::project_avatar::project_avatar(project, SWITCHER_AVATAR, cx)
-            }
-        });
-        let face = match (icon, avatar) {
-            (_, Some(avatar)) => Button::new("title-switcher").ghost().child(
-                h_flex()
-                    .gap_1p5()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .debug_selector(|| "title-switcher-avatar".into())
-                            .flex_none()
-                            .child(avatar),
-                    )
-                    .child(div().min_w_0().truncate().child(label)),
-            ),
-            (Some(icon), None) => Button::new("title-switcher")
-                .ghost()
-                .icon(icon)
-                .label(label),
-            (None, None) => Button::new("title-switcher").ghost().label(label),
-        };
-        self.trigger_probe(
-            face.dropdown_caret(true)
-                .selected(self.title_nav.switcher_open)
-                .h(px(28.))
-                .max_w(px(220.))
-                .overflow_hidden()
-                .rounded(px(6.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .tooltip(tip)
-                .debug_selector(|| "title-switcher".into())
-                .on_click(
-                    cx.listener(|this, _, window, cx| this.toggle_project_switcher(window, cx)),
-                ),
-            |t, b| t.switcher = b,
-        )
-        // Right-click on «◆ project ▾»: Change icon… (#1627).
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(|this, _, window, cx| {
-                if this.project_navigation.t3.active_is_linked() {
-                    return;
-                }
-                if let Some(project) = this
-                    .project_navigation
-                    .active
-                    .clone()
-                    .filter(|project| !project.folder.as_os_str().is_empty())
-                {
-                    cx.stop_propagation();
-                    this.open_project_menu(project, window, cx);
-                }
-            }),
-        )
-        .into_any_element()
-    }
-
-    #[inline(never)]
-    fn render_title_menu_button(
+    /// Everywhere: recent across all vaults, the rightmost menu (#3720).
+    pub(super) fn render_title_everywhere(
         &self,
-        menu: Menu,
-        label: &'static str,
-        icon: &'static str,
-        compact: bool,
+        available: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let selector = format!("title-{}", menu.id());
-        let tooltip = match menu {
-            Menu::Recent => "Recent (all vaults)",
-            Menu::Pinned => label,
-        };
-        let button = Button::new(SharedString::from(selector.clone()))
-            .ghost()
-            .icon(Icon::default().path(icon))
-            .when(!compact, |b| b.label(label).dropdown_caret(true))
-            .when(compact, |b| b.w(px(28.)))
-            .selected(self.title_nav.menu == Some(menu))
-            .h(px(28.))
-            .rounded(px(6.))
-            .tooltip(tooltip)
-            .debug_selector(move || selector.clone())
-            .on_click(
-                cx.listener(move |this, _, window, cx| this.toggle_nav_menu(menu, window, cx)),
-            );
-        self.trigger_probe(button, move |t, b| match menu {
-            Menu::Recent => t.recent = b,
-            Menu::Pinned => t.pinned = b,
-        })
-        .into_any_element()
-    }
-
-    fn trigger_probe(
-        &self,
-        control: impl IntoElement,
-        record: impl Fn(&mut Triggers, Bounds<Pixels>) + 'static,
-    ) -> Div {
-        let triggers = self.title_nav.triggers.clone();
-        div().relative().flex_none().child(control).child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, _, _| {
-                    let mut t = triggers.get();
-                    record(&mut t, bounds);
-                    triggers.set(t);
-                },
-            )
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full(),
-        )
+        okilum_shell_text::reader_title_nav::render_title_everywhere(self, available, cx)
     }
 
     /// The open switcher popover or menu, mounted over the window.
     pub(super) fn render_title_nav_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.title_nav.switcher_open {
-            let picker = self.project_navigation.switcher.clone()?;
-            return Some(
-                okilum_shell_kit::projects_picker::mount(picker, self.title_nav.switcher_origin)
-                    .into_any_element(),
-            );
-        }
-        let menu = self.title_nav.menu?;
-        let triggers = self.title_nav.triggers.get();
-        let trigger = match menu {
-            Menu::Recent => triggers.recent,
-            Menu::Pinned => triggers.pinned,
-        };
-        Some(
-            anchored()
-                .position(point(trigger.left(), trigger.bottom() + px(4.)))
-                .snap_to_window_with_margin(px(12.))
-                .child(self.render_nav_menu(menu, cx))
-                .into_any_element(),
-        )
-    }
-
-    fn render_nav_menu(&self, menu: Menu, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = brand::palette(cx);
-        let theme = cx.theme();
-        let (surface, foreground) = (theme.popover, theme.popover_foreground);
-        let (active, hover, border) = (theme.list_active, theme.list_hover, theme.border);
-        let muted = p.text_muted;
-        let (entries, more) = self.nav_visible(menu);
-        let selected = self.title_nav.selected.min(entries.len().saturating_sub(1));
-        let scope = self.nav_scope();
-        let mut panel = v_flex()
-            .id("title-nav-menu")
-            .debug_selector(move || format!("title-nav-{}", menu.id()))
-            .key_context(MENU_CONTEXT)
-            .occlude()
-            .w(px(MENU_WIDTH))
-            .p_1()
-            .gap_0p5()
-            .rounded(px(10.))
-            .bg(surface)
-            .text_color(foreground)
-            .text_size(px(13.))
-            .border_1()
-            .border_color(border)
-            .shadow_lg()
-            .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                if !this.title_nav.on_trigger(event.position) {
-                    this.close_nav_menu(window, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &NavMenuNext, _, cx| this.move_nav_menu(1, false, cx)))
-            .on_action(
-                cx.listener(|this, _: &NavMenuPrevious, _, cx| this.move_nav_menu(-1, false, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &NavMenuCycleNext, _, cx| this.move_nav_menu(1, true, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &NavMenuCyclePrevious, _, cx| {
-                    this.move_nav_menu(-1, true, cx)
-                }),
-            )
-            .on_action(cx.listener(|this, _: &NavMenuOpen, window, cx| {
-                this.open_nav_entry(this.title_nav.selected, window, cx)
-            }));
-        if let Some(focus) = &self.title_nav.focus {
-            panel = panel.track_focus(focus);
-        }
-        if let Some(scope) = scope {
-            panel = panel.child(
-                h_flex().p_1().child(
-                    gpui_component::button::ButtonGroup::new("title-nav-scope").children(
-                        [
-                            (Scope::Project, "This project"),
-                            (Scope::Vault, "All vault"),
-                        ]
-                        .into_iter()
-                        .map(|(choice, label)| {
-                            let id = match choice {
-                                Scope::Project => "title-nav-scope-project",
-                                Scope::Vault => "title-nav-scope-vault",
-                            };
-                            Button::new(id)
-                                .small()
-                                .ghost()
-                                .label(label)
-                                .selected(scope == choice)
-                                .debug_selector(move || id.into())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.set_nav_scope(choice, cx);
-                                    this.focus_nav_menu(window, cx);
-                                }))
-                        }),
-                    ),
-                ),
-            );
-        }
-        let empty = match menu {
-            Menu::Recent => "Notes you open appear here.",
-            Menu::Pinned => "Notes you pin appear here.",
-        };
-        panel = panel.child(
-            v_flex()
-                .id("title-nav-entries")
-                .track_scroll(&self.title_nav.scroll)
-                .max_h(px(360.))
-                .overflow_y_scroll()
-                .when(entries.is_empty(), |list| {
-                    list.child(div().px_2().py_2().text_color(muted).child(empty))
-                })
-                .children(entries.into_iter().enumerate().map(|(index, entry)| {
-                    let current = index == selected;
-                    h_flex()
-                        .id(("title-nav-entry", index))
-                        .debug_selector(move || format!("title-nav-entry-{index}"))
-                        .w_full()
-                        .min_w_0()
-                        .h(px(if entry.location.is_some() { 42. } else { 30. }))
-                        .flex_none()
-                        .px_2()
-                        .gap_2()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .when(current, |row| row.bg(active))
-                        .hover(move |row| row.bg(hover))
-                        .child(
-                            Icon::new(if entry.folder {
-                                IconName::Folder
-                            } else {
-                                IconName::FileText
-                            })
-                            .small()
-                            .text_color(muted),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .child(div().truncate().child(entry.label))
-                                .when_some(entry.location, |column, location| {
-                                    column.child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(12.))
-                                            .text_color(muted)
-                                            .child(location),
-                                    )
-                                }),
-                        )
-                        .when_some(entry.age, |row, age| {
-                            row.child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(12.))
-                                    .text_color(muted)
-                                    .child(age),
-                            )
-                        })
-                        .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                            if this.title_nav.selected != index {
-                                this.title_nav.selected = index;
-                                cx.notify();
-                            }
-                        }))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_nav_entry(index, window, cx)
-                        }))
-                })),
-        );
-        if menu == Menu::Recent {
-            // Names the key the open menu itself handles, not the
-            // Reader-wide recent switcher it would otherwise fall through to.
-            // The keys are caps, «Ctrl» «Tab» on every system (#1517): a
-            // bare ⌃ in 12 px type read as a smudge.
-            let tokens = brand::reader_palette(cx);
-            let cycle = reader_shortcuts::shortcut_caps(&NavMenuCycleNext, cx).map(|caps| {
-                h_flex()
-                    .id("title-nav-cycle-hint")
-                    .debug_selector(|| "title-nav-cycle-hint".into())
-                    .gap_1()
-                    .children(
-                        caps.into_iter()
-                            .map(|key| reader_shortcuts::key_cap(key, p, tokens)),
-                    )
-                    .child(CYCLE_HINT)
-            });
-            panel = panel.child(
-                h_flex()
-                    .px_2()
-                    .pt_1()
-                    .h(px(28.))
-                    .border_t_1()
-                    .border_color(border)
-                    .text_size(px(12.))
-                    .text_color(muted)
-                    .children(cycle)
-                    .child(div().flex_1())
-                    .when(more, |footer| {
-                        footer.child(
-                            Button::new("title-nav-show-all")
-                                .ghost()
-                                .xsmall()
-                                .label("Show all")
-                                .debug_selector(|| "title-nav-show-all".into())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.title_nav.show_all = true;
-                                    this.focus_nav_menu(window, cx);
-                                    cx.notify();
-                                })),
-                        )
-                    }),
-            );
-        }
-        panel
+        okilum_shell_text::reader_title_nav::render_title_nav_overlay(self, cx)
     }
 }
 
-#[cfg(test)]
-mod tests;
+impl TitleNavHost for Reader {
+    fn title_nav_state(&self) -> &State {
+        &self.title_nav
+    }
+
+    fn title_nav_state_mut(&mut self) -> &mut State {
+        &mut self.title_nav
+    }
+
+    fn single_file(&self) -> bool {
+        self.single_file
+    }
+
+    fn vault_root(&self) -> &Path {
+        &self.vault_root
+    }
+
+    fn agents_enabled(&self, cx: &App) -> bool {
+        reader_features::enabled(reader_features::Feature::Agents, cx)
+    }
+
+    fn active_project(&self) -> Option<&okilum_t3::projects::Project> {
+        self.project_navigation.active.as_ref()
+    }
+
+    fn active_t3_id_present(&self) -> bool {
+        self.project_navigation.t3.active_id.is_some()
+    }
+
+    fn active_t3_linked(&self) -> bool {
+        self.project_navigation.t3.active_is_linked()
+    }
+
+    fn switcher_picker(&self) -> Option<Entity<okilum_shell_kit::projects_picker::ProjectsPicker>> {
+        self.project_navigation.switcher.clone()
+    }
+
+    fn wrap_entry_hover(&self, element: Stateful<Div>, entry: Entry) -> AnyElement {
+        reader_recent::list_hover(element, &self.vault_root, entry).into_any_element()
+    }
+
+    fn return_to_files_tooltip(&self, cx: &App) -> SharedString {
+        reader_shortcuts::hint("Return to Files", &ToggleNotes, cx)
+    }
+
+    fn show_project_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        Reader::show_project_files(self, window, cx)
+    }
+
+    fn build_vault_menu(
+        weak: WeakEntity<Self>,
+        menu: gpui_component::menu::PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<gpui_component::menu::PopupMenu>,
+    ) -> gpui_component::menu::PopupMenu {
+        reader_vaults::menu(menu, weak, window, cx)
+    }
+
+    fn toggle_project_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        Reader::toggle_project_switcher(self, window, cx)
+    }
+
+    fn open_project_menu(
+        &mut self,
+        project: okilum_t3::projects::Project,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        Reader::open_project_menu(self, project, window, cx)
+    }
+
+    fn toggle_nav_menu(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
+        Reader::toggle_nav_menu(self, menu, window, cx)
+    }
+
+    fn close_nav_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        Reader::close_nav_menu(self, window, cx)
+    }
+
+    fn move_nav_menu(&mut self, delta: isize, wrap: bool, cx: &mut Context<Self>) {
+        Reader::move_nav_menu(self, delta, wrap, cx)
+    }
+
+    fn open_nav_entry(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        Reader::open_nav_entry(self, index, window, cx)
+    }
+
+    fn nav_visible(&self, menu: Menu) -> (Vec<Entry>, bool) {
+        Reader::nav_visible(self, menu)
+    }
+
+    fn nav_scope(&self) -> Option<Scope> {
+        Reader::nav_scope(self)
+    }
+
+    fn set_nav_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        Reader::set_nav_scope(self, scope, cx)
+    }
+
+    fn focus_nav_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        Reader::focus_nav_menu(self, window, cx)
+    }
+
+    fn vault_dashboard(&self, cx: &App) -> Option<bool> {
+        self.vault_dashboard_available(cx)
+            .then(|| self.project_navigation.t3.viewing_vault_dashboard())
+    }
+
+    fn vault_dashboard_tooltip(&self, cx: &App) -> SharedString {
+        reader_shortcuts::hint("Open the vault dashboard", &OpenVaultDashboard, cx)
+    }
+
+    fn open_vault_dashboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        Reader::open_vault_dashboard(self, window, cx)
+    }
+}
+
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;

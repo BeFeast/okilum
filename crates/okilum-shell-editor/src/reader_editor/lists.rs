@@ -923,6 +923,74 @@ pub fn indent(text: &str, selection: Range<usize>, outdent: bool) -> Option<List
     finish(text, primary, &anchors, selection, None)
 }
 
+/// Rope quick-reject wrapper around [`enter`]: inspects only the current line
+/// for ordinary prose (zero flatten), and delegates every list/quote line
+/// directly to [`enter`] so renumbering, blank lines, and Unicode semantics
+/// remain 100% identical to `&str`.
+pub fn enter_text(
+    text: &okilum_core::source_projection::revision::Text,
+    selection: Range<usize>,
+    shift: bool,
+) -> Option<ListEdit> {
+    use crate::reader_editor::rope_text;
+    let b = rope_text::bom(text);
+    if selection.start < b
+        || selection.end < b
+        || selection.start > selection.end
+        || selection.end > text.len()
+    {
+        return None;
+    }
+    let lstart = rope_text::line_start(text, selection.start);
+    let lend = rope_text::line_end(text, lstart);
+    let current = text.slice(lstart..lend);
+    let line = line_at(&current, 0);
+    if !line.item() && line.quote_end == line.start {
+        return None;
+    }
+    enter(text, selection, shift)
+}
+
+/// Rope quick-reject wrapper around [`indent`]: avoids flattening on plain
+/// prose Tab when the caret is not on a list item, delegating everything else
+/// directly to [`indent`].
+pub fn indent_text(
+    text: &okilum_core::source_projection::revision::Text,
+    selection: Range<usize>,
+    outdent: bool,
+) -> Option<ListEdit> {
+    use crate::reader_editor::rope_text;
+    let b = rope_text::bom(text);
+    if selection.start < b
+        || selection.end < b
+        || selection.start > selection.end
+        || selection.end > text.len()
+    {
+        return None;
+    }
+    if selection.is_empty() {
+        let lstart = rope_text::line_start(text, selection.start);
+        let lend = rope_text::line_end(text, lstart);
+        let current = text.slice(lstart..lend);
+        if !line_at(&current, 0).item() {
+            return None;
+        }
+    }
+    indent(text, selection, outdent)
+}
+
+/// Rope wrapper around [`revert`]: only invoked while an active list-continuation
+/// revert is pending right after Enter on a list item, delegating directly to [`revert`].
+pub fn revert_text(
+    text: &okilum_core::source_projection::revision::Text,
+    pending: &Revert,
+) -> Option<ListEdit> {
+    if pending.prefix.end > text.len() {
+        return None;
+    }
+    revert(text, pending)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

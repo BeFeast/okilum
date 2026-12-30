@@ -24,10 +24,17 @@ static void delay_once(const char *marker, time_t seconds) {
     }
 }
 
+static void delay_saved_target(const char *path) {
+    const char *target = getenv("OKILUM_VERIFY_SLOW_SAVED_TARGET");
+    if (target && path && strcmp(path, target) == 0)
+        delay_once(getenv("OKILUM_VERIFY_SLOW_SAVED_TARGET_MARKER"), 4);
+}
+
 static void delay_metadata(const char *path) {
     const char *target = getenv("OKILUM_VERIFY_SLOW_METADATA");
     if (target && path && strcmp(path, target) == 0)
         delay_once(getenv("OKILUM_VERIFY_SLOW_METADATA_MARKER"), 4);
+    delay_saved_target(path);
 }
 
 int fsync(int fd) {
@@ -45,6 +52,9 @@ int fsync(int fd) {
                 delay_once(getenv("OKILUM_VERIFY_SLOW_PDF_OUTPUT_MARKER"), 8);
         }
     }
+    const char *every = getenv("OKILUM_VERIFY_SLOW_FSYNC_MS");
+    if (every)
+        usleep(atoi(every) * 1000);
     return real_fsync(fd);
 }
 
@@ -59,4 +69,12 @@ int lstat64(const char *path, struct stat64 *info) {
     int (*real_lstat64)(const char *, struct stat64 *) = dlsym(RTLD_NEXT, "lstat64");
     delay_metadata(path);
     return real_lstat64(path, info);
+}
+
+char *realpath(const char *path, char *resolved) {
+    char *(*real)(const char *, char *) = dlsym(RTLD_NEXT, "realpath");
+    const char *target = getenv("OKILUM_VERIFY_SLOW_HISTORY_ROOT");
+    if (target && path && strcmp(path, target) == 0)
+        delay_once(getenv("OKILUM_VERIFY_SLOW_HISTORY_MARKER"), 4);
+    return real(path, resolved);
 }

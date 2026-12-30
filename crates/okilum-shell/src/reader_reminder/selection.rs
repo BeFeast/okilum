@@ -1,130 +1,9 @@
 //! Retained selection authority for the existing reminder writer and menu.
 use super::*;
-use gpui_component::input::projection::SourceStamp;
+use okilum_shell_editor::projection::SourceStamp;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Resolve only a date span containing the actual UTF-8 hit, never a nearby date.
-/// Bound the work to this line and at most three words (the date grammar).
-pub(super) fn date_at(
-    text: &str,
-    offset: usize,
-    now: time::Date,
-) -> Option<(std::ops::Range<usize>, time::Date)> {
-    if !text.is_char_boundary(offset) || offset >= text.len() {
-        return None;
-    }
-    let mut start = offset.saturating_sub(MAX_DATE_BYTES);
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    let mut end = text.len().min(offset.saturating_add(MAX_DATE_BYTES));
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    start = text[start..offset]
-        .rfind('\n')
-        .map_or(start, |at| start + at + 1);
-    end = text[offset..end].find('\n').map_or(end, |at| offset + at);
-    let mut words = Vec::new();
-    let mut clipped = Vec::new();
-    let mut at = start;
-    for word in text[start..end].split_inclusive(char::is_whitespace) {
-        let trimmed = word.trim_matches(|c: char| !c.is_alphanumeric());
-        // The bounded window must not turn part of a longer token into a date.
-        let continues_left = at == start
-            && start > 0
-            && text[..start]
-                .chars()
-                .next_back()
-                .is_some_and(|c| !c.is_whitespace());
-        let continues_right = at + word.len() == end
-            && end < text.len()
-            && text[end..]
-                .chars()
-                .next()
-                .is_some_and(|c| !c.is_whitespace());
-        if !trimmed.is_empty() {
-            let left = at + word.find(trimmed)?;
-            // Ignore distant words without copying the document or scanning candidates there.
-            if left <= offset.saturating_add(MAX_DATE_BYTES)
-                && left + trimmed.len() + MAX_DATE_BYTES >= offset
-            {
-                let range = left..left + trimmed.len();
-                if continues_left || continues_right {
-                    clipped.push(range.clone());
-                }
-                words.push(range);
-            }
-        }
-        at += word.len();
-    }
-    let hit = words.iter().position(|word| word.contains(&offset))?;
-    let mut found = None;
-    for first in hit.saturating_sub(2)..=hit {
-        for last in hit..words.len().min(first + 3) {
-            let range = words[first].start..words[last].end;
-            if range.len() > MAX_DATE_BYTES
-                || clipped
-                    .iter()
-                    .any(|part| range.start < part.end && part.start < range.end)
-            {
-                continue;
-            }
-            // A numeric year belongs to the date, even when it is invalid.
-            // Do not silently reinterpret "1 November 20277" as next November.
-            if words
-                .get(last + 1)
-                .is_some_and(|next| text[next.clone()].chars().all(|c| c.is_ascii_digit()))
-            {
-                continue;
-            }
-            if let Some(date) = reminder_dates::parse(&text[range.clone()], now) {
-                if found
-                    .as_ref()
-                    .is_some_and(|(_, old_date)| *old_date != date)
-                {
-                    // A hit shared by different dates has no unambiguous intent.
-                    return None;
-                }
-                if found
-                    .as_ref()
-                    .is_none_or(|(old, _): &(std::ops::Range<usize>, time::Date)| {
-                        range.len() > old.len()
-                    })
-                {
-                    found = Some((range, date));
-                }
-            }
-        }
-    }
-    found
-}
-
-/// The caret's date in the editor source, read from a bounded window of the
-/// Rope around the caret: the document is never flattened for this.
-pub(super) fn date_at_caret(
-    text: &gpui_component::input::projection::SourceText,
-    caret: usize,
-    now: time::Date,
-) -> Option<(String, time::Date)> {
-    if !text.is_char_boundary(caret) {
-        return None;
-    }
-    // Wider than `date_at`'s own bound, so its token-clipping checks see the
-    // characters just outside it.
-    let reach = 2 * MAX_DATE_BYTES;
-    let mut start = caret.saturating_sub(reach);
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    let mut end = text.len().min(caret.saturating_add(reach));
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let window = text.rope().slice(start..end).to_string();
-    let (range, date) = date_at(&window, caret - start, now)?;
-    Some((window[range].to_owned(), date))
-}
+pub(super) use okilum_shell_text::reader_reminder_dates::{date_at, date_at_caret};
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Owner {
@@ -315,7 +194,7 @@ impl Request {
         cx: &mut Context<Reader>,
     ) -> bool {
         let current = self.current(reader, cx);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "reader-test-support"))]
         {
             if cx.try_global::<test_hooks::Harness>().is_none() {
                 cx.set_global(test_hooks::Harness::default());
@@ -397,7 +276,8 @@ impl Request {
             }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
+    #[cfg_attr(test, allow(dead_code))]
     pub(super) fn apply(&self, reader: &mut Reader, window: &mut Window, cx: &mut Context<Reader>) {
         if !self.preflight(reader, window, cx) {
             return;
@@ -468,7 +348,7 @@ impl Request {
         };
         let release_flag = valid.clone();
         let release = cx.on_release(move |_, _| release_flag.store(false, Ordering::Release));
-        #[cfg(test)]
+        #[cfg(any(test, feature = "reader-test-support"))]
         let hooks = test_hooks::take(cx, &self.owner.root);
         cx.spawn_in(window, async move |this, cx| {
             let owner = request.owner.clone();
@@ -477,7 +357,7 @@ impl Request {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "reader-test-support"))]
                     test_hooks::wait(&hooks, true).await;
                     anyhow::ensure!(
                         allowed.load(Ordering::Acquire),
@@ -495,7 +375,7 @@ impl Request {
                         Err(error) => return Err(error.into()),
                     }
                     let result = write::add(&owner.root, &job_drafts, &owner.destination, &line);
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "reader-test-support"))]
                     test_hooks::wait(&hooks, false).await;
                     result
                 })
@@ -505,7 +385,7 @@ impl Request {
             drop(release);
             let _ = this.update_in_own_window(cx, |reader, window, cx| {
                 let current = valid.load(Ordering::Acquire) && request.current(reader, cx);
-                #[cfg(test)]
+                #[cfg(any(test, feature = "reader-test-support"))]
                 test_hooks::complete(cx, &request.owner.root, result.is_ok(), current);
                 if !current {
                     cx.notify();
@@ -539,17 +419,17 @@ impl Reader {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "reader-test-support"))]
 pub(super) mod test_hooks {
     use super::*;
     #[derive(Default)]
-    pub(crate) struct Hooks {
+    pub struct Hooks {
         pub before: Option<async_channel::Receiver<()>>,
         pub after: Option<async_channel::Receiver<()>>,
         pub entered: Option<async_channel::Sender<()>>,
     }
     #[derive(Default)]
-    pub(crate) struct Harness {
+    pub struct Harness {
         pub queued: std::collections::HashMap<PathBuf, Hooks>,
         pub completed: std::collections::HashMap<PathBuf, Vec<(bool, bool)>>,
         pub undone: Vec<bool>,

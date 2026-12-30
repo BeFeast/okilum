@@ -69,8 +69,8 @@ except `sections` adds `markdown` and `tree` adds `nodes`):
 - `tree`: the Reader shows the first grouping level with counts. Click a
   branch to expand or collapse it, or click a leaf to open its source. Missing
   values are grouped under `(none)`. Expansion stays in memory for the view.
-  A single-block tree with `sidebar: true` also appears as the **Areas** tab,
-  where clicking a bound node opens `node_view` with the node's path bindings.
+  `sidebar: true` is still parsed, but the Reader no longer shows such a tree
+  in the sidebar; its areas come from the vault layout.
 - When `limit` cuts rows, the Reader displays `Showing N of M` in muted text
   under the section; when `budget` truncates rows, it displays
   `Output budget reached.`. No notice is shown when all matching rows are
@@ -96,8 +96,8 @@ MCP never write.
 Both surfaces are read-only and share `view_api: 0` JSON output (see
 [PROTOCOL.md](PROTOCOL.md#declarative-views)):
 
-- **CLI:** `okilum-cored view <file> [--arg k=v]... [--as-of RFC3339] [--format json|md] [--all-fields]`
-  and `okilum-cored view --validate <file|dir> [--coverage]`. Exit codes: `0`
+- **CLI:** `okilum cored view <file> [--arg k=v]... [--as-of RFC3339] [--format json|md] [--all-fields]`
+  and `okilum cored view --validate <file|dir> [--coverage]`. Exit codes: `0`
   ok, `1` error findings, `2` usage or I/O error.
 - **MCP:** `run_view {path, args?, as_of?, all_fields?}` and
   `validate_view {path}`.

@@ -77,6 +77,27 @@ pub struct Opening {
     pub continuation: String,
 }
 
+/// Byte range of a closed leading YAML or TOML envelope, including its
+/// final line ending when present. A later thematic break is never an opener.
+pub fn frontmatter_range(source: &str) -> Option<std::ops::Range<usize>> {
+    let first = source.trim_start_matches('\u{feff}');
+    let mut lines = first.split_inclusive('\n');
+    let opening = lines.next()?;
+    let delimiter = opening.lines().next()?;
+    if !matches!(delimiter, "---" | "+++") {
+        return None;
+    }
+    let mut end = source.len() - first.len() + opening.len();
+    for line in lines {
+        end += line.len();
+        let marker = line.trim_end_matches(['\r', '\n']);
+        if marker == delimiter || (delimiter == "---" && marker == "...") {
+            return Some(0..end);
+        }
+    }
+    None
+}
+
 /// Prove opener identity with the Reader's Markdown parser. A closing fence,
 /// indented code, front matter or a fence-looking code-body line cannot win.
 /// A checkbox followed by fence marks on the same line is task paragraph text;
@@ -84,11 +105,8 @@ pub struct Opening {
 /// Call only for a structural trigger, never for ordinary typed characters.
 pub fn opening_line(source: &str) -> Option<Opening> {
     let first = source.trim_start_matches('\u{feff}');
-    let mut lines = first.lines();
-    if let Some(delimiter @ ("---" | "+++")) = lines.next() {
-        if !lines.any(|line| line == delimiter || (delimiter == "---" && line == "...")) {
-            return None;
-        }
+    if matches!(first.lines().next(), Some("---" | "+++")) && frontmatter_range(source).is_none() {
+        return None;
     }
     let start = first.rfind('\n').map_or(0, |at| at + 1);
     let raw = first[start..].trim_end_matches('\r');
@@ -121,6 +139,32 @@ pub fn opening_line(source: &str) -> Option<Opening> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leading_frontmatter_range_preserves_source_bytes() {
+        for envelope in [
+            "---\nkey: value\n---",
+            "---\nkey: value\n...",
+            "+++\nkey = 'value'\n+++",
+            "\u{feff}+++\r\nk = 1\r\n+++",
+        ] {
+            for (newline, body) in [("", ""), ("\n", "body\n---"), ("\r\n", "body")] {
+                let source = format!("{envelope}{newline}{body}");
+                assert_eq!(
+                    frontmatter_range(&source),
+                    Some(0..envelope.len() + newline.len())
+                );
+            }
+        }
+        for source in [
+            "Title\n\n---\nbody\n---",
+            "+++\nkey = 1\n...",
+            "---\nkey: value\n+++",
+            "---",
+        ] {
+            assert_eq!(frontmatter_range(source), None);
+        }
+    }
 
     #[test]
     fn every_container_level_has_its_own_continuation_prefix() {

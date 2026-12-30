@@ -1,6 +1,7 @@
 //! Structured references, visible-only thumbnails and original-image expansion.
 use super::*;
 use gpui_component::WindowExt as _;
+use okilum_shell_kit::wrapped_label::wrapped_label;
 use okilum_t3::stream::{AttachmentKind, ChatAttachment, NativeClient};
 use serde_json::Value;
 use std::sync::{
@@ -323,9 +324,12 @@ impl Feed {
                         }),
                 );
             } else {
-                row = row.child(div().whitespace_normal().child(format!(
-                    "{} · {} bytes",
-                    attachment.metadata.name, attachment.metadata.size_bytes
+                row = row.child(div().whitespace_normal().child(wrapped_label(
+                    ("feed-file", index),
+                    format!(
+                        "{} · {} bytes",
+                        attachment.metadata.name, attachment.metadata.size_bytes
+                    ),
                 )));
             }
             let mut controls = h_flex().flex_wrap().gap_1();
@@ -736,12 +740,8 @@ mod tests {
         manager: Entity<ProjectView>,
     }
     impl Render for DialogHost {
-        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .relative()
-                .size_full()
-                .child(self.manager.clone())
-                .children(Root::render_dialog_layer(window, cx))
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().relative().size_full().child(self.manager.clone())
         }
     }
 

@@ -2,6 +2,8 @@
 
 Open time, scroll and outline jumps of one 10,000-line note, with budgets: [large-note/](large-note/README.md) (#653).
 
+Layout-vault cold start, parent vs head on one runner: [layout-cold-start/](layout-cold-start/README.md) (#3667).
+
 Answers two questions about scrolling a large note: **how fast** (frames per second, the same
 notes on the same host before and after a change) and **where the frame time goes** (view
 render, layout, text shaping, paint, present). Measurement only: the product code is not

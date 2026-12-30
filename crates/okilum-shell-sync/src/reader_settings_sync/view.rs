@@ -1,4 +1,5 @@
 use super::*;
+use okilum_shell_kit::wrapped_label::wrapped_label;
 use presentation::Step;
 
 /// Title and help for the Waiting step (#3533). The pairing link carries only
@@ -174,9 +175,10 @@ impl Render for SyncSettings {
                                     .flex_1()
                                     .min_w_0()
                                     .gap_1()
-                                    .child(
-                                        div().w_full().whitespace_normal().child(peer.name.clone()),
-                                    )
+                                    .child(div().w_full().whitespace_normal().child(wrapped_label(
+                                        ("sync-peer", index),
+                                        peer.name.clone(),
+                                    )))
                                     .children(presentation::computer_details(observed.vaults).map(
                                         |details| {
                                             div()
@@ -275,7 +277,10 @@ impl Render for SyncSettings {
                                 .flex_1()
                                 .min_w_0()
                                 .gap_1()
-                                .child(div().whitespace_normal().child(computer.name.clone()))
+                                .child(div().whitespace_normal().child(wrapped_label(
+                                    ("sync-computer", index),
+                                    computer.name.clone(),
+                                )))
                                 .child(div().text_xs().text_color(p.text_muted).child(format!(
                                     "{} · {}",
                                     computer.device_id,
@@ -452,7 +457,7 @@ impl Render for SyncSettings {
         if self.presentation.advanced {
             content = content.child(self.render_advanced(cx));
         }
-        let mut panel = v_flex()
+        let panel = v_flex()
             .id("sync-panel")
             .debug_selector(|| "sync-panel".into())
             .relative()
@@ -475,7 +480,6 @@ impl Render for SyncSettings {
                     .track_scroll(&self.scroll)
                     .child(content),
             );
-        panel = panel.children(gpui_component::Root::render_dialog_layer(window, cx));
         panel.into_any_element()
     }
 }
@@ -604,7 +608,7 @@ impl SyncSettings {
                     .min_w_0()
                     .whitespace_normal()
                     .text_sm()
-                    .child(status),
+                    .child(wrapped_label("sync-summary", status)),
             );
         let mut actions = h_flex().gap_2().flex_wrap().max_w_full().flex_shrink_0();
         if self.error.is_some() {
@@ -708,6 +712,23 @@ impl SyncSettings {
             );
         }
         result = result.child(line.child(actions));
+        if let Some(notice) = &self.presentation.helper_notice {
+            result = result.child(
+                div()
+                    .id("sync-helper-notice")
+                    .debug_selector(|| "sync-helper-notice".into())
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_sm()
+                    .text_color(if notice.attention {
+                        p.warning
+                    } else {
+                        p.text_muted
+                    })
+                    .child(notice.text.clone()),
+            );
+        }
         if self.error.is_some() {
             result = result.child(
                 Button::new("sync-error-details")
@@ -817,12 +838,10 @@ impl SyncSettings {
                         .flex_1()
                         .min_w_0()
                         .gap_1()
-                        .child(
-                            div()
-                                .w_full()
-                                .whitespace_normal()
-                                .child(format!("{} wants to connect", pending.name)),
-                        )
+                        .child(div().w_full().whitespace_normal().child(wrapped_label(
+                            "sync-request",
+                            format!("{} wants to connect", pending.name),
+                        )))
                         .child(
                             div()
                                 .id("sync-approval-device")
@@ -871,7 +890,7 @@ impl SyncSettings {
         let p = brand::palette(cx);
         let mut step = self.presentation.wizard.unwrap_or(Step::Start);
         if let Some(snapshot) = &self.snapshot {
-            if snapshot.pending.as_ref().is_some_and(|p| !p.incoming) {
+            if step != Step::Existing && snapshot.pending.as_ref().is_some_and(|p| !p.incoming) {
                 step = Step::Waiting;
             } else if snapshot.offer_url.is_some() && matches!(step, Step::Start | Step::Link) {
                 step = Step::Link;

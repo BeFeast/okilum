@@ -507,6 +507,7 @@ pub(crate) fn project_reusing(
         let mut checked_markers = Vec::new();
         let mut concealed = Vec::new();
         let mut previous_end = 0;
+        let mut prev_checked = 0;
         for region in &plan.regions {
             let block = region.block();
             if !valid_range(block, &source_boundaries) || block.is_empty() {
@@ -547,9 +548,12 @@ pub(crate) fn project_reusing(
                             None
                         };
                         old.is_some_and(|old| {
-                            p.checked_markers
-                                .binary_search_by_key(&old.start, |r| r.start)
-                                .is_ok_and(|i| p.checked_markers[i] == old)
+                            while prev_checked < p.checked_markers.len()
+                                && p.checked_markers[prev_checked].start < old.start
+                            {
+                                prev_checked += 1;
+                            }
+                            p.checked_markers.get(prev_checked) == Some(&old)
                         })
                     });
                     if !proven
@@ -597,44 +601,62 @@ pub(crate) fn project_reusing(
                             None
                         }
                     };
-                    for anchor in &p.anchors {
-                        if !maps(&anchor.source)
-                            .is_some_and(|mapped| anchors.iter().any(|a| a.source == mapped))
+                    let mut include = |range: Range<usize>| {
+                        if dirty {
+                            start = start.min(range.start);
+                            end = end.max(range.end);
+                        } else {
+                            start = range.start;
+                            end = range.end;
+                            dirty = true;
+                        }
+                    };
+                    // Both anchor slices are strictly sorted and disjoint, and
+                    // `maps` preserves strict ordering on every surviving anchor.
+                    let (mut old_ix, mut new_ix) = (0, 0);
+                    while old_ix < p.anchors.len() && new_ix < anchors.len() {
+                        let old_anchor = &p.anchors[old_ix];
+                        let Some(mapped) = maps(&old_anchor.source) else {
+                            include(old_anchor.source.clone());
+                            old_ix += 1;
+                            continue;
+                        };
+                        let new_anchor = &anchors[new_ix];
+                        if mapped == new_anchor.source {
+                            old_ix += 1;
+                            new_ix += 1;
+                        } else if (mapped.start, mapped.end)
+                            < (new_anchor.source.start, new_anchor.source.end)
                         {
-                            if dirty {
-                                start = start.min(anchor.source.start);
-                                end = end.max(anchor.source.end);
-                            } else {
-                                start = anchor.source.start;
-                                end = anchor.source.end;
-                                dirty = true;
-                            }
+                            include(old_anchor.source.clone());
+                            old_ix += 1;
+                        } else {
+                            include(
+                                edit.backward(new_anchor.source.start)
+                                    ..edit.backward(new_anchor.source.end),
+                            );
+                            new_ix += 1;
                         }
                     }
-                    for anchor in &anchors {
-                        if !p
-                            .anchors
-                            .iter()
-                            .any(|a| maps(&a.source).as_ref() == Some(&anchor.source))
-                        {
-                            let range = edit.backward(anchor.source.start)
-                                ..edit.backward(anchor.source.end);
-                            if dirty {
-                                start = start.min(range.start);
-                                end = end.max(range.end);
-                            } else {
-                                start = range.start;
-                                end = range.end;
-                                dirty = true;
-                            }
-                        }
+                    for old_anchor in &p.anchors[old_ix..] {
+                        include(old_anchor.source.clone());
+                    }
+                    for new_anchor in &anchors[new_ix..] {
+                        include(
+                            edit.backward(new_anchor.source.start)
+                                ..edit.backward(new_anchor.source.end),
+                        );
                     }
                     // Include anchors crossing either seam, so a replacement never
                     // cuts through a concealed range or joins a partial marker.
-                    for a in &p.anchors {
+                    let seam_start = p.anchors.partition_point(|a| a.source.end <= start);
+                    if let Some(a) = p.anchors.get(seam_start) {
                         if a.source.start <= start && start < a.source.end {
                             start = a.source.start;
                         }
+                    }
+                    let seam_end = p.anchors.partition_point(|a| a.source.end < end);
+                    if let Some(a) = p.anchors.get(seam_end) {
                         if a.source.start < end && end <= a.source.end {
                             end = a.source.end;
                         }
@@ -654,12 +676,15 @@ pub(crate) fn project_reusing(
                     let old_display = map(start, &p.anchors)..map(end, &p.anchors);
                     let mut fragment = String::new();
                     let mut cursor = new_start;
-                    for a in anchors
-                        .iter()
-                        .filter(|a| new_start <= a.source.start && a.source.end <= new_end)
-                    {
-                        fragment.push_str(&snapshot.source.slice(cursor..a.source.start));
-                        cursor = a.source.end;
+                    let first = anchors.partition_point(|a| a.source.start < new_start);
+                    for a in &anchors[first..] {
+                        if a.source.start > new_end {
+                            break;
+                        }
+                        if a.source.end <= new_end {
+                            fragment.push_str(&snapshot.source.slice(cursor..a.source.start));
+                            cursor = a.source.end;
+                        }
                     }
                     fragment.push_str(&snapshot.source.slice(cursor..new_end));
                     let display = if old_display.is_empty() && fragment.is_empty() {

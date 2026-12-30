@@ -6,26 +6,6 @@ use okilum_t3::{
     rules_refresh::{RulesOffer, RulesTarget},
 };
 
-/// On the offer button click, pass the captured offer and the currently verified
-/// Manager identity. Feed this intent through the existing durable action path,
-/// targeting `clicked.target` (including origin/project), never a later selection.
-/// Do not replace or clear the user's independent composer draft.
-///
-/// After journal preparation call `RulesRefresh::prepared` with its request ID
-/// before transport dispatch. Keep the returned receipt with the worker; pass
-/// it to `acknowledge` only on matching queue acceptance. Retry uses that same
-/// retained journal record. Neither queue acceptance nor a send failure asserts
-/// that the Manager actually reloaded rules.
-#[allow(dead_code, reason = "offer click adapter, not wired yet")]
-pub fn rules_reread_intent(
-    refresh: &RulesRefresh,
-    clicked: &RulesOffer,
-    selected: &RulesTarget,
-) -> Result<Intent, &'static str> {
-    let text = refresh.message(clicked, selected)?;
-    Ok(Intent::message(text, DispatchMode::QueueAfterActive))
-}
-
 use super::*;
 use okilum_t3::rules_refresh::{validate_rules_retry, RulesDispatch, RulesRevision};
 
@@ -419,3 +399,27 @@ impl ProjectView {
         }))
     }
 }
+
+/// Plain copy for the saved-rules notice. It never claims the Manager was told.
+pub fn rules_notice(path: &str, unready: Option<RulesUnready>, older_pending: bool) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if older_pending {
+        return "An earlier rules request is unconfirmed. Retry it before sending the latest saved rules.".into();
+    }
+    let start = format!("{name} saved. The running Manager reads its rules only when it starts.");
+    match unready {
+        None => format!("{start} Ask it to re-read them?"),
+        Some(RulesUnready::Offline) => {
+            format!(
+                "{start} It is not connected, so it was not told. Connect to ask it to re-read."
+            )
+        }
+        Some(RulesUnready::NoManager) => {
+            format!("{start} This project has no Manager set up, so nobody was told.")
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "rules_reread_tests.rs"]
+mod tests;

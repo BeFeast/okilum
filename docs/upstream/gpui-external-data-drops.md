@@ -2,6 +2,26 @@
 
 Approved by Oleg on 2026-11-17 (#1615, Q1 «Да, сначала macOS»).
 
+## GPUI 0.3.0 port (#3957, #4111)
+
+The current core and AppKit patches are
+`scripts/patches/gpui/0002-external-data-drops.diff` and
+`scripts/patches/gpui_platform_macos/0003-external-data-drops.diff`, pinned in
+`scripts/gpui-0.3.0/manifest.json`. The paths below describe the original port.
+
+GPUI 0.3.0 determines input modality before converting platform drops into
+mouse events. After keyboard editing, an AppKit drag can reach the window
+without an intervening mouse move. Keyboard modality then suppresses
+`HitboxId::is_hovered` and the drop listener misses the payload. Classify
+`DataEntered` and `DataSubmit` as mouse input at dispatch, including a submit
+without an enter. File drags and keyboard-only hover suppression are unchanged.
+
+The core drop test starts with a keystroke. The shell integration test
+`external_data_after_keyboard_in_live_preview` sends the macOS plain-text
+type through both events on a paragraph-only note. The Wayland scenario
+`scripts/verify live-preview-external-drop` drags a selection from a separate
+GTK 3 process (requires the GTK 3 runtime on the rig).
+
 ## Problem
 
 GPUI accepts only file drags from other applications. On macOS the window

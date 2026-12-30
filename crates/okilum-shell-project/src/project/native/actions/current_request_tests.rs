@@ -188,7 +188,17 @@ fn click(visual: &mut VisualTestContext, selector: &str) {
 }
 
 fn key(visual: &mut VisualTestContext, name: &str) {
-    let keystroke = gpui::Keystroke::parse(name).unwrap();
+    let keystroke = gpui::Keystroke::parse_with_os(
+        name,
+        if cfg!(target_os = "macos") {
+            gpui::OperatingSystem::Mac
+        } else if cfg!(windows) {
+            gpui::OperatingSystem::Windows
+        } else {
+            gpui::OperatingSystem::Linux
+        },
+    )
+    .unwrap();
     visual.simulate_event(gpui::KeyDownEvent {
         keystroke: keystroke.clone(),
         is_held: false,
@@ -200,7 +210,7 @@ fn key(visual: &mut VisualTestContext, name: &str) {
 
 fn wheel(visual: &mut VisualTestContext, selector: &str, delta: f32) {
     let bounds = bounds(visual, selector).unwrap();
-    visual.simulate_event(gpui::ScrollWheelEvent {
+    visual.simulate_event(gpui::ScrollEvent {
         position: bounds.center(),
         delta: gpui::ScrollDelta::Pixels(point(px(0.), px(delta))),
         ..Default::default()

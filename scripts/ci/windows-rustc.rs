@@ -8,8 +8,8 @@ use std::{
 fn portable_shaders() -> bool {
     // This wrapper is used only for native Windows packaging. Cargo identifies
     // each target in the environment even when it passes rustc an argument file.
-    env::var_os("CARGO_PKG_NAME").as_deref() == Some(OsStr::new("gpui-pre-windows"))
-        && env::var_os("CARGO_CRATE_NAME").as_deref() == Some(OsStr::new("gpui_windows"))
+    env::var_os("CARGO_PKG_NAME").as_deref() == Some(OsStr::new("gpui_renderer_d3d11"))
+        && env::var_os("CARGO_CRATE_NAME").as_deref() == Some(OsStr::new("gpui_renderer_d3d11"))
 }
 
 fn main() -> ExitCode {

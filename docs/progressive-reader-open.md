@@ -8,7 +8,7 @@ readable Markdown file without completing or sorting the inventory.
 The first document is prepared separately. Its TextView parses as a candidate while
 the previous root, content, history and focus remain active. Read publishes the
 candidate only after TextView reports successful preparation of both source and
-Reader parser configuration. Source (a saved Source session, or Settings → Editor
+Reader parser configuration. Source (a saved Source session, or Settings → Reading and editing
 → Open notes in → Edit) publishes the editor before that hidden preview parse
 finishes; the parse continues, and Read uses it when it is ready. The heading
 scan stays off the UI thread either way. Preparation readiness follows the accepted parse

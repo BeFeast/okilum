@@ -1,0 +1,863 @@
+diff --git a/crates/base/Cargo.toml b/crates/base/Cargo.toml
+index 9cb4871d..8e465ada 100644
+--- a/crates/base/Cargo.toml
++++ b/crates/base/Cargo.toml
+@@ -65,6 +65,7 @@ sys-locale = "0.3"
+ # The editor wrapper breaks where gpui's LineWrapper does (#4007).
+ icu_segmenter = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
+ unicode-bidi = "0.3.18"
++unicode-bidi-mirroring = "0.4"
+ unicode-linebreak = "0.1.5"
+ unicode-properties = "0.1.3"
+ unicode-segmentation = "1.12.0"
+diff --git a/crates/base/src/input/base/element.rs b/crates/base/src/input/base/element.rs
+index 93a903b5..b7769b5c 100644
+--- a/crates/base/src/input/base/element.rs
++++ b/crates/base/src/input/base/element.rs
+@@ -1,3 +1,5 @@
++use crate::input::bidi_geometry::{has_rtl_script, paragraph_is_rtl};
++use crate::input::paragraph_rows::{mirrored_brackets, paragraph_levels, row_pieces};
+ use crate::input::attribution::{self, Identity as TraceIdentity, Span as TraceSpan};
+ use crate::input::{
+     DiagnosticColors, DiagnosticEntry, DiagnosticSeverity, DiagnosticTag, DisplayMap,
+@@ -3629,6 +3631,11 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
+                 .display_map
+                 .buffer_line_to_display_row_range(buffer_line)
+                 .map(|rows| rows.start);
++            let paragraph = (line_item.wrapped_lines.len() > 1 && has_rtl_script(&line_text))
++                .then(|| {
++                    let rtl = paragraph_is_rtl(&line_text);
++                    (rtl, paragraph_levels(&line_text, rtl, &line_item.wrapped_lines))
++                });
+             let mut shape = |range: &Range<usize>, window: &mut Window| {
+                 let line_runs = run_index.runs_for_range(run_offset, range);
+                 let line_runs = if bg_segments.is_empty() {
+@@ -3653,6 +3660,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
+                 let mut shaped_line = window
+                     .text_system()
+                     .shape_line(sub_line, font_size, &line_runs, None);
++                if let Some((rtl, levels)) = &paragraph {
++                    shape_paragraph_row(&mut shaped_line, &line_runs, &levels[range.clone()], *rtl, window);
++                }
+                 trace.shape_finished(shape_start);
+                 expand_tabs(&mut shaped_line, tab_stop);
+
+@@ -3751,7 +3761,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
+             };
+
+             let line_layout = LineLayout::new()
+-                .inline_lines(wrapped_lines)
++                .paragraph_lines(wrapped_lines, paragraph.as_ref().map(|(_, levels)| levels.as_slice()))
+                 .wrap_indent(wrap_indent)
+                 .with_background(line_has_background)
+                 .with_whitespaces(whitespace_indicators.clone());
+@@ -5873,6 +5883,57 @@ pub(super) fn runs_for_range(
+     result
+ }
+
++/// Replace only the glyph layout. The line retains its source text and
++/// decoration runs, and the shared cache still holds the native row.
++fn shape_paragraph_row(
++    line: &mut ShapedLine,
++    runs: &[TextRun],
++    levels: &[unicode_bidi::Level],
++    rtl: bool,
++    window: &mut Window,
++) {
++    let pieces = row_pieces(&line.text, levels, rtl);
++    if pieces.is_empty() || line.text.is_empty() {
++        return;
++    }
++    let order: Vec<_> = pieces.iter().map(|piece| levels[piece.start]).collect();
++    if pieces.len() == 1 && (!order[0].is_rtl() || mirrored_brackets(&line.text).is_none()) {
++        return;
++    }
++    let mut layout = gpui::LineLayout {
++        font_size: line.font_size,
++        ascent: line.ascent,
++        descent: line.descent,
++        len: line.len,
++        ..Default::default()
++    };
++    let index = RunIndex::new(runs);
++    for i in unicode_bidi::BidiInfo::reorder_visual(&order) {
++        let range = &pieces[i];
++        let text = &line.text[range.clone()];
++        let drawn = if order[i].is_rtl() { mirrored_brackets(text) } else { None };
++        let shaped = window.text_system().shape_line(
++            drawn.unwrap_or_else(|| SharedString::new(text)),
++            line.font_size,
++            &index.runs_for_range(0, range),
++            None,
++        );
++        for run in &shaped.runs {
++            layout.runs.push(gpui::ShapedRun {
++                font_id: run.font_id,
++                glyphs: run.glyphs.iter().map(|glyph| {
++                    let mut glyph = *glyph;
++                    glyph.index += range.start;
++                    glyph.position.x += layout.width;
++                    glyph
++                }).collect(),
++            });
++        }
++        layout.width += shaped.width;
++    }
++    **line = std::sync::Arc::new(layout);
++}
++
+ /// Where a windowed line sits in the current layout.
+ struct WindowedLine<'a> {
+     visible_index: usize,
+diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
+index 57a79c9b..5f5ba2c3 100644
+--- a/crates/base/src/input/base/state.rs
++++ b/crates/base/src/input/base/state.rs
+@@ -14124,7 +14124,7 @@ mod tests {
+                 let placed = order
+                     .into_iter()
+                     .map(|i| {
+-                        let mut glyph = glyphs[i].clone();
++                        let mut glyph = glyphs[i];
+                         glyph.position.x = x;
+                         x += advances[i];
+                         glyph
+diff --git a/crates/base/src/input/base/tab_stops.rs b/crates/base/src/input/base/tab_stops.rs
+index c538df80..4ee073bf 100644
+--- a/crates/base/src/input/base/tab_stops.rs
++++ b/crates/base/src/input/base/tab_stops.rs
+@@ -120,7 +120,7 @@ fn expanded_layout(layout: &LineLayout, text: &str, stop: Pixels) -> Option<Line
+                         glyph.position.x + shift_after(glyph.index),
+                         glyph.position.y,
+                     ),
+-                    ..glyph.clone()
++                    ..*glyph
+                 })
+                 .collect(),
+         })
+diff --git a/crates/base/src/input/bidi_geometry.rs b/crates/base/src/input/bidi_geometry.rs
+index 71824e45..ec04c18c 100644
+--- a/crates/base/src/input/bidi_geometry.rs
++++ b/crates/base/src/input/bidi_geometry.rs
+@@ -85,7 +85,10 @@ impl Geometry {
+     }
+
+     pub(crate) fn from_layout(text: &str, line: &gpui::LineLayout) -> Self {
+-        let bidi = BidiInfo::new(text, None);
++        Self::from_levels(text, line, &BidiInfo::new(text, None).levels)
++    }
++
++    pub(crate) fn from_levels(text: &str, line: &gpui::LineLayout, levels: &[unicode_bidi::Level]) -> Self {
+         let boundaries: Vec<_> = text
+             .grapheme_indices(true)
+             .map(|(i, _)| i)
+@@ -126,7 +129,7 @@ impl Geometry {
+                 i <= end
+             });
+             let graphemes = &boundaries[first..last];
+-            let rtl = bidi.levels[start].is_rtl();
++            let rtl = levels[start].is_rtl();
+             let count = graphemes.len() - 1;
+             // A ligature cluster can span several graphemes. Equal subdivision is
+             // provisional: native ligature caret evidence is required before shipping.
+@@ -776,7 +779,7 @@ mod boundary_search_tests {
+                 index,
+                 is_emoji: false,
+             };
+-            glyphs.push(glyph.clone());
++            glyphs.push(glyph);
+             if let Some((offset, _)) = text[index..starts.get(n + 1).copied().unwrap_or(text.len())]
+                 .char_indices()
+                 .nth(1)
+diff --git a/crates/base/src/input/editor/display_map/text_wrapper.rs b/crates/base/src/input/editor/display_map/text_wrapper.rs
+index 0555957e..61be15e4 100644
+--- a/crates/base/src/input/editor/display_map/text_wrapper.rs
++++ b/crates/base/src/input/editor/display_map/text_wrapper.rs
+@@ -1939,24 +1939,34 @@ impl LineLayout {
+         self.wrapped_lines = wrapped_lines.into_iter().map(InputLine::from).collect();
+     }
+
+-    pub(crate) fn inline_lines(mut self, lines: SmallVec<[InputLine; 1]>) -> Self {
++    pub(crate) fn inline_lines(self, lines: SmallVec<[InputLine; 1]>) -> Self {
++        self.paragraph_lines(lines, None)
++    }
++
++    pub(crate) fn paragraph_lines(
++        mut self,
++        lines: SmallVec<[InputLine; 1]>,
++        levels: Option<&[unicode_bidi::Level]>,
++    ) -> Self {
+         self.len = lines.iter().map(|line| line.len).sum();
+         self.longest_width = lines
+             .iter()
+             .map(|line| line.width)
+             .max()
+             .unwrap_or_default();
+-        let has_rtl = lines
+-            .iter()
++        let has_rtl = levels.is_some() || lines.iter()
+             .any(|line| line.as_shaped().is_some() && needs_bidi_geometry(&line.text));
+-        self.bidi = lines
+-            .iter()
+-            .map(|line| {
+-                has_rtl
+-                    .then(|| line.as_shaped().map(Geometry::new))
+-                    .flatten()
+-            })
+-            .collect();
++        let mut start = 0;
++        self.bidi = lines.iter().map(|line| {
++            let offset = start;
++            start += line.len;
++            let shaped = line.as_shaped()?;
++            if let Some(levels) = levels {
++                Some(Geometry::from_levels(&shaped.text, shaped, &levels[offset..start]))
++            } else {
++                has_rtl.then(|| Geometry::new(shaped))
++            }
++        }).collect();
+         self.wrapped_lines = lines;
+         self
+     }
+diff --git a/crates/base/src/input/mod.rs b/crates/base/src/input/mod.rs
+index 681f9df3..d8e7b54f 100644
+--- a/crates/base/src/input/mod.rs
++++ b/crates/base/src/input/mod.rs
+@@ -12,6 +12,7 @@ pub(crate) const MASK_CHAR: char = '•';
+
+ pub mod attribution;
+ pub(crate) mod bidi_geometry;
++pub(crate) mod paragraph_rows;
+ #[path = "editor/auto_close.rs"]
+ mod auto_close;
+ mod base;
+diff --git a/crates/base/src/input/paragraph_rows.rs b/crates/base/src/input/paragraph_rows.rs
+new file mode 100644
+index 00000000..678c7701
+--- /dev/null
++++ b/crates/base/src/input/paragraph_rows.rs
+@@ -0,0 +1,62 @@
++//! Resolve paired punctuation and weak characters before soft wrapping.
++//! Byte offsets always refer to the original text, including when a glyph
++//! needs a mirrored substitute in an otherwise directionless fragment.
++use gpui::SharedString;
++use std::ops::Range;
++use unicode_bidi::{BidiClass, BidiInfo, Level, bidi_class};
++use unicode_segmentation::UnicodeSegmentation;
++
++use super::bidi_geometry::paragraph_is_rtl;
++
++pub(crate) fn paragraph_levels(text: &str, rtl: bool, rows: &[Range<usize>]) -> Vec<Level> {
++    let base = if rtl { Level::rtl() } else { Level::ltr() };
++    let mut levels = BidiInfo::new(text, Some(base)).levels;
++    // UAX #9 L1: a soft break changes the level of trailing spaces. Avoid
++    // copying the whole paragraph for every call to reordered_levels.
++    for row in rows {
++        for (i, c) in text[row.clone()].char_indices().rev() {
++            if !matches!(bidi_class(c), BidiClass::WS | BidiClass::S | BidiClass::B) {
++                break;
++            }
++            levels[row.start + i..row.start + i + c.len_utf8()].fill(base);
++        }
++    }
++    levels
++}
++
++/// Keep the platform's shaping intact when it already gives the paragraph's
++/// levels. Otherwise each piece can be shaped independently in its own direction.
++pub(crate) fn row_pieces(text: &str, levels: &[Level], rtl: bool) -> Vec<Range<usize>> {
++    // A leading number in a native RTL line can disappear on Linux (#4432).
++    // Keep that run separate even when the native direction is correct.
++    if (!rtl || levels.first().is_some_and(|level| level.is_rtl()))
++        && paragraph_is_rtl(text) == rtl
++        && BidiInfo::new(text, None).levels == levels
++    {
++        return std::iter::once(0..text.len()).collect();
++    }
++    let mut pieces = Vec::new();
++    let mut start = 0;
++    while start < text.len() {
++        let level = levels[start];
++        let end = start + levels[start..].iter().take_while(|next| **next == level).count();
++        let run = &text[start..end];
++        if level.is_rtl() && !paragraph_is_rtl(run) {
++            // Even identical signs need distinct hit targets in reverse
++            // order. Never group them across a level or grapheme boundary.
++            pieces.extend(run.grapheme_indices(true).map(|(at, sign)| {
++                start + at..start + at + sign.len()
++            }));
++        } else {
++            pieces.push(start..end);
++        }
++        start = end;
++    }
++    pieces
++}
++
++pub(crate) fn mirrored_brackets(text: &str) -> Option<SharedString> {
++    let mirrored: String = text.chars().map(unicode_bidi_mirroring::get_mirrored)
++        .collect::<Option<_>>()?;
++    (!mirrored.is_empty() && mirrored.len() == text.len()).then(|| mirrored.into())
++}
+diff --git a/crates/base/src/text/editor_host.rs b/crates/base/src/text/editor_host.rs
+index d791cb34..0c071ebc 100644
+--- a/crates/base/src/text/editor_host.rs
++++ b/crates/base/src/text/editor_host.rs
+@@ -313,15 +313,18 @@ impl EditorSink for Collector {
+         self.pieces.borrow_mut().insert(key, Vec::new());
+     }
+
+-    fn report_text_piece(&self, key: u64, start: usize, layout: &TextLayout) {
+-        self.pieces
+-            .borrow_mut()
+-            .entry(key)
+-            .or_default()
+-            .push(Piece::Text {
+-                start,
+-                layout: LayoutSnapshot::new(layout),
+-            });
++    fn report_text_piece(&self, key: u64, start: usize, layout: &TextLayout, level: Option<unicode_bidi::Level>) {
++        let mut layout = LayoutSnapshot::new(layout);
++        // Also retain the cells of Latin pieces and neutral signs in a
++        // mixed paragraph. A detached space has no native strong direction.
++        if let Some(level) = level && layout.bidi.is_none()
++            && let [line] = layout.lines.as_slice()
++        {
++            layout.bidi = Some(Rc::new(Geometry::from_levels(
++                &layout.text, &line.unwrapped_layout, &vec![level; layout.len],
++            )));
++        }
++        self.pieces.borrow_mut().entry(key).or_default().push(Piece::Text { start, layout });
+     }
+
+     fn report_box_piece(&self, key: u64, range: Range<usize>, bounds: Bounds<Pixels>) {
+@@ -654,6 +657,16 @@ impl LeafGeometry {
+         if let Some(layout) = self.whole() {
+             return whole_caret_at(layout, at);
+         }
++        if let Some(Piece::Text { start, layout }) = self.hit_piece(at)
++            && let Some(map) = &layout.bidi
++            && let Some(hit) = map.hit(at.x - layout.bounds.left())
++        {
++            return if hit.affinity == Affinity::After {
++                Caret::upstream(start + hit.index)
++            } else {
++                Caret::new(start + hit.index)
++            };
++        }
+         let index = self.index_for_position(at);
+         // The hit ends a piece (the right end of a line in the flow): stay on
+         // the line that was hit, not the next piece's.
+@@ -689,6 +702,17 @@ impl LeafGeometry {
+                 }
+             }
+             CaretAffinity::Upstream => {
++                for piece in &self.pieces {
++                    if let Piece::Text { start, layout } = piece
++                        && *start < index && index <= *start + layout.len
++                        && let Some(map) = &layout.bidi
++                        && let Some(x) = map.position(bidi_geometry::Caret {
++                            index: index - start, affinity: Affinity::After,
++                        })
++                    {
++                        return layout.bounds.origin + point(x, px(0.));
++                    }
++                }
+                 let ends = self
+                     .pieces
+                     .iter()
+@@ -701,6 +725,39 @@ impl LeafGeometry {
+         }
+     }
+
++    /// The two edges of the next visual cell on this row. The starting
++    /// edge can differ from the current offset at a directional boundary.
++    pub fn bidi_step(&self, caret: Caret, right: bool) -> Option<(usize, Caret)> {
++        if !self.is_bidi() {
++            return None;
++        }
++        let at = self.position_for_caret(caret);
++        let mut nearest = None;
++        for piece in &self.pieces {
++            let Piece::Text { start, layout } = piece else { continue };
++            let Some(map) = &layout.bidi else { continue };
++            if (layout.bounds.top() - at.y).abs() > layout.line_height / 2. {
++                continue;
++            }
++            for cell in &map.cells {
++                let edge = layout.bounds.left() + if right { cell.right } else { cell.left };
++                let distance = if right { edge - at.x } else { at.x - edge };
++                if distance <= px(0.01) || nearest.is_some_and(|(best, _)| distance >= best) {
++                    continue;
++                }
++                let first = start + cell.source.start;
++                let last = start + cell.source.end;
++                let step = if right == cell.rtl {
++                    (last, Caret::new(first))
++                } else {
++                    (first, Caret::upstream(last))
++                };
++                nearest = Some((distance, step));
++            }
++        }
++        nearest.map(|(_, step)| step)
++    }
++
+     /// Whether the leaf holds right-to-left text, whose glyphs do not run from
+     /// the left of a row in text order.
+     pub fn is_bidi(&self) -> bool {
+@@ -1462,7 +1519,7 @@ mod tests {
+     impl EditorSink for Recorder {
+         fn report(&self, _: u64, _: &TextLayout) {}
+         fn begin_pieces(&self, _: u64) {}
+-        fn report_text_piece(&self, _: u64, _: usize, _: &TextLayout) {}
++        fn report_text_piece(&self, _: u64, _: usize, _: &TextLayout, _: Option<unicode_bidi::Level>) {}
+         fn report_box_piece(&self, _: u64, _: Range<usize>, _: Bounds<Pixels>) {}
+         fn report_empty_piece(&self, _: u64, _: usize, _: Bounds<Pixels>) {}
+         fn backgrounds(&self, key: u64) -> Vec<(Range<usize>, Hsla)> {
+diff --git a/crates/base/src/text/editor_seam.rs b/crates/base/src/text/editor_seam.rs
+index 869432f0..065155ed 100644
+--- a/crates/base/src/text/editor_seam.rs
++++ b/crates/base/src/text/editor_seam.rs
+@@ -23,7 +23,7 @@ pub(crate) trait EditorSink {
+     fn begin_pieces(&self, key: u64);
+     /// One single-line text fragment of `key`, whose index 0 is the leaf's
+     /// byte `start`.
+-    fn report_text_piece(&self, key: u64, start: usize, layout: &TextLayout);
++    fn report_text_piece(&self, key: u64, start: usize, layout: &TextLayout, level: Option<unicode_bidi::Level>);
+     /// An inline atom (image, custom node) of `key` covering the leaf bytes
+     /// `range`, drawn in `bounds`.
+     fn report_box_piece(&self, key: u64, range: Range<usize>, bounds: Bounds<Pixels>);
+@@ -64,7 +64,7 @@ mod tests {
+     impl EditorSink for Nop {
+         fn report(&self, _: u64, _: &TextLayout) {}
+         fn begin_pieces(&self, _: u64) {}
+-        fn report_text_piece(&self, _: u64, _: usize, _: &TextLayout) {}
++        fn report_text_piece(&self, _: u64, _: usize, _: &TextLayout, _: Option<unicode_bidi::Level>) {}
+         fn report_box_piece(&self, _: u64, _: Range<usize>, _: Bounds<Pixels>) {}
+         fn report_empty_piece(&self, _: u64, _: usize, _: Bounds<Pixels>) {}
+         fn backgrounds(&self, _: u64) -> Vec<(Range<usize>, Hsla)> {
+diff --git a/crates/base/src/text/inline.rs b/crates/base/src/text/inline.rs
+index c70f21a8..eb74f364 100644
+--- a/crates/base/src/text/inline.rs
++++ b/crates/base/src/text/inline.rs
+@@ -637,7 +637,7 @@ pub(super) fn painted_rows(layout: &TextLayout, align: TextAlign) -> Vec<Painted
+                     boundaries.next();
+                     row = (row + 1).min(starts.len() - 1);
+                 }
+-                row_glyphs[row].push((run.font_id, glyph.clone()));
++                row_glyphs[row].push((run.font_id, *glyph));
+             }
+         }
+         for (ix, glyphs) in row_glyphs.into_iter().enumerate() {
+@@ -783,7 +783,7 @@ pub(super) struct Inline {
+     handed_over: bool,
+     /// A fragment of an editor leaf laid out by `InlineFlow`: the leaf's key
+     /// and the leaf byte offset of this text's index 0.
+-    editor_piece: Option<(u64, usize)>,
++    editor_piece: Option<(u64, usize, Option<unicode_bidi::Level>)>,
+     /// Theme slots this text paints: the link marker and the bold gradient.
+     decorations: super::TextDecorations,
+     /// Bold byte ranges painted letter by letter, decided in request_layout.
+@@ -1182,10 +1182,10 @@ impl Inline {
+         let Some(sink) = super::editor_seam::current() else {
+             return;
+         };
+-        if let Some((key, start)) = self.editor_piece {
++        if let Some((key, start, level)) = self.editor_piece {
+             let layout = self.styled_text.layout();
+             let end = start + layout.len();
+-            sink.report_text_piece(key, start, layout);
++            sink.report_text_piece(key, start, layout, level);
+             self.range_backgrounds
+                 .extend(
+                     sink.backgrounds(key)
+@@ -1337,7 +1337,7 @@ impl Inline {
+
+     /// Report this text as a fragment of the editor leaf `key`, starting at
+     /// the leaf's byte `start` (see `report_to_editor`).
+-    pub(super) fn editor_piece(mut self, piece: Option<(u64, usize)>) -> Self {
++    pub(super) fn editor_piece(mut self, piece: Option<(u64, usize, Option<unicode_bidi::Level>)>) -> Self {
+         self.editor_piece = piece;
+         self
+     }
+diff --git a/crates/base/src/text/inline_flow.rs b/crates/base/src/text/inline_flow.rs
+index 6e20e874..bf1cab4b 100644
+--- a/crates/base/src/text/inline_flow.rs
++++ b/crates/base/src/text/inline_flow.rs
+@@ -22,6 +22,7 @@ use crate::input::bidi_geometry::{
+     Geometry, has_rtl_script, paragraph_is_rtl, paragraph_is_rtl_chars,
+ };
+ use super::state::ParagraphRows;
++use crate::input::paragraph_rows::{mirrored_brackets, paragraph_levels, row_pieces};
+ use crate::text::text_view::{
+     LinkClickHandlerFn, LinkHoverHandlerFn, handle_link_click, linked_image,
+ };
+@@ -188,9 +189,6 @@ struct FlowLayoutKey {
+     typography: InlineFlowTypography,
+     table_wrap: bool,
+     code_block: bool,
+-    /// Rows that start in Latin are read in the order of their paragraph. An
+-    /// editor leaf keeps the order the platform shapes a row in.
+-    rows_as_paragraph: bool,
+ }
+
+ impl FlowLayoutKey {
+@@ -205,7 +203,6 @@ impl FlowLayoutKey {
+             && self.typography == other.typography
+             && self.table_wrap == other.table_wrap
+             && self.code_block == other.code_block
+-            && self.rows_as_paragraph == other.rows_as_paragraph
+     }
+ }
+
+@@ -250,6 +247,8 @@ enum PositionedFragment {
+         size: Size<Pixels>,
+         source_range: Range<usize>,
+         font_size: Pixels,
++        drawn: Option<SharedString>,
++        level: Option<unicode_bidi::Level>,
+         text: SharedString,
+         links: Vec<(Range<usize>, LinkMark)>,
+         highlights: Vec<(Range<usize>, InlineHighlight)>,
+@@ -370,6 +369,8 @@ enum LineFragmentKind {
+     Object(Box<MeasuredInlineObject>),
+     Text {
+         font_size: Pixels,
++        drawn: Option<SharedString>,
++        level: Option<unicode_bidi::Level>,
+         text: SharedString,
+         links: Vec<(Range<usize>, LinkMark)>,
+         highlights: Vec<(Range<usize>, InlineHighlight)>,
+@@ -699,7 +700,6 @@ impl Element for InlineFlow {
+             typography: typography.clone(),
+             table_wrap: self.table_wrap,
+             code_block: self.code_block,
+-            rows_as_paragraph: self.editor_key.is_none(),
+         });
+         let layout_state = InlineFlowLayoutState {
+             typography: typography.clone(),
+@@ -745,7 +745,7 @@ impl Element for InlineFlow {
+                                 &typography.text_style,
+                                 wrap_width,
+                                 key.table_wrap,
+-                                key.rows_as_paragraph,
++                                true,
+                                 window,
+                             )
+                         },
+@@ -902,7 +902,6 @@ impl Element for InlineFlow {
+         // A triple click anywhere in the flow selects the whole paragraph,
+         // every row of it, as it does in a paragraph of plain text.
+         let paragraph_rows = paragraph_rows(&layout, bounds);
+-        let mirrors_brackets = layout.rtl && !self.code_block && self.editor_key.is_none();
+         let mut text_fragment_count = 0;
+         for (fragment_ix, fragment) in layout.fragments.iter().enumerate() {
+             let flow_origin = bounds.origin
+@@ -965,6 +964,8 @@ impl Element for InlineFlow {
+                     source_range,
+                     font_size,
+                     text,
++                    drawn,
++                    level,
+                     links,
+                     highlights,
+                     selection_bounds,
+@@ -1049,12 +1050,10 @@ impl Element for InlineFlow {
+                     let element = element.editor_piece(
+                         editor
+                             .as_ref()
+-                            .map(|(key, _)| (*key, item_starts[*item_ix] + source_range.start)),
++                            .map(|(key, _)| (*key, item_starts[*item_ix] + source_range.start, *level)),
+                     );
+-                    let is_code = || highlights.iter().any(|(_, h)| h.code_style.is_some());
+-                    let drawn = mirrored_brackets(text).filter(|_| mirrors_brackets && !is_code());
+                     let mut element = element
+-                        .drawn_as(drawn)
++                        .drawn_as(drawn.clone())
+                         .when(!whole_lines, |element| {
+                             element.selection_bounds(Bounds::new(
+                                 point(bounds.left(), bounds.top() + selection_bounds.top()),
+@@ -1500,6 +1499,16 @@ fn layout_measured_flow(
+         MeasureItem::Text { text, .. } => text.chars(),
+         _ => "".chars(),
+     }));
++    let levels = (rows_as_paragraph && items.iter().any(|item| {
++        matches!(item, MeasureItem::Text { text, .. } if has_rtl_script(text))
++    })).then(|| {
++        // A neutral one-byte placeholder keeps offsets in flow coordinates.
++        let paragraph: String = items.iter().map(|item| match item {
++            MeasureItem::Text { text, .. } => text.as_ref(),
++            _ => "!",
++        }).collect();
++        paragraph_levels(&paragraph, rtl, &line_ranges)
++    });
+     let mut fragments = Vec::new();
+     let mut lines = Vec::with_capacity(line_ranges.len());
+     let mut empty_lines = Vec::new();
+@@ -1550,8 +1559,8 @@ fn layout_measured_flow(
+                         };
+                         let pieces = if start >= end {
+                             Vec::new()
+-                        } else if rows_as_paragraph && !is_code() {
+-                            row_pieces(&text[start..end], rtl)
++                        } else if let Some(levels) = &levels && !is_code() {
++                            row_pieces(&text[start..end], &levels[item_start + start..item_start + end], rtl)
+                         } else {
+                             vec![0..end - start]
+                         };
+@@ -1575,9 +1584,13 @@ fn layout_measured_flow(
+                         );
+                         let runs = text_runs(&subtext, text_style, &highlights);
+                         let segment_font_size = font_size * *scale;
+-                        let shaped_line =
+-                            shape_line(subtext.clone(), segment_font_size, &runs, window);
+                         let is_code = highlights.iter().any(|(_, h)| h.code_style.is_some());
++                        let drawn = levels.as_ref()
++                            .filter(|levels| !is_code && levels[item_start + start].is_rtl())
++                            .and_then(|_| mirrored_brackets(&subtext));
++                        let shaped_line = shape_line(
++                            drawn.as_ref().unwrap_or(&subtext).clone(), segment_font_size, &runs, window,
++                        );
+                         let insets = code_insets(&highlights, segment_font_size, window.rem_size());
+                         let width = shaped_line.width() + insets.left + insets.right;
+                         // Measure the run by its glyph box. The body strut already
+@@ -1632,6 +1645,8 @@ fn layout_measured_flow(
+                             kind: LineFragmentKind::Text {
+                                 font_size: segment_font_size,
+                                 text: subtext,
++                                drawn,
++                                level: levels.as_ref().map(|levels| levels[item_start + start]),
+                                 links,
+                                 highlights,
+                                 code_background,
+@@ -1721,13 +1736,29 @@ fn layout_measured_flow(
+             ));
+         }
+         lines.push((line_fragments.len(), line_width));
++        // Preserve source order for selection and the editor. Only the x
++        // positions follow L2, including a number inside an embedded RTL run.
++        let positions = levels.as_ref().filter(|_| !rtl && line_fragments.len() > 1).map(|levels| {
++            let order: Vec<_> = line_fragments.iter().map(|fragment| {
++                levels[flow.starts[fragment.item_ix] + fragment.source_range.start]
++            }).collect();
++            let mut positions = vec![Pixels::ZERO; order.len()];
++            let mut left = -hanging_left;
++            for index in unicode_bidi::BidiInfo::reorder_visual(&order) {
++                positions[index] = left;
++                left += line_fragments[index].size.width;
++            }
++            positions
++        });
+         let mut x = -hanging_left;
+         let mut right = x + line_fragments
+             .iter()
+             .map(|fragment| fragment.size.width)
+             .sum::<Pixels>();
+-        for mut fragment in line_fragments {
+-            if rtl {
++        for (index, mut fragment) in line_fragments.into_iter().enumerate() {
++            if let Some(positions) = &positions {
++                x = positions[index];
++            } else if rtl {
+                 right -= fragment.size.width;
+                 x = right;
+             }
+@@ -1771,6 +1802,8 @@ fn layout_measured_flow(
+                 LineFragmentKind::Text {
+                     font_size,
+                     text,
++                    drawn,
++                    level,
+                     links,
+                     highlights,
+                     code_background,
+@@ -1782,6 +1815,8 @@ fn layout_measured_flow(
+                     selection_bounds,
+                     font_size,
+                     text,
++                    drawn,
++                    level,
+                     links,
+                     highlights,
+                     code_background: code_background
+@@ -1916,6 +1951,8 @@ fn push_code_lines(
+         source_range: start..start + text.len(),
+         font_size,
+         text,
++        drawn: None,
++        level: None,
+         links: Vec::new(),
+         highlights,
+         selection_bounds: Bounds::new(origin, size(width, height)),
+@@ -2010,46 +2047,6 @@ fn push_bidi_code_line(
+     directions.unwrap_or_default()
+ }
+
+-/// `text`, a stretch of a row, in pieces to place one after another from the
+-/// side its paragraph, `rtl` or not, is read from.
+-///
+-/// The platform reads a row by the first letter in it, so one that starts in
+-/// Latin would run from the left also in a right-to-left paragraph. Each piece
+-/// is read the same way alone as in such a paragraph (Unicode bidi rule L2).
+-fn row_pieces(text: &str, rtl: bool) -> Vec<Range<usize>> {
+-    use unicode_bidi::BidiClass::{AL, R};
+-    let first = text.chars().next().map(unicode_bidi::bidi_class);
+-    if matches!(first, Some(R | AL)) {
+-        return vec![0..text.len()];
+-    }
+-    if !rtl {
+-        let number = leading_number(text);
+-        let pieces = [0..number, number..text.len()];
+-        return pieces.into_iter().filter(|piece| !piece.is_empty()).collect();
+-    }
+-    let right_to_left = unicode_bidi::Level::rtl();
+-    let levels = unicode_bidi::BidiInfo::new(text, Some(right_to_left)).levels;
+-    let mut pieces = Vec::new();
+-    let mut start = 0;
+-    while start < text.len() {
+-        let rest = &text[start..];
+-        let level = levels[start];
+-        let end = if !level.is_rtl() {
+-            start + levels[start..].iter().take_while(|next| **next == level).count()
+-        } else if paragraph_is_rtl(rest) {
+-            text.len()
+-        } else {
+-            // Signs without a letter to turn them: each one is a piece.
+-            let sign = rest.graphemes(true).next().unwrap_or(rest);
+-            let same = rest.graphemes(true).take_while(|next| *next == sign).count();
+-            start + same * sign.len()
+-        };
+-        pieces.push(start..end);
+-        start = end;
+-    }
+-    pieces
+-}
+-
+ /// The length of the number that text read from the right starts with. The
+ /// shaper on Linux leaves out the glyphs of such a number, so it is shaped on
+ /// its own.
+@@ -2063,30 +2060,6 @@ pub(super) fn leading_number(text: &str) -> usize {
+     levels.iter().take_while(|level| !level.is_rtl()).count()
+ }
+
+-/// Brackets as they are drawn in right-to-left text, when `text` is a piece of
+-/// nothing else. Both of a pair have the same length in bytes.
+-fn mirrored_brackets(text: &str) -> Option<SharedString> {
+-    const PAIRS: [(char, char); 6] = [
+-        ('(', ')'),
+-        ('[', ']'),
+-        ('{', '}'),
+-        ('<', '>'),
+-        ('\u{ab}', '\u{bb}'),
+-        ('\u{2039}', '\u{203a}'),
+-    ];
+-    let mirrored = text
+-        .chars()
+-        .map(|c| {
+-            PAIRS.iter().find_map(|(open, close)| match c {
+-                c if c == *open => Some(*close),
+-                c if c == *close => Some(*open),
+-                _ => None,
+-            })
+-        })
+-        .collect::<Option<String>>()?;
+-    (!mirrored.is_empty()).then(|| mirrored.into())
+-}
+-
+ /// The width of the text from byte `from` on, when it is drawn left of all
+ /// other text of `line`, as the end of right-to-left text is; else zero.
+ fn width_left_of(line: &ShapedLine, from: usize) -> Pixels {
+@@ -2175,7 +2148,7 @@ struct FlowItems<'a> {
+     starts: Vec<usize>,
+     /// Each text item's ranges, `None` for an object or an image.
+     text_ranges: Vec<Option<TextRanges<'a>>>,
+-    /// See [`FlowLayoutKey::rows_as_paragraph`].
++    /// Prose follows paragraph order. Code blocks retain their own layout.
+     rows_as_paragraph: bool,
+ }
+
+@@ -5285,3 +5258,10 @@ mod tests {
+         }
+     }
+ }
++
++#[test]
++fn paragraph_order_unicode_mirrors() {
++    for (source, drawn) in [("⟨", "⟩"), ("」", "「"), ("「", "」"), ("⟩", "⟨")] {
++        assert_eq!(mirrored_brackets(source).as_deref(), Some(drawn), "{source}");
++    }
++}
+diff --git a/crates/base/src/text/rtl_paragraph_rows_tests.rs b/crates/base/src/text/rtl_paragraph_rows_tests.rs
+index 692a3a77..8d5a3fb2 100644
+--- a/crates/base/src/text/rtl_paragraph_rows_tests.rs
++++ b/crates/base/src/text/rtl_paragraph_rows_tests.rs
+@@ -258,3 +258,44 @@ fn a_number_before_hebrew_fits_in_its_table_column() {
+         assert!(cells.iter().all(|letter| letter.cell.top() == cells[0].cell.top()));
+     });
+ }
++
++#[test]
++fn paragraph_order_hebrew_in_latin() {
++    let text = "Harbor\nנמל קטן lighthouse";
++    with_page(&text.replace('\n', "\\\n"), &[text], |page| {
++        let first = side(page, (0, text.find('נ').unwrap()), true, true);
++        let last = side(page, (0, text.find("light").unwrap()), false, true);
++        assert!(first.x < last.x, "{first:?} before {last:?}");
++    });
++}
++
++#[test]
++fn paragraph_order_nested_signs() {
++    with_row("a ((harbor) נמל)", "a ((harbor) נמל)", false, |page, row| {
++        let at = |page: &mut Page, ix| side(page, (1, row.start + ix), false, true).x;
++        assert!(at(page, 2) > at(page, 3), "outer opening is to the right of inner opening");
++        // N0 resolves the outer pair first. Its opening gives the inner
++        // pair right-to-left context, so both signs precede the word on the right.
++        assert!(at(page, 3) > at(page, 4), "inner opening is beside harbor");
++    });
++}
++
++#[test]
++fn paragraph_order_wrapped_pair() {
++    for n in 30..65 {
++        let prefix = format!("נמל a ({} ", "b".repeat(n));
++        let text = format!("{prefix}c) נמל");
++        let mut hit = false;
++        with_page(&text, &[&text], |page| {
++            let c = side(page, (0, prefix.len()), false, true);
++            let b = side(page, (0, prefix.len() - 2), false, true);
++            if c.y > b.y {
++                hit = true;
++                let close = side(page, (0, prefix.len() + 1), false, true);
++                assert!(c.x < close.x, "c) at {c:?}, {close:?}");
++            }
++        });
++        if hit { return; }
++    }
++    panic!("no wrap before c)");
++}
+diff --git a/crates/base/src/text/split_word_tests.rs b/crates/base/src/text/split_word_tests.rs
+index 16318524..e23dab2b 100644
+--- a/crates/base/src/text/split_word_tests.rs
++++ b/crates/base/src/text/split_word_tests.rs
+@@ -563,3 +563,19 @@ fn a_part_of_a_word_stays_selected_after_scrolling() {
+         assert_eq!(page.selected(), wanted);
+     });
+ }
++
++/// The layout handed to the painter mirrors isolated signs, while the
++/// selection adapter still exposes the original UTF-8.
++#[test]
++fn paragraph_order_draws_unicode_mirrors() {
++    for (open, close) in [('⟨', '⟩'), ('「', '」')] {
++        let text = format!("נמל\n{open}harbor{close}");
++        with_page(&text.replace('\n', "\\\n"), &[&text], |page| {
++            let runs = page.state.read_with(page.cx, |state, _| state.selection_adapter.painted_runs());
++            let source: String = runs.iter().map(|run| run.text().to_string()).collect();
++            let drawn: String = runs.iter().map(|run| run.layout().text()).collect();
++            assert_eq!(source, text.replace('\n', ""));
++            assert_eq!(drawn, format!("נמל{close}harbor{open}"));
++        });
++    }
++}

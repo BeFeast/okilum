@@ -1,6 +1,5 @@
 //! Outline clicks target the visible document surface, including Source/Live.
 use super::*;
-use gpui_component::input::EditorState;
 use okilum_core::document_links::HeadingEntry;
 
 use okilum_shell_text::reader_outline::{DraftCache, Snapshot};
@@ -140,7 +139,7 @@ impl Reader {
         cx: &mut Context<Self>,
     ) {
         let Some(editing) = &self.pane.editing else {
-            self.scroll_to_block(heading.target.block, cx);
+            self.jump_to_block(heading.target.block, cx);
             self.visible_markdown()
                 .read(cx)
                 .focus_handle()
@@ -191,10 +190,13 @@ impl Reader {
                     }
                 };
                 this.link_notice = None;
-                let after = input.update(cx, |input, cx| {
-                    place(input, line, window, cx);
-                    (input.source_stamp(), input.selected_range())
-                });
+                if let Some(editing) = this.pane.editing.as_ref() {
+                    place(editing, line, window, cx);
+                }
+                let after = (
+                    input.read(cx).source_stamp(),
+                    input.read(cx).selected_range(),
+                );
                 // A caret can scroll only after layout. A subsequent click,
                 // note/mode change, typed edit or caret move cancels this handoff.
                 let reader = cx.weak_entity();
@@ -215,7 +217,9 @@ impl Reader {
                         {
                             return;
                         }
-                        input.update(cx, |input, cx| place(input, line, window, cx));
+                        if let Some(editing) = reader.pane.editing.as_ref() {
+                            place(editing, line, window, cx);
+                        }
                     });
                 });
                 cx.notify();
@@ -225,19 +229,23 @@ impl Reader {
     }
 }
 
-fn place(input: &mut EditorState, line: u32, window: &mut Window, cx: &mut Context<EditorState>) {
-    input.set_cursor_position(
-        gpui_component::input::Position { line, character: 0 },
-        window,
-        cx,
-    );
-    input.scroll_line_to_top(line as usize, cx);
+/// Put the caret at the start of `line` and that line at the top of the
+/// painted viewport (the Live Preview host or the native input).
+fn place(editing: &crate::reader_editor::Editing, line: u32, window: &mut Window, cx: &mut App) {
+    editing.input().update(cx, |input, cx| {
+        input.set_cursor_position(
+            gpui_component::input::Position { line, character: 0 },
+            window,
+            cx,
+        )
+    });
+    editing.scroll_line_to_top(line as usize, cx);
 }
 
 #[cfg(test)]
 mod tests {
     // The GPUI Reader outline tests run in the separate integration harness
-    // tests/reader_outline.rs (#3517) through the `fixture` entry points.
+    // tests/reader.rs (reader_outline) (#3517) through the `fixture` entry points.
     use super::*;
     use ::core::prelude::v1::test;
 

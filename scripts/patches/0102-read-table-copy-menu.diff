@@ -1,7 +1,9 @@
+diff --git a/crates/base/src/text/format/markdown.rs b/crates/base/src/text/format/markdown.rs
+index 56be8324..3c5d83bc 100644
 --- a/crates/base/src/text/format/markdown.rs
 +++ b/crates/base/src/text/format/markdown.rs
-@@ -572,6 +572,11 @@
-                     parse_table_row(&mut table, row, cx);
+@@ -2061,6 +2061,11 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
+                     parse_table_row(source, &mut table, row, cx);
                  }
              });
 +            table.source = val
@@ -10,128 +12,144 @@
 +                .and_then(|pos| source.get(pos.start.offset..pos.end.offset))
 +                .map(|text| SharedString::from(text.to_string()));
              table.span = new_span(val.position, cx);
-
+ 
              BlockNode::Table(table)
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index a8245383..1bf448ec 100644
 --- a/crates/base/src/text/node.rs
 +++ b/crates/base/src/text/node.rs
-@@ -977,6 +977,8 @@
+@@ -2293,6 +2293,8 @@ pub struct Table {
      pub(crate) children: Vec<TableRow>,
      pub(crate) column_aligns: Vec<ColumnumnAlign>,
      pub(crate) span: Option<Span>,
 +    /// The exact source bytes the table was parsed from (its `span`).
 +    pub(crate) source: Option<SharedString>,
-     /// What a table renders the same on every frame (shared across clones,
-     /// like a code block's highlights): its measured column widths and its
-     /// `table_actions` snapshot. Not part of the table's identity.
-@@ -1626,6 +1628,23 @@
-     out
+     /// The [`TableData`] handed to the `table_actions` hook, kept between
+     /// frames; see [`Table::cached_table_data`].
+     pub(crate) table_data_cache: TableDataCache,
+@@ -3262,6 +3264,7 @@ pub(crate) struct NodeContext {
+     pub(crate) code_block_highlighter: Option<Arc<CodeBlockHighlighterFn>>,
+     pub(crate) table_actions: Option<Arc<TableActionsFn>>,
+     pub(crate) table_cell_press: Option<Arc<super::text_view::TableCellPressFn>>,
++    pub(crate) table_secondary_press: Option<Arc<super::text_view::TableSecondaryPressFn>>,
+     pub(crate) image_source: Option<Arc<super::text_view::ImageSourceFn>>,
+     pub(crate) link_click_handler: Option<Arc<LinkClickHandlerFn>>,
+     /// Replaces each link before it is drawn; links are kept as written when
+@@ -4102,6 +4105,25 @@ fn slice_backgrounds(
+     slice_ranges(backgrounds, start, end, |range, color| (range, *color))
  }
-
+ 
 +/// The secondary-press listener for a whole table, when a
 +/// [`crate::text::TextView::on_table_secondary_press`] hook is installed.
-+/// The snapshot is the table's cached frame data, so it costs nothing per frame.
++/// The snapshot is the table's cached data, so it costs nothing per frame.
 +fn table_secondary_press(
 +    table: &Table,
 +    node_cx: &NodeContext,
 +) -> Option<impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static> {
 +    let f = node_cx.table_secondary_press.clone()?;
 +    let press = super::text_view::TableSecondaryPress::new(
-+        table.frame_data(false),
++        table.cached_table_data(),
 +        table.source.clone(),
 +    );
-+    Some(move |event: &gpui::MouseDownEvent, window: &mut Window, cx: &mut App| {
-+        f(&press, event, window, cx)
-+    })
++    Some(
++        move |event: &gpui::MouseDownEvent, window: &mut Window, cx: &mut App| {
++            f(&press, event, window, cx)
++        },
++    )
 +}
 +
- /// The press listener for table cell (`row`, `column`), when a
- /// [`crate::text::TextView::on_table_cell_press`] hook is installed.
- fn cell_press(
-@@ -1657,6 +1676,7 @@
-     pub(crate) code_block_highlighter: Option<Arc<CodeBlockHighlighterFn>>,
-     pub(crate) table_actions: Option<Arc<TableActionsFn>>,
-     pub(crate) table_cell_press: Option<Arc<super::text_view::TableCellPressFn>>,
-+    pub(crate) table_secondary_press: Option<Arc<super::text_view::TableSecondaryPressFn>>,
-     pub(crate) link_presentation: Option<Arc<super::text_view::LinkPresentationFn>>,
-     pub(crate) link_click_handler: Option<Arc<LinkClickHandlerFn>>,
-     pub(crate) link_hover_handler: Option<Arc<super::text_view::LinkHoverHandlerFn>>,
-@@ -2700,6 +2720,9 @@
-                     }
-                     let frame = div()
-                         .debug_selector(|| "table-content-frame".into())
-+                        .when_some(table_secondary_press(table, node_cx), |this, f| {
-+                            this.on_mouse_down(MouseButton::Right, f)
-+                        })
-                         .relative()
-                         .child(horizontal_scroll_area(
-                             ("table", options.ix),
-@@ -2864,6 +2887,9 @@
-             .child(
-                 div()
-                     .id(("table", options.ix))
-+                    .when_some(table_secondary_press(table, node_cx), |this, f| {
-+                        this.on_mouse_down(MouseButton::Right, f)
-+                    })
-                     .w_full()
-                     .bg(cx.theme().tokens.colors.surface)
-                     .border_1()
-@@ -3059,6 +3085,7 @@
+ /// A table column's cell widths for layout, excluding the divider after it.
+ struct TableColumn {
+     /// The width that fits the content on its widest line.
+@@ -4972,6 +4994,9 @@ impl BlockNode {
+             }
+             let frame_div = div()
+                 .debug_selector(|| "table-content-frame".into())
++                .when_some(table_secondary_press(table, node_cx), |this, f| {
++                    this.on_mouse_down(MouseButton::Right, f)
++                })
+                 .relative()
+                 .child(horizontal_scroll_area(
+                     block_element_id("table", table.span, options.ix),
+@@ -5073,6 +5098,9 @@ impl BlockNode {
+                 // Scopes the row ids to this table, as the scroll area's id
+                 // does, so rows of two tables never share hover state.
+                 .id(block_element_id("table", table.span, options.ix))
++                .when_some(table_secondary_press(table, node_cx), |this, f| {
++                    this.on_mouse_down(MouseButton::Right, f)
++                })
+                 .w_full()
+                 .overflow_hidden()
+                 .refine_style(&frame)
+@@ -6880,6 +6908,7 @@ mod tests {
              }],
              column_aligns: vec![],
              span: None,
 +            source: None,
-             frame_cache: Default::default(),
+             table_data_cache: TableDataCache::default(),
+             column_widths_cache: TableColumnWidthsCache::default(),
          };
-         let node_cx = NodeContext {
-@@ -3424,6 +3451,7 @@
+@@ -6937,6 +6966,7 @@ mod tests {
+             }],
+             column_aligns: vec![],
+             span: None,
++            source: None,
+             table_data_cache: TableDataCache::default(),
+             column_widths_cache: TableColumnWidthsCache::default(),
+         };
+@@ -7532,6 +7562,7 @@ mod tests {
              ],
              column_aligns: vec![ColumnumnAlign::Left, ColumnumnAlign::Right],
              span: None,
 +            source: None,
-             frame_cache: Default::default(),
+             table_data_cache: TableDataCache::default(),
+             column_widths_cache: TableColumnWidthsCache::default(),
          };
-         let block = BlockNode::Table(table);
-@@ -3450,6 +3478,7 @@
+@@ -7581,6 +7612,7 @@ mod tests {
                  .collect(),
              column_aligns,
              span: None,
 +            source: None,
-             frame_cache: Default::default(),
+             table_data_cache: TableDataCache::default(),
+             column_widths_cache: TableColumnWidthsCache::default(),
          }
-     }
+diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
+index 93fd4c7b..555a56a6 100644
 --- a/crates/base/src/text/state.rs
 +++ b/crates/base/src/text/state.rs
-@@ -124,6 +124,8 @@
+@@ -158,6 +158,8 @@ pub struct TextViewState {
      pub(super) code_block_highlighter: Option<std::sync::Arc<CodeBlockHighlighterFn>>,
      pub(super) table_actions: Option<std::sync::Arc<TableActionsFn>>,
      pub(super) table_cell_press: Option<std::sync::Arc<super::text_view::TableCellPressFn>>,
 +    pub(super) table_secondary_press:
 +        Option<std::sync::Arc<super::text_view::TableSecondaryPressFn>>,
-     pub(super) link_presentation: Option<std::sync::Arc<super::text_view::LinkPresentationFn>>,
-     pub(super) link_hover_handler: Option<Arc<super::text_view::LinkHoverHandlerFn>>,
+     pub(super) image_source: Option<std::sync::Arc<super::text_view::ImageSourceFn>>,
      pub(super) link_click_handler: Option<std::sync::Arc<LinkClickHandlerFn>>,
-@@ -305,6 +307,7 @@
+     // Only views with a selection handler build reports.
+@@ -307,6 +309,7 @@ impl TextViewState {
              code_block_highlighter: None,
              table_actions: None,
              table_cell_press: None,
 +            table_secondary_press: None,
              link_click_handler: None,
-             link_hover_handler: None,
-             link_presentation: None,
-@@ -1099,6 +1102,7 @@
-         node_cx.code_block_highlighter = self.code_block_highlighter.clone();
-         node_cx.table_actions = self.table_actions.clone();
-         node_cx.table_cell_press = self.table_cell_press.clone();
-+        node_cx.table_secondary_press = self.table_secondary_press.clone();
-         node_cx.link_click_handler = self.link_click_handler.clone();
-         node_cx.link_hover_handler = self.link_hover_handler.clone();
-         node_cx.link_presentation = self.link_presentation.clone();
+             reports_selection: false,
+             selection_report_pending: false,
+@@ -1883,6 +1886,7 @@ impl Render for TextViewState {
+             code_block_highlighter: self.code_block_highlighter.clone(),
+             table_actions: self.table_actions.clone(),
+             table_cell_press: self.table_cell_press.clone(),
++            table_secondary_press: self.table_secondary_press.clone(),
+             link_click_handler: self.link_click_handler.clone(),
+             link_hook: self.link_hook.clone(),
+             link_presentation: self.link_presentation.clone(),
+diff --git a/crates/base/src/text/text_view.rs b/crates/base/src/text/text_view.rs
+index 149841b5..4c22cd34 100644
 --- a/crates/base/src/text/text_view.rs
 +++ b/crates/base/src/text/text_view.rs
-@@ -98,6 +98,34 @@
- pub(crate) type TableCellPressFn =
-     dyn Fn(TableCellPress, &gpui::MouseDownEvent, &mut Window, &mut App) + Send + Sync;
-
+@@ -110,6 +110,34 @@ impl TextViewDefaults {
+ pub(crate) type TableActionsFn =
+     dyn Fn(&TableData, &mut Window, &mut App) -> AnyElement + Send + Sync;
+ 
 +/// A secondary (right) press anywhere on a rendered Markdown table: the
 +/// snapshot of the pressed table and the exact source bytes it was parsed from.
 +#[derive(Debug, Clone)]
@@ -160,45 +178,45 @@
 +pub(crate) type TableSecondaryPressFn =
 +    dyn Fn(&TableSecondaryPress, &gpui::MouseDownEvent, &mut Window, &mut App) + Send + Sync;
 +
- pub(crate) type LinkHoverHandlerFn =
-     dyn Fn(&SharedString, bool, gpui::Point<Pixels>, &mut Window, &mut App) + Send + Sync;
-
-@@ -157,6 +185,7 @@
+ pub(crate) type ImageSourceFn = dyn Fn(&gpui::SharedUri) -> gpui::ImageSource + Send + Sync;
+ 
+ pub(crate) type LinkFn = dyn Fn(&Link, &App) -> Option<Link> + Send + Sync;
+@@ -336,6 +364,7 @@ pub struct TextView {
      code_block_highlighter: Option<Arc<CodeBlockHighlighterFn>>,
      table_actions: Option<Arc<TableActionsFn>>,
      table_cell_press: Option<Arc<TableCellPressFn>>,
 +    table_secondary_press: Option<Arc<TableSecondaryPressFn>>,
      link_click_handler: Option<Arc<LinkClickHandlerFn>>,
-     link_hover_handler: Option<Arc<LinkHoverHandlerFn>>,
+     link_hook: Option<Arc<LinkFn>>,
      link_presentation: Option<Arc<LinkPresentationFn>>,
-@@ -205,6 +234,7 @@
+@@ -394,6 +423,7 @@ impl TextView {
              code_block_highlighter: None,
              table_actions: None,
              table_cell_press: None,
 +            table_secondary_press: None,
              link_click_handler: None,
-             link_hover_handler: None,
+             link_hook: None,
              link_presentation: None,
-@@ -230,6 +260,7 @@
+@@ -429,6 +459,7 @@ impl TextView {
              code_block_highlighter: None,
              table_actions: None,
              table_cell_press: None,
 +            table_secondary_press: None,
              link_click_handler: None,
-             link_hover_handler: None,
+             link_hook: None,
              link_presentation: None,
-@@ -255,6 +286,7 @@
+@@ -464,6 +495,7 @@ impl TextView {
              code_block_highlighter: None,
              table_actions: None,
              table_cell_press: None,
 +            table_secondary_press: None,
              link_click_handler: None,
-             link_hover_handler: None,
+             link_hook: None,
              link_presentation: None,
-@@ -382,6 +414,20 @@
+@@ -668,6 +700,20 @@ impl TextView {
          self
      }
-
+ 
 +    /// Observe secondary (right) presses anywhere on a rendered table, for a
 +    /// table context menu. Layout is unchanged; the host decides whether the
 +    /// press propagates to the elements around the table.
@@ -213,20 +231,96 @@
 +        self
 +    }
 +
-     /// Style and explain links without replacing their text or selection runs.
-     pub fn link_presentation<F>(mut self, presentation: F) -> Self
-     where
-@@ -641,6 +687,7 @@
-             state.code_block_highlighter = code_block_highlighter.clone();
+     /// Handle pointer events on rendered links.
+     ///
+     /// The handler receives the resolved URL and the original GPUI click event.
+@@ -1104,6 +1150,7 @@ impl Element for TextView {
+             state.code_block_highlighter = code_block_highlighter;
              state.table_actions = self.table_actions.clone();
              state.table_cell_press = self.table_cell_press.clone();
 +            state.table_secondary_press = self.table_secondary_press.clone();
              state.link_click_handler = self.link_click_handler.clone();
-             state.link_hover_handler = self.link_hover_handler.clone();
+             state.link_hook = self.link_hook.clone();
              state.link_presentation = self.link_presentation.clone();
+@@ -3814,6 +3861,73 @@ mod tests {
+         );
+     }
+ 
++    #[gpui::test]
++    fn table_secondary_press_reports_table_data_and_exact_source(cx: &mut TestAppContext) {
++        use gpui::MouseButton;
++        use std::sync::{Arc, Mutex};
++
++        const SOURCE: &str = "| Name | Value |\n| :--- | ---: |\n| a \\| b | **42** |";
++
++        struct SecondaryPressRoot {
++            scroll: bool,
++            captured: Arc<Mutex<Vec<super::TableSecondaryPress>>>,
++        }
++
++        impl Render for SecondaryPressRoot {
++            fn render(
++                &mut self,
++                _window: &mut Window,
++                _cx: &mut Context<Self>,
++            ) -> impl IntoElement {
++                let captured = self.captured.clone();
++                let mut table_style = StyleRefinement::default();
++                if self.scroll {
++                    table_style.overflow.x = Some(Overflow::Scroll);
++                }
++
++                div().w(px(320.)).child(
++                    TextView::markdown("table-secondary-press", SOURCE)
++                        .style(TextViewStyle::default().with_table(table_style))
++                        .on_table_secondary_press(move |press, _, _, _| {
++                            if let Ok(mut captured) = captured.lock() {
++                                captured.push(press.clone());
++                            }
++                        }),
++                )
++            }
++        }
++
++        cx.update(crate::init);
++        for scroll in [false, true] {
++            let captured = Arc::new(Mutex::new(Vec::new()));
++            let (_, cx) = cx.add_window_view({
++                let captured = captured.clone();
++                move |_, _| SecondaryPressRoot { scroll, captured }
++            });
++            let cx: &mut VisualTestContext = cx;
++
++            cx.run_until_parked();
++            cx.update(|window, cx| {
++                let _ = window.draw(cx);
++            });
++
++            let cell = cx
++                .debug_bounds("table-cell-1-0")
++                .expect("table cell should be painted");
++            cx.simulate_mouse_down(cell.center(), MouseButton::Right, Default::default());
++
++            let captured = captured.lock().expect("captured secondary press");
++            assert_eq!(
++                captured.len(),
++                1,
++                "right press should fire once (scroll: {scroll})"
++            );
++            assert_eq!(captured[0].data().headers, vec!["Name", "Value"]);
++            assert_eq!(captured[0].data().rows, vec![vec!["a | b", "42"]]);
++            assert_eq!(captured[0].source(), Some(SOURCE));
++        }
++    }
++
+     /// A task under each list marker, one of them nested.
+     const TASK_LIST: &str =
+         "- [ ] Open\n  - [x] Nested\n* [X] Star\n+ [ ] Plus\n1. [x] One\n2) [ ] Two\n";
+diff --git a/crates/component/src/text/compat.rs b/crates/component/src/text/compat.rs
+index db9be0d0..56f743c5 100644
 --- a/crates/component/src/text/compat.rs
 +++ b/crates/component/src/text/compat.rs
-@@ -118,6 +118,17 @@
+@@ -188,6 +188,17 @@ impl TextView {
          self.inner = self.inner.on_table_cell_press(f);
          self
      }
@@ -242,14 +336,18 @@
 +        self
 +    }
      /// Handles link clicks instead of opening the URL.
-     pub fn link_presentation<F>(mut self, f: F) -> Self
+     pub fn on_link_click<F>(mut self, f: F) -> Self
      where
+diff --git a/crates/component/src/text/mod.rs b/crates/component/src/text/mod.rs
+index 6d72972c..5c67610f 100644
 --- a/crates/component/src/text/mod.rs
 +++ b/crates/component/src/text/mod.rs
-@@ -10,5 +10,5 @@
-     LinkPresentation, MarkdownBlockParserFn, MarkdownBlockRenderFn, MarkdownExtensions,
-     MarkdownNode, MarkdownParseContext, MarkdownPlugin, SelectionFormat, TableCellPress, TableData,
--    TextViewState, markdown_ast,
-+    TableSecondaryPress, TextViewState, markdown_ast,
+@@ -12,7 +12,7 @@ pub use gpui_base::text::{
+     CaretAffinity, InlineElement, InlineRenderContext, LinkPresentation, MarkdownBlockParserFn,
+     MarkdownBlockRenderFn, MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin,
+     RangeHighlight, RangeHighlightError, RenderedText, SelectionFormat, SourceHit, TableCellPress,
+-    TableData, TaskToggleEvent, TextViewMotion, TextViewState, markdown_ast,
++    TableData, TableSecondaryPress, TaskToggleEvent, TextViewMotion, TextViewState, markdown_ast,
  };
  pub use style::TextViewStyle;
+ 

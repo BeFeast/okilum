@@ -9,7 +9,8 @@ preferences:
 ready_text: Workspace entry
 rig:
   persistent_pointer: true
-region: [0, 38, 790, 710]
+# The vault root has no Manager pane, so the card's date is at the far right.
+region: [0, 38, 1366, 710]
 t3_projects:
   projects:
     - {id: grove, title: Grove Desk, workspaceRoot: '{vault}'}
@@ -36,7 +37,7 @@ steps:
     text_absent: Quartz models arrive
   - id: issue-note
     click_word: Juniper
-    click_region: [20, 100, 760, 400]
+    click_region: [0, 38, 790, 710]
     wait: 2
     region: [0, 38, 1366, 710]
     text_order: [Project highlights, Full coverage]

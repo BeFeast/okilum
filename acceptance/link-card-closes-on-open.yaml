@@ -1,0 +1,33 @@
+# #4171: opening a file from a note's link leaves no hover card over the file.
+appearance: light
+preferences: {note_open_mode: read}
+rig: {persistent_pointer: true}
+open: Harbor.md
+ready_text: Lantern light
+wait_for_vault: 20
+region: [280, 40, 806, 650]
+generate:
+  - path: Harbor.md
+    kind: text
+    text: |
+      # Harbor
+
+      [Traits](code/traits.rs)
+
+      Lantern light.
+  - path: code/traits.rs
+    kind: text
+    text: |
+      // Cedar source
+      pub trait Orchard {}
+steps:
+  - id: card-over-link
+    hover_word: Traits
+    hover_region: [340, 170, 200, 60]
+    wait: 0.8
+    text: Copy path
+  - id: opened-by-click
+    click: [376, 196]
+    wait: 2
+    text: Cedar source
+    text_absent: Copy path

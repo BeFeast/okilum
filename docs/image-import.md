@@ -3,7 +3,7 @@
 Approved scope: #1743, 29 October 2026. Applies to images pasted into notes,
 file paste/drop, and local, data and downloaded images in pasted rich text.
 
-Settings → Editor holds one app-wide policy for every vault:
+Settings → Files and images holds one app-wide policy for every vault:
 
 - Convert images to WebP: on by default.
 - Image quality: 85 by default, bounded to 1–100.

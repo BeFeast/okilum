@@ -21,22 +21,18 @@ impl CodePreview {
                 if bytes > MAX_BYTES {
                     return anyhow::Ok(Loaded::TooLarge(bytes));
                 }
-                Ok(
-                    match String::from_utf8({
-                        use std::io::Read as _;
-                        let mut bytes = Vec::new();
-                        std::fs::File::open(&path)?
-                            .take(MAX_BYTES + 1)
-                            .read_to_end(&mut bytes)?;
-                        if bytes.len() as u64 > MAX_BYTES {
-                            return Ok(Loaded::TooLarge(bytes.len() as u64));
-                        }
-                        bytes
-                    }) {
-                        Ok(text) => Loaded::Text(text),
-                        Err(_) => Loaded::Unsupported,
-                    },
-                )
+                use std::io::Read as _;
+                let mut bytes = Vec::new();
+                std::fs::File::open(&path)?
+                    .take(MAX_BYTES + 1)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > MAX_BYTES {
+                    return Ok(Loaded::TooLarge(bytes.len() as u64));
+                }
+                Ok(match okilum_core::text_encoding::decode(&bytes) {
+                    Ok((text, encoding)) => Loaded::Text(text.into_owned(), encoding),
+                    Err(error) => Loaded::Unsupported(error),
+                })
             })();
             (loaded, association)
         });
@@ -50,9 +46,13 @@ impl CodePreview {
                 let json = this.json_routed || is_json(&this.rel);
                 let language = this.source_language();
                 this.state = match result {
-                    Ok(Loaded::Text(text)) => {
+                    Ok(Loaded::Text(text, encoding)) => {
                         this.source_bytes = Some(text.len());
-                        this.encoding_reason = xml_encoding_refusal(&this.rel, &text);
+                        this.encoding_reason = if encoding.read_only() {
+                            Some(okilum_core::text_encoding::UTF16_READ_ONLY.into())
+                        } else {
+                            xml_encoding_refusal(&this.rel, &text)
+                        };
                         let range = document::first_page(&text);
                         this.paged = range.end < text.len();
                         this.find.update(cx, |find, cx| {
@@ -97,9 +97,7 @@ impl CodePreview {
                             view::size(bytes as usize)
                         ))
                     }
-                    Ok(Loaded::Unsupported) => {
-                        State::Message("This file cannot be previewed as text.".into())
-                    }
+                    Ok(Loaded::Unsupported(error)) => State::Message(error.to_string()),
                     Err(_) => State::Message("This file could not be read.".into()),
                 };
                 this.admit_table_when_raw_unavailable(window, cx);
@@ -239,6 +237,7 @@ impl CodePreview {
                     return;
                 }
                 if json
+                    && this.encoding_reason.is_none()
                     && raw.semantic
                     && raw
                         .text

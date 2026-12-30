@@ -1,8 +1,10 @@
+diff --git a/crates/base/src/text/inline.rs b/crates/base/src/text/inline.rs
+index 1c878d23..8d21844a 100644
 --- a/crates/base/src/text/inline.rs
 +++ b/crates/base/src/text/inline.rs
-@@ -916,8 +916,11 @@
-             }
-         });
+@@ -1963,8 +1963,11 @@ impl Element for Inline {
+             });
+         }
  
 -        if !is_selection {
 -            // click to open link

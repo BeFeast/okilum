@@ -2,11 +2,39 @@
 use super::*;
 
 pub(super) mod gallery;
-mod thumb_code;
-mod thumb_markdown;
 
+use okilum_shell_kit::reader_recent_order::{draft_row, with_history_times};
+use okilum_shell_kit::reader_recent_order::{merge, note_title, outside_history_rows};
+use okilum_shell_kit::reader_recent_order::{outside_row as external_entry, RECENT_GALLERY_LIMIT};
+use okilum_shell_kit::recent_gallery_ui;
 const MRU_LIMIT: usize = 100;
 const HOLD_DELAY: Duration = Duration::from_millis(200);
+
+#[track_caller]
+pub(super) fn list_hover(
+    row: Stateful<Div>,
+    root: &Path,
+    entry: reader_title_nav::Entry,
+) -> okilum_shell_kit::recent_hover::FileRow<gallery::Preview> {
+    okilum_shell_kit::recent_hover::FileRow::new(
+        row,
+        entry,
+        root,
+        vault_name::shown,
+        hover_load,
+        gallery::hover_preview,
+    )
+}
+
+pub(super) fn hover_load(root: &Path, path: &str) -> Result<gallery::Preview, SharedString> {
+    gallery::load(root, path).map_err(|error| format!("Preview unavailable: {error}").into())
+}
+
+impl Reader {
+    pub(super) fn list_preview_entry(&self, path: &str, label: String) -> reader_title_nav::Entry {
+        okilum_shell_kit::recent_hover::file_entry(path, label, &self.sidebar.recent)
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct RecentDocument {
@@ -50,10 +78,9 @@ pub(super) struct Switcher {
     /// drafts, files opened in other vaults, and files opened on their own.
     /// Absolute paths; read off the UI thread whenever the gallery opens.
     external: Vec<reader_title_nav::Entry>,
+    /// Newest recorded time of current-vault files, standalone opens included (#3752).
+    current_times: std::collections::HashMap<String, u64>,
     archived_drafts: Vec<reader_untitled::Listed>,
-    /// Maps an external vault note's absolute path to its `(vault_root, relative_path)`
-    /// so clicking it opens in its owning vault (#3434).
-    external_vault_targets: std::collections::HashMap<String, (PathBuf, String)>,
     external_generation: u64,
 }
 impl Switcher {
@@ -119,7 +146,7 @@ impl Switcher {
         self.gallery_open || self.visible
     }
 
-    #[cfg(test)]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     pub(super) fn gallery_selection(&self, cx: &App) -> Option<String> {
         self.gallery
             .as_ref()?
@@ -129,7 +156,7 @@ impl Switcher {
             .map(str::to_owned)
     }
 
-    #[cfg(test)]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     pub(super) fn gallery_paths(&self) -> Vec<&str> {
         self.gallery.as_ref().map_or_else(Vec::new, |session| {
             session
@@ -190,18 +217,6 @@ mod lifecycle {
             _ => false,
         }
     }
-    pub(super) fn columns(viewport: f32) -> usize {
-        (((viewport.min(800.) - 32. + 12.) / 252.).floor() as usize).max(1)
-    }
-    pub(super) fn step(key: &str, columns: usize) -> Option<isize> {
-        match key {
-            "left" => Some(-1),
-            "right" => Some(1),
-            "up" => Some(-(columns.max(1) as isize)),
-            "down" => Some(columns.max(1) as isize),
-            _ => None,
-        }
-    }
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -215,67 +230,7 @@ mod lifecycle {
             assert!(!same_inventory(Some(&first), None));
             assert!(same_inventory::<Vec<&str>>(None, None));
         }
-        #[test]
-        fn arrows_follow_actual_gallery_columns_without_capturing_text() {
-            assert_eq!((columns(1600.), columns(600.), columns(300.)), (3, 2, 1));
-            assert_eq!(step("down", columns(600.)), Some(2));
-            assert_eq!(step("up", columns(300.)), Some(-1));
-            assert_eq!(step("left", 3), Some(-1));
-            assert_eq!(step("a", 3), None);
-        }
     }
-}
-
-/// A Recent card for a file outside the vault inventory, by absolute path.
-fn external_entry(
-    path: &str,
-    age: Option<String>,
-    unsaved: bool,
-    label: Option<String>,
-    location: Option<String>,
-) -> reader_title_nav::Entry {
-    let file = Path::new(path);
-    let name = |path: Option<&Path>| {
-        path.and_then(Path::file_name)
-            .map(|name| name.to_string_lossy().into_owned())
-    };
-    reader_title_nav::Entry {
-        path: path.to_owned(),
-        label: label
-            .or_else(|| name(Some(file)))
-            .unwrap_or_else(|| path.to_owned()),
-        location: location.or_else(|| (!unsaved).then(|| name(file.parent())).flatten()),
-        age,
-        folder: false,
-        unsaved,
-    }
-}
-
-/// Bounded first-heading title for a cross-vault Markdown note; falls back to stem.
-fn external_note_title(file: &Path) -> Option<String> {
-    let ext = file.extension().and_then(|e| e.to_str())?;
-    if !ext.eq_ignore_ascii_case("md") {
-        return None;
-    }
-    if let Ok(mut fh) = std::fs::File::open(file) {
-        use std::io::Read as _;
-        let mut buf = [0u8; 4096];
-        if let Ok(n) = fh.read(&mut buf) {
-            if let Ok(text) = std::str::from_utf8(&buf[..n]) {
-                for line in text.lines() {
-                    let trimmed = line.trim();
-                    if let Some(rest) = trimmed.strip_prefix('#') {
-                        let heading = rest.trim_start_matches('#').trim();
-                        if !heading.is_empty() {
-                            return Some(heading.to_owned());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    file.file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
 }
 
 fn external_vault_location(root: &Path, relative: &str) -> String {
@@ -363,21 +318,16 @@ impl Reader {
                     }
                     // A draft, a note from another vault, or a file opened on its own (#1528, #3434).
                     if Path::new(&target.relative).is_absolute() {
-                        let listed = this
-                            .recent_gallery_entries()
-                            .iter()
-                            .any(|entry| entry.path == target.relative);
-                        let vault_target = this
-                            .recent_switcher
-                            .external_vault_targets
-                            .get(&target.relative)
-                            .cloned();
+                        let entries = this.recent_gallery_entries();
+                        let listed = entries.iter().find(|entry| entry.path == target.relative);
                         this.close_recent_gallery(window, cx);
-                        if listed && !this.open_archive_shortcut(&target.relative, cx) {
-                            if let Some((other_root, other_rel)) = vault_target {
+                        if let Some(entry) =
+                            listed.filter(|entry| !this.open_archive_shortcut(&entry.path, cx))
+                        {
+                            if let Some((root, relative)) = entry.external_vault_target() {
                                 let opts = Opts {
-                                    vault: Some(other_root),
-                                    note: Some(other_rel),
+                                    vault: Some(root.to_owned()),
+                                    note: Some(relative.to_owned()),
                                     session_directory: this.session_directory.clone(),
                                     ..Default::default()
                                 };
@@ -387,7 +337,7 @@ impl Reader {
                                         reader_open::show_error(error, cx);
                                     }
                                 });
-                            } else {
+                            } else if entry.vault_root.is_none() {
                                 this.open_recent_file(PathBuf::from(&target.relative), window, cx);
                             }
                         }
@@ -493,42 +443,42 @@ impl Reader {
                 && !entries.iter().any(|entry| entry.path == current)
             {
                 let position = entries.iter().take_while(|entry| entry.unsaved).count();
+                let now = Some(u64::MAX); // Reads "now" and stays equal across refreshes.
                 entries.insert(
                     position,
-                    external_entry(&current, Some("now".into()), false, None, None),
+                    external_entry(&current, now, false, None, None, None),
                 );
             }
-            entries.truncate(40);
+            entries.truncate(RECENT_GALLERY_LIMIT);
             return entries;
         }
+        // Newest first across vaults, capped only after the merge; the current
+        // vault leads equal times (#3752).
+        let times = &self.recent_switcher.current_times;
+        let vault = with_history_times(self.recent_vault_entries(vault_only), times);
+        merge(&self.vault_root, vault.chain(entries), RECENT_GALLERY_LIMIT)
+    }
+
+    pub(super) fn recent_vault_entries(&self, vault_only: bool) -> Vec<reader_title_nav::Entry> {
         let Some(inventory) = &self.quick_open.inventory else {
-            return entries;
+            return Vec::new();
         };
-        let scope = if vault_only {
-            Some(reader_title_nav::Scope::Vault)
-        } else {
-            self.nav_scope()
-        };
-        entries.extend(
-            self.nav_entries_in_scope(
-                reader_title_nav::Menu::Recent,
-                reader_sidebar::now(),
-                false,
-                scope,
-            )
-            .into_iter()
-            .filter(|entry| {
-                let absolute = Path::new(&entry.path).is_absolute();
-                !entry.folder
-                    && !(vault_only && absolute)
-                    && (self.sidebar.moved_uncertain.contains(&entry.path)
-                        || absolute
-                        || inventory.iter().any(|file| file.path == entry.path))
-            })
-            .take(40),
-        );
-        entries.truncate(40);
-        entries
+        self.nav_entries_in_scope(
+            reader_title_nav::Menu::Recent,
+            reader_sidebar::now(),
+            false,
+            Some(reader_title_nav::Scope::Vault),
+        )
+        .into_iter()
+        .filter(|entry| {
+            let absolute = Path::new(&entry.path).is_absolute();
+            !entry.folder
+                && !(vault_only && absolute)
+                && (self.sidebar.moved_uncertain.contains(&entry.path)
+                    || absolute
+                    || inventory.iter().any(|file| file.path == entry.path))
+        })
+        .collect()
     }
 
     pub(super) fn refresh_recent_drafts(
@@ -563,21 +513,10 @@ impl Reader {
             self.recent_switcher.external_generation.wrapping_add(1);
         let generation = self.recent_switcher.external_generation;
         let read = cx.background_executor().spawn(async move {
-            let now = reader_sidebar::now();
-            let drafts = reader_untitled::list(&session);
+            let drafts = reader_untitled::list(&session).into_iter();
             let mut entries: Vec<_> = drafts
-                .iter()
-                .map(|draft| {
-                    external_entry(
-                        &draft.file.to_string_lossy(),
-                        Some(reader_sidebar::age_label(draft.modified, now)),
-                        true,
-                        Some(draft.label.clone()),
-                        None,
-                    )
-                })
+                .map(|draft| draft_row(&draft.file.to_string_lossy(), draft.modified, draft.label))
                 .collect();
-            let mut vault_targets = std::collections::HashMap::new();
             // Keep the current draft accessible even when the bounded listing omits it.
             if let Some((root, file)) = current.and_then(|root| {
                 let folder = reader_untitled::draft_folder(&session, &root)?;
@@ -585,92 +524,51 @@ impl Reader {
             }) {
                 let path = file.to_string_lossy().into_owned();
                 if !entries.iter().any(|entry| entry.path == path) {
-                    entries.insert(
-                        0,
-                        external_entry(
-                            &path,
-                            Some("now".into()),
-                            true,
-                            Some(reader_untitled::default_label(&root)),
-                            None,
-                        ),
-                    );
+                    // u64::MAX reads "now"; see the single-file row above.
+                    let label = reader_untitled::default_label(&root);
+                    entries.insert(0, draft_row(&path, u64::MAX, label));
                 }
             }
-            let docs =
+            let mut opened =
                 reader_history::ReadingHistory::recent_documents(&session).unwrap_or_default();
-            for doc in docs {
-                if !single_file && !doc.single_file && doc.root == current_vault_root {
-                    continue;
-                }
-                let file = doc.root.join(&doc.path);
-                if reader_untitled::draft_folder(&session, file.parent().unwrap_or(&file)).is_some()
-                {
-                    continue;
-                }
-                if !file.is_file() {
-                    continue;
-                }
-                let path = file.to_string_lossy().into_owned();
-                if entries.iter().any(|entry| entry.path == path) {
-                    continue;
-                }
-                let label = external_note_title(&file);
-                let location = if doc.single_file {
-                    None
-                } else {
-                    vault_targets.insert(path.clone(), (doc.root.clone(), doc.path.clone()));
-                    Some(external_vault_location(&doc.root, &doc.path))
-                };
-                entries.push(external_entry(
-                    &path,
-                    (doc.at > 0).then(|| reader_sidebar::age_label(doc.at, now)),
-                    false,
-                    label,
-                    location,
-                ));
-            }
             if single_file {
                 let files =
                     reader_history::ReadingHistory::quick_files(&session).unwrap_or_default();
-                for (file, at) in files {
-                    // Drafts are listed above, saved or not.
-                    if !file.is_file()
-                        || reader_untitled::draft_folder(&session, file.parent().unwrap_or(&file))
-                            .is_some()
-                    {
-                        continue;
-                    }
-                    let path = file.to_string_lossy().into_owned();
-                    if !entries.iter().any(|entry| entry.path == path) {
-                        entries.push(external_entry(
-                            &path,
-                            Some(reader_sidebar::age_label(at, now)),
-                            false,
-                            external_note_title(&file),
-                            None,
-                        ));
-                    }
-                }
+                let files = files.into_iter().filter(|(file, _)| file.is_file());
+                opened.extend(files.filter_map(|(file, at)| {
+                    Some(reader_history::RecentDocument {
+                        root: file.parent()?.to_owned(),
+                        path: file.file_name()?.to_string_lossy().into_owned(),
+                        at,
+                        single_file: true,
+                    })
+                }));
             }
-            entries.truncate(40);
-            (
-                entries,
-                vault_targets,
-                reader_untitled::archive::list_archived(&session),
-            )
+            // Records of one file collapse onto their owning vault before any
+            // title is read (#3752); drafts are listed above, saved or not.
+            let draft = |file: &Path| {
+                reader_untitled::draft_folder(&session, file.parent().unwrap_or(file)).is_some()
+            };
+            let current = (!single_file).then_some(current_vault_root.as_path());
+            let location = external_vault_location;
+            let outside = outside_history_rows(opened, current, draft, note_title, location);
+            entries.extend(outside.rows);
+            // Drafts first, then newest first; the gallery caps after its own merge.
+            let entries = merge(&current_vault_root, entries, usize::MAX);
+            let archived = reader_untitled::archive::list_archived(&session);
+            (entries, outside.current_times, archived)
         });
         cx.spawn(async move |this, cx| {
-            let (entries, vault_targets, archived_drafts) = read.await;
+            let (entries, times, archived_drafts) = read.await;
             let _ = this.update(cx, |this, cx| {
                 if this.recent_switcher.external_generation == generation
                     && (this.recent_switcher.external != entries
-                        || this.recent_switcher.external_vault_targets != vault_targets
+                        || this.recent_switcher.current_times != times
                         || this.recent_switcher.archived_drafts != archived_drafts)
                 {
                     this.recent_switcher.external = entries;
+                    this.recent_switcher.current_times = times;
                     this.recent_switcher.archived_drafts = archived_drafts;
-                    this.recent_switcher.external_vault_targets = vault_targets;
                     cx.notify();
                 }
             });
@@ -715,15 +613,9 @@ impl Reader {
         let entries = self.recent_gallery_entries();
         let inventory = self.quick_open.inventory.clone();
         let appearance = self.recent_gallery_appearance(cx);
-        let show_previews = reader_ui_state::recent_previews(cx);
         let Some(session) = self.recent_switcher.gallery.as_mut() else {
             return;
         };
-        if session.view.read(cx).shows_previews() != show_previews {
-            session
-                .view
-                .update(cx, |view, cx| view.set_show_previews(show_previews, cx));
-        }
         if session.appearance != appearance {
             session.appearance = appearance;
             session
@@ -740,6 +632,7 @@ impl Reader {
         }
         if !lifecycle::same_inventory(session.inventory.as_ref(), inventory.as_ref())
             || session.entries != entries
+            || session.view.read(cx).needs_preview_refresh(cx)
         {
             session.inventory = inventory;
             session.entries = entries.clone();
@@ -751,7 +644,8 @@ impl Reader {
 
     /// An accepted rename publication may supply verified final old/new mappings.
     /// External renames without such evidence remain deletion/addition, never guesses.
-    #[cfg_attr(not(test), allow(dead_code, reason = "exercised only by tests"))]
+    #[cfg(any(test, feature = "reader-test-support"))]
+    #[cfg_attr(test, allow(dead_code))]
     pub(super) fn refresh_recent_gallery_renames(
         &mut self,
         renames: &[(String, String)],
@@ -805,24 +699,45 @@ impl Reader {
         let Some(session) = &self.recent_switcher.gallery else {
             return div().into_any_element();
         };
-        let palette = brand::palette(cx);
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .justify_center()
-            .items_start()
-            .pt(px(64.))
-            .child(
-                v_flex()
-                    .id("recent-gallery-overlay")
-                    .debug_selector(|| "recent-gallery-overlay".into())
-                    .occlude()
-                    .w(px(800.))
-                    .max_w_full()
-                    .rounded(px(12.))
-                    .shadow_lg()
-                    .bg(palette.surface)
+        let vault_only = self.recent_switcher.gallery_vault_only;
+        recent_gallery_ui::gallery(
+            recent_gallery_ui::Gallery {
+                title: if vault_only {
+                    format!(
+                        "Opened files in {}",
+                        vault_name::shown(&self.vault_root, cx)
+                    )
+                } else {
+                    "Recent (all vaults)".to_owned()
+                },
+                on_all_vaults: vault_only.then(|| {
+                    Rc::new(cx.listener(|this, _, window, cx| {
+                        this.show_recent_gallery(false, window, cx);
+                    })) as recent_gallery_ui::Click
+                }),
+                archived: self
+                    .session_directory
+                    .clone()
+                    .filter(|_| !self.recent_switcher.archived_drafts.is_empty())
+                    .map(|session| {
+                        reader_untitled::archive::menu(
+                            Button::new("recent-archived-drafts").small().ghost(),
+                            session,
+                            &self.recent_switcher.archived_drafts,
+                        )
+                        .into_any_element()
+                    }),
+                mode: self.render_recent_gallery_mode(cx).into_any_element(),
+                on_new_untitled: Rc::new(
+                    cx.listener(|this, _, window, cx| this.new_untitled(window, cx)),
+                ),
+                input: &session.input,
+                loading: self.quick_open.inventory.is_none() && !self.single_file,
+                view: (self.quick_open.inventory.is_some() || self.single_file)
+                    .then(|| session.view.clone().into_any_element()),
+            },
+            |overlay| {
+                overlay
                     .on_mouse_down_out(
                         cx.listener(|this, _, window, cx| this.close_recent_gallery(window, cx)),
                     )
@@ -856,12 +771,12 @@ impl Reader {
                         else {
                             return;
                         };
-                        let columns = if view.read(cx).shows_previews() {
-                            lifecycle::columns(f32::from(window.viewport_size().width))
+                        let columns = if reader_ui_state::recent_previews(cx) {
+                            gallery::columns(f32::from(window.viewport_size().width))
                         } else {
                             1
                         };
-                        if let Some(delta) = lifecycle::step(key, columns) {
+                        if let Some(delta) = gallery::arrow_delta(key, columns) {
                             view.update(cx, |view, cx| view.step(delta, cx));
                             cx.stop_propagation();
                         } else if key == "enter" {
@@ -872,83 +787,9 @@ impl Reader {
                             cx.stop_propagation();
                         }
                     }))
-                    .child(
-                        h_flex()
-                            .p_4()
-                            .pb_0()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .debug_selector(|| "recent-gallery-title".into())
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .child(if self.recent_switcher.gallery_vault_only {
-                                        format!(
-                                            "Opened files in {}",
-                                            vault_name::shown(&self.vault_root, cx)
-                                        )
-                                    } else {
-                                        "Recent (all vaults)".to_owned()
-                                    }),
-                            )
-                            .when(self.recent_switcher.gallery_vault_only, |row| {
-                                row.child(
-                                    Button::new("recent-gallery-all-vaults")
-                                        .small()
-                                        .ghost()
-                                        .label("All vaults")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.show_recent_gallery(false, window, cx);
-                                        })),
-                                )
-                            })
-                            .when_some(
-                                self.nav_scope()
-                                    .filter(|_| !self.recent_switcher.gallery_vault_only),
-                                |row, scope| row.child(self.render_recent_gallery_scope(scope, cx)),
-                            )
-                            .when_some(
-                                self.session_directory
-                                    .clone()
-                                    .filter(|_| !self.recent_switcher.archived_drafts.is_empty()),
-                                |row, session| {
-                                    row.child(reader_untitled::archive::menu(
-                                        Button::new("recent-archived-drafts").small().ghost(),
-                                        session,
-                                        &self.recent_switcher.archived_drafts,
-                                    ))
-                                },
-                            )
-                            .child(div().flex_1())
-                            .child(self.render_recent_gallery_mode(cx))
-                            .child(
-                                Button::new("recent-gallery-new-untitled")
-                                    .small()
-                                    .ghost()
-                                    .icon(IconName::Plus)
-                                    .label("New scratch")
-                                    .tooltip_with_action("New scratch", &NewUntitled, None)
-                                    .debug_selector(|| "recent-gallery-new-untitled".into())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.new_untitled(window, cx)
-                                    })),
-                            ),
-                    )
-                    .child(div().p_4().child(
-                        Input::new(&session.input).prefix(Icon::new(IconName::Search).small()),
-                    ))
-                    .when(
-                        self.quick_open.inventory.is_none() && !self.single_file,
-                        |view| view.child(div().p_4().child("Recent files are loading…")),
-                    )
-                    .when(
-                        self.quick_open.inventory.is_some() || self.single_file,
-                        |view| view.child(session.view.clone()),
-                    ),
-            )
-            .into_any_element()
+            },
+            cx,
+        )
     }
 
     /// Persisted toggle between scaled-down preview cards and a compact list (#3434).
@@ -970,47 +811,9 @@ impl Reader {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         reader_ui_state::set_recent_previews(choice, cx);
                         if let Some(session) = &this.recent_switcher.gallery {
-                            let view = session.view.clone();
-                            let input = session.input.clone();
-                            view.update(cx, |view, cx| view.set_show_previews(choice, cx));
-                            input.update(cx, |input, cx| input.focus(window, cx));
-                        }
-                        cx.notify();
-                    }))
-            }),
-        )
-    }
-
-    /// The This project / All vault switch of #1517, inside the gallery.
-    fn render_recent_gallery_scope(
-        &self,
-        scope: reader_title_nav::Scope,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        use reader_title_nav::Scope;
-        gpui_component::button::ButtonGroup::new("recent-gallery-scope").children(
-            [
-                (Scope::Project, "This project"),
-                (Scope::Vault, "All vault"),
-            ]
-            .into_iter()
-            .map(|(choice, label)| {
-                let id = match choice {
-                    Scope::Project => "recent-gallery-scope-project",
-                    Scope::Vault => "recent-gallery-scope-vault",
-                };
-                Button::new(id)
-                    .small()
-                    .ghost()
-                    .label(label)
-                    .selected(scope == choice)
-                    .debug_selector(move || id.into())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.set_nav_scope(choice, cx);
-                        this.refresh_recent_gallery(cx);
-                        if let Some(session) = &this.recent_switcher.gallery {
-                            let input = session.input.clone();
-                            input.update(cx, |input, cx| input.focus(window, cx));
+                            session
+                                .input
+                                .update(cx, |input, cx| input.focus(window, cx));
                         }
                         cx.notify();
                     }))
@@ -1034,8 +837,8 @@ impl Reader {
             self.source_text(cx)
                 .as_deref()
                 .or(self.pane.note_canonical_source.as_deref())
-                .and_then(reader_untitled::first_text_line)
-                .map_or_else(|| name.clone(), str::to_owned)
+                .and_then(reader_untitled::label)
+                .unwrap_or_else(|| name.clone())
         } else {
             self.note_label(path)
         };
@@ -1223,474 +1026,35 @@ impl Reader {
                 div().into_any_element()
             };
         }
-        let palette = brand::palette(cx);
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .justify_center()
-            .items_start()
-            .pt(px(72.))
-            .child(
-                v_flex()
-                    .id("recent-switcher")
-                    .debug_selector(|| "recent-switcher".into())
-                    .w(px(560.))
-                    .max_w_full()
-                    .max_h(px(360.))
-                    .p_2()
-                    .rounded(px(12.))
-                    .bg(palette.surface)
-                    .text_color(palette.text)
-                    .shadow_lg()
-                    .child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .text_size(px(12.))
-                            .text_color(palette.text_muted)
-                            .child("Recent in this window"),
-                    )
-                    .child(
-                        v_flex()
-                            .id("recent-switcher-list")
-                            .max_h(px(280.))
-                            .overflow_y_scroll()
-                            .track_scroll(&self.recent_switcher.scroll)
-                            .children(self.recent_switcher.candidates.iter().enumerate().map(
-                                |(index, entry)| {
-                                    let location = if let Some(draft_name) = &entry.draft_name {
-                                        self.recent_switcher
-                                            .candidates
-                                            .iter()
-                                            .any(|other| {
-                                                !entry.same_file(other)
-                                                    && entry.title == other.title
-                                            })
-                                            .then(|| draft_name.clone())
-                                    } else {
-                                        Some(entry.location(&self.vault_root))
-                                    };
-                                    v_flex()
-                                        .id(("recent-switcher-row", index))
-                                        .px_2()
-                                        .py_1()
-                                        .rounded(px(6.))
-                                        .when(index == self.recent_switcher.selected, |row| {
-                                            row.bg(palette.selected)
-                                        })
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .whitespace_normal()
-                                                .child(entry.title.clone()),
-                                        )
-                                        .when_some(location, |row, location| {
-                                            row.child(
-                                                div()
-                                                    .text_size(px(12.))
-                                                    .text_color(palette.text_muted)
-                                                    .whitespace_normal()
-                                                    .child(location),
-                                            )
-                                        })
-                                },
-                            )),
-                    ),
-            )
-            .into_any_element()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use core::prelude::v1::test;
-    fn notes(paths: &[&str]) -> Vec<okilum_core::vault::Note> {
-        paths
+        let rows = self
+            .recent_switcher
+            .candidates
             .iter()
-            .map(|path| okilum_core::vault::Note {
-                path: (*path).into(),
-                title: (*path).into(),
-            })
-            .collect()
-    }
-
-    fn document(path: &str) -> RecentDocument {
-        RecentDocument {
-            root: "/vault".into(),
-            path: path.into(),
-            title: Vault::title_of(path),
-            draft_name: None,
-            single_file: false,
-        }
-    }
-
-    #[test]
-    fn frozen_mru_wraps_both_ways_and_commits_once() {
-        let mut s = Switcher::default();
-        for path in ["B.md", "A.md", "B.md", "C.md"] {
-            s.remember(document(path));
-        }
-        s.begin(s.history.clone(), Some((Path::new("/vault"), "C.md")), 1);
-        s.step(1);
-        assert_eq!(s.candidates[s.selected].path, "B.md");
-        s.step(1);
-        assert_eq!(s.candidates[s.selected].path, "A.md");
-        s.step(1);
-        assert_eq!(s.candidates[s.selected].path, "C.md");
-        s.step(-1);
-        assert_eq!(s.take().unwrap().path, "A.md");
-        assert!(s.take().is_none());
-    }
-
-    #[test]
-    fn cancellation_never_navigates() {
-        let mut s = Switcher::default();
-        s.begin(
-            vec![document("A.md"), document("B.md")],
-            Some((Path::new("/vault"), "A.md")),
-            1,
-        );
-        s.step(1);
-        s.cancel();
-        assert!(s.take().is_none());
-    }
-
-    #[test]
-    fn gallery_never_commits_through_mru_control_release() {
-        let mut switcher = Switcher {
-            gallery_open: true,
-            ..Default::default()
-        };
-        assert!(switcher.open());
-        switcher.step(1);
-        assert!(switcher.take().is_none());
-        switcher.cancel();
-        assert!(!switcher.open());
-    }
-
-    #[gpui::test]
-    fn gallery_search_inventory_rename_accept_and_reopen_use_one_cached_view(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        cx.update(|cx| {
-            crate::test_init(cx);
-            bind_keys(cx);
-        });
-        let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().join("vault");
-        std::fs::create_dir_all(root.join("nested")).unwrap();
-        std::fs::write(root.join("A.md"), "# Root").unwrap();
-        std::fs::write(root.join("nested/A.md"), "# Nested").unwrap();
-        let mut entity = None;
-        let (_, visual) = cx.add_window_view(|window, cx| {
-            let reader = cx.new(|cx| {
-                Reader::new(
-                    Opts {
-                        vault: Some(root.clone()),
-                        note: Some("A.md".into()),
-                        index_dir: Some(fixture.path().join("index")),
-                        session_directory: Some(fixture.path().join("state")),
-                        panel_settings_override: Some(fixture.path().join("panels.json")),
-                        ..Default::default()
-                    },
-                    window,
+            .enumerate()
+            .map(|(index, entry)| {
+                let location = if let Some(draft_name) = &entry.draft_name {
+                    self.recent_switcher
+                        .candidates
+                        .iter()
+                        .any(|other| !entry.same_file(other) && entry.title == other.title)
+                        .then(|| draft_name.clone())
+                } else {
+                    Some(entry.location(&self.vault_root))
+                };
+                let row = okilum_shell_kit::recent_switcher_ui::row(
+                    index,
+                    index == self.recent_switcher.selected,
+                    entry.title.clone(),
+                    location,
                     cx,
-                )
+                );
+                let preview = self.list_preview_entry(&entry.path, entry.title.clone());
+                reader_recent::list_hover(row, &entry.root, preview)
             });
-            entity = Some(reader.clone());
-            Root::new(reader, window, cx)
-        });
-        let reader = entity.unwrap();
-        visual.run_until_parked();
-        let cached = reader.update_in(visual, |reader, window, cx| {
-            reader.sidebar.recent = vec![("A.md".into(), 0), ("nested/A.md".into(), 0)];
-            reader.quick_open.inventory = Some(Arc::new(notes(&["A.md", "nested/A.md"])));
-            reader.toggle_recent_gallery(window, cx);
-            reader
-                .recent_switcher
-                .gallery
-                .as_ref()
-                .unwrap()
-                .view
-                .clone()
-        });
-        visual.run_until_parked();
-        assert!(
-            visual.debug_bounds("recent-gallery-overlay").is_some(),
-            "positive control: real overlay is mounted"
-        );
-        visual.simulate_input("A");
-        visual.simulate_keystrokes("right");
-        visual.run_until_parked();
-        cached.read_with(visual, |gallery, _| {
-            assert_eq!(gallery.selected_path(), Some("nested/A.md"))
-        });
-        // Control release belongs to MRU only, never to this focused overlay.
-        visual.simulate_event(gpui::ModifiersChangedEvent::default());
-        visual.executor().advance_clock(Duration::from_millis(100));
-        visual.run_until_parked();
-        reader.read_with(visual, |reader, _| {
-            assert!(reader.recent_switcher.gallery_open);
-            assert_eq!(reader.pane.current_rel, "A.md");
-        });
-        // Publish an accepted inventory with a deleted neighbour. The Reader's
-        // own notification observer must preserve the selected exact path.
-        reader.update(visual, |reader, cx| {
-            reader.quick_open.inventory = Some(Arc::new(notes(&["nested/A.md"])));
-            cx.notify();
-        });
-        visual.run_until_parked();
-        cached.read_with(visual, |gallery, _| {
-            assert_eq!(gallery.selected_path(), Some("nested/A.md"))
-        });
-        std::fs::rename(root.join("nested/A.md"), root.join("nested/renamed.md")).unwrap();
-        reader.update_in(visual, |reader, window, cx| {
-            // Clearing search permits the renamed filename to remain visible.
-            let input = reader
-                .recent_switcher
-                .gallery
-                .as_ref()
-                .unwrap()
-                .input
-                .clone();
-            input.update(cx, |input, cx| input.set_value("", window, cx));
-            cached.update(cx, |gallery, cx| gallery.set_query(String::new(), cx));
-            reader.sidebar.recent = vec![("nested/renamed.md".into(), 0)];
-            reader.quick_open.inventory = Some(Arc::new(notes(&["nested/renamed.md"])));
-            reader.refresh_recent_gallery_renames(
-                &[("nested/A.md".into(), "nested/renamed.md".into())],
-                cx,
-            );
-            cx.notify();
-        });
-        visual.run_until_parked();
-        cached.read_with(visual, |gallery, _| {
-            assert_eq!(gallery.selected_path(), Some("nested/renamed.md"))
-        });
-        visual.simulate_keystrokes("enter");
-        visual.run_until_parked();
-        reader.read_with(visual, |reader, _| {
-            assert_eq!(reader.pane.current_rel, "nested/renamed.md");
-            assert!(!reader.recent_switcher.gallery_open);
-        });
-        reader.update_in(visual, |reader, window, cx| {
-            reader.toggle_recent_gallery(window, cx);
-            assert_eq!(
-                reader.recent_switcher.gallery.as_ref().unwrap().view,
-                cached
-            );
-        });
-        visual.run_until_parked();
-        visual.simulate_keystrokes("escape");
-        visual.run_until_parked();
-        reader.read_with(visual, |reader, _| assert!(!reader.recent_switcher.open()));
-        assert!(visual.debug_bounds("recent-gallery-overlay").is_none());
-    }
-
-    #[gpui::test]
-    fn native_release_and_escape_route_from_reader_and_editor(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
-            crate::test_init(cx);
-            bind_keys(cx);
-        });
-        let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().join("vault");
-        std::fs::create_dir(&root).unwrap();
-        std::fs::write(root.join("A.md"), "Alpha").unwrap();
-        std::fs::write(root.join("B.md"), "Beta").unwrap();
-        let mut entity = None;
-        let (_, visual) = cx.add_window_view(|window, cx| {
-            let reader = cx.new(|cx| {
-                Reader::new(
-                    Opts {
-                        vault: Some(root.clone()),
-                        note: Some("A.md".into()),
-                        index_dir: Some(fixture.path().join("index")),
-                        session_directory: Some(fixture.path().join("state")),
-                        panel_settings_override: Some(fixture.path().join("panels.json")),
-                        ..Default::default()
-                    },
-                    window,
-                    cx,
-                )
-            });
-            entity = Some(reader.clone());
-            Root::new(reader, window, cx)
-        });
-        let reader = entity.unwrap();
-        visual.run_until_parked();
-        reader.update_in(visual, |r, window, cx| {
-            r.open_note("B.md", None, window, cx);
-        });
-        visual.run_until_parked();
-        reader.update_in(visual, |r, window, cx| {
-            r.open_note("A.md", None, window, cx);
-        });
-        visual.run_until_parked();
-        reader.update_in(visual, |r, window, cx| {
-            r.focus_handle.focus(window, cx);
-            window.activate_window();
-        });
-        visual.run_until_parked();
-        // Escape must work with the physical Control/Shift modifiers held.
-        for escape in ["ctrl-escape", "ctrl-shift-escape"] {
-            visual.simulate_keystrokes("ctrl-tab");
-            visual.run_until_parked();
-            reader.read_with(visual, |r, _| assert!(r.recent_switcher.open()));
-            visual.simulate_keystrokes(escape);
-            visual.run_until_parked();
-            assert!(visual.debug_bounds("recent-switcher").is_none());
-            visual.simulate_event(gpui::ModifiersChangedEvent::default());
-            visual.run_until_parked();
-            reader.read_with(visual, |r, _| assert_eq!(r.pane.current_rel, "A.md"));
-        }
-        visual.simulate_event(gpui::ModifiersChangedEvent {
-            modifiers: gpui::Modifiers {
-                control: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        });
-        visual.simulate_keystrokes("ctrl-tab");
-        visual.run_until_parked();
-        assert!(visual.debug_bounds("recent-switcher").is_none());
-        visual.executor().advance_clock(HOLD_DELAY);
-        visual.run_until_parked();
-        assert!(visual.debug_bounds("recent-switcher").is_some());
-        reader.read_with(visual, |r, _| assert_eq!(r.pane.current_rel, "A.md"));
-        visual.simulate_event(gpui::ModifiersChangedEvent::default());
-        visual.run_until_parked();
-        visual.executor().advance_clock(Duration::from_millis(100));
-        visual.run_until_parked();
-        reader.read_with(visual, |r, _| assert_eq!(r.pane.current_rel, "B.md"));
-        let previous_input = reader.update_in(visual, |r, window, cx| {
-            r.toggle_source(window, cx);
-            r.pane.editing.as_ref().unwrap().test_input()
-        });
-        visual.run_until_parked();
-        visual.simulate_keystrokes("ctrl-tab");
-        visual.run_until_parked();
-        reader.read_with(visual, |r, _| assert!(r.recent_switcher.open()));
-        visual.simulate_keystrokes("ctrl-escape");
-        visual.simulate_event(gpui::ModifiersChangedEvent::default());
-        visual.run_until_parked();
-        visual.executor().advance_clock(Duration::from_millis(100));
-        visual.run_until_parked();
-        reader.read_with(visual, |r, _| {
-            assert_eq!(r.pane.current_rel, "B.md");
-            assert!(r.pane.editing.is_some());
-        });
-        // Wayland can clear Control while the window still reports active,
-        // then deliver deactivation. No navigation may happen in between.
-        visual.simulate_keystrokes("ctrl-tab");
-        visual.run_until_parked();
-        reader.read_with(visual, |r, _| assert!(r.recent_switcher.open()));
-        visual.simulate_event(gpui::ModifiersChangedEvent::default());
-        visual.run_until_parked();
-        reader.read_with(visual, |r, _| assert_eq!(r.pane.current_rel, "B.md"));
-        visual.deactivate_window();
-        visual.run_until_parked();
-        reader.update_in(visual, |_, window, _| window.activate_window());
-        visual.run_until_parked();
-        visual.executor().advance_clock(Duration::from_millis(100));
-        visual.run_until_parked();
-        reader.read_with(visual, |r, _| {
-            assert_eq!(
-                r.pane.current_rel, "B.md",
-                "focus loss cancels the queued release"
-            );
-            assert!(!r.recent_switcher.open());
-        });
-        // A compositor may deliver the release only after the window returns.
-        reader.update_in(visual, |_, window, _| window.activate_window());
-        visual.run_until_parked();
-        visual.simulate_keystrokes("ctrl-tab");
-        visual.run_until_parked();
-        reader.read_with(visual, |r, _| assert!(r.recent_switcher.open()));
-        visual.deactivate_window();
-        visual.run_until_parked();
-        reader.read_with(visual, |r, _| assert!(!r.recent_switcher.open()));
-        reader.update_in(visual, |_, window, _| window.activate_window());
-        visual.run_until_parked();
-        visual.simulate_event(gpui::ModifiersChangedEvent::default());
-        visual.run_until_parked();
-        visual.executor().advance_clock(Duration::from_millis(100));
-        visual.run_until_parked();
-        reader.read_with(visual, |r, _| assert_eq!(r.pane.current_rel, "B.md"));
-        visual.simulate_keystrokes("ctrl-tab");
-        visual.simulate_event(gpui::ModifiersChangedEvent::default());
-        visual.run_until_parked();
-        visual.executor().advance_clock(Duration::from_millis(100));
-        visual.run_until_parked();
-        let current_input = reader.read_with(visual, |r, cx| {
-            assert_eq!(
-                r.pane.current_rel, "A.md",
-                "real release accepted the target"
-            );
-            let editing = r
-                .pane
-                .editing
-                .as_ref()
-                .expect("file selection restored the chosen editor");
-            assert_ne!(
-                editing.test_input(),
-                previous_input,
-                "the target owns a new editor"
-            );
-            assert_eq!(r.selected_file(), "A.md", "actual selected editor path");
-            assert!(
-                !r.source_live_preview(),
-                "the chosen Source mode was retained"
-            );
-            assert_eq!(editing.test_input().read(cx).value().as_ref(), "Alpha");
-            editing.test_input()
-        });
-        visual.simulate_input("mine");
-        visual.run_until_parked();
-        let dirty_source = reader.read_with(visual, |r, cx| {
-            let editing = r.pane.editing.as_ref().unwrap();
-            assert_eq!(editing.test_input(), current_input);
-            let source = editing.test_input().read(cx).value().to_string();
-            assert!(
-                source.contains("mine") && source != "Alpha",
-                "real keystrokes reached the editor"
-            );
-            assert!(
-                r.source_is_dirty(cx),
-                "real edited buffer is dirty before external change"
-            );
-            source
-        });
-        std::fs::write(root.join("A.md"), "external").unwrap();
-        visual.simulate_keystrokes("ctrl-tab");
-        visual.simulate_event(gpui::ModifiersChangedEvent::default());
-        visual.run_until_parked();
-        visual.executor().advance_clock(Duration::from_millis(100));
-        visual.run_until_parked();
-        reader.read_with(visual, |r, cx| {
-            assert_eq!(
-                r.pane.current_rel, "A.md",
-                "external conflict refuses real navigation"
-            );
-            let editing = r.pane.editing.as_ref().unwrap();
-            assert_eq!(
-                editing.test_input(),
-                current_input,
-                "refusal keeps the owned editor"
-            );
-            assert!(
-                r.link_notice
-                    .as_deref()
-                    .is_some_and(|notice| notice.starts_with("This file changed outside Okilum.")),
-                "actual save reports the external conflict"
-            );
-            assert_eq!(editing.test_input().read(cx).value().as_ref(), dirty_source);
-        });
-        assert_eq!(
-            std::fs::read_to_string(root.join("A.md")).unwrap(),
-            "external"
-        );
+        okilum_shell_kit::recent_switcher_ui::panel(&self.recent_switcher.scroll, rows, cx)
     }
 }
+
+#[cfg(any(test, feature = "reader-test-support"))]
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) mod fixture;

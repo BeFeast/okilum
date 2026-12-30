@@ -92,7 +92,17 @@ fn click(visual: &mut VisualTestContext, selector: &'static str) {
 }
 
 fn key(visual: &mut VisualTestContext, name: &str, held: bool) {
-    let keystroke = gpui::Keystroke::parse(name).unwrap();
+    let keystroke = gpui::Keystroke::parse_with_os(
+        name,
+        if cfg!(target_os = "macos") {
+            gpui::OperatingSystem::Mac
+        } else if cfg!(windows) {
+            gpui::OperatingSystem::Windows
+        } else {
+            gpui::OperatingSystem::Linux
+        },
+    )
+    .unwrap();
     send_key(visual, keystroke, held);
 }
 
@@ -134,7 +144,17 @@ fn focus_composer_control(view: &Entity<ProjectView>, visual: &mut VisualTestCon
 }
 
 fn logical_key(visual: &mut VisualTestContext, physical: &str, logical: &str) {
-    let mut keystroke = gpui::Keystroke::parse(physical).unwrap();
+    let mut keystroke = gpui::Keystroke::parse_with_os(
+        physical,
+        if cfg!(target_os = "macos") {
+            gpui::OperatingSystem::Mac
+        } else if cfg!(windows) {
+            gpui::OperatingSystem::Windows
+        } else {
+            gpui::OperatingSystem::Linux
+        },
+    )
+    .unwrap();
     keystroke.key_char = Some(logical.into());
     send_key(visual, keystroke, false);
 }
@@ -517,7 +537,7 @@ fn digits_keep_rendered_option_ordinals_and_only_the_first_nine_have_hints(
     key(visual, "9", false);
     assert!(answers(&view, visual).is_empty());
     let panel = visual.debug_bounds("project-native-actions").unwrap();
-    visual.simulate_event(gpui::ScrollWheelEvent {
+    visual.simulate_event(gpui::ScrollEvent {
         position: panel.center(),
         delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-3_000.))),
         ..Default::default()
@@ -540,4 +560,32 @@ fn digits_keep_rendered_option_ordinals_and_only_the_first_nine_have_hints(
         json!("[\" exact 1 \"]"),
         "scrolling does not renumber the active question's choices"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hebrew_wrapping_keeps_the_option_and_its_description_inside_the_button() {
+    let mut cx = TestAppContext::build_with_text_system(
+        gpui::TestDispatcher::new(0),
+        None,
+        Arc::new(gpui_wgpu::CosmicTextSystem::new("DejaVu Sans")),
+    );
+    let (view, visual, _temp) = fixture(&mut cx);
+    let mut options = request(true);
+    let first = &mut options.item["questions"][0]["options"][0];
+    first["label"] = json!("נמל קטן על החוף ומגדלור גבוה ".repeat(6));
+    first["description"] = json!("כל הספינות החוזרות הביתה אחרי מסע ארוך ".repeat(5));
+    visual.simulate_resize(size(px(360.), px(1000.)));
+    show(&view, visual, options);
+    let button = visual.debug_bounds("answer-options-first-0").unwrap();
+    let label = visual.debug_bounds("answer-label-options-first-0").unwrap();
+    let description = visual
+        .debug_bounds("answer-description-options-first-0")
+        .unwrap();
+    assert!(
+        label.size.height > px(55.) && description.size.height > px(48.),
+        "{label:?} {description:?}"
+    );
+    assert!(description.top() >= label.bottom() && description.bottom() <= button.bottom());
+    cx.quit();
 }

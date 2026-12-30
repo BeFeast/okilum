@@ -230,7 +230,7 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
         executable = work / 'Freshness'
         run('xcrun', 'clang', '-fobjc-arc', '-fblocks', '-Wall', '-Werror',
             '-Wno-unused-parameter',
-            '-F', FRAMEWORK, '-framework', 'Sparkle', '-framework', 'AppKit',
+            '-F', FRAMEWORK, '-framework', 'Sparkle', '-framework', 'AppKit', '-framework', 'Security',
             '-Wl,-rpath,@executable_path/../Frameworks',
             ROOT / 'scripts/ci/sparkle-freshness/host.m', guard, '-liconv', '-o', executable)
         rotation_scenarios = ('rotation-phase-standard-foreground', 'rotation-phase-suite-foreground',
@@ -242,7 +242,7 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
             'standard-main': 'EXPECTED observer-incomplete/defaults-missing: Foundation refuses the main bundle id as a suite; never reproduction or CF-readback substitution',
             'explicit-suite-background': 'Regression must install admitted version 4 after observed group0->6 on the unchanged signed feed',
         }
-        ordinary_scenarios = ('restart-verifying', 'restart-recheck', 'restart-refusal', 'restart-timeout', 'mode-background', 'mode-ask', 'mode-off', 'termination-refused-retry', 'termination-delayed-retry', 'termination-retry-guard-refusal', 'discovery', 'cancel-verifying', 'cancel-check', 'cancel-download', 'cancel-ready', 'cancel-ready-immediate', 'newest', 'background-newest', 'background-phase-unchanged', 'background-phase-included', 'restart-newest', 'quit-newest', 'quit-during-download', 'unchanged', 'stable', 'bad-signature', 'guard-refusal', 'quit-guard-refusal', 'phase-unchanged', 'older-feed', 'feed-error',
+        ordinary_scenarios = ('restart-verifying', 'restart-recheck', 'restart-refusal', 'restart-timeout', 'mode-background', 'mode-ask', 'mode-off', 'warm-run', 'termination-refused-retry', 'termination-delayed-retry', 'termination-retry-guard-refusal', 'discovery', 'cancel-verifying', 'cancel-check', 'cancel-download', 'cancel-ready', 'cancel-ready-immediate', 'cancel-armed', 'older-source', 'newer-source', 'newest', 'background-newest', 'background-phase-unchanged', 'background-phase-included', 'restart-newest', 'restart-armed', 'quit-newest', 'quit-armed-background-newest', 'quit-during-download', 'unchanged', 'stable', 'bad-signature', 'guard-refusal', 'quit-guard-refusal', 'phase-unchanged', 'older-feed', 'feed-error',
                          'eligibility-phase-background', 'eligibility-phase-foreground',
                          'eligibility-skip-background', 'eligibility-skip-foreground',
                          'eligibility-major-background', 'eligibility-major-foreground',
@@ -255,6 +255,9 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
         cases += [(production_config_scenario, 'explicit-suite')]
         cases += [(name, defaults) for name in ordinary_scenarios
                   for defaults in ('standard-main', 'explicit-suite')]
+        # #3769 fixture commits: one the installed Sprint build contains, one it does not.
+        OLDER_SOURCE = 'cfcebacb' + '0' * 32
+        NEWER_SOURCE = '974b7217' + '8' * 32
         requested = os.environ.get('SPARKLE_SCENARIOS')
         if requested:
             selected = set(requested.split(','))
@@ -295,6 +298,7 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
             address = f'http://127.0.0.1:{server.server_port}'
             identifier = 'uk.oklabs.okilum.freshness.' + case_name + '.' + os.urandom(6).hex()
             receipt = case / 'installed'
+            warm_run = case / 'warm-run'
             app = case / 'Freshness.app'
             compare = scenario.startswith('eligibility-')
             production_config = scenario == production_config_scenario
@@ -311,9 +315,10 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                 'NSAppTransportSecurity': {'NSAllowsLocalNetworking': True},
                 'TSTerminationRetry': 'delay' if scenario == 'termination-delayed-retry' else 'refuse' if scenario.startswith('termination-') else '',
                 'TSRetryGuardRefuse': scenario == 'termination-retry-guard-refusal',
-                'TSCancel': 'ready' if scenario == 'cancel-ready-immediate' else scenario.removeprefix('cancel-') if scenario.startswith('cancel-') else '',
+                'TSCancel': 'ready' if scenario == 'cancel-ready-immediate' else 'armed' if scenario == 'cancel-armed' else scenario.removeprefix('cancel-') if scenario.startswith('cancel-') else '',
                 'TSImmediateQuit': scenario == 'cancel-ready-immediate',
                 'TSTrace': str(trace), 'TSReceipt': str(receipt),
+                'TSWarmRun': str(case / 'warm-run'), 'TSWaitForWarmRun': scenario == 'warm-run',
                 'TSPendingFeed': str(case / 'pending.xml'), 'TSFeedPath': str(case / 'appcast.xml'),
                 'TSBeta': scenario != 'stable', 'TSRefuse': scenario in ('guard-refusal', 'quit-guard-refusal', 'restart-refusal'),
                 'TSEditor': str(case / 'editor'), 'TSProtectedEditor': str(case / 'protected-editor'),
@@ -326,6 +331,15 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                 'TSQuit': scenario.startswith('quit-'),
                 'TSQuitDuringDownload': scenario == 'quit-during-download',
             }
+            if scenario == 'restart-armed':
+                base_info['TSRestartArmed'] = True
+            # #3769: the running build is a local Sprint of a newer commit. It
+            # records the main commits it contains; a feed item from one of
+            # them is older code despite its higher build number.
+            if scenario in ('older-source', 'newer-source'):
+                base_info['OkilumSourceAncestors'] = [OLDER_SOURCE, '1' * 40]
+            if scenario == 'quit-armed-background-newest':
+                base_info['TSArmedBackgroundNewest'] = True
 
             if production_config:
                 del base_info['SURequireSignedFeed']
@@ -337,7 +351,13 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                 run('ditto', FRAMEWORK / 'Sparkle.framework', destination / 'Contents/Frameworks/Sparkle.framework')
                 info = dict(base_info, CFBundleVersion=str(version), CFBundleShortVersionString=f'0.1.{version}')
                 (destination / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
-                run('codesign', '--force', '--sign', '-', destination, stdout=subprocess.DEVNULL)
+                # An ad-hoc signature names one exact build, so these updates never
+                # satisfy the running app's requirement and must not run before
+                # install (#3797). A shared identifier stands in for the team a
+                # published update shares with it.
+                requirement = (['--requirements', f'=designated => identifier "{identifier}"']
+                               if scenario == 'warm-run' else [])
+                run('codesign', '--force', '--sign', '-', *requirement, destination, stdout=subprocess.DEVNULL)
 
             (case / 'editor').write_text('saved before verification')
             if defaults == 'explicit-suite':
@@ -353,9 +373,11 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
             if scenario in ('restart-verifying', 'restart-recheck', 'restart-refusal', 'restart-timeout'):
                 base_info['TSMode'] = 0
                 base_info['TSRestartCase'] = scenario.removeprefix('restart-')
+            if scenario == 'warm-run':
+                base_info['TSMode'] = 0
             if scenario.startswith('mode-'):
                 base_info['TSMode'] = {'mode-background': 0, 'mode-ask': 1, 'mode-off': 2}[scenario]
-            if scenario in ('restart-newest', 'quit-newest'):
+            if scenario in ('restart-newest', 'quit-newest', 'quit-armed-background-newest'):
                 base_info['TSRestartFeed'] = str(case / 'restart.xml')
             signatures = {}
             for version in ('1.5', 2, 3, 4):
@@ -386,21 +408,24 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                     if compare and 'delta' in scenario and version == 4:
                         (case / 'delta4.zip').write_bytes((case / '4.zip').read_bytes())
                         context += f'<sparkle:deltas><enclosure url="{address}/delta4.zip" sparkle:version="4" sparkle:deltaFrom="1" sparkle:edSignature="{signature}" length="{(case / "4.zip").stat().st_size}" type="application/octet-stream"/></sparkle:deltas>'
+                    if scenario in ('older-source', 'newer-source'):
+                        source = OLDER_SOURCE.upper() if scenario == 'older-source' else NEWER_SOURCE
+                        context += f'<okilum:source> {source} </okilum:source>'
                     archive_name = '4-replaced.zip' if scenario.startswith('context-archive-') and path.name == 'pending.xml' and version == 4 else f'{version}.zip'
                     items.append(f'''<item><title>{version}</title><sparkle:channel>{channel}</sparkle:channel>{context}
 <enclosure url="{address}/{archive_name}" sparkle:version="{version}"
  sparkle:shortVersionString="0.1.{version}" sparkle:edSignature="{signature}"
  length="{(case / f'{version}.zip').stat().st_size}" type="application/octet-stream"/></item>''')
-                path.write_text('<?xml version="1.0"?><rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel><title>Freshness test</title>' + ''.join(items) + '</channel></rss>')
+                path.write_text('<?xml version="1.0"?><rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" xmlns:okilum="https://git.oklabs.uk/BeFeast/okilum/update-metadata"><channel><title>Freshness test</title>' + ''.join(items) + '</channel></rss>')
                 run(signer, '--ed-key-file', key, path, stdout=subprocess.DEVNULL)
 
             feed(case / 'appcast.xml', [(4, 'stable'), (2, 'stable')] if compare or rotates else [(2, 'stable')])
             initial_feed_hash = hashlib.sha256((case / 'appcast.xml').read_bytes()).hexdigest()
             newer = [(4, 'beta'), (3, 'stable'), (2, 'stable')]
-            feed(case / 'pending.xml', [(2, 'stable')] if scenario in ('restart-verifying', 'restart-recheck', 'restart-refusal', 'restart-timeout', 'unchanged', 'phase-unchanged', 'guard-refusal', 'quit-guard-refusal', 'restart-newest', 'quit-newest') else newer)
+            feed(case / 'pending.xml', [(2, 'stable')] if scenario in ('restart-verifying', 'restart-recheck', 'restart-refusal', 'restart-timeout', 'warm-run', 'unchanged', 'phase-unchanged', 'guard-refusal', 'quit-guard-refusal', 'cancel-armed', 'restart-armed', 'restart-newest', 'quit-newest', 'quit-armed-background-newest', 'newer-source') else newer)
             if scenario == 'background-phase-unchanged':
                 feed(case / 'pending.xml', [(4, 'beta'), (2, 'stable')])
-            if scenario in ('restart-newest', 'quit-newest'):
+            if scenario in ('restart-newest', 'quit-newest', 'quit-armed-background-newest'):
                 feed(case / 'restart.xml', newer)
             if scenario == 'older-feed':
                 # Still newer than the running app, but older than downloaded N.
@@ -421,6 +446,7 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                 # Exercise the app's embedded framework, as a shipped app does,
                 # rather than the surrounding Rust gate's framework search path.
                 environment.pop('DYLD_FRAMEWORK_PATH', None)
+                environment['OKILUM_FIXTURE_PARENT'] = '1'
                 process = subprocess.Popen([str(app / 'Contents/MacOS/Freshness')], stdout=log_file, stderr=log_file, env=environment)
                 try:
                     group = base_info['TSPhaseGroup']
@@ -489,7 +515,24 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                         rotation_results[scenario] = record
                         print(f'ROTATION {scenario}: {classification}; {rotation_result_label(rotation_evidence)}', flush=True)
                         continue
-                    expected = '2' if scenario in ('unchanged', 'phase-unchanged', 'background-phase-unchanged') else '3' if scenario == 'stable' else '4'
+                    if scenario == 'older-source':
+                        # Refused at Sparkle's proceed decision: never offered,
+                        # downloaded, armed or installed; About reports current.
+                        wait_for(lambda: 'report 0 ' in trace.read_text(), process, output)
+                        time.sleep(3)  # detect a late download or installer
+                        callbacks = trace.read_text()
+                        assert 'proceed 2 NO error=OkilumUpdate/8' in callbacks, callbacks
+                        assert 'proceed 2 YES' not in callbacks and 'offer 2' not in callbacks, callbacks
+                        assert 'downloaded 2' not in callbacks and 'report 2 ' not in callbacks, callbacks
+                        assert not any('.zip' in r for r in requests), requests
+                        assert process.poll() is None, callbacks
+                        assert not receipt.exists(), callbacks
+                        assert plistlib.loads((app / 'Contents/Info.plist').read_bytes())['CFBundleVersion'] == '1'
+                        assert 'final editor guard boundary' not in callbacks and 'termination requested' not in callbacks
+                        print(f'PASS older source refused: {case_name}', flush=True)
+                        continue
+                    same_version = scenario in ('warm-run', 'unchanged', 'phase-unchanged', 'background-phase-unchanged', 'restart-armed', 'newer-source')
+                    expected = '2' if same_version else '3' if scenario == 'stable' else '4'
                     if scenario == 'termination-retry-guard-refusal':
                         wait_for(lambda: 'retry editor guard refused' in trace.read_text(), process, output)
                         time.sleep(3)
@@ -500,16 +543,6 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                         assert 'About retry enabled after original delegate decision' in trace.read_text()
                         assert (case / 'protected-editor').read_text() == 'edited after verification'
                         print('PASS retry editor refusal preserves app and About action', flush=True)
-                        continue
-                    if scenario.startswith('quit-'):
-                        wait_for(lambda: process.poll() is not None, process, output)
-                        time.sleep(3)  # catch an accidentally retained install-on-quit
-                        assert process.returncode == 0, trace.read_text()
-                        assert not receipt.exists()
-                        assert plistlib.loads((app / 'Contents/Info.plist').read_bytes())['CFBundleVersion'] == '1'
-                        assert 'final editor guard boundary' not in trace.read_text(), trace.read_text()
-                        assert 'report 7 ' in trace.read_text(), trace.read_text()
-                        print(f'PASS ordinary Quit never installs: {scenario}', flush=True)
                         continue
                     if scenario in ('mode-ask', 'mode-off'):
                         wait_for(lambda: process.poll() is not None, process, output)
@@ -561,9 +594,26 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                         assert 'report 7 ' in trace.read_text(), trace.read_text()
                         assert 'ordinary quit after cancellation' in trace.read_text(), trace.read_text()
                         assert not receipt.exists(), trace.read_text()
-                        assert plistlib.loads((app / 'Contents/Info.plist').read_bytes())['CFBundleVersion'] == '1'
+                        assert plistlib.loads((app / 'Contents/Info.plist').read_bytes())['CFBundleVersion'] == '1', trace.read_text()
                         assert 'final editor guard boundary' not in trace.read_text()
+                        if scenario == 'cancel-armed':
+                            callbacks = trace.read_text()
+                            assert callbacks.index('verified-ready 2') < callbacks.index('cancel while armed clicked')
+                            assert callbacks.index('cycle finished') < callbacks.index('termination requested')
                         print(f'PASS Sparkle cancellation: {scenario}', flush=True)
+                        continue
+                    if scenario == 'quit-during-download':
+                        wait_for(lambda: process.poll() is not None, process, output)
+                        time.sleep(3)  # detect a helper that survived cancellation
+                        callbacks = trace.read_text()
+                        assert process.returncode == 0, callbacks
+                        assert callbacks.index('quit during download/extraction') < callbacks.index('cycle finished')
+                        assert callbacks.index('cycle finished') < callbacks.index('termination requested')
+                        assert callbacks.count('termination requested') == 1, callbacks
+                        assert 'final editor guard boundary' not in callbacks, callbacks
+                        assert not receipt.exists(), callbacks
+                        assert plistlib.loads((app / 'Contents/Info.plist').read_bytes())['CFBundleVersion'] == '1', callbacks
+                        print(f'PASS Sparkle real lifecycle: {case_name}', flush=True)
                         continue
                     if compare:
                         wait_for(receipt.exists, process, output)
@@ -573,7 +623,8 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                         print(f'PASS Sparkle eligibility ({defaults}): {scenario}', flush=True)
                         continue
                     if scenario in ('bad-signature', 'guard-refusal', 'quit-guard-refusal', 'older-feed', 'feed-error', 'withdrawn-feed', 'bad-feed-signature'):
-                        wait_for(lambda: 'report 2 ' in trace.read_text(), process, output)
+                        report = 'report 2 Your edits could not be protected' if scenario == 'quit-guard-refusal' else 'report 2 '
+                        wait_for(lambda: report in trace.read_text(), process, output)
                         if scenario == 'older-feed':
                             assert 'cancel replacement error=OkilumUpdate/3' in trace.read_text(), trace.read_text()
                         assert not receipt.exists(), trace.read_text()
@@ -586,11 +637,12 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                                 return None
                         if scenario.startswith('quit-'):
                             wait_for(lambda: installed_version() == expected, process, output)
+                            wait_for(lambda: process.poll() is not None, process, output)
+                            assert process.returncode == 0, trace.read_text()
                             assert not receipt.exists(), 'Ordinary Quit must not request relaunch'
                             assert trace.read_text().count('termination requested') == 1, trace.read_text()
                             assert trace.read_text().index('protect current editor after verification') < trace.read_text().index('termination requested'), trace.read_text()
-                            if scenario != 'quit-during-download':
-                                assert 'ordinary quit returned to main queue' in trace.read_text(), trace.read_text()
+                            assert 'ordinary quit returned to main queue' in trace.read_text(), trace.read_text()
                         else:
                             wait_for(receipt.exists, process, output)
                             assert receipt.read_text() == expected, trace.read_text()
@@ -600,14 +652,14 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                         expected_revision = 'edited after retry verification' if scenario.startswith('termination-') else 'edited after verification'
                         assert (case / 'protected-editor').read_text() == expected_revision, trace.read_text()
                         assert trace.read_text().index('editor changed after verification') < trace.read_text().index('protect current editor after verification'), trace.read_text()
-                        if scenario not in ('quit-during-download', 'restart-newest'):
+                        if scenario != 'restart-newest':
                             assert f'verified-ready {expected}' in trace.read_text()
                         assert trace.read_text().count('original delegate restored for shutdown') == 1, trace.read_text()
-                        if scenario not in ('unchanged', 'phase-unchanged', 'background-phase-unchanged'):
+                        if not same_version:
                             assert 'replacement session started before scheduling' in trace.read_text(), trace.read_text()
                             assert trace.read_text().index('dismiss 2') < trace.read_text().index(f'offer {expected}'), trace.read_text()
                             assert any(f'GET /{expected}.zip' in r for r in requests), requests
-                        if scenario not in ('unchanged', 'phase-unchanged', 'background-phase-unchanged', 'restart-newest', 'quit-newest'):
+                        if not same_version and scenario not in ('restart-newest', 'quit-newest', 'quit-armed-background-newest'):
                             assert 'verified-ready 2' not in trace.read_text(), trace.read_text()
                     if scenario.startswith('termination-'):
                         callbacks = trace.read_text()
@@ -621,6 +673,23 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                         assert callbacks.count('protect current editor after verification') == 2, callbacks
                         assert callbacks.count('persist UI after editor protection') == 2, callbacks
                         assert sum('GET /appcast.xml' in r for r in requests) >= 5, requests
+                    if scenario == 'warm-run':
+                        # #3797: the verified update runs once, apart from this
+                        # profile, while version 1 is still open.
+                        callbacks = trace.read_text()
+                        ran = re.fullmatch(r'2 inherited=0 state=(/.*/okilum-update-warm-[0-9A-F-]{36})\n', warm_run.read_text())
+                        assert ran and not Path(ran[1]).exists(), warm_run.read_text()
+                        assert callbacks.index('verified-ready 2') < callbacks.index('update ran before restart') < callbacks.index('termination requested'), callbacks
+                    if scenario == 'restart-armed':
+                        callbacks = trace.read_text()
+                        assert 'verified-ready 2' in callbacks, callbacks
+                        assert 'restart while armed clicked' in callbacks, callbacks
+                        assert callbacks.index('verified-ready 2') < callbacks.index('restart while armed clicked'), callbacks
+                    if scenario == 'quit-armed-background-newest':
+                        callbacks = trace.read_text()
+                        assert 'armed background recheck started' in callbacks, callbacks
+                        assert 'verified-ready 4' in callbacks, callbacks
+                        assert callbacks.index('armed background recheck started') < callbacks.index('verified-ready 4'), callbacks
                     if scenario == 'restart-newest':
                         # #2679: Restart chosen for a superseded update carries
                         # over to the newest one. No refusal, no second click:
@@ -637,6 +706,14 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                         assert 'persist UI after editor protection' not in trace.read_text()
                         assert not (case / 'protected-editor').exists()
                         assert 'termination requested' not in trace.read_text()
+                    if scenario == 'quit-guard-refusal':
+                        wait_for(lambda: 'cycle finished' in trace.read_text(), process, output)
+                        assert process.poll() is None, trace.read_text()
+                        process.terminate()
+                        process.wait(timeout=10)
+                        time.sleep(3)  # detect a prepared installer left behind by the refusal
+                        assert not receipt.exists(), trace.read_text()
+                        assert plistlib.loads((app / 'Contents/Info.plist').read_bytes())['CFBundleVersion'] == '1', trace.read_text()
                     if scenario.startswith('background-'):
                         assert 'selection background' in trace.read_text()
                     if scenario == 'background-phase-unchanged':
@@ -646,6 +723,9 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                     assert 'downloaded 2' in trace.read_text(), trace.read_text()
                     assert 'prepared 2' in trace.read_text(), trace.read_text()
                     assert 'published feed' in trace.read_text(), trace.read_text()
+                    if scenario == 'newer-source':
+                        # Positive control: a source outside the recorded ancestry installs.
+                        assert 'proceed 2 YES error=none/0' in trace.read_text(), trace.read_text()
                     assert sum('GET /appcast.xml' in r for r in requests) >= 2, requests
                     print(f'PASS Sparkle real lifecycle: {case_name}', flush=True)
                 except Exception as error:
@@ -686,12 +766,16 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                     subprocess.run(['defaults', 'delete', identifier], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     if 'SUDefaultsDomain' in base_info:
                         subprocess.run(['defaults', 'delete', identifier + '.updates'], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    ran_before_install = warm_run.read_text() if warm_run.exists() else ''
                     # The host is reaped and the HTTP server is stopped above.
                     # Sparkle helpers may finish a final filesystem write after
                     # that boundary. Retry only ENOTEMPTY, with a hard deadline.
                     remove_case(case)
                     assert 'window probe positive control detected standard Sparkle check' in trace.read_text(), trace.read_text()
                     assert 'unexpected updater window' not in trace.read_text(), trace.read_text()
+                    # An update with a foreign signature never runs (#3797). Cancel is
+                    # in scripts/ci/sparkle-warm-run.py: here the run may win the race.
+                    assert scenario == 'warm-run' or not ran_before_install, ran_before_install
 
         summary = {'expectations': rotation_expectations, 'scenarios': rotation_results,
                    'production_config': production_config_result,

@@ -57,7 +57,7 @@ fn receive(
 fn live_reconciles_every_page_new_and_late_documents_once_without_timestamp_watermark() {
     let server = FakeKibana::start("127.0.0.1:0", 603, Scenario::default()).unwrap();
     let source = make_source(&server);
-    let (worker, rx) = Worker::spawn(timing(), None);
+    let (worker, rx) = Worker::spawn(timing(), None, 0);
     let generation = worker.apply(source.clone(), key());
     let initial = receive(&rx, generation, |u| {
         u.generation == generation && matches!(u.status, Status::History { .. })
@@ -132,7 +132,7 @@ fn typed_auth_then_replacement_replays_same_query_retaining_loaded_state_and_ign
     let mut source = make_source(&server);
     source.discover.columns = vec!["service".into(), "request_id".into()];
     source.discover.filters = vec![json!({"query":{"term":{"service.keyword":"checkout"}}})];
-    let (worker, rx) = Worker::spawn(timing(), None);
+    let (worker, rx) = Worker::spawn(timing(), None, 0);
     let generation = worker.apply(source.clone(), key());
     let old = receive(&rx, generation, |u| {
         u.generation == generation && matches!(u.status, Status::History { .. })
@@ -166,7 +166,7 @@ fn typed_auth_then_replacement_replays_same_query_retaining_loaded_state_and_ign
 fn stop_and_drop_cancel_real_async_polling_and_stale_generations_cannot_replace_rows() {
     let server = FakeKibana::start("127.0.0.1:0", 9, Scenario::default()).unwrap();
     let source = make_source(&server);
-    let (worker, rx) = Worker::spawn(timing(), None);
+    let (worker, rx) = Worker::spawn(timing(), None, 0);
     let generation = worker.apply(source.clone(), key());
     let old = receive(&rx, generation, |u| {
         u.generation == generation && matches!(u.status, Status::History { .. })
@@ -227,7 +227,7 @@ fn stop_and_drop_cancel_real_async_polling_and_stale_generations_cannot_replace_
 fn live_partial_rows_are_shown_and_following_stops_instead_of_hiding_them() {
     let server = FakeKibana::start("127.0.0.1:0", 11, Scenario::default()).unwrap();
     let source = make_source(&server);
-    let (worker, rx) = Worker::spawn(timing(), None);
+    let (worker, rx) = Worker::spawn(timing(), None, 0);
     let generation = worker.apply(source.clone(), key());
     receive(&rx, generation, |u| {
         u.generation == generation && matches!(u.status, Status::History { .. })
@@ -248,7 +248,7 @@ fn live_partial_rows_are_shown_and_following_stops_instead_of_hiding_them() {
 fn reconnect_after_observed_outage_reconciles_the_whole_window() {
     let server = FakeKibana::start("127.0.0.1:0", 7, Scenario::default()).unwrap();
     let source = make_source(&server);
-    let (worker, rx) = Worker::spawn(timing(), None);
+    let (worker, rx) = Worker::spawn(timing(), None, 0);
     let generation = worker.apply(source.clone(), key());
     let initial = receive(&rx, generation, |u| {
         u.generation == generation && matches!(u.status, Status::History { .. })
@@ -301,7 +301,7 @@ fn row_cap_and_cycle_deadline_are_explicit_and_leave_visible_bounded_rows() {
             clock.advance(Duration::from_millis(1));
         }
     }));
-    let (worker, rx) = Worker::spawn(short, None);
+    let (worker, rx) = Worker::spawn(short, None, 0);
     let generation = worker.apply(source.clone(), key());
     receive(&rx, generation, |u| {
         u.generation == generation && matches!(u.status, Status::History { .. })
@@ -349,7 +349,7 @@ fn fixed_rolling_modes_keep_absolute_bounds_and_reject_zero_duration() {
 fn replacing_key_preserves_the_loaded_extent_of_a_multi_page_investigation() {
     let server = FakeKibana::start("127.0.0.1:0", 603, Scenario::default()).unwrap();
     let source = make_source(&server);
-    let (worker, rx) = Worker::spawn(timing(), None);
+    let (worker, rx) = Worker::spawn(timing(), None, 0);
     let mut generation = worker.apply(source.clone(), key());
     let mut loaded = receive(&rx, generation, |u| {
         u.generation == generation && matches!(u.status, Status::History { .. })
@@ -414,7 +414,7 @@ fn navigate_reads_every_request_page_and_back_restores_without_http_then_live_ke
         .discover
         .filters
         .push(json!({"query":{"term":{"service":"Checkout"}}}));
-    let (worker, rx) = Worker::spawn(timing(), None);
+    let (worker, rx) = Worker::spawn(timing(), None, 0);
     let generation = worker.apply(source.clone(), key());
     let previous = receive(&rx, generation, |u| {
         u.generation == generation && matches!(u.status, Status::History { .. })
@@ -526,7 +526,7 @@ fn request_drill_down_retains_partial_and_truncated_quality() {
     ] {
         let server = FakeKibana::start("127.0.0.1:0", 7, scenario).unwrap();
         let source = make_source(&server);
-        let (worker, rx) = Worker::spawn(timing(), None);
+        let (worker, rx) = Worker::spawn(timing(), None, 0);
         let generation = worker.apply(source.clone(), key());
         receive(&rx, generation, |u| {
             u.generation == generation && matches!(u.status, Status::History { .. })

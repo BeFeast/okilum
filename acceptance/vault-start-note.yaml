@@ -1,6 +1,7 @@
 # Start on the Feed, then select Other in Tree. A session restart keeps Other.
-# Select Now, reopen Other via Quick Open, then reopen the vault by its root
-# and by session restore. Both launches show Feed with the Now sidebar.
+# Select Now, reopen Other via Quick Open: a session restart keeps Other.
+# With Now shown, a session restart and an open of the vault by its root keep
+# Now.
 open: Feed.md
 generate:
   - path: .okilum/vault.json
@@ -37,11 +38,18 @@ steps:
   - id: tree-mode-restored
     region: [0, 45, 279, 690]
     text: Feed
+  # The feed opens in the note pane, not in the sidebar, since 6 December.
+  - id: note-not-feed
+    region: &pane [280, 40, 806, 700]
+    text: Field notebook
     text_absent: Rescan
+  # The pointer rests on Vault Index: its tooltip would cover the tabs.
+  - id: pointer-off-the-tooltip
+    hover: [700, 500]
   - id: select-now
-    click: [245, 70]
+    click_word: {word: Now, region: [150, 45, 128, 45]}
     wait: 1
-    region: [0, 45, 279, 690]
+    region: *pane
     text: Rescan
   - id: quick-open-in-now
     keys: [k]
@@ -51,23 +59,32 @@ steps:
   - id: other-in-now
     keys: [Return]
     text: Field notebook
+  # A restart restores the open note or the open feed (docs/now-sidebar.md).
+  - id: note-session-restore
+    restart: session
+    text: Field notebook
+  - id: pointer-off-the-tooltip-again
+    hover: [700, 500]
+  - id: select-now-again
+    click_word: {word: Now, region: [150, 45, 128, 45]}
+    wait: 1
+    region: *pane
+    text: Rescan
   - id: now-session-restore
     restart: session
-    text: Morning briefing
-  - id: now-mode-restored
-    region: [0, 45, 279, 690]
+    region: *pane
     text: Rescan
+    text_absent: Field notebook
   - id: quick-open-after-session-restore
     keys: [k]
     mods: [ctrl]
   - id: find-other-after-session-restore
     type: Other
-  - id: other-before-root-open
-    keys: [Return]
     text: Field notebook
+  - id: close-quick-open
+    keys: [Escape, Escape]
+    text_absent: Field notebook
   - id: now-root-open
     restart: true
-    text: Morning briefing
-  - id: now-mode-after-root-open
-    region: [0, 45, 279, 690]
+    region: *pane
     text: Rescan

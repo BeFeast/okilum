@@ -1,6 +1,8 @@
+diff --git a/crates/base/src/text/document.rs b/crates/base/src/text/document.rs
+index 9e80cc21..eaed9990 100644
 --- a/crates/base/src/text/document.rs
 +++ b/crates/base/src/text/document.rs
-@@ -231,7 +231,8 @@
+@@ -319,7 +319,8 @@ impl ParsedDocument {
                          .into_any_element()
                  }
              })
@@ -10,18 +12,28 @@
          )
      }
  }
+diff --git a/crates/base/src/text/style.rs b/crates/base/src/text/style.rs
+index 6654274e..48ddd81e 100644
 --- a/crates/base/src/text/style.rs
 +++ b/crates/base/src/text/style.rs
-@@ -19,6 +19,8 @@
+@@ -1,6 +1,6 @@
+ use std::sync::Arc;
+ 
+-use gpui::{HighlightStyle, Hsla, Rems, StyleRefinement, rems};
++use gpui::{HighlightStyle, Hsla, Pixels, Rems, StyleRefinement, px, rems};
+ 
+ use crate::ColorTokens;
+ 
+@@ -21,6 +21,8 @@ pub struct TextViewStyle {
      code_background: Hsla,
      border: Hsla,
      paragraph_gap: Rems,
 +    /// Scrollable space after the final document block.
 +    bottom_padding: Pixels,
-     heading_base_font_size: Pixels,
-     heading_font_size: Option<Arc<dyn Fn(u8, Pixels) -> Pixels + Send + Sync + 'static>>,
+     heading: Arc<dyn Fn(u8) -> StyleRefinement + Send + Sync + 'static>,
      code_block: StyleRefinement,
-@@ -33,6 +35,7 @@
+     table: StyleRefinement,
+@@ -46,6 +48,7 @@ pub struct TextViewStyle {
  impl PartialEq for TextViewStyle {
      fn eq(&self, other: &Self) -> bool {
          self.paragraph_gap == other.paragraph_gap
@@ -29,15 +41,15 @@
              && self.foreground == other.foreground
              && self.muted_foreground == other.muted_foreground
              && self.link == other.link
-@@ -88,6 +91,7 @@
+@@ -99,6 +102,7 @@ impl TextViewStyle {
              code_background: colors.accent,
              border: colors.border,
-             paragraph_gap: rems(1.),
+             paragraph_gap: rems(0.75),
 +            bottom_padding: px(0.),
-             heading_base_font_size: px(14.),
-             heading_font_size: None,
+             heading: Arc::new(|_| StyleRefinement::default()),
              code_block: StyleRefinement::default(),
-@@ -103,6 +107,16 @@
+             table: StyleRefinement::default(),
+@@ -117,6 +121,17 @@ impl TextViewStyle {
          }
      }
  
@@ -47,6 +59,7 @@
 +        self
 +    }
 +
++    /// Returns scrollable space after the final document block.
 +    pub fn bottom_padding(&self) -> Pixels {
 +        self.bottom_padding
 +    }
@@ -54,49 +67,136 @@
      /// Sets the default body-text color.
      pub fn with_foreground(mut self, color: Hsla) -> Self {
          self.foreground = color;
+diff --git a/crates/base/src/text/text_view.rs b/crates/base/src/text/text_view.rs
+index b8f8d60b..92803c3c 100644
 --- a/crates/base/src/text/text_view.rs
 +++ b/crates/base/src/text/text_view.rs
-@@ -587,7 +587,9 @@
-             state.selection_format = self.selection_format;
-             state.scrollable = self.scrollable;
-             state.max_lines = max_lines;
--            if state.text_view_style != text_view_style {
+@@ -1009,7 +1009,17 @@ impl Element for TextView {
+         });
+ 
+         state.update(cx, |state, cx| {
+-            if text_view_style.is_some()
 +            // End-space changes move no glyphs within their blocks and must
 +            // not invalidate an existing selection during window resizing.
-+            if state.text_view_style.clone().with_bottom_padding(text_view_style.bottom_padding()) != text_view_style {
-                 state.selection_revision = state.selection_revision.wrapping_add(1);
-             }
-             state.text_view_style = text_view_style.clone();
++            let style_affects_blocks = text_view_style.as_ref().is_some_and(|next| {
++                state
++                    .text_view_style
++                    .as_ref()
++                    .clone()
++                    .with_bottom_padding(next.bottom_padding())
++                    != **next
++            });
++            if style_affects_blocks
+                 || match (&state.code_block_highlighter, &code_block_highlighter) {
+                     (Some(previous), Some(next)) => !Arc::ptr_eq(previous, next),
+                     (None, None) => false,
+@@ -1936,6 +1946,72 @@ mod tests {
+ 
+     /// `count` paragraphs, each `words` words long, so two documents can share
+     /// a block count while differing wildly in height.
++    #[gpui::test]
++    fn bottom_padding_adds_scroll_space_without_invalidating_selection(cx: &mut TestAppContext) {
++        struct BottomPadRoot {
++            tv: Entity<TextViewState>,
++            bottom_padding: Pixels,
++        }
++        impl Render for BottomPadRoot {
++            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++                div().w(px(320.)).h(px(300.)).overflow_hidden().child(
++                    TextView::new(&self.tv)
++                        .scrollable(true)
++                        .style(TextViewStyle::default().with_bottom_padding(self.bottom_padding)),
++                )
++            }
++        }
++        cx.update(crate::init);
++        let (root, cx) = cx.add_window_view(|_, cx| BottomPadRoot {
++            tv: cx.new(|cx| TextViewState::markdown(&document_of(30, 2), cx)),
++            bottom_padding: px(0.),
++        });
++        let settle = |cx: &mut VisualTestContext| {
++            for _ in 0..3 {
++                cx.run_until_parked();
++                cx.update(|w, cx| w.draw(cx).clear(cx));
++            }
++        };
++        settle(cx);
++        root.update(cx, |r, cx| {
++            r.tv.read(cx).list_state().scroll_by(px(100_000.));
++            cx.notify();
++        });
++        settle(cx);
++        let (before_gap, before_rev) = root.read_with(cx, |r, cx| {
++            let s = r.tv.read(cx);
++            let list = s.list_state();
++            let last = list.bounds_for_item(29).expect("last block visible at bottom");
++            (list.viewport_bounds().bottom() - last.bottom(), s.selection_revision)
++        });
++        root.update(cx, |r, cx| {
++            r.bottom_padding = px(120.);
++            cx.notify();
++        });
++        settle(cx);
++        root.update(cx, |r, cx| {
++            r.tv.read(cx).list_state().scroll_by(px(100_000.));
++            cx.notify();
++        });
++        settle(cx);
++        let (after_gap, after_rev, preserve) = root.read_with(cx, |r, cx| {
++            let s = r.tv.read(cx);
++            let list = s.list_state();
++            let last = list.bounds_for_item(29).expect("last block visible at bottom");
++            (
++                list.viewport_bounds().bottom() - last.bottom(),
++                s.selection_revision,
++                s.preserve_inline_selection,
++            )
++        });
++        assert!(
++            after_gap >= before_gap + px(119.),
++            "bottom_padding must leave scrollable space below final block: {before_gap:?} -> {after_gap:?}"
++        );
++        assert_eq!(after_rev, before_rev);
++        assert!(!preserve, "bottom_padding-only change must not trigger reflow");
++    }
++
+     fn document_of(count: usize, words: usize) -> String {
+         (1..=count)
+             .map(|i| format!("Block {i}: {}", "lorem ipsum dolor ".repeat(words)))
+diff --git a/crates/component/src/text/compat.rs b/crates/component/src/text/compat.rs
+index 1d227fb8..9f7fceda 100644
 --- a/crates/component/src/text/compat.rs
 +++ b/crates/component/src/text/compat.rs
-@@ -285,6 +285,7 @@
- 
-     let mut style = themed
+@@ -404,6 +404,7 @@ pub(super) fn resolve_component_style(
+         || heading_base_font_size != TextViewStyle::default().heading_base_font_size;
+     let style = themed
          .with_paragraph_gap(legacy.paragraph_gap)
 +        .with_bottom_padding(legacy.bottom_padding)
-         .with_heading_base_font_size(legacy.heading_base_font_size)
-         .with_code_block(code_block)
-         .with_table(table)
+         .with_heading(move |level| {
+             if !pins_heading_size {
+                 return StyleRefinement::default();
+diff --git a/crates/component/src/text/style.rs b/crates/component/src/text/style.rs
+index d2a9ce4d..b95b875b 100644
 --- a/crates/component/src/text/style.rs
 +++ b/crates/component/src/text/style.rs
-@@ -13,6 +13,8 @@
+@@ -13,6 +13,8 @@ use crate::highlighter::HighlightTheme;
  pub struct TextViewStyle {
-     /// Gap of each paragraphs, default is 1 rem.
+     /// Gap of each paragraphs, default is 0.75 rem.
      pub paragraph_gap: Rems,
 +    /// Scrollable space after the final document block.
 +    pub bottom_padding: Pixels,
      /// Base font size for headings, default is 14px.
-     pub heading_base_font_size: Pixels,
-     /// Function to calculate heading font size based on heading level (1-6).
-@@ -60,6 +62,7 @@
+     ///
+     /// Left at the default together with [`Self::heading_font_size`], headings
+@@ -62,6 +64,7 @@ impl Default for TextViewStyle {
      fn default() -> Self {
          Self {
-             paragraph_gap: rems(1.),
+             paragraph_gap: rems(0.75),
 +            bottom_padding: px(0.),
              heading_base_font_size: px(14.),
              heading_font_size: None,
-             highlight_theme: HighlightTheme::default_light().clone(),
-@@ -77,6 +80,7 @@
+             highlight_theme: HighlightTheme::default_light(),
+@@ -78,6 +81,7 @@ impl Default for TextViewStyle {
  impl PartialEq for TextViewStyle {
      fn eq(&self, other: &Self) -> bool {
          self.paragraph_gap == other.paragraph_gap
@@ -104,3 +204,15 @@
              && self.heading_base_font_size == other.heading_base_font_size
              && match (&self.heading_font_size, &other.heading_font_size) {
                  (Some(left), Some(right)) => (1..=6).all(|level| {
+diff --git a/crates/component/tests/integration/theme_compat.rs b/crates/component/tests/integration/theme_compat.rs
+index 0ccc037d..1f6c7556 100644
+--- a/crates/component/tests/integration/theme_compat.rs
++++ b/crates/component/tests/integration/theme_compat.rs
+@@ -7,6 +7,7 @@ fn legacy_text_view_style_struct_literal_shape_is_unchanged() {
+     let defaults = TextViewStyle::default();
+     let _ = TextViewStyle {
+         paragraph_gap: defaults.paragraph_gap,
++        bottom_padding: defaults.bottom_padding,
+         heading_base_font_size: defaults.heading_base_font_size,
+         heading_font_size: defaults.heading_font_size,
+         highlight_theme: defaults.highlight_theme,

@@ -1,0 +1,71 @@
+# #4317: a vault without @views/out/now.json. Click Now, then Tree.
+# Ctrl+K opens Quick Open each time without another click, also right after
+# Escape closed it. Before the fix the keys were dead on Now until a click.
+# The first Escape clears the query, the second closes the panel.
+open: Harbor.md
+generate:
+  - path: Harbor.md
+    kind: text
+    text: |
+      # Harbor notes
+  - path: logbook/Quince.md
+    kind: text
+    text: |
+      # Quince ledger
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+region: [280, 40, 806, 690]
+ready_text: Harbor notes
+wait_for_vault: 20
+steps:
+  - id: select-now
+    click: [180, 69]
+    wait: 1.5
+    region: [0, 46, 1086, 690]
+    text: Rescan
+  - id: now-quick-open
+    keys: [k]
+    mods: [ctrl]
+    wait: 0.6
+    text: Type to search
+  - id: now-quick-open-finds
+    type: Quince
+    wait: 0.8
+    text: Quince ledger
+  - id: now-escape-closes
+    keys: [Escape, Escape]
+    wait: 0.6
+    text_absent: [Type to search, Quince]
+  - id: now-again-quick-open
+    keys: [k]
+    mods: [ctrl]
+    wait: 0.6
+    text: Type to search
+  - id: now-again-quick-open-finds
+    type: Quince
+    wait: 0.8
+    text: Quince ledger
+  - id: now-again-escape-closes
+    keys: [Escape, Escape]
+    wait: 0.6
+    text_absent: [Type to search, Quince]
+  - id: select-tree
+    click: [245, 69]
+    wait: 1
+    text: Harbor notes
+  - id: tree-quick-open
+    keys: [k]
+    mods: [ctrl]
+    wait: 0.6
+    text: Type to search
+  - id: tree-quick-open-finds
+    type: Quince
+    wait: 0.8
+    text: Quince ledger
+  - id: tree-escape-closes
+    keys: [Escape, Escape]
+    wait: 0.6
+    text_absent: [Type to search, Quince]

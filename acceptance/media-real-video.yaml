@@ -1,0 +1,62 @@
+# The reporter's portrait MP4 from #3613 (464x848 H.264+AAC, 10.0 s, not in
+# git: `kind: local` reads it from OKILUM_VERIFY_MEDIA by SHA-256). Poster and
+# human metadata show before Play; M mutes and unmutes real output, Space
+# pauses, and Left/Right move the paused playhead by 5 s (two Lefts reach 0:00
+# from anywhere in the clip).
+generate:
+  - path: Portrait.mp4
+    kind: local
+    sha256: b70dd8504b2da032aa0ef206167d7212154d796752e1eb4daa7ed3d43d09efe8
+    bytes: 2003085
+open: Portrait.mp4
+appearance: light
+rig:
+  persistent_pointer: true
+  audio_sink: true
+region: [280, 45, 800, 700]
+ready_text: Portrait
+wait_for_vault: 20
+steps:
+  - id: poster-metadata
+    wait: 1
+    region: [295, 734, 450, 34]
+    text: ["1.9 MB", "H.264", "0:10"]
+  - id: click-play
+    click: [683, 421]
+    wait: 0.8
+    audio:
+      min_rms: 0.02
+  - id: m-mutes
+    keys: [m]
+    wait: 0.3
+    audio:
+      max_rms: 0.002
+  - id: m-unmutes
+    keys: [m]
+    wait: 0.3
+    audio:
+      min_rms: 0.01
+  - id: space-pauses
+    keys: [space]
+    wait: 0.3
+    audio:
+      max_rms: 0.002
+  # A second seek arriving while the first paused seek restarts the session
+  # must not resume playback.
+  - id: left-clamps-to-start
+    keys: [Left, Left]
+    wait: 0.6
+    region: [350, 684, 90, 22]
+    text: "0:00"
+    audio:
+      max_rms: 0.002
+  - id: right-seeks-five-seconds
+    keys: [Right]
+    wait: 0.6
+    region: [350, 684, 90, 22]
+    text: "0:05"
+  - id: left-seeks-back
+    keys: [Left]
+    wait: 0.6
+    region: [350, 684, 90, 22]
+    text: "0:00"

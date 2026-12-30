@@ -1,0 +1,473 @@
+gpui_apple: build the Metal pipelines once, off the main thread
+
+The shader library and the nine render pipeline states depend only on the
+device, but every `MetalRenderer::new` built them synchronously inside window
+creation. With `runtime_shaders` and an empty Metal cache the library alone
+took ~810 ms of a cold first window (hosted macos-15, debug, Time Profiler).
+
+Build them once per process for the first device on a background thread,
+started by `prepare_pipelines` (or by the first renderer), and share them
+between renderers. A renderer resolves them when it encodes its first frame;
+if the build is still running it waits on a condvar, so no frame is encoded
+without them. A build that already failed fails renderer creation, as
+before; one that fails later fails the frames. Another device gets its own
+build. The build runs inside its own autorelease pool.
+
+diff --git a/src/metal_renderer.rs b/src/metal_renderer.rs
+index 72f4643..1dc06ac 100644
+--- a/src/metal_renderer.rs
++++ b/src/metal_renderer.rs
+@@ -32,11 +32,18 @@ use objc2_metal::{
+ #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+ use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
+ use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+-use parking_lot::Mutex;
++use parking_lot::{Condvar, Mutex};
+ 
+ #[cfg(feature = "bench-support")]
+ use std::collections::VecDeque;
+-use std::{cell::Cell, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc};
++use std::{
++    cell::Cell,
++    mem,
++    mem::MaybeUninit,
++    ops::Range,
++    ptr, slice,
++    sync::{Arc, OnceLock},
++};
+ 
+ #[cfg(not(feature = "runtime_shaders"))]
+ const SHADERS_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders.metallib"));
+@@ -128,15 +135,8 @@ pub struct MetalRenderer {
+     /// Whether the last scene drawn to the layer let native views show through it.
+     shows_native_views: bool,
+     command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+-    path_tiles_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+-    shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+-    quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+-    opaque_quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+-    underlines_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+-    monochrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+-    polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+-    surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+-    native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
++    shared_pipelines: Arc<SharedPipelines>,
++    pipelines: OnceLock<Arc<Pipelines>>,
+     depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+     depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+@@ -257,19 +257,10 @@ impl MetalRenderer {
+         opaque: bool,
+         instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
+     ) -> Result<Self> {
+-        #[cfg(feature = "runtime_shaders")]
+-        let library = device
+-            .newLibraryWithSource_options_error(
+-                &NSString::from_str(SHADERS_SOURCE_FILE),
+-                Some(&objc2_metal::MTLCompileOptions::new()),
+-            )
+-            .context("building Metal library")?;
+-        #[cfg(not(feature = "runtime_shaders"))]
+-        let library = device
+-            .newLibraryWithData_error(&dispatch2::DispatchData::from_static_bytes(
+-                SHADERS_METALLIB,
+-            ))
+-            .context("loading Metal library")?;
++        // Built once per device on a background thread; see `SharedPipelines`.
++        let shared_pipelines = shared_pipelines(&device);
++        // A build that already failed fails the renderer, as building here did.
++        shared_pipelines.check()?;
+ 
+         // Shared memory can be used only if CPU and GPU share the same memory space.
+         // https://developer.apple.com/documentation/metal/setting-resource-storage-modes
+@@ -280,89 +271,6 @@ impl MetalRenderer {
+         // https://developer.apple.com/documentation/metal/mtlgpufamily
+         let is_apple_gpu = device.supportsFamily(MTLGPUFamily::Apple1);
+ 
+-        let path_tiles_pipeline_state = build_pipeline_state(
+-            &device,
+-            &library,
+-            "path_tiles",
+-            "path_tile_vertex",
+-            "path_tile_fragment",
+-            MTLPixelFormat::BGRA8Unorm,
+-            true,
+-        )?;
+-        let shadows_pipeline_state = build_pipeline_state(
+-            &device,
+-            &library,
+-            "shadows",
+-            "shadow_vertex",
+-            "shadow_fragment",
+-            MTLPixelFormat::BGRA8Unorm,
+-            true,
+-        )?;
+-        let quads_pipeline_state = build_pipeline_state(
+-            &device,
+-            &library,
+-            "quads",
+-            "quad_vertex",
+-            "quad_fragment",
+-            MTLPixelFormat::BGRA8Unorm,
+-            true,
+-        )?;
+-        let opaque_quads_pipeline_state = build_pipeline_state(
+-            &device,
+-            &library,
+-            "opaque_quads",
+-            "opaque_quad_vertex",
+-            "opaque_quad_fragment",
+-            MTLPixelFormat::BGRA8Unorm,
+-            false,
+-        )?;
+-        let underlines_pipeline_state = build_pipeline_state(
+-            &device,
+-            &library,
+-            "underlines",
+-            "underline_vertex",
+-            "underline_fragment",
+-            MTLPixelFormat::BGRA8Unorm,
+-            true,
+-        )?;
+-        let monochrome_sprites_pipeline_state = build_pipeline_state(
+-            &device,
+-            &library,
+-            "monochrome_sprites",
+-            "monochrome_sprite_vertex",
+-            "monochrome_sprite_fragment",
+-            MTLPixelFormat::BGRA8Unorm,
+-            true,
+-        )?;
+-        let polychrome_sprites_pipeline_state = build_pipeline_state(
+-            &device,
+-            &library,
+-            "polychrome_sprites",
+-            "polychrome_sprite_vertex",
+-            "polychrome_sprite_fragment",
+-            MTLPixelFormat::BGRA8Unorm,
+-            true,
+-        )?;
+-        let surfaces_pipeline_state = build_pipeline_state(
+-            &device,
+-            &library,
+-            "surfaces",
+-            "surface_vertex",
+-            "surface_fragment",
+-            MTLPixelFormat::BGRA8Unorm,
+-            true,
+-        )?;
+-        // Blending is off so that the transparent output replaces what was drawn beneath it.
+-        let native_views_pipeline_state = build_pipeline_state(
+-            &device,
+-            &library,
+-            "native_views",
+-            "native_view_vertex",
+-            "native_view_fragment",
+-            MTLPixelFormat::BGRA8Unorm,
+-            false,
+-        )?;
+-
+         let depth_write_state = build_depth_stencil_state(&device, true)?;
+         let depth_test_state = build_depth_stencil_state(&device, false)?;
+ 
+@@ -395,15 +303,8 @@ impl MetalRenderer {
+             opaque,
+             shows_native_views: false,
+             command_queue,
+-            path_tiles_pipeline_state,
+-            shadows_pipeline_state,
+-            quads_pipeline_state,
+-            opaque_quads_pipeline_state,
+-            underlines_pipeline_state,
+-            monochrome_sprites_pipeline_state,
+-            polychrome_sprites_pipeline_state,
+-            surfaces_pipeline_state,
+-            native_views_pipeline_state,
++            shared_pipelines,
++            pipelines: OnceLock::new(),
+             depth_write_state,
+             depth_test_state,
+             depth_texture: None,
+@@ -415,6 +316,22 @@ impl MetalRenderer {
+         })
+     }
+ 
++    /// Waits for the shared pipelines the first time a frame is encoded, so a
++    /// frame is never encoded without them. A failed build fails the frame.
++    fn resolve_pipelines(&self) -> Result<()> {
++        if self.pipelines.get().is_none() {
++            let pipelines = self.shared_pipelines.wait()?;
++            let _ = self.pipelines.set(pipelines);
++        }
++        Ok(())
++    }
++
++    fn pipelines(&self) -> &Pipelines {
++        self.pipelines
++            .get()
++            .expect("pipelines are resolved before a frame is encoded")
++    }
++
+     pub fn layer(&self) -> Option<&CAMetalLayer> {
+         self.layer.as_deref()
+     }
+@@ -711,6 +628,7 @@ impl MetalRenderer {
+         viewport_size: Size<DevicePixels>,
+         surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
+     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
++        self.resolve_pipelines()?;
+         let command_queue = self.command_queue.clone();
+         let command_buffer = command_queue
+             .commandBuffer()
+@@ -874,7 +792,7 @@ impl MetalRenderer {
+         }
+         let quad_count_value = quad_count as u32;
+ 
+-        command_encoder.setRenderPipelineState(&self.opaque_quads_pipeline_state);
++        command_encoder.setRenderPipelineState(&self.pipelines().opaque_quads);
+         command_encoder.setDepthStencilState(Some(&self.depth_write_state));
+         // SAFETY: The scene's quads and the copied count match the shader layouts and slots.
+         // Metal retains the buffer, and writer.finish publishes its writes.
+@@ -909,7 +827,7 @@ impl MetalRenderer {
+             return;
+         }
+ 
+-        command_encoder.setRenderPipelineState(&self.native_views_pipeline_state);
++        command_encoder.setRenderPipelineState(&self.pipelines().native_views);
+         // SAFETY: The SurfaceBounds instances match the shader layout and slot.
+         // Metal retains the buffer, and writer.finish publishes its writes.
+         unsafe {
+@@ -938,7 +856,7 @@ impl MetalRenderer {
+             return;
+         }
+ 
+-        command_encoder.setRenderPipelineState(&self.path_tiles_pipeline_state);
++        command_encoder.setRenderPipelineState(&self.pipelines().path_tiles);
+         // SAFETY: The scene's tile range and its curves and paints match the uploaded shader layouts and slots.
+         // Metal retains the buffers, and writer.finish publishes their writes.
+         unsafe {
+@@ -987,7 +905,7 @@ impl MetalRenderer {
+             return;
+         }
+ 
+-        command_encoder.setRenderPipelineState(&self.shadows_pipeline_state);
++        command_encoder.setRenderPipelineState(&self.pipelines().shadows);
+         // SAFETY: The scene's shadow range matches the uploaded shader layouts and slots.
+         // Metal retains the buffers, and writer.finish publishes their writes.
+         unsafe {
+@@ -1021,7 +939,7 @@ impl MetalRenderer {
+             return;
+         }
+ 
+-        command_encoder.setRenderPipelineState(&self.quads_pipeline_state);
++        command_encoder.setRenderPipelineState(&self.pipelines().quads);
+         // SAFETY: The scene's quad range matches the uploaded shader layouts and slots.
+         // Metal retains the buffers, and writer.finish publishes their writes.
+         unsafe {
+@@ -1055,7 +973,7 @@ impl MetalRenderer {
+             return;
+         }
+ 
+-        command_encoder.setRenderPipelineState(&self.underlines_pipeline_state);
++        command_encoder.setRenderPipelineState(&self.pipelines().underlines);
+         // SAFETY: The scene's underline range matches the uploaded shader layouts and slots.
+         // Metal retains the buffers, and writer.finish publishes their writes.
+         unsafe {
+@@ -1097,7 +1015,7 @@ impl MetalRenderer {
+             DevicePixels(texture.width() as i32),
+             DevicePixels(texture.height() as i32),
+         );
+-        command_encoder.setRenderPipelineState(&self.monochrome_sprites_pipeline_state);
++        command_encoder.setRenderPipelineState(&self.pipelines().monochrome_sprites);
+         // SAFETY: The scene's sprite range and copied sizes match the shader layouts and slots.
+         // Metal retains the buffers and texture, and writer.finish publishes the instance writes.
+         unsafe {
+@@ -1148,7 +1066,7 @@ impl MetalRenderer {
+             DevicePixels(texture.width() as i32),
+             DevicePixels(texture.height() as i32),
+         );
+-        command_encoder.setRenderPipelineState(&self.polychrome_sprites_pipeline_state);
++        command_encoder.setRenderPipelineState(&self.pipelines().polychrome_sprites);
+         // SAFETY: The scene's sprite range and copied sizes match the shader layouts and slots.
+         // Metal retains the buffers and texture, and writer.finish publishes the instance writes.
+         unsafe {
+@@ -1193,7 +1111,7 @@ impl MetalRenderer {
+             return Ok(());
+         }
+ 
+-        command_encoder.setRenderPipelineState(&self.surfaces_pipeline_state);
++        command_encoder.setRenderPipelineState(&self.pipelines().surfaces);
+         // SAFETY: The SurfaceBounds instances match the shader layout and slot.
+         // Metal retains the buffers, and writer.finish publishes CPU writes before submission.
+         unsafe {
+@@ -1357,6 +1275,170 @@ fn read_texture_to_image(texture: &ProtocolObject<dyn MTLTexture>) -> Result<Rgb
+     RgbaImage::from_raw(width, height, pixels).context("creating RGBA image from pixel data")
+ }
+ 
++/// Starts building the shader library and render pipelines for the default
++/// device on a background thread. Call it when the platform starts, before the
++/// first window: with `runtime_shaders` and an empty Metal cache compiling them
++/// takes most of a second, and renderers created later reuse the result
++/// instead of building it on the main thread.
++pub fn prepare_pipelines() {
++    match MetalRenderer::create_device() {
++        Ok(device) => {
++            shared_pipelines(&device);
++        }
++        Err(error) => log::error!("preparing Metal pipelines: {error:#}"),
++    }
++}
++
++/// The library and pipelines depend only on the device, not on a window.
++struct Pipelines {
++    path_tiles: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
++    shadows: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
++    quads: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
++    opaque_quads: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
++    underlines: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
++    monochrome_sprites: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
++    polychrome_sprites: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
++    surfaces: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
++    native_views: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
++}
++
++// SAFETY: Metal render pipeline states are immutable and thread-safe; they are
++// built on one thread and only encoded by renderers afterwards.
++unsafe impl Send for Pipelines {}
++unsafe impl Sync for Pipelines {}
++
++struct SharedPipelines {
++    registry_id: u64,
++    result: Mutex<Option<std::result::Result<Arc<Pipelines>, String>>>,
++    ready: Condvar,
++}
++
++impl SharedPipelines {
++    fn wait(&self) -> Result<Arc<Pipelines>> {
++        let mut result = self.result.lock();
++        self.ready.wait_while(&mut result, |result| result.is_none());
++        match result.as_ref() {
++            Some(Ok(pipelines)) => Ok(pipelines.clone()),
++            Some(Err(message)) => Err(anyhow::anyhow!("{message}")),
++            None => unreachable!("waited for the build result"),
++        }
++    }
++
++    /// Fails only when the build already finished with an error; never waits.
++    fn check(&self) -> Result<()> {
++        match self.result.lock().as_ref() {
++            Some(Err(message)) => Err(anyhow::anyhow!("{message}")),
++            _ => Ok(()),
++        }
++    }
++}
++
++/// A Metal device moved to the build thread.
++struct SendDevice(Retained<ProtocolObject<dyn MTLDevice>>);
++
++// SAFETY: `MTLDevice` is thread-safe; Apple documents creating resources and
++// pipeline states from any thread.
++unsafe impl Send for SendDevice {}
++
++/// One background build per process for the first device; another device
++/// (rare) gets its own build.
++fn shared_pipelines(device: &ProtocolObject<dyn MTLDevice>) -> Arc<SharedPipelines> {
++    static FIRST: OnceLock<Arc<SharedPipelines>> = OnceLock::new();
++    let first = FIRST.get_or_init(|| start_pipelines(device.retain()));
++    if first.registry_id == device.registryID() {
++        first.clone()
++    } else {
++        start_pipelines(device.retain())
++    }
++}
++
++fn start_pipelines(device: Retained<ProtocolObject<dyn MTLDevice>>) -> Arc<SharedPipelines> {
++    let shared = Arc::new(SharedPipelines {
++        registry_id: device.registryID(),
++        result: Mutex::new(None),
++        ready: Condvar::new(),
++    });
++    let fallback_device = device.clone();
++    let device = SendDevice(device);
++    let build = {
++        let shared = shared.clone();
++        move || {
++            // This thread has no autorelease pool of its own: drain the strings
++            // and descriptors the bindings autorelease. The pool sits outside
++            // `catch_unwind`, so it is popped on a panic too, and a panic still
++            // wakes the waiters.
++            let result = objc2::rc::autoreleasepool(|_| {
++                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++                    build_pipelines(&device.0)
++                }))
++            })
++            .unwrap_or_else(|panic| {
++                Err(anyhow::anyhow!(
++                    "{}",
++                    panic
++                        .downcast_ref::<&str>()
++                        .map(|message| message.to_string())
++                        .or_else(|| panic.downcast_ref::<String>().cloned())
++                        .unwrap_or_else(|| "building Metal pipelines panicked".into())
++                ))
++            })
++            .map(Arc::new)
++            .map_err(|error| format!("{error:#}"));
++            *shared.result.lock() = Some(result);
++            shared.ready.notify_all();
++        }
++    };
++    let builder = std::thread::Builder::new().name("gpui-metal-pipelines".into());
++    if let Err(error) = builder.spawn(build) {
++        // The closure moved into the failed spawn; build on this thread instead.
++        log::error!("building Metal pipelines on the calling thread: {error}");
++        let result = build_pipelines(&fallback_device)
++            .map(Arc::new)
++            .map_err(|error| format!("{error:#}"));
++        *shared.result.lock() = Some(result);
++        shared.ready.notify_all();
++    }
++    shared
++}
++
++fn build_pipelines(device: &ProtocolObject<dyn MTLDevice>) -> Result<Pipelines> {
++    #[cfg(feature = "runtime_shaders")]
++    let library = device
++        .newLibraryWithSource_options_error(
++            &NSString::from_str(SHADERS_SOURCE_FILE),
++            Some(&objc2_metal::MTLCompileOptions::new()),
++        )
++        .context("building Metal library")?;
++    #[cfg(not(feature = "runtime_shaders"))]
++    let library = device
++        .newLibraryWithData_error(&dispatch2::DispatchData::from_static_bytes(
++            SHADERS_METALLIB,
++        ))
++        .context("loading Metal library")?;
++    let pipeline = |label, vertex, fragment, blending| {
++        build_pipeline_state(
++            device,
++            &library,
++            label,
++            vertex,
++            fragment,
++            MTLPixelFormat::BGRA8Unorm,
++            blending,
++        )
++    };
++    Ok(Pipelines {
++        path_tiles: pipeline("path_tiles", "path_tile_vertex", "path_tile_fragment", true)?,
++        shadows: pipeline("shadows", "shadow_vertex", "shadow_fragment", true)?,
++        quads: pipeline("quads", "quad_vertex", "quad_fragment", true)?,
++        opaque_quads: pipeline("opaque_quads", "opaque_quad_vertex", "opaque_quad_fragment", false)?,
++        underlines: pipeline("underlines", "underline_vertex", "underline_fragment", true)?,
++        monochrome_sprites: pipeline("monochrome_sprites", "monochrome_sprite_vertex", "monochrome_sprite_fragment", true)?,
++        polychrome_sprites: pipeline("polychrome_sprites", "polychrome_sprite_vertex", "polychrome_sprite_fragment", true)?,
++        surfaces: pipeline("surfaces", "surface_vertex", "surface_fragment", true)?,
++        native_views: pipeline("native_views", "native_view_vertex", "native_view_fragment", false)?,
++    })
++}
++
+ fn build_pipeline_state(
+     device: &ProtocolObject<dyn MTLDevice>,
+     library: &ProtocolObject<dyn MTLLibrary>,

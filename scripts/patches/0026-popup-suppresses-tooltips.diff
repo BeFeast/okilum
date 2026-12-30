@@ -1,28 +1,30 @@
+diff --git a/crates/base/src/tooltip.rs b/crates/base/src/tooltip.rs
+index 76df1de8..7f44b50b 100644
 --- a/crates/base/src/tooltip.rs
 +++ b/crates/base/src/tooltip.rs
-@@ -6,7 +6,7 @@
-     Task, Window, deferred, div, prelude::FluentBuilder as _, px,
+@@ -7,7 +7,7 @@ use gpui::{
+     prelude::FluentBuilder as _, px,
  };
  
--use crate::{Placement, Positioner};
-+use crate::{GlobalState, Placement, Positioner};
+-use crate::{Placement, Positioner, beyond_window::ExtendBeyondWindow as _};
++use crate::{GlobalState, Placement, Positioner, beyond_window::ExtendBeyondWindow as _};
  
  const TOOLTIP_PRIORITY: usize = 200;
  const WINDOW_MARGIN: Pixels = px(4.);
-@@ -137,6 +137,10 @@
-         window: &mut Window,
-         cx: &mut Context<Self>,
-     ) {
+@@ -253,6 +253,10 @@ impl TooltipOverlay {
+         if !self.enabled {
+             return;
+         }
 +        if cx.has_global::<GlobalState>() && GlobalState::is_in_deferred_context(cx) {
 +            self.hide(cx);
 +            return;
 +        }
          self.hide_task = None;
-         let was_visible = self.content.is_some();
-         if was_visible || self.had_recent_tooltip {
-@@ -153,7 +157,9 @@
+         let show_delay = content
+             .show_delay
+@@ -272,7 +276,9 @@ impl TooltipOverlay {
          self.show_task = Some(cx.spawn_in(window, async move |this, cx| {
-             cx.background_executor().timer(SHOW_DELAY).await;
+             cx.background_executor().timer(show_delay).await;
              let _ = this.update_in(cx, |this, _, cx| {
 -                if this.epoch == epoch {
 +                if this.epoch == epoch
@@ -31,7 +33,7 @@
                      this.content = Some(content);
                      this.previous_bounds = None;
                      this.is_switching = false;
-@@ -210,6 +216,12 @@
+@@ -330,6 +336,12 @@ impl Default for TooltipOverlay {
  
  impl Render for TooltipOverlay {
      fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

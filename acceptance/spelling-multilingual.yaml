@@ -1,0 +1,47 @@
+# Issue #3945: with the language set to auto, LanguageTool detects one
+# language per request, so a note with a Russian paragraph and an English one
+# was checked in one language only and the other paragraph's misspelling was
+# never underlined. The mock, like LanguageTool, checks each request in the
+# language most of its letters are in (here English). Each writing system now
+# goes in its own request, so both misspellings are underlined.
+note: |
+  # Mixed spelling
+
+  Короткая ашибка тут.
+
+  This English paragraph has a speling mistake.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+  spellcheck:
+    enabled: true
+    endpoint: '{languagetool_endpoint}'
+    language: auto
+    read: {show: true, correct: false}
+    edit: {show: false, correct: false}
+languagetool_mock: true
+region: [292, 100, 782, 560]
+ready_text: This English paragraph
+steps:
+  - id: russian-underlined
+    wait: 2.5
+    text: [Mixed spelling, This English paragraph has a speling mistake]
+    # The Russian line (OCR reads English only, so a fixed region): the
+    # warning underline under "ашибка" adds ~90 amber pixels; the text alone
+    # stays far below.
+    pixels:
+      region: [355, 196, 420, 30]
+      expression: &amber 'r-b>0.12 && g-b>0.05 && abs((r-b)/(g-b)-1.53)<0.15 ? 1 : 0'
+      min: 50
+      max: 400
+  - id: english-underlined
+    wait: 0.2
+    word_pixels:
+      - {word: speling, expression: *amber, min: 50}
+      - {word: mistake, expression: *amber, max: 25}
+      - {word: has, expression: *amber, max: 25}
+    languagetool_requests:
+      count: 2
+      last: {language: auto}

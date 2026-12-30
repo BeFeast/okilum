@@ -1,6 +1,6 @@
 use crate::project::*;
 use ::core::prelude::v1::test;
-use okilum_t3::rotation::{Checkpoint, Owner, PolicyStore, TzifResolver};
+use okilum_t3::rotation::{Checkpoint, Owner, PolicyStore};
 use std::sync::atomic::Ordering;
 
 // The explicit test policy supplies its own revision; neither a saved claim
@@ -16,7 +16,7 @@ fn pending(store: &PolicyStore, owner: Owner) -> Checkpoint {
             checkpoint.revision,
             &owner,
             checkpoint.through + 22 * 3600,
-            &TzifResolver::new("/usr/share/zoneinfo"),
+            &super::policy_owner::resolver(),
             None,
         )
         .unwrap()

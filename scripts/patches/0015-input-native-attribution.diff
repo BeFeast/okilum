@@ -1,253 +1,9 @@
---- a/crates/base/src/input/base/element.rs
-+++ b/crates/base/src/input/base/element.rs
-@@ -1,3 +1,4 @@
-+use crate::input::attribution::{self, Identity as TraceIdentity, Span as TraceSpan};
- use super::projection::ConcealBias;
- use crate::input::{InputExtras as _, InputModeKind};
- use gpui::Corners;
-@@ -1321,15 +1322,19 @@
-         whitespace_indicators: Option<WhitespaceIndicators>,
-         window: &mut Window,
-     ) -> Vec<LineLayout> {
-+        let mut trace = TraceSpan::new("layout_lines", TraceIdentity::new(last_layout.source_stamp, last_layout.presentation_epoch, last_layout.projection.is_some()));
-+        trace.counts([display_text.len() as u64, last_layout.visible_buffer_lines.len() as u64, runs.len() as u64, 0]);
-         let is_single_line = state.is_single_line();
- 
-         if is_single_line {
-             let text: SharedString = display_text.to_string().into();
-             let aligned_runs = align_runs_to_char_boundaries(&text, runs);
-             let line_runs = aligned_runs.as_deref().unwrap_or(runs);
--            let shaped_line = window
-+            let shape_start = attribution::now();
-+                let shaped_line = window
-                 .text_system()
-                 .shape_line(text, font_size, line_runs, None);
-+            trace.shape_finished(shape_start);
- 
-             let line_layout = LineLayout::new()
-                 .lines(smallvec::smallvec![shaped_line])
-@@ -1345,12 +1350,14 @@
-             let mut line_has_background = false;
- 
-             for (line, line_runs) in placeholder_line_runs(&placeholder_text, runs) {
-+                let shape_start = attribution::now();
-                 let shaped_line = window.text_system().shape_line(
-                     line.to_string().into(),
-                     font_size,
-                     &line_runs,
-                     None,
-                 );
-+                trace.shape_finished(shape_start);
-                 line_has_background |= has_background(&line_runs);
-                 placeholder_lines.push(shaped_line);
-             }
-@@ -1396,9 +1403,11 @@
-                 let sub_line: SharedString = line_text[range.clone()].to_string().into();
-                 let line_runs =
-                     align_runs_to_char_boundaries(&sub_line, &line_runs).unwrap_or(line_runs);
-+                let shape_start = attribution::now();
-                 let shaped_line = window
-                     .text_system()
-                     .shape_line(sub_line, font_size, &line_runs, None);
-+                trace.shape_finished(shape_start);
- 
-                 line_has_background |= has_background(&line_runs);
-                 wrapped_lines.push(shaped_line);
-@@ -1713,6 +1722,8 @@
-         window: &mut Window,
-         cx: &mut App,
-     ) -> Self::PrepaintState {
-+        let initial = self.state.read(cx);
-+        let mut trace = TraceSpan::new("editor_prepaint", TraceIdentity::new(initial.source_stamp(), initial.presentation_epoch(), initial.projection.current.is_some()));
-         let style = window.text_style();
-         let font = style.font();
-         let text_size = style.font_size.to_pixels(window.rem_size());
-@@ -2139,6 +2150,8 @@
-         let fold_icon_layout =
-             self.layout_fold_icons(original_x, &bounds, &last_layout, window, cx);
- 
-+        trace.current(TraceIdentity::new(last_layout.source_stamp, last_layout.presentation_epoch, last_layout.projection.is_some()));
-+        trace.counts([last_layout.visible_buffer_lines.len() as u64, last_layout.lines.len() as u64, 0, 0]);
-         PrepaintState {
-             bounds,
-             last_layout,
-@@ -2170,6 +2183,11 @@
-         window: &mut Window,
-         cx: &mut App,
-     ) {
-+        let layout = &prepaint.last_layout;
-+        let mut trace = TraceSpan::new("editor_paint", TraceIdentity::new(layout.source_stamp, layout.presentation_epoch, layout.projection.is_some()));
-+        let current = self.state.read(cx);
-+        trace.current(TraceIdentity::new(current.source_stamp(), current.presentation_epoch(), current.projection.current.is_some()));
-+        trace.counts([layout.visible_buffer_lines.len() as u64, layout.lines.len() as u64, 0, 0]);
-         let (focus_handle, show_cursor, disabled, selected_range, editor_style, editor_paddings) = {
-             let state = self.state.read(cx);
-             (
---- a/crates/base/src/input/base/state.rs
-+++ b/crates/base/src/input/base/state.rs
-@@ -2,6 +2,7 @@
- //!
- //! Based on the `Input` example from the `gpui` crate.
- //! https://github.com/zed-industries/zed/blob/main/crates/gpui/examples/input.rs
-+use crate::input::attribution::{Identity as TraceIdentity, Span as TraceSpan};
- use super::clipboard::{
-     ClipboardPasteEvent, ClipboardReadError, ClipboardSession, ExactClipboardProvider,
- };
-@@ -907,6 +908,7 @@
-     }
- 
-     pub(super) fn refresh_projection(&mut self) {
-+        let _trace = TraceSpan::new("refresh_projection", TraceIdentity::new(self.source_stamp(), self.presentation_epoch(), self.projection.current.is_some()));
-         self.sync_projection_active();
-         if self.projection.current.is_some() {
-             return;
-@@ -933,6 +935,8 @@
-     }
- 
-     fn reveal_replacement(&mut self, range: &Range<usize>) {
-+        let mut trace = TraceSpan::new("reveal_replacement", TraceIdentity::new(self.source_stamp(), self.presentation_epoch(), self.projection.current.is_some()));
-+        trace.counts([range.start as u64, range.end as u64, self.text.len() as u64, 0]);
-         self.sync_projection_active();
-         if self.projection.provider.is_some() {
-             let mut active = self.projection.active.clone();
-@@ -947,6 +951,14 @@
-     fn record_source_mutation(&mut self, reason: SourceMutationReason, cx: &mut Context<Self>) {
-         self.exact_clipboard.invalidate();
-         let event = self.projection.mutation(reason);
-+        let mut trace = TraceSpan::new("source_mutation", TraceIdentity::new(self.source_stamp(), self.presentation_epoch(), self.projection.current.is_some()));
-+        trace.outcome(match reason {
-+            SourceMutationReason::Edit => "edit",
-+            SourceMutationReason::Preedit => "preedit",
-+            SourceMutationReason::Silent => "silent",
-+            SourceMutationReason::Reset => "reset",
-+        });
-+        drop(trace);
-         if self.projection.enabled {
-             self.last_layout = None;
-         }
-@@ -6553,6 +6565,7 @@
-         provider: Option<Arc<dyn ProjectionProvider>>,
-         cx: &mut Context<Self>,
-     ) {
-+        let _trace = TraceSpan::new("provider_adoption", TraceIdentity::new(self.source_stamp(), self.presentation_epoch(), self.projection.current.is_some()));
-         if provider.is_some() {
-             self.projection.enabled = true;
-             if let LayoutMode::CodeEditor { indent_guides, .. } = &mut self.mode {
---- a/crates/base/src/input/editor/display_map/display_map.rs
-+++ b/crates/base/src/input/editor/display_map/display_map.rs
-@@ -306,7 +306,7 @@
-         match projection {
-             Some(pinned) => {
-                 self.wrap_map
--                    .set_projected(pinned.projection.as_ref(), window);
-+                    .set_projected(pinned.projection.as_ref(), pinned.stamp.presentation, window);
-                 self.projection = Some(pinned);
-             }
-             None if self.projection.take().is_some() => self.wrap_map.restore_source(source, cx),
---- a/crates/base/src/input/editor/display_map/text_wrapper.rs
-+++ b/crates/base/src/input/editor/display_map/text_wrapper.rs
-@@ -1,3 +1,4 @@
-+use crate::input::attribution::{self, Identity as TraceIdentity, Span as TraceSpan};
- use gpui::Half;
- use std::borrow::Cow;
- use std::ops::Range;
-@@ -409,9 +410,12 @@
-     pub(crate) fn set_projected(
-         &mut self,
-         projection: &dyn crate::input::projection::SourceProjection,
-+        epoch: u64,
-         window: &gpui::Window,
-     ) {
-+        let mut trace = TraceSpan::new("set_projected", TraceIdentity::new(projection.source().stamp, epoch, true));
-         let text = Rope::from(projection.text());
-+        trace.counts([text.len() as u64, text.lines_len() as u64, projection.styles().len() as u64, 0]);
-         let mut items = Vec::new();
-         for row in 0..text.lines_len() {
-             let line = text.slice_line(row).to_string();
-@@ -422,6 +426,7 @@
-                 &self.font,
-                 gpui::black(),
-             );
-+            let shape_start = attribution::now();
-             let shaped = window
-                 .text_system()
-                 .shape_text(
-@@ -432,6 +437,7 @@
-                     None,
-                 )
-                 .expect("valid projected text");
-+            trace.shape_finished(shape_start);
-             let mut ranges = SmallVec::new();
-             let mut previous = 0;
-             if let Some(shaped) = shaped.first() {
---- a/crates/base/src/input/editor/display_map/wrap_map.rs
-+++ b/crates/base/src/input/editor/display_map/wrap_map.rs
-@@ -139,9 +139,10 @@
-     pub(super) fn set_projected(
-         &mut self,
-         projection: &dyn crate::input::projection::SourceProjection,
-+        epoch: u64,
-         window: &gpui::Window,
-     ) {
--        self.wrapper.set_projected(projection, window);
-+        self.wrapper.set_projected(projection, epoch, window);
-     }
- 
-     pub(super) fn restore_source(&mut self, text: &Rope, cx: &mut App) {
---- a/crates/base/src/input/mod.rs
-+++ b/crates/base/src/input/mod.rs
-@@ -10,6 +10,7 @@
- /// Character used by masked editor modes.
- pub(crate) const MASK_CHAR: char = '•';
- 
-+pub mod attribution;
- mod base;
- #[path = "base/blink_cursor.rs"]
- pub(crate) mod blink_cursor;
---- a/crates/base/src/input/projection.rs
-+++ b/crates/base/src/input/projection.rs
-@@ -3,6 +3,7 @@
- //! Providers recompose previously classified data; they must not parse in an input
- //! handler. The editor owns text, selection, composition and history. A provider
- //! owns no mutable editor state. Returning `None` requests exact Source display.
-+use crate::input::attribution::{Identity as TraceIdentity, Span as TraceSpan};
- use std::{
-     ops::Range,
-     sync::{
-@@ -205,8 +206,11 @@
-         }
-     }
-     pub(crate) fn compose(&mut self, source: Arc<str>) {
-+        let mut trace = TraceSpan::new("provider_compose", TraceIdentity::new(self.stamp.source, self.stamp.presentation, self.current.is_some()));
-+        trace.counts([self.active.anchor.0 as u64, self.active.head.0 as u64, self.active.composition.is_some() as u64, self.active.replacement.is_some() as u64]);
-         self.current = None;
-         let Some(provider) = &self.provider else {
-+            trace.outcome("no_provider");
-             return;
-         };
-         let snapshot = SourceSnapshot {
-@@ -214,14 +218,18 @@
-             text: source,
-         };
-         let Some(projection) = provider.compose(&snapshot, &self.active) else {
-+            trace.outcome("provider_rejected");
-             return;
-         };
-         // A provider cannot publish a mapping for a different document or bytes.
-         if projection.source().stamp != snapshot.stamp || projection.source().text != snapshot.text
-         {
-+            trace.outcome("source_mismatch");
-             return;
-         }
-+        trace.outcome("accepted");
-         self.current = Some(projection);
-+        trace.current(TraceIdentity::new(self.stamp.source, self.stamp.presentation, true));
-     }
-     pub(crate) fn pin(&self) -> Option<PinnedProjection> {
-         Some(PinnedProjection {
+diff --git a/crates/base/src/input/attribution.rs b/crates/base/src/input/attribution.rs
+new file mode 100644
+index 00000000..f4b6d0d0
 --- /dev/null
 +++ b/crates/base/src/input/attribution.rs
-@@ -0,0 +1,268 @@
+@@ -0,0 +1,275 @@
 +//! Opt-in, bounded native attribution. No event formatting or I/O in measured paths.
 +use std::{
 +    cell::Cell,
@@ -257,7 +13,6 @@
 +    },
 +};
 +
-+use super::projection::SourceStamp;
 +use serde::Serialize;
 +
 +pub const CAPACITY: usize = 65_536;
@@ -278,19 +33,19 @@
 +    pub projected: Option<bool>,
 +}
 +impl Identity {
-+    /// Fixture scheduling knows source authority, but does not inspect component projection state.
-+    pub fn source(stamp: SourceStamp, epoch: u64) -> Self {
++    /// Identify an attribution span by document revision without projection state.
++    pub fn revision(generation: u64) -> Self {
 +        Self {
-+            document: stamp.document,
-+            generation: stamp.generation,
-+            epoch,
-+            projected: None,
++            document: 0,
++            generation,
++            epoch: 0,
++            projected: Some(false),
 +        }
 +    }
-+    pub fn new(stamp: SourceStamp, epoch: u64, projected: bool) -> Self {
++    pub fn new(document: u64, generation: u64, epoch: u64, projected: bool) -> Self {
 +        Self {
-+            document: stamp.document,
-+            generation: stamp.generation,
++            document,
++            generation,
 +            epoch,
 +            projected: Some(projected),
 +        }
@@ -497,7 +252,14 @@
 +        drop(Span::new("inner", identity));
 +        drop(outer);
 +        let dump = dump();
-+        let events = dump["events"].as_array().unwrap();
++        // The buffer is process-wide and other tests record editor spans while this one
++        // has recording on: judge only the spans this test made (unique identity).
++        let events: Vec<_> = dump["events"]
++            .as_array()
++            .unwrap()
++            .iter()
++            .filter(|e| e["identity"]["document"] == 7 && e["identity"]["epoch"] == 11)
++            .collect();
 +        assert_eq!(events.len(), 2);
 +        assert_eq!(events[0]["parent"], outer_id);
 +        assert_eq!(events[0]["thread"], events[1]["thread"]);
@@ -510,20 +272,143 @@
 +        }
 +        let full = super::dump();
 +        assert_eq!(full["events"].as_array().unwrap().len(), CAPACITY);
-+        assert_eq!(full["overflow"], 1);
++        // At least this test's extra span overflowed; parallel tests may add more.
++        assert!(full["overflow"].as_u64().unwrap() >= 1);
 +        assert!(full["overflow_first_ns"].as_u64().unwrap() > 0);
 +        assert_eq!(super::dump()["overflow"], 0);
 +        init(false);
 +    }
 +}
+diff --git a/crates/base/src/input/base/element.rs b/crates/base/src/input/base/element.rs
+index 8015a504..9025b3f9 100644
+--- a/crates/base/src/input/base/element.rs
++++ b/crates/base/src/input/base/element.rs
+@@ -1,3 +1,4 @@
++use crate::input::attribution::{self, Identity as TraceIdentity, Span as TraceSpan};
+ use crate::input::{
+     DiagnosticColors, DiagnosticEntry, DiagnosticSeverity, DiagnosticTag, DisplayMap,
+     EditorLineNumberRenderer, FoldRange, InputExtras as _, InputModeKind, OverviewRulerLane,
+@@ -3319,6 +3320,16 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
+         whitespace_indicators: Option<WhitespaceIndicators>,
+         window: &mut Window,
+     ) -> Vec<LineLayout> {
++        let mut trace = TraceSpan::new(
++            "layout_lines",
++            TraceIdentity::revision(state.document_revision),
++        );
++        trace.counts([
++            display_text.len() as u64,
++            last_layout.visible_buffer_lines.len() as u64,
++            runs.len() as u64,
++            0,
++        ]);
+         let is_single_line = state.is_single_line();
+         if state.tokens_visible() {
+             return Self::layout_token_lines(state, last_layout, font_size, runs, window);
+@@ -3335,9 +3346,11 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
+             let text: SharedString = display_text.to_string().into();
+             let aligned_runs = align_runs_to_char_boundaries(&text, runs);
+             let line_runs = aligned_runs.as_deref().unwrap_or(runs);
++            let shape_start = attribution::now();
+             let mut shaped_line = window
+                 .text_system()
+                 .shape_line(text, font_size, line_runs, None);
++            trace.shape_finished(shape_start);
+             expand_tabs(&mut shaped_line, tab_stop);
+ 
+             let line_layout = LineLayout::new()
+@@ -3354,12 +3367,14 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
+             let mut line_has_background = false;
+ 
+             for (line, line_runs) in placeholder_line_runs(&placeholder_text, runs) {
++                let shape_start = attribution::now();
+                 let shaped_line = window.text_system().shape_line(
+                     line.to_string().into(),
+                     font_size,
+                     &line_runs,
+                     None,
+                 );
++                trace.shape_finished(shape_start);
+                 line_has_background |= has_background(&line_runs);
+                 placeholder_lines.push(shaped_line);
+             }
+@@ -3457,9 +3472,11 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
+                 let sub_line: SharedString = line_text[range.clone()].to_string().into();
+                 let line_runs =
+                     align_runs_to_char_boundaries(&sub_line, &line_runs).unwrap_or(line_runs);
++                let shape_start = attribution::now();
+                 let mut shaped_line = window
+                     .text_system()
+                     .shape_line(sub_line, font_size, &line_runs, None);
++                trace.shape_finished(shape_start);
+                 expand_tabs(&mut shaped_line, tab_stop);
+ 
+                 line_has_background |= has_background(&line_runs);
+@@ -4119,6 +4136,10 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
+         window: &mut Window,
+         cx: &mut App,
+     ) -> Self::PrepaintState {
++        let mut trace = TraceSpan::new(
++            "editor_prepaint",
++            TraceIdentity::revision(self.state.read(cx).document_revision),
++        );
+         let style = window.text_style();
+         let font = style.font();
+         let text_size = style.font_size.to_pixels(window.rem_size());
+@@ -4878,6 +4899,14 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
+             }
+         });
+ 
++        trace.current(TraceIdentity::revision(self.state.read(cx).document_revision));
++        trace.counts([
++            last_layout.visible_buffer_lines.len() as u64,
++            last_layout.lines.len() as u64,
++            0,
++            0,
++        ]);
++
+         PrepaintState {
+             token_elements,
+             hitbox,
+@@ -4919,6 +4948,16 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
+         window: &mut Window,
+         cx: &mut App,
+     ) {
++        let mut trace = TraceSpan::new(
++            "editor_paint",
++            TraceIdentity::revision(self.state.read(cx).document_revision),
++        );
++        trace.counts([
++            prepaint.last_layout.visible_buffer_lines.len() as u64,
++            prepaint.last_layout.lines.len() as u64,
++            0,
++            0,
++        ]);
+         let (focus_handle, show_cursor, disabled, editor_style, editor_paddings) = {
+             let state = self.state.read(cx);
+             (
+diff --git a/crates/base/src/input/mod.rs b/crates/base/src/input/mod.rs
+index 1fb522ad..19c405fd 100644
+--- a/crates/base/src/input/mod.rs
++++ b/crates/base/src/input/mod.rs
+@@ -10,6 +10,7 @@ use gpui::App;
+ /// Character used by masked editor modes.
+ pub(crate) const MASK_CHAR: char = '•';
+ 
++pub mod attribution;
+ #[path = "editor/auto_close.rs"]
+ mod auto_close;
+ mod base;
+diff --git a/crates/component/src/input/mod.rs b/crates/component/src/input/mod.rs
+index 8ebe12d6..81b92d5a 100644
 --- a/crates/component/src/input/mod.rs
 +++ b/crates/component/src/input/mod.rs
-@@ -9,7 +9,7 @@
+@@ -19,7 +19,7 @@ mod syntax_context;
  
  pub(crate) use clear_button::*;
  pub use content_type::*;
--pub use gpui_base::input::{clipboard, projection};
-+pub use gpui_base::input::{attribution, clipboard, projection};
+-pub use gpui_base::input::clipboard;
++pub use gpui_base::input::{attribution, clipboard};
  #[cfg(not(feature = "tree-sitter"))]
  pub struct Tree;
- /// The shared editing engine. Internal to the framework: components reach it
+ pub use gpui_base::input::CursorBlink;

@@ -57,6 +57,9 @@ pub struct Fake {
     pub local_projects: Mutex<Option<Vec<Project>>>,
     pub local_creates: Mutex<Vec<String>>,
     pub local_starts: Mutex<Vec<String>>,
+    /// `(project, title)` of every edit-batch session (#3961); `None` keeps
+    /// the gateway's own refusal to create sessions.
+    pub batch_sessions: Mutex<Option<Vec<(String, String)>>>,
     /// Replays one frame of the recorded T3 launch fixture (#1420):
     /// `{"frame": {manager, executors}, "timelines": {...}, "receipt": {...}}`.
     pub launch_t3: Mutex<Option<serde_json::Value>>,
@@ -123,6 +126,30 @@ impl ManagerGateway for Fake {
     fn start_manager(&self, project: &str, _: &str, _: &str) -> Result<String> {
         self.local_starts.lock().unwrap().push(project.into());
         Ok("mcp:fixture-local-manager".into())
+    }
+    fn manager_operation_scope(&self, _: Option<&str>) -> Result<String> {
+        match *self.batch_sessions.lock().unwrap() {
+            Some(_) => Ok("fixture-scope".into()),
+            None => Err(GatewayError::NotConnected),
+        }
+    }
+    fn create_empty_manager(
+        &self,
+        _: Option<&str>,
+        project: &str,
+        title: &str,
+        _: &str,
+        _: &str,
+    ) -> Result<String> {
+        match self.batch_sessions.lock().unwrap().as_mut() {
+            Some(sessions) => {
+                sessions.push((project.into(), title.into()));
+                Ok("mcp:fixture-batch".into())
+            }
+            None => Err(GatewayError::Unsupported {
+                tool: "t3_thread_launch".into(),
+            }),
+        }
     }
     fn list_threads(&self, project: &str) -> Result<Vec<ThreadSummary>> {
         if let Some(t3) = self.launch_t3.lock().unwrap().as_ref() {
@@ -459,7 +486,7 @@ pub fn open_with_mounted_header(
         open_mounted_header(state, gateway, cx);
         return true;
     }
-    cx.open_window(
+    let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
@@ -481,9 +508,111 @@ pub fn open_with_mounted_header(
             });
             cx.new(|cx| Root::new(view, window, cx))
         },
-    )
-    .expect("Project fixture window");
+    );
+    // GPUI 0.3 opens the window asynchronously.
+    cx.spawn(async move |_| opened.await.expect("Project fixture window"))
+        .detach();
     true
+}
+
+/// #2748: identity, section tabs, status and actions share one 40 px header
+/// row. Every visible control stays inside it, vertically centred, in order,
+/// without overlap or clipping; section content starts directly below it.
+/// Returns whether Open in T3 is a visible header action.
+#[cfg(any(test, feature = "test-support"))]
+pub fn assert_one_row_header(
+    mut bounds_for: impl FnMut(&'static str) -> Option<Bounds<Pixels>>,
+    width: f32,
+) -> bool {
+    let header = bounds_for("project-chat-header").expect("one Manager header row");
+    // A mounted panel may draw a 1 px edge border beside the header.
+    assert!(
+        (header.size.width - px(width)).abs() <= px(1.),
+        "header spans the panel at {width}px: {header:?}"
+    );
+    assert_eq!(header.size.height, px(40.), "one compact row at {width}px");
+    let mut present = Vec::new();
+    let mut previous = header.left();
+    for selector in [
+        "project-manager-title",
+        "project-section-picker",
+        "project-section-label-Chat",
+        "project-section-label-Rules",
+        "project-section-label-Skills",
+        "project-chat-status-dot",
+        "project-chat-status",
+        "project-connection-menu",
+        "project-open-t3",
+    ] {
+        let Some(bounds) = bounds_for(selector) else {
+            continue;
+        };
+        assert!(
+            bounds.top() >= header.top() && bounds.bottom() <= header.bottom(),
+            "{selector} shares the header row at {width}px: {bounds:?} in {header:?}"
+        );
+        assert!(
+            (bounds.center().y - header.center().y).abs() <= px(1.),
+            "{selector} is vertically centred at {width}px: {bounds:?} in {header:?}"
+        );
+        assert!(
+            bounds.left() >= previous && bounds.right() <= header.right(),
+            "{selector} keeps its order without overlap or clipping at {width}px: {bounds:?} in {header:?}"
+        );
+        previous = bounds.right();
+        present.push((selector, bounds));
+    }
+    let shown = |selector: &str| present.iter().any(|(name, _)| *name == selector);
+    let tabs = [
+        "project-section-label-Chat",
+        "project-section-label-Rules",
+        "project-section-label-Skills",
+    ];
+    if shown("project-section-picker") {
+        assert!(
+            tabs.iter().all(|tab| !shown(tab)),
+            "the section menu replaces the tabs at {width}px"
+        );
+    } else {
+        for tab in tabs {
+            assert!(shown(tab), "{tab} is visible at {width}px");
+        }
+    }
+    assert!(
+        shown("project-connection-menu"),
+        "the Manager menu is visible at {width}px"
+    );
+    assert!(
+        shown("project-chat-status") != shown("project-chat-status-dot"),
+        "connection status is shown exactly once, as a label or its dot, at {width}px"
+    );
+    if width >= 560. {
+        for selector in [
+            "project-manager-title",
+            "project-section-label-Chat",
+            "project-chat-status",
+            "project-open-t3",
+        ] {
+            assert!(shown(selector), "{selector} fits the row at {width}px");
+        }
+    }
+    let (_, first) = present.first().unwrap();
+    let (_, last) = present.last().unwrap();
+    assert!(
+        (first.left() - header.left() - px(design::INSET)).abs() <= px(1.),
+        "row starts at the inset at {width}px: {first:?}"
+    );
+    assert!(
+        (header.right() - last.right() - px(design::INSET)).abs() <= px(1.),
+        "row ends at the inset at {width}px: {last:?}"
+    );
+    let content = bounds_for("project-panel-content").expect("section content");
+    assert_eq!(
+        content.top(),
+        header.bottom(),
+        "section content starts directly below the single header row at {width}px"
+    );
+    shown("project-open-t3")
 }
 
 #[cfg(test)]

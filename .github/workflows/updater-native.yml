@@ -15,6 +15,25 @@ concurrency:
   group: updater-native-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  startup:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the production Reader
+        run: |
+          test "$(git rev-parse HEAD)" = "$OKILUM_SOURCE_COMMIT"
+          test "$(uname -m)" = arm64
+          bash scripts/vendor-setup.sh
+          bash scripts/vendor-setup.sh --verify
+          archive="$RUNNER_TEMP/Sparkle-2.10.0.tar.xz"
+          python3 scripts/updater/sparkle.py fetch "$archive"
+          python3 scripts/updater/sparkle.py prepare --archive "$archive" --destination vendor/sparkle
+          cargo build --locked --release -p okilum-shell --bin okilum
+      - name: Measure first note frame before Sparkle startup and discovery
+        run: python3 scripts/ci/macos-updater-startup.py target/release/okilum vendor/sparkle/Sparkle.framework
   sparkle:
     runs-on: macos-15
     timeout-minutes: 30
@@ -36,6 +55,7 @@ jobs:
           python3 scripts/updater/sparkle.py prepare --archive "$archive" --destination vendor/sparkle
           export DYLD_FRAMEWORK_PATH="$PWD/vendor/sparkle"
           python3 scripts/ci/sparkle-profile-isolation.py
+          python3 scripts/ci/sparkle-warm-run.py
           python3 scripts/ci/sparkle-freshness/negative_control.py "$archive"
           python3 scripts/ci/sparkle-freshness/run.py "$archive"
       - uses: actions/upload-artifact@v4
@@ -44,7 +64,7 @@ jobs:
           name: native-sparkle-restart-evidence
           path: ${{ runner.temp }}/sparkle-freshness-evidence/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 3
   icon:
     runs-on: ubuntu-24.04
     steps:
@@ -114,7 +134,7 @@ jobs:
             OKILUM_WINDOWS_ICON="$(cygpath -w "$PWD/target/windows-dist/okilum.ico")"
             export OKILUM_WINDOWS_ICON
           fi
-          filters=(updater:: reader_update_restart::tests:: reader_deleted_note::close_tests:: reader_editor::tests::update_restart_refuses_unprotected_single_file_then_preserves_latest_draft)
+          filters=(updater:: reader_update_restart::tests:: reader_editor::tests::update_restart_refuses_unprotected_single_file_then_preserves_latest_draft)
           if [[ "$RUNNER_OS" = macOS ]]; then
             filters+=(reader_editor::tests::update_install_post_verification_protects_latest_edits_and_refuses_failure)
           fi
@@ -123,6 +143,9 @@ jobs:
             grep -q ': test$' "$RUNNER_TEMP/updater-tests.txt"
             cargo test --locked -p okilum-shell --lib "$filter" -- --nocapture --test-threads=1
           done
+          cargo test --locked -p okilum-shell --features reader-test-support --test reader reader_deleted_note::close_tests:: -- --list | tee "$RUNNER_TEMP/updater-tests.txt"
+          grep -q ': test$' "$RUNNER_TEMP/updater-tests.txt"
+          cargo test --locked -p okilum-shell --features reader-test-support --test reader reader_deleted_note::close_tests:: -- --nocapture --test-threads=1
           if [[ "$RUNNER_OS" = Windows ]]; then
             python3 scripts/ci/deleted-note-close-check.py
           fi
@@ -135,7 +158,7 @@ jobs:
           name: native-updater-ready-controls
           path: ${{ runner.temp }}/updater-ready-controls/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 3
       - uses: actions/cache/save@v4
         if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' }}
         with:

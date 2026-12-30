@@ -81,4 +81,4 @@ jobs:
           name: theme-native-${{ runner.os }}
           path: ${{ runner.temp }}/theme-screens/
           if-no-files-found: ignore
-          retention-days: 14
+          retention-days: 3

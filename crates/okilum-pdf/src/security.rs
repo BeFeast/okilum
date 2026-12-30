@@ -11,7 +11,7 @@ use std::ffi::{c_int, c_ulong, c_void};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-// pdfium-render 0.9.6 keeps the Chromium 8125 bindgen constant private.
+// pdfium-render 0.9.8 keeps the Chromium 8125 bindgen constant private.
 // Mirror FPDF_REMOVE_SECURITY from bindgen/pdfium_8125.rs (3 is deprecated).
 pub(crate) const FPDF_REMOVE_SECURITY: u32 = 4;
 
@@ -37,16 +37,6 @@ impl std::fmt::Display for UnlockError {
 }
 
 impl std::error::Error for UnlockError {}
-
-/// Return unlocked PDF bytes. The input must be encrypted and the credential
-/// nonempty. If the PDF opens with no password, the owner password is required.
-pub fn remove_security(
-    bytes: &[u8],
-    password: Option<&SecretString>,
-) -> Result<Vec<u8>, UnlockError> {
-    let source = open_for_unlock(bytes, password)?;
-    unlocked_bytes(&source)
-}
 
 /// Publish a verified `<stem> (unlocked).pdf` through the safe output writer.
 /// `bytes` is the encrypted source snapshot associated with `source_path`.

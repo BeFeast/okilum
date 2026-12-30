@@ -931,7 +931,8 @@ mod tests {
             )
             .unwrap();
         }
-        let path = broken.join("ops/thread-ids.md");
+        // Component by component: the message shows the platform's separator.
+        let path = broken.join("ops").join("thread-ids.md");
         for (cell, cause) in [
             (
                 "[Manager](t3-thread://example)",

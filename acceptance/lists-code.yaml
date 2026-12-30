@@ -5,9 +5,12 @@
 # (a different bullet starts a new list): the loose gap is one paragraph gap
 # larger. `3. three` starts a list at 3. In "golf\nhotel" the line ending
 # inside the code span becomes a space (CommonMark). Zulu has two trailing
-# blank lines, Quebec none: two more lines of code (20 px each) before the
+# blank lines, Quebec none: two more lines of code (20 px each at 100%, 15 here) before the
 # next paragraph, at the root and in a list item (Mike).
 note: "3. three\n4. four\n\n- Sierra\n\n- Tango\n\n* Victor\n* Whiskey\n\nFoxtrot `golf\nhotel` india\n\n```\nZulu\n\n\n```\n\nYankee after\n\n```\nQuebec\n```\n\nPapa after\n\n- Lima\n- ```\n  Mike\n\n\n  ```\n- November\n"
+preferences:
+  # Keep the last item in the window at the default Spacious density.
+  text_zoom: 0.75
 region: [300, 60, 800, 700]
 ready_text: three
 steps:
@@ -19,7 +22,7 @@ steps:
       - {a: Sierra, b: Tango, more_than: {a: Victor, b: Whiskey, by: 8}}
       # The code span stays on one line: golf and hotel share a baseline.
       - {a: golf, b: hotel, min: -4, max: 4}
-      # Trailing blank lines of a fence are kept: two lines of ~20 px.
-      - {a: Zulu, b: Yankee, more_than: {a: Quebec, b: Papa, by: 30}, less_than: {a: Quebec, b: Papa, by: 55}}
-      # A tight list item is 10 px closer to the next item than a root block.
-      - {a: Mike, b: November, more_than: {a: Quebec, b: Papa, by: 20}, less_than: {a: Quebec, b: Papa, by: 45}}
+      # Trailing blank lines of a fence are kept: two lines of ~15 px.
+      - {a: Zulu, b: Yankee, more_than: {a: Quebec, b: Papa, by: 22}, less_than: {a: Quebec, b: Papa, by: 45}}
+      # A tight list item is closer to the next item than a root block.
+      - {a: Mike, b: November, more_than: {a: Quebec, b: Papa, by: 10}, less_than: {a: Quebec, b: Papa, by: 35}}

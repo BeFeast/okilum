@@ -2,7 +2,7 @@
 
 Cmd+J (macOS), Ctrl+J (Linux/Windows) and Ctrl+backtick open the system
 terminal for the active project. Manager options → Open terminal and the
-palette invoke the same launcher. Settings → Keyboard and palette hints use
+palette invoke the same launcher. Settings → Shortcuts and palette hints use
 the live keymap. Input, Textarea and editor contexts retain their own keys:
 Ctrl+backtick already toggles inline code in Source/Live Preview (#1636).
 The Mac Manager browser routes native key events outside editable controls;

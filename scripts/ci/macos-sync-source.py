@@ -53,7 +53,8 @@ def main():
     for package, target, selected in (
         ("okilum-core", "--test=at_vault", "windows_issue2821_"),
         ("okilum-t3", "--lib", "projects::create::at_index_tests::"),
-        ("okilum-shell", "--lib", "issue2821_tests::"),
+        ("okilum-shell-text", "--lib", "issue2821_tests::"),
+        ("okilum-shell", ["--features", "reader-test-support", "--test", "reader"], "issue2821_tests::"),
         ("okilum-sync-controller", "--lib", "direct::shared_ignores::at_template_tests::"),
         ("okilum-sync-supervisor", "--lib", "args::tests::"),
         ("okilum-sync-supervisor", "--lib", "serve::unix::tests::"),
@@ -68,14 +69,14 @@ def main():
         ("okilum-sync-controller", "--lib", "sidecar::macos::bootstrap::tests::"),
         ("okilum-sync-controller", "--lib", "sidecar::authority::launch::tests::"),
         ("okilum-sync-controller", "--lib", "sidecar::macos::uninstall::tests::"),
-        ("okilum-shell", "--lib", "app_footprint::tests::a_refused_sync_stop_removes_nothing"),
-        ("okilum-shell", "--lib", "app_footprint::tests::purge_keeps_sync_identity_inside_a_config_root_that_shares_its_folder"),
-        ("okilum-shell", "--lib", "app_footprint::tests::a_symlinked_config_root_is_never_followed_or_emptied"),
-        ("okilum-shell", "--lib", "app_footprint::tests::kept_paths_match_a_config_root_reached_through_a_symlinked_home"),
-        ("okilum-shell", "--lib", "app_footprint::tests::an_unresolvable_kept_path_refuses_the_plan"),
-        ("okilum-shell", "--lib", "app_footprint::tests::an_unreadable_config_root_is_reported_not_silently_kept"),
-        ("okilum-shell", "--lib", "app_footprint::tests::a_kept_symlink_into_another_root_keeps_that_root"),
-        ("okilum-shell", "--lib", "app_footprint::tests::a_dangling_symlink_on_a_root_or_kept_path_refuses_the_plan"),
+        ("okilum-shell", ["--features", "reader-test-support", "--test", "reader"], "app_footprint::tests::a_refused_sync_stop_removes_nothing"),
+        ("okilum-shell-platform", "--lib", "app_footprint_purge::tests::purge_keeps_sync_identity_inside_a_config_root_that_shares_its_folder"),
+        ("okilum-shell-platform", "--lib", "app_footprint_purge::tests::a_symlinked_config_root_is_never_followed_or_emptied"),
+        ("okilum-shell-platform", "--lib", "app_footprint_purge::tests::kept_paths_match_a_config_root_reached_through_a_symlinked_home"),
+        ("okilum-shell-platform", "--lib", "app_footprint_purge::tests::an_unresolvable_kept_path_refuses_the_plan"),
+        ("okilum-shell-platform", "--lib", "app_footprint_purge::tests::an_unreadable_config_root_is_reported_not_silently_kept"),
+        ("okilum-shell-platform", "--lib", "app_footprint_purge::tests::a_kept_symlink_into_another_root_keeps_that_root"),
+        ("okilum-shell-platform", "--lib", "app_footprint_purge::tests::a_dangling_symlink_on_a_root_or_kept_path_refuses_the_plan"),
         ("okilum-shell-sync", "--lib", "reader_settings_sync::admission_tests::"),
         ("okilum-sync", "--lib", "tests::issue2752_"),
         ("okilum-write-authority", "--lib", "identity_macos_tests::"),
@@ -88,13 +89,14 @@ def main():
         ("okilum-sync-controller", "--lib", "sidecar::supervisor::lease::tests::"),
         ("okilum-sync-controller", "--lib", "sidecar::store::tests::launch_authority::"),
         ("okilum-shell-sync", "--lib", "reader_settings_sync::health::tests::"),
-        ("okilum-shell-sync", "--lib", "reader_settings_sync::tests::"),
-        ("okilum-shell", "--lib", "reader_settings_sync::tests::"),
-        ("okilum-shell-sync", "--lib", "reader_settings_sync::first_sync::tests::"),
+        ("okilum-shell-sync", ["--lib"], "reader_settings_sync::tests::"),
+        ("okilum-shell", ["--features", "reader-test-support", "--test", "reader"], "reader_settings_sync::tests::"),
+        ("okilum-shell-sync", ["--lib"], "reader_settings_sync::first_sync::tests::"),
         # #2708: compile AppKit bindings and execute normal/zoom/fullscreen controls.
         ("okilum-shell-kit", "--lib", "window_state::"),
     ):
-        command = ["cargo", "test", "--locked", "-p", package, target, selected]
+        target_args = [target] if isinstance(target, str) else list(target)
+        command = ["cargo", "test", "--locked", "-p", package, *target_args, selected]
         listed = subprocess.run([*command, "--", "--list"], text=True, capture_output=True, check=True)
         print(listed.stdout, flush=True)
         if not re.search(r": test$", listed.stdout, re.M):

@@ -1,12 +1,42 @@
-diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
---- a/crates/base/src/text/state.rs
-+++ b/crates/base/src/text/state.rs
-@@ -410,6 +410,31 @@
-             return None;
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index 063fd2f0..9337a898 100644
+--- a/crates/base/src/text/node.rs
++++ b/crates/base/src/text/node.rs
+@@ -2918,6 +2918,26 @@ impl CodeBlock {
          }
-         Some(self.parsed_error.as_ref().map_or(Ok(()), |error| Err(error.to_string())))
+     }
+ 
++    pub(super) fn prepare_language(&self, resolver: &Arc<CodeBlockLanguageFn>) {
++        if self.copy_code.is_none() {
++            return;
++        }
++        if self.language_cache.lock().is_ok_and(|cache| {
++            cache
++                .as_ref()
++                .is_some_and(|cached| Arc::ptr_eq(&cached.resolver, resolver))
++        }) {
++            return;
++        }
++        let language = resolver(self);
++        if let Ok(mut cache) = self.language_cache.lock() {
++            *cache = Some(CachedCodeLanguage {
++                resolver: resolver.clone(),
++                language,
++            });
++        }
 +    }
 +
+     fn render(
+         &self,
+         options: &NodeRenderOptions,
+diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
+index 8fe877b5..03cffaac 100644
+--- a/crates/base/src/text/state.rs
++++ b/crates/base/src/text/state.rs
+@@ -478,6 +478,32 @@ impl TextViewState {
+         cx.notify();
+     }
+ 
 +    /// Resolve code languages off the UI thread before publishing a prepared
 +    /// document. Ordinary TextViews retain their lazy, visible-only resolution.
 +    pub fn prepare_code_languages(
@@ -22,6 +52,7 @@ diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
 +                        node::BlockNode::CodeBlock(code) => code.prepare_language(resolver),
 +                        node::BlockNode::Root { children, .. }
 +                        | node::BlockNode::Blockquote { children, .. }
++                        | node::BlockNode::Surface { children, .. }
 +                        | node::BlockNode::List { children, .. }
 +                        | node::BlockNode::ListItem { children, .. } => visit(children, resolver),
 +                        _ => {}
@@ -30,31 +61,43 @@ diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
 +            }
 +            visit(&blocks, &resolver);
 +        })
-     }
- 
-     /// Restore a prepared document before its first layout, without painting
-diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
---- a/crates/base/src/text/node.rs
-+++ b/crates/base/src/text/node.rs
-@@ -1339,6 +1339,21 @@
-     pub(super) fn clear_selection(&self) {
-         if let Ok(mut state) = self.state.lock() {
-             state.selection = None;
-+        }
 +    }
 +
-+    pub(super) fn prepare_language(&self, resolver: &Arc<CodeBlockLanguageFn>) {
-+        if self.copy_code.is_none() {
-+            return;
-+        }
-+        if self.language_cache.lock().is_ok_and(|cache| {
-+            cache.as_ref().is_some_and(|cached| Arc::ptr_eq(&cached.resolver, resolver))
-+        }) {
-+            return;
-+        }
-+        let language = resolver(self);
-+        if let Ok(mut cache) = self.language_cache.lock() {
-+            *cache = Some(CachedCodeLanguage { resolver: resolver.clone(), language });
+     /// Get the text content.
+     pub(crate) fn source(&self) -> SharedString {
+         self.parsed_content.document.source.clone()
+@@ -2412,6 +2438,34 @@ mod tests {
          }
      }
  
++    #[gpui::test]
++    fn prepare_code_languages_populates_cache_off_ui_thread(cx: &mut TestAppContext) {
++        use std::sync::atomic::{AtomicUsize, Ordering};
++
++        cx.update(crate::init);
++        let state = cx.update(|cx| {
++            cx.new(|cx| TextViewState::markdown("```\nfn main() {}\n```\n", cx))
++        });
++        let calls = Arc::new(AtomicUsize::new(0));
++        let calls_for_resolver = calls.clone();
++        let resolver: Arc<CodeBlockLanguageFn> = Arc::new(move |_| {
++            calls_for_resolver.fetch_add(1, Ordering::SeqCst);
++            Some(SharedString::from("rust"))
++        });
++        let task = state.read_with(cx, |state, cx| {
++            state.prepare_code_languages(resolver.clone(), cx)
++        });
++        task.detach();
++        cx.run_until_parked();
++        assert_eq!(calls.load(Ordering::SeqCst), 1);
++        let task_again = state.read_with(cx, |state, cx| {
++            state.prepare_code_languages(resolver.clone(), cx)
++        });
++        task_again.detach();
++        cx.run_until_parked();
++        assert_eq!(calls.load(Ordering::SeqCst), 1);
++    }
++
+     #[gpui::test]
+     fn exact_source_tracks_displayed_async_revision_and_discards_late_results(
+         cx: &mut TestAppContext,

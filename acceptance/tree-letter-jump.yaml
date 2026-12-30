@@ -1,0 +1,143 @@
+# Issue #4540: pressing a letter in the focused folder tree selects and scrolls
+# to the next matching visible folder (cycling on repeated letters, forming a
+# prefix on fast typing, falling back to notes/files, wrapping around) without
+# opening notes or expanding folders, while inline rename keeps typed letters.
+appearance: light
+open: Alpha/alpha-starter.md
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+rig:
+  persistent_pointer: true
+region: [280, 90, 900, 540]
+ready_text: Alpha Starter
+wait_for_vault: 30
+generate:
+  - {path: Alpha/alpha-starter.md, kind: text, text: "# Alpha Starter\n\nInitial open note."}
+  - {path: Cedar 01/c.md, kind: text, text: "# Cedar"}
+  - {path: Cedar 02/c.md, kind: text, text: "# Cedar"}
+  - {path: Cedar 03/c.md, kind: text, text: "# Cedar"}
+  - {path: Cedar 04/c.md, kind: text, text: "# Cedar"}
+  - {path: Cedar 05/c.md, kind: text, text: "# Cedar"}
+  - {path: Cedar 06/c.md, kind: text, text: "# Cedar"}
+  - {path: Cedar 07/c.md, kind: text, text: "# Cedar"}
+  - {path: Cedar 08/c.md, kind: text, text: "# Cedar"}
+  - {path: Cedar 09/c.md, kind: text, text: "# Cedar"}
+  - {path: Cedar 10/c.md, kind: text, text: "# Cedar"}
+  - {path: Cedar 11/c.md, kind: text, text: "# Cedar"}
+  - {path: Cedar 12/c.md, kind: text, text: "# Cedar"}
+  - {path: Cedar 13/c.md, kind: text, text: "# Cedar"}
+  - {path: Cedar 14/c.md, kind: text, text: "# Cedar"}
+  - {path: Cedar 15/c.md, kind: text, text: "# Cedar"}
+  - {path: Cedar 16/c.md, kind: text, text: "# Cedar"}
+  - {path: Cedar 17/c.md, kind: text, text: "# Cedar"}
+  - {path: Cedar 18/c.md, kind: text, text: "# Cedar"}
+  - {path: Cedar 19/c.md, kind: text, text: "# Cedar"}
+  - {path: Cedar 20/c.md, kind: text, text: "# Cedar"}
+  - {path: Cedar 21/c.md, kind: text, text: "# Cedar"}
+  - {path: Cedar 22/c.md, kind: text, text: "# Cedar"}
+  - {path: Maple/maple-inside.md, kind: text, text: "# Maple Inside"}
+  - {path: Meadow/meadow-inside.md, kind: text, text: "# Meadow Inside"}
+  - {path: Tangerine/tangerine-inside.md, kind: text, text: "# Tangerine Inside"}
+  - {path: Tasks/tasks-inside.md, kind: text, text: "# Tasks Inside"}
+  - {path: Zebra/zebra-inside.md, kind: text, text: "# Zebra Inside"}
+  - {path: Zephyr/zephyr-inside.md, kind: text, text: "# Zephyr Inside"}
+  - {path: Quarry.md, kind: text, text: "# Quarry Note\n\nShould not open on jump."}
+steps:
+  - id: initial-tree
+    region: &sidebar [0, 50, 260, 680]
+    text: Alpha
+    text_absent: Zebra
+  - id: focus-tree
+    click_word: Alpha
+    click_region: [0, 50, 260, 220]
+    wait: 0.3
+    region: *sidebar
+    text: Alpha
+  - id: jump-to-zebra
+    keys: [z]
+    wait: 0.3
+    region: *sidebar
+    text: Zebra
+    text_absent: zebra-inside
+  - id: note-unchanged-after-folder-jump
+    text: Alpha Starter
+  - id: repeat-z-to-zephyr
+    keys: [z]
+    wait: 0.3
+    region: *sidebar
+    text: Zephyr
+  - id: confirm-zephyr-selected
+    keys: [Right]
+    wait: 0.3
+    region: *sidebar
+    text: zephyr-inside
+  - id: collapse-zephyr
+    keys: [Left]
+    wait: 1.2
+    region: *sidebar
+    text_absent: zephyr-inside
+  - id: prefix-me-to-meadow
+    keys: [m, e]
+    wait: 0.3
+    region: *sidebar
+    text: Meadow
+  - id: confirm-meadow-selected
+    keys: [Right]
+    wait: 0.3
+    region: *sidebar
+    text: meadow-inside
+  - id: collapse-meadow
+    keys: [Left]
+    wait: 1.2
+    region: *sidebar
+    text_absent: meadow-inside
+  - id: prefix-task-to-tasks
+    keys: [t, a, s, k]
+    wait: 0.3
+    region: *sidebar
+    text: Tasks
+    text_absent: tasks-inside
+  - id: note-unchanged-after-task-prefix
+    text: Alpha Starter
+  - id: confirm-tasks-selected
+    keys: [Right]
+    wait: 0.3
+    region: *sidebar
+    text: tasks-inside
+  - id: collapse-tasks
+    keys: [Left]
+    wait: 1.2
+    region: *sidebar
+    text_absent: tasks-inside
+  - id: fallback-q-to-quarry
+    keys: [q]
+    wait: 0.3
+    region: *sidebar
+    text: Quarry
+  - id: note-unchanged-after-file-jump
+    text: Alpha Starter
+  - id: wrap-to-alpha
+    wait: 1.2
+    keys: [a]
+    region: *sidebar
+    text: Alpha
+    text_absent: Zebra
+  - id: rename-keeps-letter
+    keys: [F2]
+    wait: 0.3
+    region: *sidebar
+    text: Cedar 01
+  - id: type-z-in-rename
+    keys: [z]
+    wait: 0.3
+    region: *sidebar
+    text: Cedar 01
+    text_absent: Zebra
+  - id: cancel-rename
+    keys: [Escape]
+    wait: 0.3
+    region: *sidebar
+    text: Alpha

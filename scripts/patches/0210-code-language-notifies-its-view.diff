@@ -1,0 +1,17 @@
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index 5f9381e4..e5782000 100644
+--- a/crates/base/src/text/node.rs
++++ b/crates/base/src/text/node.rs
+@@ -3236,7 +3236,11 @@ impl CodeBlock {
+                             language,
+                         });
+                     }
+-                    window.defer(cx, |window, _| window.refresh());
++                    // Redraw only the view painting this block: `window.refresh()`
++                    // would drop every cached view's frame (Okilum #4007: the
++                    // Reader header re-rendered on each key above a code block).
++                    let view = window.current_view();
++                    window.defer(cx, move |_, cx| cx.notify(view));
+                 }
+             })
+             .bg(style.code_background())

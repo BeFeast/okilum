@@ -106,7 +106,7 @@ fn scrolling_to_the_oldest_row_loads_a_real_history_page_without_losing_the_anch
         if requests.load(Ordering::SeqCst) > 0 {
             break;
         }
-        visual.simulate_event(gpui::ScrollWheelEvent {
+        visual.simulate_event(gpui::ScrollEvent {
             position: history.center(),
             delta: gpui::ScrollDelta::Pixels(point(px(0.), px(4000.))),
             ..Default::default()

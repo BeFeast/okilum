@@ -1,94 +1,300 @@
---- a/crates/base/Cargo.toml
-+++ b/crates/base/Cargo.toml
-@@ -43,6 +43,7 @@
- smallvec.workspace = true
- sum-tree.workspace = true
- tracing.workspace = true
-+unicode-linebreak = "0.1.5"
- unicode-segmentation = "1.12.0"
- web-time = "1"
- syntect.workspace = true
+diff --git a/crates/base/src/text/inline_flow.rs b/crates/base/src/text/inline_flow.rs
+index cd47daac..feb96575 100644
+--- a/crates/base/src/text/inline_flow.rs
++++ b/crates/base/src/text/inline_flow.rs
+@@ -40,6 +40,7 @@ pub(super) struct InlineFlow {
+     /// The block editor leaf this flow renders (design D3): its fragments
+     /// and atoms are reported to the editor sink as pieces.
+     editor_key: Option<u64>,
++    table_wrap: bool,
+ }
+ 
+ /// Bytes an image or custom inline node occupies in an editor leaf (one
+@@ -173,6 +174,7 @@ struct FlowLayoutKey {
+     items: Vec<MeasureItem>,
+     image_sizes: Vec<Option<Size<Pixels>>>,
+     typography: InlineFlowTypography,
++    table_wrap: bool,
+ }
+ 
+ impl FlowLayoutKey {
+@@ -185,6 +187,7 @@ impl FlowLayoutKey {
+                 .all(|(item, other)| item.same_layout_input(other))
+             && self.image_sizes == other.image_sizes
+             && self.typography == other.typography
++            && self.table_wrap == other.table_wrap
+     }
+ }
+ 
+@@ -360,9 +363,15 @@ impl InlineFlow {
+             items,
+             link_click_handler,
+             editor_key: None,
++            table_wrap: false,
+         }
+     }
+ 
++    pub(super) fn table_wrap(mut self, enabled: bool) -> Self {
++        self.table_wrap = enabled;
++        self
++    }
++
+     pub(super) fn editor_key(mut self, key: Option<u64>) -> Self {
+         if let Some(key) = key {
+             self.id = ("editor-leaf", key).into();
+@@ -462,6 +471,7 @@ impl Element for InlineFlow {
+             items: measure_items,
+             image_sizes,
+             typography: typography.clone(),
++            table_wrap: self.table_wrap,
+         });
+         let layout_state = InlineFlowLayoutState {
+             typography: typography.clone(),
+@@ -498,6 +508,7 @@ impl Element for InlineFlow {
+                                 &objects,
+                                 &typography.text_style,
+                                 wrap_width,
++                                key.table_wrap,
+                                 window,
+                                 cx,
+                             )
+@@ -1114,6 +1125,7 @@ fn layout_flow(
+         &objects,
+         text_style,
+         wrap_width,
++        false,
+         window,
+         cx,
+     )
+@@ -1143,6 +1155,7 @@ fn layout_measured_flow(
+     prepared_objects: &[Option<MeasuredInlineObject>],
+     text_style: &TextStyle,
+     wrap_width: Option<Pixels>,
++    table_wrap: bool,
+     window: &mut Window,
+     _cx: &mut App,
+ ) -> InlineFlowLayout {
+@@ -1178,14 +1191,25 @@ fn layout_measured_flow(
+             })
+         })
+         .collect::<Vec<_>>();
+-    let line_ranges = line_ranges(
+-        &flow,
+-        &image_sizes,
+-        &objects,
+-        text_style,
+-        wrap_width,
+-        window,
+-    );
++    let line_ranges = if table_wrap {
++        table_line_ranges(
++            &flow,
++            &image_sizes,
++            &objects,
++            text_style,
++            wrap_width,
++            window,
++        )
++    } else {
++        line_ranges(
++            &flow,
++            &image_sizes,
++            &objects,
++            text_style,
++            wrap_width,
++            window,
++        )
++    };
+     let mut fragments = Vec::new();
+     let mut lines = Vec::with_capacity(line_ranges.len());
+     let mut empty_lines = Vec::new();
+@@ -1676,6 +1700,92 @@ fn overlapping<'a, T>(
+     &entries[first..first + len]
+ }
+ 
++/// Shape the same unbreakable segments used by min-content measurement.
++/// Unlike the general GPUI wrapper, this never falls back to a glyph boundary.
++fn table_line_ranges(
++    flow: &FlowItems,
++    image_sizes: &[Option<Size<Pixels>>],
++    objects: &[Option<MeasuredInlineObject>],
++    text_style: &TextStyle,
++    wrap_width: Option<Pixels>,
++    window: &mut Window,
++) -> Vec<Range<usize>> {
++    let Some(limit) = wrap_width else {
++        return line_ranges(flow, image_sizes, objects, text_style, None, window);
++    };
++
++    let mut hard_lines = Vec::new();
++    let mut line_start = 0;
++    for (item, item_start) in flow.items.iter().zip(&flow.starts) {
++        if let MeasureItem::Text { text, .. } = item {
++            for (newline, _) in text.match_indices('\n') {
++                let newline = item_start + newline;
++                hard_lines.push(line_start..newline);
++                line_start = newline + 1;
++            }
++        }
++    }
++    hard_lines.push(line_start..flow.len());
++
++    let mut result = Vec::new();
++    for hard_line in hard_lines {
++        if hard_line.is_empty() {
++            result.push(hard_line);
++            continue;
++        }
++        let mut text = String::with_capacity(hard_line.len());
++        for (_, item, item_range) in flow.over(&hard_line) {
++            match item {
++                MeasureItem::Text { text: value, .. } => {
++                    let start = hard_line.start.max(item_range.start) - item_range.start;
++                    let end = hard_line.end.min(item_range.end) - item_range.start;
++                    text.push_str(&value[start..end]);
++                }
++                MeasureItem::Image { .. } | MeasureItem::Object { .. } => text.push('\u{1}'),
++            }
++        }
++        let mut ends: Vec<_> = super::table_wrap::segments(&text)
++            .into_iter()
++            .map(|r| r.end)
++            .collect();
++        for (i, _) in text.match_indices('\u{1}') {
++            ends.extend([i, i + IMAGE_LEN]);
++        }
++        ends.sort_unstable();
++        ends.dedup();
++        let spans = shaped_spans(flow, image_sizes, objects, text_style, &hard_line, window);
++        let mut line_start = 0;
++        let mut segment_start = 0;
++        let mut line_width = Pixels::ZERO;
++        for end in ends {
++            if end == segment_start {
++                continue;
++            }
++            let segment = &text[segment_start..end];
++            let visible_end =
++                end - (segment.len() - segment.trim_end_matches(['\r', '\n']).len());
++            let trimmed_end = segment_start + segment.trim_end().len();
++            let visible_width =
++                spans.width(hard_line.start + segment_start..hard_line.start + trimmed_end);
++            if line_start < segment_start && line_width + visible_width > limit {
++                result.push(hard_line.start + line_start..hard_line.start + segment_start);
++                line_start = segment_start;
++                line_width = Pixels::ZERO;
++            }
++            line_width +=
++                spans.width(hard_line.start + segment_start..hard_line.start + visible_end);
++            segment_start = end;
++        }
++        if line_start < text.len() {
++            result.push(hard_line.start + line_start..hard_line.start + text.len());
++        }
++    }
++    if result.is_empty() {
++        result.push(0..flow.len());
++    }
++    result
++}
++
+ fn line_ranges(
+     flow: &FlowItems,
+     image_sizes: &[Option<Size<Pixels>>],
+diff --git a/crates/base/src/text/mod.rs b/crates/base/src/text/mod.rs
+index 5202fd87..42b5227b 100644
 --- a/crates/base/src/text/mod.rs
 +++ b/crates/base/src/text/mod.rs
-@@ -9,6 +9,7 @@
- mod selection_adapter;
+@@ -20,6 +20,7 @@ mod selection_adapter;
  mod state;
+ mod stream_fade;
  mod style;
 +mod table_wrap;
  mod text_view;
  mod utils;
  
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index aac897f8..21e6c74b 100644
 --- a/crates/base/src/text/node.rs
 +++ b/crates/base/src/text/node.rs
-@@ -7,9 +7,9 @@
- use gpui::{
-     AnyElement, App, DefiniteLength, Div, ElementId, FontStyle, FontWeight, HighlightStyle, Hsla,
-     Image, ImageFormat, InteractiveElement as _, IntoElement, Length, ObjectFit, Overflow,
--    ParentElement, Pixels, ScrollHandle, SharedString, SharedUri, StatefulInteractiveElement,
--    StyleRefinement, Styled, StyledImage as _, WhiteSpace, Window, canvas, div, img,
--    prelude::FluentBuilder as _, px, relative, rems,
-+    ParentElement, Pixels, Refineable as _, ScrollHandle, SharedString, SharedUri,
-+    StatefulInteractiveElement, StyleRefinement, Styled, StyledImage as _, WhiteSpace, Window,
-+    canvas, div, img, prelude::FluentBuilder as _, px, relative, rems,
- };
- use markdown::mdast;
- 
-@@ -1456,6 +1456,7 @@
-     /// The byte offset of the node in the original markdown text.
-     /// Used for incremental updates.
-     pub(crate) offset: usize,
-+    pub(super) table_wrap: bool,
-     pub(super) search: Arc<Vec<SearchMatch>>,
+@@ -3114,6 +3114,7 @@ pub(crate) struct NodeContext {
      pub(super) search_segments: Arc<HashMap<usize, Vec<usize>>>,
      pub(super) search_current: usize,
-@@ -1585,13 +1586,14 @@
-         let span = self.span;
-         let children = &self.children;
+     pub(super) search_scroll: Option<gpui::Entity<ScrollHandle>>,
++    pub(super) table_wrap: bool,
+     pub(crate) link_refs: HashMap<SharedString, LinkMark>,
+     /// The footnotes of the Markdown document being parsed; empty otherwise.
+     pub(crate) footnotes: super::format::markdown::Footnotes,
+@@ -3410,7 +3411,7 @@ impl Paragraph {
+         let fades = node_cx.stream_fades(fade_key);
+         let backgrounds = node_cx.range_backgrounds(fade_key);
  
 -        if self.should_render_inline_flow() {
 +        if node_cx.table_wrap || self.should_render_inline_flow() {
              return InlineFlow::new(
-                 span.unwrap_or_default(),
-                 self.inline_flow_items(node_cx, cx),
-                 node_cx.link_click_handler.clone(),
+                 self.element_id(fade_key),
+                 self.inline_flow_items(fade_key, fades, backgrounds, node_cx, cx),
+@@ -3418,6 +3419,7 @@ impl Paragraph {
              )
+             .editor_key(self.leaf_key())
              .search_scroll(node_cx.search_scroll.clone())
 +            .table_wrap(node_cx.table_wrap)
              .into_any_element();
          }
  
-@@ -1834,10 +1836,24 @@
-     node_cx: &NodeContext,
+@@ -4038,7 +4040,48 @@ fn measure_table_text_columns(
      window: &mut Window,
- ) -> Vec<f32> {
--    let text_style = window.text_style();
--    let font_size = text_style.font_size.to_pixels(window.rem_size());
+     cx: &mut App,
+ ) -> (Vec<f32>, Vec<(usize, usize)>) {
 -    let mut col_w = vec![CELL_MIN_PX; col_count];
--    for row in table.children.iter() {
-+    measure_table_widths(table, col_count, node_cx, window, false)
++    measure_table_text_column_widths(table, col_count, text_styles, node_cx, window, cx, false)
 +}
 +
-+fn measure_table_widths(
++fn measure_table_min_columns(
 +    table: &Table,
 +    col_count: usize,
 +    node_cx: &NodeContext,
 +    window: &mut Window,
-+    minimum: bool,
++    cx: &mut App,
 +) -> Vec<f32> {
-+    let mut col_w = vec![0.0_f32; col_count];
-+    for (row_ix, row) in table.children.iter().enumerate() {
-+        let mut text_style = window.text_style();
-+        if row_ix == 0 {
-+            text_style.refine(&node_cx.style.table_head().text);
-+        }
-+        text_style.refine(&node_cx.style.table_cell().text);
-+        let font_size = text_style.font_size.to_pixels(window.rem_size());
-         for (ix, cell) in row.children.iter().enumerate() {
-             let Some(slot) = col_w.get_mut(ix) else {
-                 continue;
-@@ -1845,11 +1861,22 @@
++    let text_styles = TableTextStyles::new(&node_cx.style, window);
++    let (mut col_w, custom_cells) =
++        measure_table_text_column_widths(table, col_count, &text_styles, node_cx, window, cx, true);
++    for (row_ix, ix) in custom_cells {
++        let cell = &table.children[row_ix].children[ix];
++        let items = cell.children.inline_flow_items(None, &[], &[], node_cx, cx);
++        let style = text_styles
++            .row_refinement(row_ix)
++            .clone();
++        let width = window.with_text_style(Some(style), |window| {
++            super::inline_flow::intrinsic_width(&items, window, cx)
++        });
++        let border = if ix + 1 < col_count {
++            CELL_BORDER_PX
++        } else {
++            0.
++        };
++        col_w[ix] = col_w[ix].max(f32::from(width) + CELL_PAD_PX + border);
++    }
++    col_w
++}
++
++fn measure_table_text_column_widths(
++    table: &Table,
++    col_count: usize,
++    text_styles: &TableTextStyles,
++    node_cx: &NodeContext,
++    window: &mut Window,
++    cx: &mut App,
++    minimum: bool,
++) -> (Vec<f32>, Vec<(usize, usize)>) {
++    let mut col_w = vec![if minimum { 0.0_f32 } else { CELL_MIN_PX }; col_count];
+     let mut custom_cells = Vec::new();
+     for (row_ix, row) in table.children.iter().enumerate() {
+         let text_style = text_styles.row(row_ix);
+@@ -4059,11 +4102,22 @@ fn measure_table_text_columns(
              let text = cell.children.text();
-             let highlights = cell.children.inline_highlights(node_cx);
+             let highlights = cell.children.inline_highlights(node_cx, cx);
              let mut w = 0.0_f32;
 -            let mut line_start = 0;
 -            for line in text.split('\n') {
@@ -113,301 +319,89 @@
                  let line = line.trim();
                  if line.is_empty() {
                      continue;
-@@ -2290,33 +2317,14 @@
+@@ -4610,14 +4664,6 @@ impl BlockNode {
          window: &mut Window,
          cx: &mut App,
-     ) -> AnyElement {
--        // Shrinking columns stop (and the table starts to scroll) at a floor
--        // scaled to their content: roughly the width at which the text wraps
--        // to `CELL_WRAP_MAX_LINES` lines, clamped between the two bounds so
--        // moderate columns can still wrap meaningfully while one huge column
--        // cannot push the scroll threshold arbitrarily high.
+     ) -> impl IntoElement {
+-        // A scrolling column stops shrinking (and the table starts to scroll)
+-        // at a floor scaled to its content: roughly the width at which the
+-        // text wraps to `CELL_WRAP_MAX_LINES` lines, clamped between the two
+-        // bounds so moderate columns can still wrap meaningfully while one
+-        // huge column cannot push the scroll threshold arbitrarily high.
 -        const CELL_WRAP_MAX_LINES: f32 = 2.0;
 -        const CELL_WRAP_MIN_PX: f32 = 160.0;
 -        const CELL_WRAP_MAX_PX: f32 = 480.0;
--        const TABLE_BORDER_PX: f32 = 2.0; // the track's border_1, left + right
--
-+        const TABLE_BORDER_PX: f32 = 2.0;
-         let col_w = measure_table_columns(table, col_count, node_cx, window);
-         let style = &node_cx.style;
--        // Nowrap cells (via the `table_cell` refinement, which cascades to
--        // the cell text) must never shrink below their single-line content,
--        // so their floor is the content width itself.
+         const TABLE_BORDER_PX: f32 = 2.0; // the frame's border_1, left + right
+ 
+         let table = match item {
+@@ -4635,6 +4681,13 @@ impl BlockNode {
+         let col_w = measure_table_columns(table, col_count, node_cx, window, cx);
+         let scroll = matches!(style.table().overflow.x, Some(Overflow::Scroll));
          let nowrap = style.table_cell().text.white_space == Some(WhiteSpace::Nowrap);
--        let col_min_w: Vec<f32> = if nowrap {
-+        let col_min_w = if nowrap {
-             col_w.clone()
-         } else {
--            col_w
--                .iter()
--                .map(|w| {
++        let col_min_w = if scroll && !nowrap {
++            Some(measure_table_min_columns(
++                table, col_count, node_cx, window, cx,
++            ))
++        } else {
++            None
++        };
+         let rem_size = window.rem_size();
+         let wrap_min_px = f32::from(rems(4.).to_pixels(rem_size));
+         // Widths were measured with the default cell padding.
+@@ -4651,10 +4704,8 @@ impl BlockNode {
+                 let w = w + padding_delta;
+                 let floor = if scroll && nowrap {
+                     w
+-                } else if scroll {
 -                    (w / CELL_WRAP_MAX_LINES)
 -                        .clamp(CELL_WRAP_MIN_PX, CELL_WRAP_MAX_PX)
--                        .min(*w)
--                })
--                .collect()
-+            measure_table_widths(table, col_count, node_cx, window, true)
-         };
-         let min_total_w: f32 = col_min_w.iter().sum::<f32>() + TABLE_BORDER_PX;
- 
-@@ -2339,6 +2347,7 @@
-         let scroll_handle = scroll_entity.read(cx).clone();
-         let mut cell_context = node_cx.clone();
-         cell_context.search_scroll = Some(scroll_entity);
-+        cell_context.table_wrap = true;
-         let row_count = table.children.len();
-         let mut rows = Vec::with_capacity(row_count);
-         for (row_ix, row) in table.children.iter().enumerate() {
-@@ -2351,6 +2360,7 @@
-                 cells.push(
-                     div()
-                         .id(("cell", ix))
-+                        .debug_selector(move || format!("table-cell-{row_ix}-{ix}"))
-                         // Measured max-content width is the flex-basis;
-                         // `flex_grow` (proportional to it) distributes extra
-                         // space so a narrow table still fills the frame, while
---- a/crates/base/src/text/inline_flow.rs
-+++ b/crates/base/src/text/inline_flow.rs
-@@ -22,6 +22,7 @@
- const IMAGE_LEN: usize = 1;
- 
- pub(super) struct InlineFlow {
-+    table_wrap: bool,
-     search_scroll: Option<gpui::Entity<gpui::ScrollHandle>>,
-     id: ElementId,
-     items: Vec<InlineFlowItem>,
-@@ -103,6 +104,10 @@
- }
- 
- impl InlineFlow {
-+    pub(super) fn table_wrap(mut self, enabled: bool) -> Self {
-+        self.table_wrap = enabled;
-+        self
-+    }
-     pub(super) fn search_scroll(
-         mut self,
-         scroll: Option<gpui::Entity<gpui::ScrollHandle>>,
-@@ -117,6 +122,7 @@
-         link_click_handler: Option<Arc<LinkClickHandlerFn>>,
-     ) -> Self {
-         Self {
-+            table_wrap: false,
-             search_scroll: None,
-             id: id.into(),
-             items,
-@@ -219,9 +225,10 @@
-         let layout_state = InlineFlowLayoutState::default();
-         let layout_ref = layout_state.layout.clone();
- 
-+        let text_style = window.text_style();
-+        let table_wrap = self.table_wrap;
-         let layout_id = window.request_measured_layout(Default::default(), {
-             move |known_dimensions, available_space, window, _cx| {
--                let text_style = window.text_style();
-                 let wrap_width = if text_style.white_space == WhiteSpace::Normal {
-                     known_dimensions.width.or(match available_space.width {
-                         AvailableSpace::Definite(width) => Some(width),
-@@ -230,11 +237,12 @@
+-                        .min(w)
++                } else if let Some(min_w) = &col_min_w {
++                    (min_w[ix] + padding_delta).min(w)
                  } else {
-                     None
+                     w.min(wrap_min_px)
                  };
--                let layout = layout_flow(
-+                let layout = layout_flow_with_rules(
-                     &measure_items,
-                     &image_sizes,
-                     &text_style,
-                     wrap_width,
-+                    table_wrap,
-                     window,
-                 );
-                 let size = layout.size;
-@@ -306,14 +314,24 @@
-                     .search_source(source_state, source_range.start)
-                     .search_scroll(self.search_scroll.clone())
-                     .into_any_element();
--                    element.prepaint_as_root(
--                        bounds.origin + origin,
--                        size(
--                            AvailableSpace::Definite(fragment_size.width),
--                            AvailableSpace::Definite(fragment_size.height),
--                        ),
--                        window,
--                        cx,
-+                    // Each fragment already is a complete measured line. Do not
-+                    // run the generic glyph-fallback wrapper a second time.
-+                    window.with_text_style(
-+                        Some(gpui::TextStyleRefinement {
-+                            white_space: Some(WhiteSpace::Nowrap),
-+                            ..Default::default()
-+                        }),
-+                        |window| {
-+                            element.prepaint_as_root(
-+                                bounds.origin + origin,
-+                                size(
-+                                    AvailableSpace::Definite(fragment_size.width),
-+                                    AvailableSpace::Definite(fragment_size.height),
-+                                ),
-+                                window,
-+                                cx,
-+                            );
-+                        },
-                     );
-                     elements.push(element);
-                 }
-@@ -403,6 +421,7 @@
-     }
- }
+@@ -4969,6 +5020,8 @@ impl BlockNode {
+         let row_count = table.children.len();
+         let [top_left, top_right, bottom_left, bottom_right] =
+             Self::table_row_corner_radii(style, window);
++        let mut cell_context = node_cx.clone();
++        cell_context.table_wrap = true;
+         let mut rows = Vec::with_capacity(row_count);
+         let mut cell_ordinal = 0;
+         for (row_ix, row) in table.children.iter().enumerate() {
+@@ -4981,7 +5034,7 @@ impl BlockNode {
+                         .span
+                         .map(|span| TextLeafKey::table_cell(span.start, cell_ordinal));
+                     cell_ordinal += 1;
+-                    cell.children.render(fade_key, node_cx, window, cx)
++                    cell.children.render(fade_key, &cell_context, window, cx)
+                 });
  
-+#[cfg(test)]
- fn layout_flow(
-     items: &[MeasureItem],
-     image_sizes: &[Option<Size<Pixels>>],
-@@ -410,14 +429,29 @@
-     wrap_width: Option<Pixels>,
-     window: &mut Window,
- ) -> InlineFlowLayout {
--    let line_height = window.line_height();
-+    layout_flow_with_rules(items, image_sizes, text_style, wrap_width, false, window)
-+}
-+
-+fn layout_flow_with_rules(
-+    items: &[MeasureItem],
-+    image_sizes: &[Option<Size<Pixels>>],
-+    text_style: &TextStyle,
-+    wrap_width: Option<Pixels>,
-+    table_wrap: bool,
-+    window: &mut Window,
-+) -> InlineFlowLayout {
-+    let line_height = text_style.line_height_in_pixels(window.rem_size());
-     let rem_size = window.rem_size();
-     let total_len = items.iter().map(MeasureItem::len).sum::<usize>();
-     if total_len == 0 {
-         return InlineFlowLayout::default();
-     }
- 
--    let line_ranges = line_ranges(items, image_sizes, text_style, wrap_width, window);
-+    let line_ranges = if table_wrap {
-+        table_line_ranges(items, image_sizes, text_style, wrap_width, window)
-+    } else {
-+        line_ranges(items, image_sizes, text_style, wrap_width, window)
-+    };
-     let font_size = text_style.font_size.to_pixels(rem_size);
-     let mut fragments = Vec::new();
-     let mut max_width = Pixels::ZERO;
-@@ -528,6 +562,100 @@
-     }
- }
- 
-+/// Shape the same unbreakable segments used by min-content measurement.
-+/// Unlike the general GPUI wrapper, this never falls back to a glyph boundary.
-+fn table_line_ranges(
-+    items: &[MeasureItem],
-+    image_sizes: &[Option<Size<Pixels>>],
-+    style: &TextStyle,
-+    wrap_width: Option<Pixels>,
-+    window: &mut Window,
-+) -> Vec<Range<usize>> {
-+    let mut text = String::new();
-+    for item in items {
-+        match item {
-+            MeasureItem::Text { text: value, .. } => text.push_str(value),
-+            MeasureItem::Image { .. } => text.push('\u{1}'),
-+        }
-+    }
-+    let Some(limit) = wrap_width else {
-+        return line_ranges(items, image_sizes, style, None, window);
-+    };
-+    let mut ends: Vec<_> = super::table_wrap::segments(&text)
-+        .into_iter()
-+        .map(|r| r.end)
-+        .collect();
-+    for (i, _) in text.match_indices('\u{1}') {
-+        ends.extend([i, i + IMAGE_LEN]);
-+    }
-+    ends.sort_unstable();
-+    ends.dedup();
-+    let font_size = style.font_size.to_pixels(window.rem_size());
-+    let measure = |range: Range<usize>| {
-+        let mut width = px(0.);
-+        let mut offset = 0;
-+        for (ix, item) in items.iter().enumerate() {
-+            let start = range.start.max(offset);
-+            let end = range.end.min(offset + item.len());
-+            if start < end {
-+                match item {
-+                    MeasureItem::Image { .. } => width += image_sizes[ix].unwrap_or_default().width,
-+                    MeasureItem::Text {
-+                        text, highlights, ..
-+                    } => {
-+                        let local = start - offset..end - offset;
-+                        let clipped: Vec<_> = highlights
-+                            .iter()
-+                            .filter_map(|(r, h)| {
-+                                let a = r.start.max(local.start);
-+                                let b = r.end.min(local.end);
-+                                (a < b).then(|| (a - local.start..b - local.start, h.clone()))
-+                            })
-+                            .collect();
-+                        let part = &text[local];
-+                        let runs = text_runs(part, style, &clipped);
-+                        width += window
-+                            .text_system()
-+                            .layout_line(part, font_size, &runs, None)
-+                            .width;
-+                    }
-+                }
-+            }
-+            offset += item.len();
-+        }
-+        width
-+    };
-+    let mut result = Vec::new();
-+    let mut line_start = 0;
-+    let mut segment_start = 0;
-+    let mut line_width = px(0.);
-+    for end in ends {
-+        if end == segment_start {
-+            continue;
-+        }
-+        let segment = &text[segment_start..end];
-+        let visible_end = end - (segment.len() - segment.trim_end_matches(['\r', '\n']).len());
-+        let trimmed_end = segment_start + segment.trim_end().len();
-+        let visible_width = measure(segment_start..trimmed_end);
-+        if line_start < segment_start && line_width + visible_width > limit {
-+            result.push(line_start..segment_start);
-+            line_start = segment_start;
-+            line_width = px(0.);
-+        }
-+        line_width += measure(segment_start..visible_end);
-+        if segment.ends_with('\n') || segment.ends_with('\r') {
-+            result.push(line_start..visible_end);
-+            line_start = end;
-+            line_width = px(0.);
-+        }
-+        segment_start = end;
-+    }
-+    if line_start < text.len() || result.is_empty() {
-+        result.push(line_start..text.len());
-+    }
-+    result
-+}
-+
- fn line_ranges(
-     items: &[MeasureItem],
-     image_sizes: &[Option<Size<Pixels>>],
-@@ -649,11 +777,7 @@
-             fragments.push(WrapLineFragment::text(&text[cursor..start]));
-         }
-         let span = &text[start..end];
--        let runs = text_runs(
--            span,
--            text_style,
--            &[(0..span.len(), highlight.clone())],
--        );
-+        let runs = text_runs(span, text_style, &[(0..span.len(), highlight.clone())]);
-         let width = window
-             .text_system()
-             .layout_line(span, font_size, &runs, None)
+                 let grow = SLACK_GROW * column.max / total_w;
+@@ -4996,6 +5049,7 @@ impl BlockNode {
+                 cells.push(
+                     TableCellElement(
+                         div()
++                            .debug_selector(move || format!("table-cell-{row_ix}-{ix}"))
+                             .flex_basis(px(0.))
+                             .flex_grow(CELL_GROW)
+                             .min_w(px(column.min))
+diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
+index 1999b186..8695d054 100644
+--- a/crates/base/src/text/state.rs
++++ b/crates/base/src/text/state.rs
+@@ -1656,6 +1656,7 @@ impl Render for TextViewState {
+             search_segments: self.search_segments.clone(),
+             search_current: self.search_current,
+             search_scroll: None,
++            table_wrap: false,
+             link_refs: self.parsed_content.node_cx.link_refs.clone(),
+             footnotes: Default::default(),
+             style: self.text_view_style.clone(),
+diff --git a/crates/base/src/text/table_wrap.rs b/crates/base/src/text/table_wrap.rs
+new file mode 100644
+index 00000000..f00f4417
 --- /dev/null
 +++ b/crates/base/src/text/table_wrap.rs
 @@ -0,0 +1,101 @@
@@ -512,3 +506,64 @@
 +        }
 +    }
 +}
+diff --git a/crates/base/src/text/text_view.rs b/crates/base/src/text/text_view.rs
+index 92803c3c..021bc3f6 100644
+--- a/crates/base/src/text/text_view.rs
++++ b/crates/base/src/text/text_view.rs
+@@ -3299,6 +3299,56 @@ mod tests {
+         assert!(thumb.size.width > px(0.) && thumb.size.width < track.size.width);
+     }
+ 
++    #[gpui::test]
++    fn table_content_wrapping_exposes_cell_selectors_and_keeps_long_word_whole(
++        cx: &mut TestAppContext,
++    ) {
++        struct WrapTableRoot;
++
++        impl Render for WrapTableRoot {
++            fn render(
++                &mut self,
++                _window: &mut Window,
++                _cx: &mut Context<Self>,
++            ) -> impl IntoElement {
++                let mut table_style = StyleRefinement::default();
++                table_style.overflow.x = Some(Overflow::Scroll);
++
++                div().w(px(220.)).child(
++                    TextView::markdown(
++                        "table-wrap-word",
++                        "| Term | Note |\n| --- | --- |\n| supercalifragilisticexpialidocious | short |\n| x | y |",
++                    )
++                    .style(TextViewStyle::default().with_table(table_style)),
++                )
++            }
++        }
++
++        cx.update(crate::init);
++        let (_, cx) = cx.add_window_view(|_, _| WrapTableRoot);
++        let cx: &mut VisualTestContext = cx;
++
++        cx.run_until_parked();
++        cx.update(|window, cx| {
++            let _ = window.draw(cx);
++        });
++
++        let header = cx
++            .debug_bounds("table-cell-0-0")
++            .expect("table header cell should expose table-cell-0-0");
++        let long_word = cx
++            .debug_bounds("table-cell-1-0")
++            .expect("long-word cell should expose table-cell-1-0");
++        let short_row = cx
++            .debug_bounds("table-cell-2-0")
++            .expect("short cell should expose table-cell-2-0");
++        assert!(header.size.width > px(0.));
++        assert!(
++            (long_word.size.height - short_row.size.height).abs() < px(1.),
++            "unbreakable word should stay on one line: long={long_word:?}, short={short_row:?}"
++        );
++    }
++
+     /// A task under each list marker, one of them nested.
+     const TASK_LIST: &str =
+         "- [ ] Open\n  - [x] Nested\n* [X] Star\n+ [ ] Plus\n1. [x] One\n2) [ ] Two\n";

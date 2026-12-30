@@ -280,25 +280,6 @@ impl FolderController {
         api.patch_folder(&j.descriptor.folder_id, &json!({"paused":paused}))?;
         self.status_locked(&mut j, &api)
     }
-    /// Read-only first-receive gate for Settings. This does not change folder
-    /// type; crash-safe promotion is a separate operation. The gate always
-    /// obtains new service observations and scans the authenticated local daemon.
-    pub fn first_receive_ready(
-        &self,
-        enrollment: &crate::enrollment::Enrollment,
-        service: &crate::pairing::Service,
-    ) -> Result<bool> {
-        let _lock = private::lock(&self.state)?;
-        let j = self.load()?;
-        let _admission =
-            crate::admission::configuration(&j.daemon, &j.descriptor.folder_id, &j.path)?;
-        ensure!(
-            j.owns_folder && !j.remove_requested && j.phase == Phase::Receiving,
-            "first receive is not active"
-        );
-        let api = j.daemon.connect()?;
-        self.receive_ready_locked(&j, &api, &|| enrollment.readiness(service))
-    }
     /// Explicit controller step after pairing. Only an owned new replica can
     /// become bidirectional; external reused folders retain their mode.
     pub fn promote(&self, source: &impl crate::readiness::Source) -> Result<bool> {

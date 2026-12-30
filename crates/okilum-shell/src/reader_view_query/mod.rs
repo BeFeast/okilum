@@ -1,88 +1,19 @@
 //! Declarative query views presented through the Reader's Markdown typography,
 //! with explicit revision-bound task actions and T3 navigation controls.
 use super::*;
-use okilum_core::document_links::HeadingEntry;
-use okilum_core::tasks::Index as TasksIndex;
-use okilum_core::view;
-use std::collections::BTreeMap;
+use okilum_shell_text::reader_view_query_eval::{evaluate, Request};
+pub(super) use okilum_shell_text::reader_view_query_eval::{Content, Navigation};
+use okilum_shell_text::reader_view_query_refresh::{publish, show_next};
 
 mod actions;
-mod board;
-mod cards;
 mod graph;
-mod index;
-mod markdown;
+use okilum_shell_text::reader_view_query_index as index;
 mod set;
-mod timeline;
-mod tree;
 
 pub(super) use index::Index;
 pub(super) use index::{load as load_index, update as update_index};
 
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Bindings {
-    pub key: String,
-    pub label: String,
-    pub args: BTreeMap<String, serde_json::Value>,
-}
-
-#[derive(Default)]
-pub(super) struct Navigation {
-    pub active: std::cell::RefCell<Option<Content>>,
-    pub pending: std::cell::Cell<bool>,
-}
-
-#[derive(Clone)]
-pub(super) struct Content {
-    pub text: Entity<TextViewState>,
-    headings: Arc<[HeadingEntry]>,
-    heading_labels: Arc<BTreeMap<String, String>>,
-    actions: Arc<actions::Blocks>,
-    tree_expansion: tree::Expansion,
-}
-
-impl Content {
-    pub(super) fn heading_label<'a>(&'a self, source: &'a str) -> &'a str {
-        self.heading_labels
-            .get(source)
-            .map_or(source, String::as_str)
-    }
-
-    /// Source offsets still belong to the canonical note. Resolve its heading
-    /// against the generated document before scrolling the visible list.
-    pub(super) fn landing(
-        &self,
-        source: &[HeadingEntry],
-        position: ListOffset,
-    ) -> Result<ListOffset, &'static str> {
-        if position.item_ix == 0 {
-            return Ok(position);
-        }
-        let Some(heading) = source.iter().find(|h| h.target.block == position.item_ix) else {
-            return Err("This source position has no heading in the query view.");
-        };
-        let label = self.heading_label(&heading.text);
-        let mut matches = self
-            .headings
-            .iter()
-            .filter(|entry| entry.text == label && entry.level == heading.level);
-        let first = matches.next();
-        match (first, matches.next()) {
-            (Some(target), None) => Ok(ListOffset {
-                item_ix: target.target.block,
-                ..position
-            }),
-            _ => Err("This heading has no unique match in the query view."),
-        }
-    }
-}
-
 impl Reader {
-    pub(super) fn is_bound_domain_view(&self) -> bool {
-        self.pane.current_rel == view::builtin::DOMAIN_PATH
-            && self.pane.navigation.view_bindings().is_some()
-    }
-
     /// The read-only AI digest document generated from the gardener's index.
     pub(super) fn is_generated_ai_digest(&self) -> bool {
         self.pane.built_in_document
@@ -91,14 +22,22 @@ impl Reader {
     }
 
     pub(super) fn publish_view_query(&mut self, index: Index, cx: &mut Context<Self>) {
+        self.publish_areas(index.areas.as_ref(), cx);
         let retired = self.view_query_index.replace(index);
         self.view_query_generation = self.view_query_generation.wrapping_add(1);
-        self.prune_areas_expanded(cx);
         cx.background_executor()
-            .spawn(async move {
-                drop(retired);
-            })
+            .spawn(async move { drop(retired) })
             .detach();
+    }
+
+    /// Preparing the same note again leaves its area or topic page in place.
+    pub(super) fn home_page_stays(&self, source: Option<&Arc<str>>) -> bool {
+        let active = self.pane.query_navigation.active.borrow();
+        self.pane.navigation.pending_landing.is_none()
+            && self.pane.note_canonical_source.as_ref() == source
+            && active
+                .as_ref()
+                .is_some_and(|page| page.home_links.is_some())
     }
 
     pub(super) fn visible_markdown(&self) -> Entity<TextViewState> {
@@ -112,164 +51,134 @@ impl Reader {
     }
 }
 
-#[derive(Clone)]
-struct Request {
-    epoch: u64,
-    source: Arc<str>,
-    bindings: Option<Bindings>,
-    tasks: Option<Arc<TasksIndex>>,
+/// Follows each scroll gesture, to know which note it began on. Must be the
+/// first child of the window: a scroll area takes the events it scrolls by, and
+/// what is drawn after it does not see them.
+pub(super) fn watch_scrolling(cx: &mut Context<Reader>) -> impl IntoElement {
+    let reader = cx.weak_entity();
+    canvas(
+        |_, _, _| (),
+        move |_, _, window, _| {
+            window.on_mouse_event(move |event: &ScrollEvent, phase, _, cx| {
+                if !phase.capture() {
+                    return;
+                }
+                let _ = reader.update(cx, |reader, cx| {
+                    let now = cx.background_executor().now();
+                    let pane = &mut reader.pane;
+                    let left_over = pane.navigation.scrolling.left_over(event, now);
+                    if left_over && pane.query_navigation.note_shown() {
+                        pane.query_navigation.excuse(&pane.content, cx);
+                    }
+                });
+            });
+        },
+    )
+    .absolute()
 }
 
-impl PartialEq for Request {
-    fn eq(&self, other: &Self) -> bool {
-        self.epoch == other.epoch
-            && self.source == other.source
-            && self.bindings == other.bindings
-            && match (&self.tasks, &other.tasks) {
-                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-                (None, None) => true,
-                _ => false,
-            }
-    }
+/// What a pane shows for a note that may have a page made with the index.
+pub(super) enum Page {
+    Ready(Content),
+    /// A query view before its results.
+    Loading,
+    /// The note as written, for good or until its area or topic page is ready.
+    Note,
 }
 
-impl Eq for Request {}
-
-#[derive(Default)]
-struct Cache {
-    request: Option<Request>,
-    fallback: bool,
-    content: Option<Content>,
-    task: Option<Task<()>>,
-}
-
-struct Evaluated {
-    markdown: String,
-    labels: BTreeMap<String, String>,
-    blocks: actions::Blocks,
-}
-
-fn evaluate(
-    path: &str,
-    request: &Request,
-    index: &Index,
-    vault: &Vault,
-    searcher: Option<&Searcher>,
-) -> Result<Evaluated, String> {
-    let doc = view::parse(path, &request.source).map_err(|findings| {
-        findings
-            .into_iter()
-            .map(|f| f.message)
-            .collect::<Vec<_>>()
-            .join(" ")
-    })?;
-    let projection = match &index.projection {
-        Ok(projection) => projection,
-        Err(error) => {
-            return Ok(Evaluated {
-                markdown: markdown::unavailable(error),
-                labels: BTreeMap::new(),
-                blocks: actions::Blocks::new(),
-            })
-        }
-    };
-    let mut run = view::RunContext::new(projection, vault, chrono::Local::now().fixed_offset())
-        .with_vault_snapshots();
-    run.generation = request.epoch;
-    run.searcher = searcher;
-    if let Some(bindings) = &request.bindings {
-        run.args = bindings.args.clone();
-    }
-    let result = view::run(&doc, &run);
-    let (markdown, blocks) = markdown::render(&result, projection, vault, request.tasks.as_ref());
-    Ok(Evaluated {
-        markdown,
-        labels: result.heading_labels,
-        blocks,
-    })
-}
-
-pub(super) fn render(
+/// Evaluates the page of the note in `surface`, which either pane may show. Its
+/// content, and with it the reading place, lives while a pane asks for it.
+#[inline(never)]
+pub(super) fn page(
     reader: &Reader,
+    surface: &reader_pane::Surface,
     source: Arc<str>,
+    home: bool,
     window: &mut Window,
     cx: &mut Context<Reader>,
-) -> Option<AnyElement> {
-    let path = reader.selected_file();
-    if reader.single_file || !reader.vault.folders().view_source(path) {
-        return None;
+) -> Page {
+    let path = surface.current_rel.as_str();
+    if reader.single_file || (!home && !reader.vault.folders().view_source(path)) {
+        return Page::Note;
     }
     let cache = window.use_keyed_state(
         SharedString::from(format!(
             "query-view:{:?}:{}",
-            reader.pane.id(),
+            surface.id(),
             reader.vault_root.join(path).display()
         )),
         cx,
-        |_, _| Cache::default(),
+        |_, _| surface.query_navigation.cache(),
     );
     let request = Request {
         epoch: reader.view_query_generation,
         source,
-        bindings: reader.pane.navigation.view_bindings().cloned(),
         tasks: reader.tasks_index.clone(),
+        home_day: home.then(|| {
+            reader
+                .view_query_index
+                .as_ref()
+                .and_then(|index| index.home_projection().ok())
+                .map_or_else(reader_tasks::today, |projection| {
+                    projection.schema().today_now()
+                })
+        }),
+        note: surface.link_rendered_source.clone().filter(|_| home),
+        indexed: reader.view_query_index.is_some(),
     };
-    let Some(index) = &reader.view_query_index else {
-        return Some(loading(reader, cx));
-    };
-    if cache.read(cx).request.as_ref() != Some(&request) {
-        let index = index.clone();
+    // A home page shows the sections of its note before the index is ready.
+    if !request.indexed && !home {
+        return Page::Loading;
+    }
+    if cache.update(cx, |cache, _| cache.begin(&request)) {
+        let index = reader.view_query_index.clone();
         let vault = reader.vault.clone();
         let searcher = reader.searcher.clone();
         let lease = reader.cache_lease.clone();
         let path = path.to_owned();
         let input_path = path.clone();
-        let pane = reader.pane.id();
-        cache.update(cx, |cache, _| {
-            if cache.request.as_ref().is_none_or(|previous| {
-                previous.source != request.source || previous.bindings != request.bindings
-            }) {
-                cache.content = None;
-                cache.fallback = false;
-            }
-            cache.request = Some(request.clone());
-        });
+        let pane = surface.id();
         let input = request.clone();
         let worker = cx.background_executor().spawn(async move {
             let _lease = lease;
-            evaluate(&input_path, &input, &index, &vault, searcher.as_deref())
-                .map(|evaluated| (note_outline(&evaluated.markdown), evaluated))
+            let searcher = searcher.as_deref();
+            evaluate(&input_path, &input, index.as_ref(), &vault, searcher).map(|evaluated| {
+                let markdown = evaluated
+                    .home
+                    .as_ref()
+                    .map_or(evaluated.markdown.as_str(), |home| &home.markdown);
+                (note_outline(markdown), evaluated)
+            })
         });
         let target = cache.downgrade();
         let task = cx.spawn_in(window, async move |reader, cx| {
             let output = worker.await;
             let _ = reader.update_in_own_window(cx, |reader, window, cx| {
                 let visible = reader.pane.id() == pane && reader.selected_file() == path;
+                let reader_handle = cx.weak_entity();
+                let Some(surface) = reader.surfaces().find(|surface| surface.id() == pane) else {
+                    return;
+                };
                 let _ = target.update(cx, |cache, cx| {
                     if cache.request.as_ref() != Some(&request) {
                         return;
                     }
                     match output {
                         Ok((headings, evaluated)) => {
-                            cache.fallback = false;
-                            let content = cache.content.get_or_insert_with(|| Content {
-                                text: cx.new(|cx| {
-                                    TextViewState::markdown("", cx)
-                                        .scrollable(true)
-                                        .selectable(true)
-                                        .retain_selection_on_layout(true)
-                                }),
-                                headings: Arc::default(),
-                                heading_labels: Arc::default(),
-                                actions: Arc::new(actions::Blocks::new()),
-                                tree_expansion: tree::Expansion::default(),
-                            });
-                            content.headings = headings.into();
-                            content.heading_labels = Arc::new(evaluated.labels);
-                            content.actions = Arc::new(evaluated.blocks);
-                            content
-                                .text
-                                .update(cx, |state, cx| state.set_text(&evaluated.markdown, cx));
+                            let configure =
+                                |text: &Entity<TextViewState>, links: &[_], cx: &mut App| {
+                                    let view = reader_plugins(
+                                        reader.vault_root.clone(),
+                                        TextView::new(text),
+                                        reader_handle,
+                                        reader.sel_format,
+                                        surface.link_presentations.clone(),
+                                        links,
+                                        false,
+                                    );
+                                    text.update(cx, |state, cx| view.prepare_state(state, cx));
+                                };
+                            publish(cache, headings, evaluated, configure, cx);
                         }
                         Err(reason) => {
                             if !cache.fallback && visible {
@@ -281,6 +190,7 @@ pub(super) fn render(
                             }
                             cache.fallback = true;
                             cache.content = None;
+                            cache.next = None;
                         }
                     }
                 });
@@ -290,36 +200,44 @@ pub(super) fn render(
         cache.update(cx, |cache, _| cache.task = Some(task));
     }
 
+    let navigation = &surface.query_navigation;
+    if cache.read(cx).next.is_some() {
+        let term = surface.find_input.read(cx).value().trim().to_owned();
+        let find = (surface.find_open && !term.is_empty())
+            .then(|| (term, reader_ui_state::find_case_sensitive(cx)));
+        cache.update(cx, |cache, cx| {
+            show_next(cache, navigation, &surface.content, find, window, cx)
+        });
+    }
     let cached = cache.read(cx);
     if cached.fallback {
-        return None;
+        navigation.hidden.take();
+        return Page::Note;
     }
     let Some(content) = cached.content.clone() else {
-        return Some(loading(reader, cx));
+        if home {
+            // The note stands in for the moment; a landing waits for the page.
+            navigation.stands_in(&surface.content, cx);
+            return Page::Note;
+        }
+        return Page::Loading;
     };
-    if reader
-        .pane
-        .content
-        .read(cx)
-        .focus_handle()
-        .is_focused(window)
-    {
-        let focus = content.text.read(cx).focus_handle().clone();
-        window.focus(&focus, cx);
-    }
-    *reader.pane.query_navigation.active.borrow_mut() = Some(content.clone());
-    let mut style = reader_text_zoom::document_style(cx);
-    style.heading_base_font_size = px(reader_ui_state::font_size(cx));
-    style.top_padding = px(44.);
-    style.bottom_padding = reader_toast::bottom_space(window, cx);
-    let states = reader.pane.link_presentations.clone();
-    let view = TextView::new(&content.text)
-        .style(style)
-        .font_family(reader_fonts::note(cx))
-        .text_size(px(reader_ui_state::font_size(cx)))
-        .scrollable(true)
-        .selectable(true)
-        .selection_format(reader.sel_format)
+    *navigation.active.borrow_mut() = Some(content.clone());
+    Page::Ready(content)
+}
+
+/// The document of a page, with the plugins that decide how it is parsed.
+#[inline(never)]
+pub(super) fn page_view(
+    reader: &Reader,
+    surface: &reader_pane::Surface,
+    content: &Content,
+    window: &mut Window,
+    cx: &mut Context<Reader>,
+) -> TextView {
+    let states = surface.link_presentations.clone();
+    let view = reader
+        .document_view(&content.text, Some(content), window, cx)
         .link_presentation(move |url| {
             if actions::Blocks::is_open_url(url) {
                 gpui_component::text::LinkPresentation::default()
@@ -332,12 +250,99 @@ pub(super) fn render(
             let reader = cx.weak_entity();
             move |url, event, window, cx| open_view_link(&reader, &root, url, event, window, cx)
         })
-        .pl(reader_window_view::note_gutter(window))
-        .pr(px(READER_SIDE_PADDING))
-        .w_full()
         .h_full()
         .max_w(px(reader_ui_state::note_column_width(cx)));
-    let view = actions::install(view, cx.weak_entity());
+    if let Some(links) = &content.home_links {
+        reader_plugins(
+            reader.vault_root.clone(),
+            view,
+            cx.weak_entity(),
+            reader.sel_format,
+            surface.link_presentations.clone(),
+            links,
+            false,
+        )
+    } else {
+        actions::install(view, cx.weak_entity())
+    }
+}
+
+pub(super) fn render(
+    reader: &Reader,
+    source: Arc<str>,
+    home: bool,
+    window: &mut Window,
+    cx: &mut Context<Reader>,
+) -> Option<AnyElement> {
+    let content = match page(reader, &reader.pane, source, home, window, cx) {
+        Page::Ready(content) => content,
+        Page::Loading => return Some(loading(&reader.pane, cx)),
+        Page::Note => return None,
+    };
+    if reader
+        .pane
+        .content
+        .read(cx)
+        .focus_handle()
+        .is_focused(window)
+    {
+        let focus = content.text.read(cx).focus_handle().clone();
+        window.focus(&focus, cx);
+    }
+    let hover = window.use_keyed_state(
+        ("linked-row-hover", content.text.entity_id()),
+        cx,
+        |_, cx| okilum_shell_kit::recent_hover::LinkedRow::new(cx),
+    );
+    let vault = vault_name::shown(&reader.vault_root, cx);
+    let card = okilum_shell_kit::recent_hover::LinkedRow::render(
+        &hover,
+        vault.into(),
+        reader_recent::gallery::hover_preview,
+        cx,
+    );
+    let home = content.home_links.is_some();
+    let view = page_view(reader, &reader.pane, &content, window, cx).selectable(true);
+    let reader = cx.weak_entity();
+    let view = view.on_link_hover(move |url, active, position, window, cx| {
+        let _ = reader.update(cx, |reader, cx| {
+            let path = if home {
+                reader.track_pointer_link(url, active);
+                reader_hover::resolved_target(
+                    url,
+                    &reader.pane.prepared_links,
+                    &reader.pane.current_rel,
+                )
+                .map(|target| target.path)
+                .or_else(|| {
+                    let (path, _) = split_open_url(url.strip_prefix(WIKI_SCHEME)?);
+                    (!path.is_empty() && path != reader.pane.current_rel).then_some(path)
+                })
+            } else {
+                content
+                    .actions
+                    .open_target(url)
+                    .map(|target| target.path.clone())
+            };
+            if home && path.is_none() {
+                reader.hover_link(url, active, position, window, cx);
+            }
+            let entry = path.filter(|_| active).map(|path| {
+                let label = reader.note_label(&path);
+                reader.list_preview_entry(&path, label)
+            });
+            hover.update(cx, |hover, cx| {
+                hover.track(
+                    url.clone(),
+                    entry,
+                    &reader.vault_root,
+                    reader_recent::hover_load,
+                    window,
+                    cx,
+                );
+            });
+        });
+    });
     Some(
         h_flex()
             .debug_selector(|| "native-query-view".into())
@@ -346,6 +351,7 @@ pub(super) fn render(
             .overflow_hidden()
             .justify_center()
             .child(view)
+            .children(card)
             .into_any_element(),
     )
 }
@@ -373,7 +379,7 @@ fn open_view_link(
                 .as_ref()
                 .and_then(|content| content.actions.open_target(url).cloned());
             if let Some(target) = target {
-                target.open(this, window, cx);
+                actions::open_target(&target, this, window, cx);
             }
         });
         return;
@@ -390,8 +396,8 @@ fn open_view_link(
     }
 }
 
-fn loading(reader: &Reader, cx: &App) -> AnyElement {
-    reader.pane.query_navigation.pending.set(true);
+pub(super) fn loading(surface: &reader_pane::Surface, cx: &App) -> AnyElement {
+    surface.query_navigation.pending.set(true);
     div()
         .px_6()
         .pt_4()

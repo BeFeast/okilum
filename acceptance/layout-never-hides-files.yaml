@@ -1,8 +1,6 @@
 # The gardener's Grove layout block (roots, domains, nested_roots) on a
-# Grove-shaped vault. Layout may group the sidebar but never hide a file:
-# Areas lists the domains, each expands into its folder on disk, and
-# All files lists the whole vault as the Tree does. Before the fix Areas
-# showed only the domain names.
+# Grove-shaped vault. Layout never hides a file: the sidebar is the plain
+# file tree with every root behind "All files"; such a vault opens on its areas.
 open: state/dev/okilum/assistant/state.md
 appearance: light
 preferences:
@@ -51,8 +49,8 @@ generate:
             {"id": "homelab", "name": "HomeLab", "path": "state/homelab"},
             {"id": "life", "name": "Life", "path": "state/life"},
             {"id": "music", "name": "Music", "path": "state/music"},
-            {"id": "sap", "name": "SAP", "path": "state/sap"},
-            {"id": "video", "name": "Video", "path": "state/video"}
+            {"id": "video", "name": "Video", "path": "state/video"},
+            {"id": "work", "name": "Work", "path": "state/work"}
           ],
           "nested_roots": [
             {"path": "sources/files/2026/11/24/legacy/runbooks/sample-unit", "kind": "unit", "tree_sha256": "fce8a85ced92ca85e21c2c05caed1e071db04e2ad7493a4470b6a397d2b79a01", "files": 14},
@@ -66,29 +64,14 @@ generate:
       }
 steps:
   - id: tree-unchanged
+    click: [80, 680]
     wait: 2
-    region: [0, 125, 280, 400]
+    region: [0, 90, 280, 400]
     text_order: [inbox, knowledge, log, sources, state]
-  - id: areas-domains
-    hover: [159, 110]
-    click: [159, 110]
-    wait: 2
-    region: [0, 130, 280, 600]
-    text_order: [Business, Dev, Finance, Health, HomeLab, Life, Music, SAP, Video, files]
-  - id: all-files
-    hover: [18, 424]
-    click: [18, 424]
-    wait: 1.5
-    region: [0, 130, 280, 600]
-    text_order: [Video, files, inbox, knowledge, log, sources, state]
   - id: domain-folders
-    hover: [18, 200]
-    click: [18, 200]
+    # The disclosure of the state root expands it in place.
+    click: [15, 250]
+    hover: [700, 400]
     wait: 1.5
-    region: [0, 130, 280, 600]
-    text_order: [Business, okilum, sample-app, AGENTS, Finance]
-  - id: open-domain-file
-    hover: [70, 312]
-    click: [70, 312]
-    wait: 2
-    text: Dev agents
+    region: [0, 90, 280, 600]
+    text_order: [state, ai, dev, health, life]

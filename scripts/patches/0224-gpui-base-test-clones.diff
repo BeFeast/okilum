@@ -1,0 +1,170 @@
+diff --git a/crates/base/src/input/base/row_copy_tests.rs b/crates/base/src/input/base/row_copy_tests.rs
+index f8e839ed..d1a8b228 100644
+--- a/crates/base/src/input/base/row_copy_tests.rs
++++ b/crates/base/src/input/base/row_copy_tests.rs
+@@ -194,7 +194,7 @@ fn large2803_row_subranges_keep_bytes_styles_and_geometry(cx: &mut gpui::TestApp
+         (0..6, true),
+     ] {
+         let actual = source_row_text(text, &range, whole);
+-        let original: SharedString = text[range.clone()].to_string().into();
++        let original: SharedString = text[range].to_string().into();
+         assert_eq!(actual, original);
+         visual.update(|window, _| {
+             let runs = [TextRun {
+diff --git a/crates/base/src/resizable/resize_handle.rs b/crates/base/src/resizable/resize_handle.rs
+index 41c84acc..6a509921 100644
+--- a/crates/base/src/resizable/resize_handle.rs
++++ b/crates/base/src/resizable/resize_handle.rs
+@@ -1179,7 +1179,6 @@ mod tests {
+         let show_overlay = Rc::new(Cell::new(false));
+         let (view, cx) = cx.add_window_view({
+             let show_overlay = show_overlay.clone();
+-            let workbench_focus = workbench_focus.clone();
+             let left_panel_focus = left_panel_focus.clone();
+             let right_panel_focus = right_panel_focus.clone();
+             let overlay_focus = overlay_focus.clone();
+diff --git a/crates/base/src/scrollbar.rs b/crates/base/src/scrollbar.rs
+index 670508e0..882143a6 100644
+--- a/crates/base/src/scrollbar.rs
++++ b/crates/base/src/scrollbar.rs
+@@ -3474,7 +3474,6 @@ mod tests {
+         handle.set_offset(point(px(-400.), px(0.)));
+         let thumb = Rc::new(Cell::new(Bounds::default()));
+         let (_, cx) = cx.add_window_view({
+-            let handle = handle.clone();
+             let thumb = thumb.clone();
+             move |_, _| Root { handle, thumb }
+         });
+diff --git a/crates/base/src/text/format/markdown.rs b/crates/base/src/text/format/markdown.rs
+index ade69353..c9fabd99 100644
+--- a/crates/base/src/text/format/markdown.rs
++++ b/crates/base/src/text/format/markdown.rs
+@@ -3085,7 +3085,7 @@ mod tests {
+         let cells: Vec<_> = found[0].children[0]
+             .children
+             .iter()
+-            .map(|cell| cell.children.text().to_string())
++            .map(|cell| cell.children.text())
+             .collect();
+         assert_eq!(cells, ["Echo", "Foxtrot"]);
+         assert!(found[0].headerless, "no <th>, so no header row");
+diff --git a/crates/base/src/text/inline.rs b/crates/base/src/text/inline.rs
+index c5684c77..788adfc0 100644
+--- a/crates/base/src/text/inline.rs
++++ b/crates/base/src/text/inline.rs
+@@ -3275,7 +3275,7 @@ mod row_selection_tests {
+                         let y = origin.y + line_height * (row as f32 + 0.5);
+                         let before = point(origin.x - px(4.), y);
+                         let after = point(origin.x + px(wrap_width + 40.), y);
+-                        let expected = text[range.clone()].trim_end_matches('\n');
++                        let expected = text[range].trim_end_matches('\n');
+                         for (start, end) in [(before, after), (after, before)] {
+                             for selection in [
+                                 project_selection(text, &layout, TextAlign::Left, None, start, end),
+@@ -4928,7 +4928,7 @@ mod font_presentation_regressions {
+         assert_eq!(offset, text.len());
+         let system = system();
+         let actual = system.layout_line(text, px(20.), &runs, None).width;
+-        let mut bold_mono = style.clone();
++        let mut bold_mono = style;
+         bold_mono.font_weight = FontWeight::BOLD;
+         let old = system
+             .layout_line(text, px(20.), &[bold_mono.to_run(text.len())], None)
+@@ -5274,7 +5274,7 @@ mod issue3154_bold_gradient {
+         );
+         assert_eq!(
+             spans,
+-            vec![bold_range.clone()],
++            vec![bold_range],
+             "the Latin bold keeps its gradient"
+         );
+         let painted = gradient_runs(plain.clone(), &spans);
+@@ -5342,7 +5342,7 @@ mod issue3154_bold_gradient {
+
+         // Control: colouring `middle` without the guard splits the heading's
+         // single font run in three and shapes the line again.
+-        let unguarded = shape(&gradient_runs(plain.clone(), &[5..11]));
++        let unguarded = shape(&gradient_runs(plain, &[5..11]));
+         assert!(
+             shaped.load(Ordering::Relaxed) > calls,
+             "the unguarded colour reshapes"
+diff --git a/crates/base/src/text/inline_flow.rs b/crates/base/src/text/inline_flow.rs
+index 1afeeb37..3eec7c4c 100644
+--- a/crates/base/src/text/inline_flow.rs
++++ b/crates/base/src/text/inline_flow.rs
+@@ -4706,7 +4706,7 @@ mod tests {
+         };
+         link.presentation.external = true;
+         let items = vec![InlineFlowItem::Text {
+-            state: state.clone(),
++            state,
+             source_offset: 0,
+             text: "See docs now".into(),
+             links: Arc::from([(4..8, link)]),
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index e5782000..0827e39d 100644
+--- a/crates/base/src/text/node.rs
++++ b/crates/base/src/text/node.rs
+@@ -8756,10 +8756,12 @@ mod tests {
+         let overflowing = table.cached_table_data_with_overflow(true);
+         assert!(!normal.overflows && overflowing.overflows);
+         assert_eq!(overflowing.markdown, normal.markdown);
+-        assert!(Arc::ptr_eq(
+-            &overflowing,
+-            &table.clone().cached_table_data_with_overflow(true)
+-        ));
++        for same in [&table.clone(), &table] {
++            assert!(Arc::ptr_eq(
++                &overflowing,
++                &same.cached_table_data_with_overflow(true)
++            ));
++        }
+     }
+
+     #[test]
+diff --git a/crates/base/src/text/style.rs b/crates/base/src/text/style.rs
+index cc5d604a..18125ff7 100644
+--- a/crates/base/src/text/style.rs
++++ b/crates/base/src/text/style.rs
+@@ -882,7 +882,7 @@ mod tests {
+         assert_eq!(indented.root_list_indent(), rems(0.5));
+         assert!(indented != base);
+         assert_eq!(
+-            base.clone().with_root_list_indent(rems(-1.)).root_list_indent(),
++            base.with_root_list_indent(rems(-1.)).root_list_indent(),
+             rems(0.)
+         );
+     }
+@@ -898,7 +898,7 @@ mod tests {
+         assert_eq!(colored.heading_color(0), None);
+         assert_eq!(colored.heading_color(7), None);
+         assert!(colored != base);
+-        assert!(colored.clone().with_heading_color(None) == base);
++        assert!(colored.with_heading_color(None) == base);
+     }
+
+     #[test]
+diff --git a/crates/base/src/text/text_view.rs b/crates/base/src/text/text_view.rs
+index 4cae580e..75350bd5 100644
+--- a/crates/base/src/text/text_view.rs
++++ b/crates/base/src/text/text_view.rs
+@@ -4155,7 +4155,6 @@ mod tests {
+         let codes = Arc::new(Mutex::new(Vec::new()));
+         let (_, cx) = cx.add_window_view({
+             let links = links.clone();
+-            let codes = codes.clone();
+             move |_, _| SecondaryRoot { links, codes }
+         });
+         cx.run_until_parked();
+diff --git a/crates/base/src/virtual_list.rs b/crates/base/src/virtual_list.rs
+index 6b287cd0..1c910863 100644
+--- a/crates/base/src/virtual_list.rs
++++ b/crates/base/src/virtual_list.rs
+@@ -1006,7 +1006,6 @@ mod tests {
+         scroll_handle.scroll_to_bottom();
+         let (view, cx) = cx.add_window_view({
+             let visible_ranges = visible_ranges.clone();
+-            let scroll_handle = scroll_handle.clone();
+             move |_, _| VirtualListHarness {
+                 axis: Axis::Vertical,
+                 item_sizes: Rc::new(vec![size(px(10.), px(20.)); 20]),

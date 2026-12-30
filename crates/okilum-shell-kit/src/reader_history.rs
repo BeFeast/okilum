@@ -65,7 +65,7 @@ pub fn disable_recording() {
 
 /// Recording is off: `--no-history`, or `OKILUM_NO_HISTORY=1` (#3208). QA
 /// scripts, fixtures and one-off opens leave the recent list as it was.
-fn recording_disabled() -> bool {
+pub fn recording_disabled() -> bool {
     static FROM_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     NO_HISTORY.load(std::sync::atomic::Ordering::Relaxed)
         || *FROM_ENV.get_or_init(|| no_history_from(std::env::var_os("OKILUM_NO_HISTORY")))
@@ -283,6 +283,11 @@ impl ReadingHistory {
         if history.schema != SCHEMA {
             return Err(InvalidHistory.into());
         }
+        let scratch = crate::draft_storage::Storage::new(directory);
+        history
+            .last_documents
+            .retain(|root, _| !scratch.contains(root));
+        history.quick_roots.retain(|root| !scratch.contains(root));
         for (root, document) in &history.last_documents {
             validate_document(root, document).map_err(|_| InvalidHistory)?;
         }
@@ -297,10 +302,14 @@ impl ReadingHistory {
         history
             .last_opened
             .retain(|root, _| history.last_documents.contains_key(root));
-        history.quick_files.retain(|(file, _)| file.is_absolute());
         history
-            .recent_documents
-            .retain(|doc| !doc.path.is_empty() && validate_document(&doc.root, &doc.path).is_ok());
+            .quick_files
+            .retain(|(file, _)| file.is_absolute() && !scratch.contains(file));
+        history.recent_documents.retain(|doc| {
+            !doc.path.is_empty()
+                && validate_document(&doc.root, &doc.path).is_ok()
+                && !scratch.contains(&doc.root.join(&doc.path))
+        });
         history
             .network_roots
             .retain(|root| history.last_documents.contains_key(root));
@@ -343,6 +352,9 @@ impl ReadingHistory {
         single_file: bool,
         opened_at: Option<u64>,
     ) -> Result<()> {
+        if crate::draft_storage::Storage::new(directory).contains(root) {
+            return Ok(());
+        }
         // #3208: a folder nobody chooses as a vault (a test fixture, a temp
         // or app-support folder) keeps its last note but is never listed or
         // reopened at startup from the user's own history.
@@ -590,14 +602,52 @@ impl ReadingHistory {
             .collect())
     }
 
+    /// The user took this folder off the vault list.
+    pub fn is_hidden(directory: &Path, root: &Path) -> bool {
+        matches!(Self::load(directory), Ok(Some(state)) if state.hidden_roots.contains(root))
+    }
+
+    /// The current full vault leads the switcher even before a note records
+    /// it in history. Keep an explicit removal from the list effective.
+    pub(crate) fn switcher_roots(
+        directory: &Path,
+        current: Option<&Path>,
+    ) -> Result<Vec<(PathBuf, bool)>> {
+        let state = Self::load(directory)?;
+        let mut roots = state.as_ref().map_or_else(Vec::new, Self::known_roots);
+        if let Some(current) = current.filter(|root| {
+            !state
+                .as_ref()
+                .is_some_and(|state| state.hidden_roots.contains(*root))
+        }) {
+            roots.retain(|root| root != current);
+            roots.insert(0, current.to_path_buf());
+        }
+        Ok(roots
+            .into_iter()
+            .map(|root| {
+                let network = state
+                    .as_ref()
+                    .is_some_and(|state| state.network_roots.contains(&root));
+                (root, network)
+            })
+            .collect())
+    }
+
+    fn known_roots(&self) -> Vec<PathBuf> {
+        self.listed_roots()
+            .into_iter()
+            .filter(|root| !self.quick_roots.contains(root))
+            .collect()
+    }
+
     pub fn known_vaults(directory: &Path) -> Result<Vec<KnownVault>> {
         let Some(state) = Self::load(directory)? else {
             return Ok(Vec::new());
         };
         Ok(state
-            .listed_roots()
+            .known_roots()
             .into_iter()
-            .filter(|root| !state.quick_roots.contains(root))
             .map(|root| KnownVault {
                 last_opened: state.last_opened.get(&root).copied(),
                 is_default: state.default_root.as_ref() == Some(&root),
@@ -708,13 +758,28 @@ impl ReadingHistory {
             Err(error) if error.is::<InvalidHistory>() => {}
             Err(error) => return Err(error),
         }
-        let _lock = Self::lock(directory, std::iter::once(root))?;
+        // A disk that refuses the lock or the rename leaves the invalid file as
+        // it is; the vault still opens, without its last document (#4232).
+        let unsaved = |error: anyhow::Error| {
+            if crate::storage_failure::report_once(&error) {
+                diagnostic_error!("Invalid reading history stays in place: {error:#}");
+                return Ok((None, None));
+            }
+            Err(error)
+        };
+        let _lock = match Self::lock(directory, std::iter::once(root)) {
+            Ok(lock) => lock,
+            Err(error) => return unsaved(error),
+        };
         match Self::last_document(directory, root) {
             Ok(document) => Ok((document, None)),
             Err(error) if error.is::<InvalidHistory>() => {
                 let name = format!("update-session.invalid-{}.json", uuid::Uuid::new_v4());
-                fs::rename(directory.join(FILE), directory.join(&name))
-                    .context("Cannot set aside invalid reading history")?;
+                if let Err(error) = fs::rename(directory.join(FILE), directory.join(&name))
+                    .context("Cannot set aside invalid reading history")
+                {
+                    return unsaved(error);
+                }
                 // The rename has already preserved the file. A directory-sync
                 // failure must not turn successful recovery into a failed open.
                 #[cfg(unix)]
@@ -739,6 +804,29 @@ impl ReadingHistory {
     }
 }
 
+/// Resolve historical vault roots and canonicalize off the UI thread.
+pub fn resolve_known_vault_roots(
+    mut roots: Vec<PathBuf>,
+    directory: Option<&Path>,
+) -> Vec<PathBuf> {
+    let state_dir = directory
+        .map(Path::to_path_buf)
+        .or_else(|| state_directory().ok());
+    if let Some(directory) = state_dir.as_deref() {
+        if let Ok(history) = ReadingHistory::known_vault_roots(directory) {
+            for root in history {
+                if !roots.contains(&root) {
+                    roots.push(root);
+                }
+            }
+        }
+    }
+    roots
+        .into_iter()
+        .map(|root| root.canonicalize().unwrap_or(root))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -747,6 +835,51 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn stale_draft_entries_cannot_override_history_or_touch_draft_files() {
+        use crate::draft_storage::{ACTIVE, METADATA};
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        let vault = fixture.path().join("orchard");
+        let missing = state.join(ACTIVE).join("missing");
+        let live = state.join(ACTIVE).join("live");
+        fs::create_dir_all(&missing).unwrap();
+        fs::create_dir_all(&live).unwrap();
+        fs::write(missing.join(METADATA), "{}").unwrap();
+        fs::write(missing.join("attachment.txt"), "Keep attachment").unwrap();
+        fs::write(live.join("Untitled.md"), "Keep draft").unwrap();
+        ReadingHistory::record_opened(&state, &vault, "Harvest.md", false, None, false).unwrap();
+        ReadingHistory::record_opened(&state, &missing, "Untitled.md", false, None, false).unwrap();
+        // Last vault in a legacy snapshot, including a default set in error.
+        let mut legacy: ReadingHistory =
+            serde_json::from_slice(&fs::read(state.join(FILE)).unwrap()).unwrap();
+        legacy.default_root = Some(missing.clone());
+        legacy.persist(&state).unwrap();
+        let previous = fs::read(state.join(FILE)).unwrap();
+
+        ReadingHistory::record_document_mode(&state, &live, "Untitled.md", true).unwrap();
+        assert_eq!(
+            ReadingHistory::startup_roots(&state).unwrap(),
+            (Some(vault.clone()), vec![vault.clone()])
+        );
+        assert_eq!(ReadingHistory::default_vault(&state).unwrap(), None);
+        let recent = ReadingHistory::recent_documents(&state).unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].root, vault);
+        assert!(ReadingHistory::quick_files(&state).unwrap().is_empty());
+        assert_eq!(fs::read(state.join(FILE)).unwrap(), previous);
+        assert_eq!(
+            fs::read_to_string(missing.join("attachment.txt")).unwrap(),
+            "Keep attachment"
+        );
+        assert!(missing.join(METADATA).is_file());
+        assert!(!missing.join("Untitled.md").exists());
+        assert_eq!(
+            fs::read_to_string(live.join("Untitled.md")).unwrap(),
+            "Keep draft"
+        );
     }
     #[test]
     fn issue3208_no_history_environment_values() {

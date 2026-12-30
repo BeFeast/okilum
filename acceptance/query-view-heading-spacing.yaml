@@ -1,0 +1,48 @@
+# #4343: the results of a query view keep Compact spacing in every reading density.
+# State: a profile with no saved density (Spacious) and a view note with headings.
+# Action: open it. Visible: the view's rows, and a heading as close to the paragraph
+# above it as in a Compact note.
+vault: crates/okilum-core/tests/fixtures/views
+open: "@views/spacing.md"
+appearance: light
+preferences:
+  note_open_mode: read
+  font_size: 15.5
+  reading_width: 740
+rig:
+  persistent_pointer: true
+region: [300, 95, 770, 640]
+ready_text: Field notebook
+generate:
+  - path: '@views/spacing.md'
+    kind: text
+    text: |
+      ---
+      type: view
+      view: query
+      title: Field notebook
+      ---
+      # Field notebook
+
+      Mooring lamps marked the narrow channel.
+
+      Vessels followed the river inland.
+
+      ## Heading for the eastern shore
+
+      Travelers watched the tide from the bridge.
+
+      ```view
+      from: notes
+      where: area = Health and layer in (state, knowledge)
+      cols: [title]
+      show: table
+      ```
+steps:
+  - id: compact-headings
+    wait_for_text: 60
+    text: [eastern shore, Sleep tracking]
+    layout:
+      - {a: Mooring, b: Vessels}
+      - {a: Vessels, b: Heading, less_than: {a: Mooring, b: Vessels, ratio: 1.20}}
+      - {a: Heading, b: Travelers}

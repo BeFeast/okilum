@@ -1,7 +1,11 @@
 //! Streaming pure-Rust audio playback (MP3/WAV/M4A/FLAC/OGG).
 //! Duration probing and decoding/output live off the UI thread.
 use crate::prelude::*;
-use gpui_component::slider::{Slider, SliderEvent, SliderState};
+use gpui_component::{
+    slider::{Slider, SliderEvent, SliderState},
+    Icon,
+};
+use okilum_shell_kit::lucide;
 use rodio::{Decoder, Sink, Source};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -746,7 +750,8 @@ impl AudioView {
             });
 
         let play_label = if state.playing { "Pause" } else { "Play" };
-        let mute_label = if self.muted { "Unmute" } else { "Mute" };
+        let (mute_label, mute_tooltip, mute_icon) = reader_media::mute_control_meta(self.muted);
+        let speaker = Icon::empty().path(lucide::asset_path(mute_icon));
         v_flex()
             .id("audio-player")
             .track_focus(&self.focus_handle)
@@ -815,7 +820,9 @@ impl AudioView {
                             .child(
                                 Button::new("audio-mute")
                                     .ghost()
-                                    .label(mute_label)
+                                    .icon(speaker)
+                                    .accessibility_label(mute_label)
+                                    .tooltip(mute_tooltip)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.toggle_mute(window, cx);
                                     })),
@@ -846,14 +853,11 @@ impl AudioView {
                             ),
                     ),
             )
-            .when_some(file.waveform.as_ref(), |view, wave| {
-                view.child(
-                    div()
-                        .text_sm()
-                        .text_color(palette.text_muted)
-                        .child(wave.metadata()),
-                )
-            })
+            .child(reader_media::media_facts_row(
+                file.waveform.as_ref().map(|wave| wave.metadata()),
+                false,
+                palette,
+            ))
             .when_some(state.error, |view, error| {
                 view.child(div().text_sm().text_color(cx.theme().danger).child(error))
             })

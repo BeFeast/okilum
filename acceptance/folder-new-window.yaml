@@ -1,0 +1,55 @@
+# #4302: a folder window is the only window and shows a note.
+# Ctrl+Shift+N opens a second window with the same folder and note, and the
+# first one stays. Before the fix nothing happened.
+# Control at the end: with a vault window open too, the vault is opened again.
+appearance: light
+open_state: reference
+state_files:
+  - path: reference/cedar.md
+    text: |
+      # Cedar trail
+
+      Lanterns hang along the cedar path.
+  - path: reference/meadow.md
+    text: |
+      # Meadow gate
+
+      The meadow gate closes at dusk.
+note: |
+  # Harbor vault
+
+  Boats return to the harbor.
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+  vault_open: new
+region: [0, 0, 1366, 768]
+ready_text: meadow
+steps:
+  - id: show-note
+    click_word: meadow
+    click_region: [0, 90, 279, 640]
+    wait: 1
+    region: [280, 90, 1086, 640]
+    text: The meadow gate closes at dusk
+  - id: second-window-shows-the-note
+    mark_window: folder
+    keys: [n]
+    mods: [ctrl, shift]
+    wait: 3
+    region: [683, 0, 683, 768]
+    text: The meadow gate closes at dusk
+  - id: first-window-remains
+    region: [0, 0, 683, 768]
+    text: The meadow gate closes at dusk
+  - id: vault-opens-too
+    open_args: ["--index-dir", "{scratch}/vault-index", "--vault", "{vault}", "--note", "scenario.md"]
+    wait: 6
+    text: Boats return
+  - id: folder-with-a-vault-open-opens-the-vault
+    focus_window: folder
+    keys: [n]
+    mods: [ctrl, shift]
+    wait: 5
+    text_order: [Boats return, Boats return]

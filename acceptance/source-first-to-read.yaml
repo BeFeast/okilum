@@ -1,0 +1,70 @@
+# Source and Reader expose their own representations of the same note.
+# Ctrl+E publishes the text saved by the most recent Source edit.
+appearance: light
+preferences:
+  note_open_mode: edit
+generate:
+  - path: embed-source.md
+    kind: text
+    text: |
+      # Embedded Target
+
+      Embedded sentinel body.
+note: |
+  # Source first opening
+
+  See [[embed-source|Target Alias]] and ==bright highlight== here.
+
+  ## Rendered section
+
+  > [!note] Callout Heading
+  > Callout detail text.
+
+  ![[embed-source]]
+region: [300, 90, 820, 640]
+ready_text: Source first opening
+steps:
+  - id: source-initial
+    text_order:
+      - Source first opening
+      - embed-source
+      - "==bright highlight=="
+      - Rendered section
+      - "[!note] Callout Heading"
+      - Callout detail text
+    text_absent:
+      - Embedded sentinel body
+  - id: caret-at-start
+    keys: [Home]
+    mods: [ctrl]
+  - id: source-edit
+    type: "Saved source sentinel\n\n"
+    text: Saved source sentinel
+  - id: toggle-to-read
+    keys: [e]
+    mods: [ctrl]
+    wait: 1.5
+    text_order:
+      - Saved source sentinel
+      - Source first opening
+      - Target Alias
+      - bright highlight
+      - Rendered section
+      - Callout Heading
+      - Callout detail text
+      - Embedded Target
+      - Embedded sentinel body
+    text_absent:
+      - "[!note]"
+      - "==bright highlight=="
+  - id: toggle-back-to-source
+    keys: [e]
+    mods: [ctrl]
+    wait: 1
+    text_order:
+      - Saved source sentinel
+      - Source first opening
+      - "==bright highlight=="
+      - "[!note] Callout Heading"
+    text_absent:
+      - Embedded sentinel body

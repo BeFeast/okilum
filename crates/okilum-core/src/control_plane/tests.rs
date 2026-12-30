@@ -325,6 +325,7 @@ fn oversized_log_is_a_file_problem_and_other_logs_still_load() {
             path: "state/dev/demo/ops/items/2026-11.jsonl".into(),
             line: None,
             message: "exceeds 8 MiB".into(),
+            item_id: None,
         }]
     );
     assert_eq!(plane.fold.items().count(), 4);
@@ -437,8 +438,8 @@ fn reads_and_orders_a_200_project_rollup_within_the_dashboard_budget() {
         panic!("expected rollup");
     };
     let parsed = start.elapsed();
-    let (rows, quiet) = view::rollup_projects(&rollup);
-    assert_eq!((rows.len(), quiet), (25, 175));
+    let view::RollupRows { active: rows, idle } = view::rollup_projects(&rollup);
+    assert_eq!((rows.len(), idle.len()), (25, 175));
     assert_eq!((rows[0].0, rows[1].0), ("project-008", "project-004"));
     diagnostic_println!(
         "200 projects, {} bytes: read + parse {:?}, read + parse + order {:?}",
@@ -532,4 +533,235 @@ fn overseer_answer_shapes_win_over_the_open_revision() {
     // A known channel serializes back as written.
     let json = serde_json::to_value(&find(&fold, "01M90DWH000000000000000013").item).unwrap();
     assert_eq!(json["answer"]["via"], "overseer-policy");
+}
+
+/// #3582: the overseer's rollup names projects (`Sonereli (Karaoke)` for
+/// `karaoke`) and gives their folder; idle projects are listed by title
+/// instead of collapsing into a count.
+#[test]
+fn grove3582_rollup_keeps_titles_folders_and_idle_projects() {
+    let rollup: Rollup = serde_json::from_value(serde_json::json!({
+        "schema": ROLLUP_SCHEMA, "generated": "2026-12-17T09:48:08Z", "open": 2, "blocking": 1,
+        "projects": {
+            "karaoke": {"open": 1, "blocking": 0, "title": "Sonereli (Karaoke)",
+                        "folder": "state/dev/karaoke", "slug": "karaoke"},
+            "scribe": {"open": 1, "blocking": 1, "title": "Scribe",
+                       "folder": "state/dev/scribe-service", "slug": "scribe-service"},
+            "pomoi": {"open": 0, "blocking": 0, "title": "pomoi", "folder": "state/dev/pomoi"},
+            "apertune": {"open": 0, "blocking": 0, "title": "Apertune"},
+            "untitled": {"open": 0, "blocking": 0, "title": "  "}
+        }
+    }))
+    .unwrap();
+    let karaoke = &rollup.projects["karaoke"];
+    assert_eq!(karaoke.display_title("karaoke"), "Sonereli (Karaoke)");
+    assert_eq!(karaoke.folder.as_deref(), Some("state/dev/karaoke"));
+    assert_eq!(
+        rollup.projects["scribe"].slug.as_deref(),
+        Some("scribe-service")
+    );
+    // A blank title falls back to the key.
+    assert_eq!(
+        rollup.projects["untitled"].display_title("untitled"),
+        "untitled"
+    );
+    let rows = view::rollup_projects(&rollup);
+    let active: Vec<_> = rows.active.iter().map(|(slug, _)| *slug).collect();
+    assert_eq!(active, ["scribe", "karaoke"]);
+    let idle: Vec<_> = rows.idle.iter().map(|(slug, _)| *slug).collect();
+    assert_eq!(idle, ["apertune", "pomoi", "untitled"]);
+}
+
+#[test]
+fn grove3582_dashboard_link_is_recognised() {
+    for link in [
+        "okilum://dashboard",
+        "okilum://dashboard/",
+        "OKILUM://Dashboard?v=1",
+    ] {
+        assert!(view::is_dashboard_link(link), "{link}");
+    }
+    for link in [
+        "okilum://control-plane?v=1&topic=x",
+        "okilum://file/dashboard",
+        "https://dashboard",
+        "dashboard",
+    ] {
+        assert!(!view::is_dashboard_link(link), "{link}");
+    }
+}
+
+/// The five overseer lines of 2026-12 whose options have no `key` (#4146),
+/// with their text replaced: two revisions in the shared `state/ops` folder
+/// (`{label, consequence}`) and three in launchbay's (`{label, recommended}`),
+/// among them the open blocking #107 question.
+const NO_KEY_SHARED: &str =
+    include_str!("../../tests/fixtures/control-plane/malformed-options-shared.jsonl");
+const NO_KEY_OWN: &str =
+    include_str!("../../tests/fixtures/control-plane/malformed-options-own.jsonl");
+const NO_KEY_SHARED_PATH: &str = "state/ops/items/2026-12.jsonl";
+const NO_KEY_OWN_PATH: &str = "state/dev/launchbay/ops/items/2026-12.jsonl";
+const URGENT_107: &str = "01MA90ZG4SW4PWWDPY9AKSKY0K";
+
+fn no_key_fold(extra: &[(&'static str, String)]) -> Fold {
+    let mut inputs: Vec<(&str, &[u8])> = vec![
+        (NO_KEY_SHARED_PATH, NO_KEY_SHARED.as_bytes()),
+        (NO_KEY_OWN_PATH, NO_KEY_OWN.as_bytes()),
+    ];
+    inputs.extend(extra.iter().map(|(path, text)| (*path, text.as_bytes())));
+    fold_logs(inputs)
+}
+
+#[test]
+fn options4146_without_key_are_keyed_by_position_and_the_items_read() {
+    let fold = no_key_fold(&[]);
+    assert!(fold.problems.is_empty(), "{:?}", fold.problems);
+    assert_eq!(fold.items().count(), 3);
+    let urgent = find(&fold, URGENT_107);
+    assert_eq!(
+        (urgent.item.status, urgent.item.blocking),
+        (Status::Open, true)
+    );
+    assert_eq!(urgent.item.options_problem, None);
+    let keys: Vec<_> = urgent
+        .item
+        .options
+        .iter()
+        .map(|option| (option.key.as_str(), option.recommended))
+        .collect();
+    assert_eq!(keys, [("a", true), ("b", false), ("c", false)]);
+    assert_eq!(
+        urgent.item.options[1].label,
+        "Move the publication to tomorrow"
+    );
+    // The last revision still wins: rev 2 of each two-line item.
+    assert_eq!(find(&fold, "01M91MG19A553N4AXK4K28BWD7").item.rev, 2);
+    assert_eq!(
+        find(&fold, "01MA2WRX1EEX175ZZY51S5RX5Q").item.status,
+        Status::Answered
+    );
+    // The derived keys are not written back into the raw line: two equal
+    // keyless revisions still compare equal on a tie.
+    let twice = format!("{NO_KEY_OWN}{NO_KEY_OWN}");
+    let fold = fold_logs([(NO_KEY_OWN_PATH, twice.as_bytes())]);
+    assert!(fold.problems.is_empty(), "{:?}", fold.problems);
+}
+
+#[test]
+fn options4146_that_cannot_be_keyed_leave_the_item_visible_and_read_only() {
+    let line = |options: serde_json::Value| {
+        let mut value: serde_json::Value =
+            serde_json::from_str(NO_KEY_OWN.lines().last().expect("the #107 line")).unwrap();
+        value["options"] = options;
+        value.to_string()
+    };
+    for (options, reason, kept) in [
+        // A position key equal to a written one: which is `b`?
+        (
+            serde_json::json!([{"key": "b", "label": "One"}, {"label": "Two"}]),
+            "options without a key cannot be keyed: key b is used twice",
+            2,
+        ),
+        (
+            serde_json::json!([{"label": "One"}, {"recommended": true}]),
+            "option 2 has no label",
+            0,
+        ),
+        (
+            serde_json::json!(["One", "Two"]),
+            "option 1 is not an object",
+            0,
+        ),
+        (serde_json::json!({"a": "One"}), "options are not a list", 0),
+    ] {
+        let fold = fold_logs([(NO_KEY_OWN_PATH, line(options).as_bytes())]);
+        assert!(fold.problems.is_empty(), "{:?}", fold.problems);
+        let item = find(&fold, URGENT_107);
+        assert_eq!(item.item.options_problem.as_deref(), Some(reason));
+        assert_eq!(item.item.options.len(), kept);
+    }
+    // Written keys are kept as written, whatever they are.
+    let fold = fold_logs([(
+        NO_KEY_OWN_PATH,
+        line(serde_json::json!([{"key": "x", "label": "One"}, {"key": "x", "label": "Two"}]))
+            .as_bytes(),
+    )]);
+    assert_eq!(find(&fold, URGENT_107).item.options_problem, None);
+}
+
+#[test]
+fn problems4146_name_the_item_they_may_hide() {
+    let partial =
+        r#"{"schema":"control-plane-items/v1","id":"01MA90ZG4SW4PWWDPY9AKSKY0K","rev":2,"#;
+    let invalid =
+        r#"{"schema":"control-plane-items/v1","id":"01MA90ZG4SW4PWWDPY9AKSKY0K","rev":2}"#;
+    let other_folder = "state/dev/demo/ops/items/2026-12.jsonl";
+    let fold = no_key_fold(&[
+        (NO_KEY_OWN_PATH, invalid.to_string()),
+        (
+            "state/dev/launchbay/ops/items/2027-01.jsonl",
+            partial.into(),
+        ),
+        (other_folder, "not json".into()),
+    ]);
+    let problems: Vec<_> = fold
+        .problems
+        .iter()
+        .map(|problem| (problem.path.as_str(), problem.item_id.as_deref()))
+        .collect();
+    assert_eq!(
+        problems,
+        [
+            (NO_KEY_OWN_PATH, Some(URGENT_107)),
+            ("state/dev/launchbay/ops/items/2027-01.jsonl", None),
+            (other_folder, None),
+        ]
+    );
+    let urgent = find(&fold, URGENT_107);
+    let shared = find(&fold, "01M91MG19A553N4AXK4K28BWD7");
+    let answered = find(&fold, "01MA2WRX1EEX175ZZY51S5RX5Q");
+    // The named line holds only its own item; the partial line in
+    // launchbay's folder may be any launchbay item; nothing reaches the
+    // shared folder's item.
+    assert_eq!(fold.problems_for(urgent).count(), 2);
+    assert_eq!(fold.problems_for(answered).count(), 1);
+    assert_eq!(fold.problems_for(shared).count(), 0);
+    // An unreadable folder affects the items in it.
+    let folder = Problem {
+        path: "state/ops/items".into(),
+        line: None,
+        message: "Permission denied".into(),
+        item_id: None,
+    };
+    assert!(folder.affects(shared));
+    assert!(!folder.affects(urgent));
+}
+
+/// #4233: an unreadable place where logs live is a failed read, not «no items».
+#[test]
+fn an_unreadable_vault_or_project_folder_is_reported() {
+    let root = tempfile::tempdir().unwrap();
+    let fold = load_fold(&root.path().join("unmounted"));
+    assert!(fold.read_failed(), "{fold:?}");
+    assert_eq!(fold.problems[0].path, ".");
+    // An empty vault is read, and has nothing.
+    let fold = load_fold(root.path());
+    assert!(!fold.has_unread_logs() && !fold.read_failed());
+
+    let vault = Path::new("/vault");
+    for (path, gone, expected) in [
+        ("/vault", true, true),
+        ("/vault/state", false, true),
+        ("/vault/state/dev/demo", false, true),
+        ("/vault/state/dev/demo/ops", false, true),
+        ("/vault/state/dev/demo", true, false),
+        ("/vault/state/dev/demo/assets", false, false),
+        ("/vault/private", false, false),
+    ] {
+        assert_eq!(
+            leads_to_logs(vault, Path::new(path), gone),
+            expected,
+            "{path}"
+        );
+    }
 }

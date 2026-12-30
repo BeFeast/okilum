@@ -206,6 +206,17 @@ static void FinishComparison(void) {
 @interface TestUpdaterDelegate : TSUpdaterDelegate
 @end
 @implementation TestUpdaterDelegate
+- (BOOL)updater:(SPUUpdater *)updater shouldProceedWithUpdate:(SUAppcastItem *)item
+    updateCheck:(SPUUpdateCheck)check error:(NSError * __autoreleasing *)error {
+    NSError *refusal = nil;
+    // Negative controls compile this host against a bridge without the method.
+    BOOL proceed = ![TSUpdaterDelegate instancesRespondToSelector:_cmd]
+        || [super updater:updater shouldProceedWithUpdate:item updateCheck:check error:&refusal];
+    Trace([NSString stringWithFormat:@"proceed %@ %@ error=%@/%ld", item.versionString, proceed ? @"YES" : @"NO",
+           refusal.domain ?: @"none", (long)refusal.code]);
+    if (error) *error = refusal;
+    return proceed;
+}
 - (void)updater:(SPUUpdater *)updater didFindValidUpdate:(SUAppcastItem *)item {
     if (RotatesGroup()) {
         NSNumber *group = SnapshotNumber(GroupSnapshot(updater, @"source", @"admission"));
@@ -281,7 +292,9 @@ static void FinishComparison(void) {
     if (TSCompare) dispatch_async(dispatch_get_main_queue(), ^{ FinishComparison(); });
 }
 @end
+static void RestartAfterWarmRun(void);
 @interface TestDriver : TSUserDriver
+@property(nonatomic) BOOL ordinaryQuitRequested;
 @end
 @implementation TestDriver
 - (void)showUpdaterError:(NSError *)error acknowledgement:(void (^)(void))acknowledgement {
@@ -340,8 +353,8 @@ static void FinishComparison(void) {
 - (void)showReadyToInstallAndRelaunch:(void (^)(SPUUserUpdateChoice))reply {
     Trace([@"prepared " stringByAppendingString:self.item.versionString]);
     if ([self.item.versionString isEqualToString:@"2"]) {
-        // Publish only AFTER the real N download/extraction. The unchanged-feed
-        // control copies the same feed; all scenarios use this exact hook.
+        // Publish only after the real N download/extraction. The unchanged-feed
+        // controls copy the same feed, including the armed Cancel and Restart.
         NSString *pending = [NSBundle.mainBundle objectForInfoDictionaryKey:@"TSPendingFeed"];
         NSData *data = [NSData dataWithContentsOfFile:pending];
         NSString *feed = [NSBundle.mainBundle objectForInfoDictionaryKey:@"TSFeedPath"];
@@ -399,6 +412,10 @@ static void FinishComparison(void) {
         okilum_updater_restart(); // repeated click must report why it is waiting
         return;
     }
+    if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSWaitForWarmRun"] boolValue]) {
+        RestartAfterWarmRun();
+        return;
+    }
     if ([NSBundle.mainBundle objectForInfoDictionaryKey:@"TSMode"]) {
         Trace(@"mode ready awaiting explicit restart");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
@@ -408,14 +425,40 @@ static void FinishComparison(void) {
         });
         return;
     }
+    if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSCancel"] isEqualToString:@"armed"]) {
+        reply(SPUUserUpdateChoiceDismiss);
+        if (!okilum_updater_can_cancel()) exit(82);
+        Trace(@"cancel while armed clicked");
+        okilum_updater_cancel();
+        return;
+    }
     if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSCancel"] isEqualToString:@"ready"]) {
         okilum_updater_cancel();
         return;
     }
+    if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSArmedBackgroundNewest"] boolValue]
+        && [self.item.versionString isEqualToString:@"2"]) {
+        reply(SPUUserUpdateChoiceDismiss);
+        Trace(@"armed background recheck started");
+        if (!okilum_updater_check(true, false)) exit(80);
+        return;
+    }
+    if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSRestartArmed"] boolValue]) {
+        if ([self.item.versionString isEqualToString:@"2"]) {
+            reply(SPUUserUpdateChoiceDismiss);
+            Trace(@"restart while armed clicked");
+            if (!okilum_updater_restart()) exit(81);
+        }
+        return;
+    }
     if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSQuit"] boolValue]) {
-        Trace(@"ordinary quit requested");
-        [NSApp terminate:nil];
-        Trace(@"ordinary quit returned to main queue");
+        reply(SPUUserUpdateChoiceDismiss);
+        if (!self.ordinaryQuitRequested) {
+            self.ordinaryQuitRequested = YES;
+            Trace(@"ordinary quit requested");
+            [NSApp terminate:nil];
+            Trace(@"ordinary quit returned to main queue");
+        }
         return;
     }
     reply(SPUUserUpdateChoiceInstall); // automated click on Restart
@@ -437,6 +480,9 @@ static void FinishComparison(void) {
         if ([mode isEqualToString:@"delay"]) {
             Trace(@"original delegate delayed first termination");
             NSTimer *decision = [NSTimer timerWithTimeInterval:0.2 repeats:NO block:^(NSTimer *timer) {
+#ifdef TS_HAS_TERMINATING_FOR_UPDATE
+                if (!okilum_updater_terminating()) exit(81);
+#endif
                 Trace(@"original delegate resolved delayed termination NO");
                 TSFirstTerminationResolved = YES;
                 [sender replyToApplicationShouldTerminate:NO];
@@ -458,7 +504,36 @@ static void FinishComparison(void) {
     return NSTerminateNow;
 }
 @end
-int main(void) {
+// The run before install (#3797): Okilum's `--build-info` prints and exits.
+// One line per run, with what the child could see of the parent's profile.
+static int RunBeforeInstall(void) {
+    NSDictionary *environment = NSProcessInfo.processInfo.environment;
+    NSString *state = environment[@"OKILUM_STATE_DIR"];
+    NSString *line = [NSString stringWithFormat:@"%@ inherited=%d state=%@\n",
+        [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"],
+        environment[@"OKILUM_FIXTURE_PARENT"] != nil, state];
+    FILE *file = fopen([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSWarmRun"] fileSystemRepresentation], "a");
+    if (!file) return 91;
+    fputs(line.UTF8String, file);
+    return fclose(file) == 0 ? 0 : 91;
+}
+// Like a person who restarts a while after Ready: wait for the run, then click.
+static void RestartAfterWarmRun(void) {
+    NSString *path = [NSBundle.mainBundle objectForInfoDictionaryKey:@"TSWarmRun"];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:20];
+    [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *timer) {
+        BOOL ran = [NSFileManager.defaultManager fileExistsAtPath:path];
+        if (!ran && deadline.timeIntervalSinceNow > 0) return;
+        [timer invalidate];
+        Trace(ran ? @"update ran before restart" : @"update did not run before restart");
+        if (!ran) exit(92);
+        if (!okilum_updater_restart()) exit(72);
+    }];
+}
+int main(int argc, const char *argv[]) {
+    if (argc == 2 && strcmp(argv[1], "--build-info") == 0) {
+        @autoreleasepool { return RunBeforeInstall(); }
+    }
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
@@ -469,6 +544,9 @@ int main(void) {
         }
         NSString *version = [bundle objectForInfoDictionaryKey:@"CFBundleVersion"];
         if (![version isEqualToString:@"1"]) {
+#ifdef TS_HAS_SWEEP_WARM_RUNS
+            TSSweepWarmRuns();
+#endif
             Trace([@"relaunched " stringByAppendingString:version]);
             NSString *receipt = [bundle objectForInfoDictionaryKey:@"TSReceipt"];
             [version writeToFile:receipt atomically:YES encoding:NSUTF8StringEncoding error:NULL];

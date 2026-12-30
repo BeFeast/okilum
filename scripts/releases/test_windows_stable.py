@@ -104,7 +104,7 @@ class ExactWindowsTests(unittest.TestCase):
 
     def test_workflow_routes_build_source_without_legacy_mac_lookup(self):
         text = (Path(__file__).resolve().parents[2] / '.forgejo/workflows/releases.yml').read_text()
-        script = '\n'.join(line[10:] for line in text.split('        run: |\n', 1)[1].split('      - name:', 1)[0].splitlines())
+        script = '\n'.join(line[10:] for line in text.split('- name: Publish selected release', 1)[1].split('        run: |\n', 1)[1].split('      - name:', 1)[0].splitlines())
         with tempfile.TemporaryDirectory() as directory:
             stub = Path(directory) / 'python'; stub.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n'); stub.chmod(0o755)
             env = {**os.environ, 'PATH': directory + os.pathsep + os.environ['PATH'],

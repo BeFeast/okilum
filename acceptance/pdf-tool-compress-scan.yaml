@@ -1,0 +1,50 @@
+app: okilum-pdf
+rig:
+  persistent_pointer: true
+open: [Scan.pdf, Plain.pdf]
+generate:
+  - {path: Scan.pdf, kind: pdf, variant: scan}
+  - {path: Plain.pdf, kind: pdf, variant: plain-two-pages}
+snapshot_vault_files: [Scan.pdf, Plain.pdf]
+region: [0, 0, 240, 140]
+ready_text: Scan.pdf
+steps:
+  - id: render-fixture
+    region: [250, 50, 770, 710]
+    text: Okilum sample page 1
+    wait_for_text: 45
+  - id: choose-compress-tool
+    click_word: Compress
+    click_region: [1026, 44, 340, 42]
+    region: [1026, 44, 340, 430]
+    text: Compress scan (lossy)
+  - id: choose-compress-scan-tool
+    click_word: scan
+    click_region: [1026, 330, 340, 60]
+    region: [1046, 230, 300, 72]
+    text: image quality is reduced
+  - id: compress-scan
+    click_word: Scan
+    click_region: [1026, 370, 340, 80]
+    region: [1026, 44, 340, 660]
+    text: Compressed copy saved
+    vault_files:
+      'Scan (compressed).pdf': 1
+    vault_file_bytes:
+      Scan.pdf: Scan.pdf
+    vault_file_smaller_than:
+      'Scan (compressed).pdf': Scan.pdf
+  - id: select-plain-pdf
+    click_word: Plain.pdf
+    click_region: [0, 44, 240, 210]
+    region: [1026, 44, 340, 520]
+    text: Plain (compressed).pdf
+  - id: compress-plain-no-savings
+    click_word: Scan
+    click_region: [1026, 370, 340, 80]
+    region: [1026, 44, 340, 660]
+    text: No savings
+    vault_files:
+      'Plain (compressed)*.pdf': 0
+    vault_file_bytes:
+      Plain.pdf: Plain.pdf

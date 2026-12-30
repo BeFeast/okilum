@@ -15,6 +15,7 @@ const AS_OF: &str = "2026-11-24T01:30:00+02:00";
 fn command(vault: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_okilum-cored"));
     command
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .env("OKILUM_VAULT", vault)
         .env_remove("OKILUM_INDEX_DIR");
     command
@@ -191,10 +192,12 @@ fn view_cli_and_mcp_leave_the_fixture_vault_unchanged() {
 
 #[test]
 fn domain_instance_renders_a_gardener_snapshot_with_the_same_sections_as_the_template() {
-    let vault = Path::new(FIXTURES).join("views/@Schema/domain-template-vault");
+    let relative_vault =
+        Path::new("../okilum-core/tests/fixtures/views/@Schema/domain-template-vault");
+    let vault = Path::new(env!("CARGO_MANIFEST_DIR")).join(relative_vault);
     let before = tree_hash(&vault);
     let render = |args: &[&str]| {
-        let output = cli(&vault, args);
+        let output = cli(relative_vault, args);
         assert!(output.status.success(), "{output:?}");
         serde_json::from_slice::<Value>(&output.stdout).unwrap()
     };

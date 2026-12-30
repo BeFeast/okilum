@@ -11,10 +11,13 @@ these paths; deterministic unit tests emulate colliding metadata on every host.
 
 `SourceRevision::read` includes a SHA-256 fingerprint on ZFS, network, FUSE,
 overlay and unknown filesystems, and whenever ctime is less than two seconds old
-(or in the future). Only Linux ext4, XFS, Btrfs and tmpfs can use old native
-revisions without reading content. A new local write advances ctime into the
-verification window even when its timestamp is rounded. Other platforms verify
-content conservatively. Filesystem-probe failures also require verification.
+(or in the future). Only Linux ext4, XFS, Btrfs and tmpfs, and a local
+(`MNT_LOCAL`) APFS volume on macOS, can use old native revisions without reading
+content. A new local write advances ctime into the verification window even when
+its timestamp is rounded. Other platforms and macOS volumes (HFS+, ExFAT, SMB,
+NFS, macFUSE) verify content conservatively. Filesystem-probe failures also
+require verification. Before #3761 every macOS warm start fingerprinted the whole
+vault: 8,362 notes and 132 MB in 4.4 s of "Checking notes" on an M4.
 This does not infer granularity from the presence of fractional timestamp digits.
 
 Fingerprinting uses a 64 KiB buffer, reads at most the observed size plus one
@@ -60,6 +63,21 @@ Link preview `files_read` also counts decoded sources, not fingerprint IO.
 Filesystem reads still observe the OS client's view. This does not bypass NFS/SMB
 server/client caching, and an unavailable watcher cannot announce a remote write;
 reconciliation verifies the content available when it runs.
+
+## Search generation retention
+
+Retention compares the persisted search hints (`reader-startup.json`, the source
+bank, `reader-delta.json`) before and after its unlocked scan. Okilum replaces
+these files only atomically. JSON hints keep their generation name within their
+first or last 64 KiB; a binary source bank keeps it in its JSON header, which can
+extend past the first 64 KiB. Their identity (`CacheFileRevision`) is native
+metadata plus SHA-256 of the size, both 64 KiB ends and, for a source bank, the
+complete header, never the source payload. One handle, opened without following
+symlinks or blocking on a FIFO and required to be a regular file, supplies both
+the ends and the header, so they come from one file instance. A checkpoint is
+always inside the two-second window, so before #3761 every save hashed a 145 MB
+source bank two or three times (0.85–3.4 s on the M4). A changed generation always changes the
+identity, even when native metadata and the header CRC32 collide.
 
 ## Save and conflict safety
 

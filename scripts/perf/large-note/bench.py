@@ -6,7 +6,7 @@
 
 Writes the stress vault of fixture.py (10,000 lines, 2,000 headings, 500 links,
 four 250-row tables, 200 image references), opens Large.md in a release Reader
-with the opt-in probe (OKILUM_READER_PERF_PROBE, src/reader_perf_probe.rs) and
+with the opt-in probe (OKILUM_READER_PERF_PROBE, okilum-shell-kit/src/reader_perf_probe.rs) and
 checks the median of --runs against BUDGETS. Each run has its own HOME, state,
 index and vault copy; no user state is read or written. Without a DISPLAY it
 starts Xvfb.

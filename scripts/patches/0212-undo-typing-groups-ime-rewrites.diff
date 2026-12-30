@@ -1,0 +1,16 @@
+diff --git a/crates/base/src/input/base/undo_manager.rs b/crates/base/src/input/base/undo_manager.rs
+index 93c64604..5db545b5 100644
+--- a/crates/base/src/input/base/undo_manager.rs
++++ b/crates/base/src/input/base/undo_manager.rs
+@@ -472,7 +472,10 @@ fn is_adjacent(intent: EditIntent, previous: &Change, current: &Change) -> bool
+     }
+     match intent {
+         EditIntent::Typing => {
+-            current.old_range.is_empty()
++            // Typing after a replaced selection continues its group, and an
++            // IME rewrite of the character just typed (macOS Korean) joins
++            // it: one of the two changes is a plain insertion.
++            (previous.old_range.is_empty() || current.old_range.is_empty())
+                 && !previous.new_text.contains(['\n', '\r'])
+                 && !current.new_text.contains(['\n', '\r'])
+                 && previous.new_range.start <= current.old_range.start

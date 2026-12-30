@@ -1,5 +1,6 @@
 //! Read-only view commands shared by the CLI and MCP.
 
+use crate::program::{print, Usage};
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use okilum_core::{
@@ -19,11 +20,13 @@ use std::{
     sync::Arc,
 };
 
-pub const USAGE: &str = "okilum-cored view <file> [--arg KEY=VALUE]... [--as-of RFC3339] [--format json|md] [--all-fields]
+const USAGE: Usage = Usage::new(
+    "okilum-cored view <file> [--arg KEY=VALUE]... [--as-of RFC3339] [--format json|md] [--all-fields]
 okilum-cored view --validate <file|dir> [--coverage]
 
 Both forms accept --vault <PATH> or use OKILUM_VAULT. View paths are vault-relative.
-";
+",
+);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -87,7 +90,7 @@ struct Publication {
 
 impl Publication {
     fn open(root: &Path, schema: Arc<FieldSchema>) -> Result<Self> {
-        let (vault, sources) = Vault::scan_snapshot_with(root, &mut |_, _| Ok(()))?;
+        let (vault, sources) = Vault::scan_snapshot_read_only_with(root, &mut |_, _| Ok(()))?;
         let projection = Projection::build(
             schema,
             sources.iter().map(|(path, bytes)| Source {
@@ -142,6 +145,29 @@ pub fn run(root: &Path, request: RunRequest) -> Result<Result<ViewResult, Vec<Fi
 }
 
 fn open_root(root: &Path) -> Result<RootedSource> {
+    #[cfg(windows)]
+    let absolute;
+    #[cfg(windows)]
+    let root = {
+        use std::path::Prefix;
+
+        let normalize = match root.components().next() {
+            Some(Component::Prefix(prefix)) => {
+                matches!(prefix.kind(), Prefix::Disk(_)) && root.is_absolute()
+            }
+            Some(Component::Normal(_) | Component::CurDir | Component::ParentDir) => true,
+            _ => false,
+        };
+        if normalize {
+            // Resolve ordinary DOS paths lexically. Canonicalizing here would
+            // follow reparse points before RootedSource can check the ancestry.
+            absolute = std::path::absolute(root)
+                .with_context(|| format!("cannot resolve vault path '{}'", root.display()))?;
+            absolute.as_path()
+        } else {
+            root
+        }
+    };
     RootedSource::new(root)
         .map_err(|error| anyhow::anyhow!("cannot open vault '{}': {error:?}", root.display()))
 }
@@ -234,7 +260,7 @@ fn value<'a>(args: &mut impl Iterator<Item = &'a String>, flag: &str) -> Result<
         .with_context(|| format!("missing value for {flag}"))
 }
 
-fn cli(args: &[String]) -> Result<u8> {
+fn cli(args: &[String]) -> Result<i32> {
     let mut root = std::env::var_os("OKILUM_VAULT").map(PathBuf::from);
     let mut options = RunRequest {
         path: String::new(),
@@ -249,7 +275,7 @@ fn cli(args: &[String]) -> Result<u8> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => {
-                io::stdout().write_all(USAGE.as_bytes())?;
+                print(USAGE)?;
                 return Ok(0);
             }
             "--vault" => root = Some(value(&mut args, arg)?.into()),
@@ -278,7 +304,6 @@ fn cli(args: &[String]) -> Result<u8> {
     }
     let root = root.context("--vault is required (or set OKILUM_VAULT)")?;
     ensure!(!options.path.is_empty(), "a view path is required");
-    let mut stdout = io::stdout().lock();
     if validate_only {
         ensure!(
             options.args.is_empty()
@@ -288,8 +313,9 @@ fn cli(args: &[String]) -> Result<u8> {
             "run options cannot be used with --validate"
         );
         let validation = validate(&root, &options.path, coverage)?;
-        writeln!(stdout, "{}", serde_json::to_string_pretty(&validation)?)?;
-        return Ok(u8::from(!validation.valid));
+        let report = serde_json::to_string_pretty(&validation)?;
+        print(format_args!("{report}\n"))?;
+        return Ok(i32::from(!validation.valid));
     }
     ensure!(!coverage, "--coverage requires --validate");
     match run(&root, options)? {
@@ -302,18 +328,18 @@ fn cli(args: &[String]) -> Result<u8> {
                 Format::Json => view::render_json(&result)?,
                 Format::Markdown => view::render_markdown(&result),
             };
-            stdout.write_all(rendered.as_bytes())?;
+            print(rendered)?;
             let errors = result.findings.iter().any(Finding::is_error)
                 || result
                     .sections
                     .iter()
                     .any(|section| section.status == Status::Error);
-            Ok(u8::from(errors))
+            Ok(i32::from(errors))
         }
     }
 }
 
-pub fn run_cli(args: &[String]) -> u8 {
+pub fn run_cli(args: &[String]) -> i32 {
     match cli(args) {
         Ok(code) => code,
         Err(error) => {

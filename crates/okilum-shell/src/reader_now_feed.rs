@@ -2,12 +2,12 @@
 //! Snapshot reads run on the background executor. Render only draws the
 //! accepted [`okilum_core::now_feed::NowFeed`].
 mod actions;
+mod frame_probe;
 mod navigation;
 use super::*;
+use gpui_component::WindowExt as _;
 use navigation::{Entry, Key, Navigation, RowId};
-use okilum_core::now_feed::{
-    self, FeedOpen, LoadOutcome, PresentedGroup, PresentedItem, PresentedRow,
-};
+use okilum_core::now_feed::{self, FeedOpen, LoadOutcome, PresentedItem};
 use okilum_shell_kit::{now_feed_widgets as widgets, now_ideas as ideas};
 use std::collections::BTreeMap;
 
@@ -23,6 +23,8 @@ pub(super) struct Cache {
     role_names: BTreeMap<String, String>,
     freshness: Option<now_feed::SnapshotFreshness>,
     freshness_timer: Option<gpui::Task<()>>,
+    /// The vault whose first painted feed `frame_probe` already stamped.
+    frame_traced: Option<PathBuf>,
     warnings_open: bool,
     targets: okilum_core::now_actions::Targets,
     actions: actions::Actions,
@@ -174,11 +176,14 @@ impl Reader {
         self.start_now_feed(true, cx);
     }
 
-    fn showing_now_feed(&self) -> bool {
+    pub(super) fn showing_now_feed(&self) -> bool {
         !self.single_file
             && !self.vault_root.as_os_str().is_empty()
-            && self.sidebar.now_enabled()
-            && self.sidebar.left_mode == reader_sidebar::LeftMode::Now
+            && self.ui_state.now_page
+            && self.ui_state.dashboard_restore_pending.is_none()
+            && self.ui_state.workspace.is_none()
+            && self.project_navigation.active.is_none()
+            && self.project_navigation.section == reader_project_navigation::Section::Reader
     }
 
     fn ensure_now_feed_freshness_timer(&mut self, cx: &mut Context<Self>) {
@@ -323,6 +328,7 @@ impl Reader {
             navigation::entries(&presented.groups, &self.sidebar)
         };
         let toolbar = self.now_toolbar(format!("Feed · snapshot {stamp}"), true, cx);
+        self.trace_first_now_feed_frame(entries.len(), window, cx);
         self.now_feed.navigation.reconcile(
             entries
                 .iter()
@@ -358,10 +364,23 @@ impl Reader {
         }
 
         v_flex()
-            .id("now-sidebar")
-            .debug_selector(|| "now-feed".into())
+            .id("now-feed-pane")
+            .debug_selector(|| "now-feed-pane".into())
             .key_context("NowFeed")
             .track_focus(&self.now_feed_focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if !this.now_feed_focus.is_focused(window)
+                    || window.has_active_dialog(cx)
+                    || window.has_active_sheet(cx)
+                {
+                    return;
+                }
+                let now = cx.background_executor().now();
+                if this.now_feed.navigation.jump_to_key(&event.keystroke, now) {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .on_action(
                 cx.listener(|this, _: &FeedUp, window, cx| this.feed_key(Key::Up, window, cx)),
             )
@@ -388,7 +407,7 @@ impl Reader {
             .text_size(px(brand::READER_CHROME_FONT_SIZE))
             .child(toolbar)
             .child(body)
-            .child(self.now_tree_footer("Tree", cx))
+            .child(self.now_tree_footer(reader_sidebar::LeftMode::Tree.label(), cx))
             .into_any_element()
     }
 
@@ -408,49 +427,16 @@ impl Reader {
         banner: &now_feed::T3Banner,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let tokens = brand::palette(cx);
-        let open = self.now_feed.warnings_open;
-        v_flex()
-            .id("now-feed-warnings")
-            .debug_selector(|| "now-feed-warnings".into())
-            .w_full()
-            .min_w_0()
-            .child(
-                Button::new("now-feed-warnings-toggle")
-                    .ghost()
-                    .xsmall()
-                    .w_full()
-                    .text_color(tokens.warning)
-                    .accessibility_label(banner.summary.clone())
-                    .toggled(open)
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_1()
-                            .child(
-                                Icon::new(if open {
-                                    IconName::ChevronDown
-                                } else {
-                                    IconName::ChevronRight
-                                })
-                                .xsmall(),
-                            )
-                            .child(banner.summary.clone()),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.now_feed.warnings_open = !this.now_feed.warnings_open;
-                        cx.notify();
-                    })),
-            )
-            .when(open, |panel| {
-                panel.child(div().px_3().pb_1().min_w_0().text_size(px(11.)).child(
-                    gpui_base::SelectableText::new(
-                        "now-feed-warning-details",
-                        banner.tooltip.clone(),
-                    ),
-                ))
-            })
-            .into_any_element()
+        widgets::snapshot_warnings(
+            banner.summary.clone(),
+            banner.tooltip.clone(),
+            self.now_feed.warnings_open,
+            cx.listener(|this, _, _, cx| {
+                this.now_feed.warnings_open = !this.now_feed.warnings_open;
+                cx.notify();
+            }),
+            cx,
+        )
     }
 
     fn feed_empty_state(
@@ -459,26 +445,7 @@ impl Reader {
         stamp: &str,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let tokens = brand::palette(cx);
-        v_flex()
-            .id("now-feed-empty")
-            .debug_selector(|| "now-feed-empty".into())
-            .w_full()
-            .min_w_0()
-            .px_3()
-            .pt_6()
-            .pb_3()
-            .items_center()
-            .gap_1()
-            .child(div().text_center().child(message))
-            .child(
-                div()
-                    .text_center()
-                    .text_size(px(10.))
-                    .text_color(tokens.text_muted)
-                    .child(format!("Snapshot {stamp}")),
-            )
-            .into_any_element()
+        widgets::empty_state(message, stamp, cx)
     }
 
     fn render_feed_entry(
@@ -621,6 +588,16 @@ impl Reader {
                 this.activate_feed_item(&open, window, cx);
             }),
             cx,
+            |row| match &item.open {
+                FeedOpen::Note(path) => reader_recent::list_hover(
+                    row,
+                    &self.vault_root,
+                    self.list_preview_entry(path, self.note_label(path)),
+                )
+                .segment(child_index)
+                .into_any_element(),
+                FeedOpen::Live(_) => row.into_any_element(),
+            },
         )
     }
 

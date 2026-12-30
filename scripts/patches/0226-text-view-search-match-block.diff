@@ -1,0 +1,35 @@
+diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
+index 5605f618..8f552f00 100644
+--- a/crates/base/src/text/state.rs
++++ b/crates/base/src/text/state.rs
+@@ -432,6 +432,13 @@ impl TextViewState {
+         (self.search_current, self.search_matches.len())
+     }
+ 
++    /// The top-level block of the current match: the list item that a reveal
++    /// scrolls to. `None` when nothing matches.
++    pub fn search_match_block(&self) -> Option<usize> {
++        let hit = self.search_matches.get(self.search_current)?;
++        Some(hit.block)
++    }
++
+     /// Cycle through retained matches and reveal the containing rendered block.
+     pub fn step_search_match(&mut self, delta: isize, cx: &mut Context<Self>) {
+         if self.search_matches.is_empty() {
+@@ -3057,6 +3064,7 @@ mod tests {
+             assert_eq!(state.search_status(), (0, 6));
+             state.set_search_query("missing", cx);
+             assert_eq!(state.search_status(), (0, 0));
++            assert_eq!(state.search_match_block(), None);
+             state.set_search_query("", cx);
+             assert_eq!(state.search_status(), (0, 0));
+             assert_eq!(state.selected_text(), source);
+@@ -3092,7 +3100,7 @@ mod tests {
+         cx.run_until_parked();
+         state.update(cx, |state, cx| {
+             assert_eq!(state.search_status(), (0, 1));
+-            assert_eq!(state.search_matches[0].block, 600);
++            assert_eq!(state.search_match_block(), Some(600));
+             assert!(state.search_reveal_pending);
+             // Fresh virtualized blocks have no measured heights. A reveal
+             // must still retain the target block as its layout anchor.

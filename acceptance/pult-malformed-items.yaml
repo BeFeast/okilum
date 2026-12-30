@@ -1,0 +1,51 @@
+# #4146 / #4147 (from the #3582 check, 21.12): on the Grove Пульт
+# - the overseer's open blocking question whose options have no `key`
+#   (launchbay #107 shape) is in «Нужно от меня», not dropped as a bad line;
+# - an unreadable line next to it is named in a visible line, and hides
+#   nothing else;
+# - «Сделано сегодня» lists today's outcomes written `resolved`, and a
+#   question closed `resolved` without an answer is listed with a marker.
+# Texts are synthetic; the line shapes are the overseer's. Ages are relative.
+note: '# Workspace entry'
+open: null
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+ready_text: Juniper
+rig:
+  persistent_pointer: true
+region: [0, 38, 1366, 730]
+generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"name":"Grove Desk","start":{"dashboard":true}}'
+  - {path: '@Index.md', kind: text, text: "# Workspace\n\nMaintain the shared archive."}
+  - {path: state/dev/launchbay/@index.md, kind: text, text: "# Launchbay\n\nShip the clips."}
+  - {path: state/dev/ok-player/@index.md, kind: text, text: "# OK Player\n\nPlay the music."}
+  - path: state/dev/launchbay/ops/items/2026-12.jsonl
+    kind: text
+    text: |
+      {"schema": "control-plane-items/v1", "id": "01MA90ZG4SW4PWWDPY9AKSKY0K", "rev": 1, "at": "{now-2h}", "project": "launchbay", "topic": {"id": "launchbay/t-launchbay-manager", "title": "launchbay manager"}, "kind": "question", "status": "open", "blocking": true, "title": "Lighthouse clip: publish on a new date?", "body_md": "The scheduled publication did not run.", "options": [{"label": "Publish today (Recommended)", "recommended": true}, {"label": "Move to tomorrow", "recommended": false}, {"label": "Cancel", "recommended": false}], "links": [], "dedupe_key": "launchbay/lighthouse-reschedule", "supersedes": null, "source": {"env": "local", "thread_id": "t-launchbay", "run_id": null, "item_id": null}, "reply": {"kind": "t3_thread", "env": "local", "thread_id": "t-launchbay"}, "oleg_action": true}
+      {"schema": "control-plane-items/v1", "id": "01MA90ZG4SW4PWWDPY9AKSKY0
+  - path: state/dev/ok-player/ops/items/2026-12.jsonl
+    kind: text
+    text: |
+      {"schema": "control-plane-items/v1", "id": "01MAC0ZQTCHMXXC3WNEVJWZ4M1", "rev": 1, "at": "{now-3m}", "project": "ok-player", "topic": {"id": "ok-player/t-release", "title": "Release Saffron"}, "kind": "result", "status": "resolved", "blocking": false, "title": "Saffron build installed and checked", "reply": {"kind": "none"}}
+      {"schema": "control-plane-items/v1", "id": "01MAC0ZQTCHMXXC3WNEVJWZ4M2", "rev": 1, "at": "{now-2m}", "project": "ok-player", "topic": {"id": "ok-player/t-docs", "title": "Docs Juniper"}, "kind": "result", "status": "open", "blocking": false, "title": "Juniper notes published", "reply": {"kind": "none"}}
+      {"schema": "control-plane-items/v1", "id": "01MAC0ZQTCHMXXC3WNEVJWZ4M3", "rev": 1, "at": "{now-1m}", "project": "ok-player", "topic": {"id": "ok-player/t-signing", "title": "Signing Marigold"}, "kind": "question", "status": "resolved", "blocking": false, "title": "Marigold signing decision needed", "reply": {"kind": "t3_thread", "env": "local", "thread_id": "t-ok-player"}}
+t3_projects:
+  projects:
+    - {id: grove, title: Grove Desk, workspaceRoot: '{vault}'}
+steps:
+  # The urgent keyless question is on the first screen, and the unreadable
+  # second line is named by its file (Cyrillic OCRs as Latin look-alikes, so
+  # the path is the stable word).
+  - id: urgent-question
+    restart: session
+    text: [Lighthouse, launchbay/ops/items]
+  # «Сделано сегодня»: the resolved outcome and the open one, and the question
+  # closed without an answer (marked «без ответа»).
+  - id: done-today
+    text: [Saffron, Juniper, Marigold]

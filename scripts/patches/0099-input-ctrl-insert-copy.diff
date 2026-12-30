@@ -1,7 +1,9 @@
 diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
+index c3093fef..9b23d3c1 100644
 --- a/crates/base/src/input/base/state.rs
 +++ b/crates/base/src/input/base/state.rs
-@@ -279,5 +279,7 @@
+@@ -305,6 +305,8 @@ pub(crate) fn init(cx: &mut App) {
+         KeyBinding::new("cmd-c", Copy, Some(CONTEXT)),
          #[cfg(not(target_os = "macos"))]
          KeyBinding::new("ctrl-c", Copy, Some(CONTEXT)),
 +        #[cfg(not(target_os = "macos"))]
@@ -9,3 +11,36 @@ diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/st
          #[cfg(target_os = "macos")]
          KeyBinding::new("cmd-x", Cut, Some(CONTEXT)),
          #[cfg(not(target_os = "macos"))]
+@@ -16973,6 +16975,32 @@ mod tests {
+             });
+         });
+     }
++
++    #[cfg(not(target_os = "macos"))]
++    #[gpui::test]
++    fn ctrl_insert_copies_on_non_macos(cx: &mut TestAppContext) {
++        cx.update(crate::init);
++        let view = InputView::new(cx);
++        let mut v = VisualTestContext::from_window(view.window_handle.into(), cx);
++        v.update(|window, cx| {
++            cx.write_to_clipboard(ClipboardItem::new_string("stale".into()));
++            view.input.update(cx, |state, cx| {
++                state.set_value("copy me", window, cx);
++                state.set_selected_range(0..4, cx);
++                window.activate_window();
++                state.focus(window, cx);
++            });
++        });
++        v.run_until_parked();
++        v.simulate_keystrokes("ctrl-insert");
++        v.run_until_parked();
++        v.update(|_, cx| {
++            assert_eq!(
++                cx.read_from_clipboard().and_then(|c| c.text()),
++                Some("copy".into())
++            );
++        });
++    }
+ }
+ 
+ /// Methods that only a single-line input offers.

@@ -2,7 +2,6 @@
 """Push committed HEAD to the public mirror and return an exact-source verdict."""
 import argparse
 import json
-import re
 import subprocess
 import sys
 import time
@@ -19,7 +18,7 @@ INFRA_STEPS = {
     "Fetch locked public dependencies", "Save Rust downloads and target cache",
     "Prepare isolated Python test dependencies",
     "Dispatch pre-merge gate to the build-slot pool",
-    "Run pre-merge gate on hosted Linux",
+    "Run pre-merge gate on hosted Linux", "Collect pre-merge part receipts",
     "Dispatch Linux full gate to the build-slot pool",
     "Restore Windows core cache", "Preserve vendor patch line endings",
 }
@@ -46,21 +45,35 @@ FAST_REQUIRED = {"Prepare and verify pinned vendor and comrak", "Check formattin
                  "Verify agent helper controls", "Run CI, releases and updater Python suites",
                  "Verify bundled Sync Help and brand", "Lint every workspace target offline",
                  "Check release binaries without test features",
+                 "Check okilum-shell harness feature combinations",
                  "Verify every pre-merge phase passed"}
+
+
+FAST_PARTS = {f"pre-merge-part ({part})" for part in ("checks", "lint", "release")}
+
+
+def is_pre_merge_part(job):
+    """`pre-merge-part (lint)`; GitHub leaves a skipped matrix job's name unexpanded."""
+    return str(job.get("name")).startswith("pre-merge-part")
 
 
 def fast_verdict(info):
     """A pre-merge run counts only as itself: no other job may have run."""
-    jobs = info.get("jobs", [])
+    # `pre-merge` decides: its steps read the parts' receipts, and a lost part
+    # fails its collecting step. The parts only have to be there and be green.
+    parts = [job for job in info.get("jobs", []) if is_pre_merge_part(job)]
+    jobs = [job for job in info.get("jobs", []) if not is_pre_merge_part(job)]
     names = {job.get("name") for job in jobs}
     if (len(names) != len(jobs) or "pre-merge" not in names
-            or not names <= {"pre-merge", "linux", "linux-pool", "windows-recovery", "macos-sync"}):
+            or not names <= {"pre-merge", "linux", "linux-workspace", "linux-pool", "windows-recovery", "macos-sync"}):
         return 75
     gate = next(job for job in jobs if job.get("name") == "pre-merge")
     others = [job for job in jobs if job.get("name") != "pre-merge"]
     if info.get("conclusion") == "success":
         passed = {s["name"] for s in gate.get("steps", []) if s.get("conclusion") == "success"}
         return 0 if (FAST_REQUIRED <= passed and gate.get("conclusion") == "success"
+                     and {job["name"] for job in parts} == FAST_PARTS
+                     and all(job.get("conclusion") == "success" for job in parts)
                      and all(job.get("conclusion") == "skipped" for job in others)) else 75
     if info.get("conclusion") != "failure":
         return 75
@@ -71,12 +84,12 @@ def fast_verdict(info):
 
 
 # The sharded build-slot pool gate (`linux-pool`, dispatched with --pool-linux)
-# runs beside the hosted `linux` job and never decides the full verdict until a
+# runs beside the hosted `linux` jobs and never decides the full verdict until a
 # pool run is green in <= 20 min (Oleg 21.11).
 NON_GATING_JOBS = {"linux-pool"}
 
 
-def verdict(info, sha, benchmark=False, publication_controls=False, macos_sync=False, fast=False):
+def verdict(info, sha, benchmark=False, macos_sync=False, fast=False):
     """Missing/mismatched/partial/cancelled work never counts as a verdict."""
     if info.get("headSha") != sha or info.get("status") != "completed":
         return 75
@@ -85,16 +98,19 @@ def verdict(info, sha, benchmark=False, publication_controls=False, macos_sync=F
     all_jobs = info.get("jobs", [])
     if len({job.get("name") for job in all_jobs}) != len(all_jobs):
         return 75
-    jobs = [job for job in all_jobs if job.get("name") not in NON_GATING_JOBS]
+    if any(is_pre_merge_part(job) and job.get("conclusion") != "skipped" for job in all_jobs):
+        return 75
+    jobs = [job for job in all_jobs if job.get("name") not in NON_GATING_JOBS and not is_pre_merge_part(job)]
     names = {job.get("name") for job in jobs}
-    if (not {"linux", "windows-recovery"} <= names
-            or not names <= {"linux", "windows-recovery", "macos-sync", "pre-merge"}
+    if (not {"linux", "linux-workspace", "windows-recovery"} <= names
+            or not names <= {"linux", "linux-workspace", "windows-recovery", "macos-sync", "pre-merge"}
             or any(job.get("name") == "pre-merge" and job.get("conclusion") != "skipped" for job in jobs)
             or (macos_sync and "macos-sync" not in names)):
         return 75
     mac = next((job for job in jobs if job.get("name") == "macos-sync"), None)
     mac_steps = {"Prepare and verify Mac Sync vendor", "Lint native Mac Sync targets", "Run native Mac Sync controls"}
     linux = next(job for job in jobs if job.get("name") == "linux")
+    workspace = next(job for job in jobs if job.get("name") == "linux-workspace")
     windows = next(job for job in jobs if job.get("name") == "windows-recovery")
     steps = linux.get("steps", [])
     required = {"Prepare and verify pinned vendor and comrak", "Lint every workspace target offline",
@@ -107,15 +123,16 @@ def verdict(info, sha, benchmark=False, publication_controls=False, macos_sync=F
                 "Verify managed launch and configuration admission (remaining-0)",
                 "Verify real disk-full Sync transfer and first merge",
                 "Reject and reap surviving agent fixture daemons"}
+    census = {"Prepare and verify pinned vendor and comrak", "Run Linux Rust workspace census offline"}
     if not benchmark:
         required.add("Verify additive vault regression controls")
-    if publication_controls:
-        required.add("Compare editor publication with pinned main on this host")
     if benchmark:
         required |= {"Warm build Linux desktop offline", "Warm complete okilum-core suite offline",
                      "Warm Linux Rust suites offline"}
+        census.add("Warm Linux Rust workspace census offline")
     if info.get("conclusion") == "success":
         passed = {s["name"] for s in steps if s.get("conclusion") == "success"}
+        counted = {s["name"] for s in workspace.get("steps", []) if s.get("conclusion") == "success"}
         native = {s["name"] for s in windows.get("steps", []) if s.get("conclusion") == "success"}
         if macos_sync:
             if (mac is None or mac.get("conclusion") != "success" or not mac_steps <= {
@@ -124,6 +141,7 @@ def verdict(info, sha, benchmark=False, publication_controls=False, macos_sync=F
         elif mac is not None and mac.get("conclusion") not in ("skipped", "success"):
             return 75
         return 0 if (required <= passed and linux.get("conclusion") == "success"
+                     and census <= counted and workspace.get("conclusion") == "success"
                      and windows.get("conclusion") == "success"
                      and {"Prepare and verify Windows vendor", "Run native Windows recovery controls",
                           "Run native Windows delta console controls", "Run native Windows Sync identity controls",
@@ -212,19 +230,16 @@ def main():
     parser.add_argument("--fast", action="store_true",
                         help="pre-merge gate: formatting, Python and script checks, workspace clippy, "
                              "release-binary check; no tests")
-    parser.add_argument("--publication-baseline", help="public main SHA for same-host editor controls; requires --dispatch")
     parser.add_argument("--pool-linux", action="store_true",
                         help="also run the non-gating sharded pool Linux gate (linux-pool); requires --dispatch")
     args = parser.parse_args()
-    if args.publication_baseline and (not args.dispatch or not re.fullmatch(r"[0-9a-f]{40}", args.publication_baseline)):
-        parser.error("--publication-baseline requires --dispatch and a full lowercase SHA")
     if args.macos_sync and not args.dispatch:
         parser.error("--macos-sync requires --dispatch")
     if args.pool_linux and not args.dispatch:
         parser.error("--pool-linux requires --dispatch")
     if args.rerun and args.dispatch:
         parser.error("choose --rerun or --dispatch")
-    if args.fast and (args.benchmark or args.macos_sync or args.publication_baseline or args.pool_linux):
+    if args.fast and (args.benchmark or args.macos_sync or args.pool_linux):
         parser.error("--fast is the pre-merge gate; full-only controls need a full check")
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
@@ -255,8 +270,6 @@ def main():
         dispatch = ["gh", "workflow", "run", WORKFLOW, "-R", REPO, "--ref", branch]
         if args.macos_sync:
             dispatch += ["-f", "macos_sync_check=true"]
-        if args.publication_baseline:
-            dispatch += ["-f", "publication_baseline=" + args.publication_baseline]
         if args.pool_linux:
             dispatch += ["-f", "pool_linux=true"]
         run(*dispatch)
@@ -300,7 +313,7 @@ def main():
     summarize(info)
     if attempt is not None and info["attempt"] <= attempt:
         return 75
-    result = verdict(info, sha, args.benchmark, bool(args.publication_baseline), args.macos_sync, args.fast)
+    result = verdict(info, sha, args.benchmark, args.macos_sync, args.fast)
     if result:
         complete, logs = failed_gating_logs(run_id, info)
         tail = logs.splitlines()[-100:]

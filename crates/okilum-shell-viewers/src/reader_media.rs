@@ -4,6 +4,8 @@ use crate::prelude::*;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod playback;
 mod timing;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub use playback::ExitVideoFullscreen;
 pub use timing::duration_seconds;
 
 pub fn bind_keys(_cx: &mut App) {
@@ -36,6 +38,16 @@ impl VideoContainer {
 
 pub fn is_video(path: &Path) -> bool {
     VideoContainer::from_path(path).is_some()
+}
+
+/// Bounded, local poster decode for background file previews.
+pub fn preview_frame(root: &Path, relative: &str) -> Option<anyhow::Result<Arc<RenderImage>>> {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    if is_video(Path::new(relative)) {
+        return Some(playback::preview_frame(root, relative));
+    }
+    let _ = (root, relative);
+    None
 }
 
 /// File URLs use ordinary Windows paths; vault roots can retain a verbatim
@@ -115,6 +127,90 @@ pub(crate) fn media_time(duration: Duration) -> String {
     } else {
         format!("{hours}:{minutes:02}:{seconds:02}")
     }
+}
+
+pub(crate) fn mute_control_meta(muted: bool) -> (&'static str, &'static str, &'static str) {
+    if muted {
+        ("Unmute", "Unmute (M)", "volume-x")
+    } else {
+        ("Mute", "Mute (M)", "volume-2")
+    }
+}
+
+const AUDIO_SHORTCUTS: &[(&[&str], &str)] = &[
+    (&["Space"], "Play / pause"),
+    (&["←", "→"], "Seek 5s"),
+    (&["M"], "Mute"),
+];
+
+const VIDEO_SHORTCUTS: &[(&[&str], &str)] = &[
+    (&["Space"], "Play / pause"),
+    (&["←", "→"], "Seek 5s"),
+    (&["F"], "Fullscreen"),
+    (&["M"], "Mute"),
+];
+
+pub(crate) fn media_shortcuts(
+    include_fullscreen: bool,
+) -> &'static [(&'static [&'static str], &'static str)] {
+    if include_fullscreen {
+        VIDEO_SHORTCUTS
+    } else {
+        AUDIO_SHORTCUTS
+    }
+}
+
+fn shortcut_key_cap(key: &'static str, palette: brand::Palette) -> Div {
+    div()
+        .min_w(px(19.))
+        .min_h(px(19.))
+        .px(px(4.))
+        .py(px(2.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(palette.border_subtle)
+        .text_size(px(11.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(palette.text)
+        .child(key)
+}
+
+fn shortcut_hint_item(keys: &[&'static str], label: &'static str, palette: brand::Palette) -> Div {
+    h_flex()
+        .items_center()
+        .gap_1()
+        .flex_none()
+        .children(keys.iter().map(|key| shortcut_key_cap(key, palette)))
+        .child(div().child(label))
+}
+
+pub(crate) fn media_facts_row(
+    metadata: Option<String>,
+    include_fullscreen: bool,
+    palette: brand::Palette,
+) -> Div {
+    let keys = h_flex().items_center().flex_wrap().gap_3().children(
+        media_shortcuts(include_fullscreen)
+            .iter()
+            .map(|(keys, label)| shortcut_hint_item(keys, label, palette)),
+    );
+
+    h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .gap_x_3()
+        .gap_y_1()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(palette.text_muted)
+        .child(div().child(metadata.unwrap_or_default()))
+        .child(keys)
 }
 
 struct VideoDetails {
@@ -435,6 +531,36 @@ mod tests {
                 "{file} embed={embed}"
             );
         }
+    }
+
+    #[test]
+    fn mute_control_meta_and_media_shortcuts_match_approved_layout() {
+        assert_eq!(mute_control_meta(false), ("Mute", "Mute (M)", "volume-2"));
+        assert_eq!(
+            mute_control_meta(true),
+            ("Unmute", "Unmute (M)", "volume-x")
+        );
+
+        let audio = media_shortcuts(false);
+        assert_eq!(
+            audio,
+            &[
+                (&["Space"][..], "Play / pause"),
+                (&["←", "→"][..], "Seek 5s"),
+                (&["M"][..], "Mute"),
+            ]
+        );
+
+        let video = media_shortcuts(true);
+        assert_eq!(
+            video,
+            &[
+                (&["Space"][..], "Play / pause"),
+                (&["←", "→"][..], "Seek 5s"),
+                (&["F"][..], "Fullscreen"),
+                (&["M"][..], "Mute"),
+            ]
+        );
     }
 
     #[test]

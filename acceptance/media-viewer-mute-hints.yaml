@@ -1,0 +1,53 @@
+# Issue #3902: Dedicated WAV viewer uses a speaker glyph (not visible Mute/Unmute
+# text) and both dedicated WAV and video viewers show the approved keyboard
+# shortcut hints alongside their metadata footer.
+generate:
+  - path: Stereo.wav
+    kind: wav
+  - path: Transport.mp4
+    kind: video
+    width: 640
+    height: 360
+    segment_seconds: 5
+open: Stereo.wav
+appearance: light
+rig:
+  persistent_pointer: true
+region: [260, 45, 1106, 720]
+ready_text: Stereo
+wait_for_vault: 20
+steps:
+  - id: wav-metadata-and-hints
+    wait: 1
+    region: [295, 395, 780, 35]
+    text: ["44.1 kHz", "Space", "Play", "pause", "Seek", "M", "Mute"]
+    text_absent: "Fullscreen"
+  - id: wav-no-mute-text-in-transport
+    region: [780, 325, 290, 60]
+    text_absent: "Mute"
+  - id: wav-mute-with-m-no-unmute-text
+    click: [500, 240]
+    keys: [m]
+    wait: 0.4
+    region: [780, 325, 290, 60]
+    text_absent: "Unmute"
+    changed_from: wav-no-mute-text-in-transport
+    diff_regions: [[875, 338, 40, 32]]
+    min_changed_pixels: 5
+  - id: wav-unmute-with-m-no-mute-text
+    keys: [m]
+    wait: 0.4
+    region: [780, 325, 290, 60]
+    text_absent: "Mute"
+    changed_from: wav-mute-with-m-no-unmute-text
+    diff_regions: [[875, 338, 40, 32]]
+    min_changed_pixels: 5
+  - id: open-video
+    click: [80, 166]
+    wait: 1.0
+    region: [260, 45, 500, 60]
+    text: "Transport"
+  - id: video-metadata-and-hints
+    wait: 1
+    region: [295, 728, 780, 38]
+    text: ["Space", "Play", "pause", "Seek", "F", "Fullscreen", "M", "Mute"]

@@ -1,0 +1,20 @@
+diff --git a/crates/component/src/chart/mod.rs b/crates/component/src/chart/mod.rs
+index 923780af..4a9823d8 100644
+--- a/crates/component/src/chart/mod.rs
++++ b/crates/component/src/chart/mod.rs
+@@ -991,8 +991,14 @@ mod tests {
+             }
+         }
+ 
++        // `init` defers resolving the default fonts, and when the first resolution in the
++        // process changes them it rebuilds the Base theme from the component theme
++        // (`Theme::sync_base`), whose plot appear takes 1000 ms. The resolution is cached for
++        // the process, so set in the same update the 400 ms appear below lasted only when an
++        // earlier test had resolved the fonts: alone, the plot was still appearing when
++        // hovered and showed no tooltip. Set it once the deferred work has run.
++        cx.update(crate::init);
+         cx.update(|cx| {
+-            crate::init(cx);
+             gpui_base::Theme::global_mut(cx).plot = gpui_base::PlotTheme::new().with_motion(
+                 gpui_base::PlotMotion::default().with_appear(
+                     gpui_base::motion::Transition::new(Duration::from_millis(400))

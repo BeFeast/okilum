@@ -1,0 +1,37 @@
+# #4265: Enter in the instruction field of Agent: Queue edit closed the app on every
+# note. State: an ordinary note in Read mode. Action: select a word, run the command,
+# type an instruction and press Enter. Visible: the item is in Agent queue.
+note: |
+  # Harbor notes
+
+  Lanterns stay beside the window.
+appearance: light
+preferences:
+  note_open_mode: read
+rig:
+  persistent_pointer: true
+region: [280, 42, 806, 720]
+ready_text: Lanterns stay
+steps:
+  - id: select-word
+    wait: 1
+    click_word: {word: beside, count: 2}
+  - id: open-palette
+    keys: [k]
+    mods: [ctrl]
+    wait: .8
+  - id: palette
+    type: 'agent: queue edit'
+    type_delay_ms: 30
+    wait: 1
+    region: [365, 45, 640, 450]
+    text: Queue edit
+  - id: prompt
+    keys: [Return]
+    wait: 1
+    text_order: ['Agent: Queue edit', beside, Cancel]
+  - id: queued-on-enter
+    type: Choose a shorter word
+    keys_after_type: [Return]
+    wait: 1
+    text_order: [Agent queue, batch, Choose a shorter word, beside, Harbor notes]

@@ -15,6 +15,11 @@ exits. The index is derived data — deleting it is always safe.
 `okilum-cored brain …` serves the separate `ai-brain/v1` transport (see the end
 of this document).
 
+An installed Okilum has these commands as `okilum cored …`
+([agents](agents.md#where-the-command-is)), except `brain` and this
+JSON-lines protocol: `okilum cored` always needs a command. The separate
+`okilum-cored` executable exists only in a source build.
+
 These are invocation details, not part of the frozen wire contract below. The
 spike named them `OKILUM_CORPUS`/`OKILUM_INDEX` and defaulted to a path inside
 the sandbox.
@@ -111,7 +116,10 @@ use the same reader functions. The view tools use the same functions as the
 |---|---|
 | `list_notes` | `list` |
 | `search` | `search` |
-| `read_note` | (frontmatter removed and links rewritten — rendering input, not lossless source) |
+| `read_note` | (for display, not for editing — frontmatter removed and links rewritten; use `read_source` for exact bytes) |
+| `read_source` | Lossless source read (`SourceRead` contract: exact bytes as base64, SHA-256 `revision`, `media_type`, `text` when valid UTF-8; MCP-only, does not widen reader v0.3) |
+| `note_outline` | Headings and `^id` blocks with stable addresses (`Note#Heading`, `Note#^id`), levels, exact source byte ranges and note `revision` (MCP-only) |
+| `read_fragment` | Exact fragment bytes/text, byte range, path and `revision` by wikilink address (`Note#Heading`, `Note#^id`), or `kind: ambiguous` (MCP-only) |
 | `render_note` | `render` |
 | `note_blocks` | `doc` |
 | `backlinks` | `backlinks` |
@@ -119,6 +127,10 @@ use the same reader functions. The view tools use the same functions as the
 | `explain_hit` | `explain` |
 | `run_view` | See [Declarative views](#declarative-views) |
 | `validate_view` | See [Declarative views](#declarative-views) |
+| `propose_edit` | Stores a reviewable edit proposal without touching the note; checks `expected_revision` and returns `conflict` when stale (MCP-only; CLI `propose`, see [agents](agents.md)) |
+| `list_proposals` | Stored proposals for this vault, optionally filtered by `path` or `status` (MCP-only; CLI `proposals`) |
+| `proposal_status` | The full durable state of one proposal by `proposal_id` (MCP-only) |
+| `write_source` | Revision-checked direct write, only into folders selected in Settings → Agents and T3; elsewhere `forbidden`, stale revisions `conflict` with a durable `conflict_id` (MCP-only; CLI `write`) |
 
 Only `initialize`, `ping`, `tools/list`, `tools/call` and the
 `notifications/initialized` no-op are implemented. Other methods return

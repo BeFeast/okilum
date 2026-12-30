@@ -14,6 +14,9 @@ pub fn live_copies(image: &Path, uid: u32, since: u64) -> Result<Vec<u32>> {
     imp::live_copies(image, uid, since)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) use imp::confirm_no_live_runtime;
+
 /// Start time and process group from the same Darwin kernel snapshot, including
 /// an exited leader retained by waitid(NOWAIT).
 #[cfg(target_os = "macos")]
@@ -372,6 +375,83 @@ mod imp {
         );
         Ok((start_of(&info), i32::try_from(info.pbi_pgid)?))
     }
+    /// Recovery has no child handle. A same-user process we cannot inspect
+    /// leaves the result unknown instead of being counted as an absent runtime.
+    pub(crate) fn confirm_no_live_runtime(
+        image: &Path,
+        deadline: std::time::Instant,
+    ) -> Result<()> {
+        use rustix::{
+            io::Errno,
+            process::{geteuid, test_kill_process, Pid},
+        };
+        use std::time::Instant;
+
+        // Darwin proc_info.h: filter by effective UID in the kernel.
+        const PROC_UID_ONLY: u32 = 4;
+        let uid = geteuid().as_raw();
+        let size = unsafe { libc::proc_listpids(PROC_UID_ONLY, uid, std::ptr::null_mut(), 0) };
+        ensure!(
+            size > 0 && size < 4_000_000,
+            "cannot size account process inventory"
+        );
+        let entry_size = std::mem::size_of::<i32>();
+        let mut pids = vec![0i32; size as usize / entry_size * 2 + 128];
+        let capacity = std::mem::size_of_val(pids.as_slice());
+        let bytes = unsafe {
+            libc::proc_listpids(
+                PROC_UID_ONLY,
+                uid,
+                pids.as_mut_ptr().cast(),
+                capacity as i32,
+            )
+        };
+        ensure!(
+            bytes > 0 && (bytes as usize) < capacity && (bytes as usize).is_multiple_of(entry_size),
+            "account process inventory is unavailable or truncated"
+        );
+        pids.truncate(bytes as usize / entry_size);
+        ensure!(
+            pids.contains(&(std::process::id() as i32)),
+            "account process inventory is incomplete"
+        );
+        let mut path = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        for raw in pids {
+            ensure!(
+                Instant::now() < deadline,
+                "process inventory deadline elapsed"
+            );
+            if raw <= 0 {
+                continue;
+            }
+            let pid = Pid::from_raw(raw).expect("positive process ID");
+            if let Some(process) = info(raw as u32, true) {
+                ensure!(
+                    process.pbi_pid == raw as u32,
+                    "process identity changed during inventory"
+                );
+                if process.pbi_status == 5 {
+                    continue; // Darwin SZOMB: a zombie cannot run a runtime.
+                }
+                let length =
+                    unsafe { libc::proc_pidpath(raw, path.as_mut_ptr().cast(), path.len() as u32) };
+                if length > 0 && (length as usize) < path.len() {
+                    let running_image = Path::new(OsStr::from_bytes(&path[..length as usize]));
+                    ensure!(
+                        running_image != image && running_image.file_name() != image.file_name(),
+                        "a live process still runs the previous Sync runtime image"
+                    );
+                    continue;
+                }
+            }
+            ensure!(
+                test_kill_process(pid) == Err(Errno::SRCH),
+                "an account process could not be inspected for surviving Sync runtime copies"
+            );
+        }
+        Ok(())
+    }
+
     pub fn live_copies(image: &Path, uid: u32, since: u64) -> Result<Vec<u32>> {
         // The process table can grow between sizing and filling; a full buffer may
         // have been truncated, so grow and retry until the result leaves room. An

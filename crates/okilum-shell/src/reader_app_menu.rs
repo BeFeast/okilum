@@ -14,7 +14,7 @@ pub(crate) fn install_without_menus(cx: &mut App) {
         // Defer until the dispatching Reader releases its entity borrow.
         cx.defer(request_quit);
     });
-    cx.bind_keys([KeyBinding::new("secondary-q", Quit, None)]);
+    cx.bind_keys([gpui::key_binding("secondary-q", Quit, None)]);
 }
 
 fn request_quit(cx: &mut App) {
@@ -24,7 +24,7 @@ fn request_quit(cx: &mut App) {
     // A failed canonical save must not trap Quit when every latest
     // edit is already durable in application draft state.
     if crate::reader_editor::save_all_for_quit(cx) {
-        cx.quit();
+        okilum_shell_platform::reader_instance::quit(cx);
     }
 }
 pub(crate) fn set_menus(cx: &mut App) {

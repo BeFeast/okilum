@@ -1,0 +1,117 @@
+# #4261: three proposals of one agent batch on the same note. After an Accept the next
+# one is moved to the new text. An outside edit then makes the last one unacceptable: the
+# banner says so instead of offering Accept, and the file holds exactly the accepted
+# changes and the outside one.
+generate:
+  - path: Notes/batch.md
+    kind: text
+    text: |
+      # Batch plan
+
+      alpha one
+
+      bravo two
+
+      charlie three
+
+      delta four
+state_files:
+  - path: agent-writes/{vault_scope}/proposals/00000000-0000-4000-8000-000000000001.json
+    text: |
+      {
+        "schema": "okilum-agent-proposal/v1",
+        "proposal_id": "00000000-0000-4000-8000-000000000001",
+        "operation_id": "00000000-0000-4000-8000-000000000101",
+        "path": "Notes/batch.md",
+        "expected_revision": "sha256:08ca76a8cb4a560c809d0f27302211223744fff7ccab5f4a4ea0450a3b7c4b73",
+        "proposed_base64": "IyBCYXRjaCBwbGFuCgpBTFBIQSBmaXJzdAoKYnJhdm8gdHdvCgpjaGFybGllIHRocmVlCgpkZWx0YSBmb3VyCg==",
+        "proposed_revision": "sha256:95d547d76dd457d31f2eb5c8c8f9e505bccbe6bc83a76b0ad006932a15704317",
+        "rationale": "Rename alpha",
+        "sources": [],
+        "status": "pending",
+        "created_at": "2026-12-24T12:01:00Z",
+        "resolved_at": null,
+        "resulting_revision": null,
+        "conflict_current_revision": null,
+        "edits": [{"byte_range": [14, 23], "replacement": "ALPHA first"}]
+      }
+  - path: agent-writes/{vault_scope}/proposals/00000000-0000-4000-8000-000000000002.json
+    text: |
+      {
+        "schema": "okilum-agent-proposal/v1",
+        "proposal_id": "00000000-0000-4000-8000-000000000002",
+        "operation_id": "00000000-0000-4000-8000-000000000102",
+        "path": "Notes/batch.md",
+        "expected_revision": "sha256:08ca76a8cb4a560c809d0f27302211223744fff7ccab5f4a4ea0450a3b7c4b73",
+        "proposed_base64": "IyBCYXRjaCBwbGFuCgphbHBoYSBvbmUKCmNoYXJsaWUgdGhyZWUKCmRlbHRhIGZvdXIK",
+        "proposed_revision": "sha256:e36062f9416f7e5422e68508950d93f3c90ec6bb2607c2663a9ca981eb63d202",
+        "rationale": "Drop bravo",
+        "sources": [],
+        "status": "pending",
+        "created_at": "2026-12-24T12:02:00Z",
+        "resolved_at": null,
+        "resulting_revision": null,
+        "conflict_current_revision": null,
+        "edits": [{"byte_range": [25, 36], "replacement": ""}]
+      }
+  - path: agent-writes/{vault_scope}/proposals/00000000-0000-4000-8000-000000000003.json
+    text: |
+      {
+        "schema": "okilum-agent-proposal/v1",
+        "proposal_id": "00000000-0000-4000-8000-000000000003",
+        "operation_id": "00000000-0000-4000-8000-000000000103",
+        "path": "Notes/batch.md",
+        "expected_revision": "sha256:08ca76a8cb4a560c809d0f27302211223744fff7ccab5f4a4ea0450a3b7c4b73",
+        "proposed_base64": "IyBCYXRjaCBwbGFuCgphbHBoYSBvbmUKCmJyYXZvIHR3bwoKY2hhcmxpZSB0aHJlZQoKZGVsdGEgZm91cnRoCg==",
+        "proposed_revision": "sha256:96c6c6c7d30a83dfc0570f9137871b25ad402b1e2169cab5c55390fea8731b6f",
+        "rationale": "Rename delta",
+        "sources": [],
+        "status": "pending",
+        "created_at": "2026-12-24T12:03:00Z",
+        "resolved_at": null,
+        "resulting_revision": null,
+        "conflict_current_revision": null,
+        "edits": [{"byte_range": [51, 61], "replacement": "delta fourth"}]
+      }
+open: Notes/batch.md
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+region: [280, 48, 806, 700]
+ready_text: Batch plan
+steps:
+  - id: first-diff
+    wait: 1.0
+    text: [Rename alpha, ALPHA first, Accept]
+  # The pointer stays on Accept and hides the word from OCR.
+  - id: accept-first
+    click_word: Accept
+    wait: 1.5
+    text: [Drop bravo, bravo two, Reject]
+    text_absent: Rename alpha
+  - id: accept-second
+    click: [986, 125]
+    wait: 1.5
+    text: [Rename delta, delta fourth, Reject]
+    text_absent: bravo two
+  - id: outside-edit
+    vault_replace:
+      path: Notes/batch.md
+      before: charlie three
+      after: charlie changed outside
+    wait: 2.0
+    text: [charlie changed outside, cannot be accepted now, Reject]
+    text_absent: delta fourth
+  - id: file-holds-only-what-was-accepted
+    wait: 0.5
+    vault_text:
+      Notes/batch.md: |
+        # Batch plan
+
+        ALPHA first
+
+        charlie changed outside
+
+        delta four

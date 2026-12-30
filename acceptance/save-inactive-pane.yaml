@@ -1,0 +1,49 @@
+# #4438: two panes, slow disk. Type in the left pane, wait for its automatic
+# save to start writing, then type more and switch to the right pane while the
+# first save is still writing. The later text must reach the file while the
+# left pane stays inactive.
+appearance: light
+preferences:
+  note_open_mode: read
+slow_fsync_ms: 700
+note: |-
+  # Harbor notes
+
+  Kilo lima mike
+region: [260, 60, 1100, 700]
+ready_text: Kilo lima mike
+steps:
+  - id: split
+    keys: [backslash]
+    mods: [ctrl]
+    wait: 1
+    text: Kilo lima mike
+  - id: focus-left
+    keys: [Left]
+    mods: [ctrl, alt]
+    wait: 0.5
+  - id: edit-left
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 1
+  - id: go-to-end
+    keys: [End]
+    mods: [ctrl]
+  - id: type-first
+    type: ' november'
+    # No OCR here: wait just past the 1 s autosave pause so the first automatic
+    # save is blocked in its slow fsync while the next two steps run.
+    wait: 1.2
+  - id: type-second-while-saving
+    type: ' oscar'
+    wait: 0.1
+  - id: focus-right-while-saving
+    keys: [Right]
+    mods: [ctrl, alt]
+    # Two saves with every fsync slowed; main never writes the later text.
+    vault_text_within: 60
+    vault_text:
+      scenario.md: |-
+        # Harbor notes
+
+        Kilo lima mike november oscar

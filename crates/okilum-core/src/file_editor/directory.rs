@@ -30,10 +30,7 @@ impl Directory {
 
     pub fn read(&self, name: &OsStr) -> Result<(String, fs::Metadata)> {
         let (bytes, metadata) = self.read_bytes(name)?;
-        Ok((
-            String::from_utf8(bytes).context("Only lossless UTF-8 source editing is supported")?,
-            metadata,
-        ))
+        Ok((crate::text_encoding::editable_utf8(bytes)?, metadata))
     }
 
     pub fn read_bytes(&self, name: &OsStr) -> Result<(Vec<u8>, fs::Metadata)> {

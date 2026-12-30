@@ -1,11 +1,11 @@
+diff --git a/crates/component/src/highlighter/highlighter.rs b/crates/component/src/highlighter/highlighter.rs
+index e2e88242..c731c166 100644
 --- a/crates/component/src/highlighter/highlighter.rs
 +++ b/crates/component/src/highlighter/highlighter.rs
-@@ -330,6 +330,25 @@
-         self.start = summary.start;
-         self.end = summary.end;
+@@ -1151,6 +1151,25 @@ impl<'a> sum_tree::Dimension<'a, HighlightSummary> for Range<usize> {
      }
-+}
-+
+ }
+ 
 +// Ropey guarantees O(1) recognition of unmodified clones. Background parsing
 +// receives exactly such a snapshot; comparing every byte again on publication
 +// adds foreground work proportional to the document. Independently constructed
@@ -23,10 +23,12 @@
 +#[cfg(test)]
 +thread_local! {
 +    static FULL_SOURCE_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
- }
- 
++}
++
  impl SyntaxHighlighter {
-@@ -532,7 +551,7 @@
+     /// Create a new SyntaxHighlighter for the given language.
+     pub fn new(lang: &str) -> Self {
+@@ -1544,7 +1563,7 @@ impl SyntaxHighlighter {
          text: &Rope,
          timeout: Option<Duration>,
      ) -> bool {
@@ -34,20 +36,21 @@
 +        if same_source_snapshot(&self.text, text) {
              return true;
          }
- 
-@@ -903,7 +922,7 @@
-         injection_layers: Vec<InjectionLayer>,
+         self.invalidate_cache();
+@@ -2310,7 +2329,7 @@ impl SyntaxHighlighter {
+         injections: ComputedInjections,
      ) {
          // Only apply if the text still matches what was parsed.
 -        if !self.text.eq(text) {
 +        if !same_source_snapshot(&self.text, text) {
+             drop_in_background((tree, injections));
              return;
          }
- 
-@@ -1322,6 +1341,58 @@
+@@ -3938,6 +3957,58 @@ mod tests {
+         );
      }
  
-     #[test]
++    #[test]
 +    fn large2804_background_snapshot_publication_does_not_compare_the_document() {
 +        let source = Rope::from_str(&format!(
 +            "[{}null]\r\n",
@@ -63,7 +66,7 @@
 +        assert!(current.tree().is_none());
 +
 +        FULL_SOURCE_COMPARISONS.with(|count| count.set(0));
-+        current.apply_background_tree(candidate.clone(), &snapshot, Vec::new());
++        current.apply_background_tree(candidate.clone(), &snapshot, ComputedInjections::default());
 +        assert_eq!(current.tree().unwrap().root_node().range(), candidate.root_node().range());
 +        let spans = current.semantic_spans(&(0..64));
 +        assert!(!spans.is_empty(), "positive control: published JSON syntax is styled");
@@ -80,7 +83,7 @@
 +        let independent = Rope::from_str(&source.to_string());
 +        assert!(!ropey::extra::esoterica::ropes_are_instances(&source, &independent));
 +        current.tree = None;
-+        current.apply_background_tree(candidate.clone(), &independent, Vec::new());
++        current.apply_background_tree(candidate.clone(), &independent, ComputedInjections::default());
 +        assert!(current.tree().is_some(), "equal independent source still publishes");
 +        assert_eq!(FULL_SOURCE_COMPARISONS.with(|count| count.get()), 1,
 +            "unfired full-comparison control");
@@ -93,13 +96,12 @@
 +        changed.insert(at, "other");
 +        current.edit_tree(None, &changed);
 +        current.tree = None;
-+        current.apply_background_tree(candidate, &snapshot, Vec::new());
++        current.apply_background_tree(candidate, &snapshot, ComputedInjections::default());
 +        assert!(current.tree().is_none(), "stale source cannot publish");
 +        assert_eq!(current.text(), &changed);
 +        assert_eq!(FULL_SOURCE_COMPARISONS.with(|count| count.get()), 2);
 +    }
 +
-+    #[test]
+     #[test]
      fn test_plain_text_never_parses() {
          // "text" has no grammar, the highlighter shouldn't parse.
-         let mut highlighter = SyntaxHighlighter::new("text");

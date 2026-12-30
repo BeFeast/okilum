@@ -1,0 +1,57 @@
+# #4348: a folder is shown in a folder window and its next listing is refused.
+# Retry keeps the error while the folder stays unreadable. Once it is readable
+# again Retry lists it, the error goes away and new files appear by themselves.
+appearance: light
+open_state: orchard
+state_files:
+  - path: orchard/acorn.md
+    text: |
+      # Acorn
+
+      Squirrels hide acorns.
+  - path: orchard/birch.md
+    text: |
+      # Birch
+
+      Birch bark is white.
+# The app waits between showing the folder and listing it again.
+hold_panel_widths: true
+note: |
+  # Not opened
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+region: [280, 60, 800, 400]
+ready_text: orchard
+steps:
+  - id: refused
+    state_chmod: {orchard: '300'}
+    release_panel_widths: true
+    wait: 2
+    region: &top [0, 0, 1366, 60]
+    text: open this folder
+  - id: retry-while-refused
+    click_word: {word: Retry, region: *top}
+    wait: 3
+    region: *top
+    text: open this folder
+  - id: pointer-away
+    # A hovered button is not read reliably.
+    hover: [683, 600]
+    region: *top
+    text: open this folder
+  - id: retry-lists-it
+    state_chmod: {orchard: '755'}
+    click_word: {word: Retry, region: *top}
+    wait: 3
+    region: *top
+    text_absent: open this folder
+  - id: files-are-listed
+    region: &tree [0, 60, 280, 700]
+    text: [acorn, birch]
+  - id: new-file-appears
+    state_create: {path: orchard/cedar.md, source: "# Cedar\n"}
+    wait: 2
+    region: *tree
+    text: [acorn, birch, cedar]

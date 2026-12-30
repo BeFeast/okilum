@@ -486,9 +486,9 @@ class PoolGateEndToEnd(unittest.TestCase):
         steps = []
         for step in workflow["jobs"]["linux-pool"]["steps"]:
             run, condition = step.get("run", ""), str(step.get("if", ""))
-            # An ordinary PR run: no benchmark-only or publication-only steps.
+            # An ordinary PR run: no benchmark-only steps.
             benchmark_only = "agent-checks-benchmark/" in condition and "!startsWith" not in condition
-            if "pool-phase.sh" not in run or benchmark_only or "publication_baseline" in condition:
+            if "pool-phase.sh" not in run or benchmark_only:
                 continue
             steps.append((step["name"], run))
         return steps
@@ -507,7 +507,6 @@ class PoolGateEndToEnd(unittest.TestCase):
                 out.mkdir(parents=True)
                 env = {**os.environ, "OKILUM_POOL_RECEIPT": str(out / "phases.json"),
                        "POOL_TEST_FAIL": ",".join(fail), "TMPDIR": str(root)}
-                env.pop("OKILUM_PUBLICATION_BASELINE", None)
                 env.pop("OKILUM_POOL_BENCHMARK", None)
                 result = subprocess.run(["bash", "scripts/ci/pool-linux-gate.sh", shard], cwd=root, env=env,
                                         capture_output=True, text=True, timeout=120)
@@ -563,7 +562,7 @@ class PoolGateEndToEnd(unittest.TestCase):
         setup = {"Verify pinned Rust toolchain", "Fetch locked public dependencies",
                  "Prepare isolated Python test dependencies"}
         conditional = {"Warm build Linux desktop offline", "Warm complete okilum-core suite offline",
-                       "Warm Linux Rust suites offline", "Compare editor publication with pinned main on this host"}
+                       "Warm Linux Rust suites offline"}
         for phase in phases - setup:
             if phase in conditional:
                 self.assertIn(f'pool-phase.sh "{phase}"', workflow, phase)

@@ -17,14 +17,41 @@ mod folder;
 mod inbox;
 pub use inbox::inbox_manager_button;
 mod grove;
+use grove::{Reading, Source};
+#[cfg(test)]
+mod grove_loading_tests;
+mod ideas;
 mod life_today;
+#[cfg(test)]
+mod project_loading_tests;
+#[cfg(test)]
+mod read_state_tests;
 mod replies;
+pub(super) mod template;
+#[cfg(test)]
+mod test_host;
 mod topic;
+mod vault_retry;
 use chat::Chat;
 pub(super) use chat::ManagerDrafts;
 pub(super) use replies::topic::TopicReplies;
+pub(super) use vault_retry::retry_vault;
+use vault_retry::Reread;
 
-const DONE_PREVIEW: usize = 4;
+/// «Done today»: how many settled one-off T3 sessions are listed and the label
+/// of the toggle that shows or hides them. They start collapsed (#3993): topic
+/// results stay on top and the raw sessions open behind one toggle.
+fn done_sessions(count: usize, expanded: bool) -> (usize, Option<String>) {
+    if count == 0 {
+        return (0, None);
+    }
+    let noun = if count == 1 { "session" } else { "sessions" };
+    if expanded {
+        (count, Some(format!("Hide {count} {noun} ▾")))
+    } else {
+        (0, Some(format!("{count} {noun} finished today ▸")))
+    }
+}
 
 #[derive(Default)]
 pub(super) struct RulesReread {
@@ -96,18 +123,38 @@ pub(super) struct Dashboard {
     inbox_question_notice: Option<&'static str>,
     manager: Option<Entity<Chat>>,
     manager_observation: Option<Subscription>,
+    /// The read-only conversation of the template entry selected instead of
+    /// `Manager` (`Bugs & Ideas`, a direction owner; #3993), shown in the
+    /// right pane in place of the Manager. The Manager chat stays the target
+    /// of rules re-reads and topic replies.
+    role_pane: Option<(Entity<Chat>, Subscription)>,
+    manager_failure: Option<&'static str>,
     manager_choice: bool,
     manager_binding_busy: bool,
     manager_binding_error: Option<String>,
+    /// `(entry id, launch title)` of a creation whose reply was lost before
+    /// the T3 sign-in or link changed; resolved only by an explicit bind or
+    /// forget.
+    manager_creation_retained: Option<(String, String)>,
     rules_reread_status: Option<RulesRereadStatus>,
     vault_sources: Option<Sources>,
     vault_blocks: Blocks,
     vault_load: Option<Task<()>>,
+    /// The last read did not reach the vault's folder.
+    vault_lost: bool,
+    vault_retry: Option<vault_retry::Retry>,
     rollup: Option<okilum_core::control_plane::RollupOutcome>,
     rollup_load: Option<Task<()>>,
+    /// Launch's queue state (`launch-queue-state/v1`) for Grove's «В работе»;
+    /// `None` until read (#3991).
+    launch_queue: Option<Vec<okilum_core::project_template::QueueStateItem>>,
+    /// Why the last queue read failed; `launch_queue` keeps the read before it.
+    launch_queue_error: Option<String>,
+    launch_queue_load: Option<Task<()>>,
     ai_news: ai_news::State,
     life_today: life_today::State,
     life_today_clock: Option<Task<()>>,
+    ideas: Option<Entity<ideas::IdeasCard>>,
     checkout_root: Option<PathBuf>,
     checkout_rules: Option<okilum_core::agent_rules::RuleStack>,
     checkout_load: Option<Task<()>>,
@@ -116,11 +163,42 @@ pub(super) struct Dashboard {
     pub(super) topic: Option<String>,
     /// The last «Спросить в теме» notice and the topic it belongs to (#3580).
     topic_notice: Option<(String, String)>,
+    /// Keys of items whose «Подробности» block is expanded (#3991).
+    pub(super) expanded_details: BTreeSet<String>,
+    /// The project template view (#3993).
+    template: template::State,
 }
 
 impl Dashboard {
+    /// Only what was read from the vault, with its loads in flight.
+    pub(super) fn vault_part(self) -> Self {
+        Self {
+            vault_sources: self.vault_sources,
+            vault_blocks: self.vault_blocks,
+            vault_load: self.vault_load,
+            vault_lost: self.vault_lost,
+            vault_retry: self.vault_retry,
+            rollup: self.rollup,
+            rollup_load: self.rollup_load,
+            launch_queue: self.launch_queue,
+            launch_queue_error: self.launch_queue_error,
+            launch_queue_load: self.launch_queue_load,
+            ai_news: self.ai_news,
+            life_today: self.life_today,
+            life_today_clock: self.life_today_clock,
+            ideas: self.ideas,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn toggle_details(&mut self, key: &str) {
+        if !self.expanded_details.remove(key) {
+            self.expanded_details.insert(key.to_owned());
+        }
+    }
     pub(super) fn update_local_identity(&self, identity: &okilum_t3::ServerIdentity, cx: &mut App) {
-        for chat in [&self.chat, &self.reply, &self.manager]
+        let role_pane = self.role_pane.as_ref().map(|(chat, _)| chat.clone());
+        for chat in [&self.chat, &self.reply, &self.manager, &role_pane]
             .into_iter()
             .flatten()
         {
@@ -238,11 +316,18 @@ fn send_t3_dashboard_rules_reread<H: Host>(
 }
 
 pub fn sync_t3_dashboard_manager<H: Host>(host: &mut H, cx: &mut Context<H>) {
+    host.navigation_mut().t3.update_folder_manager();
     sync_t3_dashboard_vault(host, None, cx);
     replies::prune(host, cx);
     if let Some(chat) = &host.navigation().t3.dashboard.manager {
         let error = chat.read(cx).linked_availability(&host.navigation().t3);
         let retain = error.is_some()
+            && !host
+                .navigation()
+                .t3
+                .active_id
+                .as_deref()
+                .is_some_and(portfolio::is_folder_entry)
             && host.navigation().t3.active_entry().is_none_or(|entry| {
                 !matches!(
                     host.navigation().t3.manager_for(entry),
@@ -258,7 +343,12 @@ pub fn sync_t3_dashboard_manager<H: Host>(host: &mut H, cx: &mut Context<H>) {
         let directory = &host.navigation().t3;
         directory
             .active_entry()
-            .filter(|_| directory.portfolio_loaded && !directory.uses_local_manager())
+            .filter(|_| {
+                directory.portfolio_loaded
+                    && directory.client.is_some()
+                    && !directory.uses_local_manager()
+                    && !directory.folder_manager_loading()
+            })
             .and_then(|entry| match directory.manager_for(entry) {
                 ManagerMatch::Found(thread) => Some(thread.clone()),
                 _ => None,
@@ -288,6 +378,7 @@ pub fn sync_t3_dashboard_manager<H: Host>(host: &mut H, cx: &mut Context<H>) {
                     let linked_bound = directory.active_entry().is_some_and(|entry| {
                         matches!(directory.portfolio_manager(entry), Ok(Some((_, Some(_)))))
                             || matches!(directory.manager_binding(entry), Some(Ok(_)))
+                            || matches!(template::manager_binding(directory, entry), Some(Ok(_)))
                     });
                     chat.enable_composer(state, directory, linked_bound, cx);
                 }
@@ -301,11 +392,28 @@ pub fn sync_t3_dashboard_manager<H: Host>(host: &mut H, cx: &mut Context<H>) {
         let dashboard = &mut host.navigation_mut().t3.dashboard;
         dashboard.manager = Some(chat);
         dashboard.manager_observation = Some(observation);
+        dashboard.manager_failure = None;
         host.set_backlinks_panel_open(true);
     } else {
+        let directory = &host.navigation().t3;
+        let entry = directory.active_entry();
+        let failure = if directory.uses_local_manager() || manager_loading(directory, entry) {
+            None
+        } else {
+            Some(manager_fallback_info(directory, entry).title)
+        };
         let dashboard = &mut host.navigation_mut().t3.dashboard;
         dashboard.manager = None;
         dashboard.manager_observation = None;
+        if let Some(reason) = failure.filter(|reason| dashboard.manager_failure != Some(*reason)) {
+            dashboard.manager_failure = Some(reason);
+            if let Some(trace) = crate::reader_diagnostics::trace(cx) {
+                trace.event(
+                    "t3_project_manager_unavailable",
+                    serde_json::json!({ "reason": reason }),
+                );
+            }
+        }
     }
 }
 
@@ -329,7 +437,19 @@ pub fn sync_t3_dashboard_vault<H: Host>(
     changes: Option<&okilum_core::Changes>,
     cx: &mut Context<H>,
 ) {
-    folder::sync_folder(host, changes.is_some(), cx);
+    read_vault(host, changes, Reread::default(), cx);
+}
+
+/// Reads the vault sources that `changes` or `reread` name, or all of them for
+/// another project, on the background executor.
+fn read_vault<H: Host>(
+    host: &mut H,
+    changes: Option<&okilum_core::Changes>,
+    reread: Reread,
+    cx: &mut Context<H>,
+) {
+    folder::sync_folder(host, changes.is_some() || reread.feeds, cx);
+    template::sync(host, changes.is_some() || reread.feeds, cx);
     let root = host.vault_root().to_path_buf();
     let directory = &mut host.navigation_mut().t3;
     let sources = directory
@@ -381,28 +501,67 @@ pub fn sync_t3_dashboard_vault<H: Host>(
         .map(|_| root.as_path());
     dashboard.ai_news.sync(
         grove_root,
-        changes.is_some_and(okilum_core::ai_news::changed),
+        reread.feeds || changes.is_some_and(okilum_core::ai_news::changed),
         okilum_core::ai_news::load,
         |host| &mut host.navigation_mut().t3.dashboard.ai_news,
         cx,
     );
     dashboard.life_today.sync(
         grove_root,
-        changes.is_some_and(okilum_core::life_today::changed),
+        reread.feeds || changes.is_some_and(okilum_core::life_today::changed),
         okilum_core::life_today::load,
         |host| &mut host.navigation_mut().t3.dashboard.life_today,
         cx,
     );
+    let ideas_changed = reread.feeds || changes.is_some_and(okilum_core::ideas::changed);
+    ideas::sync(&mut dashboard.ideas, grove_root, ideas_changed, cx);
     if scope_changed {
         dashboard.life_today_clock = grove_root.map(|_| life_today::watch_date(cx));
         dashboard.vault_sources = sources.clone();
         dashboard.vault_load.take();
+        dashboard.vault_retry.take();
+        dashboard.vault_lost = false;
         dashboard.vault_blocks = Blocks::default();
         dashboard.rollup_load.take();
         dashboard.rollup = None;
+        dashboard.launch_queue_load.take();
+        dashboard.launch_queue = None;
+        dashboard.launch_queue_error = None;
     }
     if sources.as_ref().is_some_and(Sources::is_vault_root)
-        && (scope_changed || changes.is_some_and(okilum_core::control_plane::rollup_changed))
+        && (scope_changed
+            || reread.queue
+            || changes.is_some_and(okilum_core::project_template::queue_state_changed))
+    {
+        let queue_root = root.clone();
+        dashboard.launch_queue_load = Some(cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    okilum_core::project_template::WorkQueue::in_vault(&queue_root)
+                        .state_items()
+                        .map_err(|error| format!("{error:#}"))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let dashboard = &mut this.navigation_mut().t3.dashboard;
+                dashboard.launch_queue_load = None;
+                match outcome {
+                    Ok(items) => {
+                        dashboard.launch_queue = Some(items);
+                        dashboard.launch_queue_error = None;
+                    }
+                    Err(error) => dashboard.launch_queue_error = Some(error),
+                }
+                vault_retry::after_read(this, false, cx);
+                cx.notify();
+            });
+        }));
+    }
+    if sources.as_ref().is_some_and(Sources::is_vault_root)
+        && (scope_changed
+            || reread.rollup
+            || changes.is_some_and(okilum_core::control_plane::rollup_changed))
     {
         let rollup_root = root.clone();
         dashboard.rollup_load = Some(cx.spawn(async move |this, cx| {
@@ -411,12 +570,16 @@ pub fn sync_t3_dashboard_vault<H: Host>(
                 .spawn(async move { okilum_core::control_plane::load_rollup(&rollup_root) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.navigation_mut().t3.dashboard.rollup = Some(outcome);
+                let dashboard = &mut this.navigation_mut().t3.dashboard;
+                dashboard.rollup_load = None;
+                dashboard.rollup = Some(outcome);
+                vault_retry::after_read(this, false, cx);
                 cx.notify();
             });
         }));
     }
     if !scope_changed
+        && !reread.blocks
         && !changes.is_some_and(|changes| {
             sources
                 .as_ref()
@@ -435,10 +598,17 @@ pub fn sync_t3_dashboard_vault<H: Host>(
             .await;
         let _ = this.update(cx, |this, cx| {
             let dashboard = &mut this.navigation_mut().t3.dashboard;
-            dashboard.vault_blocks = result;
+            dashboard.vault_load = None;
+            // `rules` is set by every load that reached the vault.
+            dashboard.vault_lost = result.rules.is_none();
+            let failed = dashboard.blocks_failed();
+            let previous = std::mem::take(&mut dashboard.vault_blocks);
+            dashboard.vault_blocks = result.after(previous);
+            let recovered = failed && !dashboard.blocks_failed();
             if matches!(dashboard.rules_reread_status, Some(RulesRereadStatus::Sent)) {
                 dashboard.rules_reread_status = None;
             }
+            vault_retry::after_read(this, recovered, cx);
             cx.notify();
         });
     }));
@@ -446,22 +616,20 @@ pub fn sync_t3_dashboard_vault<H: Host>(
 
 pub fn render_t3_dashboard_manager<H: Host>(host: &H, cx: &mut Context<H>) -> Option<AnyElement> {
     let directory = &host.navigation().t3;
+    if let Some((chat, _)) = &directory.dashboard.role_pane {
+        return Some(chat.clone().into_any_element());
+    }
     if let Some(chat) = &directory.dashboard.manager {
         return Some(chat.clone().into_any_element());
     }
-    if directory
-        .active_id
-        .as_deref()
-        .is_some_and(|id| !portfolio::is_folder_entry(id))
-        && !directory.uses_local_manager()
-    {
+    if !directory.uses_local_manager() {
         return Some(render_t3_dashboard_manager_fallback(host, cx));
     }
     None
 }
 
 struct ManagerFallback {
-    title: String,
+    title: &'static str,
     detail: String,
     show_retry: bool,
     show_settings: bool,
@@ -473,74 +641,119 @@ fn manager_fallback_info(directory: &Directory, entry: Option<&T3Entry>) -> Mana
     let mut show_settings = false;
     let mut show_open_in_t3 = false;
 
-    let (title, detail) = if let Some(error) = &directory.error {
+    let folder = entry.filter(|entry| portfolio::is_folder_entry(&entry.id));
+    let connection_error = directory
+        .error
+        .as_deref()
+        .or_else(|| entry.and_then(|entry| directory.thread_error(entry)))
+        .or_else(|| folder.and_then(|entry| directory.folder_manager_link_error(entry)));
+    let (title, detail) = if let Some(error) = connection_error {
         show_retry = true;
         show_settings = true;
-        let auth_related = error.contains("Sign in")
-            || error.contains("T3 connection")
+        show_open_in_t3 = entry.is_some_and(|entry| entry.peer.is_some());
+        let auth_related = error == "not connected to T3"
+            || error.contains("Sign in")
             || error.contains("Pair")
             || error.contains("expired")
-            || error.contains("Expired");
-        let title = if auth_related {
-            "Connect to T3"
+            || error.contains("credential")
+            || error.contains("signed in")
+            || error.contains("revoked")
+            || error.contains("HTTP 401")
+            || error.contains("HTTP 403");
+        let (title, action) = if error == NO_CONNECTION {
+            (
+                "T3 connection not configured",
+                "Open T3 Settings and select a connection.",
+            )
+        } else if auth_related {
+            (
+                "T3 authentication required",
+                "Check your sign-in and pairing in T3 Settings.",
+            )
         } else {
-            "T3 manager unavailable"
+            (
+                "T3 connection failed",
+                "Check that the T3 server and its linked environments are reachable, then retry.",
+            )
         };
-        (title.to_owned(), error.clone())
-    } else if let Some(error) = entry.and_then(|entry| directory.thread_error(entry)) {
-        show_retry = true;
-        show_open_in_t3 = true;
-        ("T3 manager unavailable".to_owned(), error.to_owned())
+        (title, format!("{error} {action}"))
     } else if directory.client.is_none() {
         show_retry = true;
         show_settings = true;
         show_open_in_t3 = entry.is_some();
         (
-            "Connect to T3".to_owned(),
+            "Connect to T3",
             "Pair Okilum with T3 to load the manager thread.".to_owned(),
         )
     } else if let Some(entry) = entry {
-        show_open_in_t3 = true;
+        show_open_in_t3 = folder.is_none() || entry.project.appearance.executor_project.is_some();
+        let project = linked::raw_project_id(entry);
         match directory.manager_for(entry) {
-            ManagerMatch::Unavailable(id) => (
-                "Bound manager unavailable".to_owned(),
-                format!("T3 did not list the bound thread {id}."),
-            ),
-            ManagerMatch::InvalidBinding(error) => {
-                ("Invalid manager binding".to_owned(), error.to_owned())
+            ManagerMatch::Unavailable(id) => {
+                show_retry = true;
+                let scope = if folder.is_some() {
+                    "the goal's T3 environment scope".to_owned()
+                } else {
+                    let project = directory
+                        .manager_binding(entry)
+                        .and_then(|binding| binding.as_ref().ok())
+                        .and_then(|binding| binding.project_id.as_deref())
+                        .unwrap_or(project);
+                    format!("T3 project {project}")
+                };
+                (
+                    "Manager thread missing",
+                    format!("Bound thread {id} did not match in {scope}. Check manager_thread and the T3 environment, then retry."),
+                )
             }
+            ManagerMatch::InvalidBinding(error) => ("Invalid manager binding", error.to_owned()),
             ManagerMatch::Conflict {
                 portfolio,
                 manifest,
                 manifest_project,
             } => (
-                "Conflicting manager bindings".to_owned(),
+                "Conflicting manager bindings",
                 format!(
                     "Portfolio: {}. Manifest: {manifest} (project {manifest_project}).",
                     portfolio.unwrap_or("no thread"),
                 ),
             ),
             ManagerMatch::Ambiguous => (
-                "Multiple manager threads".to_owned(),
+                "Multiple manager threads",
                 format!(
-                    "More than one open manager thread matches {}.",
+                    "More than one open pinned or manager-named thread matches T3 project {} ({project}).",
                     entry.project.name
                 ),
             ),
-            ManagerMatch::None | ManagerMatch::Found(_) => (
-                "No manager thread".to_owned(),
-                format!(
-                    "No open T3 manager thread found for {}.",
-                    entry.project.name
-                ),
+            ManagerMatch::None => (
+                "No manager thread",
+                if folder.is_some() {
+                    "No T3 project is available for this goal and no Manager thread is bound. Set manager_thread under this goal in goals.yaml, then retry.".to_owned()
+                } else {
+                    let rule = if directory.portfolio.is_none() {
+                        "No manager binding is set in the project manifest. No open pinned or manager-named thread matched. A portfolio is required to bind a Manager."
+                    } else {
+                        "No manager binding is set in the portfolio or project manifest."
+                    };
+                    let environment = entry
+                        .peer
+                        .as_ref()
+                        .or(directory.identity.as_ref())
+                        .map_or("the connected environment", |identity| identity.label.as_str());
+                    format!("T3 project {} ({project}) on {environment}. {rule}", entry.project.name)
+                },
+            ),
+            ManagerMatch::Found(thread) => (
+                "Manager unavailable",
+                format!("T3 project {project} matched thread {}, but the conversation could not open.", thread.id),
             ),
         }
     } else {
         show_retry = true;
         show_settings = true;
         (
-            "Manager unavailable".to_owned(),
-            "This project is not currently available in T3.".to_owned(),
+            "T3 project missing",
+            "Check the project in T3, then retry or reopen it from Projects.".to_owned(),
         )
     };
 
@@ -553,10 +766,20 @@ fn manager_fallback_info(directory: &Directory, entry: Option<&T3Entry>) -> Mana
     }
 }
 
+fn manager_loading(directory: &Directory, entry: Option<&T3Entry>) -> bool {
+    directory.loading
+        || !directory.portfolio_loaded
+        || directory.folder_manager_loading()
+        || entry.is_some_and(|entry| {
+            directory.linked_project_loading(entry) || template::loading(directory, entry)
+        })
+}
+
 fn rules_reread_fallback(directory: &Directory, entry: &T3Entry, cx: &App) -> Option<String> {
     if directory.error.is_some()
         || directory.thread_error(entry).is_some()
         || directory.client.is_none()
+        || directory.folder_manager_link_error(entry).is_some()
     {
         return Some(manager_fallback_info(directory, Some(entry)).detail);
     }
@@ -585,10 +808,7 @@ fn render_t3_dashboard_manager_fallback<H: Host>(host: &H, cx: &mut Context<H>) 
     let directory = &host.navigation().t3;
     let palette = okilum_shell_kit::brand::palette(cx);
     let entry = directory.active_entry();
-    if directory.loading
-        || !directory.portfolio_loaded
-        || entry.is_some_and(|entry| directory.linked_project_loading(entry))
-    {
+    if manager_loading(directory, entry) {
         return div()
             .p_4()
             .text_sm()
@@ -654,6 +874,19 @@ fn render_t3_dashboard_manager_fallback<H: Host>(host: &H, cx: &mut Context<H>) 
         .into_any_element()
 }
 
+/// The Grove root Пульт is a portfolio overview: without a bound Manager it
+/// shows no Manager pane at all (no empty «No manager thread» column, no
+/// «Create manager thread»). The saved panel layout is not changed.
+pub fn hides_t3_dashboard_manager<H: Host>(host: &H) -> bool {
+    let directory = &host.navigation().t3;
+    viewing_t3_dashboard(host)
+        && directory.dashboard.manager.is_none()
+        && directory.active_entry().is_some_and(|entry| {
+            entry.vault_folder.as_deref() == Some(host.vault_root())
+                && matches!(directory.manager_for(entry), ManagerMatch::None)
+        })
+}
+
 pub fn has_t3_dashboard_manager<H: Host>(host: &H) -> bool {
     host.navigation().t3.dashboard.manager.is_some()
 }
@@ -699,10 +932,14 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
     let blocks = &directory.dashboard.vault_blocks;
     let palette = okilum_shell_kit::brand::palette(cx);
     let is_grove = entry.vault_folder.as_deref() == Some(host.vault_root());
-    let overview = if is_grove {
-        grove::cards(host, entry, cx)
+    // Grove: «Нужно от меня» and «В работе» right under the header, above
+    // the day plan and news, so new decisions and current work are on the
+    // first screen of a laptop (#3582).
+    let (first, overview) = if is_grove {
+        let cards = grove::cards(host, entry, cx);
+        (cards.first, cards.rest)
     } else {
-        project_cards(host, entry, cx)
+        (Vec::new(), project_cards(host, entry, cx))
     };
     let rules_card = if let Some(rules) = entry.vault_folder.as_ref().and(blocks.rules.as_ref()) {
         Some(rules_card::<H>(host, entry, rules, cx))
@@ -712,7 +949,7 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
         directory.dashboard.checkout_root.as_ref(),
         directory.dashboard.checkout_rules.as_ref(),
     ) {
-        Some(checkout_rules_card::<H>(checkout, rules, cx))
+        Some(checkout_rules_card(host, checkout, rules, cx))
     } else {
         None
     };
@@ -720,7 +957,7 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
         .vault_folder
         .as_ref()
         .and(blocks.skills.as_ref())
-        .map(|skills| skills_card::<H>(skills, cx));
+        .map(|skills| skills_card(host, skills, cx));
     div()
         .id("t3-project-overview")
         .size_full()
@@ -735,9 +972,21 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
                 .py_5()
                 .gap_3()
                 .child(t3_project_header(host, entry, cx))
+                .when(!first.is_empty(), |view| {
+                    view.child(div().grid().grid_cols(2).gap_3().w_full().children(first))
+                })
+                .children(template::render(host, entry, cx))
                 .when(is_grove, |view| {
-                    view.child(life_today::render(&directory.dashboard.life_today, cx))
-                        .child(ai_news::render(&directory.dashboard.ai_news, cx))
+                    view.child(life_today::render(
+                        host,
+                        &directory.dashboard.life_today,
+                        cx,
+                    ))
+                    .child(ai_news::render(
+                        host,
+                        &directory.dashboard.ai_news,
+                        cx,
+                    ))
                 })
                 .children(folder::render_folder_offer(host, cx))
                 .when_some(directory.thread_error(entry), |view, error| {
@@ -781,12 +1030,21 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
         .into_any_element()
 }
 
+const QUESTIONS_EARLIER_KEY: &str = "t3-questions-earlier";
+
 fn project_cards<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> Vec<gpui::Div> {
     let directory = &host.navigation().t3;
     let blocks = &directory.dashboard.vault_blocks;
     let palette = okilum_shell_kit::brand::palette(cx);
     let threads: Vec<_> = directory.threads_for(entry).collect();
     let manager = directory.manager_for(entry).thread_id();
+    let threads_read = Reading::threads(directory.project_threads_complete(entry));
+    let activity_loading =
+        threads_read == Reading::Loading || manager_loading(directory, Some(entry));
+    let activity_unavailable = directory.error.is_some()
+        || threads_read != Reading::Done
+        || (portfolio::is_folder_entry(&entry.id)
+            && entry.project.appearance.executor_project.is_none());
     let now = chrono::Local::now();
     // The Manager's own question is answered in the Manager panel; the block
     // lists it under Running now, as in the mockup.
@@ -823,14 +1081,29 @@ fn project_cards<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> Vec
     done.sort_by_key(|thread| std::cmp::Reverse(thread.settled_at.as_deref().and_then(parse_date)));
 
     let expanded = directory.dashboard.expanded;
-    let remaining = done.len().saturating_sub(DONE_PREVIEW);
-    let visible = if expanded { done.len() } else { DONE_PREVIEW };
+    let (visible, done_toggle) = done_sessions(done.len(), expanded);
     let fold = topic::fold(host);
-    let topic_done_empty =
-        fold.is_none_or(|fold| view::done_today(fold, now.date_naive(), &chrono::Local).is_empty());
-    let topic_waiting = fold.map_or_else(Vec::new, |fold| topic::waiting_rows::<H>(fold, cx));
+    // Also without a topic, so an unreadable log is named (#4233).
+    let topic_waiting = blocks
+        .control_plane
+        .as_ref()
+        .map_or_else(Vec::new, |fold| topic::waiting_rows::<H>(fold, cx));
+    let items_read = vault_reading(host, entry);
+    let questions_read = if blocks.questions_unread {
+        Reading::Failed(Source::Questions)
+    } else {
+        Reading::Done
+    };
+    let waiting_read = match items_read {
+        Reading::Loading => Reading::Loading,
+        // Its first row already names an unreadable log.
+        _ => questions_read.and(threads_read),
+    };
     let topic_done = fold.map_or_else(Vec::new, |fold| topic::done_rows::<H>(fold, cx));
-    let has_waiting = blocks.questions.is_some()
+    let has_waiting = blocks
+        .questions
+        .as_ref()
+        .is_some_and(|q| !q.items.is_empty())
         || !topic_waiting.is_empty()
         || !waiting.is_empty()
         || !failed.is_empty()
@@ -870,15 +1143,44 @@ fn project_cards<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> Vec
                 .reviews
                 .iter()
                 .enumerate()
-                .map(|(index, note)| review_row::<H>(index, &note.title, &note.path, cx)),
+                .map(|(index, note)| review_row(host, index, &note.title, &note.path, cx)),
         )
-        .when(!has_waiting, |card| {
-            card.child(empty(
+        .children(read_state(
+            "Waiting for you",
+            waiting_read,
+            has_waiting,
+            (
                 "Nothing is waiting for you.",
                 "Open questions from ops/oleg-questions.md and T3 threads that ask for your input appear here.",
-                cx,
-            ))
-        });
+            ),
+            cx,
+        ))
+        // Lines the manager already marked answered or closed stay out
+        // of the first screen (#3582), one click away.
+        .when_some(
+            blocks
+                .questions
+                .as_ref()
+                .filter(|questions| !questions.earlier.is_empty()),
+            |card, questions| {
+                let open = directory
+                    .dashboard
+                    .expanded_details
+                    .contains(QUESTIONS_EARLIER_KEY);
+                card.child(topic::earlier_toggle::<H>(
+                    QUESTIONS_EARLIER_KEY.to_owned(),
+                    questions.earlier.len(),
+                    ("answered question", "answered questions"),
+                    open,
+                    cx,
+                ))
+                .when(open, |card| {
+                    card.children(questions.earlier.iter().map(|title| {
+                        replies::answered_question_row::<H>(title, cx)
+                    }))
+                })
+            },
+        );
 
     let running_card = card("Running now", "project threads in T3", cx)
         .children(running.iter().map(|(thread, child)| {
@@ -946,11 +1248,20 @@ fn project_cards<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> Vec
         .when(
             running.is_empty() && open.is_empty() && done.is_empty(),
             |card| {
-                card.child(empty(
-                    "No threads are running.",
-                    "Threads this project runs in T3 appear here with their PRs and checks.",
-                    cx,
-                ))
+                let (title, detail) = if activity_loading {
+                    ("Loading T3 activity…", "")
+                } else if activity_unavailable {
+                    (
+                        "T3 activity unavailable.",
+                        "See the Manager panel for details.",
+                    )
+                } else {
+                    (
+                        "No threads are running.",
+                        "Threads this project runs in T3 appear here with their PRs and checks.",
+                    )
+                };
+                card.child(empty(title, detail, cx))
             },
         );
 
@@ -965,12 +1276,7 @@ fn project_cards<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> Vec
         cx,
     )
     .children(topic_done)
-    .children(
-        done.iter()
-            .take(visible)
-            .map(|thread| t3_thread_row::<H>(thread, RowKind::Done, now, cx)),
-    )
-    .when(remaining > 0, |card| {
+    .when_some(done_toggle, |card, label| {
         card.child(
             div()
                 .id("t3-done-more")
@@ -978,11 +1284,7 @@ fn project_cards<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> Vec
                 .text_color(palette.text_muted)
                 .cursor_pointer()
                 .hover(|row| row.text_color(palette.text))
-                .child(if expanded {
-                    "Show less".to_string()
-                } else {
-                    format!("{remaining} more finished today ▸")
-                })
+                .child(label)
                 .on_click(cx.listener(|this: &mut H, _, _, cx| {
                     let dashboard = &mut this.navigation_mut().t3.dashboard;
                     dashboard.expanded = !dashboard.expanded;
@@ -990,29 +1292,28 @@ fn project_cards<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> Vec
                 })),
         )
     })
-    .when(done_empty, |card| {
-        card.child(empty(
+    .children(
+        done.iter()
+            .take(visible)
+            .map(|thread| t3_thread_row::<H>(thread, RowKind::Done, now, cx)),
+    )
+    .children(read_state(
+        "Done today",
+        items_read.and(threads_read),
+        !done_empty,
+        (
             "Nothing finished today yet.",
             "Threads settled today and their merged PRs appear here.",
-            cx,
-        ))
-    });
+        ),
+        cx,
+    ));
 
     let notes_card = if let Some(fold) = fold {
-        topic::topics_card::<H>(fold, cx)
+        topic::topics_card::<H>(fold, &directory.dashboard.expanded_details, cx)
     } else {
         recent_notes_card(host, entry, now, cx)
     };
-    let threads_available = directory.thread_error(entry).is_none();
-    [
-        (threads_available || has_waiting).then_some(waiting_card),
-        threads_available.then_some(running_card),
-        (threads_available || !topic_done_empty).then_some(done_card),
-        Some(notes_card),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
+    vec![waiting_card, running_card, done_card, notes_card]
 }
 
 fn recent_notes_card<H: Host>(
@@ -1036,7 +1337,8 @@ fn recent_notes_card<H: Host>(
                         date.format("%d.%m").to_string()
                     }
                 });
-                t3_dashboard_note_row::<H>(
+                t3_dashboard_note_row(
+                    host,
                     format!("t3-recent-{index}"),
                     &note.title,
                     &note.path,
@@ -1044,13 +1346,21 @@ fn recent_notes_card<H: Host>(
                     cx,
                 )
             }))
-            .when(blocks.notes.is_empty(), |card| {
-                card.child(empty(
+            .children(read_state(
+                "Notes",
+                match vault_reading(host, entry) {
+                    // `rules` is set by every load that reached the vault.
+                    Reading::Failed(_) if blocks.rules.is_none() => Reading::Failed(Source::Folder),
+                    Reading::Failed(_) => Reading::Done,
+                    reading => reading,
+                },
+                !blocks.notes.is_empty(),
+                (
                     "No notes yet.",
                     "Notes from the project's vault folder and its log appear here, newest first.",
-                    cx,
-                ))
-            })
+                ),
+                cx,
+            ))
             .child(h_flex().child(t3_dashboard_files(
                 host,
                 "t3-project-all-notes",
@@ -1194,7 +1504,7 @@ fn rules_card<H: Host>(
             } else {
                 "unreadable".to_owned()
             };
-            t3_dashboard_note_row::<H>(format!("t3-rules-{index}"), &path, &path, Some(size), cx)
+            t3_dashboard_note_row(host, format!("t3-rules-{index}"), &path, &path, Some(size), cx)
         }))
         .children(offer)
         .when(layers.is_empty(), |card| {
@@ -1222,6 +1532,7 @@ fn checkout_rule_label(layer: &okilum_core::agent_rules::Layer) -> String {
 }
 
 fn checkout_rules_card<H: Host>(
+    host: &H,
     checkout: &Path,
     rules: &okilum_core::agent_rules::RuleStack,
     cx: &mut Context<H>,
@@ -1257,14 +1568,16 @@ fn checkout_rules_card<H: Host>(
             };
             let checkout = checkout.to_path_buf();
             let relative = layer.path.clone();
-            h_flex()
+            let preview = checkout.join(&relative);
+            let preview_path = preview.strip_prefix(host.vault_root()).unwrap_or(&preview);
+            let row = h_flex()
                 .id(SharedString::from(format!("t3-checkout-rules-{index}")))
                 .w_full()
                 .gap_2()
                 .py(px(5.))
                 .cursor_pointer()
                 .hover(|row| row.text_color(palette.link))
-                .child(div().flex_1().min_w_0().text_ellipsis().child(label))
+                .child(div().flex_1().min_w_0().text_ellipsis().child(label.clone()))
                 .child(
                     div()
                         .flex_none()
@@ -1280,7 +1593,8 @@ fn checkout_rules_card<H: Host>(
                             cx.notify();
                         }
                     }
-                }))
+                }));
+            host.dashboard_note_preview(row, &okilum_core::vault::note_path(preview_path), label)
         }))
         .when(layers.is_empty() && rules.diagnostics.is_empty(), |card| {
             card.child(empty(
@@ -1327,7 +1641,7 @@ fn linked_rules_card<H: Host>(machine: &str, cx: &mut Context<H>) -> gpui::Div {
         )
 }
 
-fn skills_card<H: Host>(snapshot: &Snapshot, cx: &mut Context<H>) -> gpui::Div {
+fn skills_card<H: Host>(host: &H, snapshot: &Snapshot, cx: &mut Context<H>) -> gpui::Div {
     let palette = okilum_shell_kit::brand::palette(cx);
     card("Skills", "", cx)
         .children(snapshot.diagnostics.iter().map(|diagnostic| {
@@ -1340,7 +1654,7 @@ fn skills_card<H: Host>(snapshot: &Snapshot, cx: &mut Context<H>) -> gpui::Div {
             let source = skill.source.clone();
             let tag = pill(skill.provider.folder(), Tone::Neutral, cx);
             let description = skill.description.lines().next().map(str::to_owned);
-            item_row(Some(tag), skill.name.clone(), description, cx)
+            let row = item_row(Some(tag), skill.name.clone(), description, cx)
                 .id(("t3-skill", index))
                 .cursor_pointer()
                 .hover(|row| row.text_color(palette.link))
@@ -1358,7 +1672,12 @@ fn skills_card<H: Host>(snapshot: &Snapshot, cx: &mut Context<H>) -> gpui::Div {
                             cx.notify();
                         }
                     }
-                }))
+                }));
+            host.dashboard_note_preview(
+                row,
+                &okilum_core::vault::note_path(&skill.source),
+                skill.name.clone(),
+            )
         }))
         .when(
             snapshot.skills.is_empty() && snapshot.diagnostics.is_empty(),
@@ -1412,6 +1731,59 @@ fn card<H: Host>(
         )
 }
 
+/// The vault read behind the dashboard of `entry`. A project without a folder
+/// in this vault has nothing to read there.
+fn vault_reading<H: Host>(host: &H, entry: &T3Entry) -> Reading {
+    let in_vault = entry
+        .vault_folder
+        .as_deref()
+        .is_some_and(|folder| Sources::new(host.vault_root(), folder).is_some());
+    let blocks = &host.navigation().t3.dashboard.vault_blocks;
+    if in_vault {
+        Reading::items(blocks.control_plane.as_ref())
+    } else {
+        Reading::Done
+    }
+}
+
+/// What `card` says next to its rows (#4233): that they are being read, that a
+/// read failed or, only after a completed read without rows, `nothing`.
+fn read_state<H: Host>(
+    card: &'static str,
+    reading: Reading,
+    has_rows: bool,
+    nothing: (&'static str, &'static str),
+    cx: &mut Context<H>,
+) -> Option<gpui::Div> {
+    let (state, (title, detail)) = match reading {
+        Reading::Done if has_rows => return None,
+        Reading::Done => ("empty", nothing),
+        Reading::Loading => ("loading", ("Loading…", "")),
+        Reading::Failed(source) => (
+            "failed",
+            match source {
+                Source::Items => (
+                    "The item logs could not be read.",
+                    "Results may be missing here. «Waiting for you» names the log.",
+                ),
+                Source::Threads => (
+                    "T3 activity unavailable.",
+                    "See the Manager panel for details.",
+                ),
+                Source::Questions => (
+                    "The questions could not be read.",
+                    "Check ops/oleg-questions.md in the project's folder.",
+                ),
+                Source::Folder => (
+                    "The project's folder could not be read.",
+                    "Check that the vault is available.",
+                ),
+            },
+        ),
+    };
+    Some(empty(title, detail, cx).debug_selector(move || format!("{card}: {state}")))
+}
+
 /// A designed empty state: what is missing, then where it comes from.
 fn empty<H: Host>(title: &'static str, detail: &'static str, cx: &mut Context<H>) -> gpui::Div {
     let palette = okilum_shell_kit::brand::palette(cx);
@@ -1427,7 +1799,7 @@ fn empty<H: Host>(title: &'static str, detail: &'static str, cx: &mut Context<H>
         )
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tone {
     Neutral,
     Warning,
@@ -1487,34 +1859,35 @@ fn builds_row<H: Host>(host: &H, blocks: &Blocks, cx: &mut Context<H>) -> impl I
             let label = chrono::NaiveDate::parse_from_str(&daily.title, "%Y-%m-%d")
                 .map(|date| format!("daily {} ↗", date.format("%d.%m")))
                 .unwrap_or_else(|_| "daily ↗".into());
-            let _ = host;
-            row.child(
-                chip()
-                    .id("t3-project-daily")
-                    .text_color(palette.text_muted)
-                    .cursor_pointer()
-                    .hover(|chip| chip.text_color(palette.text))
-                    .child(label)
-                    .on_click(cx.listener(move |this: &mut H, _, window, cx| {
-                        this.open_dashboard_note(&path, window, cx);
-                    })),
-            )
+            let daily_row = chip()
+                .id("t3-project-daily")
+                .text_color(palette.text_muted)
+                .cursor_pointer()
+                .hover(|chip| chip.text_color(palette.text))
+                .child(label)
+                .on_click(cx.listener(move |this: &mut H, _, window, cx| {
+                    this.open_dashboard_note(&path, window, cx);
+                }));
+            row.child(host.dashboard_note_preview(daily_row, &daily.path, daily.title.clone()))
         })
 }
 
 fn review_row<H: Host>(
+    host: &H,
     index: usize,
     title: &str,
     path: &str,
     cx: &mut Context<H>,
 ) -> impl IntoElement {
     let path = path.to_owned();
-    item_row(
+    let preview_path = path.clone();
+    let row = item_row(
         Some(pill("try", Tone::Success, cx)),
         title.to_owned(),
         Some("ready to review".into()),
         cx,
     )
+    .id(("t3-review-row", index))
     .child(
         Button::new(SharedString::from(format!("t3-review-open-{index}")))
             .small()
@@ -1523,7 +1896,8 @@ fn review_row<H: Host>(
             .on_click(cx.listener(move |this: &mut H, _, window, cx| {
                 this.open_dashboard_note(&path, window, cx);
             })),
-    )
+    );
+    host.dashboard_note_preview(row, &preview_path, title.into())
 }
 
 /// tag · title over a muted meta line · trailing action.
@@ -1559,6 +1933,7 @@ pub(super) fn item_row<H: Host>(
 }
 
 fn t3_dashboard_note_row<H: Host>(
+    host: &H,
     id: String,
     title: &str,
     path: &str,
@@ -1567,7 +1942,8 @@ fn t3_dashboard_note_row<H: Host>(
 ) -> impl IntoElement {
     let path = path.to_owned();
     let palette = okilum_shell_kit::brand::palette(cx);
-    h_flex()
+    let preview_path = path.clone();
+    let row = h_flex()
         .id(SharedString::from(id))
         .w_full()
         .gap_2()
@@ -1590,7 +1966,8 @@ fn t3_dashboard_note_row<H: Host>(
         }))
         .on_click(cx.listener(move |this: &mut H, _, window, cx| {
             this.open_dashboard_note(&path, window, cx);
-        }))
+        }));
+    host.dashboard_note_preview(row, &preview_path, title.into())
 }
 
 fn t3_dashboard_files<H: Host>(
@@ -1721,11 +2098,17 @@ fn t3_project_header<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) ->
                         .map_or("No vault", |issue| issue.label());
                     bar.child(pill(label, Tone::Neutral, cx))
                 })
-                .when(!portfolio::is_folder_entry(&entry.id), |bar| {
-                    bar.child(link_pill("t3-project-open", "Open in T3 ↗", cx).on_click(
-                        cx.listener(|this: &mut H, _, _, cx| open_t3_project_in_desktop(this, cx)),
-                    ))
-                }),
+                .when(
+                    !portfolio::is_folder_entry(&entry.id)
+                        || entry.project.appearance.executor_project.is_some(),
+                    |bar| {
+                        bar.child(link_pill("t3-project-open", "Open in T3 ↗", cx).on_click(
+                            cx.listener(|this: &mut H, _, _, cx| {
+                                open_t3_project_in_desktop(this, cx)
+                            }),
+                        ))
+                    },
+                ),
         )
 }
 
@@ -1739,7 +2122,9 @@ pub fn open_t3_project_in_desktop<H: Host>(host: &mut H, cx: &mut Context<H>) {
             let Some(entry) = directory.active_entry() else {
                 return;
             };
-            if portfolio::is_folder_entry(&entry.id) {
+            if portfolio::is_folder_entry(&entry.id)
+                && entry.project.appearance.executor_project.is_none()
+            {
                 return;
             }
             let threads: Vec<_> = directory.threads_for(entry).collect();
@@ -1931,49 +2316,87 @@ fn thread_row<H: Host>(
             })
             .collect()
     };
-    h_flex()
-        .w_full()
+    // One pill sits beside the title, as in the mockup. More pills wrap on
+    // their own line under the text: beside it they would take the row's
+    // width and squeeze the title and «running · model · age» into a
+    // one-letter column (#3993, six PR pills on idunn).
+    let inline_pills = pills.len() <= 1;
+    let text_indent = if dot_color.is_some() { 15. } else { 0. };
+    let main = h_flex()
+        .id(SharedString::from(format!("t3-dashboard-thread-{id}")))
+        .flex_1()
         .min_w_0()
         .items_start()
         .gap_2()
+        .py(px(5.))
+        .cursor_pointer()
+        .hover(|row| row.text_color(palette.link))
+        .children(dot_color.map(|color| div().pt(px(7.)).child(dot(color))))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .debug_selector(|| "t3-thread-row-title".into())
+                        .min_w_0()
+                        .line_clamp(2)
+                        .child(title),
+                )
+                .when(!meta.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .debug_selector(|| "t3-thread-row-meta".into())
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .text_color(palette.text_muted)
+                            .child(meta),
+                    )
+                }),
+        )
+        .on_click(cx.listener(move |this: &mut H, _, window, cx| {
+            if let Some(project) = project.as_deref() {
+                super::enter_t3_project_thread(this, project, &id, window, cx);
+            } else {
+                open_dashboard_thread(this, &id, cx);
+            }
+        }));
+    let (beside, below) = if inline_pills {
+        (pills, Vec::new())
+    } else {
+        (Vec::new(), pills)
+    };
+    v_flex()
+        .w_full()
+        .min_w_0()
         .when(
             matches!(kind, RowKind::Running { child: true, .. }),
             |row| row.pl_4(),
         )
         .child(
             h_flex()
-                .id(SharedString::from(format!("t3-dashboard-thread-{id}")))
-                .flex_1()
+                .w_full()
                 .min_w_0()
                 .items_start()
                 .gap_2()
-                .py(px(5.))
-                .cursor_pointer()
-                .hover(|row| row.text_color(palette.link))
-                .children(dot_color.map(|color| div().pt(px(7.)).child(dot(color))))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().min_w_0().line_clamp(2).child(title))
-                        .when(!meta.is_empty(), |row| {
-                            row.child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(palette.text_muted)
-                                    .child(meta),
-                            )
-                        }),
-                )
-                .on_click(cx.listener(move |this: &mut H, _, window, cx| {
-                    if let Some(project) = project.as_deref() {
-                        super::enter_t3_project_thread(this, project, &id, window, cx);
-                    } else {
-                        open_dashboard_thread(this, &id, cx);
-                    }
-                })),
+                .child(main)
+                .when(!beside.is_empty(), |row| {
+                    row.child(h_flex().flex_none().pt(px(6.)).gap_1().children(beside))
+                }),
         )
-        .child(h_flex().flex_none().pt(px(6.)).gap_1().children(pills))
+        .when(!below.is_empty(), |row| {
+            row.child(
+                h_flex()
+                    .debug_selector(|| "t3-thread-row-pills".into())
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .gap_1()
+                    .pl(px(text_indent))
+                    .pb(px(5.))
+                    .children(below),
+            )
+        })
 }
 
 /// Opens a control-plane topic (an `okilum://control-plane` link, #3578) in
@@ -1988,7 +2411,9 @@ pub fn open_t3_dashboard_topic<H: Host>(
     cx: &mut Context<H>,
 ) {
     if !reader_features::enabled(reader_features::Feature::Agents, cx) {
-        host.set_link_notice("Topic links open in the Пульт; turn on Agents in Settings.".into());
+        host.set_link_notice(
+            "Topic links open in the Dashboard; turn on Agents in Settings.".into(),
+        );
         cx.notify();
         return;
     }
@@ -2226,7 +2651,7 @@ fn running_threads<'a>(threads: &[&'a Thread], manager: Option<&str>) -> Vec<(&'
 #[cfg(test)]
 mod tests {
     use super::super::manager::find_named_manager;
-    use super::{buckets, catalog, ManagerMatch, PathBuf, Project, T3Entry, Thread};
+    use super::{buckets, catalog, done_sessions, ManagerMatch, PathBuf, Project, T3Entry, Thread};
 
     fn entry(name: &str) -> T3Entry {
         T3Entry {
@@ -2238,6 +2663,7 @@ mod tests {
             vault_name: None,
             linked_vault_issue: None,
             workspace_root: None,
+            local_workspace: None,
             sort_name: None,
             cadence: None,
             archived: false,
@@ -2305,9 +2731,29 @@ mod tests {
         }
     }
 
+    /// #3993: settled one-off sessions start collapsed behind one toggle, so a
+    /// day of `/root/…_measure` sessions does not crowd out topic results.
+    #[test]
+    fn done_today_sessions_start_collapsed_behind_one_toggle() {
+        assert_eq!(done_sessions(0, false), (0, None));
+        assert_eq!(done_sessions(0, true), (0, None));
+        assert_eq!(
+            done_sessions(63, false),
+            (0, Some("63 sessions finished today ▸".to_owned()))
+        );
+        assert_eq!(
+            done_sessions(1, false),
+            (0, Some("1 session finished today ▸".to_owned()))
+        );
+        assert_eq!(
+            done_sessions(63, true),
+            (63, Some("Hide 63 sessions ▾".to_owned()))
+        );
+    }
+
     #[test]
     fn failed_and_idle_open_threads_reach_the_dashboard() {
-        // SAP Engineering on 02.12: 2 failed + idle/completed/interrupted.
+        // A work project on 02.12: 2 failed + idle/completed/interrupted.
         let threads = [
             with_status("f1", "failed", "2026-12-01T10:00:00Z"),
             with_status("f2", "failed", "2026-12-02T10:00:00Z"),
@@ -2422,10 +2868,16 @@ mod tests {
         let demo = entry("Demo");
         let mut directory = super::Directory::default();
         directory.error = Some("T3 returned HTTP 503".into());
-        assert_eq!(
-            super::manager_fallback_info(&directory, Some(&demo)).detail,
-            "T3 returned HTTP 503"
-        );
+        let fallback = super::manager_fallback_info(&directory, Some(&demo));
+        assert_eq!(fallback.title, "T3 connection failed");
+        assert!(fallback.detail.starts_with("T3 returned HTTP 503"));
+
+        for error in ["T3 returned HTTP 401", "not connected to T3"] {
+            directory.error = Some(error.into());
+            let fallback = super::manager_fallback_info(&directory, Some(&demo));
+            assert_eq!(fallback.title, "T3 authentication required");
+            assert!(fallback.detail.contains("sign-in and pairing"));
+        }
 
         directory.error = None;
         assert_eq!(
@@ -2466,5 +2918,91 @@ mod tests {
             label: "M4".into(),
         });
         assert_eq!(super::local_checkout_root(&vault, &linked), None);
+    }
+}
+
+#[cfg(test)]
+mod row_layout_tests {
+    use super::test_host::TestHost;
+    use super::*;
+    use ::core::prelude::v1::test;
+    use okilum_t3::stream::shell::PullRequest;
+
+    /// #3993 on idunn: six PR pills beside a Running now row squeezed
+    /// «running · model · age» into a one-letter column.
+    #[gpui::test]
+    async fn many_pull_requests_leave_the_text_full_width(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::test_init);
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().to_path_buf();
+        let now = chrono::Local::now();
+        let started = (now - chrono::Duration::minutes(29)).to_rfc3339();
+        let thread = Thread {
+            id: "t-running".into(),
+            project_id: "p".into(),
+            title: "Linux beta merge queue".into(),
+            status: "running".into(),
+            model: Some("synthetic-model".into()),
+            activity_run_started_at: Some(started),
+            pull_requests: Some(
+                [1180, 1190, 1186, 1188, 1210, 1211]
+                    .into_iter()
+                    .map(|number| PullRequest {
+                        url: format!("https://forge.example.org/demo/player/pulls/{number}"),
+                        number,
+                        source: None,
+                        state: Some("open".into()),
+                        snapshot: None,
+                        watch: None,
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        const WIDTH: f32 = 420.;
+        let (_view, cx) = cx.add_window_view(|window, _| {
+            let mut host = TestHost::new(root.clone(), window.window_handle());
+            host.content = Some(Box::new(move |_, cx| {
+                div()
+                    .w(px(WIDTH))
+                    .child(thread_row::<TestHost>(
+                        &thread,
+                        RowKind::Running {
+                            child: false,
+                            children: None,
+                        },
+                        now,
+                        None,
+                        cx,
+                    ))
+                    .into_any_element()
+            }));
+            host
+        });
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        let meta = cx.debug_bounds("t3-thread-row-meta").expect("meta line");
+        let title = cx.debug_bounds("t3-thread-row-title").expect("title");
+        let pills = cx.debug_bounds("t3-thread-row-pills").expect("pill row");
+        for (name, bounds) in [("title", title), ("meta", meta)] {
+            assert!(
+                bounds.size.width > px(WIDTH * 0.8),
+                "{name} keeps the row width: {bounds:?}"
+            );
+            assert!(
+                bounds.size.height < px(40.),
+                "{name} is not wrapped letter by letter: {bounds:?}"
+            );
+        }
+        assert!(
+            pills.top() >= meta.bottom(),
+            "the pills wrap below the text: {pills:?} vs {meta:?}"
+        );
+        assert!(
+            pills.right() <= px(WIDTH),
+            "the pills stay inside the row: {pills:?}"
+        );
     }
 }

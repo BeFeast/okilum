@@ -24,6 +24,23 @@
 
 pub use gpui::*;
 
+/// Construct a [`KeyBinding`] resolving `secondary-` for the host OS.
+/// GPUI 0.3.0's `KeyBinding::new` panics on `secondary-` without an OS.
+pub fn key_binding<A: gpui::Action>(
+    keystrokes: &str,
+    action: A,
+    context: Option<&str>,
+) -> gpui::KeyBinding {
+    let modifier = if cfg!(target_os = "macos") {
+        "cmd-"
+    } else {
+        "ctrl-"
+    };
+    let resolved: &'static str =
+        Box::leak(keystrokes.replace("secondary-", modifier).into_boxed_str());
+    gpui::KeyBinding::new(resolved, action, context)
+}
+
 /// `#[gpui::test]` that also ends each `TestAppContext` it hands the test.
 #[cfg(feature = "test-support")]
 pub use okilum_gpui_test_macro::test;
@@ -69,4 +86,38 @@ pub mod __test_support {
             std::mem::forget(payload);
         }
     }
+}
+
+/// Whether GPUI was compiled with its `test-support` feature.
+///
+/// GPUI defines `HitboxId::placeholder()` only with that feature. An inherent
+/// associated function shadows a trait one of the same name, so the call
+/// below resolves to GPUI's when it exists and to the fallback otherwise; the
+/// return type then tells which.
+pub fn gpui_test_support() -> bool {
+    use gpui::HitboxId;
+
+    struct Absent;
+    #[allow(dead_code)] // Unused whenever GPUI's own function exists.
+    trait Fallback {
+        fn placeholder() -> Absent;
+    }
+    impl Fallback for HitboxId {
+        fn placeholder() -> Absent {
+            Absent
+        }
+    }
+    trait Probe {
+        const PRESENT: bool;
+    }
+    impl Probe for HitboxId {
+        const PRESENT: bool = true;
+    }
+    impl Probe for Absent {
+        const PRESENT: bool = false;
+    }
+    fn present<T: Probe>(_: T) -> bool {
+        T::PRESENT
+    }
+    present(HitboxId::placeholder())
 }

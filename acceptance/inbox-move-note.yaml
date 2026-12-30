@@ -30,12 +30,13 @@ steps:
     text: Filed
   - id: inbox-menu
     click: [1312, 22]
+    type: inbox
     hover: [700, 400]
     wait: 2.5
     region: [900, 30, 466, 600]
     text: Inbox
   - id: capture-is-pending
-    click: [1126, 74]
+    keys: [Return]
     wait: 3
     region: [550, 85, 265, 140]
     text: Field capture
@@ -55,8 +56,8 @@ steps:
   - id: select-archive
     type: Filed
     keys_after_type: [Return]
-    wait: 3
-    region: [850, 650, 510, 110]
+    wait: 0.8
+    region: [975, 650, 140, 42]
     text: Moved to Filed
     vault_files:
       inbox/Field capture.md: 0
@@ -64,7 +65,7 @@ steps:
     vault_file_bytes:
       Filed/Field capture.md: inbox/Field capture.md
   - id: undo-vault-move
-    click: [1300, 705]
+    click: [1309, 668]
     wait: 3
     text: Original field observation
     vault_files:
@@ -87,18 +88,19 @@ steps:
     click_word: Remove
     click_region: [935, 90, 145, 30]
     wait: 2.5
-    region: [975, 692, 170, 26]
+    region: [975, 650, 170, 40]
     text: Removed from Inbox
     vault_file_bytes:
       Filed/Field capture.md: inbox/Field capture.md
   - id: inbox-menu-after-processing
     click: [1312, 22]
+    type: inbox
     hover: [700, 400]
     wait: 2.5
     region: [900, 30, 466, 600]
     text: Inbox
   - id: confirmed-move-leaves-inbox
-    click: [1126, 74]
+    keys: [Return]
     wait: 2.5
     region: [550, 85, 265, 190]
     text: Filed records

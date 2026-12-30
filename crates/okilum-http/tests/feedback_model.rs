@@ -6,16 +6,16 @@
 mod diagnostic_io;
 
 #[allow(dead_code)]
-#[path = "../../okilum-shell/src/reader_feedback/model.rs"]
+#[path = "../../okilum-shell-feedback/src/model.rs"]
 mod model;
 
 // The render-scale reading carried in feedback metadata (#3244).
 #[allow(dead_code)]
-#[path = "../../okilum-shell/src/ui_zoom_diagnostics/snapshot.rs"]
+#[path = "../../okilum-shell-feedback/src/render_snapshot.rs"]
 mod ui_zoom_diagnostics;
 
 #[allow(dead_code)]
-#[path = "../../okilum-shell/src/reader_feedback/identity.rs"]
+#[path = "../../okilum-shell-feedback/src/identity.rs"]
 mod identity;
 
 // Use the production timing parser without linking the GPUI viewer crate.
@@ -23,7 +23,7 @@ mod identity;
 mod reader_media;
 
 #[allow(dead_code)]
-#[path = "../../okilum-shell/src/reader_feedback/video.rs"]
+#[path = "../../okilum-shell-feedback/src/video.rs"]
 mod video;
 
 // Only the UI diagnostic sink and disabled Sprint mode are substituted. Payload,
@@ -43,13 +43,4 @@ mod sprint {
     pub fn title() -> String {
         "isolated mock".into()
     }
-}
-
-// The UI-owned label is asserted against the real function by the shell suite.
-// This shim only satisfies that one UI reference in the reused model tests.
-fn video_hint() -> String {
-    format!(
-        "UI-owned video hint: up to {}",
-        model::human_size(model::MAX_VIDEO)
-    )
 }

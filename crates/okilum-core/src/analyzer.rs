@@ -24,7 +24,8 @@ use tantivy::tokenizer::{
 
 /// Name the analyzer is registered under in the index's tokenizer manager.
 /// Stored in the schema, so it must be registered again on every `open`.
-pub const TOKENIZER: &str = "okilum_bilingual";
+// Indexes written before the source-policy change can contain outside-vault text.
+pub const TOKENIZER: &str = "okilum_bilingual_v2";
 
 pub fn analyzer() -> TextAnalyzer {
     TextAnalyzer::builder(SimpleTokenizer::default())

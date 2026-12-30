@@ -7,6 +7,12 @@ gpui::actions!(
     [CopyAsMarkdown, CopyWithFormatting, CopyAsJira]
 );
 
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = reader_read_menu, no_json, no_register)]
+pub(crate) struct SearchTheWeb {
+    pub(crate) url: String,
+}
+
 pub(super) const COPY_MARKDOWN_KEY: &str = "secondary-shift-c";
 
 impl Reader {
@@ -77,8 +83,8 @@ impl Reader {
 }
 
 pub(crate) use okilum_shell_viewers::reader_read_menu::commands;
-#[cfg(test)]
-mod rich_tests;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;
 use commands::{commands, Command};
 
 /// Copy payloads are captured when the menu opens. Navigation or an external
@@ -154,7 +160,11 @@ pub(super) fn snapshot(state: &Reader, cx: &App) -> Option<Snapshot> {
     Some(Snapshot {
         plain: content.selected_text_as(SelectionFormat::Plain),
         markdown: content.selected_text_as(SelectionFormat::Source),
-        document: content.document_source(),
+        document: if state.pane.outside_link {
+            None
+        } else {
+            content.document_source()
+        },
         generation: state.pane.navigation.preparation_generation,
         rich_markdown: !state.pane.use_html,
     })
@@ -184,6 +194,14 @@ fn build(
         return menu;
     }
     let mut menu = menu;
+    let reader_for_agent = reader.clone();
+    menu = menu.item(
+        PopupMenuItem::new("Copy for agent").on_click(move |_, window, cx| {
+            let _ = reader_for_agent.update(cx, |reader, cx| {
+                reader.copy_for_agent(window, cx);
+            });
+        }),
+    );
     for &command in commands(has_selection) {
         let snapshot = snapshot.clone();
         let reader = reader.clone();
@@ -229,13 +247,19 @@ fn build(
             }),
         );
     }
+    if let Some(url) = okilum_shell_text::web_search::search_url(&snapshot.plain) {
+        menu = menu.item(
+            PopupMenuItem::new(okilum_shell_text::web_search::LABEL)
+                .on_click(move |_, _, cx| cx.open_url(&url)),
+        );
+    }
     menu
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ::core::prelude::v1::test;
+    use core::prelude::v1::test;
 
     #[gpui::test]
     fn background_and_selection_menu_write_captured_clipboard_bytes(cx: &mut TestAppContext) {
@@ -283,8 +307,8 @@ mod tests {
         };
         visual.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("sentinel".into())));
         right_click(visual);
-        // Background: Select all, Copy entire document as Markdown.
-        visual.simulate_keystrokes("down down enter");
+        // Background: Copy for agent, Select all, Copy entire document as Markdown.
+        visual.simulate_keystrokes("down down down enter");
         visual.run_until_parked();
         visual.update(|_, cx| {
             assert_eq!(
@@ -297,7 +321,7 @@ mod tests {
         });
 
         right_click(visual);
-        visual.simulate_keystrokes("down enter");
+        visual.simulate_keystrokes("down down enter");
         visual.run_until_parked();
         let selected = reader.read_with(visual, |reader, cx| {
             reader.pane.content.read(cx).selected_text()
@@ -307,8 +331,8 @@ mod tests {
             "positive control: Select all selected the document"
         );
         right_click(visual);
-        // Selection: Copy, Copy as Markdown.
-        visual.simulate_keystrokes("down down enter");
+        // Selection: Copy for agent, Copy, Copy as Markdown.
+        visual.simulate_keystrokes("down down down enter");
         visual.run_until_parked();
         visual.update(|_, cx| {
             assert_eq!(

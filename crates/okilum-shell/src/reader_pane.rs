@@ -1,8 +1,7 @@
 //! State owned by one visible document surface (#773, decomposition stage 1).
 //!
-//! This is the `S` of `reader_document::Document<S, E>`: everything here
-//! belongs to the note shown in one pane and moves with it, never shared with
-//! a sibling pane. Window-level state (vault, watcher, sidebar, panels,
+//! Everything here belongs to the note shown in one pane and moves with it,
+//! never shared with a sibling pane. Window-level state (vault, watcher, sidebar, panels,
 //! toasts, Quick Open) stays on `Reader`. Groups move here one at a time;
 //! see `specs/773-note-panes.md` §Reader decomposition.
 //!
@@ -21,18 +20,18 @@ pub(super) use restore::SplitRestore;
 /// only while both still match, so a late result can never land in a pane
 /// that was replaced, closed or reused for another note.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Ticket {
+pub struct Ticket {
     pane: PaneId,
     generation: u64,
 }
 
 impl Ticket {
-    pub(super) fn pane(&self) -> PaneId {
+    pub fn pane(&self) -> PaneId {
         self.pane
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "reader-test-support"))]
 thread_local! {
     /// Test-only: panes whose completions arrived after the pane was closed
     /// and were dropped at the routing boundary, before any ticket check.
@@ -61,6 +60,7 @@ pub(super) struct Surface {
     /// the find bar can re-mark it on every keystroke and restore it on Esc.
     pub note_source: String,
     pub note_canonical_source: Option<Arc<str>>,
+    pub outside_link: bool,
     pub built_in_document: bool,
 
     // Find.
@@ -69,6 +69,10 @@ pub(super) struct Surface {
 
     // Link preparation for the displayed source.
     pub link_choices: Vec<(String, Option<String>)>,
+    /// This pane's notice while it is not the active one. The active pane's is
+    /// `Reader::link_notice`; `swap_panes` exchanges them.
+    pub notice: Option<reader_toast::Notice>,
+    pub link_click_notice: Option<reader_toast::Notice>,
     pub prepared_links: prepared_links::States,
     /// Last verified appearance for this exact displayed source. Pending action
     /// evidence is cleared separately during same-document verification.
@@ -103,10 +107,17 @@ pub(super) struct Surface {
     pub typed_navigation: reader_typed_view::Navigation,
     pub query_navigation: reader_view_query::Navigation,
     pub hover_preview: reader_hover::HoverPreview,
+    pub link_card: okilum_shell_text::reader_link_card::Hover,
 
     // Editor and recovery for this document. The handle is pane-owned; which
     // pane may edit a note is decided window-wide (stage 3, #773).
     pub editing: Option<reader_editor::Editing>,
+    /// What this pane draws of its editor while another pane has the focus.
+    pub typed: okilum_shell_text::typed_preview::TypedPreview,
+    #[cfg(any(unix, windows))]
+    pub agent_edit_queue: okilum_core::agent_edit_queue::DocumentQueue,
+    #[cfg(any(unix, windows))]
+    pub agent_edit_queue_open: bool,
     pub recovery_offer: bool,
     pub recovery_checked: bool,
     pub recovery_error: bool,
@@ -140,10 +151,10 @@ pub(super) struct Surface {
     pub _find_sub: Option<Subscription>,
 
     /// Test-only: holds the next document preparation before it publishes.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     pub preparation_hold: Option<async_channel::Receiver<()>>,
     /// Test-only: completions this surface observed and refused as stale.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     pub refused: Vec<Ticket>,
 }
 
@@ -165,10 +176,13 @@ impl Surface {
             draft_title: None,
             note_source: String::new(),
             note_canonical_source: None,
+            outside_link: false,
             built_in_document: false,
             find_input,
             find_open: false,
             link_choices: Vec::new(),
+            notice: None,
+            link_click_notice: None,
             prepared_links: Arc::default(),
             link_presentations: Arc::default(),
             link_preparation_generation: 0,
@@ -189,7 +203,13 @@ impl Surface {
             typed_navigation: Default::default(),
             query_navigation: Default::default(),
             hover_preview: Default::default(),
+            link_card: Default::default(),
             editing: None,
+            typed: Default::default(),
+            #[cfg(any(unix, windows))]
+            agent_edit_queue: Default::default(),
+            #[cfg(any(unix, windows))]
+            agent_edit_queue_open: false,
             recovery_offer: false,
             recovery_checked: false,
             recovery_error: false,
@@ -204,11 +224,16 @@ impl Surface {
             deleted_note: None,
             deleted_note_leaving: None,
             _find_sub: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "reader-test-support"))]
             preparation_hold: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "reader-test-support"))]
             refused: Vec::new(),
         }
+    }
+
+    /// The place being read, on the topic page if the note is shown as one.
+    pub(super) fn place(&self, cx: &App) -> reader_ui_state::Position {
+        self.query_navigation.place(&self.content, cx)
     }
 
     pub(super) fn id(&self) -> PaneId {
@@ -252,7 +277,7 @@ impl Surface {
 
     fn holds(&mut self, ticket: Ticket, generation: u64) -> bool {
         let current = ticket.pane == self.id && ticket.generation == generation;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "reader-test-support"))]
         if !current {
             self.refused.push(ticket);
         }
@@ -261,7 +286,8 @@ impl Surface {
 
     /// Test-only: this surface is closed and a fresh one takes its place with
     /// the same generations, so only the pane identity tells them apart.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
+    #[cfg_attr(test, allow(dead_code, reason = "called only by integration fixtures"))]
     pub(super) fn reopen_as_new_pane(&mut self) {
         self.id = PaneId::next();
     }
@@ -297,7 +323,7 @@ impl Reader {
         cx: &mut Context<Self>,
         work: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "reader-test-support"))]
         if !self.is_active_pane(pane) && self.surface_mut(pane).is_none() {
             DROPPED_FOR_CLOSED_PANE.with(|dropped| dropped.borrow_mut().push(pane));
         }
@@ -315,7 +341,7 @@ impl Reader {
         cx: &mut Context<Self>,
         work: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
     ) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "reader-test-support"))]
         if !self.is_active_pane(pane) && self.surface_mut(pane).is_none() {
             DROPPED_FOR_CLOSED_PANE.with(|dropped| dropped.borrow_mut().push(pane));
         }
@@ -358,12 +384,12 @@ impl Reader {
 }
 
 /// Shown when Edit is refused because another pane of this window edits the file.
-pub(super) const EDITED_ELSEWHERE: &str =
+pub const EDITED_ELSEWHERE: &str =
     "This note is being edited in the other pane. Its saved text is shown here.";
 
 /// Why a pane could not be closed, unsplit or have its document replaced.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum PaneExit {
+pub enum PaneExit {
     /// No pane with this id in the window.
     Missing,
     /// Closing or unsplitting would leave the window without a document.
@@ -430,8 +456,7 @@ impl Reader {
         let left = self.leave_source(cx);
         self.swap_panes();
         self.ui_state.live_preview = live_preview;
-        self.outline_list
-            .reset_with_uniform_height(self.pane.outline.len(), px(OUTLINE_ROW_HEIGHT));
+        self.restore_active_outline();
         if left {
             Ok(())
         } else {
@@ -454,7 +479,16 @@ impl Reader {
             return Err(PaneExit::LastPane);
         }
         self.guard_pane_exit(pane, cx)?;
-        // Only now, after the guard, is the layout collapsed.
+        self.finish_close_pane(pane, window, cx);
+        Ok(())
+    }
+
+    pub(super) fn restore_active_outline(&mut self) {
+        self.outline_list
+            .reset_with_uniform_height(self.pane.outline.len(), px(OUTLINE_ROW_HEIGHT));
+    }
+
+    fn finish_close_pane(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         if pane == self.pane.id() {
             self.swap_panes();
             self.split = None;
@@ -463,10 +497,10 @@ impl Reader {
             self.split = None;
         }
         cx.notify();
-        Ok(())
     }
 
     /// Keeps the active pane and closes the other one through `close_pane`.
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     pub(super) fn unsplit(
         &mut self,
         window: &mut Window,
@@ -491,14 +525,13 @@ pub(super) struct Split {
     left_ratio: f32,
 }
 
-const SPLIT_PANE_MIN_WIDTH: Pixels = px(240.);
-const SPLIT_DIVIDER_WIDTH: Pixels = px(9.);
-
-struct SplitDividerDrag(PaneId);
+use okilum_shell_text::reader_split_ui::{
+    self as split_ui, SplitDividerDrag, SPLIT_DIVIDER_WIDTH, SPLIT_PANE_MIN_WIDTH,
+};
 
 /// Where a modified click on a resolved local note opens it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Destination {
+pub enum Destination {
     /// The pane the link is in: an ordinary click.
     Here,
     /// The other pane, creating it when the window has one: Cmd/Ctrl+click.
@@ -508,8 +541,13 @@ pub(super) enum Destination {
 }
 
 impl Destination {
-    pub(super) fn of_click(modifiers: gpui::Modifiers) -> Self {
-        match (modifiers.secondary(), modifiers.shift) {
+    pub fn of_click(modifiers: gpui::Modifiers) -> Self {
+        let secondary = if cfg!(target_os = "macos") {
+            modifiers.platform
+        } else {
+            modifiers.control
+        };
+        match (secondary, modifiers.shift) {
             (true, true) => Self::NewWindow,
             (true, false) => Self::Beside,
             _ => Self::Here,
@@ -585,6 +623,10 @@ impl Reader {
     pub(super) fn swap_panes(&mut self) {
         if let Some(split) = &mut self.split {
             std::mem::swap(&mut self.pane, &mut split.other);
+            split.other.notice = self.link_notice.take();
+            self.link_notice = self.pane.notice.take();
+            split.other.link_click_notice = self.link_click_notice.take();
+            self.link_click_notice = self.pane.link_click_notice.take();
             split.active_left = !split.active_left;
         }
     }
@@ -601,8 +643,51 @@ impl Reader {
         {
             return;
         }
+        self.show_typed_text(cx);
         self.swap_panes();
         self.pane_activated(window, cx);
+    }
+
+    /// The pane swapped in has no focus, or is about to lose it: it then draws the
+    /// text of its editor, not the document from before the edit (#4514). When a move
+    /// took the editor away, the text is the saved one.
+    pub(super) fn show_typed_text(&mut self, cx: &mut Context<Self>) {
+        use okilum_shell_text::typed_preview::{land, prepare};
+        let earlier = std::mem::take(&mut self.pane.typed);
+        let editing = self.pane.editing.as_ref();
+        let text = editing.map(|editing| editing.input().read(cx).value());
+        if self.pane.file_preview.is_some()
+            || self.pane.use_html
+            || text.is_none() && !earlier.is_used()
+            || text.is_some() && self.pane.note_canonical_source.as_deref() == text.as_deref()
+        {
+            return;
+        }
+        let line = editing.and_then(|editing| editing.top_visible_line(cx));
+        let top = earlier.top(cx);
+        let (vault, rel) = (self.vault.clone(), self.pane.current_rel.clone());
+        let pane = self.pane.id;
+        self.pane.typed = earlier.replaced_by(cx.spawn(async move |this, cx| {
+            let target = rel.clone();
+            let work = async move { prepare(&vault, &target, text.as_deref(), line) };
+            let Some((document, block)) = cx.background_executor().spawn(work).await else {
+                return;
+            };
+            let staged = this.update(cx, |this, cx| {
+                this.swap_panes(); // Staged for its own pane, still without the focus.
+                let content = this.stage_document_content(&rel, &document, cx);
+                this.swap_panes();
+                content
+            });
+            let Ok(content) = staged else { return };
+            land(&content, block.or(top), cx).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(surface) = this.surface_mut(pane) {
+                    surface.typed.document = Some((content, Arc::new(document.identities)));
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     pub(super) fn focus_other_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -630,6 +715,10 @@ impl Reader {
     /// Linked from, the window title, the session record and the document
     /// itself, re-read in case the source changed while the pane was inactive.
     pub(super) fn pane_activated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pane.typed = Default::default();
+        // A recent-notes gesture and its deferred Control release belong to the
+        // pane that started them, never to the newly active one.
+        self.recent_switcher.cancel();
         self.outline_list
             .reset_with_uniform_height(self.pane.outline.len(), px(OUTLINE_ROW_HEIGHT));
         if !self.pane.current_rel.is_empty() {
@@ -659,11 +748,11 @@ impl Reader {
     /// on the right (Read mode; only one pane may edit a note), or unsplit,
     /// keeping the active pane after the other one's exit guard succeeds.
     pub(super) fn toggle_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.split.is_some() {
-            if self.unsplit(window, cx).is_err() {
-                // The guard already reported the conflict or save failure.
-                cx.notify();
-            }
+        if let Some(split) = &self.split {
+            let pane = split.other.id();
+            self.request_pane_exit(pane, window, cx, move |this, window, cx| {
+                this.finish_close_pane(pane, window, cx);
+            });
             return;
         }
         let rel = self.pane.current_rel.clone();
@@ -680,6 +769,24 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.focus_or_create_other_pane(window, cx);
+        if !rel.is_empty() {
+            self.open_note_at(rel, None, heading, window, cx);
+        }
+    }
+
+    pub(super) fn open_selected_beside(
+        &mut self,
+        rel: &str,
+        heading: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_or_create_other_pane(window, cx);
+        self.open_selected_note(rel, None, heading, window, cx);
+    }
+
+    fn focus_or_create_other_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.split.is_none() {
             let other = self.new_surface(window, cx);
             self.split = Some(Split {
@@ -689,9 +796,43 @@ impl Reader {
             });
         }
         self.focus_other_pane(window, cx);
-        if !rel.is_empty() {
-            self.open_note_at(rel, None, heading, window, cx);
-        }
+    }
+
+    /// The document of the pane without the focus, laid out as in the active one.
+    #[inline(never)]
+    fn render_inactive_document(
+        &self,
+        other: &Surface,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use reader_view_query::Page;
+        let view = match reader_typed_view::inactive_page(self, other, window, cx) {
+            Page::Loading => return reader_view_query::loading(other, cx),
+            Page::Ready(page) => {
+                let view = reader_view_query::page_view(self, other, &page, window, cx);
+                view.selectable(false).into_any_element()
+            }
+            Page::Note => v_flex()
+                .h_full()
+                .w_full()
+                .max_w(px(reader_ui_state::note_column_width(cx)))
+                .children(self.render_properties_strip(other, cx))
+                .child(
+                    self.note_view(other, window, cx)
+                        .selectable(false)
+                        .flex_1()
+                        .min_h_0(),
+                )
+                .into_any_element(),
+        };
+        h_flex()
+            .size_full()
+            .min_w_0()
+            .overflow_hidden()
+            .justify_center()
+            .child(view)
+            .into_any_element()
     }
 
     /// The inactive pane: its note title and its rendered document, read-only.
@@ -705,64 +846,28 @@ impl Reader {
     ) -> AnyElement {
         let other = &split.other;
         let pane = other.id;
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
         let title = if other.current_title.is_empty() {
             other.current_rel.clone()
         } else {
             other.current_title.clone()
         };
-        let mut style = reader_text_zoom::document_style(cx);
-        style.heading_base_font_size = px(reader_ui_state::font_size(cx));
-        let editing = other.editing.is_some();
-        v_flex()
-            .id("reader-inactive-pane")
-            .debug_selector(|| "reader-inactive-pane".into())
-            .size_full()
-            .min_w(px(0.))
-            .overflow_hidden()
-            .relative()
-            .child(
-                h_flex()
-                    .px_4()
-                    .py_2()
-                    .gap_2()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(div().truncate().child(title))
-                    .when(editing, |row| row.child("· Editing")),
-            )
-            .child(
-                div().flex_1().min_h_0().w_full().child(
-                    TextView::new(&other.content)
-                        .font_family(reader_fonts::note(cx))
-                        .scrollable(true)
-                        .selectable(false)
-                        .selection_format(self.sel_format)
-                        .style(style)
-                        .text_size(px(reader_ui_state::font_size(cx)))
-                        .pl(note_gutter(window))
-                        .pr(px(READER_SIDE_PADDING))
-                        .w_full()
-                        .h_full(),
-                ),
-            )
-            .child(
-                div()
-                    .id("reader-inactive-pane-focus")
-                    .debug_selector(|| "reader-inactive-pane-focus".into())
-                    .absolute()
-                    .inset_0()
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.focus_pane(pane, window, cx);
-                        }),
-                    ),
-            )
-            .into_any_element()
+        let document = if other.current_rel.is_empty() && other.file_preview.is_none() {
+            self.render_empty_vault(cx)
+        } else {
+            self.render_inactive_document(other, window, cx)
+        };
+        split_ui::inactive_pane(
+            split_ui::InactivePane {
+                title,
+                editing: other.editing.is_some(),
+                document,
+                on_focus: cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.focus_pane(pane, window, cx);
+                }),
+            },
+            cx,
+        )
     }
 
     /// The active pane's surface beside the inactive one, in their order.
@@ -781,46 +886,15 @@ impl Reader {
         } else {
             (split.other.id(), 1. - split.left_ratio, split.left_ratio)
         };
-        let border = cx.theme().border;
-        // Both panes start at their minimum. When space is tighter, their
-        // equal bases shrink equally so neither pane clips the other away.
-        let active = div()
-            .id("reader-active-pane")
-            .debug_selector(|| "reader-active-pane".into())
-            .flex_basis(SPLIT_PANE_MIN_WIDTH)
-            .flex_grow(active_ratio)
-            .min_w(px(0.))
-            .h_full()
-            .child(active)
-            .into_any_element();
-        let inactive = div()
-            .flex_basis(SPLIT_PANE_MIN_WIDTH)
-            .flex_grow(inactive_ratio)
-            .min_w(px(0.))
-            .h_full()
-            .child(inactive)
-            .into_any_element();
-        let divider = h_flex()
-            .id("reader-split-divider")
-            .flex_none()
-            .w(SPLIT_DIVIDER_WIDTH)
-            .h_full()
-            .justify_center()
-            .cursor_col_resize()
-            .occlude()
-            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                window.prevent_default();
-                gpui_base::GlobalState::suppress_text_selection(cx);
-            })
-            .on_drag(SplitDividerDrag(left_id), |_, _, _, cx| {
-                cx.new(|_| gpui::Empty)
-            })
-            .child(div().w(px(1.)).h_full().bg(border));
-        let (left, right) = if split.active_left {
-            (active, inactive)
-        } else {
-            (inactive, active)
-        };
+        let (left, divider, right) = split_ui::split_parts(
+            active,
+            inactive,
+            split.active_left,
+            active_ratio,
+            inactive_ratio,
+            left_id,
+            cx,
+        );
         h_flex()
             .id("reader-split")
             .size_full()
@@ -856,5 +930,5 @@ impl Reader {
     }
 }
 
-#[cfg(test)]
-mod tests;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;

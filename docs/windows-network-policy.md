@@ -101,7 +101,8 @@ Deliberately outside the policy:
 - macOS sidecar connect, loopback only, macOS only.
 - AppImage updater, Linux only.
 - `okilum-brain` (model providers, Todoist, retrieval, second T3 stack), linked
-  into `okilum-cored`, not into the Windows package.
+  into the `okilum-cored` executable, not into the Windows package. The app's
+  `okilum cored` links that crate's library without it.
 
 - `okilum-brain`'s second T3 stack keeps webpki roots and a direct socket.
   okilum-t3 now enables tungstenite's `native-tls` feature on Windows, so a

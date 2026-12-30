@@ -26,6 +26,9 @@ pub struct Blocks {
     /// The daily note the builds come from, for the «daily ↗» chip.
     pub daily: Option<NoteRow>,
     pub questions: Option<Questions>,
+    /// The question file exists but could not be read (#4233), so no
+    /// `questions` does not mean that there are none.
+    pub questions_unread: bool,
     pub reviews: Vec<NoteRow>,
     pub notes: Vec<NoteRow>,
     /// The instruction stack an agent of this project loads (#3488): the
@@ -38,9 +41,42 @@ pub struct Blocks {
     pub control_plane: Option<crate::control_plane::Fold>,
 }
 
+impl Blocks {
+    /// `self` read after `previous`: when the vault or its item logs could not
+    /// be read at all, what was read before stays, next to the new problems
+    /// (#4233). A successful read replaces everything, also with nothing.
+    pub fn after(mut self, mut previous: Blocks) -> Blocks {
+        if self.questions_unread {
+            self.questions = previous.questions.take();
+        }
+        let Some(fold) = self
+            .control_plane
+            .as_mut()
+            .filter(|fold| fold.read_failed())
+        else {
+            return self;
+        };
+        // `rules` is set by every load that reached the vault.
+        let vault_read = self.rules.is_some();
+        if let Some(kept) = previous.control_plane.as_mut() {
+            kept.problems = std::mem::take(&mut fold.problems);
+            if vault_read {
+                self.control_plane = previous.control_plane;
+            } else {
+                return previous;
+            }
+        }
+        self
+    }
+}
+
 pub struct Questions {
     pub path: String,
+    /// Lines of `## Open` that still wait for an answer.
     pub items: Vec<String>,
+    /// Lines of `## Open` already marked answered or closed in place
+    /// (`**ANSWERED 16.12 …**`); the Пульт lists them behind «Earlier» (#3582).
+    pub earlier: Vec<String>,
 }
 
 pub struct NoteRow {
@@ -124,19 +160,29 @@ impl Sources {
     }
 
     pub fn load(&self, root: &Path) -> Blocks {
-        let Ok(root) = root.canonicalize() else {
-            return Blocks::default();
+        let root = match root.canonicalize() {
+            Ok(root) => root,
+            // Not «no items»: the fold carries the failure (#4233).
+            Err(_) => {
+                return Blocks {
+                    control_plane: Some(crate::control_plane::load_fold(root)),
+                    ..Blocks::default()
+                }
+            }
         };
         let goal = read_note(&root, &self.state.join("@index.md"))
             .or_else(|| read_note(&root, &self.state.join("@Index.md")))
             .as_deref()
             .and_then(stage_goal);
         let question_file = self.state.join(QUESTIONS_PATH);
-        let questions = read_note(&root, &question_file).and_then(|source| {
-            let items = open_questions(&source);
-            (!items.is_empty()).then(|| Questions {
+        let question_source = try_read_note(&root, &question_file);
+        let questions_unread = question_source.is_err();
+        let questions = question_source.ok().flatten().and_then(|source| {
+            let (items, earlier) = open_questions(&source);
+            (!items.is_empty() || !earlier.is_empty()).then(|| Questions {
                 path: note_path(&question_file),
                 items,
+                earlier,
             })
         });
         let daily_path = self
@@ -175,6 +221,7 @@ impl Sources {
             builds,
             daily,
             questions,
+            questions_unread,
             reviews,
             notes: self.recent_notes(&root),
             rules: Some(crate::agent_rules::discover(&root, &project)),
@@ -245,8 +292,19 @@ fn is_item_log(path: &str) -> bool {
 }
 
 fn read_note(root: &Path, path: &Path) -> Option<String> {
-    let parent = open_folder(root, path.parent()?).ok()??;
-    read_file(&parent, path.file_name()?.to_str()?).ok()?
+    try_read_note(root, path).ok()?
+}
+
+/// `Ok(None)` when there is no such note, an error when it cannot be read.
+fn try_read_note(root: &Path, path: &Path) -> anyhow::Result<Option<String>> {
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return Ok(None);
+    };
+    match open_folder(root, folder)? {
+        Some(folder) => read_file(&folder, name),
+        None => Ok(None),
+    }
 }
 
 fn local_dir(root: &Path, relative: &Path) -> Option<PathBuf> {
@@ -340,29 +398,47 @@ fn first_sentence(line: &str) -> &str {
         .unwrap_or(line)
 }
 
-fn open_questions(source: &str) -> Vec<String> {
+/// The list items of `## Open`: still open, and already answered in place.
+fn open_questions(source: &str) -> (Vec<String>, Vec<String>) {
     let Some(section) = heading_section(without_frontmatter(source), "Open") else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
-    prose_lines(&section)
-        .filter_map(|line| {
-            let text = line.strip_prefix("- ")?.trim();
-            if ["~~", "[x]", "[X]"]
-                .into_iter()
-                .any(|prefix| text.starts_with(prefix))
-            {
-                return None;
+    let mut open = Vec::new();
+    let mut earlier = Vec::new();
+    for line in prose_lines(&section) {
+        let Some(text) = line.strip_prefix("- ").map(str::trim) else {
+            continue;
+        };
+        if ["~~", "[x]", "[X]"]
+            .into_iter()
+            .any(|prefix| text.starts_with(prefix))
+        {
+            continue;
+        }
+        let text = text.strip_prefix("[ ] ").unwrap_or(text);
+        let settled = is_settled_question(text);
+        let text = match text.strip_prefix('[').and_then(|tag| tag.split_once(']')) {
+            Some((tag, rest)) if !tag.starts_with('[') && !rest.starts_with(['(', '[']) => {
+                rest.trim_start()
             }
-            let text = text.strip_prefix("[ ] ").unwrap_or(text);
-            let text = match text.strip_prefix('[').and_then(|tag| tag.split_once(']')) {
-                Some((tag, rest)) if !tag.starts_with('[') && !rest.starts_with(['(', '[']) => {
-                    rest.trim_start()
-                }
-                _ => text,
-            };
-            prose_text(text)
-        })
-        .collect()
+            _ => text,
+        };
+        if let Some(text) = prose_text(text) {
+            if settled { &mut earlier } else { &mut open }.push(text);
+        }
+    }
+    (open, earlier)
+}
+
+/// A question the manager already settled in place: a bold marker such as
+/// `**ANSWERED 16.12 …**`, `**CLOSED WITHOUT NEW OLEG ASK …**` or
+/// `**Answered 04.12 …**`. Plain words («the 14 closed issues») do not count.
+fn is_settled_question(raw: &str) -> bool {
+    static MARKER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\*\*\s*(?:answered|closed|resolved|withdrawn|отвечено|закрыто|решено)\b")
+            .unwrap()
+    });
+    MARKER.is_match(raw)
 }
 
 fn beta_builds(source: &str) -> Vec<String> {
@@ -423,6 +499,72 @@ fn beta_builds(source: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use std::fs;
+
+    /// #4233: an unmounted vault keeps what was read before it went away.
+    #[test]
+    fn a_failed_read_keeps_the_previous_blocks() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("@index.md"),
+            "# Demo\n\n## Goal\n\nShip it.\n",
+        )
+        .unwrap();
+        let sources = Sources::new(root.path(), root.path()).unwrap();
+        let read = || sources.load(root.path());
+        let failed = || sources.load(&root.path().join("unmounted"));
+        assert_eq!(read().goal.as_deref(), Some("Ship it."));
+
+        let first = failed().after(Blocks::default());
+        assert!(first.control_plane.unwrap().read_failed());
+        let kept = failed().after(read());
+        assert_eq!(kept.goal.as_deref(), Some("Ship it."));
+        assert!(kept.control_plane.unwrap().has_unread_logs());
+        let back = read().after(failed());
+        assert!(!back.control_plane.unwrap().has_unread_logs());
+    }
+
+    /// #4233: an unreadable question file is not «no questions».
+    #[test]
+    fn an_unreadable_question_file_keeps_the_previous_questions() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("state/dev/demo");
+        let file = folder.join(QUESTIONS_PATH);
+        let sources = Sources::new(root.path(), &folder).unwrap();
+        let read = || sources.load(root.path());
+        assert!(
+            !read().questions_unread,
+            "no folder and no file is no failure"
+        );
+
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "## Open\n- Choose a colour.\n").unwrap();
+        let first = read();
+        fs::write(&file, [0xff, 0xfe]).unwrap();
+        let failed = read();
+        assert!(failed.questions_unread && failed.questions.is_none());
+        let kept = failed.after(first);
+        assert_eq!(kept.questions.as_ref().unwrap().items, ["Choose a colour."]);
+        assert!(kept.questions_unread);
+
+        fs::remove_file(&file).unwrap();
+        let gone = read().after(kept);
+        assert!(gone.questions.is_none() && !gone.questions_unread);
+    }
+
+    #[test]
+    fn pult_3582_answered_questions_leave_the_open_list() {
+        let source = "# Q\n## Open\n\n\
+- [manager, #1] Merge PR? — Yes / No — **ANSWERED 16.12 07:43 (Oleg): yes.**\n\
+- [manager, #2] Review the 14 closed issues? — Yes / No\n\
+- [manager, #3] Ship? — **CLOSED WITHOUT NEW OLEG ASK (16.12):** class approval.\n\
+- [pump, #4] Approve layout? — **Answered 04.12: да.**\n\
+## Resolved\n- Archive only.\n";
+        let (open, earlier) = open_questions(source);
+        assert_eq!(open, ["Review the 14 closed issues? — Yes / No"]);
+        assert_eq!(earlier.len(), 3, "{earlier:?}");
+        assert!(earlier[0].starts_with("Merge PR?"));
+        assert!(earlier.iter().all(|line| !line.contains("Archive only")));
+    }
 
     #[test]
     fn rules_3488_load_the_project_stack_and_reload_on_any_agent_file() {

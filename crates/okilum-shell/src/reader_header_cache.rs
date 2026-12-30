@@ -8,7 +8,7 @@ pub(super) struct Header {
     scale_factor: f32,
     theme_mode: gpui_component::ThemeMode,
     _source: Option<Subscription>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     pub(crate) render_calls: std::cell::Cell<usize>,
 }
 impl Header {
@@ -23,7 +23,7 @@ impl Header {
             scale_factor: 0.,
             theme_mode: gpui_component::ThemeMode::Light,
             _source: source,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "reader-test-support"))]
             render_calls: std::cell::Cell::new(0),
         }
     }
@@ -50,7 +50,7 @@ impl Header {
 }
 impl Render for Header {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "reader-test-support"))]
         self.render_calls.set(self.render_calls.get() + 1);
         #[cfg(feature = "project-ui-harness")]
         let _work = crate::project::performance::Work::start(29);

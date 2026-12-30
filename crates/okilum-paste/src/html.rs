@@ -16,6 +16,9 @@ use crate::render::{self, Block, InlineMode, Item, Run, Style};
 use crate::text::{guess_language, normalize_language};
 use crate::{Asset, AssetSource, Converted, HtmlInput};
 
+mod preview;
+pub use preview::{html_to_text, HtmlLine, HtmlText};
+
 const MAX_DEPTH: usize = 160;
 const ASSET_SCHEME: &str = "okilum-paste-asset:";
 
@@ -329,19 +332,16 @@ fn has_class(node: &Handle, class: &str) -> bool {
 }
 
 fn find_body(root: &Handle) -> Option<Handle> {
-    let html = root
+    child_with_tag(&child_with_tag(root, "html")?, "body")
+}
+
+fn child_with_tag(parent: &Handle, name: &str) -> Option<Handle> {
+    parent
         .children
         .borrow()
         .iter()
-        .find(|c| tag(c) == Some("html"))
-        .cloned()?;
-    let body = html
-        .children
-        .borrow()
-        .iter()
-        .find(|c| tag(c) == Some("body"))
-        .cloned();
-    body
+        .find(|child| tag(child) == Some(name))
+        .cloned()
 }
 
 /// Iterative pre-order traversal of element descendants.

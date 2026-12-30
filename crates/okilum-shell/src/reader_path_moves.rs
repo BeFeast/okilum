@@ -3,20 +3,7 @@ use super::*;
 pub(super) use reader_sidebar::cutover::Cutover;
 pub(super) use reader_sidebar::moves::{resolve, save_sidebar, Plan};
 
-pub(super) fn known_roots(directory: Option<&Path>) -> Vec<PathBuf> {
-    let Some(directory) = directory else {
-        return Vec::new();
-    };
-    let mut roots =
-        reader_history::ReadingHistory::known_vault_roots(directory).unwrap_or_default();
-    roots.extend(
-        reader_open_windows::load_session_windows(directory)
-            .into_iter()
-            .filter(|(_, single)| !single)
-            .map(|((root, _), _)| root),
-    );
-    roots
-}
+pub(super) use okilum_shell_viewers::reader_startup_data::known_roots;
 
 pub(super) fn live_plan(
     vault: &Vault,
@@ -26,7 +13,8 @@ pub(super) fn live_plan(
 ) -> Plan {
     let mut plan = resolve(&vault.root, directory, paths, Some(vault));
     if archive_cutover {
-        plan.handoff = Cutover::from_archive(&vault.root, &known_roots(directory)).map(Arc::new);
+        plan.handoff =
+            Cutover::from_archive(&vault.root, &known_roots(directory, false)).map(Arc::new);
     }
     plan
 }
@@ -46,7 +34,7 @@ impl Reader {
 
     pub(super) fn apply_startup_moves(&mut self, plan: &Plan, cx: &mut Context<Self>) {
         self.recent_switcher.remap(&self.vault_root, plan);
-        self.load_sidebar_state();
+        self.load_sidebar_state(cx);
         let imported = plan
             .import
             .as_deref()
@@ -116,7 +104,7 @@ impl Reader {
             plan.remap(path);
         }
         self.recent_switcher.remap(&self.vault_root, plan);
-        self.remap_open_vault_notes(plan);
+        self.remap_open_vault_notes(|path| plan.remap(path));
         let root = self.vault_root.clone();
         let active = self.pane.id();
         let mut followed = false;

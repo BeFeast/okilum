@@ -8,12 +8,6 @@ impl RowPaint {
         Self(row)
     }
 }
-impl IntoElement for RowPaint {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
 impl gpui::Element for RowPaint {
     type RequestLayoutState = ();
     type PrepaintState = bool;

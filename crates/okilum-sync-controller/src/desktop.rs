@@ -1,7 +1,7 @@
 //! Desktop operation boundary. All work is blocking and belongs on the UI's
 //! background executor. Constructing/reading it does not launch any process.
 use crate::{
-    daemon::{configuration_paths, Preparation},
+    daemon::configuration_paths,
     enrollment::{Enrollment, Snapshot as PairingSnapshot},
     folder::{FolderController, LocalStatus},
     pairing::{Approval, Service, State},
@@ -71,17 +71,6 @@ impl Desktop {
     }
     pub fn configs(&self) -> Result<Vec<PathBuf>> {
         configuration_paths(&self.home, &self.state_home, &self.config_home)
-    }
-    pub fn managed_selection(&self) -> Result<Selection> {
-        // Reserving sockets happens only for an explicit Enable operation. The
-        // prepared daemon validates binding; a collision fails without fallback.
-        let rest = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let listen = std::net::TcpListener::bind("127.0.0.1:0")?;
-        Ok(Selection::Managed(Preparation {
-            executable: "/usr/bin/syncthing".into(),
-            rest_address: rest.local_addr()?,
-            listen_address: listen.local_addr()?,
-        }))
     }
     pub fn enable(&self, setup: Setup, service: &Service) -> Result<Snapshot> {
         ensure!(
@@ -292,6 +281,7 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::Preparation;
     #[test]
     fn opening_settings_and_refresh_before_enable_are_inert() -> Result<()> {
         let root = tempfile::tempdir()?;

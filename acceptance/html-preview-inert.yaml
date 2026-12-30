@@ -1,0 +1,54 @@
+# Open a vault HTML file full of scripts, frames and remote media. The preview
+# shows only its safe text; nothing runs, no frame loads, and the loopback
+# network canary that every URL points at sees no connection.
+appearance: light
+preferences:
+  note_open_mode: read
+network_canary: true
+open: inert.html
+generate:
+  - path: inert.html
+    kind: text
+    text: |
+      <!doctype html>
+      <html>
+      <head>
+      <title>Harbor Report</title>
+      <meta http-equiv="refresh" content="0; url={canary_url}/refresh">
+      <link rel="stylesheet" href="{canary_url}/style.css">
+      <script src="{canary_url}/head.js"></script>
+      </head>
+      <body onload="fetch('{canary_url}/onload')">
+      <p>Quiet waters ahead.</p>
+      <script>document.write('ScriptMarker'); fetch('{canary_url}/fetch');</script>
+      <iframe src="framed.html"></iframe>
+      <iframe src="{canary_url}/frame"></iframe>
+      <iframe srcdoc="<p>SrcdocMarker</p>"></iframe>
+      <img src="{canary_url}/photo.png" alt="AltMarker">
+      <picture><source srcset="{canary_url}/p.webp"><img src="{canary_url}/p.png"></picture>
+      <video src="{canary_url}/v.mp4" poster="{canary_url}/poster.png">VideoMarker</video>
+      <noembed>EmbedMarker <iframe src="{canary_url}/noembed"></iframe></noembed>
+      <object data="{canary_url}/o.svg">ObjectMarker</object>
+      <p style="background: url({canary_url}/bg.png)">Bring water.</p>
+      </body>
+      </html>
+  - path: framed.html
+    kind: text
+    text: <p>FramedMarker</p>
+ready_text: Harbor Report
+region: [280, 50, 795, 620]
+rig:
+  floating: [1366, 768]
+  persistent_pointer: true
+steps:
+  - id: inert-preview
+    wait: 2
+    text: [Harbor Report, Quiet waters ahead, Bring water, Show source]
+    text_absent: [ScriptMarker, FramedMarker, SrcdocMarker, AltMarker, VideoMarker, EmbedMarker, ObjectMarker, '127.0.0.1']
+    canary_connections: 0
+  - id: inert-source
+    click: [333, 108]
+    hover: [600, 500]
+    wait: 2
+    text: [ScriptMarker, Show preview]
+    canary_connections: 0

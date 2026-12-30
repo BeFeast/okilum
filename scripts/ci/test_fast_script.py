@@ -116,6 +116,16 @@ class FastScript(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertTrue(pushed.exists())
 
+    def test_bridge_jobs_skip_unshallow_when_github_already_has_commit(self):
+        workflow = yaml.safe_load((ROOT / '.forgejo/workflows/fast.yml').read_text())
+        for job_name in ('check', 'shell-full', 'sync-source-sharing'):
+            with self.subTest(job=job_name):
+                step = next(s for s in workflow['jobs'][job_name]['steps']
+                            if 'python3 "$OKILUM_HOSTED_BRIDGE/github-pr.py"' in s.get('run', ''))
+                run = step['run']
+                self.assertIn('! python3 "$OKILUM_HOSTED_BRIDGE/github-macos.py" has-commit', run)
+                self.assertIn('timeout 60 git fetch -q --no-tags --filter=blob:none --unshallow origin "$PR_HEAD_SHA"', run)
+
     def test_required_check_runs_full_isolated_python_discovery_and_fails_on_errors(self):
         workflow = (ROOT / '.forgejo/workflows/fast.yml').read_text()
         self.assertNotIn('  pull_request:', workflow)

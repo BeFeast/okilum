@@ -1,5 +1,6 @@
 """Check the actual shipping template and Sprint's plist transformation."""
 from pathlib import Path
+import os
 import plistlib
 import subprocess
 import tempfile
@@ -58,8 +59,10 @@ class DocumentTypesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             stage = Path(directory)
             (stage / 'Contents').mkdir()
+            older = ['a' * 40, 'b' * 40]
             subprocess.run(['python3', '-', str(stage), 'test-source', '28469'], input=program,
-                           text=True, cwd=ROOT, check=True)
+                           text=True, cwd=ROOT, check=True,
+                           env={**os.environ, 'OKILUM_SOURCE_ANCESTORS': '\n'.join(older)})
             info = plistlib.loads((stage / 'Contents/Info.plist').read_bytes())
         self.assert_drop_types(info, 'Alternate')
         self.assert_folder_service(info, 'Okilum')
@@ -68,6 +71,41 @@ class DocumentTypesTests(unittest.TestCase):
         # The build number comes from the update feed at build time (#2589), not a constant.
         self.assertEqual(info['CFBundleVersion'], '28469')
         self.assertEqual(info['CFBundleShortVersionString'], '0.1.28469')
+        # #3769: the updater refuses a higher-numbered beta of these commits.
+        self.assertEqual(info['OkilumSourceAncestors'], older)
+        self.assertIn('SUFeedURL', info)
+
+    def test_a_sprint_build_always_keeps_the_update_feed(self):
+        source = (ROOT / 'scripts/dev/okilum-sprint.sh').read_text()
+        program = source.split('python3 - "$bundle_stage" "$sha" "$build" <<\'PY\'\n', 1)[1].split('\nPY\n', 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            stage = Path(directory)
+            (stage / 'Contents').mkdir()
+            subprocess.run(['python3', '-', str(stage), 'test-source', '28469'], input=program, text=True, cwd=ROOT,
+                           check=True, env={**os.environ, 'OKILUM_SPRINT_HOLD_UPDATES': '1'})
+            info = plistlib.loads((stage / 'Contents/Info.plist').read_bytes())
+        self.assertEqual(info['SUFeedURL'], 'https://updates.befeast.com/okilum/appcast.xml')
+        self.assertEqual(info['SUPublicEDKey'], 'TH/Jc6vRfSSFtR3R2rLqBGBnFylMUWdKJ6dr18Ys8CY=')
+        self.assertEqual(info['CFBundleIdentifier'], 'com.befeast.okilum')
+
+    def test_a_sprint_build_without_updates_fails(self):
+        source = (ROOT / 'scripts/dev/okilum-sprint.sh').read_text()
+        program = source.split('python3 - "$bundle_stage" "$sha" "$build" <<\'PY\'\n', 1)[1].split('\nPY\n', 1)[0]
+        template = (ROOT / 'scripts/build-macos-ci.sh').read_text()
+        for key in ('SUFeedURL', 'SUPublicEDKey'):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / 'scripts').mkdir()
+                (root / 'Contents').mkdir()
+                lines = template.splitlines(keepends=True)
+                kept = [line for line in lines if f'<key>{key}</key>' not in line]
+                self.assertEqual(len(kept), len(lines) - 1)
+                (root / 'scripts/build-macos-ci.sh').write_text(''.join(kept))
+                result = subprocess.run(['python3', '-', str(root), 'test-source', '28469'], input=program,
+                                        text=True, cwd=root, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f'no working updates: {key}', result.stderr)
+                self.assertFalse((root / 'Contents/Info.plist').exists())
 
 
 if __name__ == '__main__':

@@ -52,6 +52,7 @@ use gpui_component::{
     text::{SelectionFormat, TextView},
     v_flex, ActiveTheme as _, Disableable as _, Sizable as _,
 };
+use okilum_shell_kit::wrapped_label::wrapped_label;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -385,22 +386,22 @@ actions!(
 );
 pub fn bind_keys(cx: &mut App) {
     #[cfg(target_os = "macos")]
-    cx.bind_keys([KeyBinding::new(
+    cx.bind_keys([gpui::key_binding(
         "cmd-f",
         FindSource,
         Some("OkilumWorkspace"),
     )]);
     #[cfg(not(target_os = "macos"))]
-    cx.bind_keys([KeyBinding::new(
+    cx.bind_keys([gpui::key_binding(
         "ctrl-f",
         FindSource,
         Some("OkilumWorkspace"),
     )]);
     cx.bind_keys([
-        KeyBinding::new("ctrl-k", SearchBrain, Some("OkilumWorkspace")),
-        KeyBinding::new("ctrl-s", SaveDraft, Some("OkilumWorkspace")),
-        KeyBinding::new("n", CaptureThought, Some("OkilumWorkspace && !Input")),
-        KeyBinding::new("escape", KeepEditing, Some("OkilumWorkspace")),
+        gpui::key_binding("ctrl-k", SearchBrain, Some("OkilumWorkspace")),
+        gpui::key_binding("ctrl-s", SaveDraft, Some("OkilumWorkspace")),
+        gpui::key_binding("n", CaptureThought, Some("OkilumWorkspace && !Input")),
+        gpui::key_binding("escape", KeepEditing, Some("OkilumWorkspace")),
     ]);
 }
 
@@ -636,7 +637,19 @@ impl BrainView {
     /// The workspace window's close, from the platform or the title bar's
     /// own close button (#2805): save open editors, then ask about this one.
     pub fn request_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !crate::hooks::save_window(window.window_handle(), cx) {
+        let weak = cx.weak_entity();
+        if !crate::hooks::save_window(
+            window.window_handle(),
+            move |window, cx| {
+                let close = weak
+                    .update(cx, |this, cx| this.request_window_close(window, cx))
+                    .unwrap_or(true);
+                if close {
+                    window.remove_window();
+                }
+            },
+            cx,
+        ) {
             return false;
         }
         self.editor_request_close(window, cx)
@@ -693,11 +706,19 @@ impl BrainView {
                     cx.notify();
                 })
             }
-            source_input::SourceInput::Managed(source) => cx.subscribe_in(
+            source_input::SourceInput::Managed(source, _) => cx.subscribe_in(
                 source,
                 window,
-                |this, _, event: &gpui_component::input::projection::SourceMutation, window, cx| {
-                    this.managed_source_changed(*event, window, cx);
+                |this, input, event: &gpui_component::input::InputEvent, window, cx| {
+                    if matches!(event, gpui_component::input::InputEvent::Change) {
+                        use okilum_shell_editor::editor_ext::EditorSourceExt as _;
+                        let stamp = input.read(cx).source_stamp();
+                        let mutation = okilum_shell_editor::projection::SourceMutation {
+                            stamp,
+                            reason: this.source.mutation_reason(stamp),
+                        };
+                        this.managed_source_changed(mutation, window, cx);
+                    }
                 },
             ),
         };
@@ -2613,7 +2634,12 @@ impl BrainView {
                                 .whitespace_normal()
                                 .gap_1()
                                 .min_w_0()
-                                .child(div().w_full().font_weight(FontWeight::MEDIUM).child(title))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(wrapped_label("attention-title", title)),
+                                )
                                 .child(div().text_xs().text_color(colors.text_muted).child(
                                     if item["kind"] == "final" {
                                         "Result".into()
@@ -2621,7 +2647,11 @@ impl BrainView {
                                         text(&item["kind"])
                                     },
                                 ))
-                                .child(div().text_sm().child(message)),
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .child(wrapped_label("attention-message", message)),
+                                ),
                         )
                         .disabled(self.busy)
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -2668,7 +2698,12 @@ impl BrainView {
                                 .whitespace_normal()
                                 .gap_1()
                                 .min_w_0()
-                                .child(div().w_full().font_weight(FontWeight::MEDIUM).child(title))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(wrapped_label("goal-title", title)),
+                                )
                                 .child(div().text_xs().text_color(colors.text_muted).child(status)),
                         )
                         .disabled(self.busy)
@@ -2761,7 +2796,7 @@ impl BrainView {
                                         .min_w_0()
                                         .whitespace_normal()
                                         .text_left()
-                                        .child(text(&item["title"])),
+                                        .child(wrapped_label("source-title", text(&item["title"]))),
                                 )
                                 .disabled(self.busy)
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -2776,7 +2811,10 @@ impl BrainView {
                                 .font_family(super::brand::MONO_FONT)
                                 .text_xs()
                                 .text_color(colors.text_muted)
-                                .child(path.clone()),
+                                .child(wrapped_label(
+                                    SharedString::from(format!("source-path-{path}")),
+                                    path.clone(),
+                                )),
                         )
                         .child(
                             super::brand::control(
@@ -4246,7 +4284,7 @@ impl Render for BrainView {
                 .child("Second brain is off.")
                 .child(
                     gpui_component::button::Button::new("brain-features")
-                        .label("Settings → Features")
+                        .label("Settings → Modules")
                         .on_click(|_, _, cx| crate::hooks::show_features(cx)),
                 )
                 .into_any_element();
@@ -5560,16 +5598,12 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let mut input = None;
-        let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                crate::test_init(cx);
-                input = Some(cx.new(|cx| TextareaState::new(window, cx).rows(8).soft_wrap(false)));
-                cx.new(|_| SourceInput(input.clone().unwrap()))
-            })
-            .unwrap()
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            crate::test_init(cx);
+            input = Some(cx.new(|cx| TextareaState::new(window, cx).rows(8).soft_wrap(false)));
+            SourceInput(input.clone().unwrap())
         });
         let input = input.unwrap();
-        let mut cx = VisualTestContext::from_window(window.into(), cx);
         for original in [
             "---\ntype: Note\n---\n[[note|alias]]\n",
             "\u{feff}---\r\ntype: Note\r\n---\r\n# Heading\r\n",
@@ -5602,16 +5636,12 @@ mod tests {
     #[gpui::test]
     fn native_source_keyboard_navigation_preserves_line_endings(cx: &mut TestAppContext) {
         let mut input = None;
-        let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                crate::test_init(cx);
-                input = Some(cx.new(|cx| TextareaState::new(window, cx).rows(8).soft_wrap(false)));
-                cx.new(|_| SourceInput(input.clone().unwrap()))
-            })
-            .unwrap()
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            crate::test_init(cx);
+            input = Some(cx.new(|cx| TextareaState::new(window, cx).rows(8).soft_wrap(false)));
+            SourceInput(input.clone().unwrap())
         });
         let input = input.unwrap();
-        let mut cx = VisualTestContext::from_window(window.into(), cx);
         #[cfg(target_os = "macos")]
         let (document_end, document_start) = ("cmd-down", "cmd-down cmd-up");
         #[cfg(not(target_os = "macos"))]

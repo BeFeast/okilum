@@ -1,0 +1,389 @@
+diff --git a/crates/base/src/text/inline.rs b/crates/base/src/text/inline.rs
+index 399d71a2..c5684c77 100644
+--- a/crates/base/src/text/inline.rs
++++ b/crates/base/src/text/inline.rs
+@@ -1951,6 +1951,8 @@ impl Element for Inline {
+             let layout = text_layout.clone();
+             let hitbox = hitbox.clone();
+             let text = self.text.clone();
++            let segment = self.search_segment;
++            let search_offset = self.search_offset;
+             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                 if !phase.bubble() || event.button != MouseButton::Right || !hitbox.is_hovered(window) {
+                     return;
+@@ -1962,7 +1964,53 @@ impl Element for Inline {
+                 if links.iter().any(|(range, _)| range.contains(&offset)) {
+                     return;
+                 }
+-                let press = super::text_view::TextSecondaryPress::new(text.clone(), offset);
++                let press = super::text_view::TextSecondaryPress::new(
++                    text.clone(),
++                    offset,
++                    segment,
++                    search_offset + offset,
++                );
++                handler(&press, event, window, cx);
++            });
++        }
++
++        if let Some((view, handler)) = GlobalState::global(cx)
++            .text_view_state()
++            .and_then(|view| Some((view.clone(), view.read(cx).text_click.clone()?)))
++        {
++            let links = self.links.clone();
++            let layout = text_layout.clone();
++            let hitbox = hitbox.clone();
++            let text = self.text.clone();
++            let segment = self.search_segment;
++            let search_offset = self.search_offset;
++            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
++                if !phase.bubble()
++                    || event.button != MouseButton::Left
++                    || event.click_count != 1
++                    || event.modifiers.shift
++                    || event.modifiers.platform
++                    || event.modifiers.control
++                    || event.modifiers.alt
++                    || !hitbox.is_hovered(window)
++                {
++                    return;
++                }
++                if view.read(cx).has_selection(cx) {
++                    return;
++                }
++                let Some(offset) = aligned_index_for_position(&layout, align, event.position).ok() else {
++                    return;
++                };
++                if links.iter().any(|(range, _)| range.contains(&offset)) {
++                    return;
++                }
++                let press = super::text_view::TextSecondaryPress::new(
++                    text.clone(),
++                    offset,
++                    segment,
++                    search_offset + offset,
++                );
+                 handler(&press, event, window, cx);
+             });
+         }
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index 6fc4055c..82257367 100644
+--- a/crates/base/src/text/node.rs
++++ b/crates/base/src/text/node.rs
+@@ -3565,6 +3565,98 @@ pub(super) fn spell_marks(
+     out
+ }
+ 
++/// The exact byte offset in `source` (the Markdown the document was parsed
++/// from) for rendered `offset` in inline `segment`, or `None` when the press
++/// did not land on an exact source-aligned character (code, markup, or
++/// rewritten text) (#3930).
++pub(super) fn source_offset_at(
++    blocks: &[BlockNode],
++    source: &str,
++    segment: usize,
++    offset: usize,
++) -> Option<usize> {
++    fn paragraph(p: &Paragraph, source: &str, segment: usize, offset: usize) -> Option<usize> {
++        let owned = Arc::as_ptr(&p.state) as usize == segment
++            || p.children.iter().any(|child| {
++                child.image.is_some() && Arc::as_ptr(&child.state) as usize == segment
++            });
++        if !owned {
++            return None;
++        }
++        let mut text = String::new();
++        let mut target = None;
++        let mut start = 0;
++        for child in &p.children {
++            text.push_str(&child.text);
++            if child.image.is_some() {
++                if Arc::as_ptr(&child.state) as usize == segment {
++                    target = Some((start, text.len()));
++                }
++                start = text.len();
++            }
++        }
++        if Arc::as_ptr(&p.state) as usize == segment {
++            target = Some((start, text.len()));
++        }
++        let (seg_start, seg_end) = target?;
++        if offset > seg_end - seg_start {
++            return None;
++        }
++        let at = seg_start + offset;
++        let mut boundary = None;
++        for run in &p.source_runs {
++            if at < run.text.start || at > run.text.end {
++                continue;
++            }
++            let (Some(shown), Some(from)) =
++                (text.get(run.text.clone()), source.get(run.source.clone()))
++            else {
++                continue;
++            };
++            for (r, s, len) in aligned_pieces(shown, from) {
++                let r_start = run.text.start + r;
++                let r_end = r_start + len;
++                if r_start <= at && at < r_end {
++                    return Some(run.source.start + s + (at - r_start));
++                }
++                if at == r_end && len > 0 && boundary.is_none() {
++                    boundary = Some(run.source.start + s + len);
++                }
++            }
++        }
++        boundary
++    }
++    fn visit(node: &BlockNode, source: &str, segment: usize, offset: usize) -> Option<usize> {
++        match node {
++            BlockNode::Paragraph(p) | BlockNode::Heading { children: p, .. } => {
++                paragraph(p, source, segment, offset)
++            }
++            BlockNode::Root { children, .. }
++            | BlockNode::Blockquote { children, .. }
++            | BlockNode::Surface { children, .. }
++            | BlockNode::List { children, .. }
++            | BlockNode::ListItem { children, .. } => children
++                .iter()
++                .find_map(|child| visit(child, source, segment, offset)),
++            BlockNode::Custom { node, .. } => node.parts.iter().find_map(|part| {
++                part.document
++                    .blocks
++                    .iter()
++                    .find_map(|child| visit(child, source, segment, offset))
++            }),
++            BlockNode::Table(table) => table.children.iter().find_map(|row| {
++                row.children
++                    .iter()
++                    .find_map(|cell| paragraph(&cell.children, source, segment, offset))
++            }),
++            _ => None,
++        }
++    }
++    blocks
++        .iter()
++        .find_map(|block| visit(block, source, segment, offset))
++}
++
+ /// The press listener for table cell (`row`, `column`), when a
+ /// [`crate::text::TextView::on_table_cell_press`] hook is installed.
+ fn cell_press(
+diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
+index f6a1cfe9..a52e2a94 100644
+--- a/crates/base/src/text/state.rs
++++ b/crates/base/src/text/state.rs
+@@ -164,6 +164,7 @@ pub struct TextViewState {
+         Option<std::sync::Arc<super::text_view::LinkSecondaryPressFn>>,
+     pub(super) text_secondary_press:
+         Option<std::sync::Arc<super::text_view::TextSecondaryPressFn>>,
++    pub(super) text_click: Option<std::sync::Arc<super::text_view::TextClickFn>>,
+     pub(super) code_block_secondary_press:
+         Option<std::sync::Arc<super::text_view::CodeBlockSecondaryPressFn>>,
+     pub(super) image_source: Option<std::sync::Arc<super::text_view::ImageSourceFn>>,
+@@ -333,6 +334,7 @@ impl TextViewState {
+             table_secondary_press: None,
+             link_secondary_press: None,
+             text_secondary_press: None,
++            text_click: None,
+             code_block_secondary_press: None,
+             link_click_handler: None,
+             link_pointer: Default::default(),
+@@ -484,6 +486,19 @@ impl TextViewState {
+             .collect()
+     }
+ 
++    /// Exact parsed Markdown source and byte offset for a press at `offset` in
++    /// inline `segment`, or `None` when not on a source-aligned character (#3930).
++    pub fn source_offset_at(&self, segment: usize, offset: usize) -> Option<(SharedString, usize)> {
++        let source = &self.parsed_content.document.source;
++        let at = node::source_offset_at(
++            &self.parsed_content.document.blocks,
++            source.as_str(),
++            segment,
++            offset,
++        )?;
++        Some((source.clone(), at))
++    }
++
+     fn refresh_spell(&mut self) {
+         let marks = match &self.spell_source {
+             Some(source)
+@@ -5578,5 +5593,31 @@ mod tests {
+                 assert!(state.spell_color.is_none());
+             });
+         }
++
++        #[gpui::test]
++        fn source_offset_at_maps_repeated_paragraphs_and_skips_code(cx: &mut TestAppContext) {
++            cx.update(crate::init);
++            let source =
++                "A [label](dest) speling slip.\n\nA label speling slip.\n\nCode `speling` here.\n";
++            let state = cx.update(|cx| cx.new(|cx| TextViewState::markdown(source, cx)));
++            state.read_with(cx, |state, _| {
++                let blocks = &state.parsed_content.document.blocks;
++                let seg = |i: usize| match &blocks[i] {
++                    node::BlockNode::Paragraph(p) => Arc::as_ptr(&p.state) as usize,
++                    other => panic!("expected paragraph at {i}, got {other:?}"),
++                };
++                // Both paragraphs render "A label speling slip." with "speling" at rendered offset 8..15.
++                let (s0, off0) = state.source_offset_at(seg(0), 10).expect("first speling");
++                let (s1, off1) = state.source_offset_at(seg(1), 10).expect("second speling");
++                assert_eq!(s0.as_str(), source);
++                assert_eq!(s1.as_str(), source);
++                let first = source.find("speling").unwrap();
++                let second = source[first + 1..].find("speling").unwrap() + first + 1;
++                assert_eq!(off0, first + 2);
++                assert_eq!(off1, second + 2);
++                // Inline code has no source run, so clicking inside `speling` returns None.
++                assert!(state.source_offset_at(seg(2), 7).is_none());
++            });
++        }
+     }
+ }
+diff --git a/crates/base/src/text/text_view.rs b/crates/base/src/text/text_view.rs
+index 8517edfc..a26257e3 100644
+--- a/crates/base/src/text/text_view.rs
++++ b/crates/base/src/text/text_view.rs
+@@ -165,17 +165,30 @@ impl LinkSecondaryPress {
+ pub(crate) type LinkSecondaryPressFn =
+     dyn Fn(&LinkSecondaryPress, &gpui::MouseDownEvent, &mut Window, &mut App) + Send + Sync;
+ 
+-/// A secondary (right) press on rendered text outside a link: the text of the
+-/// inline element that was hit and the UTF-8 offset of the press in it.
++/// A press or click on rendered text outside a link: the text of the inline
++/// element that was hit, the UTF-8 offset of the press in it, and the inline
++/// segment identity/offset for lazy source resolution (#724, #3930).
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub struct TextSecondaryPress {
+     text: SharedString,
+     offset: usize,
++    segment: usize,
++    segment_offset: usize,
+ }
+ 
+ impl TextSecondaryPress {
+-    pub(crate) fn new(text: SharedString, offset: usize) -> Self {
+-        Self { text, offset }
++    pub(crate) fn new(
++        text: SharedString,
++        offset: usize,
++        segment: usize,
++        segment_offset: usize,
++    ) -> Self {
++        Self {
++            text,
++            offset,
++            segment,
++            segment_offset,
++        }
+     }
+ 
+     /// The displayed text of the pressed inline element (one paragraph,
+@@ -188,11 +201,24 @@ impl TextSecondaryPress {
+     pub fn offset(&self) -> usize {
+         self.offset
+     }
++
++    /// The inline segment identifier for [`super::TextViewState::source_offset_at`].
++    pub fn segment(&self) -> usize {
++        self.segment
++    }
++
++    /// The segment-local UTF-8 byte offset for [`super::TextViewState::source_offset_at`].
++    pub fn segment_offset(&self) -> usize {
++        self.segment_offset
++    }
+ }
+ 
+ pub(crate) type TextSecondaryPressFn =
+     dyn Fn(&TextSecondaryPress, &gpui::MouseDownEvent, &mut Window, &mut App) + Send + Sync;
+ 
++pub(crate) type TextClickFn =
++    dyn Fn(&TextSecondaryPress, &gpui::MouseUpEvent, &mut Window, &mut App) + Send + Sync;
++
+ pub(crate) type CodeBlockSecondaryPressFn =
+     dyn Fn(&CodeBlock, &gpui::MouseDownEvent, &mut Window, &mut App) + Send + Sync;
+ 
+@@ -428,6 +454,7 @@ pub struct TextView {
+     table_secondary_press: Option<Arc<TableSecondaryPressFn>>,
+     link_secondary_press: Option<Arc<LinkSecondaryPressFn>>,
+     text_secondary_press: Option<Arc<TextSecondaryPressFn>>,
++    text_click: Option<Arc<TextClickFn>>,
+     code_block_secondary_press: Option<Arc<CodeBlockSecondaryPressFn>>,
+     link_click_handler: Option<Arc<LinkClickHandlerFn>>,
+     link_hook: Option<Arc<LinkFn>>,
+@@ -490,6 +517,7 @@ impl TextView {
+             table_secondary_press: None,
+             link_secondary_press: None,
+             text_secondary_press: None,
++            text_click: None,
+             code_block_secondary_press: None,
+             link_click_handler: None,
+             link_hook: None,
+@@ -529,6 +557,7 @@ impl TextView {
+             table_secondary_press: None,
+             link_secondary_press: None,
+             text_secondary_press: None,
++            text_click: None,
+             code_block_secondary_press: None,
+             link_click_handler: None,
+             link_hook: None,
+@@ -568,6 +597,7 @@ impl TextView {
+             table_secondary_press: None,
+             link_secondary_press: None,
+             text_secondary_press: None,
++            text_click: None,
+             code_block_secondary_press: None,
+             link_click_handler: None,
+             link_hook: None,
+@@ -814,6 +844,19 @@ impl TextView {
+         self
+     }
+ 
++    /// Observe plain left clicks (no drag selection, no modifiers, outside links)
++    /// on rendered text, carrying the exact source offset when aligned (#3930).
++    pub fn on_text_click<F>(mut self, f: F) -> Self
++    where
++        F: Fn(&TextSecondaryPress, &gpui::MouseUpEvent, &mut Window, &mut App)
++            + Send
++            + Sync
++            + 'static,
++    {
++        self.text_click = Some(Arc::new(f));
++        self
++    }
++
+     /// Observe secondary (right) presses anywhere on a rendered code block,
+     /// for a code block context menu. The press still propagates; layout is
+     /// unchanged.
+@@ -1307,6 +1350,7 @@ impl Element for TextView {
+             state.table_secondary_press = self.table_secondary_press.clone();
+             state.link_secondary_press = self.link_secondary_press.clone();
+             state.text_secondary_press = self.text_secondary_press.clone();
++            state.text_click = self.text_click.clone();
+             state.code_block_secondary_press = self.code_block_secondary_press.clone();
+             state.link_click_handler = self.link_click_handler.clone();
+             state.link_hook = self.link_hook.clone();
+diff --git a/crates/component/src/text/compat.rs b/crates/component/src/text/compat.rs
+index 8d0aefe3..e50d9e26 100644
+--- a/crates/component/src/text/compat.rs
++++ b/crates/component/src/text/compat.rs
+@@ -221,6 +221,17 @@ impl TextView {
+         self.inner = self.inner.on_text_secondary_press(f);
+         self
+     }
++    /// Observes plain left clicks on rendered text outside links.
++    pub fn on_text_click<F>(mut self, f: F) -> Self
++    where
++        F: Fn(&gpui_base::text::TextSecondaryPress, &gpui::MouseUpEvent, &mut Window, &mut App)
++            + Send
++            + Sync
++            + 'static,
++    {
++        self.inner = self.inner.on_text_click(f);
++        self
++    }
+     /// Observes secondary (right) presses anywhere on a rendered code block.
+     pub fn on_code_block_secondary_press<F>(mut self, f: F) -> Self
+     where

@@ -3,8 +3,8 @@
 use super::{Change, Plan, Target};
 use crate::file_editor::{FileEditor, Save};
 use crate::tasks::{Index, Task};
-use anyhow::{bail, ensure, Context, Result};
-use std::path::{Component, Path, PathBuf};
+use anyhow::{bail, ensure, Result};
+use std::path::{Path, PathBuf};
 
 /// An in-process Undo capability issued only after a successful save. The
 /// editor also archives durable preimages outside the disposable index.
@@ -12,6 +12,8 @@ use std::path::{Component, Path, PathBuf};
 pub struct Receipt {
     root: PathBuf,
     plan: Plan,
+    /// Set when the edit was published through a vault file symlink.
+    link: Option<crate::note_symlink::LinkPublication>,
 }
 impl Receipt {
     pub fn path(&self) -> &str {
@@ -26,8 +28,12 @@ impl Receipt {
             root.canonicalize()? == self.root,
             "Undo belongs to a different vault"
         );
-        let path = bound_path(&self.root, &self.plan.path)?;
-        let mut editor = open_clean(&path, drafts)?;
+        let mut editor = open_for_task(&self.root, &self.plan.path, drafts)?;
+        if let Some(expected) = &self.link {
+            editor.ensure_link_publication(expected)?;
+        } else if editor.link_publication().is_some() {
+            bail!(crate::note_symlink::LINK_TARGET_CHANGED);
+        }
         let before = self
             .plan
             .undo_source(editor.text())
@@ -48,8 +54,7 @@ pub fn apply(
 ) -> Result<Option<Receipt>> {
     let root = root.canonicalize()?;
     okilum_write_authority::Authority::for_root(&root)?;
-    let path = bound_path(&root, target.path())?;
-    let mut editor = open_clean(&path, drafts)?;
+    let mut editor = open_for_task(&root, target.path(), drafts)?;
     let plan = target
         .plan(editor.text(), change)
         .map_err(anyhow::Error::msg)?;
@@ -68,8 +73,7 @@ pub fn apply_indexed(
 ) -> Result<Option<Receipt>> {
     let root = root.canonicalize()?;
     okilum_write_authority::Authority::for_root(&root)?;
-    let path = bound_path(&root, &task.path)?;
-    let mut editor = open_clean(&path, drafts)?;
+    let mut editor = open_for_task(&root, &task.path, drafts)?;
     let target = displayed
         .edit_target(task, editor.text())
         .map_err(anyhow::Error::msg)?;
@@ -86,19 +90,34 @@ fn commit_plan(root: PathBuf, editor: &mut FileEditor, plan: Plan) -> Result<Opt
     let _admission = okilum_write_authority::operation(&root)?;
     editor.set_text(plan.after.clone())?;
     save(editor)?;
-    Ok(Some(Receipt { root, plan }))
+    Ok(Some(Receipt {
+        root,
+        plan,
+        link: editor.link_publication(),
+    }))
 }
+fn open_for_task(root: &Path, relative: &str, drafts: &Path) -> Result<FileEditor> {
+    let path = bound_path(root, relative)?;
+    // Open through the vault so a symlink leaf is bound instead of resolved.
+    let editor = FileEditor::open_in_vault(root, &path, drafts)?;
+    ensure!(
+        !editor.dirty(),
+        "This note has unsaved edits. Open its source before changing tasks."
+    );
+    if editor.link_publication().is_none() {
+        ensure!(
+            editor.path() == path,
+            "The task source location changed while opening it"
+        );
+    }
+    Ok(editor)
+}
+#[cfg(all(test, unix))]
 fn open_clean(path: &Path, drafts: &Path) -> Result<FileEditor> {
-    // Opening owns the editor lock before inspecting any retained draft. Never
-    // adopt another editor's dirty recovery text as the dashboard's source.
     let editor = FileEditor::open(path, drafts)?;
     ensure!(
         editor.path() == path,
         "The task source location changed while opening it"
-    );
-    ensure!(
-        !editor.dirty(),
-        "This note has unsaved edits. Open its source before changing tasks."
     );
     Ok(editor)
 }
@@ -112,26 +131,12 @@ fn save(editor: &mut FileEditor) -> Result<()> {
 }
 fn bound_path(root: &Path, relative: &str) -> Result<PathBuf> {
     okilum_write_authority::Authority::for_root(root)?;
-    let rel = Path::new(relative);
-    ensure!(
-        !relative.is_empty() && rel.components().all(|c| matches!(c, Component::Normal(_))),
-        "Invalid task source path"
-    );
-    let mut path = root.to_owned();
-    for component in rel.components() {
-        path.push(component);
-        let metadata =
-            std::fs::symlink_metadata(&path).context("The task source is unavailable")?;
-        ensure!(
-            !metadata.file_type().is_symlink(),
-            "Task sources cannot traverse symlinks"
-        );
-    }
-    ensure!(
-        path.canonicalize()? == path,
-        "The task source location changed"
-    );
-    Ok(path)
+    crate::note_symlink::editable_leaf(
+        root,
+        relative,
+        "The task source is unavailable",
+        "Task sources cannot traverse symlinks",
+    )
 }
 
 #[cfg(test)]
@@ -568,5 +573,48 @@ mod tests {
             assert!(Target::capture(name, source, line).is_err());
             assert_eq!(std::fs::read(&file).unwrap(), source.as_bytes());
         }
+    }
+
+    #[test]
+    fn windows_symlink_bind_task_undo_stays_on_the_bound_target() {
+        let (_temp, root, drafts, text) = fixture();
+        let link = root.join("Linked.md");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("a.md"), &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(root.join("a.md"), &link).unwrap();
+        let mut index = Index::default();
+        index.replace("Linked.md", &text);
+        let task = index
+            .query(&crate::tasks::Query::parse(
+                "",
+                time::macros::date!(2026 - 10 - 07),
+            ))
+            .remove(0);
+        let receipt = apply_indexed(&root, &drafts, &index, &task, Change::Checked(true))
+            .unwrap()
+            .unwrap();
+        let edited = text.replacen("[ ]", "[x]", 1);
+        assert_eq!(std::fs::read_to_string(root.join("a.md")).unwrap(), edited);
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        receipt.undo(&root, &drafts).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("a.md")).unwrap(), text);
+
+        let receipt = apply_indexed(&root, &drafts, &index, &task, Change::Checked(true))
+            .unwrap()
+            .unwrap();
+        let other = root.join("Other.md");
+        std::fs::write(&other, &edited).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&other, &link).unwrap();
+        assert!(receipt.undo(&root, &drafts).is_err());
+        assert_eq!(std::fs::read_to_string(root.join("a.md")).unwrap(), edited);
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), edited);
     }
 }

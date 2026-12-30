@@ -65,7 +65,7 @@ impl NativeLaunch {
                 "native launch preparation reference changed"
             );
         }
-        let process = lock_file(&reference.directory.join("process.lock"), false, false)?;
+        let process = launch_process_lock(&reference.directory)?;
         let gate = reference.gate()?;
         reference.validate(&ManagedInstance {
             home: home.to_owned(),
@@ -174,7 +174,7 @@ fn process(pid: u32) -> Result<OwnedHandle> {
     );
     Ok(handle)
 }
-fn process_start(pid: u32) -> Result<String> {
+pub(super) fn process_start(pid: u32) -> Result<String> {
     let process = process(pid)?;
     Ok(
         crate::sidecar::supervisor::ipc::windows_discovery::start_time(HANDLE(
@@ -331,11 +331,6 @@ pub fn live_generation(home: &Path) -> Result<Generation> {
     let reference = existing(home)?;
     let binding = reference.load()?;
     ensure!(binding.home == home, "native home binding changed");
-    let lock = private::managed_lock(&reference.directory.join("process.lock"), false)?;
-    ensure!(
-        matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
-        "native launch owner is absent"
-    );
     let receipt: Generation = serde_json::from_slice(&private::read(
         &reference.directory.join("generation.json"),
     )?)?;
@@ -348,6 +343,13 @@ pub fn live_generation(home: &Path) -> Result<Generation> {
             && identity(&process_image(receipt.pid)?)? == identity(&binding.executable)?
             && digest(&binding.executable)? == binding.executable_hash,
         "native process generation changed"
+    );
+    let lock = private::managed_lock(&reference.directory.join("process.lock"), false)?;
+    ensure!(
+        recorded_owner_holds(lock, || Ok(process_start(receipt.owner_pid)?
+            == receipt.owner_start_time
+            && process_parent(receipt.pid)? == receipt.owner_pid))?,
+        "native launch owner is absent"
     );
     owns_rest(receipt.pid, receipt.rest_address)?;
     let daemon =

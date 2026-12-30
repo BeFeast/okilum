@@ -111,6 +111,9 @@ pub(super) fn prepare(
                 format!("{spelling}#{heading}")
             });
         let resolved = resolve(&spelling, wiki, vault, from);
+        if resolved.status == "folder" {
+            return None;
+        }
         if matches!(resolved.status, "attachment" | "resolved" | "ambiguous") {
             let status = if resolved.status == "ambiguous" {
                 LinkStatus::Ambiguous
@@ -126,12 +129,26 @@ pub(super) fn prepare(
                 },
             );
             state.action_url = Some(resolved.url.clone());
+            if resolved.status == "attachment" {
+                state.file_bytes = resolved.candidates.first().and_then(|path| {
+                    let real = root.join(path).canonicalize().ok()?;
+                    let relative = real.strip_prefix(&root).ok()?;
+                    if vault.crosses_nested_boundary(relative, from) {
+                        return None;
+                    }
+                    let metadata = real.metadata().ok()?;
+                    metadata.is_file().then_some(metadata.len())
+                });
+            }
             return Some((resolved, state));
         }
     }
     match std::fs::symlink_metadata(&direct) {
-        Ok(_) => match direct.canonicalize() {
-            Ok(real) if real.is_file() && !real.starts_with(&root) => {
+        Ok(_) => match direct
+            .canonicalize()
+            .and_then(|real| Ok((real.metadata()?, real)))
+        {
+            Ok((metadata, real)) if metadata.is_file() && !real.starts_with(&root) => {
                 let url = format!("okilum://outside-file/{}", encode(&real.to_string_lossy()));
                 Some(result(
                     "outside_file",
@@ -140,7 +157,7 @@ pub(super) fn prepare(
                     url,
                 ))
             }
-            Ok(real) if real.is_file() && real.starts_with(&root) && !markdown => {
+            Ok((metadata, real)) if metadata.is_file() && real.starts_with(&root) && !markdown => {
                 let relative = real.strip_prefix(&root).ok()?;
                 if vault.crosses_nested_boundary(relative, from) {
                     return Some(unavailable(target, "File is across a vault boundary."));
@@ -148,6 +165,7 @@ pub(super) fn prepare(
                 let rel = crate::vault::note_path(relative);
                 let url = format!("okilum://attachment/{}", encode(&rel));
                 let mut found = result("attachment", LinkStatus::Resolved, "Preview file", url);
+                found.1.file_bytes = Some(metadata.len());
                 found.0.candidates.push(rel);
                 Some(found)
             }

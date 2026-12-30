@@ -4,8 +4,8 @@ A dev build is a branch or commit built on the machine that will run it, when a
 fix has to be seen now (#2589). It replaces the installed Okilum: same app, same
 state, same Sync. It gets a build number one above every published build, so the
 updater never puts an older beta over it, and the next newer beta replaces it.
-It is not a release: no notarization, upload, feed entry or provenance record.
-Windows comes later.
+Local builds skip notarization, package upload and feed updates. Maestro can
+publish just the What's new sidecar for an installed build. Windows comes later.
 
 ## Mac: `okilum-sprint.sh <branch>`
 
@@ -24,12 +24,29 @@ What it does:
    `…/sprint/target` (`OKILUM_CHECKOUT` and `OKILUM_SPRINT_HOME` move them). No
    separate clone: an old `~/Developer/personal/okilum-sprint` clone is removed
    after its cache is moved. Local changes in the worktree stop the script.
-2. **Build number:** one above the newest build in
-   `https://updates.befeast.com/okilum/appcast.xml`. Without the feed, set
-   `OKILUM_SPRINT_BUILD=<number above the newest beta>`.
-3. Builds the `sprint` profile, adds the Sync helper and the pinned Syncthing
+2. **Build number:** one above the newest of the appcast, installed bundle,
+   and last local reservation. Without the feed, set `OKILUM_SPRINT_BUILD`
+   to a number above them. Sprint records the reservation under its build lock.
+   A hosted beta already in flight for an older main commit can still finish
+   later with a higher number (#3769). Sprint therefore writes the main
+   commits the build contains (`OkilumSourceAncestors`, first-parent, newest
+   256) into `Info.plist`, and the app refuses an update whose
+   `okilum:source` is one of them. A beta of the same commit or of a newer
+   main commit still replaces the Sprint build.
+3. Waits for the shared Mac heavy-build lock, then builds the `sprint` profile
+   at normal priority, adds the Sync helper, the New draft shortcut helper with
+   its LaunchAgent plist (#3473) and the pinned Syncthing
    runtime, and signs with the local Developer ID (`OKILUM_SIGNING_IDENTITY`).
-   It does not notarize.
+   If the staged bundle lacks the shortcut helper or its plist, Sprint fails
+   before it touches the installed app. Branches from before the helper crate
+   build without it.
+   It does not notarize. When `machine-lease` is available, Sprint queues this
+   phase with `machine-lease build` and releases both the machine queue and the
+   heavy-build lock before waiting to install. Call Sprint directly as shown
+   above. Existing outer `machine-lease build ... -- bash ...` wrappers still
+   work and hold the queue until Sprint exits. Remove that wrapper to release
+   the queue as soon as the build finishes. `OKILUM_SPRINT_BUILD_MINUTES` sets
+   the queue's estimated build duration (default 10 minutes).
 4. Closes Okilum and replaces `~/Applications/Okilum.app` (Oleg 15.11),
    creating `~/Applications` when it is missing. An account without admin
    rights can neither replace `/Applications/Okilum.app` nor let Sparkle update
@@ -40,15 +57,19 @@ What it does:
    unregistered from LaunchServices; a few seconds after launch the app moves
    Sync to its new location by itself once the old helper file is gone and no
    helper runs (same signing identity; device identity, peers and vaults
-   kept). A copy whose helper still exists keeps Sync, with a warning. When a
-   Sync journal exists, the Sprint reports whether launchd runs the helper
-   from the new location within 45 s (a warning, never a failure).
-   Activity in T3 Code or another foreground app does not block this path.
-   When Okilum is frontmost, keyboard/mouse input must have been idle for at
-   least 60 s (waits up to 2 min). The guard reads only foreground app identity
+   kept). A copy whose helper still exists keeps Sync, with a warning.
+   An open Okilum is left alone while anyone uses the Mac, also when it is
+   behind another app: the whole Mac must have had no keyboard/mouse input for
+   10 minutes (waits up to 2 min, `OKILUM_SPRINT_IDLE_WAIT`). An Okilum that
+   the Sprint closed is opened again with `open -g` on every way out, whichever
+   bundle is installed by then, even if someone came back meanwhile: the app
+   then takes the focus once (#3585), which is why an Okilum in use is never
+   closed in the first place. A closed Okilum stays closed after replacement.
+   With `OKILUM_SPRINT_NO_LAUNCH=1` an open Okilum is
+   never closed. The guard reads only foreground app identity
    through AppKit `NSWorkspace`/JXA, without Accessibility, System Events,
-   or window/content inspection. `HIDIdleTime` is sampled only for frontmost
-   Okilum, with another identity check to reject a switch back into Okilum or
+   or window/content inspection. `HIDIdleTime` is sampled
+   on every check, with another identity check to reject a switch back into Okilum or
    a changed process inheriting a stale sample. Unknown or timed-out probes
    defer safely. Fresh activity checks run before Quit, SIGTERM and replacement.
    First Quit, then up to 60 s for Okilum to quit by itself: «User canceled.
@@ -57,27 +78,108 @@ What it does:
    saves like Quit. Signals go only to the processes found at the start (pid,
    start time, exact installed `Okilum.app` executable, your uid),
    checked again right before the signal. **No SIGKILL:** if Okilum is still
-   open 30 s after SIGTERM, it keeps running. If frontmost Okilum is active,
-   a probe is unknown, or Okilum stays open, the build is kept and the Sprint
-   exits 75 with `Sprint DEFERRED` and no report; the next run retries. If the
-   guard blocks replacement after Sprint closed Okilum, the installed app is
-   reopened unchanged. The previous app is
-   kept in `…/sprint/staging.noindex/previous-Okilum.app`. If the new app fails
-   before launch, the previous one is put back. The old bundle's Sync helper
+   open 30 s after SIGTERM, it keeps running. If the Mac is in use, a probe is unknown, or Okilum stays open, the build is kept and the Sprint
+   exits 75 with `Sprint DEFERRED` and no report. On retry Sprint reuses the
+   signed staging bundle after checking the reserved build number, source
+   commit, update feed, Sparkle public key, shortcut helper files, and bundle signature. A new
+   source commit discards the staged build and compiles again. So does an
+   installed build number that is not below the staged one, for example after
+   Sparkle installed an update between the two runs (#4297).
+   If a Sparkle installer was seen during the run, Sprint gives it up to 120 s
+   after Okilum quits to finish and leave a bundle with a valid signature. If
+   that check times out, Sprint exits 75. With no installer active during the
+   run, Sprint can repair a bundle with a broken signature. If Sparkle finishes
+   an update during the run, the Sprint build can still replace that
+   higher-numbered beta. If the guard
+   blocks replacement after Sprint closed Okilum, the current app opens again.
+   If replacement or startup
+   verification fails, Sprint restores the bundle installed immediately before
+   the swap from the adjacent `.noindex` directory.
+   With `OKILUM_SPRINT_WAIT_FOR_CLOSE=1` the Sprint does not exit 75 at this
+   point. It releases the build queue as usual, prints `Sprint waiting: build N
+   source SHA is ready` if Okilum is open, and waits without a time limit until
+   Okilum is closed or the Mac has been idle for 10 minutes. It checks every
+   second, so a short restart is enough. A prepared Sparkle update installs
+   first. If something still blocks the swap after the Sprint closed Okilum,
+   Okilum opens again once no Sparkle installer runs, and the Sprint sends no
+   further Quit for 30 minutes. The Sprint holds both locks while it waits;
+   another Sprint exits 75 without a report. To replace the waiting build with
+   a newer one, send SIGTERM to the pid in `build.lock/owner`: the Sprint exits
+   143, files no report and leaves the installed app as it is. If a Sparkle
+   installer runs at that moment, the Sprint waits up to 10 minutes for it
+   before it opens an Okilum that it closed.
+   The old bundle's Sync helper
    (`okilum-sync-supervisor`, a launchd agent that outlives the app) gets
-   SIGTERM after the replacement, never SIGKILL, and `launchctl kickstart`
-   starts it from the new bundle; a failed kickstart is logged as a warning
-   with its exit code.
+   SIGTERM, never SIGKILL, and `launchctl kickstart` starts it from the new
+   bundle; a failed kickstart is logged as a warning with its exit code. This
+   is the last step, after the startup gate (7) confirmed or deferred the
+   launch: a failed check restores the previous bundle, whose helper was then
+   never touched. Nothing in this step fails the Sprint. Sprint finds that helper by the kernel's path of its
+   program (`proc_pidpath`), because `ps` shows a launchd agent only as
+   `Contents/MacOS/okilum-sync-supervisor`. A helper that still runs from the
+   kept `previous-Okilum.app` counts too; one of another installed copy does not.
+   Sprint notes the helper before it asks Okilum to quit and again before the
+   swap, because a prepared Sparkle update can replace the bundle in between.
+   The log then names the helper that runs from the new bundle, or says
+   `unknown` when the process could not be identified. A running New draft
+   shortcut helper (`okilum-draft-shortcut`) is not restarted: it keeps the
+   shortcut and opens the app at the same path, but runs its old code until the
+   next login or until the shortcut is turned off and on in Settings.
 5. **One registered app:** the staged and previous bundles live in
    `staging.noindex`, which Spotlight does not index, and are unregistered from
    LaunchServices. Any other registered `com.befeast.okilum` bundle (copies left
    by older versions of this script, a mounted DMG) is unregistered as well, so
    SMAppService and the Sync helper resolve to the installed `Okilum.app`.
    Unregistering deletes nothing.
-6. **Lock:** `build.lock/owner` records the pid and start time. If that process
+6. **Locks:** Sprint holds `build.lock` for the worktree and `target.lock` for
+   the app continuously from before the build through the install or deferral.
+   Each owner record stores the pid and start time. If that process
    is gone (crash, closed Terminal, reboot), the next run removes the lock. A
    lock without an owner, left by an older version of the script, is removed
    once it is 2 hours old. The same check applies to the old clone's lock.
+7. **Startup gate.** Sprint assesses the installed bundle with
+   `spctl --assess --type execute`, then executes the installed binary with
+   `--build-info` from temporary state. Both are headless, and Sprint logs
+   their outcomes and durations. It
+   then checks for at least 600 s of HID idle and acquires a focus
+   `machine-lease`. Under that lease, Sprint prewarms AppKit in the signed
+   binary with activation prohibited and no window or event loop. It rechecks
+   HID idle before the AppKit prewarm and before each of two launches.
+   Each uses a fresh temporary home, `OKILUM_STATE_DIR`, and a synthetic
+   saved Reader session. Sprint launches the installed executable directly
+   and terminates only the process it started. It reports
+   `reader_first_paint`, the `ui_scale` first frame, and wall time to observing
+   both diagnostics. The receipt uses the later in-process timing per launch
+   (`start <first>/<repeat> ms`). If either launch exceeds the limit
+   (including observed wall time), the receipt says `START SLOW`. The limit
+   defaults to 300 ms and can be set with `OKILUM_SPRINT_MAX_START_MS`.
+   An unavailable, refused, busy, or interrupted screen lease defers
+   confirmation and keeps the install. A completed probe that reports failure
+   triggers rollback to the immediately previous bundle. The install receipt
+   carries the result into m4tick's decisions log. Only `START OK` qualifies for a try notice.
+   Gatekeeper cache reuse on a normal LaunchServices launch requires separate
+   unified-log verification.
+
+### Shared slot for local Mac builds
+
+On the same Mac account, wrap every other project's heavy build (including
+local OK Player builds) with the same helper from an up-to-date Okilum
+checkout. For example, from the OK Player repository:
+
+```bash
+python3 "$OKILUM_CHECKOUT/scripts/dev/mac-heavy-build.py" \
+  --project ok-player --label "OK Player macOS preview" run -- \
+  bash scripts/build-macos-preview.sh
+```
+
+Set `OKILUM_CHECKOUT` to the local Okilum checkout. This wraps only local Mac
+builds. Use the same wrapper for direct `swift build`, `swift test`, and
+`xcodebuild` commands on that Mac. It waits on the exclusive
+`~/Library/Application Support/oklabs/mac-heavy-build.lock` file held by Sprint.
+Keep that file in place. The kernel releases the lock when its holders exit.
+Unwrapped commands are outside this serialization. Start and end events append
+to `~/Library/Application Support/oklabs/machine-activity.jsonl`. Each row has
+`ts` (UTC), `project`, `kind: "build"`, `state: "start" | "end"`, and `label`.
 
 Output goes to `…/sprint/stages.log`, compiler output to `build.log`. On failure
 the existing report flow runs: diagnostics are filed through the feedback
@@ -94,6 +196,29 @@ cd ~/Developer/personal/okilum && git fetch origin main && bash <(git show origi
 ```
 
 In bash the same value is `${PIPESTATUS[0]}`.
+
+### What's new for local deliveries
+
+The binary embeds Git titles at build time. Manual builds and m4tick use the
+installed Mac source as the comparison base when it is available in the checkout.
+What's new shows the embedded titles with **From commit history** when it cannot
+load the public sidecar.
+
+m4tick publishes notes from Maestro after seeing the successful Sprint receipt.
+For a manual install outside the cadence logs, run the same publisher on the
+release host, from the Okilum checkout:
+
+```bash
+python3 scripts/dev/publish-install-notes.py macos \
+  --build "$build" --source "$source" \
+  --previous-build "$previous_build" --previous-source "$previous_source"
+```
+
+The publisher uses the preconfigured release-store environment or the Maestro
+Infisical reference `services/prod/okilum`. The managed idunn AppImage delivery
+uses notes published by the release job before it exposes the signed beta
+descriptor. For a manually installed AppImage, use `linux-appimage` with its
+installed build and source. Publication can be retried independently of installs.
 
 The script from main also builds branches older than
 `okilum-macos-bundle-tools` (#2880): there it uses the old `bundled_plist` and
@@ -217,7 +342,12 @@ One run:
 Log, one line per action: `~/.local/state/okilum-deliver.log`, for example
 `installed build 7760 source fc5a8fc9d · beta published 10:52:43 · seen 10:59:01 · idle wait 60s · quit TERM · installed 11:00:02 · running 11:00:03 (start confirmed by the app, …)`.
 Each check also writes `~/.local/state/okilum-deliver/last-check.json` (feed
-build, installed build, time). `okilum-beta-deliver --check` prints the feed
+build, installed build, time). `~/.local/state/okilum-deliver/hold` makes betas
+wait while a shared local build with unmerged fixes is installed: line one is a
+deadline with an offset, at most 7 days from the last write. The Mac has no
+such hold: every Sprint build keeps the update feed (#4179), so a newer beta can
+replace a shared build at Quit; build and install the shared build again then.
+`okilum-beta-deliver --check` prints the feed
 and installed build and changes nothing.
 
 **User assumed absent (idunn only, Oleg 14.11).** On idunn, agents drive the

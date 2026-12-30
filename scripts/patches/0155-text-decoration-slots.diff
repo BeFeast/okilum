@@ -1,413 +1,3 @@
-diff --git a/crates/base/src/input/base/element.rs b/crates/base/src/input/base/element.rs
-index 8d52031b..d3957cd8 100644
---- a/crates/base/src/input/base/element.rs
-+++ b/crates/base/src/input/base/element.rs
-@@ -3028,6 +3028,77 @@ impl<M: InputModeKind> Element for TextElement<M> {
-             px(0.)
-         };
- 
-+        // Theme decorations of the pinned projection (#3154). Paint-only.
-+        let decoration_pin = prepaint.last_layout.projection.clone();
-+        let decorations = decoration_pin.as_ref().and_then(|pin| pin.projection.decorations());
-+        let slots = decorations.map(|d| d.slots).unwrap_or_default();
-+        let content_width = prepaint.last_layout.content_width;
-+
-+        // Blockquote slot: one background per run of quoted lines, under
-+        // everything else on those rows.
-+        if let Some(quote) = slots.blockquote.filter(|q| {
-+            marker_source_matches
-+                && (q.background.is_some() || q.top_bar.is_some() || q.bottom_bar.is_some())
-+        }) {
-+            let mut blocks: Vec<Bounds<Pixels>> = Vec::new();
-+            let mut offset_y = invisible_top_padding;
-+            for (line_index, (line, &buffer_line)) in prepaint
-+                .last_layout
-+                .lines
-+                .iter()
-+                .zip(prepaint.last_layout.visible_buffer_lines.iter())
-+                .enumerate()
-+            {
-+                let height = line.size(&prepaint.last_layout.rows).height;
-+                let bar_x = prepaint
-+                    .marker_rows
-+                    .get(line_index)
-+                    .and_then(|rows| rows.first())
-+                    .and_then(|row| row.as_ref())
-+                    .and_then(|row| row.quote_bar_x())
-+                    .filter(|_| !prepaint.block_lines.iter().any(|l| l.contains(&buffer_line)));
-+                if let Some(bar_x) = bar_x {
-+                    let x = origin.x
-+                        + prepaint.last_layout.line_number_width
-+                        + scroll_offset
-+                        + line.row_paint(0, text_align, Some(content_width)).0
-+                        + bar_x;
-+                    let right = origin.x
-+                        + prepaint.last_layout.line_number_width
-+                        + scroll_offset
-+                        + content_width;
-+                    let top = origin.y + offset_y;
-+                    match blocks.last_mut() {
-+                        Some(block) if (block.bottom() - top).abs() < px(0.5) => {
-+                            *block = Bounds::from_corners(
-+                                block.origin,
-+                                point(block.right().max(right), top + height),
-+                            );
-+                        }
-+                        _ => blocks.push(Bounds::from_corners(
-+                            point(x, top),
-+                            point(right.max(x), top + height),
-+                        )),
-+                    }
-+                }
-+                offset_y += height;
-+                if Some(buffer_line) == prepaint.current_row {
-+                    offset_y += prepaint.ghost_lines_height;
-+                }
-+            }
-+            for block in blocks {
-+                quote.paint(block, window);
-+            }
-+        }
-+        let heading_rule = slots
-+            .heading_rule
-+            .zip(decorations)
-+            .filter(|(_, d)| !d.heading_rule_lines.is_empty());
-+        let link_marker = slots
-+            .link_marker
-+            .zip(decorations)
-+            .filter(|(_, d)| !d.links.is_empty());
-+
-         // Paint glyph backgrounds
-         //
-         // gpui's `paint` only draws glyphs, underlines, and strikethroughs, so decoration
-@@ -3069,6 +3140,51 @@ impl<M: InputModeKind> Element for TextElement<M> {
-                     }
-                 }
-             }
-+            // Heading rule slot: under the heading's last row.
-+            if let Some((rule, d)) = heading_rule
-+                && d.heading_rule_lines.binary_search(&buffer_line).is_ok()
-+            {
-+                let height = line.size(&prepaint.last_layout.rows).height;
-+                rule.paint(
-+                    point(p.x, p.y + height - rule.thickness),
-+                    content_width,
-+                    window,
-+                );
-+            }
-+            // Link marker slot: a band under the lower part of each link row.
-+            if let Some((marker, d)) = link_marker {
-+                let line_rows = line.rows(&prepaint.last_layout.rows);
-+                let mut row_start = prepaint.last_layout.visible_line_byte_offsets[line_index];
-+                for (row_index, row) in line.wrapped_lines.iter().enumerate() {
-+                    let row_end = row_start + row.len();
-+                    let first = d.links.partition_point(|link| link.end.0 <= row_start);
-+                    for link in d.links[first..].iter().take_while(|l| l.start.0 < row_end) {
-+                        let start = link.start.0.max(row_start) - row_start;
-+                        let end = link.end.0.min(row_end) - row_start;
-+                        if start >= end {
-+                            continue;
-+                        }
-+                        let (x, align, align_width) =
-+                            line.row_paint(row_index, text_align, Some(content_width));
-+                        let left = p.x + x + aligned_shift(align, align_width, row.width);
-+                        // Right-to-left rows: the link's drawn cells.
-+                        for span in super::marker_paint::row_spans(
-+                            line.row_geometry(row_index),
-+                            |i| row.x_for_index(i),
-+                            start..end,
-+                        ) {
-+                            marker.paint(
-+                                left + span.start,
-+                                left + span.end,
-+                                p.y + line_rows.row_top(row_index),
-+                                line_rows.row_height(row_index),
-+                                window,
-+                            );
-+                        }
-+                    }
-+                    row_start = row_end;
-+                }
-+            }
-             line.paint_background(
-                 p,
-                 &prepaint.last_layout.rows,
-@@ -3129,6 +3245,32 @@ impl<M: InputModeKind> Element for TextElement<M> {
-         // Track the y-position of the cursor row for positioning the first line suffix
-         let mut cursor_row_y = None;
- 
-+        // Bold gradient slot: the provider drew these spans in the gradient
-+        // run colour; paint each letter in its own colour over them.
-+        let bold_gradient = slots.bold.zip(decorations).and_then(|(gradient, d)| {
-+            let offsets = &prepaint.last_layout.visible_line_byte_offsets;
-+            let first = *offsets.first()?;
-+            let last = prepaint
-+                .last_layout
-+                .lines
-+                .last()
-+                .map_or(first, |line| offsets.last().copied().unwrap_or(first) + line.len());
-+            let spans: Vec<std::ops::Range<usize>> = d
-+                .bold
-+                .iter()
-+                .filter(|span| span.end.0 > first && span.start.0 <= last)
-+                .map(|span| span.start.0..span.end.0)
-+                .collect();
-+            (!spans.is_empty()).then_some((gradient, spans))
-+        });
-+        // One letter index per paint, shared by every visible row; a rope
-+        // display answers character ranks without indexing whole spans.
-+        let letters = bold_gradient.as_ref().zip(decoration_pin.as_ref()).map(|((_, spans), pin)| {
-+            match pin.projection.display_rope() {
-+                Some(rope) => crate::text::LetterGradient::from_rope(rope, spans),
-+                None => crate::text::LetterGradient::new(pin.projection.text(), spans),
-+            }
-+        });
-         let mut painted_tasks = Vec::new();
-         // A toggle animation runs for its duration, then is dropped (#3155).
-         let task_animation = {
-@@ -3173,7 +3315,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
-                     let row_origin = p + point(x, row_top);
-                     if let Some(Some(paint)) = rows.get(row_index) {
-                         let (tasks, animated) = paint.paint(row_origin, row_height,
--                            content_width - x, editor_style.foreground, task_animation, window, cx);
-+                            content_width - x, editor_style.foreground, task_animation, Some(&slots), window, cx);
-                         painted_tasks.extend(tasks);
-                         task_animated |= animated;
-                     } else {
-@@ -3183,6 +3325,32 @@ impl<M: InputModeKind> Element for TextElement<M> {
-             } else {
-                 line.paint(p, &prepaint.last_layout.rows, text_align, Some(prepaint.last_layout.content_width), window, cx);
-             }
-+            if let (Some((gradient, spans)), Some(letters)) = (bold_gradient.as_ref(), letters.as_ref()) {
-+                let line_rows = line.rows(&prepaint.last_layout.rows);
-+                let mut row_start = prepaint.last_layout.visible_line_byte_offsets[line_index];
-+                for (row_index, row) in line.wrapped_lines.iter().enumerate() {
-+                    let row_end = row_start + row.len();
-+                    if spans.iter().any(|span| span.start < row_end && span.end > row_start) {
-+                        let (x, align, align_width) =
-+                            line.row_paint(row_index, text_align, Some(content_width));
-+                        let shift = aligned_shift(align, align_width, row.width);
-+                        crate::text::paint_gradient_glyphs(
-+                            row,
-+                            row.runs.iter().flat_map(|run| {
-+                                run.glyphs.iter().map(move |glyph| (run.font_id, *glyph))
-+                            }),
-+                            p + point(x + shift, line_rows.row_top(row_index)),
-+                            px(0.),
-+                            line_rows.row_height(row_index),
-+                            row_start,
-+                            gradient,
-+                            letters,
-+                            window,
-+                        );
-+                    }
-+                    row_start = row_end;
-+                }
-+            }
-             offset_y += line.size(&prepaint.last_layout.rows).height;
- 
-             if Some(row) == prepaint.current_row {
-@@ -4593,3 +4761,12 @@ mod projection_run_tests {
-         assert_eq!(runs_for_range(&tail, 4, &(0..1))[0].font, font);
-     }
- }
-+
-+/// Where gpui's `ShapedLine::paint` puts a row `width` wide under `align`.
-+fn aligned_shift(align: TextAlign, align_width: Option<Pixels>, width: Pixels) -> Pixels {
-+    match (align, align_width) {
-+        (TextAlign::Left, _) | (_, None) => px(0.),
-+        (TextAlign::Center, Some(edge)) => (edge - width) / 2.,
-+        (TextAlign::Right, Some(edge)) => edge - width,
-+    }
-+}
-diff --git a/crates/base/src/input/base/marker_paint.rs b/crates/base/src/input/base/marker_paint.rs
-index 7adcf6b5..bf2ee115 100644
---- a/crates/base/src/input/base/marker_paint.rs
-+++ b/crates/base/src/input/base/marker_paint.rs
-@@ -397,9 +397,12 @@ impl RowPaint {
-         content_width: Pixels,
-         color: Hsla,
-         animation: Option<(TaskAnimation, std::time::Duration)>,
-+        decorations: Option<&crate::text::TextDecorations>,
-         window: &mut Window,
-         cx: &mut App,
-     ) -> (Vec<PaintedTask>, bool) {
-+        let quote_border = decorations.and_then(|d| d.blockquote).and_then(|q| q.border);
-+        let rule = decorations.and_then(|d| d.horizontal_rule);
-         let mut tasks = Vec::new();
-         let mut animated = false;
-         match &self.foreground {
-@@ -472,7 +475,8 @@ impl RowPaint {
-                             origin + point(shape.x + shape.width / 2., px(0.)),
-                             size(px(2.).min(shape.width), height),
-                         ),
--                        color.opacity(0.45),
-+                        // Theme slot (#3154): the blockquote border colour.
-+                        quote_border.unwrap_or(color.opacity(0.45)),
-                     )),
-                     MarkerKind::Task { checked } => {
-                         let side = (height * 0.62).min(shape.width).min(px(16.));
-@@ -528,13 +532,21 @@ impl RowPaint {
-                     size((content_width - shape.x).max(px(0.)), height),
-                 );
-                 window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
--                    window.paint_quad(fill(
--                        Bounds::new(
--                            origin + point(shape.x, height / 2.),
--                            size(bounds.size.width, px(1.)),
-+                    match rule {
-+                        // Theme slot (#3154): edge -> middle -> edge.
-+                        Some(rule) => rule.paint(
-+                            origin + point(shape.x, (height - rule.thickness) / 2.),
-+                            bounds.size.width,
-+                            window,
-                         ),
--                        color.opacity(0.45),
--                    ));
-+                        None => window.paint_quad(fill(
-+                            Bounds::new(
-+                                origin + point(shape.x, height / 2.),
-+                                size(bounds.size.width, px(1.)),
-+                            ),
-+                            color.opacity(0.45),
-+                        )),
-+                    }
-                 });
-             }
-         }
-@@ -542,6 +554,17 @@ impl RowPaint {
-     }
- }
- 
-+impl RowPaint {
-+    /// The x where this row's outermost quote bar is drawn, if it has one.
-+    pub(super) fn quote_bar_x(&self) -> Option<Pixels> {
-+        self.shapes
-+            .iter()
-+            .filter(|shape| matches!(shape.kind, MarkerKind::Quote { .. }))
-+            .map(|shape| shape.x + shape.width / 2.)
-+            .reduce(|a, b| a.min(b))
-+    }
-+}
-+
- #[cfg(test)]
- impl RowPaint {
-     /// The x of each quote bar this continuation row draws in its gutter.
-@@ -554,6 +577,20 @@ impl RowPaint {
-     }
- }
- 
-+/// The painted x spans of row-local `range`: with right-to-left text on the
-+/// row, the drawn spans of its cells (a link may be split into several);
-+/// otherwise its logical x range. The same spans selection paints (#3154).
-+pub(super) fn row_spans(
-+    geometry: Option<&Geometry>,
-+    x_for_index: impl Fn(usize) -> Pixels,
-+    range: Range<usize>,
-+) -> Vec<Range<Pixels>> {
-+    match geometry {
-+        Some(geometry) => geometry.selection(range),
-+        None => vec![x_for_index(range.start)..x_for_index(range.end)],
-+    }
-+}
-+
- /// The visual span of `range` on a right-to-left row, if it is one contiguous
- /// run of whole cells that no other cell overlaps; otherwise the marker stays raw.
- fn rtl_span(geometry: &Geometry, range: &Range<usize>) -> Option<Range<Pixels>> {
-@@ -964,6 +1001,40 @@ mod tests {
-         );
-     }
- 
-+    #[test]
-+    fn issue3154_link_spans_follow_the_drawn_cells_on_mixed_rows() {
-+        // `שלום link`: the Hebrew word is drawn on the right, the Latin link
-+        // (bytes 9..13) on the left. Its marker covers the link's cells.
-+        let cell = |source: Range<usize>, left: f32, right: f32, rtl: bool| super::Cell {
-+            source,
-+            left: px(left),
-+            right: px(right),
-+            rtl,
-+        };
-+        let geometry = Geometry {
-+            cells: vec![
-+                cell(9..10, 0., 6., false),
-+                cell(10..11, 6., 12., false),
-+                cell(11..12, 12., 18., false),
-+                cell(12..13, 18., 24., false),
-+                cell(8..9, 24., 28., false),
-+                cell(6..8, 28., 36., true),
-+                cell(4..6, 36., 44., true),
-+                cell(2..4, 44., 52., true),
-+                cell(0..2, 52., 60., true),
-+            ],
-+        };
-+        let logical = |i: usize| px(i as f32 * 100.);
-+        assert_eq!(row_spans(Some(&geometry), logical, 9..13), vec![px(0.)..px(24.)]);
-+        // A range across the direction change is drawn as two spans.
-+        assert_eq!(
-+            row_spans(Some(&geometry), logical, 6..11),
-+            vec![px(0.)..px(12.), px(24.)..px(36.)]
-+        );
-+        // Control: a left-to-right row keeps its logical x range.
-+        assert_eq!(row_spans(None, logical, 9..13), vec![px(900.)..px(1300.)]);
-+    }
-+
-     #[test]
-     fn rtl_marker_span_is_one_run_of_whole_cells() {
-         // `- [ ] אב` in an RTL paragraph: the marker sits on the right.
-diff --git a/crates/base/src/input/editor/display_map/text_wrapper.rs b/crates/base/src/input/editor/display_map/text_wrapper.rs
-index 4e7a3d02..56902ed1 100644
---- a/crates/base/src/input/editor/display_map/text_wrapper.rs
-+++ b/crates/base/src/input/editor/display_map/text_wrapper.rs
-@@ -1144,6 +1144,11 @@ impl LineLayout {
- 
-     pub(crate) fn has_bidi(&self) -> bool { self.bidi.iter().any(Option::is_some) }
- 
-+    /// The bidi cells of visual row `row`, when its line has right-to-left text.
-+    pub(crate) fn row_geometry(&self, row: usize) -> Option<&Geometry> {
-+        self.bidi.get(row).and_then(|geometry| geometry.as_deref())
-+    }
-+
-     pub(crate) fn selection_rects(&self, range: Range<usize>, last: &LastLayout)
-         -> Vec<gpui::Bounds<Pixels>> {
-         let mut result = Vec::new();
-diff --git a/crates/base/src/input/projection.rs b/crates/base/src/input/projection.rs
-index 96d4a6fa..bd0af86c 100644
---- a/crates/base/src/input/projection.rs
-+++ b/crates/base/src/input/projection.rs
-@@ -110,6 +110,21 @@ pub struct ProjectionStyle {
-     pub strikethrough: bool,
- }
- 
-+/// Theme decoration slots for one composition and where they apply (#3154).
-+/// Paint-only: none of it changes text, runs or layout.
-+#[derive(Clone, Debug, Default, PartialEq)]
-+pub struct ProjectionDecorations {
-+    pub slots: crate::text::TextDecorations,
-+    /// Projected lines of H2-H6 headings, sorted: the heading rule goes
-+    /// under each.
-+    pub heading_rule_lines: Vec<usize>,
-+    /// Projected link ranges, sorted, for the link marker.
-+    pub links: Vec<Range<ProjectedByte>>,
-+    /// Projected bold ranges painted letter by letter, sorted and disjoint.
-+    /// The provider gives their styles [`crate::text::gradient_run_color`].
-+    pub bold: Vec<Range<ProjectedByte>>,
-+}
-+
- /// Source-anchored, revision-bound paint metadata. Never changes text layout.
- #[derive(Clone, Debug)]
- pub enum MarkerKind {
-@@ -325,6 +340,10 @@ pub trait SourceProjection: Send + Sync {
-         super::projection_layout::clip_hit_offset(self.text(), offset, bias)
-     }
-     fn styles(&self) -> &[ProjectionStyle];
-+    /// Theme decorations of this composition; None draws none.
-+    fn decorations(&self) -> Option<&ProjectionDecorations> {
-+        None
-+    }
-     fn to_projected(&self, source: SourceByte, bias: ConcealBias) -> Option<ProjectedByte>;
-     fn to_source(&self, projected: ProjectedByte, bias: ConcealBias) -> Option<SourceByte>;
- }
 diff --git a/crates/base/src/text/decorations.rs b/crates/base/src/text/decorations.rs
 new file mode 100644
 index 00000000..ebc05b4d
@@ -853,10 +443,10 @@ index 00000000..ebc05b4d
 +    }
 +}
 diff --git a/crates/base/src/text/inline.rs b/crates/base/src/text/inline.rs
-index 2d9cd551..93635f37 100644
+index 0bc83341..751ca94f 100644
 --- a/crates/base/src/text/inline.rs
 +++ b/crates/base/src/text/inline.rs
-@@ -208,6 +208,211 @@ pub(super) fn text_runs(
+@@ -489,6 +489,218 @@ impl gpui::Render for LinkTooltip {
      }
  }
  
@@ -927,7 +517,8 @@ index 2d9cd551..93635f37 100644
 +            let Some(last) = last.checked_sub(1).filter(|last| *last >= first) else {
 +                return false;
 +            };
-+            !(first > 0 && same(first - 1, first)) && !(last + 1 < runs.len() && same(last, last + 1))
++            !(first > 0 && same(first - 1, first))
++                && !(last + 1 < runs.len() && same(last, last + 1))
 +        })
 +        .collect()
 +}
@@ -979,11 +570,10 @@ index 2d9cd551..93635f37 100644
 +    pub(super) glyphs: Vec<(gpui::FontId, gpui::ShapedGlyph)>,
 +}
 +
-+/// Every visual row of `layout`, top to bottom, with its glyphs.
-+pub(super) fn painted_rows(layout: &AlignedLayout) -> Vec<PaintedRow> {
++/// Every visual row of `layout`, top to bottom, with its glyphs and alignment offset.
++pub(super) fn painted_rows(layout: &TextLayout, align: TextAlign) -> Vec<PaintedRow> {
 +    let bounds = layout.bounds();
 +    let line_height = layout.line_height();
-+    let offsets = layout.row_offsets();
 +    let mut rows = Vec::new();
 +    let mut top = bounds.origin.y;
 +    let mut line_start = 0;
@@ -1003,17 +593,19 @@ index 2d9cd551..93635f37 100644
 +                    boundaries.next();
 +                    row = (row + 1).min(starts.len() - 1);
 +                }
-+                row_glyphs[row].push((run.font_id, *glyph));
++                row_glyphs[row].push((run.font_id, glyph.clone()));
 +            }
 +        }
 +        for (ix, glyphs) in row_glyphs.into_iter().enumerate() {
-+            let offset = offsets.get(rows.len()).map_or(px(0.), |(_, offset)| *offset);
++            let row_x = starts[ix];
++            let end_x = starts.get(ix + 1).copied().unwrap_or(unwrapped.width);
++            let offset = aligned_row_left(align, bounds.size.width, end_x - row_x);
 +            rows.push(PaintedRow {
 +                line: unwrapped.clone(),
 +                line_start,
 +                origin: point(bounds.origin.x + offset, top + line_height * ix as f32),
-+                row_x: starts[ix],
-+                end_x: starts.get(ix + 1).copied().unwrap_or(unwrapped.width),
++                row_x,
++                end_x,
 +                glyphs,
 +            });
 +        }
@@ -1024,6 +616,7 @@ index 2d9cd551..93635f37 100644
 +}
 +
 +/// The painted `(left, right)` of `range` on `row`, if the row holds any of it.
++#[allow(dead_code)]
 +fn row_span(row: &PaintedRow, range: &Range<usize>) -> Option<(Pixels, Pixels)> {
 +    let index = |glyph: &gpui::ShapedGlyph| row.line_start + glyph.index;
 +    let first = row.glyphs.iter().position(|(_, g)| range.contains(&index(g)))?;
@@ -1040,17 +633,21 @@ index 2d9cd551..93635f37 100644
 +fn paint_link_markers(
 +    marker: &super::LinkMarker,
 +    links: &[(Range<usize>, LinkMark)],
-+    layout: &AlignedLayout,
++    layout: &TextLayout,
++    align: TextAlign,
 +    rows: &[PaintedRow],
 +    window: &mut Window,
 +) {
 +    let line_height = layout.line_height();
 +    let mask = window.content_mask().bounds;
++    let has_rtl = unicode_bidi::BidiInfo::new(&layout.text(), None).has_rtl();
 +    for (range, _) in links {
-+        // Right-to-left lines: the drawn spans of the link's characters.
-+        if let Some(rects) = layout.rtl_selection_rects(range.clone()) {
-+            for rect in rects {
-+                marker.paint(rect.left(), rect.right(), rect.top(), line_height, window);
++        if has_rtl {
++            for rect in aligned_range_rects(layout, align, range.clone()) {
++                if rect.top() > mask.bottom() || rect.bottom() < mask.top() {
++                    continue;
++                }
++                marker.paint(rect.left(), rect.right(), rect.top(), rect.size.height, window);
 +            }
 +            continue;
 +        }
@@ -1068,10 +665,10 @@ index 2d9cd551..93635f37 100644
  /// A inline element used to render a inline text and support selectable.
  ///
  /// All text in TextView (including the CodeBlock) used this for text rendering.
-@@ -222,6 +427,10 @@ pub(super) struct Inline {
-     highlights: Vec<(Range<usize>, InlineHighlight)>,
-     styled_text: StyledText,
-     link_click_handler: Option<Arc<LinkClickHandlerFn>>,
+@@ -523,6 +735,10 @@ pub(super) struct Inline {
+     /// A fragment of an editor leaf laid out by `InlineFlow`: the leaf's key
+     /// and the leaf byte offset of this text's index 0.
+     editor_piece: Option<(u64, usize)>,
 +    /// Theme slots this text paints: the link marker and the bold gradient.
 +    decorations: super::TextDecorations,
 +    /// Bold byte ranges painted letter by letter, decided in request_layout.
@@ -1079,14 +676,17 @@ index 2d9cd551..93635f37 100644
  
      state: Arc<Mutex<InlineState>>,
  }
-@@ -275,10 +484,18 @@ impl Inline {
-             text: text.clone(),
-             styled_text: StyledText::new(text),
-             link_click_handler,
+@@ -1019,6 +1235,8 @@ impl Inline {
+             retained_key: None,
+             handed_over: false,
+             editor_piece: None,
 +            decorations: Default::default(),
 +            gradient_spans: Vec::new(),
              state,
          }
+     }
+@@ -1037,6 +1255,12 @@ impl Inline {
+         self
      }
  
 +    /// The theme decoration slots for this text (link marker, bold gradient).
@@ -1095,19 +695,23 @@ index 2d9cd551..93635f37 100644
 +        self
 +    }
 +
-     pub(super) fn search_source(mut self, state: &Arc<Mutex<InlineState>>, offset: usize) -> Self {
-         self.search_segment = Arc::as_ptr(state) as usize;
-         self.search_offset = offset;
-@@ -649,8 +866,24 @@ impl Element for Inline {
+     /// Use the resolved style captured by a deferred parent layout.
+     pub(super) fn text_style(mut self, text_style: TextStyle) -> Self {
+         self.text_style = Some(text_style);
+@@ -1476,6 +1700,7 @@ impl Element for Inline {
          window: &mut Window,
          cx: &mut App,
      ) -> (LayoutId, Self::RequestLayoutState) {
 +        super::layout_counters::bump(&super::layout_counters::INLINE_LAYOUTS);
-         let text_style = window.text_style();
--        let runs = text_runs(&self.text, &text_style, &self.highlights);
+         let text_style = self
+             .text_style
+             .clone()
+@@ -1493,6 +1718,21 @@ impl Element for Inline {
+             ),
+             None => text_runs(&self.text, &text_style, &self.highlights),
+         };
 +        let runs = match self.decorations.bold {
 +            Some(_) => {
-+                let runs = text_runs(&self.text, &text_style, &self.highlights);
 +                let text_system = window.text_system().clone();
 +                self.gradient_spans = spans_on_font_boundaries(
 +                    &runs,
@@ -1118,43 +722,48 @@ index 2d9cd551..93635f37 100644
 +            }
 +            None => {
 +                self.gradient_spans.clear();
-+                text_runs(&self.text, &text_style, &self.highlights)
++                runs
 +            }
 +        };
  
-         self.styled_text = StyledText::new(self.text.clone()).with_runs(runs);
-         let (layout_id, _) =
-@@ -669,6 +902,7 @@ impl Element for Inline {
+         if !HAND_OVER_SHAPED_TEXT {
+             self.styled_text = StyledText::new(self.text.clone()).with_runs(runs);
+@@ -1532,6 +1772,7 @@ impl Element for Inline {
          window: &mut Window,
          cx: &mut App,
      ) -> Self::PrepaintState {
 +        super::layout_counters::bump(&super::layout_counters::INLINE_PREPAINTS);
+         let bounds = Bounds::new(self.paint_origin.unwrap_or(bounds.origin), bounds.size);
          self.styled_text
              .prepaint(id, inspector_id, bounds, &mut (), window, cx);
- 
-@@ -749,8 +983,35 @@ impl Element for Inline {
- 
-         let text_layout =
-             AlignedLayout::new(self.styled_text.layout().clone(), window.text_style().text_align);
+@@ -1609,6 +1850,16 @@ impl Element for Inline {
+         if !self.range_backgrounds.is_empty() {
+             self.paint_range_highlights(&text_layout, window);
+         }
 +        let link_marker = self.decorations.link_marker.filter(|_| !self.links.is_empty());
 +        let gradient = self
 +            .decorations
 +            .bold
 +            .filter(|_| !self.gradient_spans.is_empty());
 +        let rows = (link_marker.is_some() || gradient.is_some())
-+            .then(|| painted_rows(&text_layout));
++            .then(|| painted_rows(&text_layout, align));
 +        if let (Some(marker), Some(rows)) = (link_marker, rows.as_ref()) {
-+            paint_link_markers(&marker, &self.links, &text_layout, rows, window);
++            paint_link_markers(&marker, &self.links, &text_layout, align, rows, window);
 +        }
-         self.styled_text
-             .paint(global_id, None, bounds, &mut (), &mut (), window, cx);
+         _ = text_layout.paint_background(window, cx);
+ 
+         // layout selections
+@@ -1782,6 +2033,23 @@ impl Element for Inline {
+         }
+ 
+         _ = text_layout.paint_foreground(window, cx);
 +        if let (Some(gradient), Some(rows)) = (gradient, rows.as_ref()) {
 +            let letters = super::LetterGradient::new(&self.text, &self.gradient_spans);
 +            let line_height = text_layout.line_height();
 +            for row in rows {
 +                super::paint_gradient_glyphs(
 +                    &row.line,
-+                    row.glyphs.iter().copied(),
++                    row.glyphs.iter().cloned(),
 +                    row.origin,
 +                    row.row_x,
 +                    line_height,
@@ -1166,9 +775,9 @@ index 2d9cd551..93635f37 100644
 +            }
 +        }
  
-         // One transient index serves selection and hit geometry for this paint.
-         let geometry = OnceCell::new();
-@@ -2050,3 +2311,275 @@ mod font_presentation_regressions {
+         // A view that is not selectable records its text only for hit
+         // testing, and none of the selection geometry around it.
+@@ -4744,3 +5012,315 @@ mod font_presentation_regressions {
          );
      }
  }
@@ -1282,7 +891,10 @@ index 2d9cd551..93635f37 100644
 +        assert_eq!(bold_gradient_spans(text, &highlights), vec![3..12]);
 +        // Decided per span: Latin bold in a mixed-direction paragraph keeps
 +        // its gradient, bold right-to-left text keeps its solid colour.
-+        assert_eq!(bold_gradient_spans("שלום abc", &[(9..12, bold())]), vec![9..12]);
++        assert_eq!(
++            bold_gradient_spans("שלום abc", &[(9..12, bold())]),
++            vec![9..12]
++        );
 +        assert!(bold_gradient_spans("abc שלום", &[(4..12, bold())]).is_empty());
 +    }
 +
@@ -1306,7 +918,10 @@ index 2d9cd551..93635f37 100644
 +        assert!(spans_on_font_boundaries(&runs, spans.clone(), font_id).is_empty());
 +        // Body text: the bold face is its own font, so the span stays.
 +        let body = text_runs(text, &TextStyle::default(), &highlights);
-+        assert_eq!(spans_on_font_boundaries(&body, spans, font_id), vec![5..11]);
++        assert_eq!(
++            spans_on_font_boundaries(&body, spans, font_id),
++            vec![5..11]
++        );
 +    }
 +
 +    #[test]
@@ -1326,9 +941,17 @@ index 2d9cd551..93635f37 100644
 +            bold_gradient_spans(text, &highlights),
 +            |font| system.resolve_font(font),
 +        );
-+        assert_eq!(spans, vec![bold_range.clone()], "the Latin bold keeps its gradient");
++        assert_eq!(
++            spans,
++            vec![bold_range.clone()],
++            "the Latin bold keeps its gradient"
++        );
 +        let painted = gradient_runs(plain.clone(), &spans);
-+        assert!(painted.iter().any(|run| run.color == crate::text::gradient_run_color()));
++        assert!(
++            painted
++                .iter()
++                .any(|run| run.color == crate::text::gradient_run_color())
++        );
 +        let shape = |runs: &[gpui::TextRun]| {
 +            system
 +                .shape_text(text.into(), px(16.), runs, Some(px(400.)), None)
@@ -1339,7 +962,10 @@ index 2d9cd551..93635f37 100644
 +        assert!(calls > 0, "positive control: the first layout really shapes");
 +        let after = shape(&painted);
 +        assert_eq!(shaped.load(Ordering::Relaxed), calls, "no new shaping");
-+        assert!(std::ptr::eq::<gpui::WrappedLineLayout>(&**before[0], &**after[0]));
++        assert!(std::ptr::eq::<gpui::WrappedLineLayout>(
++            &**before[0],
++            &**after[0]
++        ));
 +    }
 +
 +    #[test]
@@ -1373,14 +999,27 @@ index 2d9cd551..93635f37 100644
 +        let calls = shaped.load(Ordering::Relaxed);
 +        assert!(calls > 0, "positive control: the first layout really shapes");
 +        let after = shape(&painted);
-+        assert_eq!(shaped.load(Ordering::Relaxed), calls, "no new shaping in a heading");
-+        assert!(std::ptr::eq::<gpui::WrappedLineLayout>(&**before[0], &**after[0]));
++        assert_eq!(
++            shaped.load(Ordering::Relaxed),
++            calls,
++            "no new shaping in a heading"
++        );
++        assert!(std::ptr::eq::<gpui::WrappedLineLayout>(
++            &**before[0],
++            &**after[0]
++        ));
 +
 +        // Control: colouring `middle` without the guard splits the heading's
 +        // single font run in three and shapes the line again.
 +        let unguarded = shape(&gradient_runs(plain.clone(), &[5..11]));
-+        assert!(shaped.load(Ordering::Relaxed) > calls, "the unguarded colour reshapes");
-+        assert!(!std::ptr::eq::<gpui::WrappedLineLayout>(&**before[0], &**unguarded[0]));
++        assert!(
++            shaped.load(Ordering::Relaxed) > calls,
++            "the unguarded colour reshapes"
++        );
++        assert!(!std::ptr::eq::<gpui::WrappedLineLayout>(
++            &**before[0],
++            &**unguarded[0]
++        ));
 +    }
 +
 +    #[test]
@@ -1403,7 +1042,11 @@ index 2d9cd551..93635f37 100644
 +        assert_eq!(spans, vec![bold_range.clone()], "body bold is its own font run");
 +        let painted = gradient_runs(plain.clone(), &spans);
 +        assert_eq!(painted.len(), plain.len(), "only colours change");
-+        assert!(painted.iter().any(|run| run.color == crate::text::gradient_run_color()));
++        assert!(
++            painted
++                .iter()
++                .any(|run| run.color == crate::text::gradient_run_color())
++        );
 +
 +        let shaped = Arc::new(AtomicUsize::new(0));
 +        let system = gpui::WindowTextSystem::new(Arc::new(gpui::TextSystem::new(Arc::new(
@@ -1423,7 +1066,10 @@ index 2d9cd551..93635f37 100644
 +            calls,
 +            "the gradient must hit the shaped-line cache"
 +        );
-+        assert!(std::ptr::eq::<gpui::WrappedLineLayout>(&**before[0], &**after[0]));
++        assert!(std::ptr::eq::<gpui::WrappedLineLayout>(
++            &**before[0],
++            &**after[0]
++        ));
 +
 +        // Control: a colour run per letter splits the bold font run and
 +        // shapes the line again.
@@ -1441,79 +1087,70 @@ index 2d9cd551..93635f37 100644
 +            shaped.load(Ordering::Relaxed) > calls,
 +            "per-letter colour runs reshape the line"
 +        );
-+        assert!(!std::ptr::eq::<gpui::WrappedLineLayout>(&**before[0], &**naive[0]));
++        assert!(!std::ptr::eq::<gpui::WrappedLineLayout>(
++            &**before[0],
++            &**naive[0]
++        ));
 +    }
 +}
 diff --git a/crates/base/src/text/inline_flow.rs b/crates/base/src/text/inline_flow.rs
-index 5f0ff3f6..4493b699 100644
+index c474db52..16c94388 100644
 --- a/crates/base/src/text/inline_flow.rs
 +++ b/crates/base/src/text/inline_flow.rs
-@@ -28,6 +28,7 @@ pub(super) struct InlineFlow {
-     id: ElementId,
-     items: Vec<InlineFlowItem>,
-     link_click_handler: Option<Arc<LinkClickHandlerFn>>,
+@@ -44,6 +44,7 @@ pub(super) struct InlineFlow {
+     /// and atoms are reported to the editor sink as pieces.
+     editor_key: Option<u64>,
+     table_wrap: bool,
 +    decorations: super::TextDecorations,
  }
  
- pub(super) enum InlineFlowItem {
-@@ -110,6 +111,11 @@ enum LineFragmentKind {
- }
+ /// Bytes an image or custom inline node occupies in an editor leaf (one
+@@ -369,9 +370,16 @@ impl InlineFlow {
+             link_click_handler,
+             editor_key: None,
+             table_wrap: false,
++            decorations: Default::default(),
+         }
+     }
  
- impl InlineFlow {
 +    /// Theme decoration slots for the text fragments.
 +    pub(super) fn decorations(mut self, decorations: super::TextDecorations) -> Self {
 +        self.decorations = decorations;
 +        self
 +    }
++
      pub(super) fn table_wrap(mut self, enabled: bool) -> Self {
          self.table_wrap = enabled;
          self
-@@ -133,6 +139,7 @@ impl InlineFlow {
-             id: id.into(),
-             items: split_link_markers(items),
-             link_click_handler,
-+            decorations: Default::default(),
-         }
-     }
- 
-@@ -398,6 +405,7 @@ impl Element for InlineFlow {
-                     .selection_source(source_state, source_offset + source_range.start)
-                     .search_source(source_state, source_offset + source_range.start)
-                     .search_scroll(self.search_scroll.clone())
+@@ -912,6 +920,7 @@ impl Element for InlineFlow {
+                             .filter(|_| reveal_fragment == Some(fragment_ix))
+                             .map(|reveal| reveal.clamp(source_range.start, source_range.end)),
+                     )
 +                    .decorations(self.decorations)
-                     .into_any_element();
-                     // Each fragment already is a complete measured line. Do not
-                     // run the generic glyph-fallback wrapper a second time.
-diff --git a/crates/base/src/text/inline_geometry.rs b/crates/base/src/text/inline_geometry.rs
-index e4b4da44..da71026d 100644
---- a/crates/base/src/text/inline_geometry.rs
-+++ b/crates/base/src/text/inline_geometry.rs
-@@ -174,6 +174,11 @@ impl AlignedLayout {
-         self.layout.line_height()
-     }
- 
-+    /// The hard lines' layouts, top to bottom.
-+    pub(crate) fn line_layouts(&self) -> impl Iterator<Item = std::sync::Arc<gpui::WrappedLineLayout>> {
-+        self.layout.line_layouts().into_iter()
-+    }
-+
-     pub(crate) fn bounds(&self) -> Bounds<Pixels> {
-         self.layout.bounds()
-     }
+                     .text_style(fragment_style.clone());
+                     let element = element.editor_piece(
+                         editor
 diff --git a/crates/base/src/text/mod.rs b/crates/base/src/text/mod.rs
-index 6465f8ea..d67ce059 100644
+index 5c529e8d..31bc0461 100644
 --- a/crates/base/src/text/mod.rs
 +++ b/crates/base/src/text/mod.rs
-@@ -1,3 +1,4 @@
+@@ -1,6 +1,7 @@
+ #[cfg(test)]
+ mod block_surface_tests;
+ mod caret;
 +mod decorations;
  mod document;
- mod format;
- mod inline;
-@@ -15,6 +16,48 @@ mod text_view;
+ pub mod editor_host;
+ mod editor_seam;
+@@ -25,10 +26,52 @@ mod table_wrap;
+ mod text_view;
  mod utils;
  
- use gpui::{App, ElementId, IntoElement, RenderOnce, SharedString, Window};
 +pub use decorations::*;
+ pub use editor_host::CaretAffinity;
+ use gpui::{App, ElementId, IntoElement, RenderOnce, SharedString, Window};
+ pub use hit_test::SourceHit;
+ pub use inline_element::*;
 +
 +/// Text layout work counters for performance probes (#3154): how many times
 +/// a TextView and its inline text elements were laid out and prepainted.
@@ -1557,39 +1194,47 @@ index 6465f8ea..d67ce059 100644
 +}
  pub use markdown_ext::*;
  pub use node::{CodeBlock, TableData, TextMark};
- pub use state::*;
+ pub use range_highlight::{RangeHighlight, RangeHighlightError, RenderedText};
 diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
-index c2de3d89..51595287 100644
+index 2a79cda1..21847c2e 100644
 --- a/crates/base/src/text/node.rs
 +++ b/crates/base/src/text/node.rs
-@@ -1842,6 +1842,7 @@ impl Paragraph {
-             )
+@@ -3600,6 +3600,7 @@ impl Paragraph {
+             .editor_key(self.leaf_key())
              .search_scroll(node_cx.search_scroll.clone())
              .table_wrap(node_cx.table_wrap)
 +            .decorations(*node_cx.style.decorations())
              .into_any_element();
          }
  
-@@ -1871,6 +1872,7 @@ impl Paragraph {
-                             node_cx.link_click_handler.clone(),
-                         )
+@@ -3628,6 +3629,7 @@ impl Paragraph {
+             .range_backgrounds(node_cx.with_search_backgrounds(&self.state, backgrounds))
+             .search_scroll(node_cx.search_scroll.clone())
+             .reveal(reveal)
++            .decorations(*node_cx.style.decorations())
+             .into_any_element();
+         }
+ 
+@@ -3666,6 +3668,7 @@ impl Paragraph {
+                         ))
                          .search_scroll(node_cx.search_scroll.clone())
+                         .reveal(node_cx.reveal_at(fade_key, consumed, consumed + text.len()))
 +                        .decorations(*node_cx.style.decorations())
                          .into_any_element(),
                      );
                  }
-@@ -1972,6 +1974,7 @@ impl Paragraph {
-                     node_cx.link_click_handler.clone(),
-                 )
+@@ -3743,6 +3746,7 @@ impl Paragraph {
+                 ))
                  .search_scroll(node_cx.search_scroll.clone())
+                 .reveal(node_cx.reveal_at(fade_key, consumed, text_end))
 +                .decorations(*node_cx.style.decorations())
                  .into_any_element(),
              );
          }
-@@ -2990,9 +2993,36 @@ impl BlockNode {
-                     .font_weight(font_weight)
-                     .when_some(node_cx.style.heading_color(*level), |d, color| d.text_color(color))
-                     .child(children.render(node_cx, window, cx))
+@@ -5444,42 +5448,86 @@ impl BlockNode {
+                         window,
+                         cx,
+                     ))
 +                    // Theme slot: a rule under H2-H6, accent fading out. It is
 +                    // painted at the bottom of the heading's existing padding
 +                    // box: absolute, so no block height or text moves.
@@ -1609,7 +1254,35 @@ index c2de3d89..51595287 100644
 +                    )
                      .into_any_element()
              }
--            BlockNode::Blockquote { children, .. } => div()
+-            BlockNode::Blockquote { children, .. } => gapped(
+-                div()
+-                    .w_full()
+-                    .text_color(node_cx.style.muted_foreground())
+-                    .border_l_2()
+-                    .border_color(node_cx.style.border())
+-                    .pl(body_font_size(node_cx, window) * 0.9)
+-                    .refine_style(node_cx.style.blockquote_style())
+-                    // Nested tables measure while rendering, before this div applies its text style.
+-                    .children({
+-                        let children_len = children.len();
+-                        children.into_iter().enumerate().map(move |(index, c)| {
+-                            let is_last = index == children_len - 1;
+-                            let (is_first, prev) = flow_position(children, index);
+-                            window.with_text_style(
+-                                Some(node_cx.style.blockquote_style().text.clone()),
+-                                |window| {
+-                                    c.render_block(
+-                                        NodeRenderOptions {
+-                                            is_first,
+-                                            prev,
+-                                            ..options.is_last(is_last)
+-                                        },
+-                                        node_cx,
+-                                        window,
+-                                        cx,
+-                                    )
+-                                },
+-                            )
 +            BlockNode::Blockquote { children, .. } => {
 +                let decoration = node_cx.style.decorations().blockquote;
 +                let bar = |bar: crate::text::GradientBar| {
@@ -1620,21 +1293,18 @@ index c2de3d89..51595287 100644
 +                        .w(relative(bar.length.clamp(0., 1.)))
 +                        .bg(bar.gradient.background())
 +                };
-+                div()
-                 .w_full()
-                 .pb(mb)
-                 .child(
-@@ -3001,8 +3031,24 @@ impl BlockNode {
-                         .w_full()
-                         .text_color(node_cx.style.muted_foreground())
-                         .border_l_3()
--                        .border_color(node_cx.style.border())
++                gapped(
++                    div()
++                        .w_full()
++                        .text_color(node_cx.style.muted_foreground())
++                        .border_l_2()
 +                        .border_color(
 +                            decoration
 +                                .and_then(|d| d.border)
 +                                .unwrap_or(node_cx.style.border()),
 +                        )
-                         .px_4()
++                        .pl(body_font_size(node_cx, window) * 0.9)
++                        .refine_style(node_cx.style.blockquote_style())
 +                        // Theme slot: angled background, short gradient bars
 +                        // along the top and bottom edges, painted over the
 +                        // quote's existing box (no padding or size change).
@@ -1646,80 +1316,96 @@ index c2de3d89..51595287 100644
 +                                .when_some(decoration.bottom_bar, |d, b| {
 +                                    d.child(bar(b).bottom_0())
 +                                })
+                         })
+-                    })
+-                    .into_any_element(),
+-                mb,
+-            ),
++                        // Nested tables measure while rendering, before this div applies its text style.
++                        .children({
++                            let children_len = children.len();
++                            children.into_iter().enumerate().map(move |(index, c)| {
++                                let is_last = index == children_len - 1;
++                                let (is_first, prev) = flow_position(children, index);
++                                window.with_text_style(
++                                    Some(node_cx.style.blockquote_style().text.clone()),
++                                    |window| {
++                                        c.render_block(
++                                            NodeRenderOptions {
++                                                is_first,
++                                                prev,
++                                                ..options.is_last(is_last)
++                                            },
++                                            node_cx,
++                                            window,
++                                            cx,
++                                        )
++                                    },
++                                )
++                            })
 +                        })
-                         .children({
-                             let children_len = children.len();
-                             children.into_iter().enumerate().map(move |(index, c)| {
-@@ -3011,7 +3057,8 @@ impl BlockNode {
-                             })
-                         }),
-                 )
--                .into_any_element(),
-+                .into_any_element()
-+            }
-             BlockNode::List {
-                 children, ordered, ..
-             } => v_flex()
-@@ -3065,12 +3112,26 @@ impl BlockNode {
-             }
-             BlockNode::HorizontalRule { .. } => div()
-                 .pb(mb)
--                .child(
--                    div()
-+                .child(match node_cx.style.decorations().horizontal_rule {
-+                    // Theme slot: edge -> middle -> edge, two two-stop halves.
-+                    // The rule keeps the default rule's 2 px box; the halves
-+                    // are centred in it, so no block height changes.
-+                    Some(rule) => {
-+                        let [left, right] = rule.halves();
-+                        h_flex()
-+                            .id("horizontal-rule")
-+                            .h(px(2.))
-+                            .items_center()
-+                            .child(div().flex_1().h(rule.thickness).bg(left.background()))
-+                            .child(div().flex_1().h(rule.thickness).bg(right.background()))
-+                            .into_any_element()
-+                    }
-+                    None => div()
-                         .id("horizontal-rule")
-                         .bg(node_cx.style.border())
--                        .h(px(2.)),
--                )
-+                        .h(px(2.))
 +                        .into_any_element(),
-+                })
-                 .into_any_element(),
-             BlockNode::Break { .. } => div().id("break").into_any_element(),
-             BlockNode::Unknown { .. } | BlockNode::Definition { .. } => div().into_any_element(),
++                    mb,
++                )
++            }
+             BlockNode::Surface { name, children, .. } => {
+                 if children.iter().all(Self::draws_nothing) {
+                     // Nothing to hold, as when a stream has only sent the marker.
+@@ -5625,7 +5673,24 @@ impl BlockNode {
+                 div()
+                     .pt(top)
+                     .when(!options.is_last, |this| this.pb(space))
+-                    .child(div().bg(node_cx.style.border()).h(px(1.)))
++                    .child(match node_cx.style.decorations().horizontal_rule {
++                        // Theme slot: edge -> middle -> edge, two two-stop halves.
++                        Some(rule) => {
++                            let [left, right] = rule.halves();
++                            h_flex()
++                                .id("horizontal-rule")
++                                .h(px(2.))
++                                .items_center()
++                                .child(div().flex_1().h(rule.thickness).bg(left.background()))
++                                .child(div().flex_1().h(rule.thickness).bg(right.background()))
++                                .into_any_element()
++                        }
++                        None => div()
++                            .id("horizontal-rule")
++                            .bg(node_cx.style.border())
++                            .h(px(1.))
++                            .into_any_element(),
++                    })
+                     .into_any_element()
+             }
+             BlockNode::Break { .. } => div().into_any_element(),
 diff --git a/crates/base/src/text/style.rs b/crates/base/src/text/style.rs
-index 2ffede76..e560c804 100644
+index c15937f3..502f2280 100644
 --- a/crates/base/src/text/style.rs
 +++ b/crates/base/src/text/style.rs
-@@ -29,6 +29,7 @@ pub struct TextViewStyle {
-     heading_font_size: Option<Arc<dyn Fn(u8, Pixels) -> Pixels + Send + Sync + 'static>>,
+@@ -30,6 +30,7 @@ pub struct TextViewStyle {
+     heading: Arc<dyn Fn(u8) -> StyleRefinement + Send + Sync + 'static>,
      /// Heading text color per level (index 0 = H1).
      heading_colors: [Option<Hsla>; 6],
 +    decorations: super::TextDecorations,
      code_block: StyleRefinement,
      table: StyleRefinement,
      table_head: StyleRefinement,
-@@ -60,6 +61,7 @@ impl PartialEq for TextViewStyle {
-                 _ => false,
-             }
+@@ -67,6 +68,7 @@ impl PartialEq for TextViewStyle {
+             && (Arc::ptr_eq(&self.heading, &other.heading)
+                 || (1..=6).all(|level| (self.heading)(level) == (other.heading)(level)))
              && self.heading_colors == other.heading_colors
 +            && self.decorations == other.decorations
              && self.code_block == other.code_block
              && self.table == other.table
              && self.table_head == other.table_head
-@@ -106,6 +108,7 @@ impl TextViewStyle {
-             heading_base_font_size: px(14.),
-             heading_font_size: None,
+@@ -116,6 +118,7 @@ impl TextViewStyle {
+             bottom_padding: px(0.),
+             heading: Arc::new(|_| StyleRefinement::default()),
              heading_colors: [None; 6],
 +            decorations: super::TextDecorations::default(),
              code_block: StyleRefinement::default(),
              table: StyleRefinement::default(),
              table_head: StyleRefinement::default(),
-@@ -233,6 +236,13 @@ impl TextViewStyle {
+@@ -257,6 +260,13 @@ impl TextViewStyle {
          self
      }
  
@@ -1731,10 +1417,10 @@ index 2ffede76..e560c804 100644
 +    }
 +
      /// Sets the style refinement for code blocks.
-     pub fn with_code_block(mut self, style: StyleRefinement) -> Self {
-         self.code_block = style;
-@@ -353,6 +363,11 @@ impl TextViewStyle {
-             .flatten()
+     ///
+     /// Set `overflow.y` to `Overflow::Scroll` together with a max height to
+@@ -415,6 +425,11 @@ impl TextViewStyle {
+         (self.heading)(level)
      }
  
 +    /// The theme decoration slots.
@@ -1746,10 +1432,10 @@ index 2ffede76..e560c804 100644
      pub fn code_block(&self) -> &StyleRefinement {
          &self.code_block
 diff --git a/crates/base/src/text/text_view.rs b/crates/base/src/text/text_view.rs
-index 390f64aa..bc98dbac 100644
+index 98200a67..9a16a45a 100644
 --- a/crates/base/src/text/text_view.rs
 +++ b/crates/base/src/text/text_view.rs
-@@ -768,6 +768,7 @@ impl Element for TextView {
+@@ -1159,6 +1159,7 @@ impl Element for TextView {
          window: &mut Window,
          cx: &mut App,
      ) -> (LayoutId, Self::RequestLayoutState) {
@@ -1758,22 +1444,22 @@ index 390f64aa..bc98dbac 100644
              state
          } else {
 diff --git a/crates/component/src/text/compat.rs b/crates/component/src/text/compat.rs
-index 80436cc6..516a312d 100644
+index b92e8421..2ef696ab 100644
 --- a/crates/component/src/text/compat.rs
 +++ b/crates/component/src/text/compat.rs
-@@ -369,6 +369,7 @@ pub(super) fn resolve_component_style(
-         .with_top_padding(legacy.top_padding)
-         .with_bottom_padding(legacy.bottom_padding)
-         .with_heading_base_font_size(legacy.heading_base_font_size)
+@@ -494,6 +494,7 @@ pub(super) fn resolve_component_style(
+             });
+             StyleRefinement::default().text_size(text_size)
+         })
 +        .with_decorations(legacy.decorations)
          .with_code_block(code_block)
          .with_table(table)
          .with_table_head(table_head)
 diff --git a/crates/component/src/text/style.rs b/crates/component/src/text/style.rs
-index 517a68c7..7a3af85e 100644
+index 25485a6f..a2dd8b6d 100644
 --- a/crates/component/src/text/style.rs
 +++ b/crates/component/src/text/style.rs
-@@ -29,6 +29,8 @@ pub struct TextViewStyle {
+@@ -32,6 +32,8 @@ pub struct TextViewStyle {
      /// Heading text color per level (index 0 = H1). `None` keeps that level
      /// in the body foreground.
      pub heading_colors: [Option<Hsla>; 6],
@@ -1782,15 +1468,15 @@ index 517a68c7..7a3af85e 100644
      /// Highlight theme for code blocks. Default: [`HighlightTheme::default_light()`]
      pub highlight_theme: Arc<HighlightTheme>,
      /// The style refinement for code blocks.
-@@ -75,6 +77,7 @@ impl Default for TextViewStyle {
+@@ -77,6 +79,7 @@ impl Default for TextViewStyle {
              heading_base_font_size: px(14.),
              heading_font_size: None,
              heading_colors: [None; 6],
 +            decorations: Default::default(),
-             highlight_theme: HighlightTheme::default_light().clone(),
+             highlight_theme: HighlightTheme::default_light(),
              code_block: StyleRefinement::default(),
              table: StyleRefinement::default(),
-@@ -103,6 +106,7 @@ impl PartialEq for TextViewStyle {
+@@ -104,6 +107,7 @@ impl PartialEq for TextViewStyle {
                  _ => false,
              }
              && self.heading_colors == other.heading_colors
@@ -1808,5 +1494,17 @@ index 517a68c7..7a3af85e 100644
 +        self
 +    }
      /// Set style for code blocks.
-     pub fn code_block(mut self, style: StyleRefinement) -> Self {
-         self.code_block = style;
+     ///
+     /// Set `overflow.y` to `Overflow::Scroll` with a max height on the
+diff --git a/crates/component/tests/integration/theme_compat.rs b/crates/component/tests/integration/theme_compat.rs
+index c95f6f77..c4e6f23d 100644
+--- a/crates/component/tests/integration/theme_compat.rs
++++ b/crates/component/tests/integration/theme_compat.rs
+@@ -13,6 +13,7 @@ fn legacy_text_view_style_struct_literal_shape_is_unchanged() {
+         heading_base_font_size: defaults.heading_base_font_size,
+         heading_font_size: defaults.heading_font_size,
+         heading_colors: defaults.heading_colors,
++        decorations: defaults.decorations,
+         highlight_theme: defaults.highlight_theme,
+         code_block: defaults.code_block,
+         table: defaults.table,

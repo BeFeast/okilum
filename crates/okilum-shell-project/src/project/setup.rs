@@ -1,5 +1,6 @@
 //! Local Manager setup, separate from project creation and thread launch.
 use super::*;
+use okilum_shell_kit::wrapped_label::wrapped_label;
 use okilum_t3::projects::local_manager as model;
 
 pub(super) struct Form {
@@ -156,7 +157,7 @@ impl ProjectView {
             .child(div().debug_selector(|| "project-local-origin".into()).child(Input::new(&form.origin).disabled(self.busy)))
             .child("Workspace on this device")
             .child(div().debug_selector(|| "project-local-workspace".into()).child(Input::new(&form.workspace).disabled(self.busy)))
-            .when_some(self.error.clone(), |view,error| view.child(div().debug_selector(|| "project-local-error".into()).whitespace_normal().text_color(cx.theme().danger).child(error)))
+            .when_some(self.error.clone(), |view,error| view.child(div().debug_selector(|| "project-local-error".into()).whitespace_normal().text_color(cx.theme().danger).child(wrapped_label("setup-error", error))))
             .child(h_flex().gap_2()
                 .child(Button::new("project-local-sign-in").debug_selector(|| "project-local-sign-in".into()).ghost().label("Sign in to local T3").disabled(self.busy)
                     .on_click(cx.listener(|this,_,_,cx| this.sign_in_local(cx))))

@@ -43,7 +43,7 @@ actions!(
 );
 
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new(
+    cx.bind_keys([gpui::key_binding(
         "secondary-c",
         CopyCells,
         Some("ReaderDelimited"),
@@ -476,7 +476,7 @@ fn table_wheel(horizontal: ScrollHandle, rows: UniformListScrollHandle) -> impl 
             let vertical = rows.0.borrow().base_handle.clone();
             let owner = window.current_view();
             let line_height = window.line_height();
-            window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if !phase.capture() || !hitbox.should_handle_scroll(window) {
                     return;
                 }
@@ -991,7 +991,7 @@ mod tests {
                 for y in [header.center().y, first.center().y] {
                     reset(visual, fraction);
                     let before = preview.read_with(visual, |p, _| p.horizontal.offset());
-                    visual.simulate_event(ScrollWheelEvent {
+                    visual.simulate_event(ScrollEvent {
                         position: position(y),
                         delta,
                         ..Default::default()
@@ -1020,7 +1020,7 @@ mod tests {
             (ScrollDelta::Lines(point(-3., 0.)), true),
         ] {
             reset(visual, 0.);
-            visual.simulate_event(ScrollWheelEvent {
+            visual.simulate_event(ScrollEvent {
                 position: position(first.center().y),
                 delta,
                 modifiers: Modifiers {
@@ -1042,7 +1042,7 @@ mod tests {
                 );
             });
             reset(visual, 1.);
-            visual.simulate_event(ScrollWheelEvent {
+            visual.simulate_event(ScrollEvent {
                 position: position(first.center().y),
                 delta,
                 modifiers: Modifiers {
@@ -1062,7 +1062,7 @@ mod tests {
             });
         }
         reset(visual, 0.);
-        visual.simulate_event(ScrollWheelEvent {
+        visual.simulate_event(ScrollEvent {
             position: position(first.center().y),
             delta: ScrollDelta::Pixels(point(px(-80.), px(-40.))),
             ..Default::default()
@@ -1308,7 +1308,7 @@ mod tests {
                 visual.executor().advance_clock(Duration::from_secs(1));
                 visual.run_until_parked();
                 assert!(visual.debug_bounds("delimited-cell-tooltip").is_some());
-                visual.simulate_event(ScrollWheelEvent {
+                visual.simulate_event(ScrollEvent {
                     position: tooltip.center(),
                     delta: ScrollDelta::Pixels(point(px(0.), px(-100_000.))),
                     ..Default::default()
@@ -1409,7 +1409,7 @@ mod tests {
             long_rows(visual),
             "the covered cell does not replace the open tooltip"
         );
-        visual.simulate_event(ScrollWheelEvent {
+        visual.simulate_event(ScrollEvent {
             position: over,
             delta: ScrollDelta::Pixels(point(px(-300.), px(0.))),
             ..Default::default()

@@ -1,6 +1,6 @@
 //! Vault sidebar state: the folder tree's collapse and hidden-file settings,
 //! plus the Recent and Pinned stores the title bar reads (#1508). The sidebar
-//! offers Tree, Now and an optional Areas view. The application section
+//! offers Tree and Now. The application section
 //! consumes the Inbox inventory projection.
 use anyhow::{Context, Result};
 use okilum_core::Vault;
@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// How many notes the title-bar Recent menu lists before «Show all» (#1517).
 pub const RECENT_SHOWN: usize = 6;
@@ -19,6 +21,55 @@ pub const RECENT_KEPT: usize = 40;
 pub const INBOX_WINDOW_SECS: u64 = 14 * 24 * 60 * 60;
 /// `first_seen` marker for notes that existed when the baseline was taken.
 const PRESENT_AT_BASELINE: u64 = 0;
+
+/// The newest `all_files_at` read or issued by this process. Its windows share
+/// it, so a later choice gets a later stamp even when the clock moves back.
+static NEWEST_ALL_FILES_AT: Mutex<u64> = Mutex::new(0);
+
+fn newest_all_files_at() -> MutexGuard<'static, u64> {
+    NEWEST_ALL_FILES_AT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+/// Saves of one file run one at a time in this process, and a number decides
+/// whether one is still written:
+/// - A save gets its number when it is asked for, never later. Retries, the
+///   final save and a recovery keep the number of the request they serve.
+/// - A number is stored here only once its save is in the file. An ordinary
+///   save, which writes a whole state, is dropped if a higher one is stored. A
+///   recovery adds to what is there, so it is never dropped.
+/// - [`recovery::Saves`] holds the numbers of one load of one file. Numbers of
+///   different files do not compare, so every load starts with a new one.
+#[derive(Default)]
+struct Saving {
+    lock: Mutex<()>,
+    /// The number given to the last save any window asked for.
+    asked: AtomicU64,
+    /// The newest of those numbers that has reached the file.
+    saved: AtomicU64,
+}
+
+impl Saving {
+    fn ask(&self) -> u64 {
+        self.asked.fetch_add(1, SeqCst) + 1
+    }
+
+    /// A save asked for later is in the file: this one would undo it.
+    fn superseded(&self, sequence: u64) -> bool {
+        self.saved.load(SeqCst) > sequence
+    }
+
+    fn saved(&self, sequence: u64) {
+        self.saved.fetch_max(sequence, SeqCst);
+    }
+}
+
+fn saving(path: &Path) -> Arc<Saving> {
+    static FILES: Mutex<BTreeMap<PathBuf, Arc<Saving>>> = Mutex::new(BTreeMap::new());
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.entry(path.to_owned()).or_default().clone()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -44,9 +95,26 @@ pub const LEFT_SECTIONS: [Section; 1] = [Section::Folders];
 #[serde(rename_all = "lowercase")]
 pub enum LeftMode {
     Now,
-    Areas,
+    /// The retired Areas tab (#3723) reopens as the tree.
     #[default]
+    #[serde(alias = "areas")]
     Tree,
+}
+
+impl LeftMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Now => "Now",
+            Self::Tree => "Tree",
+        }
+    }
+
+    pub fn sidebar_tab(self) -> Option<Self> {
+        match self {
+            Self::Now => None,
+            tab => Some(tab),
+        }
+    }
 }
 
 impl Section {
@@ -67,12 +135,8 @@ pub struct State {
     /// The visible mode can change temporarily during navigation.
     #[serde(skip)]
     pub left_mode: LeftMode,
-    #[serde(
-        default,
-        rename = "left_mode",
-        deserialize_with = "read_saved_left_mode"
-    )]
-    saved_left_mode: LeftMode,
+    #[serde(default, rename = "left_mode", skip_serializing_if = "Option::is_none")]
+    saved_left_mode: Option<LeftMode>,
     /// Now is opt-in. Explicit choices are persisted per vault.
     #[serde(default)]
     pub now_enabled: Option<bool>,
@@ -81,15 +145,39 @@ pub struct State {
     /// The contextual Agents offer was answered for this vault folder.
     #[serde(default)]
     pub agents_offer_answered: bool,
+    /// The contextual Logs offer was answered for this vault folder.
+    #[serde(default)]
+    pub logs_offer_answered: bool,
     /// The contextual Sync offer was answered for this vault folder.
     #[serde(default)]
     pub sync_offer_answered: bool,
+    /// «All files» was chosen: the file tree replaces the areas.
+    #[serde(default)]
+    all_files: bool,
+    /// When that was chosen, in unix milliseconds, or just after the newest
+    /// known choice if the clock is behind it: several windows of a vault save
+    /// this state, and the newest choice wins.
+    #[serde(default)]
+    all_files_at: u64,
+    /// The tree shows only until the window closes: a folder was revealed.
+    #[serde(skip)]
+    pub files_revealed: bool,
+    /// The one area open in the sidebar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_area: Option<String>,
+    /// Every topic of the open area is listed.
+    #[serde(skip)]
+    pub all_topics: bool,
+    /// The note whose area was opened last, so that it opens only once.
+    #[serde(skip)]
+    pub area_followed: String,
+    /// Last published areas: they show in the first frame, before the index.
+    #[serde(default, with = "shared", skip_serializing_if = "Option::is_none")]
+    pub areas: Option<Arc<okilum_core::records::areas::Areas>>,
     #[serde(default)]
     pub now_collapsed: BTreeSet<String>,
     #[serde(default)]
     pub now_expanded: BTreeSet<String>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub areas_expanded: BTreeSet<String>,
     /// Most recent first: (root-relative note, unix seconds).
     #[serde(default)]
     pub recent: Vec<(String, u64)>,
@@ -136,22 +224,37 @@ pub struct State {
     /// project not listed here shows its own notes, the default (#1517).
     #[serde(default)]
     pub nav_all_vault: BTreeSet<String>,
+    /// Set while the saved state exists but has not been read (#4245).
+    #[serde(skip)]
+    unread: Option<Box<recovery::Session>>,
+}
+
+/// Shared with the published index: saving clones the state on the UI thread.
+mod shared {
+    use super::Arc;
+    use okilum_core::records::areas::Areas;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        areas: &Option<Arc<Areas>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        areas.as_deref().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Arc<Areas>>, D::Error> {
+        Ok(Option::<Areas>::deserialize(deserializer)?.map(Arc::new))
+    }
 }
 
 pub mod cutover;
 pub mod identity;
 pub mod inbox;
 pub mod moves;
+pub mod recovery;
 pub mod tree_chrome;
-
-fn read_saved_left_mode<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<LeftMode, D::Error> {
-    Ok(match LeftMode::deserialize(deserializer)? {
-        LeftMode::Areas => LeftMode::Tree,
-        mode => mode,
-    })
-}
 
 fn write_collapsed<S: serde::Serializer>(
     sections: &BTreeSet<Section>,
@@ -171,54 +274,104 @@ impl State {
         directory.join("sidebar").join(format!("{key}.json"))
     }
 
+    /// The saved state, or an empty one. After a read error that one is
+    /// [unread](Self::is_unread) and cannot replace the file.
     pub fn load(path: &Path) -> Self {
-        std::fs::read(path)
-            .ok()
-            .and_then(|bytes| {
-                let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-                let legacy_choice =
-                    value.get("left_mode").is_some() && value.get("now_enabled").is_none();
-                let mut state: Self = serde_json::from_value(value).ok()?;
-                state.left_mode = state.saved_left_mode;
-                // Existing persisted mode choices must survive this upgrade.
-                if legacy_choice {
-                    state.now_enabled = Some(true);
-                }
-                Some(state)
-            })
-            .unwrap_or_default()
+        match Self::read(path) {
+            Ok(saved) => saved.unwrap_or_default(),
+            Err(error) => {
+                diagnostic_error!("Cannot read the sidebar state: {error}");
+                Self::unread()
+            }
+        }
+    }
+
+    /// A missing file is an empty state; `None` is one with contents this
+    /// build cannot use.
+    fn read(path: &Path) -> std::io::Result<Option<Self>> {
+        Ok(match recovery::contents(path)? {
+            Some(bytes) => Self::parse(&bytes),
+            None => Some(Self::default()),
+        })
+    }
+
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        let legacy_choice = value.get("left_mode").is_some() && value.get("now_enabled").is_none();
+        let mut state: Self = serde_json::from_value(value).ok()?;
+        state.left_mode = state.saved_left_mode.unwrap_or_default();
+        // Existing persisted mode choices must survive this upgrade.
+        if legacy_choice {
+            state.now_enabled = Some(true);
+        }
+        let mut newest = newest_all_files_at();
+        *newest = state.all_files_at.max(*newest);
+        Some(state)
     }
 
     pub fn now_enabled(&self) -> bool {
         self.now_enabled == Some(true)
     }
 
-    /// Apply an explicit mode choice. Areas remains session-local.
+    /// Apply an explicit mode choice.
     /// Return whether the visible mode or the saved preference changed.
     pub fn select_left_mode(&mut self, mode: LeftMode) -> bool {
         let visible_changed = self.left_mode != mode;
-        let saved_changed = mode != LeftMode::Areas && self.saved_left_mode != mode;
+        let saved_changed = self.saved_left_mode != Some(mode);
         self.left_mode = mode;
         if saved_changed {
-            self.saved_left_mode = mode;
+            self.saved_left_mode = Some(mode);
         }
         visible_changed || saved_changed
     }
 
+    pub fn saved_tab(&self) -> Option<LeftMode> {
+        self.saved_left_mode.and_then(LeftMode::sidebar_tab)
+    }
+
+    pub fn tab_to_save(&self) -> Option<LeftMode> {
+        self.saved_tab()
+            .or(self.legacy_now().then_some(LeftMode::Tree))
+    }
+
+    pub fn all_files(&self) -> bool {
+        self.all_files
+    }
+
+    pub fn choose_all_files(&mut self, all_files: bool) {
+        self.all_files = all_files;
+        self.files_revealed = false;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |time| time.as_millis() as u64);
+        let mut newest = newest_all_files_at();
+        *newest = now.max(newest.saturating_add(1));
+        self.all_files_at = *newest;
+    }
+
+    pub fn legacy_now(&self) -> bool {
+        self.saved_left_mode == Some(LeftMode::Now) && self.now_enabled()
+    }
+
     pub fn initialize_now(&mut self) -> bool {
-        if self.now_enabled.is_some() {
+        // An unread state may hold the choice.
+        if self.now_enabled.is_some() || self.is_unread() {
             return false;
         }
         self.now_enabled = Some(false);
-        self.select_left_mode(LeftMode::Tree);
         self.now_collapsed
             .extend(["changes", "pins"].map(str::to_owned));
         true
     }
 
-    pub fn choose_now(&mut self, enabled: bool) {
+    pub fn set_now_enabled(&mut self, enabled: bool) {
         self.now_offer_answered = true;
         self.now_enabled = Some(enabled);
+    }
+
+    /// Constructs a legacy sidebar choice for compatibility tests.
+    pub fn choose_now(&mut self, enabled: bool) {
+        self.set_now_enabled(enabled);
         self.select_left_mode(if enabled {
             LeftMode::Now
         } else {
@@ -232,33 +385,51 @@ impl State {
 
     /// Save from a background task. Saves are serialized and a snapshot older
     /// than the latest requested one is dropped, so disk never goes backwards.
-    pub fn save_ordered(
-        &self,
-        path: &Path,
-        sequence: u64,
-        latest: &std::sync::atomic::AtomicU64,
-    ) -> Result<()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if latest.load(std::sync::atomic::Ordering::SeqCst) != sequence {
+    pub fn save_ordered(&self, path: &Path, sequence: u64, saves: &recovery::Saves) -> Result<()> {
+        let file = saving(path);
+        let _guard = file.lock.lock().unwrap_or_else(|error| error.into_inner());
+        if !saves.is_latest(sequence) {
             return Ok(());
         }
-        self.save(path)
+        if !file.superseded(sequence) {
+            self.save(path)?;
+            file.saved(sequence);
+        }
+        saves.saved(sequence);
+        Ok(())
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
+        anyhow::ensure!(
+            !self.is_unread(),
+            "The saved sidebar state has not been read yet and is kept"
+        );
+        // A stale sidebar snapshot from another window cannot undo an opt-out.
+        let mut next = self.clone();
+        // Contents that cannot be read may be ones this build must set aside.
+        let previous = match Self::read(path).context("The saved sidebar state is kept")? {
+            Some(previous) => previous,
+            None => {
+                recovery::set_aside(path)?;
+                Self::default()
+            }
+        };
+        next.agents_offer_answered |= previous.agents_offer_answered;
+        next.logs_offer_answered |= previous.logs_offer_answered;
+        next.sync_offer_answered |= previous.sync_offer_answered;
+        if previous.all_files_at > next.all_files_at {
+            next.all_files = previous.all_files;
+            next.all_files_at = previous.all_files_at;
+        }
+        next.replace(path)
+    }
+
+    fn replace(&self, path: &Path) -> Result<()> {
         let parent = path.parent().context("sidebar state has no directory")?;
         std::fs::create_dir_all(parent)?;
         let temporary = parent.join(format!(".sidebar-{}.json", uuid::Uuid::new_v4()));
-        // A stale sidebar snapshot from another window cannot undo an opt-out.
-        let mut next = self.clone();
-        let previous = Self::load(path);
-        next.agents_offer_answered |= previous.agents_offer_answered;
-        next.sync_offer_answered |= previous.sync_offer_answered;
-        std::fs::write(&temporary, serde_json::to_vec(&next)?)?;
-        std::fs::rename(&temporary, path).inspect_err(|_| {
-            let _ = std::fs::remove_file(&temporary);
-        })?;
+        let bytes = serde_json::to_vec(self)?;
+        crate::storage_failure::replace_file("sidebar", &temporary, path, &bytes)?;
         Ok(())
     }
 
@@ -283,6 +454,7 @@ impl State {
         } else {
             self.pinned.push(path.to_owned());
         }
+        self.note_pin(path, self.is_pinned(path));
     }
 
     pub fn is_collapsed(&self, section: Section) -> bool {
@@ -293,6 +465,7 @@ impl State {
     }
 
     pub fn toggle_section(&mut self, section: Section) {
+        self.chose(recovery::Choice::Section, section.label());
         if section == Section::Properties {
             self.properties_collapsed = !self.properties_collapsed;
             return;
@@ -396,7 +569,7 @@ pub fn compute_inbox(
 
 /// Platform birth time of a file, in unix seconds.
 pub fn birth_time(root: &Path, rel: &str) -> Option<u64> {
-    std::fs::metadata(root.join(rel))
+    std::fs::symlink_metadata(root.join(rel))
         .and_then(|m| m.created())
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -424,22 +597,70 @@ mod tests {
     use super::*;
 
     #[test]
-    fn areas_expansion_is_saved_for_the_vault() {
+    fn the_newest_all_files_choice_wins_over_another_window() {
         let directory = tempfile::tempdir().unwrap();
-        let vault = directory.path().join("vault");
-        let state_path = State::path(directory.path(), &vault);
-        let mut state = State::default();
-        state.choose_now(true);
-        state.select_left_mode(LeftMode::Areas);
-        assert_eq!(state.left_mode, LeftMode::Areas);
-        state.areas_expanded.insert("health".into());
-        state.save(&state_path).unwrap();
+        let path = directory.path().join("sidebar.json");
+        let mut first = State {
+            areas: Some(Arc::default()),
+            ..State::default()
+        };
+        let mut second = first.clone();
+        first.choose_all_files(true);
+        first.save(&path).unwrap();
+        second.record_open("Other.md", 5);
+        second.save(&path).unwrap();
+        let saved = State::load(&path);
+        assert!(saved.all_files(), "a stale window kept the choice");
+        assert_eq!(saved.recent.len(), 1);
+        assert_eq!(saved.areas, second.areas);
 
-        let reopened = State::load(&state_path);
-        assert_eq!(reopened.left_mode, LeftMode::Now);
-        assert_eq!(reopened.areas_expanded, state.areas_expanded);
-        let other = State::path(directory.path(), &vault.with_file_name("other"));
-        assert!(State::load(&other).areas_expanded.is_empty());
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        second.choose_all_files(false);
+        second.save(&path).unwrap();
+        first.save(&path).unwrap();
+        assert!(!State::load(&path).all_files());
+    }
+
+    #[test]
+    fn a_later_all_files_choice_wins_after_the_clock_moves_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sidebar.json");
+        // The other window opened before the first one chose, and that choice
+        // was made while the clock was ahead (2100-01-01).
+        let mut second = State::default();
+        std::fs::write(&path, r#"{"all_files":true,"all_files_at":4102444800000}"#).unwrap();
+        let mut first = State::load(&path);
+        assert!(first.all_files());
+
+        second.choose_all_files(false);
+        second.save(&path).unwrap();
+        assert!(!State::load(&path).all_files(), "the later Areas choice");
+        first.save(&path).unwrap();
+        assert!(!State::load(&path).all_files(), "a stale window saved");
+
+        first.choose_all_files(true);
+        first.save(&path).unwrap();
+        second.save(&path).unwrap();
+        assert!(State::load(&path).all_files(), "the later All files choice");
+    }
+
+    #[test]
+    fn a_saved_areas_tab_reopens_as_the_tree_and_keeps_the_profile() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("areas.json");
+        std::fs::write(
+            &path,
+            r#"{"left_mode":"areas","now_enabled":false,"areas_expanded":["health"],"pinned":["a.md"]}"#,
+        )
+        .unwrap();
+        let state = State::load(&path);
+        assert_eq!(state.left_mode, LeftMode::Tree);
+        assert_eq!(state.saved_tab(), Some(LeftMode::Tree));
+        assert_eq!(state.pinned, ["a.md"], "the rest of the profile survives");
+        state.save(&path).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains(r#""left_mode":"tree""#), "{written}");
+        assert!(!written.contains("areas"), "{written}");
     }
 
     #[test]
@@ -449,14 +670,17 @@ mod tests {
         let stale = State::default();
         let mut declined = stale.clone();
         declined.agents_offer_answered = true;
+        declined.logs_offer_answered = true;
         declined.sync_offer_answered = true;
         declined.save(&path).unwrap();
         stale.save(&path).unwrap();
         let saved = State::load(&path);
         assert!(saved.agents_offer_answered);
+        assert!(saved.logs_offer_answered);
         assert!(saved.sync_offer_answered);
         let other = State::load(&State::path(directory.path(), Path::new("/notes")));
         assert!(!other.agents_offer_answered);
+        assert!(!other.logs_offer_answered);
         assert!(!other.sync_offer_answered);
     }
 
@@ -545,6 +769,8 @@ mod tests {
             assert!(!state.initialize_now());
             assert!(state.now_enabled());
             assert_eq!(state.left_mode, expected);
+            assert_eq!(state.legacy_now(), mode == "now");
+            assert_eq!(state.tab_to_save(), Some(LeftMode::Tree));
         }
     }
 

@@ -214,7 +214,7 @@ pub(super) fn extract<'a>(root: &'a AstNode<'a>, context: &Context<'_>) -> Optio
                             }
                             continue;
                         }
-                        if image_embed(line.trim_end_matches([' ', '\t'])) {
+                        if image_embed(node, line.trim_end_matches([' ', '\t'])) {
                             let range = start..start + line.len();
                             markers.push(Marker {
                                 range: range.clone(),
@@ -440,8 +440,10 @@ fn validate_ranges(markers: &[Marker], context: &Context<'_>) -> Option<()> {
 /// Image file extensions an embed is drawn for: the Reader's list
 /// (`render::preprocess`).
 /// One line that is exactly one image embed: `![[x.png]]`, `![[x.png|200]]`
-/// or `![alt](path.png)` / `![alt](https://…)`, with no other text.
-fn image_embed(line: &str) -> bool {
+/// or `![alt](path.png)` / `![alt](<path with spaces.png>)` / `![alt](https://…)`,
+/// with no other text. Reuses Comrak's parsed `NodeValue::Image` for inline
+/// images so angle-bracket destinations and titles match Read (#4538).
+fn image_embed<'a>(node: &'a AstNode<'a>, line: &str) -> bool {
     let is_image = |target: &str| {
         let path = target.split(['|', '#', '?']).next().unwrap_or("").trim();
         path.rsplit_once('.').is_some_and(|(_, ext)| {
@@ -457,18 +459,25 @@ fn image_embed(line: &str) -> bool {
     {
         return !inner.contains(['[', ']', '\n']) && is_image(inner);
     }
-    let Some(rest) = line.strip_prefix("![") else {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    if trimmed.contains('\n') || !trimmed.starts_with("![") || !trimmed.ends_with(')') {
+        return false;
+    }
+    let Some(child) = node.first_child() else {
         return false;
     };
-    let Some((alt, target)) = rest.split_once("](") else {
+    if child.next_sibling().is_some() {
+        return false;
+    }
+    let data = child.data.borrow();
+    let NodeValue::Image(image) = &data.value else {
         return false;
     };
-    let Some(target) = target.strip_suffix(')') else {
-        return false;
-    };
-    !alt.contains([']', '\n', '\\'])
-        && !target.contains(['(', ')', '\n', ' '])
-        && (is_image(target) || target.starts_with("https://") || target.starts_with("http://"))
+    !image.url.is_empty()
+        && !image.url.chars().any(char::is_control)
+        && (is_image(&image.url)
+            || image.url.starts_with("https://")
+            || image.url.starts_with("http://"))
 }
 
 /// Whether the Reader hides text starting at `start`: inside a `%%` comment
@@ -706,6 +715,41 @@ mod tests {
     }
 
     #[test]
+    fn issue4538_angle_bracket_image_embeds_are_image_blocks() {
+        let text = concat!(
+            "![space](<my image.png>)\n\n",
+            "![parens](<X(Y).png>)\n\n",
+            "![titled](<my image.png> \"Caption\")\n\n",
+            "![web](<https://example.test/a b.png>)\n\n",
+            "![a\\]b](escaped.png)\n\n",
+            "![note](<note.md>)\n\n",
+            "![bad-open](<a<b.png>)\n\n",
+            "![bad-break](<a\nb.png>)\n\n",
+            "\\[escaped](<my image.png>)\n\n",
+            "`![code](<my image.png>)`\n",
+        );
+        let source = snapshot(text, 1);
+        let classified = classify(&source);
+        let images: Vec<_> = classified
+            .decorations_for(&source)
+            .unwrap()
+            .iter()
+            .filter(|m| m.kind == Kind::Image)
+            .map(|m| &text[m.range.clone()])
+            .collect();
+        assert_eq!(
+            images,
+            [
+                "![space](<my image.png>)",
+                "![parens](<X(Y).png>)",
+                "![titled](<my image.png> \"Caption\")",
+                "![web](<https://example.test/a b.png>)",
+                "![a\\]b](escaped.png)",
+            ]
+        );
+    }
+
+    #[test]
     fn top_level_callouts_are_whole_line_blocks() {
         let text = "> [!note] Title\n> body **bold**\n\n> plain quote\n\n> [!tip]-\n> folded\n\n- > [!warning] in a list\n";
         let source = snapshot(text, 1);
@@ -766,6 +810,60 @@ mod tests {
             tables,
             ["| a | b |\n|---|---|\n| 1 | שלום |"],
             "quoted tables stay raw"
+        );
+    }
+
+    /// #3933: a long, wide table (9 columns, 300 rows, Cyrillic cells with
+    /// `**bold**`) has more AST nodes than `MAX_NODES`. It stays one rendered
+    /// block and the rest of the note keeps its Live Preview; the same rows
+    /// inside a quote are not a rendered block and still hit the limit.
+    #[test]
+    fn a_table_longer_than_the_node_limit_stays_a_rendered_block() {
+        use crate::source_classifier::{SourceReason, MAX_NODES};
+        let mut table = String::from("| A | B | C | D | E | F | G | H | I |\n");
+        table.push_str(&"| --- ".repeat(9));
+        table.push('|');
+        for row in 0..300 {
+            table.push_str("\n|");
+            for column in 0..9 {
+                table.push_str(&format!(
+                    " **{row}** ячейка {column} — $1.{row} ~0{column} |"
+                ));
+            }
+        }
+        let text = format!("# Wide table\n\nKilo **before**.\n\n{table}\n\nLima after.\n");
+        let arena = comrak::Arena::new();
+        let mut options = comrak::Options::default();
+        options.extension.table = true;
+        let nodes = comrak::parse_document(&arena, &text, &options)
+            .descendants()
+            .count();
+        assert!(
+            nodes > 2 * MAX_NODES,
+            "the fixture exceeds the limit: {nodes}"
+        );
+        let source = snapshot(&text, 1);
+        let classified = classify(&source);
+        assert!(
+            !classified.reasons().contains(&SourceReason::StructureLimit),
+            "{:?}",
+            classified.reasons()
+        );
+        let markers = classified.decorations_for(&source).unwrap();
+        let tables: Vec<_> = markers
+            .iter()
+            .filter(|m| m.kind == Kind::Table)
+            .map(|m| &text[m.range.clone()])
+            .collect();
+        assert_eq!(tables, [table.as_str()]);
+        assert!(markers.iter().any(|m| m.kind == Kind::HeadingMark));
+
+        let quoted = text.replace("\n|", "\n> |");
+        let source = snapshot(&quoted, 1);
+        assert_eq!(
+            classify(&source).reasons(),
+            &[SourceReason::StructureLimit],
+            "a quoted table is classified content and keeps the limit"
         );
     }
 

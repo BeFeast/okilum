@@ -1,0 +1,182 @@
+diff --git a/crates/base/src/text/mod.rs b/crates/base/src/text/mod.rs
+index 63ae996..b4e13ea 100644
+--- a/crates/base/src/text/mod.rs
++++ b/crates/base/src/text/mod.rs
+@@ -13,6 +13,8 @@ mod inline_flow;
+ mod inline_object;
+ #[cfg(test)]
+ mod inline_virtual_tests;
++#[cfg(all(test, target_os = "linux"))]
++mod rtl_underline_tests;
+ mod link_pointer;
+ mod markdown_ext;
+ mod node;
+diff --git a/crates/base/src/text/rtl_underline_tests.rs b/crates/base/src/text/rtl_underline_tests.rs
+new file mode 100644
+index 0000000..db79960
+--- /dev/null
++++ b/crates/base/src/text/rtl_underline_tests.rs
+@@ -0,0 +1,163 @@
++//! Lines under and through text are drawn at its glyphs, also in right-to-left
++//! text. Shaped with the platform's fonts: the test shaper has no visual order.
++use gpui::{
++    AppContext as _, Bounds, Context, Entity, Hsla, IntoElement, ParentElement as _, Render,
++    Styled as _, TestAppContext, TestDispatcher, Window, div, px,
++};
++
++use super::{TextView, TextViewState, TextViewStyle};
++
++/// "a small harbor on the coast " in Hebrew.
++const WORDS: &str = "\u{5e0}\u{5de}\u{5dc} \u{5e7}\u{5d8}\u{5df} \u{5e2}\u{5dc} \u{5d4}\u{5d7}\u{5d5}\u{5e3} ";
++/// "a tall lighthouse" in Hebrew.
++const LINK: &str = "\u{5de}\u{5d2}\u{5d3}\u{5dc}\u{5d5}\u{5e8} \u{5d2}\u{5d1}\u{5d5}\u{5d4}";
++const LATIN: &str = "a small harbor on the coast ";
++
++struct LinkRoot(Entity<TextViewState>);
++
++impl Render for LinkRoot {
++    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++        let style = TextViewStyle::default().with_link(gpui::red());
++        div()
++            .w(px(420.))
++            .text_size(px(16.))
++            .child(TextView::new(&self.0).style(style))
++    }
++}
++
++/// The left end, right end and top of something painted, in logical pixels.
++type Painted = (f32, f32, f32);
++
++/// The painted lines of `markdown`, the glyphs of its link, which are red, and
++/// all other glyphs.
++fn painted(markdown: &str) -> (Vec<Painted>, Vec<Painted>, Vec<Painted>) {
++    let mut cx = TestAppContext::build_with_text_system(
++        TestDispatcher::new(0),
++        None,
++        gpui_platform::current_platform(true).text_system(),
++    );
++    cx.update(crate::init);
++    let found = {
++        let (_, cx) =
++            cx.add_window_view(|_, cx| LinkRoot(cx.new(|cx| TextViewState::markdown(markdown, cx))));
++        cx.run_until_parked();
++        cx.update(|window, cx| {
++            window.draw(cx).clear(cx);
++            let scale = window.scale_factor();
++            let edges = |bounds: &Bounds<gpui::ScaledPixels>| {
++                (
++                    bounds.left().0 / scale,
++                    bounds.right().0 / scale,
++                    bounds.top().0 / scale,
++                )
++            };
++            let scene = window.rendered_scene();
++            let glyphs: Vec<(Hsla, Painted)> = scene
++                .monochrome_sprites
++                .iter()
++                .map(|glyph| (glyph.color, edges(&glyph.bounds)))
++                .chain(
++                    scene
++                        .subpixel_sprites
++                        .iter()
++                        .map(|glyph| (glyph.color, edges(&glyph.bounds))),
++                )
++                .collect();
++            let (link, other): (Vec<_>, Vec<_>) =
++                glyphs.into_iter().partition(|(color, _)| *color == gpui::red());
++            let positions = |glyphs: Vec<(Hsla, Painted)>| glyphs.into_iter().map(|(_, at)| at);
++            let mut lines: Vec<_> = scene
++                .underlines
++                .iter()
++                .map(|line| edges(&line.bounds))
++                .collect();
++            lines.sort_by(|a, b| a.2.total_cmp(&b.2));
++            (lines, positions(link).collect(), positions(other).collect())
++        })
++    };
++    cx.executor().forbid_parking();
++    cx.quit();
++    found
++}
++
++/// Every glyph of the link of `markdown` has a line at it, no other glyph has,
++/// and each line ends at glyphs of the link. Returns the number of lines.
++fn check(markdown: &str) -> usize {
++    let (lines, link, other) = painted(markdown);
++    let middle = |glyph: &Painted| (glyph.0 + glyph.1) / 2.;
++    // A row is 26 px high and a line is below the top of its glyphs.
++    let crosses = |line: &Painted, glyph: &Painted| {
++        (0. ..20.).contains(&(line.2 - glyph.2))
++            && (line.0..line.1).contains(&middle(glyph))
++    };
++    assert!(!link.is_empty() && !lines.is_empty(), "{markdown:?}");
++    for glyph in &link {
++        assert!(
++            lines.iter().any(|line| crosses(line, glyph)),
++            "{markdown:?}: no line at the link's glyph {glyph:?}: {lines:?}"
++        );
++    }
++    for glyph in &other {
++        assert!(
++            !lines.iter().any(|line| crosses(line, glyph)),
++            "{markdown:?}: a line at the glyph {glyph:?} beside the link: {lines:?}"
++        );
++    }
++    for line in &lines {
++        let covered = || link.iter().filter(|glyph| crosses(line, glyph));
++        let left = covered().map(|glyph| glyph.0).fold(f32::MAX, f32::min);
++        let right = covered().map(|glyph| glyph.1).fold(f32::MIN, f32::max);
++        // The space where a link breaks belongs to it and has no glyph drawn.
++        assert!(
++            (left - line.0).abs() < 8. && (right - line.1).abs() < 8.,
++            "{markdown:?}: the line {line:?} covers glyphs from {left} to {right}"
++        );
++    }
++    lines.len()
++}
++
++#[test]
++fn the_underline_of_a_hebrew_link_is_under_the_link() {
++    for (before, after) in [("", WORDS), (WORDS, WORDS), (WORDS, "")] {
++        let markdown = format!("{before}[{LINK}](https://example.com) {after}");
++        assert_eq!(check(markdown.trim()), 1);
++    }
++}
++
++#[test]
++fn the_underline_of_a_hebrew_link_follows_it_across_rows() {
++    let link = WORDS.repeat(5);
++    let link = link.trim();
++    let lines = check(&format!("{WORDS}[{link}](https://example.com) {WORDS}"));
++    assert!(lines > 1, "the link breaks across rows");
++}
++
++#[test]
++fn the_underline_of_a_latin_link_in_hebrew_text_is_under_the_link() {
++    let link = "[harbor ledger](https://example.com)";
++    assert_eq!(check(&format!("{WORDS}{link} {}", WORDS.trim())), 1);
++}
++
++#[test]
++fn the_underline_of_a_hebrew_link_in_latin_text_is_under_the_link() {
++    let link = format!("[{LINK}](https://example.com)");
++    assert_eq!(check(&format!("The old {link} by the bay")), 1);
++}
++
++#[test]
++fn a_line_through_a_hebrew_link_is_at_the_link() {
++    let link = format!("~~[{LINK}](https://example.com)~~");
++    // The underline of the link and the line through it.
++    assert_eq!(check(&format!("{WORDS}{link} {}", WORDS.trim())), 2);
++}
++
++/// Control: the same checks hold for Latin text.
++#[test]
++fn the_underline_of_a_latin_link_is_under_the_link() {
++    let link = "[harbor ledger](https://example.com)";
++    assert_eq!(check(&format!("The old {link} by the bay")), 1);
++    let link = LATIN.repeat(5);
++    let link = link.trim();
++    let lines = check(&format!("{LATIN}[{link}](https://example.com) {LATIN}"));
++    assert!(lines > 1, "the link breaks across rows");
++}

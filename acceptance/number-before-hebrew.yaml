@@ -1,0 +1,107 @@
+# #4432: a number before Hebrew text is drawn wherever the app shows text: the
+# file tree, the title, Contents, the note in Read, Live Preview and Source, and
+# the text fields. On Linux it was missing, with nothing to tell the reader.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+open: "2026 נמל.md"
+generate:
+  - path: "2026 נמל.md"
+    kind: text
+    text: |
+      ---
+      tags: [harbor]
+      ---
+
+      Harbor ledger
+
+      # 1984 נמל קטן
+
+      - 2027 נמל קטן
+      - [ ] 2028 נמל קטן
+
+      1. 2029 נמל קטן
+
+      > 2030 נמל קטן
+
+      | 2031 נמל | 2032 חוף |
+      |---|---|
+      | 2033 נמל | 12:30 חוף |
+
+      `2034 נמל` and [2035 נמל](Tower.md) and #tag 2036 נמל
+
+      ```
+      2037 נמל
+      x = "2038 נמל"
+      ```
+
+      -5 נמל
+
+      10% נמל
+
+      $7 נמל
+
+      Last words
+  - path: "2025 חוף/2024 מגדלור.md"
+    kind: text
+    text: |
+      1999 נמל קטן
+region: [0, 0, 1366, 768]
+ready_text: Harbor ledger
+steps:
+  - id: read
+    wait: 2
+    text: ['1984', '2027', '2028', '2029', '2030', '2031', '2032', '2033', '12:30', '2034', '2037', '10%']
+  - id: tree
+    region: [8, 125, 264, 60]
+    text: ['2025', '2026']
+  - id: title
+    region: [388, 56, 160, 28]
+    text: '1984'
+  - id: contents
+    region: [1095, 155, 200, 30]
+    text: '1984'
+  - id: live
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 4
+    text: ['1984', '2027', '2030', '2031', '2037']
+  - id: source
+    click: [934, 70]
+    wait: 3
+    region: [290, 90, 780, 640]
+    text: ['2037', '10%']
+  - id: end-of-note
+    keys: [End]
+    mods: [ctrl]
+  - id: typed
+    type: "\n2040 נמל"
+    wait: 1
+    region: [290, 90, 780, 640]
+    text: '2040'
+  - id: find
+    keys: [f]
+    mods: [ctrl]
+    wait: 1
+  - id: find-field
+    type: "2027 נמל"
+    wait: 1
+    region: [290, 98, 300, 28]
+    text: '2027'
+  - id: find-closed
+    keys: [Escape]
+    wait: 1
+  - id: search
+    keys: [k]
+    mods: [ctrl]
+    wait: 2
+  - id: search-field
+    type: "2026 נמל"
+    wait: 2
+    region: [372, 90, 400, 30]
+    text: '2026'
+  - id: search-result
+    region: [368, 148, 400, 24]
+    text: '1984'

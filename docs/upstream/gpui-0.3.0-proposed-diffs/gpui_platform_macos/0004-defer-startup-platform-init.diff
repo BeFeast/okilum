@@ -1,0 +1,433 @@
+gpui_macos: defer keyboard layout, power observers and pasteboards at startup
+
+Share one lazy, main-thread layout query between the keyboard layout and the
+mapper, replacing both on input-source changes. Register the sleep and wake
+observers on the main queue after the launch callback returns, never before
+launch: until then a callback is only stored. Create the pasteboards on
+first use and cache the system version that menu construction reads per
+item.
+
+diff --git a/src/keyboard.rs b/src/keyboard.rs
+index f4e9f1d..8051f53 100644
+--- a/src/keyboard.rs
++++ b/src/keyboard.rs
+@@ -1,31 +1,38 @@
+ use gpui_util::collections::FxHashMap;
+-use std::ffi::c_void;
++use std::{cell::OnceCell, ffi::c_void, rc::Rc};
+ 
+ use objc2::msg_send;
+ 
+ use gpui::{KeybindingKeystroke, Keystroke, PlatformKeyboardLayout, PlatformKeyboardMapper};
++use objc2::MainThreadMarker;
+ 
+ use crate::{
+     NSStringExt, TISCopyCurrentKeyboardLayoutInputSource, TISGetInputSourceProperty,
+     kTISPropertyInputSourceID, kTISPropertyLocalizedName,
+ };
+ 
+-pub(crate) struct MacKeyboardLayout {
++struct MacKeyboardLayoutInfo {
+     id: String,
+     name: String,
+ }
+ 
++#[derive(Clone)]
++pub(crate) struct MacKeyboardLayout {
++    info: Rc<OnceCell<MacKeyboardLayoutInfo>>,
++}
++
+ pub(crate) struct MacKeyboardMapper {
+-    key_equivalents: Option<FxHashMap<char, char>>,
++    layout: MacKeyboardLayout,
++    key_equivalents: OnceCell<Option<FxHashMap<char, char>>>,
+ }
+ 
+ impl PlatformKeyboardLayout for MacKeyboardLayout {
+     fn id(&self) -> &str {
+-        &self.id
++        &self.resolve().id
+     }
+ 
+     fn name(&self) -> &str {
+-        &self.name
++        &self.resolve().name
+     }
+ }
+ 
+@@ -35,27 +42,40 @@ impl PlatformKeyboardMapper for MacKeyboardMapper {
+         mut keystroke: Keystroke,
+         use_key_equivalents: bool,
+     ) -> KeybindingKeystroke {
+-        if use_key_equivalents && let Some(key_equivalents) = &self.key_equivalents {
+-            if keystroke.key.chars().count() == 1
+-                && let Some(key) = key_equivalents.get(&keystroke.key.chars().next().unwrap())
+-            {
+-                keystroke.key = key.to_string();
+-            }
++        if use_key_equivalents
++            && keystroke.key.chars().count() == 1
++            && let Some(key_equivalents) = self.get_key_equivalents()
++            && let Some(key) = key_equivalents.get(&keystroke.key.chars().next().unwrap())
++        {
++            keystroke.key = key.to_string();
+         }
+         KeybindingKeystroke::from_keystroke(keystroke)
+     }
+ 
+     fn get_key_equivalents(&self) -> Option<&FxHashMap<char, char>> {
+-        self.key_equivalents.as_ref()
++        self.key_equivalents
++            .get_or_init(|| get_key_equivalents(self.layout.id()))
++            .as_ref()
+     }
+ }
+ 
+ impl MacKeyboardLayout {
+     pub(crate) fn new() -> Self {
++        Self {
++            info: Rc::new(OnceCell::new()),
++        }
++    }
++
++    fn resolve(&self) -> &MacKeyboardLayoutInfo {
++        self.info.get_or_init(Self::query_current)
++    }
++
++    fn query_current() -> MacKeyboardLayoutInfo {
++        MainThreadMarker::new().expect("keyboard layout must be queried on the main thread");
+         unsafe {
+             let current_keyboard = TISCopyCurrentKeyboardLayoutInputSource();
+             if current_keyboard.is_null() {
+-                return Self {
++                return MacKeyboardLayoutInfo {
+                     id: String::new(),
+                     name: String::new(),
+                 };
+@@ -77,16 +97,17 @@ impl MacKeyboardLayout {
+ 
+             let _: () = msg_send![current_keyboard, release];
+ 
+-            Self { id, name }
++            MacKeyboardLayoutInfo { id, name }
+         }
+     }
+ }
+ 
+ impl MacKeyboardMapper {
+-    pub(crate) fn new(layout_id: &str) -> Self {
+-        let key_equivalents = get_key_equivalents(layout_id);
+-
+-        Self { key_equivalents }
++    pub(crate) fn new(layout: MacKeyboardLayout) -> Self {
++        Self {
++            layout,
++            key_equivalents: OnceCell::new(),
++        }
+     }
+ }
+ 
+@@ -1506,3 +1527,29 @@ fn get_key_equivalents(layout_id: &str) -> Option<FxHashMap<char, char>> {
+ 
+     Some(FxHashMap::from_iter(mappings.iter().cloned()))
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn keyboard_layout_and_mapper_share_lazy_input_source() {
++        let layout = MacKeyboardLayout::new();
++        let mapper = MacKeyboardMapper::new(layout.clone());
++        assert!(layout.info.get().is_none());
++        assert!(mapper.key_equivalents.get().is_none());
++
++        // The test harness runs off-main. Seed the cached result of the TIS query.
++        let info = layout.info.get_or_init(|| MacKeyboardLayoutInfo {
++            id: "com.apple.keylayout.German".into(),
++            name: "German".into(),
++        });
++        assert_eq!(layout.id(), info.id);
++        assert_eq!(layout.name(), info.name);
++        assert_eq!(mapper.get_key_equivalents().unwrap().get(&'['), Some(&'ö'));
++
++        let replacement = MacKeyboardLayout::new();
++        assert!(replacement.info.get().is_none());
++        assert_eq!(layout.id(), "com.apple.keylayout.German");
++    }
++}
+diff --git a/src/platform.rs b/src/platform.rs
+index e80142f..ca4b837 100644
+--- a/src/platform.rs
++++ b/src/platform.rs
+@@ -25,7 +25,7 @@ use gpui_platform_apple::{
+ use gpui_util::{ResultExt, new_std_command};
+ use itertools::Itertools;
+ use objc2::{
+-    Encode, MainThreadMarker, MainThreadOnly, class, msg_send,
++    Encode, MainThreadMarker, MainThreadOnly, Message, class, msg_send,
+     rc::{Retained, autoreleasepool},
+     runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Ivar, Sel},
+     sel,
+@@ -45,7 +45,7 @@ use objc2_foundation::{
+ use parking_lot::Mutex;
+ use semver::Version;
+ use std::{
+-    cell::Cell,
++    cell::{Cell, OnceCell},
+     ffi::{CStr, OsStr, c_void},
+     os::{raw::c_char, unix::ffi::OsStrExt},
+     path::{Path, PathBuf},
+@@ -174,8 +174,8 @@ pub(crate) struct MacPlatformState {
+     headless: bool,
+     activation_policy: ActivationPolicy,
+     application_created: bool,
+-    general_pasteboard: Option<Pasteboard>,
+-    find_pasteboard: Option<Pasteboard>,
++    general_pasteboard: OnceCell<Option<Pasteboard>>,
++    find_pasteboard: OnceCell<Option<Pasteboard>>,
+     reopen: Option<Box<dyn FnMut()>>,
+     on_keyboard_layout_change: Option<Box<dyn FnMut()>>,
+     thermal_observer: Option<ProcessInfoObserver>,
+@@ -184,6 +184,9 @@ pub(crate) struct MacPlatformState {
+     on_system_sleep: Option<Box<dyn FnMut()>>,
+     on_system_wake: Option<Box<dyn FnMut()>>,
+     system_power_observers_registered: bool,
++    /// The app delegate, set once the launch callback has returned and cleared
++    /// when `run` returns. Power observers are registered through it.
++    launched_delegate: Option<Retained<AnyObject>>,
+     quit: Option<Box<dyn FnMut() -> bool>>,
+     menu_command: Option<Box<dyn FnMut(&dyn Action)>>,
+     validate_menu_command: Option<Box<dyn FnMut(&dyn Action) -> bool>>,
+@@ -193,6 +196,7 @@ pub(crate) struct MacPlatformState {
+     finish_launching: Option<Box<dyn FnOnce()>>,
+     dock_menu: Option<Retained<NSMenu>>,
+     menus: Option<Vec<OwnedMenu>>,
++    keyboard_layout: MacKeyboardLayout,
+     keyboard_mapper: Rc<MacKeyboardMapper>,
+     /// Mirrors `[NSCursor setHiddenUntilMouseMoves:]` state, which AppKit doesn't expose.
+     cursor_visible: Arc<AtomicBool>,
+@@ -240,7 +244,7 @@ impl MacPlatform {
+         }
+ 
+         let keyboard_layout = MacKeyboardLayout::new();
+-        let keyboard_mapper = Rc::new(MacKeyboardMapper::new(keyboard_layout.id()));
++        let keyboard_mapper = Rc::new(MacKeyboardMapper::new(keyboard_layout.clone()));
+ 
+         let state = Mutex::new(MacPlatformState {
+             headless,
+@@ -250,8 +254,8 @@ impl MacPlatform {
+             background_executor: BackgroundExecutor::new(dispatcher.clone()),
+             foreground_executor: ForegroundExecutor::new(dispatcher),
+             renderer_context: renderer::Context::default(),
+-            general_pasteboard: Pasteboard::general(),
+-            find_pasteboard: Pasteboard::find(),
++            general_pasteboard: OnceCell::new(),
++            find_pasteboard: OnceCell::new(),
+             reopen: None,
+             quit: None,
+             menu_command: None,
+@@ -268,7 +272,9 @@ impl MacPlatform {
+             on_system_sleep: None,
+             on_system_wake: None,
+             system_power_observers_registered: false,
++            launched_delegate: None,
+             menus: None,
++            keyboard_layout,
+             keyboard_mapper,
+             cursor_visible: Arc::new(AtomicBool::new(true)),
+             system_notifications: crate::system_notifications::SystemNotificationState::new(),
+@@ -482,33 +488,63 @@ impl MacPlatform {
+     }
+ 
+     fn os_version() -> Version {
+-        let version = NSProcessInfo::processInfo().operatingSystemVersion();
+-        Version::new(
+-            version.majorVersion as u64,
+-            version.minorVersion as u64,
+-            version.patchVersion as u64,
+-        )
++        static OS_VERSION: OnceLock<Version> = OnceLock::new();
++        OS_VERSION
++            .get_or_init(|| {
++                let version = NSProcessInfo::processInfo().operatingSystemVersion();
++                Version::new(
++                    version.majorVersion as u64,
++                    version.minorVersion as u64,
++                    version.patchVersion as u64,
++                )
++            })
++            .clone()
+     }
+ 
+     // Before the app finishes launching there is no delegate yet;
+     // `did_finish_launching` registers the observers then.
+     fn ensure_system_power_observers(&self) {
+-        if self.0.lock().system_power_observers_registered {
+-            return;
++        let delegate = {
++            let mut state = self.0.lock();
++            if !system_power_observers_due(
++                state.system_power_observers_registered,
++                state.on_system_sleep.is_some() || state.on_system_wake.is_some(),
++                state.launched_delegate.is_some(),
++            ) {
++                return;
++            }
++            state.system_power_observers_registered = true;
++            state.launched_delegate.clone()
++        };
++        if let Some(delegate) = delegate {
++            schedule_system_power_observers(delegate);
+         }
++    }
++}
+ 
+-        // The shared application must be created through `APP_CLASS`, or `run`
+-        // finds a plain `NSApplication` without the `platform` ivar; only the
+-        // delegate lookup goes through the typed binding.
+-        // SAFETY: APP_CLASS is registered during startup and `sharedApplication`
+-        // returns a live NSApplication instance.
+-        let delegate = unsafe {
+-            let app: *mut AnyObject = msg_send![APP_CLASS, sharedApplication];
+-            (*(app as *const NSApplication)).delegate()
++/// Whether the sleep and wake observers should be registered now: a callback
++/// wants them, they are not registered yet, and the launch callback returned.
++fn system_power_observers_due(registered: bool, wanted: bool, launched: bool) -> bool {
++    !registered && wanted && launched
++}
++
++/// Registers the observers on a later main-queue turn, so `NSWorkspace` is not
++/// initialized inside the launch callback or before the first window.
++fn schedule_system_power_observers(delegate: Retained<AnyObject>) {
++    let context = Retained::into_raw(delegate).cast::<c_void>();
++    // SAFETY: the context is a retained delegate, released by the callback.
++    unsafe { DispatchQueue::main().exec_async_f(context, register_deferred) };
++
++    extern "C" fn register_deferred(context: *mut c_void) {
++        // SAFETY: `context` is the delegate retained above.
++        let Some(delegate) = (unsafe { Retained::from_raw(context.cast::<AnyObject>()) }) else {
++            return;
+         };
+-        if let Some(delegate) = delegate {
+-            register_system_power_observers(delegate.as_ref());
+-            self.0.lock().system_power_observers_registered = true;
++        // SAFETY: the delegate class declares the platform ivar.
++        let platform = unsafe { *mac_platform_ivar(&delegate).load::<*mut c_void>(&delegate) };
++        // `run` clears the pointer when it returns.
++        if !platform.is_null() {
++            register_system_power_observers(&delegate);
+         }
+     }
+ }
+@@ -581,7 +617,9 @@ impl Platform for MacPlatform {
+                 .load_ptr::<*mut c_void>(&*app_delegate)
+                 .write(ptr::null_mut());
+         }
+-        self.0.lock().application_created = false;
++        let mut state = self.0.lock();
++        state.application_created = false;
++        state.launched_delegate = None;
+     }
+ 
+     fn quit(&self) {
+@@ -1168,7 +1206,7 @@ impl Platform for MacPlatform {
+     }
+ 
+     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
+-        Box::new(MacKeyboardLayout::new())
++        Box::new(self.0.lock().keyboard_layout.clone())
+     }
+ 
+     fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
+@@ -1255,24 +1293,32 @@ impl Platform for MacPlatform {
+ 
+     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
+         let state = self.0.lock();
+-        state.general_pasteboard.as_ref()?.read()
++        state
++            .general_pasteboard
++            .get_or_init(Pasteboard::general)
++            .as_ref()?
++            .read()
+     }
+ 
+     fn write_to_clipboard(&self, item: ClipboardItem) {
+         let state = self.0.lock();
+-        if let Some(pasteboard) = &state.general_pasteboard {
++        if let Some(pasteboard) = state.general_pasteboard.get_or_init(Pasteboard::general) {
+             pasteboard.write(item);
+         }
+     }
+ 
+     fn read_from_find_pasteboard(&self) -> Option<ClipboardItem> {
+         let state = self.0.lock();
+-        state.find_pasteboard.as_ref()?.read()
++        state
++            .find_pasteboard
++            .get_or_init(Pasteboard::find)
++            .as_ref()?
++            .read()
+     }
+ 
+     fn write_to_find_pasteboard(&self, item: ClipboardItem) {
+         let state = self.0.lock();
+-        if let Some(pasteboard) = &state.find_pasteboard {
++        if let Some(pasteboard) = state.find_pasteboard.get_or_init(Pasteboard::find) {
+             pasteboard.write(item);
+         }
+     }
+@@ -1386,19 +1432,12 @@ extern "C-unwind" fn did_finish_launching(this: &AnyObject, _: Sel, _: *mut AnyO
+             object: ptr::null_mut::<AnyObject>()
+         ];
+         let platform = get_mac_platform(this);
+-        let callback = {
+-            let mut state = platform.0.lock();
+-            if (state.on_system_sleep.is_some() || state.on_system_wake.is_some())
+-                && !state.system_power_observers_registered
+-            {
+-                register_system_power_observers(this);
+-                state.system_power_observers_registered = true;
+-            }
+-            state.finish_launching.take()
+-        };
++        let callback = platform.0.lock().finish_launching.take();
+         if let Some(callback) = callback {
+             callback();
+         }
++        platform.0.lock().launched_delegate = Some(this.retain());
++        platform.ensure_system_power_observers();
+     }
+ }
+ 
+@@ -1456,7 +1495,8 @@ extern "C-unwind" fn on_keyboard_layout_change(this: &AnyObject, _: Sel, _: *mut
+     let platform = unsafe { get_mac_platform(this) };
+     let mut lock = platform.0.lock();
+     let keyboard_layout = MacKeyboardLayout::new();
+-    lock.keyboard_mapper = Rc::new(MacKeyboardMapper::new(keyboard_layout.id()));
++    lock.keyboard_mapper = Rc::new(MacKeyboardMapper::new(keyboard_layout.clone()));
++    lock.keyboard_layout = keyboard_layout;
+     if let Some(mut callback) = lock.on_keyboard_layout_change.take() {
+         drop(lock);
+         callback();
+@@ -1684,3 +1724,19 @@ unsafe extern "C" {
+     pub(super) static kTISPropertyInputSourceType: CFStringRef;
+     pub(super) static kTISTypeKeyboardInputMode: CFStringRef;
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn system_power_observers_wait_for_the_launch_and_register_once() {
++        // A callback set before the launch waits for it.
++        assert!(!system_power_observers_due(false, true, false));
++        // No callback, no registration, launched or not.
++        assert!(!system_power_observers_due(false, false, true));
++        // After the launch callback, the first wanted registration runs once.
++        assert!(system_power_observers_due(false, true, true));
++        assert!(!system_power_observers_due(true, true, true));
++    }
++}

@@ -1,0 +1,323 @@
+diff --git a/crates/component/src/lib.rs b/crates/component/src/lib.rs
+index 6d2c5589..1c312860 100644
+--- a/crates/component/src/lib.rs
++++ b/crates/component/src/lib.rs
+@@ -11,6 +11,7 @@ mod element_ext;
+ pub mod global_state;
+ mod icon;
+ mod index_path;
++mod overlay_text;
+ #[cfg(any(feature = "inspector", debug_assertions))]
+ mod inspector;
+ mod root;
+@@ -110,6 +111,7 @@ pub use gpui_base::{
+ pub use gpui_component_macros::icon_named;
+ pub use icon::*;
+ pub use index_path::IndexPath;
++pub use overlay_text::{OverlayTextRole, set_overlay_text_renderer};
+ pub use input::{Rope, RopeExt, RopeLines};
+ #[cfg(any(feature = "inspector", debug_assertions))]
+ pub use inspector::*;
+diff --git a/crates/component/src/notification.rs b/crates/component/src/notification.rs
+index 7a9f4194..5537e5e7 100644
+--- a/crates/component/src/notification.rs
++++ b/crates/component/src/notification.rs
+@@ -425,6 +425,25 @@ impl Render for Notification {
+             .clone()
+             .map(|builder| builder(self, window, cx).small().me(rems(0.875), cx));
+ 
++        let entity_id = cx.entity_id();
++        let title = self.title.clone().map(|title| {
++            crate::overlay_text::render_overlay_text(
++                crate::OverlayTextRole::NotificationTitle,
++                ("notification-title", entity_id).into(),
++                title,
++                window,
++                cx,
++            )
++        });
++        let message = self.message.clone().map(|message| {
++            crate::overlay_text::render_overlay_text(
++                crate::OverlayTextRole::NotificationMessage,
++                ("notification-message", entity_id).into(),
++                message,
++                window,
++                cx,
++            )
++        });
+         let transition_status = self.transition_status;
+         let closing = transition_status == ToastTransitionStatus::Ending;
+         let icon = match self.type_ {
+@@ -465,7 +484,7 @@ impl Render for Notification {
+                 v_flex()
+                     .flex_1()
+                     .overflow_hidden()
+-                    .when_some(self.title.clone(), |this, title| {
++                    .when_some(title, |this, title| {
+                         this.child(
+                             div()
+                                 .text_sm()
+@@ -474,7 +493,7 @@ impl Render for Notification {
+                                 .child(title),
+                         )
+                     })
+-                    .when_some(self.message.clone(), |this, message| {
++                    .when_some(message, |this, message| {
+                         this.child(
+                             div()
+                                 .text_sm()
+@@ -1900,4 +1919,103 @@ mod tests {
+             );
+         });
+     }
++
++    #[gpui::test]
++    fn overlay_text_renderer_handles_title_message_and_replacement(cx: &mut TestAppContext) {
++        use std::cell::RefCell;
++
++        let calls: Rc<RefCell<Vec<(crate::OverlayTextRole, ElementId, SharedString)>>> =
++            Rc::default();
++        let recorder = calls.clone();
++        cx.update(|cx| {
++            cx.set_global(Theme::default());
++            init(cx);
++            cx.set_app_identity("com.example.test", "Test");
++            crate::set_overlay_text_renderer(cx, move |role, id, text, _, _| {
++                recorder.borrow_mut().push((role, id, text.clone()));
++                text.into_any_element()
++            });
++        });
++        let (root, cx) = cx.add_window_view(|window, cx| TestRoot {
++            list: cx.new(|cx| NotificationList::new(window, cx)),
++            other_focus: cx.focus_handle(),
++        });
++        let list = root.read_with(cx, |root, _| root.list.clone());
++
++        list.update_in(cx, |list, window, cx| {
++            list.push(
++                Notification::info("first body")
++                    .title("first title")
++                    .id::<FooKind>()
++                    .in_app_and_system()
++                    .autohide(false),
++                window,
++                cx,
++            );
++        });
++        calls.borrow_mut().clear();
++        cx.update(|window, cx| window.draw(cx).clear(cx));
++
++        let first_calls = calls.borrow().clone();
++        let first_title = first_calls
++            .iter()
++            .find(|(role, _, _)| *role == crate::OverlayTextRole::NotificationTitle)
++            .expect("title rendered");
++        let first_body = first_calls
++            .iter()
++            .find(|(role, _, _)| *role == crate::OverlayTextRole::NotificationMessage)
++            .expect("message rendered");
++        assert_eq!(first_title.2, "first title");
++        assert_eq!(first_body.2, "first body");
++        assert_ne!(first_title.1, first_body.1);
++
++        let shown = cx.shown_system_notifications();
++        assert_eq!(shown.len(), 1);
++        assert_eq!(shown[0].title, "first title");
++        assert_eq!(shown[0].body, "first body");
++
++        list.update_in(cx, |list, window, cx| {
++            list.push(
++                Notification::info("second body")
++                    .title("second title")
++                    .id::<FooKind>()
++                    .autohide(false),
++                window,
++                cx,
++            );
++        });
++        calls.borrow_mut().clear();
++        cx.update(|window, cx| window.draw(cx).clear(cx));
++
++        let replaced_calls = calls.borrow().clone();
++        let second_title = replaced_calls
++            .iter()
++            .find(|(role, _, _)| *role == crate::OverlayTextRole::NotificationTitle)
++            .expect("replaced title rendered");
++        let second_body = replaced_calls
++            .iter()
++            .find(|(role, _, _)| *role == crate::OverlayTextRole::NotificationMessage)
++            .expect("replaced message rendered");
++        assert_eq!(second_title.2, "second title");
++        assert_eq!(second_body.2, "second body");
++        assert_ne!(second_title.1, first_title.1);
++
++        // Custom content-only notifications bypass the overlay text renderer.
++        list.update_in(cx, |list, window, cx| {
++            list.push(
++                Notification::new()
++                    .id::<BarKind>()
++                    .autohide(false)
++                    .content(|_, _, _| div().child("custom").into_any_element()),
++                window,
++                cx,
++            );
++        });
++        calls.borrow_mut().clear();
++        cx.update(|window, cx| window.draw(cx).clear(cx));
++        assert!(
++            calls.borrow().iter().all(|(_, _, text)| text != "custom"),
++            "custom content should not go through overlay text renderer"
++        );
++    }
+ }
+diff --git a/crates/component/src/overlay_text.rs b/crates/component/src/overlay_text.rs
+new file mode 100644
+index 00000000..04ab8fd2
+--- /dev/null
++++ b/crates/component/src/overlay_text.rs
+@@ -0,0 +1,53 @@
++use std::rc::Rc;
++
++use gpui::{AnyElement, App, ElementId, Global, IntoElement as _, SharedString, Window};
++
++/// Plain-text slot rendered inside a [`crate::notification::Notification`] or
++/// [`crate::tooltip::Tooltip`].
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++pub enum OverlayTextRole {
++    /// Title of a [`crate::notification::Notification`].
++    NotificationTitle,
++    /// Message body of a [`crate::notification::Notification`].
++    NotificationMessage,
++    /// Plain text of a [`crate::tooltip::Tooltip`].
++    Tooltip,
++}
++
++type OverlayTextRendererFn =
++    Rc<dyn Fn(OverlayTextRole, ElementId, SharedString, &mut Window, &mut App) -> AnyElement>;
++
++struct OverlayTextRenderer(OverlayTextRendererFn);
++
++impl Global for OverlayTextRenderer {}
++
++/// Set an optional renderer for plain text drawn inside [`crate::notification::Notification`]
++/// (title and message) and [`crate::tooltip::Tooltip`] (plain text branch).
++///
++/// Without a renderer installed, both components draw the `SharedString` directly,
++/// unchanged from the default behavior. Custom [`Notification::content`](crate::notification::Notification::content)
++/// and [`Tooltip::element`](crate::tooltip::Tooltip::element) builders are unaffected,
++/// and the original strings remain intact for system notifications and accessibility.
++pub fn set_overlay_text_renderer(
++    cx: &mut App,
++    renderer: impl Fn(OverlayTextRole, ElementId, SharedString, &mut Window, &mut App) -> AnyElement
++    + 'static,
++) {
++    cx.set_global(OverlayTextRenderer(Rc::new(renderer)));
++}
++
++pub(crate) fn render_overlay_text(
++    role: OverlayTextRole,
++    id: ElementId,
++    text: SharedString,
++    window: &mut Window,
++    cx: &mut App,
++) -> AnyElement {
++    match cx
++        .try_global::<OverlayTextRenderer>()
++        .map(|renderer| renderer.0.clone())
++    {
++        Some(renderer) => renderer(role, id, text, window, cx),
++        None => text.into_any_element(),
++    }
++}
+diff --git a/crates/component/src/tooltip.rs b/crates/component/src/tooltip.rs
+index ff430174..9f273ba5 100644
+--- a/crates/component/src/tooltip.rs
++++ b/crates/component/src/tooltip.rs
+@@ -111,6 +111,19 @@ impl Render for Tooltip {
+             }
+         };
+ 
++        let entity_id = cx.entity_id();
++        let content = match &self.content {
++            TooltipContext::Text(Text::String(text)) => crate::overlay_text::render_overlay_text(
++                crate::OverlayTextRole::Tooltip,
++                ("tooltip-text", entity_id).into(),
++                text.clone(),
++                window,
++                cx,
++            ),
++            TooltipContext::Text(Text::TextView(view)) => view.clone().into_any_element(),
++            TooltipContext::Element(builder) => builder(window, cx),
++        };
++
+         div().child(
+             // Wrap in a child, to ensure the left margin is applied to the tooltip
+             BaseTooltip::new("tooltip-popup")
+@@ -130,19 +143,7 @@ impl Render for Tooltip {
+                 .text_sm()
+                 .gap_3()
+                 .refine_style(&self.style)
+-                .map(|this| {
+-                    this.child(
+-                        div()
+-                            .min_w_0()
+-                            .overflow_hidden()
+-                            .map(|this| match self.content {
+-                                TooltipContext::Text(ref text) => this.child(text.clone()),
+-                                TooltipContext::Element(ref builder) => {
+-                                    this.child(builder(window, cx))
+-                                }
+-                            }),
+-                    )
+-                })
++                .child(div().min_w_0().overflow_hidden().child(content))
+                 .when_some(key_binding, |this, kbd| {
+                     this.child(
+                         div()
+@@ -1327,4 +1328,46 @@ mod tests {
+         cx.update(|window, _| window.refresh());
+         assert_tooltip_painted(&mut cx, 0, false);
+     }
++
++    #[gpui::test]
++    fn overlay_text_renderer_handles_plain_tooltip_and_skips_custom_element(
++        cx: &mut TestAppContext,
++    ) {
++        use gpui::{ElementId, SharedString};
++        use std::cell::RefCell;
++
++        let calls: Rc<RefCell<Vec<(crate::OverlayTextRole, ElementId, SharedString)>>> =
++            Rc::default();
++        let recorder = calls.clone();
++        cx.update(|cx| {
++            crate::init(cx);
++            crate::set_overlay_text_renderer(cx, move |role, id, text, _, _| {
++                recorder.borrow_mut().push((role, id, text.clone()));
++                text.into_any_element()
++            });
++        });
++
++        let (_, cx) = cx.add_window_view(|_, _| super::Tooltip::new("Plain tip"));
++        calls.borrow_mut().clear();
++        cx.update(|window, cx| window.draw(cx).clear(cx));
++        {
++            let recorded = calls.borrow();
++            assert!(!recorded.is_empty());
++            assert!(
++                recorded
++                    .iter()
++                    .all(|(role, _, text)| *role == crate::OverlayTextRole::Tooltip
++                        && text == "Plain tip")
++            );
++        }
++
++        let (_, cx) =
++            cx.add_window_view(|_, _| super::Tooltip::element(|_, _| div().child("Custom tip")));
++        calls.borrow_mut().clear();
++        cx.update(|window, cx| window.draw(cx).clear(cx));
++        assert!(
++            calls.borrow().is_empty(),
++            "Tooltip::element must bypass the overlay text renderer"
++        );
++    }
+ }

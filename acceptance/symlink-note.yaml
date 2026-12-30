@@ -1,0 +1,40 @@
+# A vault symlink opens as the link, and an edit is saved through to the target.
+appearance: light
+open: Linked.md
+note: |
+  # Starter
+
+  This starter is not the linked note.
+region: [300, 90, 800, 540]
+ready_text: linked fox
+generate:
+  - path: Real.md
+    kind: text
+    text: |
+      # Real target
+
+      The linked fox reads the target sentence.
+  - path: Linked.md
+    kind: symlink
+    target: Real.md
+steps:
+  - id: linked-identity
+    region: [0, 80, 260, 520]
+    text: Linked
+  - id: linked-note
+    text: linked fox
+  - id: attempt-edit
+    keys: [e]
+    mods: [ctrl]
+    wait: 0.4
+  - id: type-edit
+    keys: [End, Return, e, d, i, t, e, d]
+    wait: 0.4
+  - id: type-and-save
+    keys: [s]
+    mods: [ctrl]
+    wait: 1.5
+    vault_text_contains:
+      Real.md: edited
+    vault_symlink:
+      Linked.md: still

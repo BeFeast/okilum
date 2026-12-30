@@ -11,6 +11,7 @@ use std::{
 
 pub struct HttpLog {
     client: reqwest::blocking::Client,
+    access: okilum_network_access::NetworkAccess,
     url: url::Url,
     cursor: Cursor,
     retry_at: Option<Instant>,
@@ -26,6 +27,8 @@ impl HttpLog {
             url.username().is_empty() && url.password().is_none() && url.fragment().is_none(),
             "Remote log URL must not contain credentials or a fragment"
         );
+        let access = okilum_network_access::NetworkAccess::current();
+        anyhow::ensure!(access.allowed(), "Logs turned off");
         let client =
             okilum_http::builder(source, env!("CARGO_PKG_VERSION"), Duration::from_secs(10))
                 .map_err(|_| anyhow::anyhow!("Cannot configure remote log HTTPS client"))?
@@ -33,10 +36,12 @@ impl HttpLog {
                 .no_brotli()
                 .no_deflate()
                 .no_zstd()
+                .retry(reqwest::retry::never())
                 .build()
                 .map_err(|_| anyhow::anyhow!("Cannot build remote log HTTPS client"))?;
         Ok(Self {
             client,
+            access,
             url,
             cursor: Cursor::from_tail(crate::log::stream::TAIL_START_BYTES),
             retry_at: None,
@@ -68,6 +73,9 @@ impl HttpLog {
             .get(self.url.clone())
             .header(reqwest::header::RANGE, self.cursor.range())
             .header(reqwest::header::ACCEPT_ENCODING, "identity");
+        if !self.access.allowed() {
+            return self.stop(Error::LogsOff);
+        }
         let mut response = match request.send() {
             Ok(response) => response,
             Err(_) => return self.outage(),

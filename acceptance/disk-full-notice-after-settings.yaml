@@ -1,0 +1,40 @@
+# #4347: the disk is full while Settings is open, space is freed and Settings
+# closes before anything was saved. The notice then moves to the main window
+# (#4244); the next successful save there closes it.
+appearance: light
+state_disk_mib: 16
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+  settings_section: appearance
+note: |
+  # Harbor ledger
+
+  Lanterns hang along the quay.
+region: &all [0, 0, 1366, 768]
+ready_text: Lanterns hang along
+wait_for_vault: 20
+steps:
+  - id: settings
+    keys: [comma]
+    mods: [ctrl]
+    wait: 1.5
+    text: Color theme
+  - id: told-in-settings
+    state_disk_full: true
+    # UI zoom step, a setting that does not change the window.
+    click_word: {word: "10", region: *all}
+    wait: 1.5
+    text: The disk is full
+  - id: settings-closed-before-a-save
+    state_disk_full: false
+    keys: [Escape]
+    wait: 2
+    text: [Lanterns hang along, The disk is full]
+  - id: main-window-saves
+    keys: [w]
+    mods: [ctrl, alt]
+    wait: 1
+    text: Lanterns hang along
+    text_absent: disk is full

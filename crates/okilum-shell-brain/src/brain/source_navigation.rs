@@ -1,6 +1,6 @@
 //! One ephemeral return to the previous successfully opened managed note link.
 use super::*;
-use gpui_component::input::projection::SourceStamp;
+use okilum_shell_editor::projection::SourceStamp;
 use source_input::LinkSelection;
 mod context_passage;
 
@@ -603,7 +603,7 @@ impl BrainView {
                 // Capture real wheel input before the editor stops its bubble phase.
                 // Keep this installed before a target load, not just while pending.
                 let wheel_view = view.clone();
-                window.on_mouse_event(move |event: &gpui::ScrollWheelEvent, phase, _, cx| {
+                window.on_mouse_event(move |event: &gpui::ScrollEvent, phase, _, cx| {
                     if phase == gpui::DispatchPhase::Capture && bounds.contains(&event.position) {
                         let _ = wheel_view.update(cx, |this, _| this.cancel_heading_position());
                     }
@@ -1109,7 +1109,7 @@ mod tests {
                 match kind {
                     "wheel" => {
                         window.dispatch_event(
-                            gpui::ScrollWheelEvent {
+                            gpui::ScrollEvent {
                                 position: bounds.center(),
                                 delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-25.))),
                                 ..Default::default()

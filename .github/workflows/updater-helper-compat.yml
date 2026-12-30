@@ -151,4 +151,4 @@ jobs:
           name: helper-recovery-vm-binary
           path: target/vm-binary/windows_helper_recovery.exe
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 3

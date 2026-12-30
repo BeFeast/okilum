@@ -1,0 +1,49 @@
+diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
+--- a/crates/base/src/input/base/state.rs
++++ b/crates/base/src/input/base/state.rs
+@@ -194,6 +194,21 @@
+     }
+ }
+ 
++thread_local! {
++    static MATERIALIZED_VALUE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
++}
++
++/// Bytes copied out of the Rope by [`InputBaseState::value`] on this thread
++/// since the previous call, which resets the count.
++///
++/// Hosts that keep large documents in the Rope use it as the positive control
++/// of their no-copy checks: a "zero bytes copied" reading means something
++/// only while a real `value()` call is still visible to the same counter.
++#[doc(hidden)]
++pub fn take_materialized_value_bytes() -> usize {
++    MATERIALIZED_VALUE_BYTES.with(|count| count.replace(0))
++}
++
+ pub(super) const CONTEXT: &str = "Input";
+ 
+ pub(crate) fn init(cx: &mut App) {
+@@ -2415,6 +2430,7 @@
+     /// The string is materialized on each call. See [`Self::text`] for the
+     /// [`Rope`] the state owns, which is borrowed and costs nothing to read.
+     pub fn value(&self) -> SharedString {
++        MATERIALIZED_VALUE_BYTES.with(|count| count.set(count.get() + self.text.len()));
+         SharedString::new(self.text.to_string())
+     }
+ 
+@@ -18312,6 +18328,15 @@
+         self.document_revision
+     }
+ 
++    /// The edits of the latest change, each with the text right after it, in
++    /// application order: the same batch the change's [`InputEditsEvent`]
++    /// carries, readable before that event is delivered.
++    ///
++    /// Empty after [`Self::set_value`] and other silent replacements.
++    pub fn last_input_edits(&self) -> &[(InputEdit, Rope)] {
++        &self.last_input_edits
++    }
++
+     /// Draw revision-bound overlays at the right edge of the leading gutter.
+     /// Buffer lines must be sorted. The renderer receives the line, width and
+     /// first row height. Adornments do not participate in layout or selection.

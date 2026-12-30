@@ -1,40 +1,124 @@
-diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
---- a/crates/base/src/text/state.rs
-+++ b/crates/base/src/text/state.rs
-@@ -544,3 +544,5 @@
-             || self.select_all
--            || self.is_selecting
-+            // Lifecycle cancellation updates the snapshot synchronously, but
-+            // the SelectionChanged observer can run after a resize redraw.
-+            || self.selection_adapter.selecting_points(cx).is_some()
-             || (!self.selection_adapter.has_selection_snapshot(cx)
 diff --git a/crates/base/src/text/inline.rs b/crates/base/src/text/inline.rs
+index 8d21844a..bc8fc2ba 100644
 --- a/crates/base/src/text/inline.rs
 +++ b/crates/base/src/text/inline.rs
-@@ -197,2 +197,8 @@
+@@ -690,6 +690,11 @@ impl Drop for InlineState {
+ }
+ 
  impl InlineState {
 +    pub(super) fn clear_selection(&mut self) {
 +        self.selection = None;
-+        self.fragment_selections.clear();
-+        self.materialized_selection = None;
++        self.selection_rows = None;
 +    }
 +
-     /// Save actually rendered text for selected text to use.
+     /// Records the hovered link to lay out in its hover color; `true` when
+     /// that changed, so the text has to be laid out again.
+     fn set_hovered_link(&mut self, hovered: Option<(Range<usize>, Hsla)>) -> bool {
 diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index 0d9ae269..a8245383 100644
 --- a/crates/base/src/text/node.rs
 +++ b/crates/base/src/text/node.rs
-@@ -964,3 +964,3 @@
+@@ -2277,12 +2277,12 @@ impl Paragraph {
+                 *selected = false;
+             }
              if let Ok(mut state) = c.state.lock() {
 -                state.selection = None;
 +                state.clear_selection();
              }
-@@ -969,3 +969,3 @@
+         }
+ 
          if let Ok(mut state) = self.state.lock() {
 -            state.selection = None;
 +            state.clear_selection();
          }
-@@ -1420,3 +1420,3 @@
+     }
+ }
+@@ -2930,7 +2930,7 @@ impl CodeBlock {
+ 
+     pub(super) fn clear_selection(&self) {
          if let Ok(mut state) = self.state.lock() {
 -            state.selection = None;
 +            state.clear_selection();
          }
+     }
+ 
+diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
+index 33027241..36120c47 100644
+--- a/crates/base/src/text/state.rs
++++ b/crates/base/src/text/state.rs
+@@ -1841,7 +1841,9 @@ impl Render for TextViewState {
+                 ) = {
+                     let state = state.read(cx);
+                     let has_selection_snapshot = state.selection_adapter.has_selection_snapshot(cx);
+-                    let preserve_layout_selection = !state.is_selecting
++                    // Lifecycle cancellation updates the snapshot synchronously, but
++                    // the SelectionChanged observer can run after a resize redraw.
++                    let preserve_layout_selection = state.selection_adapter.selecting_points(cx).is_none()
+                         && (state.bounds().size.width != bounds.size.width
+                             || (state.retain_selection_on_layout
+                                 && state.bounds().size != bounds.size))
+diff --git a/crates/base/src/text/text_view.rs b/crates/base/src/text/text_view.rs
+index 2c82a342..e5b77307 100644
+--- a/crates/base/src/text/text_view.rs
++++ b/crates/base/src/text/text_view.rs
+@@ -7042,4 +7042,60 @@ mod control_retention_tests {
+             "clicking the drawn right-aligned RTL link activates it"
+         );
+     }
++
++    #[gpui::test]
++    fn retained_selection_cancellation_clears_selecting_points_synchronously(
++        cx: &mut TestAppContext,
++    ) {
++        cx.update(crate::init);
++        let source = "hello world again";
++        let (root, cx) = cx.add_window_view(|_, cx| RetainedRoot {
++            state: cx.new(|cx| {
++                TextViewState::markdown(source, cx)
++                    .selectable(true)
++                    .retain_selection_on_layout(true)
++            }),
++            control_bounds: Bounds::new(point(px(0.), px(400.)), size(px(1.), px(1.))),
++        });
++        draw(cx);
++        let (start, end) = root.read_with(cx, |root, cx| {
++            let adapter = &root.state.read(cx).selection_adapter;
++            (
++                adapter.first_text_position(0),
++                adapter.first_text_position(11),
++            )
++        });
++        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
++        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
++        draw(cx);
++        // End the selection synchronously and check selecting_points before
++        // any observer runs: it must already be None even while is_selecting
++        // has not yet been updated by SelectionChanged.
++        cx.update(|window, cx| {
++            assert!(
++                root.read(cx)
++                    .state
++                    .read(cx)
++                    .selection_adapter
++                    .selecting_points(cx)
++                    .is_some()
++            );
++            TextSelection::end(window, cx);
++            assert!(
++                root.read(cx)
++                    .state
++                    .read(cx)
++                    .selection_adapter
++                    .selecting_points(cx)
++                    .is_none(),
++                "selecting_points clears synchronously on cancellation"
++            );
++        });
++        draw(cx);
++        cx.update(|window, cx| TextSelection::clear(window, cx));
++        draw(cx);
++        root.read_with(cx, |root, cx| {
++            assert!(root.state.read(cx).selected_text().is_empty());
++        });
++    }
+ }

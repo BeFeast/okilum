@@ -1,0 +1,25 @@
+# #4160: in a theme with a bold gradient (Obsidianite), body bold in Live
+# Preview was painted in the canvas colour: the projection marks those letters
+# with the transparent gradient sentinel and the Live Preview host blended it
+# over the background instead of painting the gradient. The plain words after
+# the bold run are the control: they stay visible either way.
+appearance: dark
+preferences: {theme: obsidianite, note_open_mode: read}
+note: |-
+  # Bold check
+
+  - **Quokka bold phrase** plain tail words
+
+  Closing line
+region: [300, 60, 900, 400]
+ready_text: Closing line
+steps:
+  - id: reader-bold
+    text: Quokka
+  - id: enter-edit
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 1.5
+    text: plain tail words
+  - id: live-preview-bold-visible
+    text: Quokka bold phrase

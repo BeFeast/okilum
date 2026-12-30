@@ -1,0 +1,32 @@
+app: okilum-pdf
+rig:
+  persistent_pointer: true
+open: [Report.pdf]
+generate:
+  - {path: Report.pdf, kind: pdf, variant: plain-two-pages}
+  - {path: 'Report (pages)/keep.md', kind: markdown, bytes: 80, first_line: Existing, last_line: Keep}
+snapshot_vault_files: [Report.pdf, 'Report (pages)/keep.md']
+region: [0, 0, 240, 140]
+ready_text: Report.pdf
+steps:
+  - id: render-fixture
+    region: [250, 50, 770, 710]
+    text: Okilum sample page 1
+    wait_for_text: 45
+  - id: choose-png-conversion
+    click_word: PNG
+    click_region: [1026, 310, 340, 100]
+    region: [1026, 44, 340, 430]
+    text: Report (pages) 2
+  - id: export-pages
+    click_word: Export
+    click_region: [1026, 230, 340, 160]
+    region: [1026, 44, 340, 660]
+    text: 2 pages saved
+    vault_files:
+      'Report (pages) 2/*.png': 2
+      'Report (pages) 2/page-1.png': 1
+      'Report (pages) 2/page-2.png': 1
+    vault_file_bytes:
+      Report.pdf: Report.pdf
+      'Report (pages)/keep.md': 'Report (pages)/keep.md'

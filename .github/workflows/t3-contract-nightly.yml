@@ -44,7 +44,7 @@ jobs:
           name: t3-contract-report
           path: ${{ runner.temp }}/t3-contract-report/
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 3
       # Report-only by design (#1789, Oleg 27.10): a non-PASS result keeps the run
       # green but is never silent. It updates the single t3-contract incident (step
       # above; a publication error fails the job) and raises an ::error annotation

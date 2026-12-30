@@ -1,0 +1,19 @@
+gpui: make shaped glyphs Copy
+
+`ShapedGlyph` holds only value types. Deriving `Copy` lets callers clone
+whole shaped runs with a memcpy instead of an element-wise `clone`.
+Applies to GPUI 0.3.0 unchanged.
+
+diff --git a/src/text_system/line_layout.rs b/src/text_system/line_layout.rs
+index 5f586d1..4f827cf 100644
+--- a/src/text_system/line_layout.rs
++++ b/src/text_system/line_layout.rs
+@@ -230,7 +230,7 @@ impl IntoIterator for ShapedGlyphs {
+ }
+ 
+ /// A single glyph, ready to paint.
+-#[derive(Clone, Debug)]
++#[derive(Clone, Copy, Debug)]
+ pub struct ShapedGlyph {
+     /// The ID for this glyph, as determined by the text system.
+     pub id: GlyphId,

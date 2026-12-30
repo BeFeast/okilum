@@ -1,0 +1,104 @@
+# Use the reporter's 10 s portrait clip from #3613 (OKILUM_VERIFY_MEDIA).
+# The rail spans 714 px, so one second of media is about 71 px of white fill.
+generate:
+  - path: Portrait.mp4
+    kind: local
+    sha256: b70dd8504b2da032aa0ef206167d7212154d796752e1eb4daa7ed3d43d09efe8
+    bytes: 2003085
+open: Portrait.mp4
+appearance: light
+rig:
+  persistent_pointer: true
+  audio_sink: true
+region: [280, 45, 800, 700]
+ready_text: Portrait
+wait_for_vault: 20
+steps:
+  - id: seek-to-start-paused
+    click: [327, 669]
+    wait: 0.6
+    region: [350, 684, 90, 22]
+    text: "0:00 / 0:10"
+  - id: open-speed-menu
+    click: [938, 695]
+  - id: select-double-speed-while-paused
+    keys: [Up, Return]
+    wait: 0.6
+    region: [350, 684, 90, 22]
+    text: "0:00 / 0:10"
+    audio:
+      max_rms: 0.002
+  # Compare two samples during playback. The initial decoder and audio startup
+  # are outside the measured interval.
+  - id: double-speed-baseline
+    click: [340, 695]
+    wait: 0
+    pixels: &playhead
+      region: [327, 669, 712, 1]
+      expression: 'min(r,min(g,b))>0.85 ? 1 : 0'
+      min: 20
+      max: 250
+  - id: double-speed-advances-playhead
+    hover_direct: [345, 698]
+    wait: 1
+    pixels:
+      <<: *playhead
+      per_second_from: double-speed-baseline
+      min: 107
+      max: 178
+  - id: pause-for-loop
+    click: [340, 695]
+  - id: turn-loop-on
+    click: [992, 695]
+  - id: seek-near-end-with-loop-on
+    click: [899, 669]
+    wait: 0.6
+    region: [350, 684, 90, 22]
+    text: "0:08 / 0:10"
+  - id: loop-returns-to-start-and-plays
+    click: [340, 695]
+    wait: 1.05
+    pixels:
+      <<: *playhead
+      min: 20
+      max: 213
+    audio:
+      duration: 0.3
+      min_rms: 0.01
+  - id: pause-after-loop
+    click: [340, 695]
+  - id: turn-loop-off
+    click: [992, 695]
+  - id: seek-near-end-with-loop-off
+    click: [899, 669]
+    wait: 0.6
+    region: [350, 684, 90, 22]
+    text: "0:08 / 0:10"
+  - id: stops-at-end-with-loop-off
+    click: [340, 695]
+    wait: 1.1
+    # Read only the playhead. The total also says 0:10, even at the start.
+    region: [357, 684, 30, 22]
+    text: "0:10"
+    wait_for_text: 2
+    audio:
+      max_rms: 0.002
+  - id: holds-last-frame
+    wait: 0.6
+    region: [357, 684, 30, 22]
+    text: "0:10"
+    wait_for_text: 0
+    changed_from: stops-at-end-with-loop-off
+    diff_regions: [[515, 120, 330, 516]]
+    min_changed_pixels: 0
+    max_changed_pixels: 0
+  - id: play-after-end-restarts
+    click: [340, 695]
+    wait: 0.4
+    pixels:
+      <<: *playhead
+      min: 20
+      max: 213
+    audio:
+      duration: 0.3
+      min_rms: 0.01

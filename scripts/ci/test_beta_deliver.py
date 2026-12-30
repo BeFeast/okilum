@@ -6,6 +6,7 @@ import contextlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import hashlib
 import importlib.util
+import datetime
 import json
 import os
 from pathlib import Path
@@ -588,10 +589,123 @@ class Delivery(unittest.TestCase):
         finally:
             os.close(held)
 
+    def hold(self, text, age_days=0):
+        path = self.settings.own_state / 'hold'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        written = time.time() - age_days * 86400
+        os.utime(path, (written, written))
+
+    def test_a_held_build_is_neither_closed_nor_replaced(self):
+        later = (datetime.datetime.now().astimezone() + datetime.timedelta(days=3)).isoformat()
+        self.open_window()
+        for text in (later + '\nunmerged fixes\n', 'not a date\n', ''):
+            with self.subTest(text=text):
+                self.hold(text)
+                self.assertRegex(self.deliver(), r'^held until ')
+                self.assertEqual((self.image.read_bytes(), self.signals, self.launches), (self.old, [], []))
+        self.assertEqual(self.log().count('build 7760 waits'), 1)
+        (self.settings.own_state / 'hold').unlink()
+        self.assertEqual(self.deliver(), 'installed 7760')
+
+    def test_a_hold_set_during_the_idle_wait_keeps_the_app_open(self):
+        self.open_window()
+        self.on_wait = lambda: self.hold('')
+        self.assertRegex(self.deliver(), r'^held until ')
+        self.assertEqual((self.image.read_bytes(), self.signals, self.launches), (self.old, [], []))
+
+    def test_a_hold_set_after_the_quit_reopens_the_shared_build(self):
+        self.open_window()
+        self.on_quit = lambda: self.hold('')
+        self.assertRegex(self.deliver(), r'^held until ')
+        self.assertEqual((self.image.read_bytes(), self.signals, self.launches), (self.old, [[51058]], [(self.old, None)]))
+        self.assertEqual(self.stages(), [])
+        self.assertIn('build 7760 waits', self.log())
+        self.assertIn('reopened', self.log())
+
+    def test_a_hold_set_before_the_locks_keeps_a_closed_app_closed(self):
+        locks = D.install_locks
+
+        def late(*args):
+            self.hold('')
+            return locks(*args)
+        self.patch('install_locks', late)
+        self.assertRegex(self.deliver(), r'^held until ')
+        self.assertEqual((self.image.read_bytes(), self.launches, self.stages()), (self.old, [], []))
+
+    def test_hold_deadline_forms(self):
+        utc = datetime.datetime.now(datetime.timezone.utc)
+        later = (utc + datetime.timedelta(days=3)).replace(microsecond=0, tzinfo=None).isoformat()
+        for text, days in ((later + 'Z', 3), (later, 1)):       # without an offset: one day
+            with self.subTest(text=text):
+                self.hold(text)
+                self.assertAlmostEqual((D.held(self.settings) - utc).total_seconds(), days * 86400, delta=60)
+
+    def test_an_unreadable_hold_lasts_a_day(self):
+        (self.settings.own_state / 'hold').mkdir(parents=True)
+        self.assertRegex(self.deliver(), r'^held until ')
+        self.assertEqual(self.image.read_bytes(), self.old)
+
+    def test_a_hold_ends_by_itself(self):
+        at = lambda days: (datetime.datetime.now().astimezone() + datetime.timedelta(days=days)).isoformat()
+        for text, age in ((at(-1), 2), (at(30), 8), ('not a date', 2)):
+            with self.subTest(text=text):
+                self.hold(text, age)
+                self.assertIsNone(D.held(self.settings))
+
     def test_closed_app_is_installed_but_not_started(self):
         self.assertEqual(self.deliver(), 'installed 7760')
         self.assertEqual((self.image.read_bytes(), self.launches, self.signals), (self.payload, [], []))
         self.assertIn('Okilum was not open, not started', self.log())
+
+    def test_unpacked_active_record_is_private_on_first_and_later_deliveries(self):
+        # #3910 F2: under the usual umask 0022 the record came out 0644, and
+        # this script's own reader (like the launcher) refuses anything but an
+        # owned 0600 record: the first apply failed after the AppImage was
+        # already replaced, and every later delivery was refused.
+        previous_umask = os.umask(0o022)
+        self.addCleanup(os.umask, previous_umask)
+        extracted = []
+
+        def fake_unpack(image, stage):
+            # --appimage-extract of a type-2 image: the runtime tree in the stage.
+            build = json.loads((stage / 'expected.json').read_text())['build']
+            runtime = stage / 'unpacked-next' / 'usr' / 'bin' / 'okilum'
+            runtime.parent.mkdir(parents=True)
+            runtime.write_text(f'#!/bin/sh\necho {build}\n', encoding='utf-8')
+            runtime.chmod(0o755)
+            extracted.append(build)
+            return True
+        self.patch('unpack_image_into_stage', fake_unpack)
+        record = self.image.parent / '.unpacked-active'
+
+        def type2(build):
+            return b'\x7fELF' + b'\x00' * 4 + b'AI\x02' + f'\nbuild {build}\n'.encode() * 50
+
+        self.publish(7760, type2(7760))
+        self.assertEqual(self.deliver(), 'installed 7760')
+        self.assertEqual(os.lstat(record).st_mode & 0o777, 0o600)
+        self.assertEqual(record.read_text(), '7760\n')
+        self.assertEqual(D.read_active_unpacked_build(self.image), 7760)
+
+        self.publish(7761, type2(7761))
+        self.assertEqual(self.deliver(), 'installed 7761')
+        self.assertEqual(extracted, [7760, 7761])
+        self.assertEqual(os.lstat(record).st_mode & 0o777, 0o600)
+        self.assertEqual(D.read_active_unpacked_build(self.image), 7761)
+        self.assertEqual(sorted(p.name for p in (self.image.parent / 'unpacked').iterdir()), ['7760', '7761'])
+        stage, = (s for s in self.stages() if json.loads((s / 'expected.json').read_text())['build'] == 7761)
+        previous = stage / 'previous-unpacked-build'
+        self.assertEqual(os.lstat(previous).st_mode & 0o777, 0o600)
+        self.assertEqual(previous.read_text(), '7760')
+        self.assertNotIn('refused', self.log())
+
+        # A failed start rolls back to the previous unpacked build, still private.
+        release = json.loads((stage / 'expected.json').read_text())
+        self.assertTrue(D.roll_back(self.settings, release, stage, 7760))
+        self.assertEqual(os.lstat(record).st_mode & 0o777, 0o600)
+        self.assertEqual(D.read_active_unpacked_build(self.image), 7760)
+        self.assertEqual(self.image.read_bytes(), type2(7760))
 
     def absent(self):
         self.settings.assume_absent = True
@@ -922,6 +1036,176 @@ class Units(unittest.TestCase):
         self.assertFalse(any('RECEIPT=/' in part for part in calls[1]))
         unset = next(part for part in calls[1] if part.startswith('UnsetEnvironment='))
         self.assertIn('OKILUM_APPIMAGE_UPDATE_RECEIPT', unset)
+
+
+class UnpackedHelpers(unittest.TestCase):
+    def test_type2_appimage_header(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            real = root / 'real.AppImage'
+            real.write_bytes(b'\x7fELF' + b'\x00' * 4 + b'AI\x02')
+            self.assertTrue(D.looks_like_type2_appimage(real))
+            fake = root / 'fake.AppImage'
+            fake.write_bytes(b'AI\x02')
+            self.assertFalse(D.looks_like_type2_appimage(fake))
+
+    def test_promote_squashfs_extract(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch) / 'next'
+            runtime = root / 'squashfs-root' / 'usr' / 'bin' / 'okilum'
+            runtime.parent.mkdir(parents=True)
+            runtime.write_text('#!/bin/sh\n', encoding='utf-8')
+            runtime.chmod(0o755)
+            self.assertTrue(D.promote_squashfs_extract(root))
+            self.assertTrue((root / 'usr' / 'bin' / 'okilum').is_file())
+
+    def test_activate_unpacked_from_stage_seals_tree(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            share = root / 'okilum'
+            share.mkdir()
+            image = share / 'Okilum.AppImage'
+            image.write_bytes(b'image')
+            stage = root / 'stage'
+            src = stage / 'unpacked-next'
+            runtime = src / 'usr' / 'bin' / 'okilum'
+            lib = src / 'usr' / 'lib' / 'libsample.so'
+            helper = src / 'usr' / 'lib' / 'okilum' / 'helper'
+            hidden = src / 'usr' / 'bin' / '.hidden'
+            for path, data in [
+                (runtime, b'#!/bin/sh\n'),
+                (lib, b'library'),
+                (helper, b'helper'),
+                (hidden, b'dot'),
+            ]:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            runtime.chmod(0o755)
+            os.symlink('usr/bin/okilum', src / 'AppRun')
+            self.assertTrue(D.activate_unpacked_from_stage(image, 8899, stage))
+            tree = share / 'unpacked' / '8899'
+            proof = tree / '.okilum-tree'
+            self.assertTrue(proof.is_file())
+            self.assertEqual(os.lstat(proof).st_mode & 0o777, 0o600)
+            link_len = len('usr/bin/okilum')
+            expected_start = (2, len(b'#!/bin/sh\n') + len(b'library'))
+            expected_all = (5, len(b'#!/bin/sh\n') + len(b'library') + len(b'helper') + len(b'dot') + link_len)
+            self.assertEqual(
+                proof.read_text(encoding='utf-8'),
+                f'8899 {expected_start[0]} {expected_start[1]}\n{expected_all[0]} {expected_all[1]}\n',
+            )
+            self.assertEqual((share / '.unpacked-active').read_text(encoding='utf-8'), '8899\n')
+
+    def test_apply_rolls_back_on_every_oserror_after_image_replace(self):
+        import errno
+        from unittest import mock
+
+        for point in (
+            'unpack',
+            'seal',
+            'rename',
+            'fsync_dest',
+            'fsync_parent',
+            'write_active',
+            'post_select_sync',
+        ):
+            with self.subTest(point=point), tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch)
+                share = root / 'okilum'
+                share.mkdir()
+                image = share / 'Okilum.AppImage'
+                old_bytes = b'\x7fELF' + b'\x00' * 4 + b'AI\x02' + b'old-payload'
+                image.write_bytes(old_bytes)
+                image.chmod(0o755)
+                prev_runtime = share / 'unpacked' / '8898' / 'usr' / 'bin' / 'okilum'
+                prev_runtime.parent.mkdir(parents=True)
+                prev_runtime.write_bytes(b'#!/bin/sh\n')
+                prev_runtime.chmod(0o755)
+                D.write_private_atomic(share / '.unpacked-active', '8898\n')
+
+                new_bytes = b'\x7fELF' + b'\x00' * 4 + b'AI\x02' + b'new-payload'
+                new_file = root / 'new.AppImage'
+                new_file.write_bytes(new_bytes)
+                sig_file = root / 'payload.sig'
+                sig_file.write_bytes(b'sig')
+                prov_file = root / 'provenance.json'
+                prov_file.write_bytes(b'{}')
+                release = {'build': 8899, 'sha256': D.sha256(new_file)}
+                settings = mock.Mock(image=image)
+
+                def fake_unpack(_img, st):
+                    if point == 'unpack':
+                        raise OSError(errno.ENOSPC, 'unpack full')
+                    nxt = st / 'unpacked-next' / 'usr' / 'bin' / 'okilum'
+                    nxt.parent.mkdir(parents=True, exist_ok=True)
+                    nxt.write_bytes(b'#!/bin/sh\n')
+                    nxt.chmod(0o755)
+                    return True
+
+                real_fsync_dir = D.fsync_dir
+                real_write_private = D.write_private_atomic
+                real_rename = Path.rename
+                dest_tree = share / 'unpacked' / '8899'
+                unpacked_dir = share / 'unpacked'
+                failed_once = {'done': False}
+
+                def flaky_fsync_dir(path):
+                    if point == 'fsync_dest' and path == dest_tree and not failed_once['done']:
+                        failed_once['done'] = True
+                        raise OSError(errno.EIO, 'fsync dest failed')
+                    if point == 'fsync_parent' and path == unpacked_dir and not failed_once['done']:
+                        failed_once['done'] = True
+                        raise OSError(errno.EIO, 'fsync parent failed')
+                    return real_fsync_dir(path)
+
+                def flaky_write_private(path, text):
+                    if path == share / '.unpacked-active' and text == '8899\n' and not failed_once['done']:
+                        if point == 'write_active':
+                            failed_once['done'] = True
+                            raise OSError(errno.ENOSPC, 'active record full')
+                        if point == 'post_select_sync':
+                            failed_once['done'] = True
+                            real_write_private(path, text)
+                            raise OSError(errno.EIO, 'post-select sync failed')
+                    return real_write_private(path, text)
+
+                def flaky_rename(self_path, target):
+                    if point == 'rename' and target == dest_tree and not failed_once['done']:
+                        failed_once['done'] = True
+                        raise OSError(errno.EIO, 'rename failed')
+                    return real_rename(self_path, target)
+
+                patches = [
+                    mock.patch.object(D, 'unpack_image_into_stage', side_effect=fake_unpack),
+                    mock.patch.object(D, 'fsync_dir', side_effect=flaky_fsync_dir),
+                    mock.patch.object(D, 'write_private_atomic', side_effect=flaky_write_private),
+                    mock.patch.object(Path, 'rename', autospec=True, side_effect=flaky_rename),
+                ]
+                if point == 'seal':
+                    patches.append(
+                        mock.patch.object(D, 'seal_unpacked_tree', side_effect=OSError(errno.ENOSPC, 'seal full'))
+                    )
+                with contextlib.ExitStack() as stack:
+                    for p in patches:
+                        stack.enter_context(p)
+                    with self.assertRaises(D.Refused) as ctx:
+                        D.apply(settings, release, (new_file, sig_file, prov_file))
+                self.assertIn('restored previous AppImage', str(ctx.exception))
+                self.assertEqual(image.read_bytes(), old_bytes)
+                self.assertEqual((share / '.unpacked-active').read_text(encoding='utf-8'), '8898\n')
+
+    def test_restore_without_previous_clears_active(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            share = root / 'okilum'
+            share.mkdir()
+            image = share / 'Okilum.AppImage'
+            image.write_bytes(b'image')
+            D.atomic_write(image.parent / '.unpacked-active', '9000\n')
+            stage = root / 'stage'
+            stage.mkdir()
+            self.assertTrue(D.restore_previous_unpacked_active(image, stage))
+            self.assertFalse((image.parent / '.unpacked-active').exists())
 
 
 if __name__ == '__main__':

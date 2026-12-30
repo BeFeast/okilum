@@ -1,108 +1,28 @@
-diff --git a/crates/base/src/text/style.rs b/crates/base/src/text/style.rs
---- a/crates/base/src/text/style.rs
-+++ b/crates/base/src/text/style.rs
-@@ -19,6 +19,8 @@
-     code_background: Hsla,
-     border: Hsla,
-     paragraph_gap: Rems,
-+    /// Space before the first block, included in its scrollable height.
-+    top_padding: Pixels,
-     /// Scrollable space after the final document block.
-     bottom_padding: Pixels,
-     heading_base_font_size: Pixels,
-@@ -35,6 +37,7 @@
- impl PartialEq for TextViewStyle {
-     fn eq(&self, other: &Self) -> bool {
-         self.paragraph_gap == other.paragraph_gap
-+            && self.top_padding == other.top_padding
-             && self.bottom_padding == other.bottom_padding
-             && self.foreground == other.foreground
-             && self.muted_foreground == other.muted_foreground
-@@ -91,6 +94,7 @@
-             code_background: colors.accent,
-             border: colors.border,
-             paragraph_gap: rems(1.),
-+            top_padding: px(0.),
-             bottom_padding: px(0.),
-             heading_base_font_size: px(14.),
-             heading_font_size: None,
-@@ -107,6 +111,16 @@
-         }
-     }
- 
-+    /// Sets space before the first block, scrolling with that block.
-+    pub fn with_top_padding(mut self, padding: Pixels) -> Self {
-+        self.top_padding = padding.max(px(0.));
-+        self
-+    }
-+
-+    pub fn top_padding(&self) -> Pixels {
-+        self.top_padding
-+    }
-+
-     /// Sets scrollable space after the final document block.
-     pub fn with_bottom_padding(mut self, padding: Pixels) -> Self {
-         self.bottom_padding = padding.max(px(0.));
-diff --git a/crates/component/src/text/style.rs b/crates/component/src/text/style.rs
---- a/crates/component/src/text/style.rs
-+++ b/crates/component/src/text/style.rs
-@@ -13,6 +13,8 @@
- pub struct TextViewStyle {
-     /// Gap of each paragraphs, default is 1 rem.
-     pub paragraph_gap: Rems,
-+    /// Space before the first block, included in its scrollable height.
-+    pub top_padding: Pixels,
-     /// Scrollable space after the final document block.
-     pub bottom_padding: Pixels,
-     /// Base font size for headings, default is 14px.
-@@ -62,6 +64,7 @@
-     fn default() -> Self {
-         Self {
-             paragraph_gap: rems(1.),
-+            top_padding: px(0.),
-             bottom_padding: px(0.),
-             heading_base_font_size: px(14.),
-             heading_font_size: None,
-@@ -80,6 +83,7 @@
- impl PartialEq for TextViewStyle {
-     fn eq(&self, other: &Self) -> bool {
-         self.paragraph_gap == other.paragraph_gap
-+            && self.top_padding == other.top_padding
-             && self.bottom_padding == other.bottom_padding
-             && self.heading_base_font_size == other.heading_base_font_size
-             && match (&self.heading_font_size, &other.heading_font_size) {
-diff --git a/crates/component/src/text/compat.rs b/crates/component/src/text/compat.rs
---- a/crates/component/src/text/compat.rs
-+++ b/crates/component/src/text/compat.rs
-@@ -312,6 +312,7 @@
- 
-     let mut style = themed
-         .with_paragraph_gap(legacy.paragraph_gap)
-+        .with_top_padding(legacy.top_padding)
-         .with_bottom_padding(legacy.bottom_padding)
-         .with_heading_base_font_size(legacy.heading_base_font_size)
-         .with_code_block(code_block)
 diff --git a/crates/base/src/text/document.rs b/crates/base/src/text/document.rs
+index 498ca509..35a2df91 100644
 --- a/crates/base/src/text/document.rs
 +++ b/crates/base/src/text/document.rs
-@@ -196,6 +196,7 @@
+@@ -275,7 +275,9 @@ impl ParsedDocument {
+     ) -> impl IntoElement {
+         let Some(list_state) = list_state else {
              let blocks_len = self.blocks.len();
-             return div()
-                 .id("document")
+-            return div().children(self.blocks.iter().enumerate().map(move |(ix, node)| {
++            return div()
 +                .pt(node_cx.style.top_padding())
-                 .children(self.blocks.iter().enumerate().map(move |(ix, node)| {
-                     let is_last = ix + 1 == blocks_len;
-                     node.render_block(
-@@ -226,7 +227,7 @@
-             let blocks = blocks.clone();
++                .children(self.blocks.iter().enumerate().map(move |(ix, node)| {
+                 let is_last = ix + 1 == blocks_len;
+                 let (is_first, prev) = flow_position(&self.blocks, ix);
+                 node.render_block(
+@@ -309,7 +311,7 @@ impl ParsedDocument {
              move |ix, window, cx| {
                  let is_last = ix + 1 == blocks.len();
+                 let (is_first, prev) = flow_position(&blocks, ix);
 -                blocks[ix]
 +                let block = blocks[ix]
                      .render_block(
                          NodeRenderOptions {
                              ix,
-@@ -237,7 +238,18 @@
+@@ -322,7 +324,18 @@ impl ParsedDocument {
                          window,
                          cx,
                      )
@@ -122,3 +42,158 @@ diff --git a/crates/base/src/text/document.rs b/crates/base/src/text/document.rs
              }
          });
  
+diff --git a/crates/base/src/text/style.rs b/crates/base/src/text/style.rs
+index 48ddd81e..c8a2d881 100644
+--- a/crates/base/src/text/style.rs
++++ b/crates/base/src/text/style.rs
+@@ -21,6 +21,8 @@ pub struct TextViewStyle {
+     code_background: Hsla,
+     border: Hsla,
+     paragraph_gap: Rems,
++    /// Space before the first block, included in its scrollable height.
++    top_padding: Pixels,
+     /// Scrollable space after the final document block.
+     bottom_padding: Pixels,
+     heading: Arc<dyn Fn(u8) -> StyleRefinement + Send + Sync + 'static>,
+@@ -48,6 +50,7 @@ pub struct TextViewStyle {
+ impl PartialEq for TextViewStyle {
+     fn eq(&self, other: &Self) -> bool {
+         self.paragraph_gap == other.paragraph_gap
++            && self.top_padding == other.top_padding
+             && self.bottom_padding == other.bottom_padding
+             && self.foreground == other.foreground
+             && self.muted_foreground == other.muted_foreground
+@@ -102,6 +105,7 @@ impl TextViewStyle {
+             code_background: colors.accent,
+             border: colors.border,
+             paragraph_gap: rems(0.75),
++            top_padding: px(0.),
+             bottom_padding: px(0.),
+             heading: Arc::new(|_| StyleRefinement::default()),
+             code_block: StyleRefinement::default(),
+@@ -121,6 +125,17 @@ impl TextViewStyle {
+         }
+     }
+ 
++    /// Sets space before the first block, scrolling with that block.
++    pub fn with_top_padding(mut self, padding: Pixels) -> Self {
++        self.top_padding = padding.max(px(0.));
++        self
++    }
++
++    /// Returns space before the first block.
++    pub fn top_padding(&self) -> Pixels {
++        self.top_padding
++    }
++
+     /// Sets scrollable space after the final document block.
+     pub fn with_bottom_padding(mut self, padding: Pixels) -> Self {
+         self.bottom_padding = padding.max(px(0.));
+diff --git a/crates/base/src/text/text_view.rs b/crates/base/src/text/text_view.rs
+index d8f6b0b9..149841b5 100644
+--- a/crates/base/src/text/text_view.rs
++++ b/crates/base/src/text/text_view.rs
+@@ -2386,6 +2386,50 @@ mod tests {
+         );
+     }
+ 
++    #[gpui::test]
++    fn top_padding_offsets_first_block_and_scrolls_with_it(cx: &mut TestAppContext) {
++        struct TopPadRoot {
++            tv: Entity<TextViewState>,
++            top_padding: Pixels,
++        }
++        impl Render for TopPadRoot {
++            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++                div().w(px(320.)).h(px(200.)).overflow_hidden().child(
++                    TextView::new(&self.tv)
++                        .scrollable(true)
++                        .style(TextViewStyle::default().with_top_padding(self.top_padding)),
++                )
++            }
++        }
++        cx.update(crate::init);
++        let (root, cx) = cx.add_window_view(|_, cx| TopPadRoot {
++            tv: cx.new(|cx| TextViewState::markdown(&document_of(20, 2), cx)),
++            top_padding: px(0.),
++        });
++        let settle = |cx: &mut VisualTestContext| {
++            for _ in 0..3 {
++                cx.run_until_parked();
++                cx.update(|w, cx| w.draw(cx).clear(cx));
++            }
++        };
++        settle(cx);
++        let before = root.read_with(cx, |r, cx| {
++            r.tv.read(cx).rendered_source_at(None).expect("first block").2.y
++        });
++        root.update(cx, |r, cx| {
++            r.top_padding = px(44.);
++            cx.notify();
++        });
++        settle(cx);
++        let after = root.read_with(cx, |r, cx| {
++            r.tv.read(cx).rendered_source_at(None).expect("first block").2.y
++        });
++        assert!(
++            after >= before + px(43.),
++            "top_padding must shift first block down: before={before:?}, after={after:?}"
++        );
++    }
++
+     fn document_of(count: usize, words: usize) -> String {
+         (1..=count)
+             .map(|i| format!("Block {i}: {}", "lorem ipsum dolor ".repeat(words)))
+diff --git a/crates/component/src/text/compat.rs b/crates/component/src/text/compat.rs
+index 06053cc7..db9be0d0 100644
+--- a/crates/component/src/text/compat.rs
++++ b/crates/component/src/text/compat.rs
+@@ -423,6 +423,7 @@ pub(super) fn resolve_component_style(
+         || heading_base_font_size != TextViewStyle::default().heading_base_font_size;
+     let style = themed
+         .with_paragraph_gap(legacy.paragraph_gap)
++        .with_top_padding(legacy.top_padding)
+         .with_bottom_padding(legacy.bottom_padding)
+         .with_heading(move |level| {
+             if !pins_heading_size {
+diff --git a/crates/component/src/text/style.rs b/crates/component/src/text/style.rs
+index b95b875b..cdc9dae7 100644
+--- a/crates/component/src/text/style.rs
++++ b/crates/component/src/text/style.rs
+@@ -13,6 +13,8 @@ use crate::highlighter::HighlightTheme;
+ pub struct TextViewStyle {
+     /// Gap of each paragraphs, default is 0.75 rem.
+     pub paragraph_gap: Rems,
++    /// Space before the first block, included in its scrollable height.
++    pub top_padding: Pixels,
+     /// Scrollable space after the final document block.
+     pub bottom_padding: Pixels,
+     /// Base font size for headings, default is 14px.
+@@ -64,6 +66,7 @@ impl Default for TextViewStyle {
+     fn default() -> Self {
+         Self {
+             paragraph_gap: rems(0.75),
++            top_padding: px(0.),
+             bottom_padding: px(0.),
+             heading_base_font_size: px(14.),
+             heading_font_size: None,
+@@ -81,6 +84,7 @@ impl Default for TextViewStyle {
+ impl PartialEq for TextViewStyle {
+     fn eq(&self, other: &Self) -> bool {
+         self.paragraph_gap == other.paragraph_gap
++            && self.top_padding == other.top_padding
+             && self.bottom_padding == other.bottom_padding
+             && self.heading_base_font_size == other.heading_base_font_size
+             && match (&self.heading_font_size, &other.heading_font_size) {
+diff --git a/crates/component/tests/integration/theme_compat.rs b/crates/component/tests/integration/theme_compat.rs
+index 1f6c7556..7d7e3d86 100644
+--- a/crates/component/tests/integration/theme_compat.rs
++++ b/crates/component/tests/integration/theme_compat.rs
+@@ -7,6 +7,7 @@ fn legacy_text_view_style_struct_literal_shape_is_unchanged() {
+     let defaults = TextViewStyle::default();
+     let _ = TextViewStyle {
+         paragraph_gap: defaults.paragraph_gap,
++        top_padding: defaults.top_padding,
+         bottom_padding: defaults.bottom_padding,
+         heading_base_font_size: defaults.heading_base_font_size,
+         heading_font_size: defaults.heading_font_size,

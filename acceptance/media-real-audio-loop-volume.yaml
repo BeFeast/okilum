@@ -1,0 +1,101 @@
+# The reporter's stereo WAV from #3613 (44.1 kHz, 16-bit, 49.1 s, not in git:
+# `kind: local` reads it from OKILUM_VERIFY_MEDIA by SHA-256).
+# Loop on restarts at 0:00 with sound; loop off stops at the end showing Play;
+# Play then replays from the start. The volume slider at 0 is silent on the
+# recorded sink, and dragging it back gives output again.
+#
+# The waveform spans x 341..1049 (708 px for 49.1 s, about 14.4 px/s). Played
+# samples are blue, so the blue pixel count in the waveform is the playhead:
+# under 0:03 it covers at most ~43 columns, at 0:46 about 663.
+generate:
+  - path: Stereo.wav
+    kind: local
+    sha256: 7d07e6fca29e679bc6e4c0c557ff20cb7bd9164e5199ece1fda89ef8ad6e868f
+    bytes: 8667296
+open: Stereo.wav
+appearance: light
+rig:
+  persistent_pointer: true
+  audio_sink: true
+region: [260, 45, 1106, 690]
+ready_text: Stereo
+wait_for_vault: 20
+steps:
+  - id: wav-metadata
+    wait: 1
+    text: ["44.1 kHz", "16-bit", "0:49"]
+  - id: seek-near-end
+    click: [1004, 240]
+    region: [370, 334, 120, 40]
+    text: "0:46"
+  - id: turn-loop-on
+    click: [1036, 354]
+    wait: 0.3
+  - id: loop-restarts-at-start-with-sound
+    click: [339, 354]
+    wait: 4.6
+    pixels: &played
+      region: [341, 131, 708, 161]
+      expression: 'b>0.8 && r<0.35 && g<0.6 ? 1 : 0'
+      min: 50
+      max: 5000
+    audio:
+      duration: 0.4
+      min_rms: 0.02
+  - id: pause-after-loop
+    click: [339, 354]
+    wait: 0.4
+    audio:
+      max_rms: 0.002
+  - id: turn-loop-off
+    click: [1036, 354]
+    wait: 0.3
+  - id: seek-near-end-loop-off
+    click: [1004, 240]
+    hover_direct: [700, 520]
+    wait: 0.6
+    region: [370, 334, 120, 40]
+    text: "0:46"
+  - id: stops-at-end-showing-play
+    click: [339, 354]
+    wait: 4.6
+    region: [370, 334, 120, 40]
+    text: "0:49 / 0:49"
+    audio:
+      duration: 0.4
+      max_rms: 0.002
+  # Same Play icon as before Play was pressed (paused at 0:46). Pause bars
+  # would differ; the pointer moves off the button first.
+  - id: play-icon-shown
+    hover_direct: [700, 520]
+    wait: 0.4
+    changed_from: seek-near-end-loop-off
+    diff_regions: [[318, 333, 42, 42]]
+    min_changed_pixels: 0
+    max_changed_pixels: 0
+  - id: play-after-end-replays-from-start
+    click: [339, 354]
+    wait: 0.8
+    pixels:
+      <<: *played
+      min: 1
+    audio:
+      duration: 0.4
+      min_rms: 0.02
+  - id: volume-zero-is-silent
+    drag: [992, 354, 900, 354]
+    wait: 0.4
+    audio:
+      duration: 0.4
+      max_rms: 0.002
+  - id: volume-back-gives-output
+    drag: [918, 354, 1014, 354]
+    wait: 0.4
+    audio:
+      duration: 0.4
+      min_rms: 0.02
+  - id: pause-at-end
+    click: [339, 354]
+    wait: 0.4
+    audio:
+      max_rms: 0.002

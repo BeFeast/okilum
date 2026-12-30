@@ -37,6 +37,15 @@ these warm measurements exclude that automatic pool cleanup.
 After restoring the changed line, the ordinary verify command took 70.853 s
 end to end (60.286 s vendor + rebuild, 65.756 s total in the slot).
 
+PDF tests load PDFium from `OKILUM_PDFIUM_TEST_LIBRARY` (the `okilum-shell`
+test binary runs from `<target>/debug/build/okilum-shell-*/out`, so a library
+beside the profile is not found); a plain test run in a build slot has neither.
+Stage it first, as `scripts/ci/shell-full.sh` does:
+`python3 scripts/pdfium-setup.py linux-x64 <target>/debug <target>/debug/pdfium-licenses`
+and `export OKILUM_PDFIUM_TEST_LIBRARY=<target>/debug/libpdfium.so` (absolute;
+`<target>` from `cargo metadata`). Without it the `okilum-shell --lib` PDF test
+stops with "PDFium is not available" (#4058).
+
 ### Native acceptance
 
 ```bash
@@ -58,16 +67,27 @@ runs are affected: CI, full checks and release/beta builds stay
 non-incremental, and pool config/`BASE_ENV` are untouched. Opt out with
 `OKILUM_VERIFY_INCREMENTAL=0`.
 
-`scripts/verify` reserves 6 GiB per run (`okilum-slot run --mem 6`) instead of
-the project default 9 GiB, so two verifies fit okilum-dev's 12 GiB budget and
-run concurrently. Measured: 44 verify runs over 3 days peaked at 5.2 GiB anon.
-Override with `OKILUM_VERIFY_MEM_GB=<GiB>`.
+`scripts/verify` reserves 4 GiB per run (`okilum-slot run --mem 4`).
+The December 23 three-day sample put `verify-*` at about 3.3 GiB peak anonymous
+memory. Override with `OKILUM_VERIFY_MEM_GB=<GiB>` for a larger workload.
+A run may take 75 minutes including its build (the pool's default of 40 cut off
+runs after a cold build); `OKILUM_VERIFY_TIMEOUT_MINUTES` changes it, at most 90.
+
+For a standalone development build or ordinary check, pass `okilum-slot run
+--mem 5 …` explicitly. Use `--mem 9` for measured high-memory runs, including
+the card 32 Reader/unit recipes and builds that link the full
+`okilum-shell` test binary. Python-only checks can request `--mem 2`.
 
 Each command streams the working tree (including an uncommitted acceptance
 file) into `okilum-slot`, builds the app alone in its shared target, starts an
 isolated 1366×768 Wayland rig, and returns 0/1 with PNGs, `result.json`, source
 identity and the slot receipt under a unique `~/work/qa-evidence/verify-*`.
 That directory is scratch: preserve wanted evidence before its daily cleanup.
+In a build slot, the vault, rig runtime and AppImage extraction (including
+`--build-info`) use `$BUILD_SLOT_DIR/tmp`. After a hard kill the pool clears
+that directory on the next use of the same slot. Standalone `--binary` runs
+outside a slot have no pool cleanup. Never sweep shared temporary directories
+by name or remove evidence to recover space.
 The default is the existing `okilum-dev` rig host; `OKILUM_VERIFY_HOST` selects
 another pool host with sway, wtype, wlrctl, grim, dbus-launch, ImageMagick,
 Tesseract English and Python PyYAML. `--binary` skips building for bisect on a
@@ -136,9 +156,35 @@ Fixture vaults and file ages:
 - `mtime: {<vault-relative path>: <days_ago>}` sets file mtimes after the copy and
   generation. The runner stats each file, fails on a mismatch, prints a `verify: mtime` line
   and records `vault_mtimes` in `result.json`.
+- `generate:` entry `{path, kind: local, sha256, bytes}` uses a real file that must not be
+  committed (a reporter's clip). The runner finds it by SHA-256 in the colon-separated
+  directories of `OKILUM_VERIFY_MEDIA` on the starting host, carries it in the evidence
+  directory, re-checks the hash in the vault and deletes the copy after the run
+  (`acceptance/media-real-video.yaml`, `acceptance/media-real-audio.yaml`).
 - `vault_read_only: true` makes the finished vault read-only like an archive
   (`chmod a-w`: files 0444, folders 0555) and records `vault_read_only` in `result.json`
   (`acceptance/vault-rename-read-only.yaml`).
+
+Full disk and refused folders (#4347, #4348):
+
+- `state_disk_mib: N` (4 to 64) puts the app's state folder on its own small tmpfs, mounted with
+  passwordless sudo and unmounted after the run. A step's `state_disk_full: true` fills it to the
+  last byte before the step's input, `false` frees it (`acceptance/disk-full-notice-recovers.yaml`).
+  Nothing else on the host is filled. A plain `restart` works
+  while the disk is full (`acceptance/start-full-disk.yaml`); one with `max_ms` does not, because
+  it reads the first frame from the diagnostic log there.
+- `state_chmod: {<state path>: '300'}` and `state_create: {path, source}` change the state folder
+  while the app runs, for example a folder opened with `open_state`.
+- `hold_panel_widths: true` keeps the app between showing a folder and listing it again, until a
+  step has `release_panel_widths: true` (`acceptance/quick-folder-retry.yaml`).
+
+Slow disk (#4430):
+
+- `slow_fsync_ms: N` (1 to 2000) delays every `fsync` of the app by that time
+  (`acceptance/save-slow-disk.yaml`). Such a scenario first waits up to 5 minutes for a quiet rig
+  disk; `result.json` has `disk_pressure` before the start and for each timed step.
+- `vault_text_within: seconds` repeats a step's `vault_text` check for that long; the time it took
+  is `vault_text_ms`. Use it after a save: a loaded rig disk can hold one `fsync` for seconds.
 
 Kibana sources (#3538):
 
@@ -164,6 +210,20 @@ Kibana sources (#3538):
   source_below, sorted: {field, order}}` waits for that file and checks one line per loaded row,
   each with `_index`, `_id` and `_source`, no duplicates (`acceptance/kibana-discover-import.yaml`).
 
+LanguageTool and OCR clicks (#3927):
+
+- `languagetool_mock: {username, api_key}` starts a loopback `/v2/check` that flags a few
+  fixed misspellings in checked text only (UTF-16 offsets over text plus markup) and answers
+  other credentials with 403; `type: '{languagetool_endpoint}'` enters its URL. A step's
+  `languagetool_requests: {count, last: {field: value}, markup_contains, checked_absent}`
+  checks the recorded forms (`acceptance/spelling-languagetool-client.yaml`).
+- `state_text_absent: {<state file>: [strings]}` fails if a state file contains a string
+  (a secret that must stay in the credential store or memory).
+- `click_word` also takes a mapping `{word, below, region, offset, count}`: the first OCR match
+  after trimming border noise (`\_Check`), under the word `below` when given, for
+  repeated labels. The string form keeps needing one exact, unique match.
+  `count: 2|3` sends a double/triple click on that pixel (`acceptance/edit-double-click-word.yaml`).
+
 Word geometry:
 
 - `layout:` on a step is a list of `{a, b, axis, min, max, more_than, less_than}` rules
@@ -171,17 +231,24 @@ Word geometry:
   `top(b) - top(a)` on `axis: y` (default) or `left(b) - right(a)` on `axis: x`, in
   screenshot pixels. `more_than`/`less_than: {a, b, axis, by}` compare it with another
   pair's gap, so a rule like "one empty line more than a paragraph break" does not hard-code
-  font metrics. `result.json` records every gap (`acceptance/markdown-breaks.yaml`).
+  font metrics. Add `ratio` to multiply the control gap before adding `by`, and `step` to use
+  the control from an earlier layout frame. `result.json` records every gap
+  (`acceptance/markdown-breaks.yaml`, `acceptance/reading-density.yaml`).
+- `word_pixels:` on a step is a list of `{word, expression, min, max, below}`: the
+  ImageMagick `-fx` count over a word's OCR box extended `below` pixels (default 8), so
+  an underline is checked under the right word, with neighbouring words as controls
+  (`acceptance/spelling-read-highlight.yaml`). `result.json` records each region and count.
+
+`text_absent` proves nothing until OCR has read that text on screen: show it in an earlier
+step first (the OCR is English-only and case-sensitive). Find rows with `click_word`, not
+fixed pixels, and look at a passing run's screenshots too.
 
 10. Run affected scenarios before pushing; during the direct-session experiment this own smoke replaces the daytime PR/CI gate.
 
 ## Merge gate
 
-Rule as of 23.11 (pilot to 28.11 15:00; project area `AGENTS.md`, Oleg 21.11 and 23.11):
-
-- By day there is no CI wait. A PR merges as soon as
-  `cd ~/src/dev-pulse && python3 -m devctl gate okilum <pr>` says READY. The
-  gate owns the logic (mergeable head, risk classes, OLEG-OK, night-red hold);
+- A PR merges as soon as `devctl gate okilum <pr>` says READY. The gate owns
+  the logic (mergeable head, risk classes, OLEG-OK, night-red hold);
   do not restate or second-guess it here.
 - The session that wrote the PR merges it itself, at the exact head
   (`head_commit_id`), then confirms the install: M4 Sprint on the Mac via
@@ -226,6 +293,9 @@ Rule as of 23.11 (pilot to 28.11 15:00; project area `AGENTS.md`, Oleg 21.11 and
 - Approved (Oleg, 2026-11-12 approach, implementation started 2026-11-22, #2848): application UI scale on `gpui-pre` (`Window::set_ui_scale`, logical viewport and pointer coordinates divided by the zoom, outgoing native rectangles multiplied back); see `docs/upstream/gpui-pre-ui-scale.md`.
 - Approved (Oleg, 2026-11-24, #3261): `gpui-pre-linux` Wayland `set_client_inset` also sends the new xdg window geometry, so a floating client-decorated window does not keep the old inset's outline after a UI zoom change; see `docs/upstream/gpui-pre-linux-client-inset-geometry.md`.
 - Approved (Oleg, 2026-11-28): defer macOS launch work in `gpui-pre-macos` (keyboard layout, wake observer and pasteboards, plus cached OS version) and move Metal device selection to the existing pipeline thread in `gpui-pre-apple`; see `docs/upstream/gpui-pre-macos-launch-preinit.md`.
+- Approved (Oleg, 2026-12-15, #3904): `gpui-pre-linux` Wayland `wl_keyboard` `Modifiers` and `Key` handlers return early when `keymap_state` is `None` instead of panicking on unwrap; see `docs/upstream/gpui-pre-linux-wayland-keyboard-before-keymap.md`.
+- Approved (owner, 2026-12-26, #4407): `gpui` `paint_line` takes the ends of underlines and strikethroughs from the glyphs they cover in lines with right-to-left letters; other lines are painted as before; see `docs/upstream/gpui-right-to-left-decorations.md`.
+- Approved (owner, 2026-12-27, #4442): `gpui` `paint_line` gives each glyph the color of its own style run also when the glyphs do not follow the text, and `paint_line_background` places backgrounds over the glyphs they cover in lines with right-to-left letters; other lines are painted as before; see `docs/upstream/gpui-right-to-left-colors.md`.
 - Keep the patch set small and upstream it to `longbridge/gpui-kit`.
 
 ### Tests and measurements

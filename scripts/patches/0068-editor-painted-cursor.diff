@@ -1,34 +1,42 @@
 diff --git a/crates/base/src/input/base/element.rs b/crates/base/src/input/base/element.rs
-index c4bf0e44..e929103b 100644
+index 05715fc4..78537b40 100644
 --- a/crates/base/src/input/base/element.rs
 +++ b/crates/base/src/input/base/element.rs
-@@ -2223,6 +2223,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
-             line_number_width,
+@@ -4401,6 +4401,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
+             space_width,
              lines: Rc::new(vec![]),
              cursor_bounds: None,
 +            painted_cursor: state.cursor(),
              text_align: state.text_align,
              content_width: bounds.size.width,
-         };
+             document_revision: state.document_revision,
+@@ -10941,6 +10942,7 @@ mod tests {
+                     text_width: px(800.),
+                     space_width: px(8.),
+                     cursor_bounds: None,
++                    painted_cursor: 0,
+                     text_align: gpui::TextAlign::Left,
+                     content_width: px(800.),
+                     document_revision: 0,
 diff --git a/crates/base/src/input/base/layout.rs b/crates/base/src/input/base/layout.rs
-index 5636a622..9abbca2d 100644
+index d4e387eb..516e6664 100644
 --- a/crates/base/src/input/base/layout.rs
 +++ b/crates/base/src/input/base/layout.rs
-@@ -419,6 +419,8 @@ pub(super) struct LastLayout {
-     pub(super) wrapping_indent: WrappingIndent,
-     pub(super) line_number_width: Pixels,
+@@ -131,6 +131,8 @@ pub(super) struct LastLayout {
+     /// step used to measure how far past the end a pointer sits.
+     pub(super) space_width: Pixels,
      pub(super) cursor_bounds: Option<Bounds<Pixels>>,
 +    /// The cursor offset this layout placed `cursor_bounds` for (#859).
 +    pub(super) painted_cursor: usize,
      pub(super) text_align: TextAlign,
      pub(super) content_width: Pixels,
- }
+     pub(super) document_revision: u64,
 diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
-index 0c199629..ebdee482 100644
+index b7147df9..cbada01c 100644
 --- a/crates/base/src/input/base/state.rs
 +++ b/crates/base/src/input/base/state.rs
-@@ -580,6 +580,12 @@ impl<M: InputModeKind> InputBaseState<M> {
-         Some((layout.cursor_bounds?, layout.line_height))
+@@ -873,6 +873,12 @@ impl<M: InputModeKind> InputBaseState<M> {
+         self.prepaint_caret_geometry
      }
  
 +    /// The cursor offset the last layout drew its caret for. It differs from
@@ -40,31 +48,55 @@ index 0c199629..ebdee482 100644
      pub fn input_bounds(&self) -> Bounds<Pixels> {
          self.input_bounds
      }
-@@ -5430,6 +5436,7 @@ mod tests {
-                     wrapping_indent: super::super::WrappingIndent::None,
-                     line_number_width: px(0.),
-                     cursor_bounds: None,
-+                    painted_cursor: 0,
-                     text_align: TextAlign::Left,
-                     content_width: px(100.),
-                 });
+@@ -6867,6 +6873,31 @@ mod tests {
+         });
+     }
+ 
++    #[gpui::test]
++    fn painted_cursor_tracks_last_painted_offset_until_next_paint(cx: &mut TestAppContext) {
++        cx.update(crate::init);
++        let view = multi_line(cx);
++        let mut v = VisualTestContext::from_window(view.window_handle.into(), cx);
++        let input = view.input;
++        v.update(|window, cx| {
++            input.update(cx, |s, cx| {
++                s.set_value("abcdef", window, cx);
++                s.set_selected_range(2..2, cx);
++            });
++        });
++        v.run_until_parked();
++        assert_eq!(input.read_with(&v, |s, _| s.painted_cursor()), Some(2));
++        v.update(|_, cx| {
++            input.update(cx, |s, cx| {
++                s.set_selected_range(5..5, cx);
++                assert_eq!(s.cursor(), 5);
++                assert_eq!(s.painted_cursor(), Some(2));
++            });
++        });
++        v.run_until_parked();
++        assert_eq!(input.read_with(&v, |s, _| s.painted_cursor()), Some(5));
++    }
++
+     #[gpui::test]
+     fn layout_diagnostics_counts_are_opt_in_and_track_layout_calls(cx: &mut TestAppContext) {
+         cx.update(crate::init);
 diff --git a/crates/base/src/input/editor/display_map/text_wrapper.rs b/crates/base/src/input/editor/display_map/text_wrapper.rs
-index 876616bb..376a51ba 100644
+index 0d75b969..13ee54d4 100644
 --- a/crates/base/src/input/editor/display_map/text_wrapper.rs
 +++ b/crates/base/src/input/editor/display_map/text_wrapper.rs
-@@ -1577,6 +1577,7 @@ mod tests {
-             wrapping_indent: WrappingIndent::default(),
-             line_number_width: px(0.),
+@@ -2985,6 +2985,7 @@ mod tests {
+             text_width: px(0.),
+             space_width: px(0.),
              cursor_bounds: None,
 +            painted_cursor: 0,
              text_align: TextAlign::Left,
              content_width: px(0.),
-         }
-@@ -1904,6 +1905,7 @@ mod tests {
-             wrapping_indent: WrappingIndent::Same,
-             line_number_width: px(0.),
+             document_revision: 0,
+@@ -3372,6 +3373,7 @@ mod tests {
+             text_width: px(0.),
+             space_width: px(0.),
              cursor_bounds: None,
 +            painted_cursor: 0,
              text_align: TextAlign::Left,
              content_width: px(0.),
-         };
+             document_revision: 0,

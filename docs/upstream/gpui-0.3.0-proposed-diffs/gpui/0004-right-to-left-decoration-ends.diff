@@ -1,0 +1,256 @@
+gpui: draw underlines and strikethroughs under right-to-left glyphs
+
+`paint_line` started a decoration at its first glyph and ended it at the next
+one, or at the end of the line. Glyphs of right-to-left text do not run that
+way, so the line was drawn beside its text or not at all. In a line with
+right-to-left letters the ends now come from the glyphs each decoration run
+covers. Other lines take the same path as before.
+
+--- a/src/text_system/line.rs
++++ b/src/text_system/line.rs
+@@ -143,6 +143,7 @@ impl ShapedLine {
+     ) -> Result<()> {
+         paint_line(
+             origin,
++            &self.text,
+             &self.layout,
+             line_height,
+             align,
+@@ -397,6 +398,7 @@ impl LineLayout {
+     ) -> Result<()> {
+         paint_line(
+             origin,
++            "",
+             self,
+             line_height,
+             align,
+@@ -473,6 +475,7 @@ impl WrappedLine {
+ 
+         paint_line(
+             origin,
++            &self.text,
+             &self.layout.unwrapped_layout,
+             line_height,
+             align,
+@@ -521,6 +524,7 @@ impl WrappedLine {
+ 
+ fn paint_line(
+     origin: Point<Pixels>,
++    text: &str,
+     layout: &LineLayout,
+     line_height: Pixels,
+     align: TextAlign,
+@@ -540,6 +544,14 @@ fn paint_line(
+         let padding_top = (line_height - layout.ascent - layout.descent) / 2.;
+         let baseline_offset = point(px(0.), padding_top + layout.ascent);
+         let underline_y_offset = underline_y_offset(line_height, layout.ascent, layout.descent);
++        // Right-to-left glyphs are not in text order from left to right, so the strokes of
++        // such a line are placed when all its glyphs are.
++        let mut placed_glyphs = (decoration_runs
++            .iter()
++            .any(|run| run.underline.is_some() || run.strikethrough.is_some())
++            && has_right_to_left_letters(text))
++        .then(Vec::new);
++        let all_decoration_runs = decoration_runs;
+         let mut decoration_runs = decoration_runs.iter();
+         let mut wraps = wrap_boundaries.iter().peekable();
+         let mut run_end = 0;
+@@ -652,7 +664,9 @@ fn paint_line(
+                                 underline_range.end = style_run_start + style_run.len as usize;
+                             }
+                         }
+-                        if let Some(run_underline) = style_run.underline.as_ref() {
++                        if let Some(run_underline) = style_run.underline.as_ref()
++                            && placed_glyphs.is_none()
++                        {
+                             current_underline.get_or_insert((
+                                 point(glyph_origin.x, glyph_origin.y + underline_y_offset),
+                                 UnderlineStyle {
+@@ -668,7 +682,9 @@ fn paint_line(
+                         {
+                             finished_strikethrough = current_strikethrough.take();
+                         }
+-                        if let Some(run_strikethrough) = style_run.strikethrough.as_ref() {
++                        if let Some(run_strikethrough) = style_run.strikethrough.as_ref()
++                            && placed_glyphs.is_none()
++                        {
+                             current_strikethrough.get_or_insert((
+                                 point(
+                                     glyph_origin.x,
+@@ -719,6 +735,10 @@ fn paint_line(
+                     );
+                 }
+ 
++                if let Some(placed_glyphs) = &mut placed_glyphs {
++                    placed_glyphs.push((glyph.index, glyph.position.x, glyph_origin));
++                }
++
+                 let max_glyph_bounds = Bounds {
+                     origin: glyph_origin,
+                     size: max_glyph_size,
+@@ -747,6 +767,35 @@ fn paint_line(
+             }
+         }
+ 
++        if let Some(glyphs) = placed_glyphs {
++            let strokes = strokes_over_glyphs(glyphs, layout.width, all_decoration_runs);
++            for (run_range, run, origin, width) in strokes {
++                if let Some(underline) = run.underline {
++                    paint_underline(
++                        run_range,
++                        point(origin.x, origin.y + underline_y_offset),
++                        width,
++                        &UnderlineStyle {
++                            color: Some(underline.color.unwrap_or(run.color)),
++                            ..underline
++                        },
++                        window,
++                    );
++                }
++                if let Some(strikethrough) = run.strikethrough {
++                    let y_offset = ((layout.ascent * 0.5) + baseline_offset.y) * 0.5;
++                    window.paint_strikethrough(
++                        point(origin.x, origin.y + y_offset),
++                        width,
++                        &StrikethroughStyle {
++                            color: Some(strikethrough.color.unwrap_or(run.color)),
++                            ..strikethrough
++                        },
++                    );
++                }
++            }
++        }
++
+         let mut last_line_end_x = first_glyph_x + layout.width;
+         if let Some(boundary) = wrap_boundaries.last() {
+             let run = &layout.runs[boundary.run_ix];
+@@ -784,6 +833,51 @@ fn paint_line(
+     })
+ }
+ 
++fn has_right_to_left_letters(text: &str) -> bool {
++    text.chars().any(|c| {
++        matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{fefc}'
++            | '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1efff}')
++    })
++}
++
++/// The left end and width of each stretch of neighboring glyphs that one decoration run covers.
++/// Glyphs are given as byte index, x in the layout and painted origin, in any order.
++fn strokes_over_glyphs(
++    mut glyphs: Vec<(usize, Pixels, Point<Pixels>)>,
++    layout_width: Pixels,
++    decoration_runs: &[DecorationRun],
++) -> Vec<(Range<usize>, &DecorationRun, Point<Pixels>, Pixels)> {
++    // A mark shares the index of its letter and is no stretch of its own.
++    glyphs.sort_by_key(|glyph| (glyph.0, glyph.1));
++    glyphs.dedup_by_key(|glyph| glyph.0);
++    glyphs.sort_by_key(|glyph| glyph.1);
++
++    let mut strokes: Vec<(Range<usize>, &DecorationRun, Point<Pixels>, Pixels)> = Vec::new();
++    let mut previous_run_start = None;
++    for (ix, (index, x, origin)) in glyphs.iter().enumerate() {
++        let advance = glyphs.get(ix + 1).map_or(layout_width, |next| next.1) - *x;
++        let mut run_end = 0;
++        let run = decoration_runs.iter().find(|run| {
++            run_end += run.len as usize;
++            *index < run_end
++        });
++        let run_start = run.map(|run| run_end - run.len as usize);
++        match (strokes.last_mut(), run) {
++            (Some((_, _, start, width)), Some(_))
++                if run_start == previous_run_start && start.y == origin.y =>
++            {
++                *width = origin.x + advance - start.x;
++            }
++            (_, Some(run)) => {
++                strokes.push((run_end - run.len as usize..run_end, run, *origin, advance));
++            }
++            _ => {}
++        }
++        previous_run_start = run_start;
++    }
++    strokes
++}
++
+ /// Painting backgrounds walks every glyph and opens a layer, so callers skip it when there's
+ /// nothing to paint.
+ fn has_background(decoration_runs: &[DecorationRun]) -> bool {
+@@ -1152,6 +1246,69 @@ mod tests {
+         });
+     }
+ 
++    #[gpui::test]
++    fn test_strokes_cover_right_to_left_glyphs(cx: &mut TestAppContext) {
++        // Two Hebrew words of two letters around a space, each letter 8 px wide: the first word
++        // is drawn at the right. Shapers list the glyphs from the right or from the left.
++        let from_right = [(0, 32.), (2, 24.), (4, 16.), (5, 8.), (7, 0.)];
++        let mut from_left = from_right;
++        from_left.reverse();
++        test_underline_handler_at_scales(cx, move |window, cx| {
++            let plain = DecorationRun {
++                len: 5,
++                color: black(),
++                background_color: None,
++                underline: None,
++                strikethrough: None,
++            };
++            let struck = DecorationRun {
++                len: 4,
++                underline: Some(UnderlineStyle {
++                    thickness: px(1.),
++                    ..Default::default()
++                }),
++                strikethrough: Some(StrikethroughStyle {
++                    thickness: px(1.),
++                    ..Default::default()
++                }),
++                ..plain
++            };
++            for glyphs in [from_right, from_left] {
++                for (decorations, left) in [
++                    ([DecorationRun { len: 4, ..struck }, plain.clone()], 24.),
++                    ([plain.clone(), struck.clone()], 0.),
++                ] {
++                    let line = make_shaped_line(
++                        "\u{5d0}\u{5d1} \u{5d2}\u{5d3}",
++                        &glyphs,
++                        40.,
++                        &decorations,
++                    );
++                    window.next_frame.scene.clear();
++                    line.paint(
++                        point(px(10.), px(10.)),
++                        px(20.),
++                        TextAlign::Left,
++                        None,
++                        window,
++                        cx,
++                    )
++                    .unwrap();
++                    let scale = window.scale_factor();
++                    let strokes = &window.next_frame.scene.underlines;
++                    assert_eq!(strokes.len(), 2, "an underline and a strikethrough");
++                    for stroke in strokes {
++                        // Both are snapped to whole device pixels.
++                        let start = stroke.bounds.origin.x.0;
++                        assert!((start - (10. + left) * scale).abs() <= 0.5, "{start}");
++                        let width = stroke.bounds.size.width.0;
++                        assert!((width - 16. * scale).abs() <= 0.5, "{width}");
++                    }
++                }
++            }
++        });
++    }
++
+     #[gpui::test]
+     fn test_underline_handler_reports_zero_advance_geometry(cx: &mut TestAppContext) {
+         test_underline_handler_at_scales(cx, |window, cx| {
+@@ -1282,6 +1439,7 @@ mod tests {
+                 let mut strokes = Vec::new();
+                 paint_line(
+                     origin,
++                    &wrapped.text,
+                     &wrapped.unwrapped_layout,
+                     line_height,
+                     TextAlign::Left,

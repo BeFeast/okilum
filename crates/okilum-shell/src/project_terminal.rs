@@ -3,8 +3,8 @@ use crate::{Context, Reader, Window};
 use gpui_component::WindowExt as _;
 pub(crate) use okilum_shell_project::project_terminal::*;
 
-#[cfg(test)]
-mod tests;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;
 
 impl Reader {
     pub(super) fn open_project_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {

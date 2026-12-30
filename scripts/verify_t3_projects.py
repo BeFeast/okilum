@@ -1,5 +1,5 @@
 """Loopback T3 directory for Projects picker acceptance scenarios."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import base64
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -9,7 +9,18 @@ import socket
 import struct
 import threading
 import time
+import re
 import uuid
+
+NOW_OFFSET = re.compile(r"\{now(?:-(\d+)([dhm]))?\}")
+
+
+def stamp(now, match):
+    """`{now}` as before; `{now-5d}` / `{now-3h}` / `{now-20m}` that long ago."""
+    if not match.group(1):
+        return now.isoformat()
+    unit = {"d": "days", "h": "hours", "m": "minutes"}[match.group(2)]
+    return (now - timedelta(**{unit: int(match.group(1))})).isoformat()
 
 
 def capture_open_url(rig, root):
@@ -32,11 +43,12 @@ def capture_open_url(rig, root):
 
 class Fixture:
     def __init__(self, spec, vault, state, outside=None):
-        now = datetime.now(timezone.utc).isoformat()
+        now = datetime.now(timezone.utc)
 
         def expand(value):
             if isinstance(value, str):
-                text = value.replace("{vault}", str(vault)).replace("{now}", now)
+                text = value.replace("{vault}", str(vault))
+                text = NOW_OFFSET.sub(lambda m: stamp(now, m), text)
                 if outside is not None:
                     text = text.replace("{outside}", str(outside))
                 return text

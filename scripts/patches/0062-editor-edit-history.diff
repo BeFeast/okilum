@@ -1,9 +1,9 @@
 diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
-index efdf8446..fc4cc255 100644
+index c0cb5b3f..b0936ecb 100644
 --- a/crates/base/src/input/base/state.rs
 +++ b/crates/base/src/input/base/state.rs
-@@ -552,6 +552,15 @@ impl<M: InputModeKind> EventEmitter<crate::input::projection::SourceClick> for I
- impl<M: InputModeKind> EventEmitter<crate::input::projection::MarkerClick> for InputBaseState<M> {}
+@@ -829,6 +829,15 @@ impl<M: InputModeKind> EventEmitter<InputEvent> for InputBaseState<M> {}
+ impl<M: InputModeKind> EventEmitter<InputEditsEvent> for InputBaseState<M> {}
  impl<M: InputModeKind> EventEmitter<ClipboardPasteEvent> for InputBaseState<M> {}
  
 +/// An editor's edit history, tied to the exact text it was recorded on:
@@ -18,7 +18,7 @@ index efdf8446..fc4cc255 100644
  impl<M: InputModeKind> InputBaseState<M> {
      #[doc(hidden)]
      pub fn cursor_layout(&self) -> Option<(Bounds<Pixels>, Pixels)> {
-@@ -1188,6 +1197,34 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -1451,6 +1460,33 @@ impl<M: InputModeKind> InputBaseState<M> {
          cx.notify();
      }
  
@@ -31,8 +31,8 @@ index efdf8446..fc4cc255 100644
 +        EditHistory {
 +            text: self.value(),
 +            undo: std::mem::replace(&mut self.undo_manager, UndoManager::new()),
-+            selected: self.selected_range.into(),
-+            reversed: self.selection_reversed,
++            selected: self.selected_range(),
++            reversed: self.is_selection_reversed(),
 +        }
 +    }
 +
@@ -44,24 +44,66 @@ index efdf8446..fc4cc255 100644
 +            return false;
 +        }
 +        self.undo_manager = history.undo;
-+        self.set_selected_range(history.selected, cx);
-+        self.selection_reversed = history.reversed;
++        self.set_selected_range_with_direction(history.selected, history.reversed, cx);
 +        cx.notify();
 +        true
 +    }
 +
-     /// Replace the entire text content while preserving undo history.
+     /// Replace the entire text content.
      ///
-     /// Unlike [`set_value`](Self::set_value), this method records the
+     /// For editable inputs, this method records the replacement in the undo
+@@ -16221,6 +16257,41 @@ mod tests {
+             });
+         }
+     }
++
++    #[gpui::test]
++    fn edit_history_round_trips_undo_redo_and_selection_only_for_matching_text(
++        cx: &mut TestAppContext,
++    ) {
++        cx.update(crate::init);
++        let source = InputView::build_editor(cx, |state| state);
++        let mut v = VisualTestContext::from_window(source.window_handle.into(), cx);
++        let history = v.update(|window, cx| {
++            source.input.update(cx, |state, cx| {
++                state.set_value("hello", window, cx);
++                state.set_selected_range(5..5, cx);
++                state.replace_text_in_range(None, " world", window, cx);
++                state.set_selected_range_with_direction(6..11, true, cx);
++                state.take_edit_history()
++            })
++        });
++        let target = InputView::build_editor(cx, |state| state);
++        let mut v2 = VisualTestContext::from_window(target.window_handle.into(), cx);
++        v2.update(|window, cx| {
++            target.input.update(cx, |state, cx| {
++                state.set_value("different", window, cx);
++                let mismatched = state.take_edit_history();
++                state.set_value("hello world", window, cx);
++                assert!(!state.restore_edit_history(mismatched, cx));
++                assert!(state.restore_edit_history(history, cx));
++                assert_eq!(state.selected_range(), 6..11);
++                assert!(state.is_selection_reversed());
++                state.undo(&super::Undo, window, cx);
++                assert_eq!(state.value().as_ref(), "hello");
++                state.redo(&super::Redo, window, cx);
++                assert_eq!(state.value().as_ref(), "hello world");
++            })
++        });
++    }
+ }
+ 
+ /// Methods that only a single-line input offers.
 diff --git a/crates/component/src/input/mod.rs b/crates/component/src/input/mod.rs
-index 6d52b185..bc907306 100644
+index 8ebe12d6..dcc2af94 100644
 --- a/crates/component/src/input/mod.rs
 +++ b/crates/component/src/input/mod.rs
-@@ -19,6 +19,7 @@ pub use gpui_base::input::{
-     Backspace, BufferPoint, CodeActionItem, CodeActionProvider, CompletionMenuOptions,
-     CompletionProvider, Copy, Cut, DefinitionProvider, Delete, DeleteToBeginningOfLine,
-     DeleteToEndOfLine, DeleteToNextWordEnd, DeleteToPreviousWordStart, DisplayMap, DisplayPoint,
-+    EditHistory,
-     DocumentColorProvider, DocumentRangeSemanticTokensProvider, EditorState, Enter, Escape,
-     FoldRange, GoToDefinition, HighlightStyleResolver, HoverPopoverState, HoverProvider, Indent,
-     IndentInline, InputEdit, InputEvent, InputHighlighter, InputHighlighterFactory, InputState,
+@@ -31,7 +31,7 @@ pub use gpui_base::input::{
+     CompletionMenuOptions, CompletionProvider, Copy, Cut, DefinitionProvider, Delete,
+     DeleteToBeginningOfLine, DeleteToEndOfLine, DeleteToNextWordEnd, DeleteToPreviousWordStart,
+     DisplayMap, DisplayPoint, DocumentColorProvider, DocumentRangeSemanticTokensProvider,
+-    EditorState, Enter, Escape, FoldRange, GoToDefinition, GutterColumn, GutterDecoration,
++    EditHistory, EditorState, Enter, Escape, FoldRange, GoToDefinition, GutterColumn, GutterDecoration,
+     GutterDecorationCollection, HighlightStyleResolver, HoverPopoverState, HoverProvider, Indent,
+     IndentInline, InlayHintProvider, InputEdit, InputEditsEvent, InputEvent, InputHighlighter,
+     InputHighlighterFactory, InputHit, InputHitArea, InputState, LineDecoration,

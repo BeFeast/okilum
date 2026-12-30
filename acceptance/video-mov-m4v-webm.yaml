@@ -11,25 +11,30 @@ appearance: light
 rig:
   persistent_pointer: true
   audio_sink: true
-region: [314, 130, 380, 55]
-ready_text: Camera.mov
+region: [387, 52, 280, 36]
+ready_text: "Camera.mov"
 wait_for_vault: 20
 steps:
   - &ready
     id: mov-ready
-    text: Play
-    region: &controls [314, 190, 520, 36]
+    hover: [500, 300]
+    wait: 1
+    # The red first frame is already visible. The white Play glyph disappears on start.
+    pixels:
+      region: [668, 387, 30, 30]
+      expression: 'min(r,min(g,b))>0.85 ? 1 : 0'
+      min: 30
+      max: 500
+  # The viewer defaults to 80%. Use the full signal for the RMS check.
+  - &volume {id: full-volume, click: [906, 657]}
   - &play
     id: mov-play
-    click_word: Play
-    click_region: &play_button [314, 190, 200, 36]
+    click: [683, 402]
     wait: 0.8
-    text: Playing
-    region: *controls
     pixels:
-      region: &center [540, 260, 100, 140]
+      region: &center [633, 332, 100, 140]
       expression: &red 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
-      min: 10000
+      min: 13500
       max: 14000
     audio: {duration: 0.6, min_rms: 0.05, tone_hz: 440, min_tone_ratio: 0.5}
   - &advance
@@ -38,17 +43,20 @@ steps:
     pixels:
       region: *center
       expression: 'g>0.85 && r<0.15 && b<0.15 ? 1 : 0'
-      min: 10000
+      min: 13500
       max: 14000
+  # Pause and seek back in five-second steps until the clock reaches zero.
   - &stop
     id: mov-stop
-    click_word: Stop
-    click_region: [314, 190, 260, 36]
-    wait: 0.4
-    text: Play
-    region: *controls
+    keys: [space, Left, Left, Left]
+    wait: 0.6
+    region: [350, 646, 95, 24]
+    text: "0:00"
     audio: {duration: 0.4, max_rms: 0.01}
-  - {<<: *play, id: mov-replay}
+  - &replay
+    <<: *play
+    id: mov-replay
+    click: [340, 657]
   - {<<: *stop, id: mov-finish}
   - &quick {id: find-portrait, keys: [k], mods: [ctrl]}
   - {id: type-portrait, type: Portrait.MOV}
@@ -57,32 +65,35 @@ steps:
     id: open-portrait
     keys: [Return]
     wait: 0.8
+  - {<<: *volume, id: portrait-volume}
   - <<: *play
     id: portrait-play
-    # A 90° display matrix turns 320×180 into a ~152px-wide portrait
-    # inside the 480px frame. Unrotated video would fill this region.
+    # A 90° display matrix turns 320×180 into a ~331px-wide portrait
+    # inside the 764px stage. Unrotated video would fill this region.
     pixels: &portrait_geometry
-      region: [316, 260, 480, 140]
+      region: [443, 332, 480, 140]
       expression: *red
-      min: 20000
-      max: 22500
+      min: 45000
+      max: 47500
   - {<<: *advance, id: portrait-green, wait: 4.2}
   - {<<: *stop, id: portrait-stop}
-  - {<<: *play, id: portrait-replay, pixels: *portrait_geometry}
+  - {<<: *replay, id: portrait-replay, pixels: *portrait_geometry}
   - {<<: *stop, id: portrait-finish}
   - {<<: *quick, id: find-m4v}
   - {id: type-m4v, type: Export.m4v}
   - {<<: *open, id: open-m4v}
+  - {<<: *volume, id: m4v-volume}
   - {<<: *play, id: m4v-play}
   - {<<: *advance, id: m4v-green}
   - {<<: *stop, id: m4v-stop}
-  - {<<: *play, id: m4v-replay}
+  - {<<: *replay, id: m4v-replay}
   - {<<: *stop, id: m4v-finish}
   - {<<: *quick, id: find-webm}
   - {id: type-webm, type: Browser.webm}
   - {<<: *open, id: open-webm}
+  - {<<: *volume, id: webm-volume}
   - {<<: *play, id: webm-play}
   - {<<: *advance, id: webm-green}
   - {<<: *stop, id: webm-stop}
-  - {<<: *play, id: webm-replay}
+  - {<<: *replay, id: webm-replay}
   - {<<: *stop, id: webm-finish}

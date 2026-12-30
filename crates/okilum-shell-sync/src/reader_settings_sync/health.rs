@@ -125,8 +125,7 @@ impl SyncSettings {
             .into_any_element()
     }
 }
-// Same gate as `check_managed`, its caller: `test-support` builds compile it too.
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
 pub(super) fn managed_enabled() -> bool {
     use okilum_sync_controller::sidecar::{
         macos::account_state_directory, store::UnixStore, Intent,
@@ -168,6 +167,18 @@ impl std::fmt::Display for RestUnavailable {
 #[cfg(any(target_os = "macos", test))]
 impl std::error::Error for RestUnavailable {}
 
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+pub(super) struct PendingStop;
+#[cfg(target_os = "macos")]
+impl std::fmt::Display for PendingStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Sync Stop was interrupted. Press Fix to finish stopping this connection.")
+    }
+}
+#[cfg(target_os = "macos")]
+impl std::error::Error for PendingStop {}
+
 #[cfg(any(target_os = "macos", test))]
 pub(super) fn runtime(result: &anyhow::Result<()>) -> Runtime {
     match result {
@@ -179,6 +190,11 @@ pub(super) fn runtime(result: &anyhow::Result<()>) -> Runtime {
             down: false,
             unreachable: true,
         },
+        #[cfg(target_os = "macos")]
+        Err(error) if error.is::<PendingStop>() => Runtime {
+            down: true,
+            unreachable: false,
+        },
         // Lifecycle/inspection failures remain Settings diagnostics. They do not
         // establish either a stopped helper or an unreachable Sync REST service.
         _ => Runtime::default(),
@@ -187,17 +203,40 @@ pub(super) fn runtime(result: &anyhow::Result<()>) -> Runtime {
 
 #[cfg(all(target_os = "macos", not(test)))]
 pub(super) fn check_managed() -> anyhow::Result<()> {
-    if !managed_enabled() {
-        return Ok(());
-    }
     use okilum_sync_controller::{
         daemon,
         sidecar::{
+            authority::Reason,
             discovery,
             macos::{account_state_directory, health::account_helper_running},
+            store::UnixStore,
+            Intent,
         },
     };
+    if reader_history::isolated_state_directory().is_some() {
+        return Ok(());
+    }
+    #[cfg(not(feature = "test-support"))]
+    settle_helper_notice();
     let state = account_state_directory()?;
+    let Ok(store) = UnixStore::open_existing(&state) else {
+        return Ok(());
+    };
+    {
+        let tx = store.begin(Instant::now() + Duration::from_secs(2))?;
+        let Some(saved) = tx.current()? else {
+            return Ok(());
+        };
+        if saved
+            .stop()
+            .is_some_and(|stop| stop.reason == Reason::Disable)
+        {
+            return Err(PendingStop.into());
+        }
+        if saved.intent() != Intent::Enabled {
+            return Ok(());
+        }
+    }
     // Health observes the launchd job independently of lifecycle authentication.
     // Sparkle may unlink a live old helper image while installing the new bundle;
     // failed code-path/Status inspection does not mean that helper stopped.
@@ -218,7 +257,16 @@ pub(super) fn check_managed() -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn repair_or_restart(controller: &Controller) -> anyhow::Result<()> {
+/// Returns true if Fix finished a Stop and the connection is now offline.
+pub(super) fn repair_or_restart(controller: &Controller) -> anyhow::Result<bool> {
+    #[cfg(not(any(test, feature = "test-support")))]
+    if reader_history::isolated_state_directory().is_none()
+        && okilum_sync_controller::sidecar::macos::bootstrap::resume_current_app_stop(
+            super::native_signing_policy,
+        )?
+    {
+        return Ok(true);
+    }
     // A moved app first takes Sync with it; the repair below needs the
     // binding to name this bundle. Right after the move, restart at once: it
     // first stops a runtime of the previous helper through its authenticated
@@ -229,7 +277,10 @@ pub(super) fn repair_or_restart(controller: &Controller) -> anyhow::Result<()> {
         Some(Relocation::OtherCopy(helper)) => anyhow::bail!(
             "Sync belongs to the Okilum copy whose helper is {helper}; open that copy or remove it"
         ),
-        Some(Relocation::Relocated { .. }) => return restart_managed(),
+        Some(Relocation::Relocated { .. }) => {
+            restart_managed()?;
+            return Ok(false);
+        }
         Some(Relocation::NotNeeded) | None => {}
     }
     // Fix is explicit consent to refresh this computer's existing replica
@@ -249,12 +300,13 @@ pub(super) fn repair_or_restart(controller: &Controller) -> anyhow::Result<()> {
             controller.repair_transfer_identities(true)?;
             #[cfg(not(test))]
             if check_managed().is_err() {
-                return restart_managed();
+                restart_managed()?;
             }
-            return Ok(());
+            return Ok(false);
         }
     }
-    restart_managed()
+    restart_managed()?;
+    Ok(false)
 }
 
 #[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
@@ -376,6 +428,12 @@ pub(super) fn restart_managed() -> anyhow::Result<()> {
         )?;
         anyhow::ensure!(started != Some(false), "Sync helper restart request failed");
     }
+    // An explicit restart replaces what the check at app start reported, except
+    // an unfinished restart: that warning stays until the helper is seen running.
+    let mut notice = lock_helper_notice();
+    if !notice.as_ref().is_some_and(|notice| notice.pending) {
+        *notice = None;
+    }
     Ok(())
 }
 
@@ -435,55 +493,127 @@ pub fn capture_helper_before_update() -> anyhow::Result<bool> {
     Ok(true)
 }
 
-/// #2931, at the next launch: restart only the helper captured before the
-/// update, once it no longer runs the file at its bundle path. Its runtime is
-/// stopped gracefully and its exit confirmed first; then SIGTERM, the restart
-/// path of `restart_managed`, so launchd starts the helper from this bundle.
-/// A settled outcome removes the snapshot; anything else retries next launch.
+/// What the check of the background helper at app start found, for Sync Settings.
+#[cfg(target_os = "macos")]
+static HELPER_NOTICE: std::sync::Mutex<Option<presentation::HelperNotice>> =
+    std::sync::Mutex::new(None);
+
 #[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
-pub fn restart_replaced_helper(
-) -> anyhow::Result<Option<okilum_sync_controller::sidecar::macos::replaced::Outcome>> {
-    use okilum_sync_controller::sidecar::macos::replaced::{
-        restart_captured, Launchd, Outcome, Snapshot, Waits,
+pub(super) fn helper_notice() -> Option<presentation::HelperNotice> {
+    lock_helper_notice().clone()
+}
+
+#[cfg(target_os = "macos")]
+fn lock_helper_notice() -> std::sync::MutexGuard<'static, Option<presentation::HelperNotice>> {
+    HELPER_NOTICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The warning about an unfinished restart goes once the installed helper runs
+/// or Sync was switched off. Without such a warning nothing is read.
+#[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
+fn settle_helper_notice() {
+    use okilum_sync_controller::sidecar::macos::{
+        account_state_directory,
+        replaced::{start, Launchd},
     };
-    if reader_history::isolated_state_directory().is_some() {
-        return Ok(None);
+    if !helper_notice().is_some_and(|notice| notice.pending) {
+        return;
     }
-    // Never restart the helper while an uninstall stops it (#588).
-    let _serial = super::admitted_actions()?;
-    let path = helper_snapshot_path()?;
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+    let (Ok(executable), Ok(state)) = (bundle_helper(), account_state_directory()) else {
+        return;
     };
-    let snapshot: Snapshot = match serde_json::from_slice(&bytes) {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            let _ = std::fs::remove_file(&path);
-            anyhow::bail!("unreadable Sync helper snapshot removed: {error}");
-        }
-    };
-    let executable = bundle_helper()?;
-    if Path::new(&snapshot.executable) != executable {
-        // Recorded by another copy of the app; that copy settles it.
-        return Ok(Some(Outcome::Unknown(
-            "the helper snapshot belongs to another app bundle".into(),
-        )));
-    }
     let uid = rustix::process::geteuid().as_raw();
     let mut launchd = Launchd {
         uid,
         current: executable.clone(),
     };
-    let outcome = restart_captured(
-        &mut launchd,
+    let target = start::Target {
+        state: &state,
+        executable: &executable,
         uid,
-        snapshot.helper,
+    };
+    if !start::settle(&mut launchd, &target) {
+        *lock_helper_notice() = None;
+    }
+}
+
+/// #2931, at every launch: restart the account helper when it provably runs an
+/// earlier build than this bundle's. The helper captured before an update is
+/// taken first; without a usable snapshot (a Finder reinstall, a failed write)
+/// launchd's current helper is compared with the installed one. The runtime is
+/// stopped gracefully and its exit confirmed first; then SIGTERM, the restart
+/// path of `restart_managed`, so launchd starts the helper from this bundle.
+/// At most one attempt per launch; Sync Settings shows the result. A settled
+/// result removes the snapshot, anything else retries next launch. A helper that
+/// an unfinished restart left stopped is started once, while `access` allows Sync.
+#[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
+pub fn restart_replaced_helper(
+    access: &okilum_t3::NetworkAccess,
+) -> anyhow::Result<Option<okilum_sync_controller::sidecar::macos::replaced::Outcome>> {
+    use okilum_sync_controller::sidecar::macos::replaced::start;
+    if reader_history::isolated_state_directory().is_some() {
+        return Ok(None);
+    }
+    // Never restart the helper while an uninstall stops it (#588).
+    let _serial = super::admitted_actions()?;
+    let state = okilum_sync_controller::sidecar::macos::account_state_directory()?;
+    let result = check_helper_at_start(&state, access);
+    let pending = start::pending(&state);
+    *lock_helper_notice() =
+        start::notice(&result, pending).map(|notice| presentation::HelperNotice {
+            text: notice.text,
+            attention: notice.attention,
+            pending: pending && notice.attention,
+        });
+    result.map(start::Start::outcome)
+}
+
+#[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
+fn check_helper_at_start(
+    state: &Path,
+    access: &okilum_t3::NetworkAccess,
+) -> anyhow::Result<okilum_sync_controller::sidecar::macos::replaced::start::Start> {
+    use okilum_sync_controller::sidecar::macos::replaced::{
+        start, Launchd, Outcome, Snapshot, Waits,
+    };
+    let executable = match bundle_helper() {
+        Ok(executable) => executable,
+        // Nothing was established about the helper, so nothing failed to restart.
+        Err(error) => {
+            return Ok(start::Start::Checked(Outcome::Unknown(format!(
+                "{error:#}"
+            ))))
+        }
+    };
+    let snapshot = helper_snapshot_path().ok();
+    // An unreadable snapshot, or one of another copy of the app, names nothing
+    // here: the running helper itself is checked instead.
+    let captured = snapshot
+        .as_ref()
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<Snapshot>(&bytes).ok())
+        .filter(|snapshot| Path::new(&snapshot.executable) == executable)
+        .map(|snapshot| snapshot.helper);
+    let uid = rustix::process::geteuid().as_raw();
+    let mut launchd = Launchd {
+        uid,
+        current: executable.clone(),
+    };
+    let result = start::at_start(
+        &mut launchd,
+        &start::Target {
+            state,
+            executable: &executable,
+            uid,
+        },
+        captured,
         Waits::default(),
+        || access.allowed(),
         || {
-            // Only now, with the captured helper provably outdated: the full
-            // lifecycle and signed-bundle checks of `restart_managed`.
+            // Only now, with the helper provably outdated or left stopped: the
+            // full lifecycle and signed-bundle checks of `restart_managed`.
             let managed = verified_managed()?;
             anyhow::ensure!(
                 Path::new(&managed.binding.supervisor) == executable
@@ -494,10 +624,12 @@ pub fn restart_replaced_helper(
         },
         stop_managed_runtime,
     )?;
-    if outcome.settled() {
-        std::fs::remove_file(&path)?;
+    if let (Some(_), true, Some(path)) = (captured, result.settled(), &snapshot) {
+        // A snapshot left behind names a process that is gone; the next start
+        // tries again. It never turns a finished restart into a failed one.
+        let _ = std::fs::remove_file(path);
     }
-    Ok(Some(outcome))
+    Ok(result)
 }
 
 /// launchctl can hang after the service has already started. Bound only our

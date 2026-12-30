@@ -259,9 +259,9 @@ fn click_draft_tail(fixture: &MountedDraft, visual: &mut VisualTestContext) {
     fixture.reader.read(visual, |view| {
         let input = fixture.input.read(view.cx());
         assert_eq!(input.cursor_position().line, line);
-        assert_eq!(input.top_visible_line(), Some(line as usize));
+        assert_eq!(view.editor_top_visible_line(), Some(line as usize));
         assert!(
-            input.scroll_offset().y < px(-100.),
+            view.editor_scroll_offset().unwrap().y < px(-100.),
             "visible editor actually scrolled"
         );
         assert_eq!(view.current_section(), Some(index));
@@ -490,14 +490,13 @@ fn click_heading(cx: &mut TestAppContext, mode: Mode) {
         );
     });
     if let Some(input) = &input {
-        input.update_in(visual, |input, window, cx| {
-            outline::place_caret(input, 0, window, cx)
-        });
+        reader.update(visual, |reader| reader.place_caret(0));
         settle(visual);
-        input.read_with(visual, |input, _| {
+        reader.read(visual, |view| {
+            let input = input.read(view.cx());
             assert_eq!(input.cursor_position().line, 0);
             assert!(
-                input.scroll_offset().y >= px(-1.),
+                view.editor_scroll_offset().unwrap().y >= px(-1.),
                 "positive control: editor starts at the top"
             );
         });
@@ -527,11 +526,11 @@ fn click_heading(cx: &mut TestAppContext, mode: Mode) {
             );
             assert_eq!(input.cursor_position().character, 0);
             assert!(
-                input.scroll_offset().y < px(-100.),
+                view.editor_scroll_offset().unwrap().y < px(-100.),
                 "{mode:?}: visible editor must actually scroll"
             );
             assert_eq!(
-                input.top_visible_line(),
+                view.editor_top_visible_line(),
                 Some(target_line as usize),
                 "{mode:?}: heading reaches the top of the visible editor"
             );
@@ -563,20 +562,21 @@ fn click_heading(cx: &mut TestAppContext, mode: Mode) {
             .bytes()
             .filter(|byte| *byte == b'\n')
             .count();
-        input.read_with(visual, |input, _| {
+        reader.read(visual, |view| {
+            let input = input.read(view.cx());
             assert_eq!(input.cursor_position().line as usize, end_line);
-            assert_eq!(input.top_visible_line(), Some(end_line));
+            assert_eq!(view.editor_top_visible_line(), Some(end_line));
         });
         // A user caret move while parsing is pending cancels the landing.
         reader.update(visual, |reader| {
             reader.open_outline_heading(1);
-            let (window, cx) = reader.window_and_cx();
-            input.update(cx, |input, cx| outline::place_caret(input, 0, window, cx));
+            reader.place_caret(0);
         });
         settle(visual);
-        input.read_with(visual, |input, _| {
+        reader.read(visual, |view| {
+            let input = input.read(view.cx());
             assert_eq!(input.cursor_position().line, 0);
-            assert_eq!(input.top_visible_line(), Some(0));
+            assert_eq!(view.editor_top_visible_line(), Some(0));
             assert_eq!(input.value().as_ref(), original);
         });
     }
@@ -598,4 +598,78 @@ fn outline_pointer_click_scrolls_live_preview_and_places_caret(cx: &mut TestAppC
 #[gpui::test]
 fn outline_pointer_click_preserves_read_navigation(cx: &mut TestAppContext) {
     click_heading(cx, Mode::Read);
+}
+
+/// An «On this page» jump on a note that is already prepared moves the list
+/// at the click, before the 50 ms landing poll could run, so the frame drawn
+/// for the click shows the heading on top. On the poll alone the landing
+/// raced paint: a large-note probe run saw the previous jump's block for all
+/// of its 8 frames (#4052). No clock is advanced here, so only an immediate
+/// landing passes.
+#[gpui::test]
+fn outline_jump_on_a_prepared_note_lands_before_any_timer(cx: &mut TestAppContext) {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("vault");
+    std::fs::create_dir(&root).unwrap();
+    let original = format!(
+        "# Top\n\n{}## Middle\n\n{}## End\n\n{}",
+        "A paragraph before the middle.\n\n".repeat(80),
+        "A paragraph before the end.\n\n".repeat(80),
+        "Ending paragraph.\n\n".repeat(30)
+    );
+    std::fs::write(root.join("note.md"), &original).unwrap();
+    outline::init(cx, true);
+    let (reader, visual) = outline::open(
+        cx,
+        root.clone(),
+        "note.md",
+        fixture.path().join("state"),
+        Some(fixture.path().join("index")),
+    );
+    visual.simulate_resize(size(px(1400.), px(960.)));
+    settle(visual);
+    let targets: Vec<usize> = reader.update(visual, |reader| {
+        let saved = reader.view().saved_outline();
+        assert_eq!(saved.len(), 3, "outline inventory positive control");
+        assert_eq!(reader.view().content_scroll_item(), 0, "starts at the top");
+        saved.iter().map(|(_, block)| *block).collect()
+    });
+    assert!(
+        targets[1] > 0 && targets[2] > targets[1],
+        "far, distinct targets: {targets:?}"
+    );
+    // Far jumps in both directions, as the large-note probe makes them.
+    for index in [1, 2, 0, 2, 1] {
+        reader.update(visual, |reader| reader.open_outline_heading(index));
+        reader.read(visual, |view| {
+            assert_eq!(
+                view.content_scroll_item(),
+                targets[index],
+                "row {index} lands at the click, without a timer"
+            );
+        });
+        visual.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        });
+        reader.read(visual, |view| {
+            assert_eq!(
+                view.content_scroll_item(),
+                targets[index],
+                "row {index} is on top in the frame drawn for the click"
+            );
+        });
+    }
+    // The poll a landing used to need finds nothing left to move.
+    visual.executor().advance_clock(Duration::from_millis(300));
+    settle(visual);
+    reader.read(visual, |view| {
+        assert_eq!(view.content_scroll_item(), targets[1]);
+        assert!(view.link_notice().is_none(), "{:?}", view.link_notice());
+    });
+    assert_eq!(
+        std::fs::read_to_string(root.join("note.md")).unwrap(),
+        original,
+        "navigation does not edit the note"
+    );
 }

@@ -68,7 +68,8 @@ jobs:
           python scripts/pdfium-setup.py win-x64 target/debug target/debug/pdfium-licenses
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "OKILUM_PDFIUM_TEST_LIBRARY=$((Resolve-Path target/debug/pdfium.dll).Path)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - shell: pwsh
+      - name: Test the requested package
+        shell: pwsh
         env: {PKG: '${{ inputs.package }}', FEATURES: '${{ inputs.features }}', FILTER: '${{ inputs.test-filter }}'}
         run: |
           Get-Content rust-toolchain.toml; rustup show active-toolchain; if ($LASTEXITCODE) { exit $LASTEXITCODE }; rustc -Vv; if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -113,7 +114,7 @@ jobs:
         with:
           name: feedback-corporate-network-${{ github.sha }}
           path: feedback-network-receipt/
-          retention-days: 7
+          retention-days: 3
           if-no-files-found: error
       - name: Upload exact-source network regression companion
         if: inputs.package == 'okilum-http'
@@ -145,7 +146,7 @@ jobs:
         with:
           name: updater-network-${{ github.sha }}
           path: updater-network-receipt/
-          retention-days: 7
+          retention-days: 3
 
   health:
     if: inputs.package == 'okilum-http-health'
@@ -178,4 +179,4 @@ jobs:
         with:
           name: feedback-network-${{ matrix.os }}-${{ github.sha }}
           path: network-receipt/
-          retention-days: 7
+          retention-days: 3

@@ -1,31 +1,18 @@
 //! Focused native text-system regressions without compiling the entire Reader test harness.
 #![allow(dead_code)]
-mod brand {
-    pub const SANS_FONT: &str = "Noto Sans";
-}
-#[path = "../../okilum-shell-platform/src/platform/linux_emoji.rs"]
-mod linux_emoji;
 #[path = "../../okilum-shell-platform/src/platform/text_diagnostics.rs"]
 mod text_diagnostics;
 mod text_platform {
     pub fn shaper(
         inner: std::sync::Arc<dyn gpui::PlatformTextSystem>,
     ) -> std::sync::Arc<dyn gpui::PlatformTextSystem> {
-        #[cfg(target_os = "linux")]
-        {
-            std::sync::Arc::new(super::linux_emoji::EmojiTextSystem::new(inner))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            inner
-        }
+        okilum_text_platform::shaper(inner, "Noto Sans")
     }
 }
 #[path = "../../okilum-shell-platform/src/platform/shaped_line_cache.rs"]
 mod shaped_line_cache;
 #[cfg(test)]
-#[path = "../../../vendor/gpui-component/crates/base/src/input/bidi_geometry.rs"]
-mod vendor_bidi_geometry;
+use okilum_shell_kit::bidi_geometry as vendor_bidi_geometry;
 fn main() -> anyhow::Result<()> {
     use gpui::{px, FontRun, PlatformTextSystem};
     use std::{borrow::Cow, io::Write as _, time::Instant};

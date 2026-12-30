@@ -48,7 +48,7 @@ recommended_when_types: [runbook, digest-topic, area-inventory]
 
 # Canonical domain values for `area:`. `area:` is optional, but if present and
 # off this list it is an ERROR.
-areas: [AI, Business, Dev, Finance, Health, HomeLab, Life, Music, SAP, Video]
+areas: [AI, Business, Dev, Finance, Health, HomeLab, Life, Music, Video, Work]
 
 # Known note types and the EXTRA fields each requires (beyond required_always).
 # An UNKNOWN type is a WARNING here, not an error: the closed per-domain enum is

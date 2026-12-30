@@ -5,7 +5,7 @@ exact commit. Manager 13.11: a newer push never cancels a running build; it
 queues, older queued push runs are cancelled when one starts, and a stale one
 that starts anyway skips. Beta has no certification gate: merges are gated by
 the worker's exact-HEAD check, and the platform compile/package/sign run is
-the beta gate. Fast certification stays source-pinned and on demand; it gates
+the beta gate. Fast certification stays source-pinned, at night or by hand; it gates
 Stable only (`fast / shell-full` on the exact candidate).
 (The module keeps its historical name; nothing here runs hourly any more.)
 """
@@ -230,10 +230,16 @@ def certification_source(env):
     checkout = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
     if checkout != env['GITHUB_SHA']:
         raise ValueError('Certification workflow checkout mismatched')
-    # Keep this validator from the workflow revision even when certifying a
-    # pre-fix product source. Both compiler jobs execute the exact product tree.
-    subprocess.run(['git', 'fetch', '--no-tags', '--depth=1', 'origin', source], check=True)
-    subprocess.run(['git', 'checkout', '--detach', source], check=True)
+    if checkout != source:
+        # Keep this validator from the workflow revision even when certifying a
+        # pre-fix product source. Fetch only commit/trees and reuse blobs already
+        # in the workflow checkout; checkout lazily pulls only changed blobs.
+        subprocess.run(
+            ['git', '-c', 'protocol.version=2', 'fetch', '--no-tags',
+             '--depth=1', '--filter=blob:none', 'origin', source],
+            check=True,
+        )
+        subprocess.run(['git', 'checkout', '--detach', source], check=True)
     if subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip() != source:
         raise ValueError('Certification product checkout mismatched')
     print('Certifying exact main source ' + source)

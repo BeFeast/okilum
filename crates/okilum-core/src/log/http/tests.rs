@@ -32,6 +32,7 @@ fn fixture(replies: Vec<(&'static str, &'static str)>) -> (HttpLog, thread::Join
             .build()
             .unwrap(),
         url,
+        access: okilum_network_access::NetworkAccess::current(),
         cursor: Cursor::default(),
         retry_at: None,
     };
@@ -106,4 +107,22 @@ fn server_ignoring_range_is_stopped_before_reading_its_body() {
 fn open_requires_https_and_rejects_embedded_credentials() {
     assert!(HttpLog::open("http://example.com/log").is_err());
     assert!(HttpLog::open("https://user:secret@example.com/log").is_err());
+}
+
+#[test]
+fn revocation_stops_retained_file_polling() {
+    let access = okilum_network_access::NetworkAccess::new(true);
+    let (mut log, server) = {
+        let _permit = access.enter();
+        fixture(vec![(
+            "bytes=0-1048575",
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\nConnection: close\r\n\r\none\n",
+        )])
+    };
+    assert_eq!(log.poll().unwrap(), b"one\n");
+    access.revoke();
+    let _next_period = okilum_network_access::NetworkAccess::new(true).enter();
+    assert_eq!(log.poll(), Err(Error::LogsOff));
+    assert_eq!(log.offset(), 4);
+    server.join().unwrap();
 }

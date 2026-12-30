@@ -22,6 +22,12 @@ impl<'a> IndexedResolver<'a> {
         self.assets.get_or_init(|| self.vault.attachment_index())
     }
 
+    fn asset_paths<'s>(&'s self, key: &str) -> impl Iterator<Item = &'s String> + 's {
+        self.assets()
+            .paths(self.vault, key)
+            .filter(|path| self.vault.link_target_available(path))
+    }
+
     pub(crate) fn vault_root(&self) -> &Path {
         &self.vault.root
     }
@@ -30,6 +36,20 @@ impl<'a> IndexedResolver<'a> {
         // Unverified external paths cannot justify Obsidian's existing-file
         // fallback for otherwise invalid CommonMark destinations with spaces.
         super::paths::parse_with(source, |target| self.resolve(target, false, from), false)
+    }
+
+    pub(crate) fn finish_parse(
+        &self,
+        source: &str,
+        from: &str,
+        strict: Vec<ParsedLink>,
+    ) -> Vec<ParsedLink> {
+        super::paths::finish_parse(
+            source,
+            strict,
+            |target| self.resolve(target, false, from),
+            false,
+        )
     }
 
     /// Translate only known, lexical in-vault OS paths. Unknown absolute paths
@@ -70,8 +90,7 @@ impl<'a> IndexedResolver<'a> {
         };
         let exact = |key: &str| {
             let matches: Vec<_> = self
-                .assets()
-                .paths(self.vault, key)
+                .asset_paths(key)
                 .filter(|path| path.link_key() == key)
                 .cloned()
                 .collect();
@@ -101,7 +120,7 @@ impl<'a> IndexedResolver<'a> {
         if self.vault.indexed_occupied(&key) {
             return Resolution::Unresolved;
         }
-        let paths: Vec<_> = self.assets().paths(self.vault, &key).cloned().collect();
+        let paths: Vec<_> = self.asset_paths(&key).cloned().collect();
         match paths.as_slice() {
             [path] => Resolution::Resolved { path: path.clone() },
             [] => Resolution::Unresolved,
@@ -154,6 +173,13 @@ impl<'a> IndexedResolver<'a> {
         } else {
             decode(raw)
         };
+        if !wiki && super::has_trailing_folder_slash(target) {
+            if let Some(dir) =
+                super::folder(target, wiki, self.vault, from, true).filter(|r| r.status == "folder")
+            {
+                return dir;
+            }
+        }
         let path = self.path(&raw);
         let native_absolute = !wiki && Path::new(&raw).is_absolute();
         let in_root = self
@@ -164,7 +190,13 @@ impl<'a> IndexedResolver<'a> {
             .any(|root| !root.as_os_str().is_empty() && Path::new(&raw).starts_with(root));
         let attachment = self.file_link(target, wiki);
         let (resolution, heading) = if attachment {
-            (self.asset(&path, wiki, from), None)
+            let asset_res = self.asset(&path, wiki, from);
+            if asset_res == Resolution::Unresolved {
+                if let Some(dir) = super::folder(target, wiki, self.vault, from, true) {
+                    return dir;
+                }
+            }
+            (asset_res, None)
         } else {
             let normalized_target = if !wiki && path.as_ref() != raw {
                 format!(
@@ -188,9 +220,17 @@ impl<'a> IndexedResolver<'a> {
                     }
                 }
                 Destination::Unsupported(_) if native_absolute && !in_root => {
+                    if super::has_trailing_folder_slash(target) {
+                        if let Some(dir) = super::folder(target, wiki, self.vault, from, true) {
+                            return dir;
+                        }
+                    }
                     return outside_file(&raw, None);
                 }
                 Destination::Unsupported(reason) => {
+                    if let Some(dir) = super::folder(target, wiki, self.vault, from, true) {
+                        return dir;
+                    }
                     return ResolvedLink {
                         url: format!(
                             "okilum://unsupported/{}",
@@ -200,7 +240,7 @@ impl<'a> IndexedResolver<'a> {
                         candidates: vec![],
                         heading: None,
                         reason: Some(reason),
-                    }
+                    };
                 }
                 Destination::Note { heading, .. } => {
                     let resolution = if path.is_empty() {
@@ -266,6 +306,42 @@ fn outside_file(path: &str, heading: Option<String>) -> ResolvedLink {
 #[cfg(test)]
 mod edit2803_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn file_symlink_targets_resolve_only_when_available() {
+        use std::{fs, os::unix::fs::symlink};
+
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("notes")).unwrap();
+        for path in [
+            "notes/start.md",
+            "available.md",
+            "unavailable.md",
+            "real.md",
+        ] {
+            fs::write(root.path().join(path), "# Note").unwrap();
+        }
+        symlink("../real.md", root.path().join("notes/available.md")).unwrap();
+        symlink("missing.md", root.path().join("notes/unavailable.md")).unwrap();
+        let vault = Vault::scan_metadata(root.path()).unwrap();
+        let resolver = IndexedResolver::new(&vault);
+        let (_, report) = crate::open_diagnostics::capture(|| {
+            let available = resolver.resolve("available.md", false, "notes/start.md");
+            assert_eq!(available.status, "resolved");
+            assert_eq!(available.candidates, ["notes/available.md"]);
+            for (target, wiki) in [
+                ("unavailable.md", false),
+                ("./unavailable.md", false),
+                ("notes/unavailable", true),
+            ] {
+                let unavailable = resolver.resolve(target, wiki, "notes/start.md");
+                assert_eq!(unavailable.status, "unresolved", "{target}");
+                assert!(unavailable.candidates.is_empty(), "{target}");
+            }
+        });
+        assert_eq!(report.phases.get("filesystem").map_or(0, |p| p.calls), 0);
+    }
 
     #[test]
     fn ordinary_note_links_never_build_a_project_attachment_index() {

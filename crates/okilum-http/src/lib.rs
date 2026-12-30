@@ -10,11 +10,44 @@ use std::time::Duration;
 mod windows_proxy;
 
 mod cause;
+mod public_host;
 #[cfg(any(windows, test))]
 mod route;
 mod tunnel;
 pub use cause::{classify, NetworkCause, ProxyDiscoveryFailed};
 pub use tunnel::{connect_tunnel, local_network_socket_route, SocketRoute, TunnelError};
+
+/// Resolve a web destination and reject non-public IP addresses. Callers must
+/// pin the returned addresses in the client to keep this check tied to the
+/// actual connection.
+pub fn resolve_public_host(
+    endpoint: &url::Url,
+    allow_loopback: bool,
+) -> Result<Vec<std::net::SocketAddr>> {
+    public_host::resolve_public_host(endpoint, allow_loopback)
+}
+
+/// Direct HTTP with the public-address check tied to the socket destination.
+/// Proxies can resolve the host independently, so this policy bypasses them.
+pub fn public_host_client(
+    endpoint: &url::Url,
+    version: &str,
+    timeout: Duration,
+    allow_loopback: bool,
+) -> Result<Client> {
+    let addresses = resolve_public_host(endpoint, allow_loopback)?;
+    let mut builder = blocking_defaults(version, timeout)
+        .no_proxy()
+        .connect_timeout(timeout);
+    #[cfg(windows)]
+    {
+        builder = builder.use_native_tls();
+    }
+    if let Some(url::Host::Domain(host)) = endpoint.host() {
+        builder = builder.resolve_to_addrs(host, &addresses);
+    }
+    builder.build().context("Build direct public HTTP client")
+}
 
 pub fn client(endpoint: &str, version: &str, timeout: Duration) -> Result<Client> {
     builder(endpoint, version, timeout)?

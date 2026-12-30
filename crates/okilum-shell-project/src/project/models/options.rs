@@ -2,6 +2,7 @@
 //! choices follow T3's draft semantics, never an invented server wire option.
 use super::*;
 use crate::project::design as ui;
+use okilum_shell_kit::wrapped_label::wrapped_label;
 use okilum_t3::models::{ModelControl, ModelControlChoice, Snapshot};
 use serde_json::Value;
 
@@ -203,7 +204,10 @@ impl ProjectView {
                     .line_height(px(20.))
                     .text_color(palette.text_muted)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(control.label.clone()),
+                    .child(wrapped_label(
+                        ("model-option", index),
+                        control.label.clone(),
+                    )),
             );
             if let Some(description) = &control.description {
                 section = section.child(
@@ -215,7 +219,10 @@ impl ProjectView {
                         .text_size(px(ui::LABEL))
                         .line_height(px(18.))
                         .text_color(palette.text_muted)
-                        .child(description.clone()),
+                        .child(wrapped_label(
+                            ("model-description", index),
+                            description.clone(),
+                        )),
                 );
             }
             for (choice_index, choice) in control.choices.iter().enumerate() {

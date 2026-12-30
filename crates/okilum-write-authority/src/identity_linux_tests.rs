@@ -272,3 +272,121 @@ fn identity_2710_deleted_legacy_folder_inside_a_promoted_child_does_not_block_it
         deep_binding
     );
 }
+
+const EXPORT: &str = "192.0.2.10:/srv/nfs/Vault";
+
+/// Every identity on this thread comes from a simulated Linux mount-source volume until dropped.
+struct SimulatedNetworkMount;
+impl SimulatedNetworkMount {
+    fn everywhere() -> Self {
+        Self::mount("/".into(), "nfs4", EXPORT, None)
+    }
+    fn mount(
+        prefix: PathBuf,
+        fstype: &'static str,
+        source: &'static str,
+        backing: Option<PathBuf>,
+    ) -> Self {
+        identity_linux::SIMULATED_MOUNTS.with(|mounts| {
+            mounts.borrow_mut().push(identity_linux::SimulatedMount {
+                prefix,
+                fstype,
+                source,
+                backing,
+            })
+        });
+        Self
+    }
+}
+impl Drop for SimulatedNetworkMount {
+    fn drop(&mut self) {
+        identity_linux::SIMULATED_MOUNTS.with(|mounts| mounts.borrow_mut().pop());
+    }
+}
+
+#[test]
+fn identity_3793_mount_source_admits_writers_across_remounts() {
+    let _nfs = SimulatedNetworkMount::everywhere();
+    let (_temporary, authority) = fixture();
+    let current = identity(authority.root()).unwrap();
+    assert!(current.is_mount_source());
+    assert_eq!(current, identity(authority.root()).unwrap());
+    authority.admit().unwrap();
+    // Remounting an NFS export assigns a new st_dev; the mount source stays equal.
+    let mut remounted = authority.binding.clone();
+    for id in identities(&mut remounted) {
+        id.0 += 1024;
+    }
+    persist(&authority.binding_path, &remounted, false).unwrap();
+    let reopened = Authority::open_in(&authority.account, authority.root()).unwrap();
+    {
+        let _operation = reopened.operation().unwrap();
+        fs::write(authority.root().join("note.md"), b"Edited on NFS\r\n").unwrap();
+    }
+    reopened.admit().unwrap();
+    // Notes inside the vault resolve to the same scope.
+    let nested = authority.root().join("folder");
+    fs::create_dir(&nested).unwrap();
+    let inside = Authority::open_in(&authority.account, &nested).unwrap();
+    assert_eq!(inside.binding_path, authority.binding_path);
+    assert_eq!(
+        fs::read(authority.root().join("note.md")).unwrap(),
+        b"Edited on NFS\r\n"
+    );
+}
+
+#[test]
+fn identity_3793_native_binding_does_not_accept_mount_source_volume() {
+    let (_temporary, authority) = fixture();
+    let _nfs = SimulatedNetworkMount::everywhere();
+    assert!(Authority::open_in(&authority.account, authority.root()).is_err());
+}
+
+#[test]
+fn identity_3793_second_mount_source_root_is_refused_while_one_is_registered() {
+    let _nfs = SimulatedNetworkMount::everywhere();
+    let temporary = tempfile::tempdir().unwrap();
+    let base = temporary.path().canonicalize().unwrap();
+    let export = base.join("by-ip");
+    let vault = export.join("Vault");
+    fs::create_dir_all(vault.join("Sub")).unwrap();
+    fs::create_dir_all(export.join("Other")).unwrap();
+    fs::write(vault.join("note.md"), b"Canonical bytes\r\n").unwrap();
+    let account = base.join("account");
+    let first = Authority::open_in(&account, &vault).unwrap();
+    // The same export mounted again by hostname.
+    let alias = base.join("by-hostname");
+    fs::create_dir_all(alias.join("Vault").join("Sub")).unwrap();
+    let _second_mount = SimulatedNetworkMount::mount(
+        alias.clone(),
+        "nfs4",
+        "nas.example.test:/srv/nfs/Vault",
+        Some(export.clone()),
+    );
+    let refused = |root: &Path| {
+        let error = Authority::open_in(&account, root).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("without a volume UUID"),
+            "{}: {error:#}",
+            root.display()
+        );
+        assert!(
+            !account.join(format!("{}.json", key(root))).exists(),
+            "{}: no second authority",
+            root.display()
+        );
+    };
+    refused(&alias.join("Vault")); // alias spelling of the same root
+    refused(&alias.join("Vault").join("Sub")); // child through the alias
+    refused(&export); // parent through the first mount
+    refused(&export.join("Other")); // unrelated folder on the export
+                                    // Same-path reopen still works.
+    Authority::open_in(&account, &vault)
+        .unwrap()
+        .operation()
+        .unwrap();
+    // The first mount is gone: its binding still stands.
+    fs::rename(&vault, base.join("unmounted")).unwrap();
+    refused(&export.join("Other"));
+    drop(first);
+}

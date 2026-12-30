@@ -1,18 +1,19 @@
 diff --git a/crates/component/src/title_bar.rs b/crates/component/src/title_bar.rs
+index b47b4ead..94958ce5 100644
 --- a/crates/component/src/title_bar.rs
 +++ b/crates/component/src/title_bar.rs
-@@ -205,8 +205,10 @@
+@@ -283,8 +283,10 @@ impl RenderOnce for WindowControl {
              _ => None,
          };
  
-+        let selector = format!("window-control-{}", self.id());
++        let selector = format!("window-control-{}", icon.id());
          div()
-             .id(self.id())
+             .id(icon.id())
 +            .debug_selector(move || selector.clone())
-             .flex()
-             .w(TITLE_BAR_HEIGHT)
-             .h_full()
-@@ -244,6 +246,13 @@
+             .test_support()
+             .role(Role::Button)
+             .aria_label(icon.label())
+@@ -352,6 +354,13 @@ fn control_corner_radii(
      }
  }
  
@@ -25,53 +26,25 @@ diff --git a/crates/component/src/title_bar.rs b/crates/component/src/title_bar.
 +
  #[derive(IntoElement)]
  struct WindowControls {
-     on_close_window: Option<Rc<Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>>>,
-@@ -265,7 +274,7 @@
+     id: &'static str,
+@@ -378,7 +387,7 @@ impl RenderOnce for WindowControls {
          // decorated, mirroring the `is_client_decorated` gating of the
          // title bar's window-menu overlay.
          #[cfg(target_os = "linux")]
 -        if !matches!(window.window_decorations(), Decorations::Client { .. }) {
 +        if !draw_client_window_controls(window.window_decorations()) {
-             return div().id("window-controls");
+             return div().id(self.id).test_support();
          }
  
-@@ -328,6 +337,7 @@
+@@ -493,6 +502,7 @@ impl RenderOnce for TitleBar {
          div().flex_shrink_0().child(
              div()
                  .id("title-bar")
 +                .debug_selector(|| "window-title-bar".into())
-                 .flex()
-                 .flex_row()
+                 .flex_row_dir(cx)
+                 .when(is_linux, |this| this.flex_row())
                  .items_center()
-@@ -362,12 +372,21 @@
-                         state.should_move = false;
-                     }),
-                 )
--                .on_mouse_move(window.listener_for(&state, |state, _, window, _| {
--                    if state.should_move {
--                        state.should_move = false;
--                        window.start_window_move();
--                    }
--                }))
-+                .on_mouse_move(window.listener_for(
-+                    &state,
-+                    |state, event: &gpui::MouseMoveEvent, window, cx| {
-+                        if event.pressed_button != Some(MouseButton::Left) {
-+                            state.should_move = false;
-+                            return;
-+                        }
-+                        if state.should_move {
-+                            state.should_move = false;
-+                            gpui_base::TextSelection::end(window, cx);
-+                            cx.stop_active_drag(window);
-+                            window.start_window_move();
-+                        }
-+                    },
-+                ))
-                 .child(
-                     h_flex()
-                         .id("bar")
-@@ -432,3 +451,16 @@
+@@ -925,3 +935,16 @@ mod tests {
          );
      }
  }

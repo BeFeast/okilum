@@ -1,81 +1,10 @@
---- a/crates/base/src/text/node.rs
-+++ b/crates/base/src/text/node.rs
-@@ -1156,6 +1156,7 @@
- 
- #[derive(Debug, Clone)]
- pub struct CodeBlock {
-+    copy_code: Option<SharedString>,
-     lang: Option<SharedString>,
-     state: Arc<Mutex<InlineState>>,
-     highlight_cache: Arc<Mutex<Option<CachedCodeBlockHighlights>>>,
-@@ -1177,7 +1178,10 @@
- 
- impl PartialEq for CodeBlock {
-     fn eq(&self, other: &Self) -> bool {
--        self.lang == other.lang && self.code() == other.code() && self.span == other.span
-+        self.lang == other.lang
-+            && self.code() == other.code()
-+            && self.span == other.span
-+            && self.copy_code == other.copy_code
-     }
- }
- 
-@@ -1195,13 +1199,25 @@
-             .unwrap_or_default()
-     }
- 
-+    /// Exact code content for block-level Copy, without Markdown delimiters.
-+    /// None for non-code constructs represented by this renderer (e.g. math).
-+    pub fn copy_code(&self) -> Option<SharedString> {
-+        self.copy_code.clone()
-+    }
-+
-+    pub(crate) fn with_copy_code(mut self, code: SharedString) -> Self {
-+        self.copy_code = Some(code);
-+        self
-+    }
-+
-     /// Builds a code block that is not tied to a parsed document.
-     ///
-     /// [`crate::TextView::code_block_highlighter`] hands a `&CodeBlock` to the
-     /// highlighter it is given, so anyone writing one needs a way to build a
-     /// block to exercise it against.
-     pub fn from_code(code: impl Into<SharedString>, lang: Option<impl Into<SharedString>>) -> Self {
--        Self::new(code.into(), lang.map(Into::into), None::<Span>)
-+        let code = code.into();
-+        Self::new(code.clone(), lang.map(Into::into), None::<Span>).with_copy_code(code)
-     }
- 
-     pub(crate) fn new(
-@@ -1218,6 +1234,7 @@
-             lang,
-             state,
-             highlight_cache: Arc::new(Mutex::new(None)),
-+            copy_code: None,
-             span: span.map(|s| s.into()),
-         }
-     }
-@@ -1313,6 +1330,7 @@
-             .child(
-                 div()
-                     .id(("codeblock", options.ix))
-+                    .group("code-block")
-                     .w_full()
-                     .min_w_0()
-                     .p_3()
-@@ -1348,7 +1366,6 @@
-                                 .absolute()
-                                 .top_2()
-                                 .right_2()
--                                .bg(style.code_background())
-                                 .rounded(cx.theme().tokens.radius.md)
-                                 .child(actions(&self, window, cx)),
-                         )
+diff --git a/crates/base/src/text/format/markdown.rs b/crates/base/src/text/format/markdown.rs
+index 6175efb5..3a08562a 100644
 --- a/crates/base/src/text/format/markdown.rs
 +++ b/crates/base/src/text/format/markdown.rs
-@@ -12,6 +12,82 @@
-     },
- };
+@@ -79,6 +79,82 @@ fn plain_text_root(source: &str) -> Node {
+     })
+ }
  
 +/// mdast preserves content bytes (including CRLF and code indentation), but
 +/// removes one terminal line ending. Restore that ending from the parsed span;
@@ -156,26 +85,114 @@
  /// Parse Markdown into a tree of nodes.
  pub(crate) fn parse(source: &str, cx: &mut NodeContext) -> Result<ParsedDocument, SharedString> {
      let options = cx.markdown_extensions.parse_options();
-@@ -402,11 +478,17 @@
-             html: false,
+@@ -1891,10 +1967,12 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
              span: new_span(val.position, cx),
          },
--        Node::Code(raw) => BlockNode::CodeBlock(CodeBlock::new(
--            raw.value.into(),
--            raw.lang.map(|s| s.into()),
--            new_span(raw.position, cx),
--        )),
-+        Node::Code(raw) => {
+         Node::Code(raw) => {
 +            let copy_code = exact_code_content(source, &raw);
-+            BlockNode::CodeBlock(
-+                CodeBlock::new(
-+                    raw.value.into(),
-+                    raw.lang.map(|s| s.into()),
-+                    new_span(raw.position, cx),
-+                )
-+                .with_copy_code(copy_code.into()),
-+            )
-+        }
-         Node::Heading(val) => {
-             let mut paragraph = Paragraph::default();
-             val.children.iter().for_each(|c| {
+             let span = new_span(raw.position, cx);
+             let segments = code_source_segments(source, &raw.value, span, cx.offset);
+             BlockNode::CodeBlock(
+                 CodeBlock::new(raw.value.into(), raw.lang.map(Into::into), span)
++                    .with_copy_code(copy_code.into())
+                     .with_meta(raw.meta.map(Into::into))
+                     .source_segments(segments),
+             )
+@@ -4104,4 +4182,26 @@ mod tests {
+             })
+         );
+     }
++
++    #[test]
++    fn test_code_copy_content_preserves_exact_line_endings_and_omits_math() {
++        let mut cx = NodeContext::default();
++        let fenced_crlf = parse("```rust\r\nlet x = 1;\r\n```\r\n", &mut cx).unwrap();
++        let BlockNode::CodeBlock(code) = &fenced_crlf.blocks[0] else {
++            panic!("expected code block");
++        };
++        assert_eq!(code.copy_code().as_deref(), Some("let x = 1;\r\n"));
++
++        let empty_fence = parse("```\n```\n", &mut cx).unwrap();
++        let BlockNode::CodeBlock(empty) = &empty_fence.blocks[0] else {
++            panic!("expected empty code block");
++        };
++        assert_eq!(empty.copy_code().as_deref(), Some(""));
++
++        let math = parse("$$\nx^2\n$$\n", &mut cx).unwrap();
++        let BlockNode::CodeBlock(math_block) = &math.blocks[0] else {
++            panic!("expected math fallback code block");
++        };
++        assert_eq!(math_block.copy_code(), None);
++    }
+ }
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index 5dfa6a4c..f9423b5e 100644
+--- a/crates/base/src/text/node.rs
++++ b/crates/base/src/text/node.rs
+@@ -2669,6 +2669,7 @@ impl Paragraph {
+ 
+ #[derive(Debug, Clone)]
+ pub struct CodeBlock {
++    copy_code: Option<SharedString>,
+     lang: Option<SharedString>,
+     meta: Option<SharedString>,
+     state: Arc<Mutex<InlineState>>,
+@@ -2698,6 +2699,7 @@ impl PartialEq for CodeBlock {
+             && self.meta == other.meta
+             && self.code() == other.code()
+             && self.span == other.span
++            && self.copy_code == other.copy_code
+     }
+ }
+ 
+@@ -2734,13 +2736,25 @@ impl CodeBlock {
+             .unwrap_or_default()
+     }
+ 
++    /// Exact code content for block-level Copy, without Markdown delimiters.
++    /// None for non-code constructs represented by this renderer (e.g. math).
++    pub fn copy_code(&self) -> Option<SharedString> {
++        self.copy_code.clone()
++    }
++
++    pub(crate) fn with_copy_code(mut self, code: SharedString) -> Self {
++        self.copy_code = Some(code);
++        self
++    }
++
+     /// Builds a code block that is not tied to a parsed document.
+     ///
+     /// [`crate::TextView::code_block_highlighter`] hands a `&CodeBlock` to the
+     /// highlighter it is given, so anyone writing one needs a way to build a
+     /// block to exercise it against.
+     pub fn from_code(code: impl Into<SharedString>, lang: Option<impl Into<SharedString>>) -> Self {
+-        Self::new(code.into(), lang.map(Into::into), None::<Span>)
++        let code = code.into();
++        Self::new(code.clone(), lang.map(Into::into), None::<Span>).with_copy_code(code)
+     }
+ 
+     /// A code block of `code` in `lang`.
+@@ -2755,6 +2769,7 @@ impl CodeBlock {
+         }
+ 
+         Self {
++            copy_code: None,
+             lang,
+             meta: None,
+             state,
+@@ -2900,6 +2915,7 @@ impl CodeBlock {
+             });
+ 
+         let block = div()
++            .group("code-block")
+             .w_full()
+             .min_w_0()
+             .px_4()
+@@ -2947,7 +2963,6 @@ impl CodeBlock {
+                 .absolute()
+                 .top_2()
+                 .right_2()
+-                .bg(style.code_background())
+                 .rounded(cx.theme().tokens.radius.md)
+                 .child(actions(&self, window, cx))
+         });

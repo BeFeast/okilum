@@ -1,4 +1,6 @@
-# Open the capture with Now selected and check the lifecycle context groups.
+# Open the capture, choose Now under the areas and check the lifecycle context
+# groups in the pane. A note found by its alias replaces Now and is revealed
+# in the file tree.
 vault: tests/fixtures/lifecycle-vault
 open: inbox/Capture.md
 sidebar_state:
@@ -33,6 +35,12 @@ generate:
 mtime:
   inbox/Capture.md: 0
   sources/web/2026/11/24/Reference.md: 0
+  # Not part of this scenario: older than a week, so out of Changes, and the
+  # parked fitness topic stays in the collapsed Other group.
+  sources/web/2026/11/24/Curtains.md: 30
+  knowledge/quiet-room.md: 30
+  state/health/fitness/@index.md: 30
+  state/health/sleep/Bedside checklist.md: 30
   knowledge/evening-light.md: 0
   state/health/sleep/@index.md: 0
   state/dev/garden/@index.md: 0
@@ -50,33 +58,38 @@ preferences:
   note_open_mode: read
 region: [265, 85, 950, 550]
 ready_text: Lifecycle entry
+wait_for_vault: 20
 steps:
+  # An explicit note open wins over the saved Now choice.
   - id: now-open
+    click_word: {word: Now, region: [0, 40, 278, 700]}
     wait: 1.5
     text: Rescan
-    region: [0, 45, 279, 690]
+    text_absent: Lifecycle entry
+    region: &pane [280, 46, 806, 699]
   - id: active-context-groups
     text_order: [garden, Dev, orchard, Dev, sleep, Health, health]
-    region: [0, 145, 279, 265]
+    region: *pane
     text_absent: Projects
     pixels:
       # The em dash on the unassigned context heading is too small for OCR.
-      region: [7, 341, 18, 16]
+      region: [285, 254, 18, 20]
       expression: "r<0.6 && g<0.6 && b<0.6 ? 1 : 0"
       min: 3
       max: 25
   - id: decision-group
-    click: [75, 665]
+    click_word: {word: CHANGES, region: *pane}
     wait: 0.7
     text: decisions
-    region: [0, 45, 279, 690]
+    region: *pane
   - id: updated-status
     vault_replace:
       path: state/health/sleep/@index.md
       before: 'status: active'
       after: 'status: parked'
     text: parked
-    region: [0, 145, 279, 200]
+    # In progress only: the groups under Changes name the status too.
+    region: [280, 100, 806, 205]
   - id: quick-open-alias
     keys: [k]
     mods: [ctrl]

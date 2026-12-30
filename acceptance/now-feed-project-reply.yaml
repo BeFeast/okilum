@@ -1,3 +1,4 @@
+open: null
 # A project question from the snapshot (answer_target t3_manager) is answered
 # in its Feed row: Send queues one message to the project's bound manager
 # thread, the row leaves the feed and a toast confirms (#3492). A question of a
@@ -71,33 +72,34 @@ rig:
   persistent_pointer: true
 preferences:
   note_open_mode: read
-region: [300, 90, 800, 540]
-ready_text: Project reply fixture
+region: [280, 40, 800, 705]
+ready_text: Pick the release channel
 steps:
   - id: feed-present
     wait: 4
-    region: [0, 45, 279, 700]
+    region: [280, 40, 800, 705]
     text_order: [Pick the release channel, Rename the board]
   - id: reply-form-only-for-bound-project
-    region: [0, 45, 279, 700]
-    text_order: [Pick the release channel, Answer, Send, Rename the board]
+    region: [280, 40, 800, 705]
+    text_order: [Pick the release channel, Answer, Rename the board]
     t3_sends: []
+  - id: send-control
+    region: [1038, 174, 38, 22]
+    text: Send
   - id: type-answer
-    click_word: Answer
-    click_region: [0, 45, 279, 700]
+    click: [360, 183]
     type: Use the beta channel
     wait: 0.5
-    region: [0, 212, 230, 36]
+    region: [280, 40, 800, 705]
     text: beta channel
     t3_sends: []
   - id: send-answer
-    click_word: Send
-    click_region: [0, 45, 279, 700]
+    click: [1054, 183]
     wait: 1.0
     region: [960, 680, 406, 60]
     text: Sent to pine manager
   - id: row-leaves-feed
-    region: [0, 45, 279, 700]
+    region: [280, 40, 800, 705]
     text: Rename the board
     text_absent: Pick the release channel
     t3_sends:

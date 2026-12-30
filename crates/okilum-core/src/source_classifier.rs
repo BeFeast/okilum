@@ -335,8 +335,25 @@ fn classify_parsed_reusing<'a>(
     } else {
         "---"
     };
-    for (count, node) in root.descendants().enumerate() {
-        if count >= MAX_NODES || node.ancestors().take(MAX_DEPTH + 2).count() > MAX_DEPTH + 1 {
+    // A top-level table is drawn as one rendered block and its cells are never
+    // classified, so its rows count as one node (#3933): a long table must not
+    // turn the whole note into raw source. Depth is still checked everywhere,
+    // and MAX_BYTES bounds the walk.
+    let mut count = 0;
+    for node in root.descendants() {
+        // `ancestors` starts with the node itself.
+        let mut depth = 0;
+        let mut in_table = false;
+        for ancestor in node.ancestors().take(MAX_DEPTH + 2) {
+            depth += 1;
+            in_table |= depth > 1
+                && matches!(ancestor.data.borrow().value, NodeValue::Table(_))
+                && ancestor
+                    .parent()
+                    .is_some_and(|p| matches!(p.data.borrow().value, NodeValue::Document));
+        }
+        count += usize::from(!in_table);
+        if count > MAX_NODES || depth > MAX_DEPTH + 1 {
             return fallback(snapshot, SourceReason::StructureLimit);
         }
     }
@@ -940,33 +957,22 @@ impl<'s> Context<'s> {
             {
                 return None;
             }
-            if let Some(destination) = suffix.strip_prefix("](").and_then(|s| s.strip_suffix(')')) {
-                if destination.is_empty()
-                    || destination
-                        .chars()
-                        .any(|c| c.is_whitespace() || "()[]\\\"'<>`".contains(c))
-                {
-                    return None;
-                }
-                (label, destination.to_owned())
+            let NodeValue::Link(link) = &node.data.borrow().value else {
+                return None;
+            };
+            if link.url.is_empty() || link.url.chars().any(char::is_control) {
+                return None;
+            }
+            if suffix.starts_with("](") && suffix.ends_with(')') {
+                (label, link.url.clone())
             } else {
                 // Resolved reference forms: [label][ref], [label][] and [label].
                 // Unresolved references are not links and stay raw text.
-                let NodeValue::Link(link) = &node.data.borrow().value else {
-                    return None;
-                };
                 let reference = match suffix {
                     "]" | "][]" => self.source.get(label.clone())?,
                     _ => suffix.strip_prefix("][")?.strip_suffix(']')?,
                 };
-                if reference.trim().is_empty()
-                    || reference.contains(['[', ']', '\\', '\r', '\n'])
-                    || link.url.is_empty()
-                    || link
-                        .url
-                        .chars()
-                        .any(|c| c.is_whitespace() || c.is_control())
-                {
+                if reference.trim().is_empty() || reference.contains(['[', ']', '\\', '\r', '\n']) {
                     return None;
                 }
                 candidate.references.push(Reference {

@@ -5,47 +5,21 @@ use gpui_component::{
     menu::{PopupMenu, PopupMenuItem},
     native_menu::NativeMenu,
 };
-use std::io::Read;
 
-mod metadata;
+pub(crate) mod metadata;
 #[cfg(feature = "embed-native-harness")]
 pub(super) mod native_harness;
 mod source_hover;
 pub(super) use source_hover::provider as source_hover;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;
 mod save;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use save::fixture as save_fixture;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Command {
-    Reveal,
-    Open,
-    Sidebar,
-    CopyPath,
-    CopyRelative,
-    CopyImage,
-    CopyAddress,
-    SaveAs,
-    Download,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Target {
-    root: PathBuf,
-    note: String,
-    generation: u64,
-    url: Option<String>,
-    local: Option<PathBuf>,
-    relative: Option<String>,
-    placeholder: bool,
-    /// Exact canonical body paired with the accepted Read render at menu open.
-    accepted_source: Option<SharedString>,
-}
-
-#[derive(Clone, PartialEq, gpui::Action)]
-#[action(namespace = reader_image_actions, no_json, no_register)]
-pub(super) struct ImageCommand {
-    target: Target,
-    command: Command,
-}
+pub(super) use okilum_shell_viewers::reader_image_actions::{
+    open_modifier, prepare, Command, ImageCommand, Prepared, Target,
+};
 
 /// Opt-in native QA diagnostics; never include paths or source text.
 fn diagnostics(message: impl std::fmt::Display) {
@@ -54,22 +28,17 @@ fn diagnostics(message: impl std::fmt::Display) {
     }
 }
 
-pub(super) fn open_modifier(os: platform::labels::Os, modifiers: Modifiers) -> bool {
-    match os {
-        platform::labels::Os::Mac => modifiers.platform,
-        _ => modifiers.control || modifiers.platform,
-    }
+pub(super) trait TargetExt {
+    fn captured(reader: &Reader, url: Option<&str>) -> Target;
+    fn matches(&self, reader: &Reader) -> bool;
+    fn matches_accepted(&self, reader: &Reader, cx: &App) -> bool;
+    fn reference(
+        reader: &Reader,
+        image: &okilum_core::render::image_reference::ImageReference,
+    ) -> Target;
 }
 
-fn reveal_label(os: platform::labels::Os) -> &'static str {
-    match os {
-        platform::labels::Os::Mac => "Show in Finder",
-        platform::labels::Os::Windows => "Show in Explorer",
-        platform::labels::Os::Linux => "Show in folder",
-    }
-}
-
-impl Target {
+impl TargetExt for Target {
     fn captured(reader: &Reader, url: Option<&str>) -> Self {
         let parsed = url.and_then(|url| url::Url::parse(url).ok());
         let local = parsed.as_ref().and_then(|url| url.to_file_path().ok());
@@ -114,73 +83,6 @@ impl Target {
                     && reader.pane.content.read(cx).document_source().as_ref() == Some(source)
             })
     }
-    fn entries(&self) -> Vec<(&'static str, Command, bool)> {
-        self.entries_for(platform::labels::Os::CURRENT)
-    }
-    fn entries_for(&self, os: platform::labels::Os) -> Vec<(&'static str, Command, bool)> {
-        let available = self.url.is_some();
-        let mut entries = Vec::new();
-        if self.local.is_some() || !available {
-            entries.push((reveal_label(os), Command::Reveal, !available));
-        }
-        entries.push((
-            if self.local.is_none() && available {
-                "Open in browser"
-            } else {
-                "Open in default app"
-            },
-            Command::Open,
-            !available || self.placeholder,
-        ));
-        if self.local.is_some() || !available {
-            entries.push(("Show in sidebar", Command::Sidebar, self.relative.is_none()));
-            entries.push(("Copy path", Command::CopyRelative, self.relative.is_none()));
-            entries.push(("Copy absolute path", Command::CopyPath, !available));
-        }
-        if self.is_image() {
-            entries.push((
-                "Copy image",
-                Command::CopyImage,
-                !available || self.placeholder,
-            ));
-            entries.push(("Copy image address", Command::CopyAddress, !available));
-            // Source/Live Preview keep their existing menu and editing authority.
-            if self.accepted_source.is_some() {
-                entries.push((
-                    "Save image as…",
-                    Command::SaveAs,
-                    !available || self.placeholder,
-                ));
-            }
-        }
-        if self.placeholder && self.is_image() {
-            entries.push(("Download from iCloud", Command::Download, false));
-        }
-        entries
-    }
-    fn is_image(&self) -> bool {
-        self.local.as_ref().is_none_or(|path| {
-            path.extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| {
-                    matches!(
-                        ext.to_ascii_lowercase().as_str(),
-                        "png"
-                            | "jpg"
-                            | "jpeg"
-                            | "gif"
-                            | "webp"
-                            | "svg"
-                            | "bmp"
-                            | "heic"
-                            | "heif"
-                            | "tiff"
-                            | "tif"
-                            | "avif"
-                    )
-                })
-        })
-    }
     fn reference(
         reader: &Reader,
         image: &okilum_core::render::image_reference::ImageReference,
@@ -194,19 +96,6 @@ impl Target {
                     .unwrap_or_else(|| okilum_core::render::unavailable_file(&image.target)),
             ),
         )
-    }
-    fn notice(&self) -> Option<&'static str> {
-        if self.placeholder {
-            Some(if self.is_image() {
-                "Download this image from iCloud before opening or copying it."
-            } else {
-                "Download this file from iCloud before opening it."
-            })
-        } else if self.url.is_none() {
-            Some("File not found, outside this vault, or ambiguous.")
-        } else {
-            None
-        }
     }
 }
 
@@ -502,120 +391,11 @@ impl Reader {
     }
 }
 
-enum Prepared {
-    Path(PathBuf),
-    Url(String),
-    Image(Vec<u8>),
-    #[cfg(target_os = "macos")]
-    Downloaded,
-}
-
-fn prepare(target: &Target, command: Command) -> anyhow::Result<Prepared> {
-    let Some(path) = &target.local else {
-        let url = target
-            .url
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Image file not found"))?;
-        return if command == Command::Open {
-            Ok(Prepared::Url(url.clone()))
-        } else if command == Command::CopyImage {
-            let bytes = note_paste::download::fetch_remote_image(url)
-                .map_err(|error| anyhow::anyhow!("{error}"))?;
-            Ok(Prepared::Image(clipboard_png(&bytes)?))
-        } else {
-            anyhow::bail!("This image is on the web")
-        };
-    };
-    let relative = target
-        .relative
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("The image is outside this vault"))?;
-    let path = if matches!(command, Command::Reveal | Command::Download)
-        && target.placeholder
-        && !path.try_exists()?
-    {
-        let mut name = std::ffi::OsString::from(".");
-        name.push(
-            path.file_name()
-                .ok_or_else(|| anyhow::anyhow!("Missing image name"))?,
-        );
-        name.push(".icloud");
-        let stub = path.with_file_name(name).canonicalize()?;
-        anyhow::ensure!(
-            stub.starts_with(target.root.canonicalize()?),
-            "The image moved outside this vault"
-        );
-        stub
-    } else {
-        reader_files::checked_path(&target.root, relative)?
-    };
-    if command == Command::Download {
-        #[cfg(target_os = "macos")]
-        {
-            reader_icloud::materialize(&path, || Ok(()))?;
-            return Ok(Prepared::Downloaded);
-        }
-        #[cfg(not(target_os = "macos"))]
-        anyhow::bail!("iCloud downloads are available on macOS");
-    }
-    let metadata = std::fs::metadata(&path)?;
-    anyhow::ensure!(metadata.is_file(), "Image file not found");
-    if command == Command::CopyPath || command == Command::Reveal {
-        return Ok(Prepared::Path(path));
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::macos::fs::MetadataExt;
-        anyhow::ensure!(
-            metadata.st_flags() & 0x4000_0000 == 0,
-            "Download this image from iCloud first"
-        );
-    }
-    if command == Command::Open {
-        return Ok(Prepared::Path(path));
-    }
-    let limit = note_paste::offer::MAX_IMAGE_BYTES;
-    anyhow::ensure!(
-        metadata.len() <= limit as u64,
-        "Image exceeds the 64 MB clipboard limit"
-    );
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    anyhow::ensure!(
-        bytes.len() <= limit,
-        "Image exceeds the 64 MB clipboard limit"
-    );
-    Ok(Prepared::Image(clipboard_png(&bytes)?))
-}
-
-fn clipboard_png(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(16384);
-    limits.max_image_height = Some(16384);
-    limits.max_alloc = Some(256 * 1024 * 1024);
-    reader.limits(limits);
-    let mut decoder = reader.into_decoder()?;
-    use image::ImageDecoder as _;
-    let orientation = decoder.orientation()?;
-    let mut image = image::DynamicImage::from_decoder(decoder)?;
-    image.apply_orientation(orientation);
-    let mut out = std::io::Cursor::new(Vec::new());
-    image.write_to(&mut out, image::ImageFormat::Png)?;
-    anyhow::ensure!(
-        out.get_ref().len() <= note_paste::offer::MAX_IMAGE_BYTES,
-        "Image exceeds the 64 MB clipboard limit"
-    );
-    Ok(out.into_inner())
-}
-
 #[derive(Clone, Default)]
 pub(super) struct SourceFacts(Rc<std::cell::RefCell<SourceSnapshot>>);
 #[derive(Default)]
 struct SourceSnapshot {
-    stamp: Option<gpui_component::input::projection::SourceStamp>,
+    stamp: Option<okilum_shell_editor::projection::SourceStamp>,
     ranges: Vec<okilum_core::render::image_reference::ImageReference>,
     selected: Option<Target>,
     root: PathBuf,
@@ -623,7 +403,7 @@ struct SourceSnapshot {
     generation: u64,
 }
 impl SourceFacts {
-    #[cfg_attr(not(test), allow(dead_code, reason = "exercised only by tests"))]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     pub(super) fn refresh(
         &self,
         reader: &Reader,
@@ -635,7 +415,7 @@ impl SourceFacts {
     pub(super) fn refresh_snapshot(
         &self,
         reader: &Reader,
-        source: &gpui_component::input::projection::SourceSnapshot,
+        source: &okilum_shell_editor::projection::SourceSnapshot,
         cursor: usize,
         markdown: bool,
     ) {
@@ -696,506 +476,5 @@ impl SourceFacts {
             }
         }
         menu
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ::core::prelude::v1::test;
-
-    fn target(root: &Path, relative: &str) -> Target {
-        let path = root.join(relative);
-        Target {
-            root: root.to_owned(),
-            note: "note.md".into(),
-            generation: 4,
-            url: Some(url::Url::from_file_path(&path).unwrap().into()),
-            local: Some(path),
-            relative: Some(relative.into()),
-            placeholder: false,
-            accepted_source: None,
-        }
-    }
-    fn png() -> Vec<u8> {
-        let mut out = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::new_rgba8(2, 3)
-            .write_to(&mut out, image::ImageFormat::Png)
-            .unwrap();
-        out.into_inner()
-    }
-
-    #[test]
-    fn issue1622_attachment_menu_keeps_both_paths_and_read_only_commands() {
-        let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().canonicalize().unwrap();
-        std::fs::create_dir(root.join("attachments")).unwrap();
-        let path = "attachments/manual.pdf";
-        std::fs::write(root.join(path), "synthetic pdf").unwrap();
-        let file = target(&root, path);
-        let entries = file.entries();
-        for (label, command) in [
-            ("Copy path", Command::CopyRelative),
-            ("Copy absolute path", Command::CopyPath),
-            ("Open in default app", Command::Open),
-        ] {
-            assert!(entries.contains(&(label, command, false)));
-        }
-        assert!(!entries
-            .iter()
-            .any(|(_, cmd, _)| matches!(cmd, Command::CopyImage | Command::SaveAs)));
-        for command in [Command::Reveal, Command::Open, Command::CopyPath] {
-            assert!(
-                matches!(prepare(&file, command).unwrap(), Prepared::Path(p) if p == root.join(path))
-            );
-        }
-        assert_eq!(std::fs::read(root.join(path)).unwrap(), b"synthetic pdf");
-        let cloud_file = Target {
-            placeholder: true,
-            ..file.clone()
-        };
-        assert!(!cloud_file.entries().iter().any(|(_, command, _)| matches!(
-            command,
-            Command::Download | Command::SaveAs | Command::CopyImage
-        )));
-        assert!(cloud_file
-            .entries()
-            .contains(&("Open in default app", Command::Open, true)));
-
-        for os in [
-            platform::labels::Os::Mac,
-            platform::labels::Os::Windows,
-            platform::labels::Os::Linux,
-        ] {
-            assert!(file
-                .entries_for(os)
-                .contains(&(reveal_label(os), Command::Reveal, false)));
-            assert!(file
-                .entries_for(os)
-                .contains(&("Copy path", Command::CopyRelative, false)));
-            assert!(!open_modifier(os, Modifiers::default()));
-            assert!(open_modifier(
-                os,
-                Modifiers {
-                    platform: true,
-                    ..Default::default()
-                }
-            ));
-            assert_eq!(
-                open_modifier(
-                    os,
-                    Modifiers {
-                        control: true,
-                        ..Default::default()
-                    }
-                ),
-                os != platform::labels::Os::Mac
-            );
-        }
-    }
-
-    #[test]
-    fn image_menu_capabilities_distinguish_local_remote_missing_and_placeholder() {
-        let root = tempfile::tempdir().unwrap();
-        let root = root.path().canonicalize().unwrap();
-        let local = target(&root, "attachments/Привет image.png");
-        assert_eq!(local.entries().len(), 7);
-        assert!(local.entries().iter().all(|(_, _, disabled)| !disabled));
-        let remote = Target {
-            url: Some("https://example.invalid/image.png".into()),
-            local: None,
-            relative: None,
-            ..local.clone()
-        };
-        let entries = remote.entries();
-        assert_eq!(entries.len(), 3);
-        assert_eq!(entries[0], ("Open in browser", Command::Open, false));
-        assert_eq!(entries[1], ("Copy image", Command::CopyImage, false));
-        let missing = Target {
-            url: None,
-            local: None,
-            relative: None,
-            ..local.clone()
-        };
-        assert_eq!(missing.entries().len(), 7);
-        assert!(missing.entries().iter().all(|(_, _, disabled)| *disabled));
-        assert!(missing.notice().unwrap().contains("not found"));
-        let placeholder = Target {
-            placeholder: true,
-            ..local
-        };
-        let enabled = |command| {
-            placeholder
-                .entries()
-                .iter()
-                .any(|(_, c, disabled)| *c == command && !disabled)
-        };
-        assert!(enabled(Command::Reveal) && enabled(Command::Download));
-        assert!(!enabled(Command::Open) && !enabled(Command::CopyImage));
-        assert_eq!(reveal_label(platform::labels::Os::Mac), "Show in Finder");
-        assert_eq!(
-            reveal_label(platform::labels::Os::Windows),
-            "Show in Explorer"
-        );
-        assert_eq!(reveal_label(platform::labels::Os::Linux), "Show in folder");
-    }
-
-    #[test]
-    fn local_image_commands_keep_exact_path_and_copy_pixels_without_writing() {
-        let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().canonicalize().unwrap();
-        let relative = "Привет image.png";
-        let path = root.join(relative);
-        let bytes = png();
-        std::fs::write(&path, &bytes).unwrap();
-        let target = target(&root, relative);
-        for command in [Command::Reveal, Command::Open, Command::CopyPath] {
-            let Prepared::Path(actual) = prepare(&target, command).unwrap() else {
-                panic!("expected local path")
-            };
-            assert_eq!(actual, path);
-        }
-        let Prepared::Image(copied) = prepare(&target, Command::CopyImage).unwrap() else {
-            panic!("expected clipboard pixels")
-        };
-        let image = image::load_from_memory(&copied).unwrap();
-        assert_eq!((image.width(), image.height()), (2, 3));
-        assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
-        assert!(clipboard_png(b"not an image").is_err());
-        std::fs::remove_file(&path).unwrap();
-        assert!(prepare(&target, Command::Open).is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn image_commands_recheck_containment_after_a_symlink_replacement() {
-        let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().join("vault");
-        std::fs::create_dir(&root).unwrap();
-        let root = root.canonicalize().unwrap();
-        let external = fixture.path().join("outside.png");
-        std::fs::write(&external, png()).unwrap();
-        let target = target(&root, "image.png");
-        std::fs::write(root.join("image.png"), png()).unwrap();
-        assert!(
-            prepare(&target, Command::Open).is_ok(),
-            "positive control before replacement"
-        );
-        std::fs::remove_file(root.join("image.png")).unwrap();
-        std::os::unix::fs::symlink(&external, root.join("image.png")).unwrap();
-        for command in [
-            Command::Reveal,
-            Command::Open,
-            Command::CopyPath,
-            Command::CopyImage,
-            Command::Download,
-        ] {
-            assert!(prepare(&target, command)
-                .is_err_and(|error| error.to_string().contains("outside this vault")));
-        }
-        assert!(external.exists());
-    }
-
-    #[test]
-    fn execution_rejects_an_outside_file_even_without_menu_checks() {
-        let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().join("vault");
-        std::fs::create_dir(&root).unwrap();
-        let root = root.canonicalize().unwrap();
-        let inside = target(&root, "image.png");
-        std::fs::write(root.join("image.png"), png()).unwrap();
-        assert!(prepare(&inside, Command::CopyImage).is_ok());
-        let outside = fixture.path().join("private.png");
-        let bytes = png();
-        std::fs::write(&outside, &bytes).unwrap();
-        assert_eq!(
-            std::fs::read(&outside).unwrap(),
-            bytes,
-            "positive control: outside file is readable"
-        );
-        let outside = Target {
-            url: Some(url::Url::from_file_path(&outside).unwrap().into()),
-            local: Some(outside.clone()),
-            relative: None,
-            ..inside
-        };
-        for command in [
-            Command::Reveal,
-            Command::Open,
-            Command::CopyPath,
-            Command::CopyImage,
-            Command::Download,
-        ] {
-            assert!(prepare(&outside, command)
-                .is_err_and(|error| error.to_string().contains("outside this vault")));
-        }
-        assert_eq!(std::fs::read(outside.local.unwrap()).unwrap(), bytes);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn placeholder_reveal_and_download_recheck_the_stub_containment() {
-        let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().join("vault");
-        std::fs::create_dir(&root).unwrap();
-        let root = root.canonicalize().unwrap();
-        let mut target = target(&root, "image.png");
-        target.placeholder = true;
-        let stub = root.join(".image.png.icloud");
-        std::fs::write(&stub, b"synthetic placeholder").unwrap();
-        assert!(
-            matches!(prepare(&target, Command::Reveal).unwrap(), Prepared::Path(path) if path == stub)
-        );
-        std::fs::remove_file(&stub).unwrap();
-        let outside = fixture.path().join("outside-placeholder");
-        std::fs::write(&outside, b"private placeholder").unwrap();
-        std::os::unix::fs::symlink(&outside, &stub).unwrap();
-        for command in [Command::Reveal, Command::Download] {
-            assert!(prepare(&target, command)
-                .is_err_and(|error| error.to_string().contains("outside this vault")));
-        }
-        assert_eq!(std::fs::read(outside).unwrap(), b"private placeholder");
-    }
-
-    #[gpui::test]
-    fn image_actions_copy_and_reveal_the_image_and_reject_a_different_note(
-        cx: &mut TestAppContext,
-    ) {
-        let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().join("vault");
-        let state = fixture.path().join("state");
-        std::fs::create_dir(&root).unwrap();
-        let root = root.canonicalize().unwrap();
-        std::fs::write(root.join("image.png"), png()).unwrap();
-        let source = "# Images\n\n![[image.png]]\n";
-        std::fs::write(root.join("note.md"), source).unwrap();
-        std::fs::write(root.join("other.md"), "# Other\n").unwrap();
-        cx.update(|cx| {
-            crate::test_init(cx);
-            bind_keys(cx);
-            cx.set_reduce_motion(true);
-        });
-        let mut entity = None;
-        let (_, visual) = cx.add_window_view(|window, cx| {
-            let reader = cx.new(|cx| {
-                Reader::new(
-                    Opts {
-                        vault: Some(root.clone()),
-                        note: Some("note.md".into()),
-                        session_directory: Some(state),
-                        index_dir: Some(fixture.path().join("index")),
-                        ..Default::default()
-                    },
-                    window,
-                    cx,
-                )
-            });
-            entity = Some(reader.clone());
-            Root::new(reader, window, cx)
-        });
-        let reader = entity.unwrap();
-        visual.simulate_resize(size(px(1400.), px(960.)));
-        visual.run_until_parked();
-        let captured = reader.read_with(visual, |reader, _| {
-            Target::captured(
-                reader,
-                Some(
-                    url::Url::from_file_path(root.join("image.png"))
-                        .unwrap()
-                        .as_str(),
-                ),
-            )
-        });
-        let outside = fixture.path().join("private.png");
-        std::fs::write(&outside, png()).unwrap();
-        reader.read_with(visual, |reader, _| {
-            let external = Target::captured(
-                reader,
-                Some(url::Url::from_file_path(&outside).unwrap().as_str()),
-            );
-            assert!(external.url.is_none() && external.relative.is_none());
-            assert!(external.entries().iter().all(|(_, _, disabled)| *disabled));
-            assert!(external.notice().unwrap().contains("outside this vault"));
-            assert!(
-                captured.url.is_some(),
-                "positive control: in-vault image stays enabled"
-            );
-        });
-        let bounds = visual.debug_bounds("image-action-surface").unwrap();
-        visual.simulate_mouse_down(bounds.center(), MouseButton::Right, Modifiers::default());
-        visual.simulate_mouse_up(bounds.center(), MouseButton::Right, Modifiers::default());
-        visual.run_until_parked();
-        reader.read_with(visual, |reader, _| {
-            assert!(
-                reader.file_menu.is_some(),
-                "rendered image opens its context menu"
-            )
-        });
-        visual.simulate_keystrokes("escape");
-        visual.run_until_parked();
-        reader.update_in(visual, |reader, window, cx| {
-            reader.image_command(
-                &ImageCommand {
-                    target: captured.clone(),
-                    command: Command::CopyPath,
-                },
-                window,
-                cx,
-            )
-        });
-        visual.run_until_parked();
-        visual.update(|_, cx| {
-            assert_eq!(
-                cx.read_from_clipboard().unwrap().text().unwrap(),
-                okilum_core::vault::display_path(&root.join("image.png"))
-            )
-        });
-        reader.update_in(visual, |reader, window, cx| {
-            reader.image_command(
-                &ImageCommand {
-                    target: captured.clone(),
-                    command: Command::CopyImage,
-                },
-                window,
-                cx,
-            )
-        });
-        visual.run_until_parked();
-        visual.update(|_, cx| {
-            assert!(cx
-                .read_from_clipboard()
-                .unwrap()
-                .entries()
-                .iter()
-                .any(|entry| matches!(entry, ClipboardEntry::Image(_))))
-        });
-        reader.update_in(visual, |reader, window, cx| {
-            reader.toggle_source(window, cx)
-        });
-        visual.run_until_parked();
-        let input = reader.read_with(visual, |reader, _| reader.source_input().unwrap());
-        let offset = source.find("image.png").unwrap();
-        input.update(visual, |input, cx| {
-            input.set_selected_range(offset..offset, cx)
-        });
-        visual.run_until_parked();
-        let facts = SourceFacts::default();
-        reader.read_with(visual, |reader, cx| {
-            facts.refresh(reader, input.read(cx), true)
-        });
-        let source_target = facts
-            .0
-            .borrow()
-            .selected
-            .clone()
-            .expect("source caret has an image");
-        assert_eq!(source_target.url, captured.url);
-        // Constructing the native source menu while its editor is updating may
-        // use only the observed snapshot, never another read of EditorState.
-        input.update(visual, |_, _| {
-            let _ = facts.menu(NativeMenu::new());
-        });
-        input.update(visual, |input, cx| input.set_selected_range(0..0, cx));
-        visual.run_until_parked();
-        reader.read_with(visual, |reader, cx| {
-            facts.refresh(reader, input.read(cx), true)
-        });
-        assert!(
-            facts.0.borrow().selected.is_none(),
-            "moving the caret outside the embed clears its image actions"
-        );
-        input.update(visual, |input, cx| {
-            input.set_selected_range(offset..offset, cx)
-        });
-        visual.run_until_parked();
-        reader.read_with(visual, |reader, cx| {
-            facts.refresh(reader, input.read(cx), true)
-        });
-        assert_eq!(
-            facts.0.borrow().selected.as_ref().unwrap().url,
-            captured.url,
-            "returning to the embed restores its captured image, without a text edit"
-        );
-        input.update(visual, |input, cx| input.set_selected_range(0..0, cx));
-        visual.run_until_parked();
-        reader.update_in(visual, |reader, window, cx| {
-            reader.toggle_live_preview(window, cx)
-        });
-        visual.run_until_parked();
-        let image_bounds = visual
-            .debug_bounds("image-action-surface")
-            .expect("Live Preview keeps image actions");
-        visual.simulate_mouse_down(
-            image_bounds.center(),
-            MouseButton::Right,
-            Modifiers::default(),
-        );
-        visual.simulate_mouse_up(
-            image_bounds.center(),
-            MouseButton::Right,
-            Modifiers::default(),
-        );
-        visual.run_until_parked();
-        reader.read_with(visual, |reader, _| assert!(reader.file_menu.is_some()));
-        visual.simulate_keystrokes("escape");
-        visual.run_until_parked();
-        reader.update_in(visual, |reader, window, cx| {
-            reader.toggle_source(window, cx)
-        });
-        visual.run_until_parked();
-        let current = reader.read_with(visual, |reader, _| {
-            Target::captured(reader, captured.url.as_deref())
-        });
-        reader.update_in(visual, |reader, window, cx| {
-            // Edit/Read invalidates the old image menu even in the same note.
-            assert!(!captured.matches(reader));
-            let before = reader.tree.cursor.clone();
-            reader.image_command(
-                &ImageCommand {
-                    target: captured.clone(),
-                    command: Command::Sidebar,
-                },
-                window,
-                cx,
-            );
-            assert_eq!(reader.tree.cursor, before);
-            // A menu opened from the current rendered image captures a fresh
-            // generation, just as decorate() does for a real right-click.
-            assert!(current.matches(reader));
-            reader.image_command(
-                &ImageCommand {
-                    target: current.clone(),
-                    command: Command::Sidebar,
-                },
-                window,
-                cx,
-            );
-            assert_eq!(reader.tree.cursor.as_deref(), Some("image.png"));
-            reader.open_note("other.md", None, window, cx);
-        });
-        visual.run_until_parked();
-        visual.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("sentinel".into())));
-        reader.update_in(visual, |reader, window, cx| {
-            reader.image_command(
-                &ImageCommand {
-                    target: current,
-                    command: Command::CopyPath,
-                },
-                window,
-                cx,
-            )
-        });
-        visual.run_until_parked();
-        visual.update(|_, cx| {
-            assert_eq!(
-                cx.read_from_clipboard().unwrap().text().unwrap(),
-                "sentinel"
-            )
-        });
-        assert_eq!(
-            std::fs::read_to_string(root.join("note.md")).unwrap(),
-            source
-        );
     }
 }

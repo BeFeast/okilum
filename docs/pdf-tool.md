@@ -5,6 +5,32 @@ Slice S1 of the PDF tool epic (#3369). The core crate is `crates/okilum-pdf`
 check and the spike results that later slices (page operations, unlock,
 forms) build on.
 
+## Install the unsigned beta
+
+Each `main` change to the PDF app publishes an unsigned beta of the standalone
+tool (`okilum-pdf`). Its downloads and checksums are listed in the
+[Okilum PDF section of the GitHub Beta release](https://github.com/BeFeast/okilum/releases/tag/beta)
+and in [`beta.json`](https://updates.befeast.com/okilum-pdf/beta/beta.json).
+Every build folder has `SHA256SUMS` and `NOTES.md`. A beta gets no in-app
+updates; to update, install the newer beta over the old one. The layout is
+described in [PDF packaging](pdf-app-packaging.md#unsigned-beta).
+
+Check a download first: `sha256sum -c SHA256SUMS` (macOS: `shasum -a 256 -c SHA256SUMS`)
+in the folder that holds the files.
+
+- **Linux AppImage (x86-64):** `chmod +x Okilum-PDF-x86_64.AppImage`, then run it.
+- **Arch Linux (x86-64):** `sudo pacman -U okilum-pdf-0.0.<build>-1-x86_64.pkg.tar.zst`.
+  The package is not in a signed repository; pacman installs the local file.
+- **macOS (Apple silicon):** unzip `Okilum-PDF-macos-arm64.zip` and move
+  Okilum PDF to Applications. The beta is not notarized, so on first launch
+  Control-click the app, choose Open, and confirm. If macOS still refuses,
+  allow it in System Settings → Privacy & Security.
+- **Windows x64:** run `BeFeast.OkilumPdf-okilum-pdf-Setup.exe`. SmartScreen
+  warns because the installer is unsigned: choose More info, then Run anyway.
+
+Signed releases (`okilum-pdf-vMAJOR.MINOR.PATCH`, `release.json`) are a
+separate channel; see [PDF packaging](pdf-app-packaging.md#release).
+
 ## Fixture matrix
 
 Fixtures are generated at test time; no PDF binaries are added to git. The
@@ -63,7 +89,20 @@ CMYK cyan. Both engines render the CMYK JPEG as rgb(0, 174, 239) with
 ## Spike results (PDFium chromium/8125, pdfium-render 0.9.6)
 
 Each result is asserted by a test in `crates/okilum-pdf/src/spikes.rs`, so a
-PDFium bump that changes the behaviour fails there first.
+PDFium bump that changes the behaviour fails there first. The crate now pins
+pdfium-render 0.9.8 (#3381).
+
+### Opening documents (#3381)
+
+`Engine::load_document` is the only loader. It passes a zeroized, NUL-terminated
+password buffer to `FPDF_LoadMemDocument64` and hands the resulting handle to
+`Pdfium::load_pdf_from_handle()`. The high-level document then owns the handle
+and closes it on drop. `load_pdf_from_byte_vec` must not be given a password: it
+copies it into a `CString` that is not zeroized.
+
+pdfium-render 0.9.8 calls `FPDF_InitLibrary` in `Pdfium::new` only with its
+`thread_safe` feature. Okilum leaves that feature off, so the engine calls
+`FPDF_InitLibrary` itself.
 
 ### 1. Does PDFium page import keep AcroForm and outlines?
 
@@ -87,7 +126,7 @@ and `/NeedAppearances`). To keep outlines, it must rebuild `/Outlines` with
 destinations remapped to the new page objects, using lopdf. Until then, merge
 says what it drops. Test: `spike_page_import_drops_acroform_and_outlines_but_keeps_widgets`.
 
-Side finding: pdfium-render 0.9.6 `PdfPageLinks::get(i)` passes `i` as the
+Side finding: pdfium-render 0.9.8 `PdfPageLinks::get(i)` passes `i` as the
 `FPDFLink_Enumerate` annotation cursor, not as a link index. When a non-link
 annotation comes before a link, that link is returned twice. The structure
 fixture's page 1 (a widget, then two links) enumerates three links. Count link
@@ -524,8 +563,7 @@ Slice S5 adds `okilum_pdf::forms` (`list_form_fields`, `fill_form`,
 
 ## Save an unlocked copy (S4, #3374)
 
-`security::remove_security` returns the PDFium copy in memory.
-`security::save_unlocked_copy` publishes it through the safe output writer as
+`security::save_unlocked_copy` publishes the PDFium copy through the safe output writer as
 `<stem> (unlocked).pdf`, with a numeric suffix on collision. The writer
 reopens the staged copy without a password, checks its page count and
 compares each page's rendered ink count with the authenticated original.

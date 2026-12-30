@@ -39,7 +39,12 @@ pub(super) fn snapshot_sources(
                 state.snapshot.source(path).map(|raw| {
                     (
                         path.to_owned(),
-                        Source::new(raw, !unavailable.contains(&state.vault.root.join(path)), 0),
+                        Source::new(
+                            raw,
+                            !state.vault.note_encoding(path).read_only()
+                                && !unavailable.contains(&state.vault.root.join(path)),
+                            0,
+                        ),
                     )
                 })
             })

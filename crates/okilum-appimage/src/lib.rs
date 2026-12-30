@@ -21,13 +21,30 @@ use std::{
 pub mod channel;
 pub mod desktop;
 mod doh;
+pub mod failed_update;
 pub mod installation;
+mod launch_notice;
+#[cfg(test)]
+mod logout_tests;
+pub mod refusal_guard;
+pub mod tmp_cleanup;
+pub mod unpacked;
 #[macro_use]
 pub mod recovery;
 pub mod xdg;
+pub use failed_update::{
+    decide_release, BuildIdentity, FailedUpdate, FailedUpdateTracker, ReleasePolicy,
+    RollbackEventOutcome, FAILED_LAST_TIME_SENTENCE, RESTORED_MESSAGE,
+};
+pub use launch_notice::{take_launch_notice, LaunchNotice, Refusal};
 pub use recovery::{
     cli_restore_previous_update, enter_managed, EnterManaged, RESTORE_FLAG, ROLLED_BACK_ENV,
 };
+pub use refusal_guard::{
+    BeginCheck, CheckId, CheckNotice, GuardDecision, QueuedManual, RefusalGuard, RefuseOutcome,
+    RefuseStatus, StageClaim,
+};
+pub use tmp_cleanup::{cleanup_stale_extractions, spawn_cleanup_stale_extractions};
 
 pub const FINGERPRINT: &str = "7FFE9F27ECC8E253E45BAEA08AACBFB2C9E47882";
 const ORIGIN: &str = "https://updates.befeast.com/";
@@ -245,6 +262,8 @@ pub(crate) fn update_lock_path(path: &Path) -> Result<PathBuf> {
 }
 
 fn update_lock(path: &Path) -> Result<File> {
+    #[cfg(test)]
+    let _integration_serial = crate::recovery::shell_test_lock();
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -367,12 +386,27 @@ pub struct Target {
     hash: String,
 }
 impl Target {
+    /// The installed AppImage, to prepare an update of it.
     pub fn detect() -> Result<Self> {
-        Self::open(&PathBuf::from(
-            std::env::var_os("APPIMAGE").context("Not an AppImage launch")?,
-        ))
+        Self::open(&Self::launched()?)
+    }
+    fn launched() -> Result<PathBuf> {
+        let path = std::env::var_os("APPIMAGE").context("Not an AppImage launch")?;
+        Ok(path.into())
     }
     pub fn open(path: &Path) -> Result<Self> {
+        let target = Self::identify(path)?;
+        // Linux forbids write-opening a running executable (ETXTBSY), while
+        // replacing its directory entry is supported. Never write-open it.
+        // An actual create in the parent is necessary: access bits alone do not
+        // establish whether rename is permitted (read-only mounts, ACLs).
+        let probe = tempfile::NamedTempFile::new_in(path.parent().context("Missing parent")?)?;
+        drop(probe);
+        Ok(target)
+    }
+    /// Which file this is. Writes nothing, so it also answers on a disk where no
+    /// file can be created (#4253).
+    fn identify(path: &Path) -> Result<Self> {
         ensure!(path.is_absolute(), "APPIMAGE path must be absolute");
         let m = fs::symlink_metadata(path)?;
         ensure!(
@@ -383,12 +417,6 @@ impl Target {
             m.permissions().mode() & 0o111 != 0 && m.permissions().mode() & 0o222 != 0,
             "AppImage is not writable/executable"
         );
-        // Linux forbids write-opening a running executable (ETXTBSY), while
-        // replacing its directory entry is supported. Never write-open it.
-        // An actual create in the parent is necessary: access bits alone do not
-        // establish whether rename is permitted (read-only mounts, ACLs).
-        let probe = tempfile::NamedTempFile::new_in(path.parent().context("Missing parent")?)?;
-        drop(probe);
         Ok(Self {
             path: path.to_owned(),
             dev: m.dev(),
@@ -705,6 +733,68 @@ fn descriptor(
     Ok(release)
 }
 
+/// Exclusive `flock` guard for an unarmed `Staged` update.
+///
+/// Dropping an unarmed guard explicitly calls `LOCK_UN` before closing the
+/// descriptor so a child process forked while the lock was held (for example
+/// background unpack between `fork` and `exec`) cannot keep the lock alive via
+/// its inherited duplicate descriptor (#4460). When arming hands the lock to
+/// the apply helper on fd 9, `hand_off` closes only the parent's descriptor
+/// without unlocking.
+pub(crate) struct UpdateLock(Option<File>);
+
+impl UpdateLock {
+    #[cfg(test)]
+    pub(crate) fn from_file(file: File) -> Self {
+        Self(Some(file))
+    }
+
+    fn acquire(path: &Path) -> Result<Self> {
+        Ok(Self(Some(update_lock(path)?)))
+    }
+
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        self.0
+            .as_ref()
+            .expect("UpdateLock used after handoff")
+            .as_raw_fd()
+    }
+
+    fn hand_off(mut self) {
+        drop(self.0.take());
+    }
+
+    fn matches_path(&self, path: &Path) -> Result<bool> {
+        let Some(lock) = self.0.as_ref() else {
+            return Ok(false);
+        };
+        let held = lock.metadata()?;
+        let current = match fs::symlink_metadata(update_lock_path(path)?) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(current.is_file()
+            && current.nlink() == 1
+            && current.uid() == unsafe { libc::geteuid() }
+            && current.mode() & 0o077 == 0
+            && current.dev() == held.dev()
+            && current.ino() == held.ino())
+    }
+}
+
+impl Drop for UpdateLock {
+    fn drop(&mut self) {
+        if let Some(file) = self.0.take() {
+            use std::os::fd::AsRawFd;
+            unsafe {
+                libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+}
+
 /// Staging is ephemeral until an explicit restart. Crash before restart leaves
 /// the installed file intact. The private sibling directory survives apply and
 /// holds the old executable plus a recovery log. The next preparation retains
@@ -714,7 +804,7 @@ pub struct Staged {
     directory: tempfile::TempDir,
     target: Target,
     release: Release,
-    _lock: File,
+    lock: UpdateLock,
 }
 impl Staged {
     /// Identity authenticated before this unarmed stage was published Ready.
@@ -722,13 +812,25 @@ impl Staged {
         &self.release
     }
 
+    /// The folder of the installed file, where arming writes too.
+    pub fn folder(&self) -> Option<&Path> {
+        self.target.path.parent()
+    }
+
     pub fn prepare(target: Target, release: Release, beta: bool, gpgv: &Path) -> Result<Self> {
         release.validate(if beta { "beta" } else { "stable" })?;
         Self::prepare_with(target, release, gpgv, KEY, FINGERPRINT, download)
     }
-    /// Cancellation removes the private unarmed stage and releases its lock.
-    /// Nothing is applied until the separate explicit `arm` operation.
+    /// Prepare `release`, in place of the unarmed `waiting` update if there is
+    /// one: its held lock goes straight to the new preparation. So a child
+    /// forked meanwhile, which holds a copy until `exec`, cannot refuse it, and
+    /// no other updater can enter in between (#4460).
+    ///
+    /// Failure or cancellation removes both private stages and releases the
+    /// lock. Nothing is applied until the separate explicit `arm` operation.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_cancellable(
+        waiting: Option<Self>,
         target: Target,
         release: Release,
         beta: bool,
@@ -739,20 +841,17 @@ impl Staged {
     ) -> Result<Self> {
         release.validate(if beta { "beta" } else { "stable" })?;
         let image_key = release.key.clone();
-        Self::prepare_with(
-            target,
-            release,
-            gpgv,
-            KEY,
-            FINGERPRINT,
-            |key, path, limit| {
-                download_controlled(key, path, limit, http, cancelled, |percent| {
-                    if key == image_key {
-                        progress(percent);
-                    }
-                })
-            },
-        )
+        let fetch = |key: &str, path: &Path, limit: u64| {
+            download_controlled(key, path, limit, http, cancelled, |percent| {
+                if key == image_key {
+                    progress(percent);
+                }
+            })
+        };
+        match waiting {
+            Some(waiting) => waiting.replace_with(target, release, gpgv, KEY, FINGERPRINT, fetch),
+            None => Self::prepare_with(target, release, gpgv, KEY, FINGERPRINT, fetch),
+        }
     }
     fn prepare_with(
         target: Target,
@@ -762,7 +861,45 @@ impl Staged {
         fingerprint: &str,
         fetch: impl Fn(&str, &Path, u64) -> Result<()>,
     ) -> Result<Self> {
-        let lock = update_lock(&target.path)?;
+        let lock = UpdateLock::acquire(&target.path)?;
+        Self::prepare_locked(lock, target, release, gpgv, public_key, fingerprint, fetch)
+    }
+    fn replace_with(
+        self,
+        target: Target,
+        release: Release,
+        gpgv: &Path,
+        public_key: &str,
+        fingerprint: &str,
+        fetch: impl Fn(&str, &Path, u64) -> Result<()>,
+    ) -> Result<Self> {
+        let Self {
+            directory: old_directory,
+            target: old_target,
+            lock: old_lock,
+            ..
+        } = self;
+        // Remove the superseded unarmed stage before pruning or downloading
+        // the replacement so disk space is freed and prune_stages cannot race
+        // with TempDir::drop.
+        drop(old_directory);
+        let lock = if old_target.path == target.path && old_lock.matches_path(&target.path)? {
+            old_lock
+        } else {
+            drop(old_lock);
+            UpdateLock::acquire(&target.path)?
+        };
+        Self::prepare_locked(lock, target, release, gpgv, public_key, fingerprint, fetch)
+    }
+    fn prepare_locked(
+        lock: UpdateLock,
+        target: Target,
+        release: Release,
+        gpgv: &Path,
+        public_key: &str,
+        fingerprint: &str,
+        fetch: impl Fn(&str, &Path, u64) -> Result<()>,
+    ) -> Result<Self> {
         target.unchanged()?;
         prune_stages(&target.path)?;
         let directory = stage_directory(&target.path)?;
@@ -806,26 +943,61 @@ impl Staged {
             directory,
             target,
             release,
-            _lock: lock,
+            lock,
         })
     }
     /// Must only be called after editors and window state have been protected.
     /// A bounded external helper waits for normal application shutdown before
     /// replacing the file. No user command/path is interpolated into shell code.
-    #[allow(clippy::zombie_processes)] // Helper deliberately outlives the quitting GUI.
     pub fn arm(self, args: &[std::ffi::OsString]) -> Result<PathBuf> {
+        self.arm_with(args, true)
+    }
+
+    /// `leave_service` is false only in tests, which must not ask systemd.
+    #[allow(clippy::zombie_processes)] // Helper deliberately outlives the quitting GUI.
+    fn arm_with(self, args: &[std::ffi::OsString], leave_service: bool) -> Result<PathBuf> {
+        let log = self.record_transaction()?;
+        let dir = self.directory.path();
+        let mut note = log.try_clone()?;
+        // Keep the flock across shutdown until the helper has finished.
+        let mut command = helper_command(apply_script());
+        command
+            .arg(recovery::process_identity(std::process::id()))
+            .arg(&self.target.path)
+            .arg(dir)
+            .arg(&self.release.sha256)
+            .arg(&self.target.hash)
+            .args(args)
+            .stdout(log.try_clone()?)
+            .stderr(log);
+        let (_helper, outcome) = start_helper(command, self.lock.as_raw_fd(), leave_service)?;
+        self.lock.hand_off();
+        if let Some(outcome) = outcome {
+            use std::io::Write;
+            let _ = writeln!(note, "{outcome}");
+            eprintln!("AppImage updater: {outcome}");
+        }
+        let path = self.directory.keep();
+        Ok(path)
+    }
+
+    /// Everything the helper, and any start after it, needs on disk before the
+    /// swap. An error leaves the installed file and its records as they are.
+    fn record_transaction(&self) -> Result<File> {
         self.target.unchanged()?;
         recovery::validate_apply_state_target(&self.target.path)?;
+        installation::require_current_launcher(&self.target.path)
+            .context("Could not refresh the Okilum launcher")?;
         let previous_build = installation::recorded_build_for(&self.target.path);
         // An older external launcher copy must not replace these bytes between
-        // apply and the new process's startup confirmation (#2455).
-        if let Err(error) = installation::note_incoming(
+        // apply and the new process's startup confirmation (#2455). Starts of
+        // the confirmed build rely on this record as well (#4238).
+        installation::note_incoming(
             &self.target.path,
             &self.directory.path().join("new.AppImage"),
             self.release.build,
-        ) {
-            eprintln!("AppImage installation record: {error:#}");
-        }
+        )
+        .context("AppImage installation record")?;
         let dir = self.directory.path();
         ensure!(
             sha(&dir.join("new.AppImage"))? == self.release.sha256,
@@ -837,14 +1009,22 @@ impl Staged {
             serde_json::to_vec(&self.release)?,
         )?;
         File::open(dir.join("expected.json"))?.sync_all()?;
+        write_private_atomic(&dir.join("expected-sha256"), self.release.sha256.as_bytes())?;
+        write_private_atomic(&dir.join("previous-sha256"), self.target.hash.as_bytes())?;
         if let Some(build) = previous_build {
             installation::write_build_record(
                 &dir.join("previous-build-record"),
                 build,
                 &dir.join("previous.AppImage"),
             )?;
-            fs::write(dir.join("previous-build"), build.to_string())?;
-            File::open(dir.join("previous-build"))?.sync_all()?;
+            write_private_atomic(&dir.join("previous-build"), build.to_string().as_bytes())?;
+        }
+        write_private_atomic(
+            &dir.join("expected-build"),
+            self.release.build.to_string().as_bytes(),
+        )?;
+        if let Some(build) = unpacked::runnable_build(&self.target.path) {
+            unpacked::record_previous_unpacked_build(dir, build)?;
         }
         File::open(dir)?.sync_all()?;
         File::open(self.target.path.parent().unwrap())?.sync_all()?;
@@ -853,27 +1033,7 @@ impl Staged {
             .create_new(true)
             .mode(0o600)
             .open(dir.join("apply.log"))?;
-        let mut note = log.try_clone()?;
-        // Keep the flock across shutdown until the helper has finished.
-        use std::os::fd::AsRawFd;
-        let mut command = helper_command(APPLY);
-        command
-            .arg(std::process::id().to_string())
-            .arg(&self.target.path)
-            .arg(dir)
-            .arg(&self.release.sha256)
-            .arg(&self.target.hash)
-            .args(args)
-            .stdout(log.try_clone()?)
-            .stderr(log);
-        let (_helper, outcome) = start_helper(command, self._lock.as_raw_fd(), true)?;
-        if let Some(outcome) = outcome {
-            use std::io::Write;
-            let _ = writeln!(note, "{outcome}");
-            eprintln!("AppImage updater: {outcome}");
-        }
-        let path = self.directory.keep();
-        Ok(path)
+        Ok(log)
     }
 }
 
@@ -889,7 +1049,14 @@ fn helper_command(script: &str) -> Command {
         .stdin(Stdio::null())
         .env_remove("APPIMAGE")
         .env_remove("APPDIR")
-        .env_remove("LD_LIBRARY_PATH");
+        .env_remove("LD_LIBRARY_PATH")
+        // An earlier rollback's notice must not follow this update (#4088).
+        .env_remove(recovery::ROLLED_BACK_ENV)
+        .env_remove(launch_notice::UPDATE_REFUSED_ENV);
+    // Synthetic probes exit immediately, including under a real user manager.
+    // Only tests with a fake dialog provider should reach a desktop.
+    #[cfg(test)]
+    command.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
     command
 }
 
@@ -1202,7 +1369,7 @@ fn cgroup_of(pid: &str) -> Result<Option<String>> {
         .map(str::to_owned))
 }
 
-const APPLY: &str = concat!(
+const APPLY_PREFIX: &str = concat!(
     r#"
 set -eu
 pid=$1; target=$2; stage=$3; digest=$4; original=$5; shift 5
@@ -1215,97 +1382,530 @@ state="$parent/.$target_name.apply-state"
 lock="$parent/.$target_name.update-lock"
 "#,
     posix_recovery_helpers!(),
-    r#"
+);
+
+const APPLY_SUFFIX: &str = r#"
+# Shown by restart_failed: why the update stopped, and whether the installed
+# file is no longer the one this transaction verified.
+reason=
+target_changed=
+# Set once the previous image has really been put back: only then may the
+# relaunched app report a restored version.
+restored_stage=
+# Half-second polls watching a restarted build. The restored version can fail
+# several seconds in, for example on a full disk (#4088): watch it for 15 s.
+restored_polls=30
+updated_polls=4
+# HANDED_OVER_EXIT
+handed_over=75
+# REFUSAL_SHOWN_EXIT
+refusal_shown=76
+# quit_watchdog::FORCED_EXIT
+forced_exit=124
+# Rounds of about a second for the old process to close: then the update is
+# refused, and later this helper gives up. Approximate, as each round also takes
+# the time of its look. /proc/uptime, the only clock without another tool, goes
+# on during suspend: a lid closed meanwhile would use up both limits.
+close_limit=120
+close_give_up=3600
+# Poll interval (0.5 s) and session-dependent display outage windows (#4303):
+# - ended session + display unreachable: ~1 s (2 polls)
+# - ended session + display still reachable: wait up to 5 s (10 polls) for it
+#   to drop; if it stays reachable, the session id may belong to another session
+# - active session + display unreachable: up to 60 s (120 polls) for a
+#   compositor restart, then stop
+# - unknown session + display unreachable: 10 s (20 polls)
+display_poll_sleep=0.5
+display_ended_polls=2
+display_ended_live_polls=10
+display_active_polls=120
+display_unknown_polls=20
+had_graphical_target=0
+had_live_session=0
+run_bus_cmd_sh() {
+    command -v timeout >/dev/null 2>&1 || return 124
+    env -u LD_LIBRARY_PATH -u LD_PRELOAD timeout 2 "$@"
+}
+# Sets $sc_state to "ended", "active", or "unknown". If any signal that was
+# alive at the start is still active, the state is "active"; "ended" only when
+# none is active any more. A bus that times out once is disabled for the rest
+# of this helper so a hanging bus cannot multiply poll latency (#4303).
+session_control_state_sh() {
+    sc_state=unknown
+    command -v timeout >/dev/null 2>&1 || return 0
+    _sc_any_active=0
+    _sc_any_ended=0
+    if test "$had_live_session" = 1 && test -n "${XDG_SESSION_ID:-}" && command -v loginctl >/dev/null 2>&1; then
+        _sc_rc=0
+        _sc_out=$(run_bus_cmd_sh loginctl show-session "$XDG_SESSION_ID" -p State 2>&1) || _sc_rc=$?
+        if test "$_sc_rc" -eq 0; then
+            case $_sc_out in
+                State=active|State=online|State=active*|State=online*) _sc_any_active=1 ;;
+                State=closing|State=closing*) _sc_any_ended=1 ;;
+            esac
+        elif test "$_sc_rc" -eq 124 || test "$_sc_rc" -eq 137; then
+            had_live_session=0
+        else
+            _sc_lrc=0
+            run_bus_cmd_sh loginctl list-sessions >/dev/null 2>&1 || _sc_lrc=$?
+            if test "$_sc_lrc" -eq 0; then
+                _sc_any_ended=1
+            elif test "$_sc_lrc" -eq 124 || test "$_sc_lrc" -eq 137; then
+                had_live_session=0
+            fi
+        fi
+    fi
+    if test "$had_graphical_target" = 1 && command -v systemctl >/dev/null 2>&1; then
+        _sc_rc=0
+        _sc_gt=$(run_bus_cmd_sh systemctl --user is-active graphical-session.target 2>/dev/null) || _sc_rc=$?
+        if test "$_sc_rc" -eq 124 || test "$_sc_rc" -eq 137; then
+            had_graphical_target=0
+        else
+            case $_sc_gt in
+                active) _sc_any_active=1 ;;
+                inactive|deactivating|failed) _sc_any_ended=1 ;;
+            esac
+        fi
+    fi
+    if test "$_sc_any_active" = 1; then
+        sc_state=active
+    elif test "$_sc_any_ended" = 1; then
+        sc_state=ended
+    fi
+}
+# Returns 0 only when BOTH the GPUI display is unreachable AND it stays so for
+# the session-dependent duration. Returns 1 (session alive) as soon as the
+# display answers. Optional $1 caps the poll count (e.g. during check_restart).
+session_ended_sh() {
+    _se_cap=${1:-}
+    if display_reachable_sh; then
+        session_control_state_sh
+        if test "$sc_state" != ended; then
+            return 1
+        fi
+        # Session control says ended, but display is still reachable: wait up to
+        # display_ended_live_polls (5 s) for it to drop; if it stays reachable,
+        # the session id says nothing -> forget it so the wait happens once.
+        _se_live_limit=$display_ended_live_polls
+        if test -n "$_se_cap" && test "$_se_cap" -lt "$_se_live_limit"; then
+            _se_live_limit=$_se_cap
+        fi
+        _se_l=0
+        while test "$_se_l" -lt "$_se_live_limit"; do
+            sleep "$display_poll_sleep"
+            if ! display_reachable_sh; then
+                break
+            fi
+            _se_l=$((_se_l + 1))
+        done
+        if display_reachable_sh; then
+            had_live_session=0
+            had_graphical_target=0
+            return 1
+        fi
+    fi
+    _se_i=0
+    while :; do
+        session_control_state_sh
+        case $sc_state in
+            ended) _se_limit=$display_ended_polls ;;
+            active) _se_limit=$display_active_polls ;;
+            *) _se_limit=$display_unknown_polls ;;
+        esac
+        if test -n "$_se_cap" && test "$_se_cap" -lt "$_se_limit"; then
+            _se_limit=$_se_cap
+        fi
+        if test "$_se_i" -ge "$_se_limit"; then
+            return 0
+        fi
+        sleep "$display_poll_sleep"
+        if display_reachable_sh; then
+            return 1
+        fi
+        _se_i=$((_se_i + 1))
+    done
+}
+# Created before the replacement and removed only when the helper confirms a
+# real startup failure or timeout on a live display (#4303). Its presence during
+# applying/probing recovery means the update was interrupted (logout, TERM,
+# SIGKILL, power cut, full disk) and must not be recorded as a failed build.
+clear_interrupted_marker() {
+    if test ! -L "$stage/apply-interrupted" && test -f "$stage/apply-interrupted"; then
+        rm -f -- "$stage/apply-interrupted" && sync -- "$stage" || :
+    fi
+}
+stop_on_logout_before_swap() {
+    trap - EXIT
+    echo 'Session ended before replacement; stopping update helper without replacing AppImage' >&2 || :
+    cleanup_unapplied || :
+    exec 9>&-
+    exit 0
+}
+stop_on_logout_after_swap() {
+    trap - EXIT
+    printf '%s\n' "$1" >&2 || :
+    exec 9>&-
+    exit 0
+}
 write_state() {
     (
         umask 077
         printf 'version=1\nstage=%s\nnew_sha256=%s\nold_sha256=%s\nphase=%s\nprobe_pid=%s\nprobe_start=%s\n' \
             "$stage_name" "$digest" "$original" "$1" "$2" "$3" > "$stage/apply-state.tmp"
-    )
-    sync -- "$stage/apply-state.tmp"
-    mv -f -- "$stage/apply-state.tmp" "$state"
-    sync -- "$parent"
+    ) || return 1
+    sync -- "$stage/apply-state.tmp" || return 1
+    mv -f -- "$stage/apply-state.tmp" "$state" || return 1
+    sync -- "$parent" || return 1
 }
 remove_state() {
     if test -e "$state" || test -L "$state"; then
         if is_owned_regular_0600 "$state"; then
             rm -f -- "$state"
-            sync -- "$parent"
+            sync -- "$parent" || :
         fi
     fi
 }
 restore_previous_copy() {
-    test ! -L "$target" && test -f "$target" || return 1
+    if ! restore_verified_copy; then
+        echo 'Could not safely restore the previous AppImage' >&2 || :
+        return 1
+    fi
+}
+restore_verified_copy() {
+    if test -L "$target" || test ! -f "$target" || ! actual=$(sha256sum < "$target"); then
+        reason='Installed AppImage is missing, linked or unreadable; leaving the backup in place'
+        target_changed=1
+        echo "$reason" || :
+        return 1
+    fi
+    actual=${actual%% *}
     test ! -L "$stage/previous.AppImage" && test -f "$stage/previous.AppImage" || return 1
-    actual=$(sha256sum < "$target") || return 1; actual=${actual%% *}
     if test "$actual" != "$digest"; then
-        echo 'Installed AppImage changed outside updater; leaving it and the backup in place'
+        reason='Installed AppImage changed outside updater; leaving it and the backup in place'
+        target_changed=1
+        echo "$reason" || :
         remove_state
         return 1
     fi
     prev_actual=$(sha256sum < "$stage/previous.AppImage") || return 1; prev_actual=${prev_actual%% *}
     test "$prev_actual" = "$original" || return 1
     mv -f -- "$stage/previous.AppImage" "$target" || return 1
-    sync -- "$target" "$parent" || return 1
-    restore_previous_build_record_sh "$stage" "$target"
-    remove_state
+    # That rename is the whole rollback (#4238).
+    restored_stage=$stage
+    finish_restore_sh "$stage"
+}
+# The journal mirror's tee writes the log asynchronously; give it a second.
+apply_log_has() {
+    _al_n=0
+    while test ! -L "$stage" && test ! -L "$stage/apply.log" && test -f "$stage/apply.log"; do
+        if grep -qF -- "$1" "$stage/apply.log" 2>/dev/null; then return 0; fi
+        _al_n=$((_al_n+1)); test "$_al_n" -le 10 || return 1
+        sleep 0.1
+    done
+    return 1
+}
+# Any unexpected set -e exit after the rename (including fsync or probe
+# setup) must be visible. Never retry an unverified target from this trap.
+restart_failed() {
+    exec 9>&-
+    printf '%s\n' "$1" >&2 || :
+    advice='Open Okilum again to recover.'
+    test -z "$target_changed" || advice='Download Okilum again instead of opening that file.'
+    if apply_log_has "$1"; then
+        advice="$advice Update log: $stage/apply.log"
+    else
+        advice="$advice The update log is not available."
+    fi
+    printf '%s\n' "$advice" >&2 || :
+    # The log can be unwritable or pruned by the reopened app, so the dialog
+    # carries the reason itself.
+    message="$1${reason:+
+Update stopped: $reason}
+$advice"
+    test -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" && display_reachable_sh || return 0
+    if command -v zenity >/dev/null 2>&1 &&
+        zenity --warning --no-markup --title="Okilum update recovery" --text="$message"; then
+        return 0
+    fi
+    if command -v kdialog >/dev/null 2>&1 &&
+        kdialog --title "Okilum update recovery" --sorry "$message"; then
+        return 0
+    fi
+    notify-send -u critical "Okilum update recovery" "$message" ||
+        xmessage -center "$message" || :
+}
+# A receipt is final. Observe only the restart, for $4 polls, without holding
+# the update lock, signalling the application or rolling back a confirmed build
+# on a later session exit. Status 0 is the user quitting, not a failure.
+check_restart() {
+    exec 9>&-
+    # From here a signal to this helper is not an update failure.
+    trap - EXIT
+    polls=$4
+    while child_alive "$1" "$2"; do
+        test "$polls" -gt 0 || return 0
+        polls=$((polls-1))
+        sleep 0.5
+    done
+    if test -n "${child_status:-}" && test "$1" = "$child"; then
+        rc=$child_status
+    else
+        wait "$1" && rc=0 || rc=$?
+    fi
+    if test "$rc" -eq "$refusal_shown"; then
+        # Its own window has told the user why, and the user closed it.
+        echo "$3 could not start and said so in its window (status $rc)" >&2 || :
+        return 0
+    fi
+    if test "$rc" -eq "$forced_exit"; then
+        # The user quit, and the quit limit ended a teardown that hung after
+        # every save was done (#4257).
+        echo "$3 was closed; its quit limit ended it (status $rc)" >&2 || :
+        return 0
+    fi
+    if test "$rc" -ne 0 && session_ended_sh 1; then
+        echo "$3 exited after session end (status $rc); skipping recovery dialog" >&2 || :
+        return 0
+    fi
+    test "$rc" -eq 0 || restart_failed "$3 exited during restart (status $rc)."
 }
 relaunch_previous() {
+    if session_ended_sh; then
+        trap - EXIT
+        echo 'Session ended before relaunch; stopping without starting Okilum' >&2 || :
+        exec 9>&-
+        return 0
+    fi
+    # Chosen once, while this helper still holds the update lock. After a
+    # refusal only $target itself was checksummed: use an unpacked build only
+    # if the record bound to that file names it, otherwise the AppImage.
+    if test -n "$restored_stage"; then
+        select_build_sh
+    else
+        bound_build_sh || build=
+        require_ready_sh
+    fi
     exec 9>&-
     unset APPIMAGE APPDIR LD_LIBRARY_PATH APPIMAGE_EXTRACT_AND_RUN OKILUM_APPIMAGE_UPDATE_RECEIPT
-    OKILUM_APPIMAGE_ROLLED_BACK="$stage" "$target" --appimage-extract-and-run "$@" </dev/null 9>&- &
+    (
+        trap - PIPE
+        if test -n "$restored_stage"; then
+            export OKILUM_APPIMAGE_ROLLED_BACK="$restored_stage"
+        fi
+        exec_build_sh "$@"
+    ) </dev/null 9>&- &
+    restored=$!
+    info=$(proc_stat_info "$restored") || info="gone 0"
+    relaunched='The installed version of Okilum'
+    test -z "$restored_stage" || relaunched='The restored version of Okilum'
+    check_restart "$restored" "${info#* }" "$relaunched" "$restored_polls"
 }
 commit_transaction() {
+    # The new window is open. Only now is there time to sync the unpacked files.
+    seal_unpacked_build_sh "$stage" || echo 'Could not seal the unpacked build' >&2 || :
+    commit_active_sh "$stage"
     printf 'committed\n' > "$stage/completed.tmp"
     sync -- "$stage/completed.tmp"
     mv -- "$stage/completed.tmp" "$stage/completed"
+    commit_incoming_build_record_sh "$target"
     if test -e "$state" || test -L "$state"; then
         if is_owned_regular_0600 "$state"; then
             rm -f -- "$state"
         fi
     fi
+    prune_unpacked_builds_sh
     sync -- "$stage" "$parent"
-    echo 'Startup confirmed; transaction committed and update lock released'
+    echo 'Startup confirmed; transaction committed and update lock released' || :
+    check_restart "$child" "$child_start" "The updated version of Okilum" "$updated_polls"
 }
 cleanup_unapplied() {
-    if test -f "$stage/previous.AppImage" && test "$target" -ef "$stage/previous.AppImage"; then
+    if test ! -L "$stage/previous.AppImage" && test -f "$stage/previous.AppImage" && test "$target" -ef "$stage/previous.AppImage"; then
         rm -f -- "$stage/previous.AppImage"
-        sync -- "$stage"
-        remove_state
+        sync -- "$stage" || :
+        clear_incoming_build_record_sh "$target"
+        remove_state || :
     fi
 }
+refuse_before_swap() {
+    trap - EXIT
+    # Why, as a launch_notice.rs code for the relaunched app, then for the log.
+    export OKILUM_APPIMAGE_UPDATE_REFUSED="$1"
+    reason=$2
+    shift 2
+    printf '%s\n' "$reason" >&2 || :
+    cleanup_unapplied || :
+    if test ! -L "$target" && test -f "$target" && test -x "$target" &&
+        actual=$(sha256sum < "$target" 2>/dev/null) &&
+        test "${actual%% *}" = "$original"; then
+        relaunch_previous "$@"
+        exit 1
+    fi
+    target_changed=1
+    restart_failed 'The installed Okilum file changed or could not be verified, so it was not started.'
+    exit 1
+}
+# Asked only after a failed write. The shell reports just "I/O error"; these
+# tools name a full disk or an exhausted quota (#4235). mktemp creates a new file
+# exclusively, so nothing already in the stage is opened, followed or removed.
+# (noclobber would not do: the shell still opens an existing FIFO and hangs.)
+no_space_left() {
+    test ! -L "$stage" && test -d "$stage" || return 1
+    if _ns_file=$(LC_ALL=C mktemp "$stage/space-check.XXXXXX" 2>&1); then
+        _ns_error=$(LC_ALL=C dd if=/dev/zero of="$_ns_file" bs=4096 count=1 conv=fsync 2>&1) && _ns_error=
+        rm -f -- "$_ns_file"
+    else
+        _ns_error=$_ns_file
+    fi
+    case $_ns_error in
+        *': No space left on device'*|*': Disk quota exceeded'*) return 0 ;;
+    esac
+    return 1
+}
+refuse_failed_write() {
+    write_error=$1
+    shift
+    if no_space_left; then
+        refuse_before_swap disk-full "No free disk space. $write_error" "$@"
+    fi
+    refuse_before_swap write-failed "$write_error" "$@"
+}
 trap cleanup_unapplied EXIT
-trap 'exit 1' HUP INT TERM
+# Session end before the swap: the installed file is untouched, so tidy up and
+# stop. Neither relaunch nor warn while the user is logging out.
+trap 'trap - EXIT; cleanup_unapplied; exit 1' HUP INT TERM
 # Gate (#3077): the app first moves this helper out of its service unit and
 # then closes the write end. Builtins only until here: no child process.
 if test -e /dev/fd/8; then
     read -r _ <&8 || :
     exec 8<&-
 fi
+if command -v timeout >/dev/null 2>&1; then
+    if command -v systemctl >/dev/null 2>&1 &&
+        test "$(run_bus_cmd_sh systemctl --user is-active graphical-session.target 2>/dev/null || :)" = active; then
+        had_graphical_target=1
+    fi
+    if test -n "${XDG_SESSION_ID:-}" && command -v loginctl >/dev/null 2>&1; then
+        _sc_init=$(run_bus_cmd_sh loginctl show-session "$XDG_SESSION_ID" -p State 2>/dev/null || :)
+        case $_sc_init in
+            State=active|State=online|State=active*|State=online*) had_live_session=1 ;;
+        esac
+    fi
+fi
+# A pending save can take longer than the limit and is never interrupted. The
+# update is refused then, but the user still asked for a restart: start the
+# installed version once the old process has gone (#4258). That process gave its
+# own start time, so another one that got its PID, even before the first look,
+# never holds this helper. Without a start time nothing tells them apart: wait
+# only for the first limit then, and start nothing.
+old_start=
+case $pid in *:*) old_start=${pid#*:}; pid=${pid%%:*} ;; esac
+test -n "$old_start" || close_give_up=$close_limit
+old_alive() {
+    kill -0 "$pid" 2>/dev/null || return 1
+    test -n "$old_start" || return 0
+    old_info=$(proc_stat_info "$pid") || return 1
+    case $old_info in Z*|X*) return 1 ;; esac
+    test "${old_info#* }" = "$old_start"
+}
 n=0
-while kill -0 "$pid" 2>/dev/null; do
-    n=$((n+1)); test "$n" -le 120 || { echo 'Shutdown timed out; original retained'; exit 1; }
+while old_alive; do
+    n=$((n+1))
+    test "$n" -ne $((close_limit+1)) || echo 'Shutdown timed out; original retained' || :
+    test "$n" -le "$close_give_up" || { echo 'Okilum is still closing; nothing was started'; exit 1; }
+    if test $((n % 5)) -eq 0 && session_ended_sh; then
+        stop_on_logout_before_swap
+    fi
     sleep 1
 done
+slow_close=
+test "$n" -le "$close_limit" || slow_close=1
 # Revalidate both the original inode and the staged bytes immediately before rename.
-test ! -L "$target" && test ! -L "$stage" && test ! -L "$stage/previous.AppImage" && test ! -L "$stage/new.AppImage" || { echo 'Unsafe link; refusing apply'; exit 1; }
-test "$target" -ef "$stage/previous.AppImage" || { echo 'Original changed; refusing apply'; exit 1; }
+# Only after the service gate and shutdown wait. Keep the original log
+# descriptor as tee's stdout. GNU tee -p continues writing there if journald
+# disconnects. Mirror stdout too so every refusal and status line reaches the journal.
+if test ! -L "$stage" && test -d "$stage" &&
+    command -v systemd-cat >/dev/null 2>&1 && tee -p </dev/null >/dev/null 2>&1 &&
+    mkfifo -m 600 "$stage/stderr.pipe" "$stage/journal.pipe"; then
+    (
+        rm -f -- "$stage/stderr.pipe" "$stage/journal.pipe"
+        exec systemd-cat -t okilum-appimage-update
+    ) 9>&- <"$stage/journal.pipe" &
+    # tee quits once the journal and the log are both lost. Keep reading until
+    # the last writer closes, so neither this helper nor the relaunched app is
+    # left with a dead stderr. The drain holds no lock, log or journal.
+    (
+        tee -p "$stage/journal.pipe" || :
+        exec cat >/dev/null 2>&1
+    ) 9>&- <"$stage/stderr.pipe" >&2 &
+    exec 2>"$stage/stderr.pipe"
+    exec 1>&2
+fi
+# Even without that reader a lost output is an ordinary write error, not a
+# signal. Launched applications get the default disposition back.
+trap '' PIPE
+trap 'refuse_before_swap unexpected "Okilum could not apply the update before replacement." "$@"' EXIT
+if session_ended_sh; then
+    stop_on_logout_before_swap
+fi
+test -z "$slow_close" || refuse_before_swap slow-close "Okilum took more than $close_limit seconds to close; refusing apply" "$@"
+test ! -L "$target" && test ! -L "$stage" && test ! -L "$stage/previous.AppImage" && test ! -L "$stage/new.AppImage" || refuse_before_swap unsafe-files 'Unsafe link; refusing apply' "$@"
+test "$target" -ef "$stage/previous.AppImage" || refuse_before_swap installed-unverified 'Original changed; refusing apply' "$@"
 if test -e "$state" || test -L "$state"; then
-    is_owned_regular_0600 "$state" || { echo 'Unsafe apply state; refusing apply'; exit 1; }
+    is_owned_regular_0600 "$state" || refuse_before_swap unsafe-files 'Unsafe apply state; refusing apply' "$@"
 fi
 # Hash stdin so checksum output never contains an escaped user pathname or a
 # newline-delimited checksum record built from one. Keep read/hash failures fatal.
-actual=$(sha256sum < "$stage/previous.AppImage"); actual=${actual%% *}
-test "$actual" = "$original" || exit 1
-actual=$(sha256sum < "$stage/new.AppImage"); actual=${actual%% *}
-test "$actual" = "$digest" || exit 1
-write_state applying 0 0
+actual=$(sha256sum < "$stage/previous.AppImage") || refuse_before_swap installed-unverified 'Could not verify original AppImage; refusing apply' "$@"
+actual=${actual%% *}
+test "$actual" = "$original" || refuse_before_swap installed-unverified 'Original AppImage checksum mismatch; refusing apply' "$@"
+test -f "$stage/new.AppImage" || refuse_before_swap download-damaged 'Staged AppImage missing; refusing apply' "$@"
+actual=$(sha256sum < "$stage/new.AppImage") || refuse_before_swap download-damaged 'Could not verify staged AppImage; refusing apply' "$@"
+actual=${actual%% *}
+test "$actual" = "$digest" || refuse_before_swap download-damaged 'Staged AppImage checksum mismatch; refusing apply' "$@"
+(
+    umask 077
+    printf 'pending\n' > "$stage/apply-interrupted.tmp"
+) &&
+    sync -- "$stage/apply-interrupted.tmp" &&
+    mv -f -- "$stage/apply-interrupted.tmp" "$stage/apply-interrupted" &&
+    sync -- "$stage" || refuse_failed_write 'Could not write apply interruption marker; refusing apply' "$@"
+write_state applying 0 0 || refuse_failed_write 'Could not write apply state; refusing apply' "$@"
 # With explicit operands and no -f, coreutils sync uses fsync per file,
 # never syncfs of the entire busy filesystem. Persist the rename directory too.
-mv -f -- "$stage/new.AppImage" "$target"
-trap - EXIT HUP INT TERM
+mv -f -- "$stage/new.AppImage" "$target" || refuse_failed_write 'Could not replace AppImage; refusing apply' "$@"
+trap 'restart_failed "Okilum could not finish the update or restart."' EXIT
+trap 'exit 1' HUP INT TERM
 sync -- "$target" "$(dirname -- "$target")"
-echo 'Applied; previous.AppImage is the manual rollback copy'
+new_build=
+if test "$target_name" = Okilum.AppImage && is_owned_regular_0600 "$stage/expected-build"; then
+    if looks_like_type2_appimage_sh "$target"; then
+        expected_build=$(cat -- "$stage/expected-build" | tr -d '[:space:]')
+        case $expected_build in
+            *[!0-9]*|'')
+                reason='Invalid expected build for unpacked activation'
+                printf '%s\n' "$reason" >&2 || :
+                session_ended_sh || clear_interrupted_marker
+                restore_previous_copy || exit 1
+                relaunch_previous "$@"
+                exit 0
+                ;;
+        esac
+        if ! unpack_target_into_stage_sh "$stage" "$target" ||
+            ! publish_unpacked_build_sh "$expected_build" "$stage"; then
+            reason='Unpacked activation failed'
+            printf '%s\n' "$reason; restoring previous AppImage" >&2 || :
+            session_ended_sh || clear_interrupted_marker
+            restore_previous_copy || exit 1
+            relaunch_previous "$@"
+            exit 0
+        fi
+        new_build=$expected_build
+    fi
+fi
+echo 'Applied; previous.AppImage is the manual rollback copy' || :
+if session_ended_sh; then
+    stop_on_logout_after_swap 'Session ended after replacement; leaving apply state for next start'
+fi
 unset APPIMAGE APPDIR LD_LIBRARY_PATH APPIMAGE_EXTRACT_AND_RUN
 # The application never inherits the transaction lock. A startup confirmation
 # commits this transaction; a later session exit must never trigger rollback.
@@ -1319,7 +1919,10 @@ helper_start=${helper_info#* }
         child_alive "$helper_pid" "$helper_start" || exit 1
         sleep 0.02
     done
-    OKILUM_APPIMAGE_UPDATE_RECEIPT="$stage" exec "$target" --appimage-extract-and-run "$@"
+    trap - PIPE
+    # The unconfirmed build is started by number; no record selects it yet.
+    build=$new_build
+    OKILUM_APPIMAGE_UPDATE_RECEIPT="$stage" exec_build_sh "$@"
 ) 9>&- &
 child=$!
 child_info=$(proc_stat_info "$child")
@@ -1329,8 +1932,12 @@ write_state probing "$child" "$child_start"
 n=0
 while test ! -f "$stage/started" && child_alive "$child" "$child_start"; do
     n=$((n+1)); test "$n" -le 60 || {
+        if session_ended_sh; then
+            stop_on_logout_after_swap 'Session ended during startup confirmation; leaving apply state for next start'
+        fi
+        clear_interrupted_marker
         write_state timed_out "$child" "$child_start"
-        echo 'Startup confirmation timed out; application remains open, previous copy retained for manual recovery'
+        echo 'Startup confirmation timed out; application remains open, previous copy retained for manual recovery' || :
         exec 9>&-
         if offer_live_recovery_sh "$target" "$stage" "$child"; then
             if test ! -L "$lock" && test -f "$lock" && is_owned_regular_0600 "$lock"; then
@@ -1347,12 +1954,15 @@ while test ! -f "$stage/started" && child_alive "$child" "$child_start"; do
                         exit 0
                     fi
                     if ! child_alive "$child" "$child_start" && restore_previous_copy; then
-                        echo 'User chose rollback after timeout; previous AppImage restored and launched'
+                        echo 'User chose rollback after timeout; previous AppImage restored and launched' || :
                         relaunch_previous "$@"
                         exit 0
                     fi
                 fi
             fi
+        elif child_alive "$child" "$child_start"; then
+            # The user chose to keep waiting for the live probe.
+            trap - EXIT
         fi
         exit 1
     }
@@ -1367,23 +1977,559 @@ if test -f "$stage/started"; then
     commit_transaction
     exit 0
 fi
-echo "Updated application exited before startup confirmation ($child_status); restoring previous AppImage"
+if test "$child_status" = "$handed_over"; then
+    # An installed version that the user opened meanwhile owns the instance lock
+    # (#4252). The new build never got to a window, so nothing shows that it
+    # works: take it back, but say why. Its arguments are open in the running
+    # version, so there is nothing to start.
+    reason='Okilum was opened while the update was being installed, so the update was not installed. The Okilum that is open keeps working. Check for updates to try again.'
+    printf '%s\n' "$reason" >&2 || :
+    restore_previous_copy || exit 1
+    trap - EXIT
+    exec 9>&-
+    recovery_notice_sh "$reason" </dev/null >/dev/null 2>&1 || :
+    exit 0
+fi
+if session_ended_sh; then
+    stop_on_logout_after_swap "Session ended during startup probe ($child_status); leaving apply state for next start"
+fi
+clear_interrupted_marker
+reason="Updated application exited before startup confirmation ($child_status)"
+printf '%s\n' "$reason; restoring previous AppImage" >&2 || :
 # Do not clobber another install/update made while the child was starting.
 restore_previous_copy || exit 1
 relaunch_previous "$@"
 
-"#
-);
+"#;
+
+pub(crate) fn apply_script() -> &'static str {
+    static SCRIPT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SCRIPT.get_or_init(|| {
+        format!(
+            "{}{}{}",
+            APPLY_PREFIX,
+            unpacked::SHELL_HELPERS,
+            APPLY_SUFFIX
+        )
+    })
+}
+
+/// The first start of an update ends with this status when another Okilum owns
+/// the instance lock and has taken over its request (#4252). That says nothing
+/// about the update, so APPLY must not take it for a user's quit or a crash.
+pub const HANDED_OVER_EXIT: i32 = 75;
+
+/// The start was refused, a window said why, and the user closed it. Whoever
+/// started this process has nothing to add. A window that did not open, or a
+/// crash while it is open, ends with another status.
+pub const REFUSAL_SHOWN_EXIT: i32 = 76;
+
+/// Whether APPLY started this process as the first start of an update.
+pub fn is_update_start() -> bool {
+    std::env::var_os("OKILUM_APPIMAGE_UPDATE_RECEIPT").is_some()
+}
+
+const RECEIPT_RETRY: Duration = Duration::from_secs(2);
 
 /// Acknowledge a replacement only after the new GUI has a window. This receipt
 /// never supplies trust/feeds; it can only confirm this executable's identity.
-pub fn confirm_startup(build: &str, source: &str) -> Result<bool> {
+///
+/// Without the receipt the next start restores the previous version. So a
+/// failed write is repeated while this process runs, also when the helper has
+/// given up (#4253); `delayed` hears of the first failure. Call it on a thread
+/// of its own. An identity that does not match is an error at once.
+pub fn confirm_startup(
+    build: &str,
+    source: &str,
+    delayed: impl FnOnce(&anyhow::Error),
+) -> Result<bool> {
     let Some(directory) = std::env::var_os("OKILUM_APPIMAGE_UPDATE_RECEIPT") else {
         return Ok(false);
     };
     let directory = PathBuf::from(directory);
-    let target = Target::detect()?;
-    let metadata = fs::symlink_metadata(&directory)?;
+    let mut delayed = Some(delayed);
+    let mut verified = None;
+    let (target, build) = loop {
+        let written = (|| {
+            if verified.is_none() {
+                verified = Some(verify_receipt(&directory, build, source)?);
+            }
+            let (target, _) = verified.as_ref().unwrap();
+            let current = fs::symlink_metadata(&target.path)?;
+            ensure!(
+                (current.dev(), current.ino()) == (target.dev, target.ino),
+                "The updated AppImage was replaced"
+            );
+            write_started(&directory)
+        })();
+        let Err(error) = written else {
+            break verified.unwrap();
+        };
+        // Only the disk can change its mind; a removed stage does not return.
+        let temporary = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .is_some_and(|cause| cause.kind() != std::io::ErrorKind::NotFound);
+        if !temporary {
+            return Err(error);
+        }
+        if let Some(delayed) = delayed.take() {
+            delayed(&error);
+        }
+        std::thread::sleep(RECEIPT_RETRY);
+    };
+    if let Ok(install_lock) = installation::lock_install_if_managed(&target.path) {
+        // A receipt start skips enter_managed; refresh the launcher here or an
+        // older one stays (#3910 F5). The install lock is enough: the helper,
+        // which may still hold the update lock, never writes it (#4238).
+        if install_lock.is_some() {
+            if let Err(error) = installation::refresh_managed_launcher_locked(&target.path) {
+                eprintln!("AppImage launcher refresh: {error:#}");
+            }
+        }
+        if let Ok(_lock) = update_lock(&target.path) {
+            if target.unchanged().is_ok() {
+                let _ = installation::commit_build_for_identity(
+                    &target.path,
+                    build,
+                    target.dev,
+                    target.ino,
+                );
+                if let Some(parent) = target.path.parent() {
+                    let _ = recovery::commit_and_clear_state(&directory, &target.path, parent);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Path to the bundled `gpgv` binary beside the running executable.
+pub fn gpgv_path() -> Result<PathBuf> {
+    Ok(std::env::current_exe()?
+        .parent()
+        .context("Missing AppDir")?
+        .join("gpgv"))
+}
+
+/// Run a blocking network/check step on a helper thread with a hard deadline.
+pub fn check_before<T: Send + 'static>(
+    deadline: Instant,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    ensure!(Instant::now() < deadline, "The update check timed out");
+    let (finished, result) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new().spawn(move || {
+        let _ = finished.send(work());
+    })?;
+    match result.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(result) if Instant::now() < deadline => result,
+        Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            anyhow::bail!("The update check timed out")
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            anyhow::bail!("The update check stopped unexpectedly")
+        }
+    }
+}
+
+/// Run recovery, target detection, HTTP setup and channel discovery under `deadline`.
+pub fn discover_channel_for_check(
+    preference: &Path,
+    current: u64,
+    source_commit: &str,
+    verifier: &Path,
+    allow_doh: bool,
+    deadline: Instant,
+    metadata_deadline: Instant,
+) -> Result<(Target, UpdateHttp, channel::Resolution)> {
+    let preference = preference.to_path_buf();
+    let verifier = verifier.to_path_buf();
+    let source = source_commit.to_owned();
+    check_before(deadline, move || {
+        recover_interrupted()?;
+        let target = Target::detect()?;
+        let http = UpdateHttp::for_check(allow_doh, metadata_deadline)?;
+        let resolution = channel::discover(
+            &preference,
+            current,
+            &source,
+            &verifier,
+            &http,
+            metadata_deadline,
+        )?;
+        Ok((target, http, resolution))
+    })
+}
+
+/// Run recovery, target detection, HTTP setup, channel resolution and release
+/// check under `deadline`, returning `None` if `is_suppressed()` became true
+/// before the release check.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn discover_and_check_release(
+    preference: &Path,
+    current: u64,
+    source_commit: &str,
+    verifier: &Path,
+    allow_doh: bool,
+    deadline: Instant,
+    metadata_deadline: Instant,
+    on_channel: impl FnOnce(channel::Channel, bool),
+    is_suppressed: impl FnOnce() -> bool,
+) -> Result<Option<(Target, UpdateHttp, bool, Option<Release>)>> {
+    let (target, http, resolution) = discover_channel_for_check(
+        preference,
+        current,
+        source_commit,
+        verifier,
+        allow_doh,
+        deadline,
+        metadata_deadline,
+    )?;
+    let used_fallback_dns = http.used_fallback_dns();
+    let chosen = resolution.commit(preference)?;
+    on_channel(chosen, used_fallback_dns);
+    if is_suppressed() {
+        return Ok(None);
+    }
+    let beta = chosen == channel::Channel::Beta;
+    let (v, h) = (verifier.to_path_buf(), http.clone());
+    let release = check_before(deadline, move || {
+        check(beta, current, &v, &h, metadata_deadline)
+    })?;
+    Ok(Some((target, http, beta, release)))
+}
+
+/// Run one AppImage check/download cycle inside `GUARD`, applying the
+/// remembered failed-update policy and emitting all status updates via `publish`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_check_worker(
+    id: CheckId,
+    guard: &RefusalGuard<Staged>,
+    failed: &FailedUpdateTracker,
+    preference: PathBuf,
+    current_version: &str,
+    source_commit: &str,
+    allow_doh: bool,
+    download: bool,
+    deadline: Instant,
+    metadata_deadline: Instant,
+    on_channel: impl FnOnce(channel::Channel, bool),
+    begin_download: impl FnOnce() -> std::sync::Arc<std::sync::atomic::AtomicBool>,
+    finish_download: impl FnOnce(Box<dyn FnOnce(bool) + '_>),
+    publish: impl Fn(CheckNotice),
+) {
+    let publish = &publish;
+    let mut replacing = false;
+    let result = (|| -> Result<()> {
+        let verifier = gpgv_path()?;
+        let Some((target, http, beta, release)) = discover_and_check_release(
+            &preference,
+            current_version.parse()?,
+            source_commit,
+            &verifier,
+            allow_doh,
+            deadline,
+            metadata_deadline,
+            on_channel,
+            || guard.suppressed(id),
+        )?
+        else {
+            return Ok(());
+        };
+        match release {
+            Some(release) => {
+                let (should_download, failed_last_time) = match guard.decide_release(
+                    id,
+                    &release,
+                    failed,
+                    download,
+                    |staged, f| f.matches_release(staged.release()),
+                    publish,
+                ) {
+                    GuardDecision::Done => return Ok(()),
+                    GuardDecision::Proceed {
+                        should_download,
+                        failed_last_time,
+                    } => (should_download, failed_last_time),
+                };
+                let previous = match guard.claim_stage_with_failure(
+                    id,
+                    failed_last_time,
+                    |staged| staged.release() == &release,
+                    |staged| staged.release().build == release.build,
+                    publish,
+                ) {
+                    StageClaim::Suppressed | StageClaim::Unchanged => return Ok(()),
+                    StageClaim::BuildConflict => anyhow::bail!(
+                        "The signed identity for this update build changed. Check for updates again"
+                    ),
+                    StageClaim::Replace(previous) => previous,
+                };
+                replacing = previous.is_some();
+                if !should_download {
+                    drop(previous);
+                    guard.publish_available_outcome(
+                        id,
+                        release.version,
+                        replacing,
+                        failed_last_time,
+                        publish,
+                    );
+                    return Ok(());
+                }
+                let token = begin_download();
+                if !guard.begin_download(id, token.clone(), replacing, publish) {
+                    drop(previous);
+                    finish_download(Box::new(|_| {}));
+                    return Ok(());
+                }
+                let staged = Staged::prepare_cancellable(
+                    previous,
+                    target,
+                    release,
+                    beta,
+                    &verifier,
+                    &http,
+                    &token,
+                    |percent| guard.progress(id, &token, percent, publish),
+                );
+                let mut staged = Some(staged);
+                finish_download(Box::new(move |cancelled| {
+                    if let Some(staged) = staged.take() {
+                        guard.finish_download_with_failure(
+                            id,
+                            staged,
+                            cancelled,
+                            replacing,
+                            failed_last_time,
+                            publish,
+                        );
+                    }
+                }));
+            }
+            None => guard.publish_up_to_date(id, publish),
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let reason = format!("{error}. The original AppImage has been retained.");
+        guard.publish_error(id, reason, replacing, publish);
+    }
+}
+
+/// Read and cache the current AppImage update channel label.
+pub fn channel_label(
+    cache: &std::sync::Mutex<Option<channel::Channel>>,
+    preference: Result<PathBuf>,
+) -> &'static str {
+    let mut current = cache.lock().unwrap();
+    if current.is_none() {
+        *current = preference
+            .ok()
+            .and_then(|p| channel::read(&p).ok().flatten());
+    }
+    current.map_or("Not determined", channel::Channel::label)
+}
+
+/// Take the waiting staged update from `guard`, record its folder for error
+/// reporting, and arm the apply helper with `args`.
+pub fn arm_pending(
+    guard: &RefusalGuard<Staged>,
+    args: &[OsString],
+    folder: &mut Option<PathBuf>,
+) -> Result<PathBuf> {
+    let staged = guard
+        .take_pending()
+        .ok_or_else(|| anyhow::anyhow!("Check for updates again"))?;
+    *folder = staged.folder().map(Into::into);
+    staged.arm(args)
+}
+
+/// Format the waiting staged update's identity key (`channel:build:sha256`).
+pub fn ready_package_key(guard: &RefusalGuard<Staged>) -> Option<String> {
+    guard.map_pending(|staged| {
+        let r = staged.release();
+        format!("{}:{}:{}", r.channel, r.build, r.sha256)
+    })
+}
+
+/// Record or reload a rollback event under `guard`, invalidating matching
+/// automatic work and invoking `on_outcome` while holding `guard`'s lock.
+pub fn handle_rollback_event(
+    guard: &RefusalGuard<Staged>,
+    restart_requested: bool,
+    load: impl FnOnce() -> (Option<FailedUpdate>, RollbackEventOutcome),
+    on_outcome: impl FnOnce(RefuseOutcome, RollbackEventOutcome),
+) -> bool {
+    let mut hold = false;
+    guard.rollback_failed_build(
+        restart_requested,
+        load,
+        |s, f| f.matches_release(s.release()),
+        |outcome, ev| {
+            hold = !ev.identity_known && ev.show_notice;
+            on_outcome(outcome, ev);
+        },
+    );
+    hold
+}
+
+/// Save a Beta/Stable channel selection to `preference` and return the chosen [`channel::Channel`].
+pub fn save_channel_choice(preference: &Path, beta: bool) -> Result<channel::Channel> {
+    let chosen = if beta {
+        channel::Channel::Beta
+    } else {
+        channel::Channel::Stable
+    };
+    channel::save(preference, chosen)?;
+    Ok(chosen)
+}
+
+/// Spawn the background AppImage check worker, handling thread-spawn failure
+/// and queued manual follow-ups via `on_follow_up`.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_check_worker(
+    id: CheckId,
+    guard: &'static RefusalGuard<Staged>,
+    failed: &'static FailedUpdateTracker,
+    busy: &'static std::sync::atomic::AtomicBool,
+    preference: Result<PathBuf>,
+    current_version: &'static str,
+    source_commit: &'static str,
+    allow_doh: bool,
+    download: bool,
+    check_timeout: Duration,
+    metadata_timeout: Duration,
+    on_channel: impl FnOnce(channel::Channel, bool) + Send + 'static,
+    begin_download: impl FnOnce() -> std::sync::Arc<std::sync::atomic::AtomicBool> + Send + 'static,
+    finish_download: impl FnOnce(Box<dyn FnOnce(bool) + '_>) + Send + 'static,
+    publish: fn(CheckNotice),
+    on_follow_up: fn(QueuedManual),
+) -> bool {
+    let deadline = Instant::now() + check_timeout;
+    let worker = std::thread::Builder::new().spawn(move || {
+        match preference {
+            Ok(pref) => run_check_worker(
+                id,
+                guard,
+                failed,
+                pref,
+                current_version,
+                source_commit,
+                allow_doh,
+                download,
+                deadline,
+                deadline - (check_timeout - metadata_timeout),
+                on_channel,
+                begin_download,
+                finish_download,
+                publish,
+            ),
+            Err(error) => guard.publish_error(
+                id,
+                format!("{error}. The original AppImage has been retained."),
+                false,
+                publish,
+            ),
+        }
+        if let Some(q) = guard.end_queued(id, || {
+            busy.store(false, std::sync::atomic::Ordering::SeqCst)
+        }) {
+            on_follow_up(q);
+        }
+    });
+    if let Err(error) = worker {
+        guard.publish_error(
+            id,
+            format!("The update check could not start: {error}"),
+            false,
+            publish,
+        );
+        if let Some(q) = guard.end_queued(id, || {
+            busy.store(false, std::sync::atomic::Ordering::SeqCst)
+        }) {
+            on_follow_up(q);
+        }
+        return false;
+    }
+    true
+}
+
+/// Spawn the one-time startup confirmation thread for an update receipt start.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_confirm_startup(
+    started: &'static std::sync::atomic::AtomicBool,
+    confirmed: &'static std::sync::atomic::AtomicBool,
+    failed: &'static FailedUpdateTracker,
+    failed_path: Option<PathBuf>,
+    build: &'static str,
+    source: &'static str,
+    on_error: fn(String),
+    on_delayed_cleared: fn(),
+    on_install_record_error: fn(&anyhow::Error),
+) {
+    use std::sync::atomic::Ordering;
+    if std::env::var_os("OKILUM_APPIMAGE_UPDATE_RECEIPT").is_none()
+        || started.swap(true, Ordering::SeqCst)
+    {
+        return;
+    }
+    std::thread::spawn(move || {
+        let Some(delayed) = confirm_startup_messages(build, source, on_error) else {
+            return;
+        };
+        if delayed {
+            on_delayed_cleared();
+        }
+        if let Err(error) = record_confirmed_running(build) {
+            on_install_record_error(&error);
+        }
+        failed.clear_if_running(build.parse().ok(), source, failed_path.as_deref());
+        confirmed.store(true, Ordering::SeqCst);
+    });
+}
+
+/// Confirm an update start and report delayed/failed messages to `on_error`.
+/// Returns `Some(was_delayed)` on confirmation, `None` on fatal failure.
+pub fn confirm_startup_messages(
+    build: &str,
+    source: &str,
+    mut on_error: impl FnMut(String),
+) -> Option<bool> {
+    let mut delayed = false;
+    let confirmed = confirm_startup(build, source, |error| {
+        delayed = true;
+        on_error(format!(
+            "Okilum could not record that this update works: {error:#}. It keeps trying. If you quit before that, the previous version may come back."
+        ));
+    });
+    if let Err(error) = confirmed {
+        on_error(format!(
+            "Update startup confirmation failed: {error}. Run with {RESTORE_FLAG} or restore previous.AppImage beside this file."
+        ));
+        return None;
+    }
+    Some(delayed)
+}
+
+/// Record the running managed build after `confirm_startup` succeeds (#2455).
+pub fn record_confirmed_running(build: &str) -> Result<()> {
+    if let (Some(home), Some(image), Ok(build)) = (
+        std::env::var_os("HOME"),
+        std::env::var_os("APPIMAGE"),
+        build.parse::<u64>(),
+    ) {
+        installation::record_running(Path::new(&home), Path::new(&image), build)?;
+    }
+    Ok(())
+}
+
+/// The installed AppImage and its build, if the receipt directory expects
+/// exactly this executable.
+fn verify_receipt(directory: &Path, build: &str, source: &str) -> Result<(Target, u64)> {
+    let target = Target::identify(&Target::launched()?)?;
+    let metadata = fs::symlink_metadata(directory)?;
     ensure!(
         metadata.is_dir()
             && metadata.uid() == unsafe { libc::geteuid() }
@@ -1399,7 +2545,7 @@ pub fn confirm_startup(build: &str, source: &str) -> Result<bool> {
     );
     ensure!(
         matches!(
-            classify_stage_binding(&directory, &target.path),
+            classify_stage_binding(directory, &target.path),
             StageBinding::Owned | StageBinding::Unproven
         ),
         "Update receipt is bound to a different AppImage"
@@ -1408,16 +2554,33 @@ pub fn confirm_startup(build: &str, source: &str) -> Result<bool> {
     ensure!(
         expected.build.to_string() == build
             && expected.source == source
-            && expected.sha256 == sha(&target.path)?,
+            && expected.sha256 == target.hash,
         "Restarted AppImage identity mismatch"
     );
-    atomic_receipt(&directory.join("started"), b"startup confirmed\n")?;
-    if let Ok(_lock) = update_lock(&target.path) {
-        if let Some(parent) = target.path.parent() {
-            let _ = recovery::commit_and_clear_state(&directory, &target.path, parent);
+    installation::note_verified_running(&target.path, expected.build, target.dev, target.ino);
+    Ok((target, expected.build))
+}
+
+/// Only the existence of `started` counts. On a full disk the signature of the
+/// download, which nothing reads after arming, becomes it: a rename needs no
+/// space, and the user may quit before there is any (#4253). A failed sync is an
+/// error: the next call finds `started` and only repeats the sync.
+fn write_started(directory: &Path) -> Result<()> {
+    let started = directory.join("started");
+    let Err(error) = atomic_receipt(&started, b"startup confirmed\n") else {
+        return Ok(());
+    };
+    if !fs::symlink_metadata(&started).is_ok_and(|m| m.is_file()) {
+        let spent = directory.join("payload.sig");
+        if !fs::symlink_metadata(&spent).is_ok_and(|m| m.is_file())
+            || fs::rename(&spent, &started).is_err()
+        {
+            return Err(error);
         }
     }
-    Ok(true)
+    recovery::checkpoint("receipt-sync")?;
+    File::open(directory)?.sync_all()?;
+    Ok(())
 }
 
 /// Publish a complete receipt only after its contents are durable.
@@ -1574,7 +2737,7 @@ pub fn acceptance_entry(build: &str, source: &str) -> Option<Result<()>> {
             )?;
             drop(probe);
             ensure!(
-                confirm_startup(build, source)?,
+                confirm_startup(build, source, |_| ())?,
                 "Missing startup transaction"
             );
             atomic_receipt(&destination, &serde_json::to_vec(&receipt)?)?;
@@ -1605,6 +2768,34 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
+    // A fork in a sibling test can retain a writable executable until exec.
+    // The two mount-handle probes also need independent descriptor tables:
+    // at a soft limit of 1024 only one F_DUPFD can claim fd 1023.
+    pub(super) fn run_in_child(name: &str) -> bool {
+        use std::process::Stdio;
+        const CHILD: &str = "OKILUM_FIXTURE_CHILD";
+        if std::env::var(CHILD).as_deref() == Ok(name) {
+            println!("running fixture {name}");
+            return false;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, name)
+            // A sibling test may have it set right now, under a lock of this process.
+            .env_remove("OKILUM_TEST_UNPACK_ROOT")
+            .stdin(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains(&format!("running fixture {name}")),
+            "{name}: {}\n{stdout}",
+            output.status
+        );
+        true
+    }
+
     pub(super) fn release() -> Release {
         serde_json::from_value(serde_json::json!({
             "schema":1,"platform":"linux-appimage","channel":"beta",
@@ -1617,6 +2808,9 @@ mod tests {
     }
     #[test]
     fn cancelled_stream_drops_unarmed_stage_releases_lock_and_can_retry() {
+        if run_in_child("tests::cancelled_stream_drops_unarmed_stage_releases_lock_and_can_retry") {
+            return;
+        }
         use std::sync::atomic::{AtomicBool, Ordering};
         let dir = tempfile::tempdir().unwrap();
         let original = dir.path().join("Okilum.AppImage");
@@ -1649,7 +2843,15 @@ mod tests {
             "partial stage removed"
         );
         assert_eq!(fs::read(&original).unwrap(), b"original executable");
-        drop(update_lock(&original).expect("cancel releases the installation lock"));
+        // Another test's fork can hold the lock for a moment after its release.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while update_lock(&original).is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "cancel releases the installation lock"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         token.store(false, Ordering::Release);
         let mut output = Vec::new();
         copy_download(
@@ -1703,7 +2905,9 @@ mod tests {
     // A concurrent test can fork while fs::write still owns its writable fd.
     // CLOEXEC closes it on exec, but Linux can reject our probe before that.
     // Retry only kernel ETXTBSY; never hide permissions/noexec/fixture failures.
-    fn retry_text_busy<T>(operation: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    pub(super) fn retry_text_busy<T>(
+        operation: impl FnMut() -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
         let start = std::time::Instant::now();
         retry_text_busy_with(operation, || start.elapsed(), std::thread::sleep)
     }
@@ -1765,6 +2969,9 @@ mod tests {
 
     #[test]
     fn probe_recovers_after_real_writable_descriptor_closes() {
+        if run_in_child("tests::probe_recovers_after_real_writable_descriptor_closes") {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("probe");
         executable(&path, b"#!/bin/sh\nexit 0\n");
@@ -1810,6 +3017,9 @@ mod tests {
 
     #[test]
     fn abandoned_link_recovery_requires_private_stage_and_free_lock() {
+        if run_in_child("tests::abandoned_link_recovery_requires_private_stage_and_free_lock") {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("Okilum.AppImage");
         let digest = StageTarget::for_target(&target).unwrap().name_sha256;
@@ -2016,27 +3226,36 @@ mod tests {
 
     #[test]
     fn shutdown_timeout_and_term_remove_only_the_unapplied_backup_link() {
-        for signal in [false, true] {
+        let own = std::process::id();
+        // An older caller passes only the PID.
+        for (signal, old) in [
+            (false, recovery::process_identity(own)),
+            (false, own.to_string()),
+            (true, recovery::process_identity(own)),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let target = dir.path().join("Okilum.AppImage");
             executable(&target, b"original");
             let stage = stage_directory(&target).unwrap();
             fs::hard_link(&target, stage.path().join("previous.AppImage")).unwrap();
-            let ready = "trap 'exit 1' HUP INT TERM\n";
-            assert!(APPLY.contains(ready));
-            let mut body = APPLY.replace(
-                ready,
-                "trap 'exit 1' HUP INT TERM\nprintf ready > \"$stage/ready\"\n",
-            );
+            let ready = "trap 'trap - EXIT; cleanup_unapplied; exit 1' HUP INT TERM\n";
+            let script = apply_script();
+            assert!(script.contains(ready));
+            let mut body =
+                script.replace(ready, &format!("{ready}printf ready > \"$stage/ready\"\n"));
             if !signal {
-                assert!(body.contains("test \"$n\" -le 120"));
-                body = body
-                    .replace("-le 120", "-le 2")
-                    .replace("sleep 1", "sleep 0.01");
+                for (limit, short) in [
+                    ("close_limit=120", "close_limit=1"),
+                    ("close_give_up=3600", "close_give_up=3"),
+                ] {
+                    assert!(body.contains(limit));
+                    body = body.replace(limit, short);
+                }
+                body = body.replace("sleep 1", "sleep 0.01");
             }
             let log = File::create(stage.path().join("apply.log")).unwrap();
             let mut child = Command::new("/bin/sh")
-                .args(["-c", &body, "test", &std::process::id().to_string()])
+                .args(["-c", &body, "test", &old])
                 .arg(&target)
                 .arg(stage.path())
                 .args(["unused", "unused"])
@@ -2059,6 +3278,7 @@ mod tests {
             let log = fs::read_to_string(stage.path().join("apply.log")).unwrap();
             if !signal {
                 assert!(log.contains("Shutdown timed out"));
+                assert!(log.contains("nothing was started"));
             }
             assert_eq!(fs::read(&target).unwrap(), b"original");
             assert_eq!(fs::metadata(&target).unwrap().nlink(), 1);
@@ -2118,9 +3338,11 @@ sync() {
         let output = Command::new("/bin/sh")
             .current_dir(dir.path())
             .env("SYNC_CALLS", stage.join("sync-calls"))
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
             .args([
                 "-c",
-                &format!("{FILE_SYNC_ONLY}\n{APPLY}"),
+                &format!("{FILE_SYNC_ONLY}\n{}", apply_script()),
                 "test",
                 "2147483647",
             ])
@@ -2143,6 +3365,11 @@ sync() {
                 output
             );
             let calls = fs::read_to_string(stage.join("sync-calls")).unwrap();
+            let marker_pair = format!(
+                "{}\n{}\n",
+                stage.join("apply-interrupted.tmp").display(),
+                stage.display()
+            );
             let state_pair = format!(
                 "{}\n{}\n",
                 stage.join("apply-state.tmp").display(),
@@ -2151,7 +3378,7 @@ sync() {
             let target_pair = format!("{}\n{}\n", original.display(), parent.display());
             let expected = if committed {
                 format!(
-                    "{state_pair}{target_pair}{state_pair}{}\n{}\n{}\n",
+                    "{marker_pair}{state_pair}{target_pair}{state_pair}{}\n{}\n{}\n",
                     stage.join("completed.tmp").display(),
                     stage.display(),
                     parent.display(),
@@ -2160,14 +3387,17 @@ sync() {
                 // The independent installer owns the new file. The identity
                 // guard must stop before rollback, and clear stale apply state.
                 format!(
-                    "{state_pair}{target_pair}{state_pair}{}\n",
+                    "{marker_pair}{state_pair}{target_pair}{state_pair}{}\n{}\n",
+                    stage.display(),
                     parent.display()
                 )
             } else {
-                // Failed launch must persist both the restored image and its
-                // parent, then remove durable apply state and persist parent.
+                // Failed launch must clear the interruption marker, persist both
+                // the restored image and its parent, then remove durable apply
+                // state and persist parent.
                 format!(
-                    "{state_pair}{target_pair}{state_pair}{target_pair}{}\n",
+                    "{marker_pair}{state_pair}{target_pair}{state_pair}{}\n{target_pair}{}\n",
+                    stage.display(),
                     parent.display()
                 )
             };
@@ -2187,7 +3417,7 @@ sync() {
         }
         (
             fs::read(original).unwrap(),
-            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into_owned(),
         )
     }
     #[test]
@@ -2304,7 +3534,7 @@ sync() {
         let source = "a".repeat(40);
         match std::env::var(MODE).as_deref() {
             Ok("confirm") => {
-                assert!(confirm_startup("5010", &source).unwrap());
+                assert!(confirm_startup("5010", &source, |_| ()).unwrap());
                 return;
             }
             Ok("produce") => {}
@@ -2425,11 +3655,11 @@ trace_stage shell-start
 
 "#,
         );
-        let mut body = APPLY.to_string();
+        let mut body = apply_script().to_string();
         for (before, after) in [
             (
-                "n=0\nwhile kill",
-                "trace_stage shutdown-wait\nn=0\nwhile kill",
+                "n=0\nwhile old_alive",
+                "trace_stage shutdown-wait\nn=0\nwhile old_alive",
             ),
             (
                 "# Revalidate both",
@@ -2456,8 +3686,8 @@ trace_stage shell-start
                 "trace_stage post-rename-message\necho 'Applied;",
             ),
             (
-                "OKILUM_APPIMAGE_UPDATE_RECEIPT=",
-                "trace_stage child-spawn\nOKILUM_APPIMAGE_UPDATE_RECEIPT=",
+                "OKILUM_APPIMAGE_UPDATE_RECEIPT=\"$stage\" exec_build_sh",
+                "trace_stage child-spawn\nOKILUM_APPIMAGE_UPDATE_RECEIPT=\"$stage\" exec_build_sh",
             ),
             (
                 "if test -f \"$stage/started\"; then",
@@ -2522,6 +3752,8 @@ trace_stage shell-start
         assert_eq!(
             synced,
             vec![
+                stage.join("apply-interrupted.tmp"),
+                stage.clone(),
                 stage.join("apply-state.tmp"),
                 dir.path().to_path_buf(),
                 target.clone(),
@@ -2586,6 +3818,11 @@ trace_stage shell-start
 
     #[test]
     fn relaunched_build_and_helper_inherit_no_descriptor_into_the_old_image() {
+        if run_in_child(
+            "tests::relaunched_build_and_helper_inherit_no_descriptor_into_the_old_image",
+        ) {
+            return;
+        }
         use std::os::fd::AsRawFd;
         let dir = tempfile::tempdir().unwrap();
         let mount = dir.path().join("old-image-mount");
@@ -2621,7 +3858,7 @@ trace_stage shell-start
         let lock = File::create(&lockpath).unwrap();
         let log_path = dir.path().join("apply.log");
         let log = File::create(&log_path).unwrap();
-        let mut command = helper_command(&format!("{FILE_SYNC_ONLY}\n{APPLY}"));
+        let mut command = helper_command(&format!("{FILE_SYNC_ONLY}\n{}", apply_script()));
         command
             .env("SYNC_CALLS", stage.join("sync-calls"))
             .arg("2147483647")
@@ -2632,9 +3869,19 @@ trace_stage shell-start
             .stdout(log.try_clone().unwrap())
             .stderr(log);
         let (mut helper, _) = start_helper(command, lock.as_raw_fd(), false).unwrap();
-        let status = helper.wait().unwrap();
+        // The helper must face the same open mount handle as the control.
         close_fd(leaked);
-        let log = fs::read_to_string(&log_path).unwrap();
+        let status = helper.wait().unwrap();
+        // The journal mirror's tee writes apply.log and may outlive the helper
+        // by a moment, so the last line can land after it exits.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let log = loop {
+            let log = fs::read_to_string(&log_path).unwrap();
+            if log.contains("transaction committed") || std::time::Instant::now() >= deadline {
+                break log;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         assert!(status.success(), "{status}: {log}");
         assert!(log.contains("transaction committed"), "{log}");
         let new_fds = fs::read_to_string(stage.join("new-fds")).unwrap();
@@ -2657,6 +3904,10 @@ trace_stage shell-start
     /// no-/proc hard-limit walk must still mark it close-on-exec.
     #[test]
     fn descriptor_scan_fallback_marks_inherited_descriptors_close_on_exec() {
+        if run_in_child("tests::descriptor_scan_fallback_marks_inherited_descriptors_close_on_exec")
+        {
+            return;
+        }
         use std::os::unix::process::CommandExt;
         let dir = tempfile::tempdir().unwrap();
         let mount = dir.path().join("old-image-mount");
@@ -2774,7 +4025,7 @@ trace_stage shell-start
             let lock = File::create(dir.join("lock")).unwrap();
             let log = File::create(stage.join("apply.log")).unwrap();
             let own = cgroup_of("self").unwrap().unwrap_or_default();
-            let mut command = helper_command(APPLY);
+            let mut command = helper_command(apply_script());
             command
                 .arg(std::process::id().to_string())
                 .arg(&target)
@@ -3104,6 +4355,11 @@ trace_stage shell-start
 
     #[test]
     fn side_by_side_images_preserve_each_others_stages_backups_and_unproven_stages() {
+        if run_in_child(
+            "tests::side_by_side_images_preserve_each_others_stages_backups_and_unproven_stages",
+        ) {
+            return;
+        }
         use std::os::unix::ffi::OsStringExt;
 
         let dir = tempfile::tempdir().unwrap();
@@ -3310,7 +4566,7 @@ trace_stage shell-start
             "tests::confirm_startup_enforces_stage_binding_and_accepts_legacy_unproven_receipt";
         let source = "a".repeat(40);
         if std::env::var_os(MODE).is_some() {
-            match confirm_startup("5010", &source) {
+            match confirm_startup("5010", &source, |_| ()) {
                 Ok(true) => return,
                 Ok(false) => std::process::exit(3),
                 Err(_) => std::process::exit(2),
@@ -3400,5 +4656,369 @@ trace_stage shell-start
         .unwrap();
         symlink(&target_copy, sym_meta.join(STAGE_TARGET_FILE)).unwrap();
         assert_eq!(run_confirm(&app_a, &sym_meta).status.code(), Some(2));
+    }
+
+    /// A real child process paused inside `pre_exec` between `fork` and `exec`,
+    /// holding a duplicate of every parent file descriptor (including O_CLOEXEC
+    /// ones such as the update lock) until dropped.
+    struct ChildPausedBeforeExec {
+        release_write: Option<File>,
+        spawner: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ChildPausedBeforeExec {
+        fn spawn() -> Self {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            use std::os::unix::process::CommandExt;
+
+            let pipe = || -> (File, File) {
+                let mut fds = [0; 2];
+                assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+                unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) }
+            };
+            let (mut ready_read, ready_write) = pipe();
+            let (go_read, go_write) = pipe();
+            let ready_fd = ready_write.as_raw_fd();
+            let go_fd = go_read.as_raw_fd();
+
+            let spawner = std::thread::spawn(move || {
+                let mut cmd = Command::new("/bin/true");
+                // SAFETY: only async-signal-safe syscalls run between fork and exec.
+                unsafe {
+                    cmd.pre_exec(move || {
+                        let byte = *b"R";
+                        loop {
+                            let n = libc::write(ready_fd, byte.as_ptr().cast(), 1);
+                            if n == 1 {
+                                break;
+                            }
+                            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                        }
+                        let mut buf = [0u8; 1];
+                        loop {
+                            let n = libc::read(go_fd, buf.as_mut_ptr().cast(), 1);
+                            if n >= 0 {
+                                break;
+                            }
+                            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                        }
+                        Ok(())
+                    });
+                }
+                let status = cmd.status().expect("spawn /bin/true");
+                assert!(status.success());
+                drop((ready_write, go_read));
+            });
+
+            let mut ack = [0u8; 1];
+            ready_read
+                .read_exact(&mut ack)
+                .expect("child reached pre_exec");
+            assert_eq!(&ack, b"R");
+
+            Self {
+                release_write: Some(go_write),
+                spawner: Some(spawner),
+            }
+        }
+    }
+
+    impl Drop for ChildPausedBeforeExec {
+        fn drop(&mut self) {
+            use std::io::Write;
+            if let Some(mut write) = self.release_write.take() {
+                // Write a byte rather than relying on EOF: the forked child
+                // itself still holds a duplicate of `go_write` until exec.
+                let _ = write.write_all(b"G");
+            }
+            if let Some(spawner) = self.spawner.take() {
+                let _ = spawner.join();
+            }
+        }
+    }
+
+    #[test]
+    fn replacing_waiting_update_succeeds_while_child_holds_lock_before_exec() {
+        if run_in_child(
+            "tests::replacing_waiting_update_succeeds_while_child_holds_lock_before_exec",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Okilum.AppImage");
+        executable(&app, b"installed build");
+
+        let (signer, pubkey, fpr) = disposable_authority();
+        let fixture = dir.path().join("fixture");
+        fs::create_dir(&fixture).unwrap();
+        let rel_v1 = signed_fixture_release(signer.path(), &fixture, &fpr, 5010, b"payload v1");
+        let rel_v2 = signed_fixture_release(signer.path(), &fixture, &fpr, 5011, b"payload v2");
+
+        let fetch = |key: &str, output: &Path, limit: u64| -> Result<()> {
+            let src = fixture.join(key);
+            ensure!(fs::metadata(&src)?.len() <= limit);
+            fs::copy(src, output)?;
+            Ok(())
+        };
+
+        let staged_v1 = Staged::prepare_with(
+            Target::open(&app).unwrap(),
+            rel_v1,
+            Path::new("gpgv"),
+            &pubkey,
+            &fpr,
+            fetch,
+        )
+        .unwrap();
+
+        // Another thread forks a child (e.g. background unpack) while the
+        // waiting update holds the flock; the child has not reached exec yet.
+        let child = ChildPausedBeforeExec::spawn();
+
+        drop(staged_v1);
+        let staged_v2 = Staged::prepare_with(
+            Target::open(&app).unwrap(),
+            rel_v2,
+            Path::new("gpgv"),
+            &pubkey,
+            &fpr,
+            fetch,
+        )
+        .expect("replacing a waiting update must succeed while a child holds the old lock fd before exec");
+
+        assert_eq!(staged_v2.release().build, 5011);
+        assert_eq!(
+            fs::read(staged_v2.directory.path().join("new.AppImage")).unwrap(),
+            b"payload v2"
+        );
+        drop(child);
+        drop(staged_v2);
+    }
+
+    #[test]
+    fn replace_with_keeps_lock_held_across_replacement_and_releases_on_failure() {
+        const MODE: &str = "OKILUM_TEST_LOCK_PROBE";
+        const NAME: &str =
+            "tests::replace_with_keeps_lock_held_across_replacement_and_releases_on_failure";
+        if let Some(app) = std::env::var_os(MODE) {
+            match update_lock(Path::new(&app)) {
+                Ok(_lock) => return,
+                Err(error)
+                    if error
+                        .to_string()
+                        .contains("Another AppImage updater is active") =>
+                {
+                    std::process::exit(42);
+                }
+                Err(error) => panic!("unexpected lock error: {error:#}"),
+            }
+        }
+        if run_in_child(NAME) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Okilum.AppImage");
+        executable(&app, b"installed build");
+
+        let (signer, pubkey, fpr) = disposable_authority();
+        let fixture = dir.path().join("fixture");
+        fs::create_dir(&fixture).unwrap();
+        let rel_v1 = signed_fixture_release(signer.path(), &fixture, &fpr, 5010, b"payload v1");
+        let rel_v2 = signed_fixture_release(signer.path(), &fixture, &fpr, 5011, b"payload v2");
+        let rel_v3 = signed_fixture_release(signer.path(), &fixture, &fpr, 5012, b"payload v3");
+
+        let probe_other_process = |app: &Path| {
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(MODE, app)
+                .status()
+                .unwrap()
+        };
+
+        let fetch_ok = |key: &str, output: &Path, limit: u64| -> Result<()> {
+            let src = fixture.join(key);
+            ensure!(fs::metadata(&src)?.len() <= limit);
+            fs::copy(src, output)?;
+            Ok(())
+        };
+
+        let staged_v1 = Staged::prepare_with(
+            Target::open(&app).unwrap(),
+            rel_v1,
+            Path::new("gpgv"),
+            &pubkey,
+            &fpr,
+            fetch_ok,
+        )
+        .unwrap();
+        let old_stage_dir = staged_v1.directory.path().to_path_buf();
+
+        // Another thread forks a child while staged_v1 holds the lock.
+        let child = ChildPausedBeforeExec::spawn();
+
+        // Hand the held lock directly to the replacement preparation.
+        let probed_during_replace = std::cell::Cell::new(false);
+        let staged_v2 = staged_v1
+            .replace_with(
+                Target::open(&app).unwrap(),
+                rel_v2,
+                Path::new("gpgv"),
+                &pubkey,
+                &fpr,
+                |key, output, limit| {
+                    if !probed_during_replace.replace(true) {
+                        assert!(
+                            !old_stage_dir.exists(),
+                            "superseded unarmed stage must be removed before downloading replacement"
+                        );
+                        assert_eq!(
+                            probe_other_process(&app).code(),
+                            Some(42),
+                            "another process must stay excluded while replacing a waiting update"
+                        );
+                    }
+                    fetch_ok(key, output, limit)
+                },
+            )
+            .expect("replace_with must succeed while child holds old lock fd before exec");
+        assert!(probed_during_replace.get());
+        assert_eq!(staged_v2.release().build, 5011);
+        assert_eq!(
+            fs::read(staged_v2.directory.path().join("new.AppImage")).unwrap(),
+            b"payload v2"
+        );
+
+        // Now fail halfway through a second replacement while the child STILL
+        // holds a duplicate of the lock descriptor before exec.
+        let failed = staged_v2.replace_with(
+            Target::open(&app).unwrap(),
+            rel_v3,
+            Path::new("gpgv"),
+            &pubkey,
+            &fpr,
+            |_, output, _| {
+                fs::write(output, b"partial download")?;
+                anyhow::bail!("simulated download failure");
+            },
+        );
+        assert!(failed.is_err());
+        assert!(
+            private_stages(dir.path()).unwrap().is_empty(),
+            "halfway replacement failure must leave no stage behind"
+        );
+        assert_eq!(
+            fs::read(&app).unwrap(),
+            b"installed build",
+            "installed AppImage must stay untouched on failure"
+        );
+        assert!(
+            probe_other_process(&app).success(),
+            "halfway failure must release the lock even while child still holds old fd before exec"
+        );
+        drop(child);
+    }
+
+    #[test]
+    fn two_processes_exclude_each_other_and_halfway_failure_leaves_no_lock() {
+        const MODE: &str = "OKILUM_TEST_COMPETING_UPDATER";
+        const NAME: &str =
+            "tests::two_processes_exclude_each_other_and_halfway_failure_leaves_no_lock";
+        if let Some(app) = std::env::var_os(MODE) {
+            let app = PathBuf::from(app);
+            let result = Staged::prepare_with(
+                Target::open(&app).unwrap(),
+                release(),
+                Path::new("unused-gpgv"),
+                KEY,
+                FINGERPRINT,
+                |_, _, _| anyhow::bail!("fetch must not run when lock is held"),
+            );
+            match result {
+                Err(error)
+                    if error
+                        .to_string()
+                        .contains("Another AppImage updater is active") =>
+                {
+                    std::process::exit(42);
+                }
+                Err(error) if error.to_string().contains("fetch must not run") => {
+                    std::process::exit(0);
+                }
+                Ok(_) => panic!("unexpected competing updater success"),
+                Err(error) => panic!("unexpected competing updater error: {error:#}"),
+            }
+        }
+        if run_in_child(NAME) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Okilum.AppImage");
+        executable(&app, b"installed build");
+
+        let (signer, pubkey, fpr) = disposable_authority();
+        let fixture = dir.path().join("fixture");
+        fs::create_dir(&fixture).unwrap();
+        let rel_v1 = signed_fixture_release(signer.path(), &fixture, &fpr, 5010, b"payload v1");
+        let rel_v2 = signed_fixture_release(signer.path(), &fixture, &fpr, 5011, b"payload v2");
+
+        let run_competing_process = || {
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(MODE, &app)
+                .status()
+                .unwrap()
+        };
+
+        let staged = Staged::prepare_with(
+            Target::open(&app).unwrap(),
+            rel_v1,
+            Path::new("gpgv"),
+            &pubkey,
+            &fpr,
+            |key, output, limit| {
+                let src = fixture.join(key);
+                ensure!(fs::metadata(&src)?.len() <= limit);
+                fs::copy(src, output)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            run_competing_process().code(),
+            Some(42),
+            "second process must be excluded while a waiting update holds the lock"
+        );
+
+        drop(staged);
+        assert!(
+            run_competing_process().success(),
+            "second process must acquire the lock once the waiting update is dropped"
+        );
+
+        // Failure halfway through preparation leaves no lock behind and the
+        // installed AppImage untouched.
+        let failed = Staged::prepare_with(
+            Target::open(&app).unwrap(),
+            rel_v2,
+            Path::new("gpgv"),
+            &pubkey,
+            &fpr,
+            |_, output, _| {
+                fs::write(output, b"partial")?;
+                anyhow::bail!("network interrupted");
+            },
+        );
+        assert!(failed.is_err());
+        assert!(private_stages(dir.path()).unwrap().is_empty());
+        assert_eq!(fs::read(&app).unwrap(), b"installed build");
+        assert!(
+            run_competing_process().success(),
+            "second process must acquire the lock after a halfway preparation failure"
+        );
     }
 }

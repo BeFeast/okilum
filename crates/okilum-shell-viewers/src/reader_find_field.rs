@@ -92,7 +92,10 @@ pub fn render(target: &Target, presentation: Presentation, cx: &App) -> AnyEleme
         })
         .rounded(px(if floating { 8. } else { 6. }));
     row = if floating {
-        row.absolute()
+        // The bar covers header buttons, and a menu opens on the press alone, so
+        // no press may reach them (#4236). The wheel still scrolls the note.
+        row.block_mouse_except_scroll()
+            .absolute()
             .top(px(10.))
             .right(px(18.))
             .py_1()

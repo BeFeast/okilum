@@ -14,7 +14,9 @@ Starting an embed stops the previously active embed. Scrolling an embed out
 of view or navigating away stops it, and returning requires another explicit
 Play. Explicit Play starts FFmpeg from PATH with a container-specific
 demuxer whitelist (`mov`, `avi`, `matroska`) to decode the first playable video
-stream at 480 × 270 and 12 frames per second, and plays the primary audio track
+stream at 30 frames per second, skipping obsolete frames when a newer frame is
+ready. File playback uses the native display size up to a 3840-pixel long edge.
+The player sends the primary audio track
 through the existing rodio/CPAL output path (Symphonia for MP4, host FFmpeg PCM
 for AVI and MKV), synchronized by a shared playback clock with bounded decode
 queues and per-frame stall timeouts. Clips without an audio track show **No

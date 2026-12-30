@@ -16,6 +16,7 @@ const SAFE_SCAN: usize = 4096;
 #[derive(Clone)]
 pub(super) struct NativeAscii {
     pub(super) boundaries: Vec<usize>,
+    fixed: Option<f32>,
     /// The line width after each word, summed in native order: `widths[k]`
     /// covers the words ending at `boundaries[1..=k]`; `widths[0]` is zero.
     widths: Vec<f32>,
@@ -27,11 +28,32 @@ pub(super) struct NativeAscii {
 thread_local! {
     /// Bytes given to line-break analysis on this thread (#2803 regression).
     pub(super) static WORD_SCAN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static REPLAY_CHECK_TIME: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
 }
 
 fn count_scan(_bytes: usize) {
     #[cfg(test)]
     WORD_SCAN_BYTES.with(|n| n.set(n.get() + _bytes));
+}
+
+fn fixed_position(index: usize, advance: f32) -> Pixels {
+    gpui::px((index as f64 * f64::from(advance)) as f32)
+}
+
+fn fixed_advance(layout: &LineLayout, advances: &[f32]) -> Option<f32> {
+    let [run] = layout.runs.as_slice() else {
+        return None;
+    };
+    let step = advances[run.glyphs.first()?.id.0 as usize];
+    (step > 0.
+        && run.glyphs.len() == layout.len
+        && run.glyphs.iter().enumerate().all(|(index, glyph)| {
+            glyph.index == index
+                && !glyph.is_emoji
+                && glyph.position.y == Pixels::ZERO
+                && advances[glyph.id.0 as usize] == step
+        }))
+    .then_some(step)
 }
 
 impl NativeAscii {
@@ -56,23 +78,68 @@ impl NativeAscii {
         let mut copy = copy_layout(layout);
         let mut widths = Vec::with_capacity(boundaries.len());
         widths.push(0.);
+        let mut run_glyphs: Vec<Vec<_>> = copy
+            .runs
+            .iter_mut()
+            .map(|r| std::mem::take(&mut r.glyphs).into_vec())
+            .collect();
         let width = replay(
+            None,
             &advances,
             &boundaries,
             0,
             (0., 0.),
-            copy.runs.iter_mut().flat_map(|r| &mut r.glyphs),
+            run_glyphs.iter_mut().flat_map(|g| g.iter_mut()),
             &mut widths,
         );
+        for (run, glyphs) in copy.runs.iter_mut().zip(run_glyphs) {
+            run.glyphs = gpui::ShapedGlyphs::from_vec(glyphs);
+        }
         copy.width = gpui::px(width);
         // This admission check covers font-specific kerning, offsets, glyph
         // ordering, native word boundaries and the platform's accumulation.
-        exact_geometry(&copy, layout).then(|| Self {
+        let accumulated = exact_geometry(&copy, layout);
+        let fixed =
+            if previous.is_none() && (cfg!(target_os = "macos") || (cfg!(test) && !accumulated)) {
+                fixed_advance(layout, &advances).filter(|&step| {
+                    layout.width == fixed_position(layout.len, step)
+                        && layout.runs[0]
+                            .glyphs
+                            .iter()
+                            .all(|glyph| glyph.position.x == fixed_position(glyph.index, step))
+                })
+            } else {
+                None
+            };
+        if let Some(step) = fixed {
+            for (width, &end) in widths.iter_mut().zip(&boundaries) {
+                *width = f32::from(fixed_position(end, step));
+            }
+        }
+        (accumulated || fixed.is_some()).then(|| Self {
             boundaries,
+            fixed,
             widths,
             advances: advances.into(),
             pairs: pairs.known,
         })
+    }
+
+    pub(super) fn accepts_piece(&self, middle: &Self, layout: &LineLayout) -> bool {
+        self.fixed.is_none() || fixed_advance(layout, &middle.advances) == self.fixed
+    }
+
+    /// Adds the advances of the glyphs in `layout`.
+    pub(super) fn add_advances(
+        &mut self,
+        layout: &LineLayout,
+        size: Pixels,
+        font: FontId,
+        shaper: &dyn PlatformTextSystem,
+    ) -> Option<()> {
+        let glyphs = layout.runs.iter().flat_map(|run| &run.glyphs);
+        self.advances = advances(size, font, glyphs, Some(self), shaper)?.into();
+        Some(())
     }
 
     /// Plans an edit of this line, whose previous layout is `old`, into
@@ -157,37 +224,50 @@ impl NativeAscii {
             // The replay starts before the unchanged suffix. Only this prefix
             // already has final indices; shift each suffix index when replay
             // first visits it, avoiding a separate whole-suffix memory pass.
-            let at = run.glyphs[..suffix.first].partition_point(|g| g.index < start);
-            let glyphs = run.glyphs[at..].iter_mut().enumerate().map(|(ix, glyph)| {
+            let mut vec = std::mem::take(&mut run.glyphs).into_vec();
+            let at = vec[..suffix.first].partition_point(|g| g.index < start);
+            let glyphs = vec[at..].iter_mut().enumerate().map(|(ix, glyph)| {
                 suffix.reindex(at + ix, glyph);
                 glyph
             });
-            replay(
+            let result = replay(
+                self.fixed,
                 &middle.advances,
                 &self.boundaries,
                 from,
                 (edit.pen, width),
                 glyphs,
                 &mut self.widths,
-            )
+            );
+            run.glyphs = gpui::ShapedGlyphs::from_vec(vec);
+            result
         } else {
-            let glyphs = layout
+            let mut run_glyphs: Vec<Vec<_>> = layout
                 .runs
                 .iter_mut()
-                .flat_map(|r| &mut r.glyphs)
+                .map(|r| std::mem::take(&mut r.glyphs).into_vec())
+                .collect();
+            let glyphs = run_glyphs
+                .iter_mut()
+                .flat_map(|g| g.iter_mut())
                 .enumerate()
                 .map(|(ix, glyph)| {
                     suffix.reindex(ix, glyph);
                     glyph
                 });
-            replay(
+            let result = replay(
+                self.fixed,
                 &middle.advances,
                 &self.boundaries,
                 from,
                 (edit.pen, width),
                 glyphs.skip_while(|g| g.index < start),
                 &mut self.widths,
-            )
+            );
+            for (run, glyphs) in layout.runs.iter_mut().zip(run_glyphs) {
+                run.glyphs = gpui::ShapedGlyphs::from_vec(glyphs);
+            }
+            result
         };
         layout.width = gpui::px(width);
         self.advances = middle.advances.clone();
@@ -204,6 +284,7 @@ impl NativeAscii {
         size: Pixels,
         font: FontId,
     ) {
+        let start = std::time::Instant::now();
         let mut pairs = Pairs {
             known: self.pairs.clone(),
             shaper,
@@ -214,17 +295,27 @@ impl NativeAscii {
         assert_eq!(&*self.boundaries, full.as_slice(), "spliced word ends");
         let mut copy = copy_layout(layout);
         let mut widths = vec![0.];
+        let mut run_glyphs: Vec<Vec<_>> = copy
+            .runs
+            .iter_mut()
+            .map(|r| std::mem::take(&mut r.glyphs).into_vec())
+            .collect();
         let width = replay(
+            self.fixed,
             &self.advances,
             &full,
             0,
             (0., 0.),
-            copy.runs.iter_mut().flat_map(|r| &mut r.glyphs),
+            run_glyphs.iter_mut().flat_map(|g| g.iter_mut()),
             &mut widths,
         );
+        for (run, glyphs) in copy.runs.iter_mut().zip(run_glyphs) {
+            run.glyphs = gpui::ShapedGlyphs::from_vec(glyphs);
+        }
         copy.width = gpui::px(width);
         assert!(exact_geometry(&copy, layout), "partial replay geometry");
         assert_eq!(&*self.widths, widths.as_slice(), "running word widths");
+        REPLAY_CHECK_TIME.with(|total| total.set(total.get() + start.elapsed()));
     }
 
     pub(super) fn bytes(&self) -> usize {
@@ -508,6 +599,7 @@ fn splice_word_ends(
 /// `glyphs` (those from that end on, in order), each running width pushed to
 /// `widths`, and the final width. `pen_width` holds both sums at that end.
 fn replay<'a>(
+    fixed: Option<f32>,
     advances: &[f32],
     ends: &[usize],
     from: usize,
@@ -515,6 +607,17 @@ fn replay<'a>(
     glyphs: impl Iterator<Item = &'a mut ShapedGlyph>,
     widths: &mut Vec<f32>,
 ) -> f32 {
+    if let Some(step) = fixed {
+        for glyph in glyphs {
+            glyph.position.x = fixed_position(glyph.index, step);
+        }
+        widths.extend(
+            ends[from + 1..]
+                .iter()
+                .map(|&end| f32::from(fixed_position(end, step))),
+        );
+        return f32::from(fixed_position(ends[ends.len() - 1], step));
+    }
     let mut glyphs = glyphs.peekable();
     for &end in &ends[from + 1..] {
         let mut word_width = 0f32;

@@ -1,74 +1,5 @@
-diff --git a/crates/base/src/input/base/element.rs b/crates/base/src/input/base/element.rs
-index f4d8a3f7..fae57f00 100644
---- a/crates/base/src/input/base/element.rs
-+++ b/crates/base/src/input/base/element.rs
-@@ -3254,6 +3254,11 @@ impl<M: InputModeKind> Element for TextElement<M> {
-             .link_marker
-             .zip(decorations)
-             .filter(|(_, d)| !d.links.is_empty());
-+        let tag_pill = slots
-+            .tag
-+            .filter(|t| t.background.is_some())
-+            .zip(decorations)
-+            .filter(|(_, d)| !d.tags.is_empty());
- 
-         // Paint glyph backgrounds
-         //
-@@ -3341,6 +3346,39 @@ impl<M: InputModeKind> Element for TextElement<M> {
-                     row_start = row_end;
-                 }
-             }
-+            // Tag pill slot (#3487): a rounded tinted background behind each inline #tag.
-+            if let Some((tag, d)) = tag_pill {
-+                let line_rows = line.rows(&prepaint.last_layout.rows);
-+                let mut row_start = prepaint.last_layout.visible_line_byte_offsets[line_index];
-+                for (row_index, row) in line.wrapped_lines.iter().enumerate() {
-+                    let row_end = row_start + row.len();
-+                    let first = d.tags.partition_point(|t| t.end.0 <= row_start);
-+                    for t in d.tags[first..].iter().take_while(|t| t.start.0 < row_end) {
-+                        let start = t.start.0.max(row_start) - row_start;
-+                        let end = t.end.0.min(row_end) - row_start;
-+                        if start >= end {
-+                            continue;
-+                        }
-+                        let (x, align, align_width) =
-+                            line.row_paint(row_index, text_align, Some(content_width));
-+                        let left = p.x + x + aligned_shift(align, align_width, row.width);
-+                        for span in super::marker_paint::row_spans(
-+                            line.row_geometry(row_index),
-+                            |i| row.x_for_index(i),
-+                            start..end,
-+                        ) {
-+                            tag.paint(
-+                                left + span.start,
-+                                left + span.end,
-+                                p.y + line_rows.row_top(row_index),
-+                                line_rows.row_height(row_index),
-+                                window,
-+                            );
-+                        }
-+                    }
-+                    row_start = row_end;
-+                }
-+            }
-             line.paint_background(
-                 p,
-                 &prepaint.last_layout.rows,
-diff --git a/crates/base/src/input/projection.rs b/crates/base/src/input/projection.rs
-index 9b7915ac..11d62736 100644
---- a/crates/base/src/input/projection.rs
-+++ b/crates/base/src/input/projection.rs
-@@ -125,6 +125,8 @@ pub struct ProjectionDecorations {
-     pub bold: Vec<Range<ProjectedByte>>,
-     /// Sorted and disjoint ranges of checked task text, coloured after shaping.
-     pub checked_tasks: Vec<Range<ProjectedByte>>,
-+    /// Projected inline `#tag` ranges, sorted and disjoint, for tag pill paint.
-+    pub tags: Vec<Range<ProjectedByte>>,
- }
- 
- /// Source-anchored, revision-bound paint metadata. Never changes text layout.
 diff --git a/crates/base/src/text/decorations.rs b/crates/base/src/text/decorations.rs
-index b2ddfefc..793a702d 100644
+index 60fbcac5..147cae76 100644
 --- a/crates/base/src/text/decorations.rs
 +++ b/crates/base/src/text/decorations.rs
 @@ -408,6 +408,50 @@ impl TaskBox {
@@ -132,18 +63,19 @@ index b2ddfefc..793a702d 100644
      /// names no colour of its own.
      pub highlight: Option<Hsla>,
 diff --git a/crates/base/src/text/format/markdown.rs b/crates/base/src/text/format/markdown.rs
-index ec14a129..3fda66e9 100644
+index accbf433..b7ef54fd 100644
 --- a/crates/base/src/text/format/markdown.rs
 +++ b/crates/base/src/text/format/markdown.rs
-@@ -602,13 +602,18 @@ fn parse_table_cell(row: &mut node::TableRow, node: &mdast::TableCell, cx: &mut
+@@ -1189,7 +1189,7 @@ fn parse_table_cell(
  fn push_merged(
      paragraph: &mut Paragraph,
      text: String,
 -    marks: Vec<(Range<usize>, TextMark)>,
 +    mut marks: Vec<(Range<usize>, TextMark)>,
+     source_segments: Vec<SourceSegment>,
+     soft_break_ranges: Vec<Range<usize>>,
      new_mark: TextMark,
- ) {
-     if text.is_empty() {
+@@ -1198,6 +1198,11 @@ fn push_merged(
          return;
      }
  
@@ -152,10 +84,10 @@ index ec14a129..3fda66e9 100644
 +            m.tag = false;
 +        }
 +    }
-     let mut node = InlineNode::new(text).marks(marks);
-     let len = node.text.len();
-     if let Some(last) = node.marks.last_mut()
-@@ -622,6 +627,40 @@ fn push_merged(
+     let mut node = InlineNode::new(text)
+         .marks(marks)
+         .source_segments(source_segments);
+@@ -1214,6 +1219,40 @@ fn push_merged(
      paragraph.push(node);
  }
  
@@ -196,51 +128,52 @@ index ec14a129..3fda66e9 100644
  /// Parse `children` and apply `mark` across each emitted text run.
  ///
  /// Nested child marks are kept and shifted to match the combined text for the
-@@ -880,7 +919,20 @@ fn parse_paragraph(paragraph: &mut Paragraph, node: &mdast::Node, cx: &mut NodeC
-             if ends_with_break(paragraph) {
-                 text = text.trim_start_matches([' ', '\t']).to_string();
-             }
--            paragraph.push_str(&text)
+@@ -1723,6 +1762,18 @@ fn parse_paragraph(
+             text = joined;
+             let mut inline = mapped_inline(source, text.clone(), node, cx);
+             inline.soft_break_ranges = soft_break_ranges;
 +            let at_boundary = paragraph
 +                .children
 +                .last()
 +                .is_none_or(|n| n.text.chars().next_back().is_none_or(char::is_whitespace));
-+            let tag_marks: Vec<(Range<usize>, TextMark)> = inline_tag_ranges(&text)
++            let tag_marks: Vec<(Range<usize>, TextMark)> = inline_tag_ranges(&inline.text)
 +                .into_iter()
 +                .filter(|r| r.start > 0 || at_boundary)
 +                .map(|r| (r, TextMark::default().tag()))
 +                .collect();
-+            if tag_marks.is_empty() {
-+                paragraph.push_str(&text);
-+            } else {
-+                paragraph.push(InlineNode::new(&text).marks(tag_marks));
++            if !tag_marks.is_empty() {
++                inline.marks = tag_marks;
 +            }
+             paragraph.push(inline);
          }
          Node::Emphasis(val) => {
-             text = merge_children_with_mark(
-@@ -2251,4 +2303,17 @@ mod tests {
-         assert!(has_unquoted_gt("del >foo</del"));
-         assert!(!has_unquoted_gt("a href=\"x\" title=\"a > b\""));
+@@ -5507,4 +5558,21 @@ mod tests {
+         };
+         assert_eq!(math_block.copy_code(), None);
      }
 +
 +    #[test]
 +    fn test_inline_obsidian_tags() {
-+        let paragraph = first_paragraph(
++        let mut cx = NodeContext::default();
++        let document = parse(
 +            "Tag #project/alpha, #v2 and #123 and `#code` and foo#bar and [#inlink](https://example.com)",
-+        );
-+        assert!(mark_at(&paragraph, "#project/alpha").tag);
-+        assert!(mark_at(&paragraph, "#v2").tag);
-+        assert!(!mark_at(&paragraph, "#123").tag);
-+        assert!(!mark_at(&paragraph, "#code").tag);
-+        assert!(!mark_at(&paragraph, "foo#bar").tag);
-+        assert!(!mark_at(&paragraph, "#inlink").tag);
++            &mut cx,
++        )
++        .unwrap();
++        let paragraph = first_paragraph(&document.blocks[0]).expect("paragraph");
++        assert!(mark_at(paragraph, "#project/alpha").tag);
++        assert!(mark_at(paragraph, "#v2").tag);
++        assert!(!mark_at(paragraph, "#123").tag);
++        assert!(!mark_at(paragraph, "#code").tag);
++        assert!(!mark_at(paragraph, "foo#bar").tag);
++        assert!(!mark_at(paragraph, "#inlink").tag);
 +    }
  }
 diff --git a/crates/base/src/text/inline.rs b/crates/base/src/text/inline.rs
-index 93635f37..9e9535c4 100644
+index 751ca94f..0a2ac016 100644
 --- a/crates/base/src/text/inline.rs
 +++ b/crates/base/src/text/inline.rs
-@@ -413,6 +413,34 @@ fn paint_link_markers(
+@@ -701,6 +701,39 @@ fn paint_link_markers(
      }
  }
  
@@ -248,16 +181,21 @@ index 93635f37..9e9535c4 100644
 +fn paint_tag_pills(
 +    tag: &super::TagDecoration,
 +    tags: &[Range<usize>],
-+    layout: &AlignedLayout,
++    layout: &TextLayout,
++    align: TextAlign,
 +    rows: &[PaintedRow],
 +    window: &mut Window,
 +) {
 +    let line_height = layout.line_height();
 +    let mask = window.content_mask().bounds;
++    let has_rtl = unicode_bidi::BidiInfo::new(&layout.text(), None).has_rtl();
 +    for range in tags {
-+        if let Some(rects) = layout.rtl_selection_rects(range.clone()) {
-+            for rect in rects {
-+                tag.paint(rect.left(), rect.right(), rect.top(), line_height, window);
++        if has_rtl {
++            for rect in aligned_range_rects(layout, align, range.clone()) {
++                if rect.top() > mask.bottom() || rect.bottom() < mask.top() {
++                    continue;
++                }
++                tag.paint(rect.left(), rect.right(), rect.top(), rect.size.height, window);
 +            }
 +            continue;
 +        }
@@ -275,15 +213,15 @@ index 93635f37..9e9535c4 100644
  /// A inline element used to render a inline text and support selectable.
  ///
  /// All text in TextView (including the CodeBlock) used this for text rendering.
-@@ -424,6 +452,7 @@ pub(super) struct Inline {
-     id: ElementId,
+@@ -710,6 +743,7 @@ pub(super) struct Inline {
+     search_scroll: Option<gpui::Entity<gpui::ScrollHandle>>,
      text: SharedString,
      links: Rc<Vec<(Range<usize>, LinkMark)>>,
 +    tags: Vec<Range<usize>>,
      highlights: Vec<(Range<usize>, InlineHighlight)>,
      styled_text: StyledText,
-     link_click_handler: Option<Arc<LinkClickHandlerFn>>,
-@@ -480,6 +509,7 @@ impl Inline {
+     /// The resolved style from a parent deferred layout, when there is one.
+@@ -1220,6 +1254,7 @@ impl Inline {
              search_offset: 0,
              search_scroll: None,
              links: Rc::new(links),
@@ -291,8 +229,8 @@ index 93635f37..9e9535c4 100644
              highlights,
              text: text.clone(),
              styled_text: StyledText::new(text),
-@@ -490,6 +520,12 @@ impl Inline {
-         }
+@@ -1261,6 +1296,12 @@ impl Inline {
+         self
      }
  
 +    /// Inline `#tag` byte ranges for the tag pill background slot (#3487).
@@ -301,12 +239,12 @@ index 93635f37..9e9535c4 100644
 +        self
 +    }
 +
-     /// The theme decoration slots for this text (link marker, bold gradient).
-     pub(super) fn decorations(mut self, decorations: super::TextDecorations) -> Self {
-         self.decorations = decorations;
-@@ -984,15 +1020,22 @@ impl Element for Inline {
-         let text_layout =
-             AlignedLayout::new(self.styled_text.layout().clone(), window.text_style().text_align);
+     /// Use the resolved style captured by a deferred parent layout.
+     pub(super) fn text_style(mut self, text_style: TextStyle) -> Self {
+         self.text_style = Some(text_style);
+@@ -1851,15 +1892,22 @@ impl Element for Inline {
+             self.paint_range_highlights(&text_layout, window);
+         }
          let link_marker = self.decorations.link_marker.filter(|_| !self.links.is_empty());
 +        let tag_pill = self
 +            .decorations
@@ -318,69 +256,70 @@ index 93635f37..9e9535c4 100644
              .filter(|_| !self.gradient_spans.is_empty());
 -        let rows = (link_marker.is_some() || gradient.is_some())
 +        let rows = (link_marker.is_some() || tag_pill.is_some() || gradient.is_some())
-             .then(|| painted_rows(&text_layout));
+             .then(|| painted_rows(&text_layout, align));
          if let (Some(marker), Some(rows)) = (link_marker, rows.as_ref()) {
-             paint_link_markers(&marker, &self.links, &text_layout, rows, window);
+             paint_link_markers(&marker, &self.links, &text_layout, align, rows, window);
          }
 +        if let (Some(tag), Some(rows)) = (tag_pill, rows.as_ref()) {
-+            paint_tag_pills(&tag, &self.tags, &text_layout, rows, window);
++            paint_tag_pills(&tag, &self.tags, &text_layout, align, rows, window);
 +        }
-         self.styled_text
-             .paint(global_id, None, bounds, &mut (), &mut (), window, cx);
-         if let (Some(gradient), Some(rows)) = (gradient, rows.as_ref()) {
+         _ = text_layout.paint_background(window, cx);
+ 
+         // layout selections
 diff --git a/crates/base/src/text/inline_flow.rs b/crates/base/src/text/inline_flow.rs
-index 4493b699..3aef0a3b 100644
+index 16c94388..28bb0bdb 100644
 --- a/crates/base/src/text/inline_flow.rs
 +++ b/crates/base/src/text/inline_flow.rs
-@@ -40,6 +40,7 @@ pub(super) enum InlineFlowItem {
-         source_offset: usize,
-         text: SharedString,
-         links: Vec<(Range<usize>, LinkMark)>,
-+        tags: Vec<Range<usize>>,
-         highlights: Vec<(Range<usize>, InlineHighlight)>,
-     },
-     Image {
-@@ -205,6 +206,7 @@ fn split_link_markers(items: Vec<InlineFlowItem>) -> Vec<InlineFlowItem> {
+@@ -72,6 +72,7 @@ pub(super) enum InlineFlowItem {
+         /// Shared with the paragraph's render cache and the flow's layout
+         /// key, which compare them by pointer before element by element.
+         links: Arc<[(Range<usize>, LinkMark)]>,
++        tags: Arc<[Range<usize>]>,
+         highlights: Arc<[(Range<usize>, InlineHighlight)]>,
+         /// Range highlight backgrounds, in this item's byte space. They are
+         /// only painted, so unlike `highlights` they take no part in layout.
+@@ -470,6 +471,7 @@ fn split_link_markers(
              source_offset,
              text,
              links,
 +            tags,
              highlights,
-         } = item
-         else {
-@@ -240,6 +242,7 @@ fn split_link_markers(items: Vec<InlineFlowItem>) -> Vec<InlineFlowItem> {
-                     source_offset: source_offset + start,
-                     text: text[start..end].to_owned().into(),
-                     links: slice_ranges(&links, start, end, |range, link| (range, link.clone())),
-+                    tags: slice_plain_ranges(&tags, start, end),
-                     highlights: slice_ranges(&highlights, start, end, |range, style| {
+             backgrounds,
+             reveal,
+@@ -489,6 +491,7 @@ fn split_link_markers(
+                 source_offset,
+                 text,
+                 links,
++                tags,
+                 highlights,
+                 backgrounds,
+                 reveal,
+@@ -521,6 +524,7 @@ fn split_link_markers(
+                     links: Arc::from(slice_ranges(&links, start, end, |range, link| {
+                         (range, link.clone())
+                     })),
++                    tags: Arc::from(slice_plain_ranges(&tags, start, end)),
+                     highlights: Arc::from(slice_ranges(&highlights, start, end, |range, style| {
                          (range, style.clone())
-                     }),
-@@ -390,11 +393,14 @@ impl Element for InlineFlow {
+                     })),
+@@ -869,6 +873,7 @@ impl Element for InlineFlow {
                      let InlineFlowItem::Text {
                          state: source_state,
                          source_offset,
 +                        tags,
+                         backgrounds,
+                         reveal,
                          ..
-                     } = &self.items[item_ix]
-                     else {
-                         unreachable!()
-                     };
-+                    let fragment_tags =
-+                        slice_plain_ranges(tags, source_range.start, source_range.end);
-                     let mut element = Inline::new(
-                         elements.len(),
-                         state,
-@@ -405,6 +411,7 @@ impl Element for InlineFlow {
-                     .selection_source(source_state, source_offset + source_range.start)
-                     .search_source(source_state, source_offset + source_range.start)
-                     .search_scroll(self.search_scroll.clone())
-+                    .tags(fragment_tags)
+@@ -920,6 +925,7 @@ impl Element for InlineFlow {
+                             .filter(|_| reveal_fragment == Some(fragment_ix))
+                             .map(|reveal| reveal.clamp(source_range.start, source_range.end)),
+                     )
++                    .tags(slice_plain_ranges(tags, source_range.start, source_range.end))
                      .decorations(self.decorations)
-                     .into_any_element();
-                     // Each fragment already is a complete measured line. Do not
-@@ -1027,6 +1034,17 @@ fn shape_line(
-     window.text_system().shape_line(text, font_size, runs, None)
+                     .text_style(fragment_style.clone());
+                     let element = element.editor_piece(
+@@ -2868,6 +2874,17 @@ fn centered_baseline(shaped_line: &ShapedLine, line_height: Pixels) -> Pixels {
+     (line_height - shaped_line.ascent - shaped_line.descent) / 2. + shaped_line.ascent
  }
  
 +fn slice_plain_ranges(ranges: &[Range<usize>], start: usize, end: usize) -> Vec<Range<usize>> {
@@ -394,23 +333,31 @@ index 4493b699..3aef0a3b 100644
 +        .collect()
 +}
 +
- fn slice_ranges<T, U>(
+ pub(super) fn slice_ranges<T, U>(
      ranges: &[(Range<usize>, T)],
      start: usize,
+@@ -4685,6 +4702,7 @@ mod tests {
+             source_offset: 0,
+             text: "See docs now".into(),
+             links: Arc::from([(4..8, link)]),
++            tags: Arc::from([]),
+             highlights: Arc::from([]),
+             backgrounds: Vec::new(),
+             reveal: None,
 diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
-index caedb320..8b9e54d1 100644
+index e960a910..b53186d3 100644
 --- a/crates/base/src/text/node.rs
 +++ b/crates/base/src/text/node.rs
-@@ -439,6 +439,8 @@ pub struct TextMark {
-     /// Rendering adjusts it to stay readable on the theme background.
+@@ -897,6 +897,8 @@ pub struct TextMark {
      pub color: Option<Hsla>,
      pub link: Option<LinkMark>,
+     pub script: Option<TextScript>,
 +    /// Inline Obsidian `#tag` (`#word`, `#nested/tag`) in prose (#3487).
 +    pub tag: bool,
  }
  
  impl TextMark {
-@@ -484,6 +486,11 @@ impl TextMark {
+@@ -952,6 +954,11 @@ impl TextMark {
          self
      }
  
@@ -420,11 +367,11 @@ index caedb320..8b9e54d1 100644
 +    }
 +
      pub fn merge(&mut self, other: TextMark) {
-         self.bold |= other.bold;
-         self.italic |= other.italic;
-@@ -499,6 +506,10 @@ impl TextMark {
-         if let Some(link) = other.link {
-             self.link = Some(link);
+         if other.color.is_some() {
+             self.color = other.color;
+@@ -970,6 +977,10 @@ impl TextMark {
+         if self.script.is_none() {
+             self.script = other.script;
          }
 +        self.tag |= other.tag;
 +        if self.code || self.link.is_some() {
@@ -433,9 +380,96 @@ index caedb320..8b9e54d1 100644
      }
  }
  
-@@ -1917,6 +1928,16 @@ fn mark_highlight(mark: &TextMark, node_cx: &NodeContext) -> InlineHighlight {
-             _ => color,
+@@ -1841,6 +1852,7 @@ struct ParagraphRender {
+     /// link drawn as plain text. The highlights depend on it, so the cache
+     /// holds only while the hook still answers the same.
+     replaced: Vec<Option<LinkMark>>,
++    tags: Vec<Range<usize>>,
+ }
+ 
+ impl ParagraphRender {
+@@ -1897,6 +1909,7 @@ struct FlowText {
+     highlights: Arc<[(Range<usize>, InlineHighlight)]>,
+     /// The links drawn as links, resolved and replaced.
+     links: Arc<[(Range<usize>, LinkMark)]>,
++    tags: Arc<[Range<usize>]>,
+ }
+ 
+ /// What a paragraph's render depends on besides its children and links: the
+@@ -1949,6 +1962,7 @@ impl Paragraph {
+ 
+     /// The text, highlights and (unresolved) links of a text-only paragraph,
+     /// from the cache when the style has not changed since they were built.
++    #[cfg(test)]
+     fn plain_render(
+         &self,
+         node_cx: &NodeContext,
+@@ -1957,6 +1971,20 @@ impl Paragraph {
+         SharedString,
+         Vec<(Range<usize>, InlineHighlight)>,
+         Vec<(Range<usize>, LinkMark)>,
++    ) {
++        let (text, highlights, links, _) = self.plain_render_with_tags(node_cx, cx);
++        (text, highlights, links)
++    }
++
++    fn plain_render_with_tags(
++        &self,
++        node_cx: &NodeContext,
++        cx: &App,
++    ) -> (
++        SharedString,
++        Vec<(Range<usize>, InlineHighlight)>,
++        Vec<(Range<usize>, LinkMark)>,
++        Vec<Range<usize>>,
+     ) {
+         if let Ok(cache) = self.render_cache.plain.lock()
+             && let Some(cached) = cache.as_ref()
+@@ -1976,6 +2004,7 @@ impl Paragraph {
+                     node_cx.foregrounds(self.leaf_key()),
+                 ),
+                 cached.drawn_links(),
++                cached.tags.clone(),
+             );
+         }
+ 
+@@ -1983,6 +2012,7 @@ impl Paragraph {
+         let mut highlights: Vec<(Range<usize>, InlineHighlight)> = vec![];
+         let mut links: Vec<(Range<usize>, LinkMark)> = vec![];
+         let mut replaced = vec![];
++        let mut tags: Vec<Range<usize>> = vec![];
+         let mut offset = 0;
+         for inline_node in &self.children {
+             let text_len = inline_node.text.len();
+@@ -2000,6 +2030,8 @@ impl Paragraph {
+                     }
+                     links.push((inner_range.clone(), link_mark));
+                     replaced.push(link);
++                } else if style.tag && !style.code {
++                    tags.push(inner_range.clone());
+                 }
+                 node_highlights.push((inner_range, highlight));
+             }
+@@ -2013,6 +2045,7 @@ impl Paragraph {
+             highlights: highlights.clone(),
+             links,
+             replaced,
++            tags: tags.clone(),
          });
+         let links = render.drawn_links();
+         if let Ok(mut cache) = self.render_cache.plain.lock() {
+@@ -2020,7 +2053,7 @@ impl Paragraph {
+         }
+         let highlights =
+             foreground_highlights(highlights, &text, 0, node_cx.foregrounds(self.leaf_key()));
+-        (text, highlights, links)
++        (text, highlights, links, tags)
+     }
+ 
+     pub(super) fn selected_text(&self) -> String {
+@@ -3584,6 +3617,16 @@ pub(crate) fn mark_highlight(mark: &TextMark, node_cx: &NodeContext, cx: &App) -
+             cx.theme().tokens.colors.background,
+         ));
      }
 +    if mark.tag && !mark.code && mark.link.is_none() {
 +        if let Some(tag) = node_cx.style.decorations().tag {
@@ -447,93 +481,162 @@ index caedb320..8b9e54d1 100644
 +            highlight.color = Some(node_cx.style.primary());
 +        }
 +    }
-     InlineHighlight {
-         style: highlight,
-         font_family,
-@@ -1984,6 +2005,7 @@ impl Paragraph {
+     let font_size_scale = match (mark.code, mark.script) {
+         (true, Some(_)) => Some(0.875 * 0.75),
+         (true, None) => Some(0.875),
+@@ -3696,7 +3739,7 @@ impl Paragraph {
+         // Text alone is one `Inline`, which needs no box of its own, and its
+         // text, highlights and links are cached across frames.
+         if !has_image {
+-            let (text, highlights, links) = self.plain_render(node_cx, cx);
++            let (text, highlights, links, tags) = self.plain_render_with_tags(node_cx, cx);
+             // An editor leaf is laid out even when empty, so the editor gets
+             // a line box for the caret.
+             if text.is_empty() && self.leaf_key().is_none() {
+@@ -3717,6 +3760,7 @@ impl Paragraph {
+             .range_backgrounds(node_cx.with_search_backgrounds(&self.state, backgrounds))
+             .search_scroll(node_cx.search_scroll.clone())
+             .reveal(reveal)
++            .tags(tags)
+             .decorations(*node_cx.style.decorations())
+             .into_any_element();
+         }
+@@ -3726,6 +3770,7 @@ impl Paragraph {
          let mut text = String::new();
          let mut highlights: Vec<(Range<usize>, InlineHighlight)> = vec![];
          let mut links: Vec<(Range<usize>, LinkMark)> = vec![];
 +        let mut tags: Vec<Range<usize>> = vec![];
          let mut offset = 0;
- 
-         let mut ix = 0;
-@@ -2005,6 +2027,7 @@ impl Paragraph {
-                             node_cx.link_click_handler.clone(),
-                         )
+         // Where `text` starts in the paragraph's whole rendered text, which
+         // is the byte space the fade ranges use.
+@@ -3756,6 +3801,7 @@ impl Paragraph {
+                         ))
                          .search_scroll(node_cx.search_scroll.clone())
+                         .reveal(node_cx.reveal_at(fade_key, consumed, consumed + text.len()))
 +                        .tags(tags.clone())
                          .decorations(*node_cx.style.decorations())
                          .into_any_element(),
                      );
-@@ -2054,6 +2077,7 @@ impl Paragraph {
- 
+@@ -3789,6 +3835,7 @@ impl Paragraph {
+                 consumed += text.len();
                  text.clear();
                  links.clear();
 +                tags.clear();
                  highlights.clear();
                  offset = 0;
              } else {
-@@ -2082,6 +2106,8 @@ impl Paragraph {
-                                 highlight.style.highlight(link_mark.presentation.style);
-                         }
-                         links.push((inner_range.clone(), link_mark));
+@@ -3804,6 +3851,8 @@ impl Paragraph {
+                         highlight.style.underline = Some(link_underline(&node_cx.style));
+                         highlight.style = highlight.style.highlight(link.presentation.style);
+                         links.push((inner_range.clone(), link));
 +                    } else if style.tag && !style.code {
 +                        tags.push(inner_range.clone());
                      }
  
                      node_highlights.push((inner_range, highlight));
-@@ -2107,6 +2133,7 @@ impl Paragraph {
-                     node_cx.link_click_handler.clone(),
-                 )
+@@ -3834,6 +3883,7 @@ impl Paragraph {
+                 ))
                  .search_scroll(node_cx.search_scroll.clone())
+                 .reveal(node_cx.reveal_at(fade_key, consumed, text_end))
 +                .tags(tags)
                  .decorations(*node_cx.style.decorations())
                  .into_any_element(),
              );
-@@ -2129,6 +2156,7 @@ impl Paragraph {
+@@ -3939,6 +3989,7 @@ impl Paragraph {
+                     source_offset: 0,
+                     text: flow_text.text.clone(),
+                     links: flow_text.links.clone(),
++                    tags: flow_text.tags.clone(),
+                     highlights: fade_highlights(
+                         flow_text.highlights.clone(),
+                         &slice_fades(fades, consumed, text_end),
+@@ -4044,6 +4095,7 @@ impl Paragraph {
          let mut text = String::new();
          let mut highlights: Vec<(Range<usize>, InlineHighlight)> = vec![];
          let mut links: Vec<(Range<usize>, LinkMark)> = vec![];
 +        let mut tags: Vec<Range<usize>> = vec![];
          let mut offset = 0;
- 
-         for inline_node in &self.children {
-@@ -2145,6 +2173,7 @@ impl Paragraph {
-                         state: inline_node.state.clone(),
-                         text: text.clone().into(),
-                         links: links.clone(),
-+                        tags: tags.clone(),
-                         highlights: node_cx.search_styles(&inline_node.state, highlights.clone()),
-                     });
-                 }
-@@ -2159,6 +2188,7 @@ impl Paragraph {
- 
-                 text.clear();
-                 links.clear();
-+                tags.clear();
-                 highlights.clear();
-                 offset = 0;
-             } else {
-@@ -2186,6 +2216,8 @@ impl Paragraph {
-                                 highlight.style.highlight(link_mark.presentation.style);
-                         }
-                         links.push((inner_range.clone(), link_mark));
-+                    } else if style.tag && !style.code {
-+                        tags.push(inner_range.clone());
+         for (ix, inline_node) in self.children.iter().enumerate() {
+             if inline_node.custom.is_some() {
+@@ -4060,6 +4112,7 @@ impl Paragraph {
+                         text: std::mem::take(&mut text).into(),
+                         highlights: std::mem::take(&mut highlights).into(),
+                         links: std::mem::take(&mut links).into(),
++                        tags: std::mem::take(&mut tags).into(),
                      }
+                 });
+                 offset = 0;
+@@ -4072,6 +4125,7 @@ impl Paragraph {
+                     text: std::mem::take(&mut text).into(),
+                     highlights: std::mem::take(&mut highlights).into(),
+                     links: std::mem::take(&mut links).into(),
++                    tags: std::mem::take(&mut tags).into(),
+                 });
+                 offset = 0;
+                 continue;
+@@ -4090,6 +4144,8 @@ impl Paragraph {
+                         links.push((inner_range.clone(), link.clone()));
+                     }
+                     written.push((link_mark.clone(), link));
++                } else if style.tag && !style.code {
++                    tags.push(inner_range.clone());
+                 }
+                 node_highlights.push((inner_range, highlight));
+             }
+@@ -4101,6 +4157,7 @@ impl Paragraph {
+             text: text.into(),
+             highlights: highlights.into(),
+             links: links.into(),
++            tags: tags.into(),
+         });
  
-                     node_highlights.push((inner_range, highlight));
-@@ -2205,6 +2237,7 @@ impl Paragraph {
-                 state: self.state.clone(),
-                 text: text.into(),
-                 links,
-+                tags,
-                 highlights: node_cx.search_styles(&self.state, highlights),
-             });
-         }
+         let render = Arc::new(FlowRender {
+@@ -5975,6 +6032,43 @@ mod tests {
+         });
+     }
+ 
++    #[test]
++    fn tag_slot_colours_and_italicises_tags() {
++        let mut app = gpui::TestApp::new();
++        let mut window = app.open_window(|_, _| gpui::Empty);
++        window.update(|_, _, cx| {
++            cx.set_global(crate::Theme::default());
++            let teal: Hsla = gpui::rgb(0x2dd4bf).into();
++            let accent: Hsla = gpui::rgb(0x3b82f6).into();
++            let themed = NodeContext {
++                style: Arc::new(
++                    TextViewStyle::default()
++                        .with_primary(accent)
++                        .with_decorations(crate::text::TextDecorations {
++                            tag: Some(crate::text::TagDecoration {
++                                color: teal,
++                                background: Some(teal.opacity(0.15)),
++                                radius: px(4.),
++                                italic: true,
++                            }),
++                            ..Default::default()
++                        }),
++                ),
++                ..Default::default()
++            };
++            let plain = NodeContext {
++                style: Arc::new(TextViewStyle::default().with_primary(accent)),
++                ..Default::default()
++            };
++            let h = mark_highlight(&TextMark::default().tag(), &themed, cx);
++            assert_eq!(h.style.color, Some(teal));
++            assert_eq!(h.style.font_style, Some(FontStyle::Italic));
++            let fallback = mark_highlight(&TextMark::default().tag(), &plain, cx);
++            assert_eq!(fallback.style.color, Some(accent));
++            assert_eq!(fallback.style.font_style, None);
++        });
++    }
++
+     #[test]
+     fn paragraph_highlights_preserve_overlaps_and_utf8_boundaries() {
+         let mut app = gpui::TestApp::new();
 diff --git a/crates/base/src/text/style.rs b/crates/base/src/text/style.rs
-index e560c804..a8262c2f 100644
+index 502f2280..61714ca4 100644
 --- a/crates/base/src/text/style.rs
 +++ b/crates/base/src/text/style.rs
 @@ -15,6 +15,7 @@ pub struct TextViewStyle {
@@ -541,26 +644,26 @@ index e560c804..a8262c2f 100644
      muted_foreground: Hsla,
      link: Hsla,
 +    primary: Hsla,
+     /// The color of the link under the pointer, or [`Self::link`] when `None`.
+     link_hover: Option<Hsla>,
      selection: Hsla,
-     code_background: Hsla,
-     border: Hsla,
-@@ -48,6 +49,7 @@ impl PartialEq for TextViewStyle {
+@@ -61,6 +62,7 @@ impl PartialEq for TextViewStyle {
              && self.foreground == other.foreground
              && self.muted_foreground == other.muted_foreground
              && self.link == other.link
 +            && self.primary == other.primary
+             && self.link_hover == other.link_hover
              && self.selection == other.selection
              && self.code_background == other.code_background
-             && self.border == other.border
-@@ -98,6 +100,7 @@ impl TextViewStyle {
+@@ -108,6 +110,7 @@ impl TextViewStyle {
              foreground: colors.foreground,
              muted_foreground: colors.muted_foreground,
              link: colors.primary,
 +            primary: colors.primary,
+             link_hover: None,
              selection: colors.selection,
              code_background: colors.accent,
-             border: colors.border,
-@@ -171,6 +174,18 @@ impl TextViewStyle {
+@@ -217,6 +220,18 @@ impl TextViewStyle {
          self
      }
  
@@ -576,18 +679,18 @@ index e560c804..a8262c2f 100644
 +        self.primary
 +    }
 +
-     /// Sets the background painted behind selected text.
-     ///
-     /// Selection quads are painted under the glyphs, so this is normally a
+     /// Sets the color of the link under the pointer. Unset, a hovered link
+     /// keeps the [link color](Self::with_link) and only the cursor changes.
+     pub fn with_link_hover(mut self, color: Hsla) -> Self {
 diff --git a/crates/component/src/text/mod.rs b/crates/component/src/text/mod.rs
-index abcc6a6d..92e179a7 100644
+index 24580d16..4793299d 100644
 --- a/crates/component/src/text/mod.rs
 +++ b/crates/component/src/text/mod.rs
-@@ -46,6 +46,7 @@ pub(crate) fn base_text_view_style(theme: &crate::Theme) -> gpui_base::TextViewS
+@@ -53,6 +53,7 @@ pub(crate) fn base_text_view_style(theme: &crate::Theme) -> gpui_base::TextViewS
          .with_foreground(theme.foreground)
          .with_muted_foreground(theme.muted_foreground)
          .with_link(theme.link)
 +        .with_primary(theme.primary)
+         .with_link_hover(theme.link_hover)
          .with_selection(theme.selection)
          .with_code_background(theme.muted)
-         .with_border(theme.border)

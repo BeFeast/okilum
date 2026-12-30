@@ -1,0 +1,46 @@
+diff --git a/crates/base/src/input/base/element.rs b/crates/base/src/input/base/element.rs
+index 2bf08b14..c318939a 100644
+--- a/crates/base/src/input/base/element.rs
++++ b/crates/base/src/input/base/element.rs
+@@ -7727,7 +7727,10 @@ mod tests {
+                     if numbers || folding {
+                         assert!(offset > LINE_NUMBER_RIGHT_MARGIN);
+                     } else {
+-                        assert_eq!(offset, LINE_NUMBER_RIGHT_MARGIN);
++                        // Okilum: without line numbers a multi-line editor
++                        // keeps its left padding inside the text element as
++                        // a text margin (patch 0194).
++                        assert_eq!(offset, LINE_NUMBER_RIGHT_MARGIN.max(px(11.)));
+                     }
+ 
+                     let height = state.line_height().unwrap();
+@@ -11757,7 +11760,9 @@ mod tests {
+             input.read_with(cx, |state, _| {
+                 let viewport = state.input_bounds();
+                 let text = viewport.center();
+-                let padding = point(px(8.), text.y);
++                // Okilum: the left padding is a text margin inside the
++                // text element (patch 0194); the top padding stays outside.
++                let padding = point(text.x, viewport.top() - px(8.));
+                 let frame = Bounds::new(Point::default(), size(px(240.), px(160.)));
+                 assert!(viewport.contains(&text));
+                 assert!(frame.contains(&padding));
+diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
+index 94864c80..bbde190f 100644
+--- a/crates/base/src/input/base/state.rs
++++ b/crates/base/src/input/base/state.rs
+@@ -7999,10 +7999,11 @@ mod tests {
+                 assert_eq!(selected.range, 1..4);
+                 assert!(!selected.reversed);
+                 assert!(!state.is_selection_reversed());
+-                // A reversed Rust Range remains empty for existing callers.
++                // Okilum (patch 0200): a reversed Rust Range selects the same
++                // characters with the caret at the start.
+                 state.set_selected_range(Range { start: 8, end: 3 }, cx);
+-                assert_eq!(state.selected_range(), 8..8);
+-                assert!(!state.is_selection_reversed());
++                assert_eq!(state.selected_range(), 3..8);
++                assert!(state.is_selection_reversed());
+                 state.set_selected_range_with_direction(4..4, true, cx);
+                 assert!(!state.is_selection_reversed());
+                 assert_eq!(

@@ -3,6 +3,7 @@ use crate::prelude::*;
 use base64::Engine as _;
 use gpui_component::WindowExt as _;
 use okilum_core::excalidraw::{Scene, MAX_SOURCE_BYTES};
+use okilum_shell_kit::wrapped_label::wrapped_label;
 use std::{
     cell::Cell,
     hash::{Hash, Hasher},
@@ -648,7 +649,7 @@ fn diagnostic_with_name(
                         div()
                             .max_w(px(480.))
                             .whitespace_normal()
-                            .child(details.clone())
+                            .child(wrapped_label("drawing-details", details.clone()))
                     })
                     .build(window, cx)
                 })
@@ -746,12 +747,6 @@ pub fn parse_size(title: &str) -> Option<(f32, Option<f32>)> {
 struct DrawingCanvas {
     document: Arc<Document>,
     max_width: f32,
-}
-impl IntoElement for DrawingCanvas {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
 }
 impl Element for DrawingCanvas {
     type RequestLayoutState = ();

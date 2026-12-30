@@ -328,3 +328,197 @@ fn a_reset_refused_for_a_client_without_full_access_says_so() {
         .contains("icon:"));
     std::fs::remove_dir_all(vault).unwrap();
 }
+
+#[test]
+fn empty_manager_launch_accepts_t3_idle_fixture_and_rejects_wrong_project_or_started_run() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/t3-empty-launch-2026-12-12.json"
+    ))
+    .unwrap();
+    let expected_id = fixture["launch"]["threadId"].as_str().unwrap().to_owned();
+    assert_eq!(
+        fixture["launch"].get("runId"),
+        Some(&Value::Null),
+        "T3 idle launch explicitly returns runId: null"
+    );
+
+    // 1. Supported real T3 idle launch shape (both local and linked) succeeds
+    //    and confirms the created thread via t3_thread_read.
+    for peer in [None, Some("peer")] {
+        let served = fixture.clone();
+        let mut tools = current_tools();
+        tools["tools"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name": "t3_environment_links"}));
+        let server = fake_t3_with_tools(tools, move |name, args| match name {
+            "t3_environment_links" => structured(json!({"links":[{
+                "environmentId": "peer", "status": "reachable", "expiresAt": "2099-01-01T00:00:00Z"
+            }]})),
+            "t3_thread_launch" => {
+                assert_eq!(args["projectId"], "okilum");
+                assert_eq!(args["title"], "Okilum Manager");
+                assert_eq!(args["clientRequestId"], "okilum-req-1");
+                assert_eq!(args.get("environmentId").and_then(Value::as_str), peer);
+                assert!(args.get("message").is_none(), "idle launch omits message");
+                assert!(
+                    args.get("attachments").is_none(),
+                    "idle launch omits attachments"
+                );
+                structured(served["launch"].clone())
+            }
+            "t3_thread_read" => {
+                assert_eq!(args["threadId"], served["launch"]["threadId"]);
+                assert_eq!(args.get("environmentId").and_then(Value::as_str), peer);
+                structured(served["read"].clone())
+            }
+            other => panic!("unexpected tool {other}"),
+        });
+        let gateway = gateway(&server, Some(token("good")));
+        let scope = gateway.manager_operation_scope(peer).unwrap();
+        let created = gateway
+            .create_empty_manager(peer, "okilum", "Okilum Manager", "okilum-req-1", &scope)
+            .unwrap();
+        assert_eq!(created, expected_id);
+        let calls = tool_calls(&server.requests());
+        assert!(
+            calls.iter().any(|c| c["name"] == "t3_thread_read"),
+            "idle launch must verify the created thread"
+        );
+    }
+
+    // 2. Wrong project, non-null runId (initial run started), omitted runId,
+    //    and blank threadId are all rejected without calling t3_thread_read.
+    let mut wrong_project = fixture["launch"].clone();
+    wrong_project["projectId"] = json!("other-project");
+
+    let mut started_run = fixture["launch"].clone();
+    started_run["runId"] = json!("run:unexpected-1");
+    started_run["status"] = json!("running");
+
+    let mut omitted_run_id = fixture["launch"].clone();
+    omitted_run_id.as_object_mut().unwrap().remove("runId");
+
+    let mut blank_thread_id = fixture["launch"].clone();
+    blank_thread_id["threadId"] = json!("   ");
+
+    for (label, bad_launch) in [
+        ("wrong projectId", wrong_project),
+        ("started runId", started_run),
+        ("omitted runId", omitted_run_id),
+        ("blank threadId", blank_thread_id),
+    ] {
+        let server = fake_t3(move |name, _| match name {
+            "t3_thread_launch" => structured(bad_launch.clone()),
+            other => panic!("rejected launch ({label}) must not call {other}"),
+        });
+        let gateway = gateway(&server, Some(token("good")));
+        let scope = gateway.manager_operation_scope(None).unwrap();
+        let error = gateway
+            .create_empty_manager(None, "okilum", "Okilum Manager", "okilum-req-1", &scope)
+            .unwrap_err();
+        assert!(
+            matches!(error, GatewayError::Protocol(_)),
+            "{label}: expected Protocol error, got {error:?}"
+        );
+    }
+}
+
+/// #2344: a listing that calls itself incomplete keeps the known questions,
+/// stale, and names the source instead of withdrawing them.
+#[test]
+fn a_partial_pending_list_never_withdraws_a_known_question() {
+    use crate::projects::waiting::{read, Ledger, Source};
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    let source = Source {
+        folder: PathBuf::from("/v/App"),
+        environment: "home".into(),
+        project_id: "managers".into(),
+        thread_id: "mcp:manager".into(),
+    };
+    let observe = |ledger: &mut Ledger, payload: Value, at: u64| {
+        let server = fake_t3(move |_, args| {
+            structured(if args["action"] == "list" {
+                payload.clone()
+            } else {
+                json!({"requestId": "q1", "questions": [{"id": "a", "question": "Ship?"}]})
+            })
+        });
+        let gateway: Arc<dyn ManagerGateway> = Arc::new(gateway(&server, Some(token("good"))));
+        let reads = read(
+            &[(source.folder.clone(), Ok(source.clone()))],
+            &BTreeMap::from([("home".to_owned(), gateway)]),
+            &crate::NetworkAccess::new(true),
+        );
+        ledger.apply(reads, at);
+        ledger.view()
+    };
+    for partial in [
+        json!({"requestIds": [], "hasMore": true}),
+        json!({"requestIds": [], "hasMoreHistory": true}),
+        json!({"requestIds": [], "truncated": true}),
+        json!({"requestIds": [], "nextCursor": "older"}),
+    ] {
+        let mut ledger = Ledger::default();
+        observe(&mut ledger, json!({"requestIds": ["q1"]}), 1);
+        let view = observe(&mut ledger, partial, 2);
+        assert!(view.partial());
+        assert!(view.unavailable[0].problem.contains("only part"));
+        assert_eq!(view.rows[0].request_id, "q1");
+        assert!(view.rows[0].stale);
+        assert_eq!(view.rows[0].observed_at, 1);
+        let full = json!({"requestIds": [], "hasMore": false, "nextCursor": null});
+        assert!(
+            observe(&mut ledger, full, 3).rows.is_empty(),
+            "control: a complete listing does withdraw it"
+        );
+    }
+}
+
+/// #2344: over the real MCP client, a reply without a receipt is dispatched
+/// once and never again, also by a new client over the same state directory.
+#[test]
+fn an_unconfirmed_answer_is_dispatched_once_across_clients() {
+    use crate::projects::waiting::{Answers, Row, SendError, Source};
+
+    let server = fake_t3(|_, args| {
+        structured(match args["action"].as_str().unwrap() {
+            "list" => json!({"requestIds": ["q1"]}),
+            "read" => json!({"requestId": "q1", "questions": [{"id": "a", "question": "Ship?"}]}),
+            _ => json!({}),
+        })
+    });
+    let state = tempfile::tempdir().unwrap();
+    let row = Row {
+        source: Source {
+            folder: "/v/App".into(),
+            environment: "home".into(),
+            project_id: "managers".into(),
+            thread_id: "mcp:manager".into(),
+        },
+        request_id: "q1".into(),
+        text: None,
+        questions: gateway(&server, Some(token("good")))
+            .pending_request_questions("mcp:manager", "q1")
+            .unwrap(),
+        stale: false,
+        unconfirmed: false,
+        observed_at: 1,
+    };
+    for _ in 0..2 {
+        let result = Answers::new(Some(state.path().into())).send(
+            &gateway(&server, Some(token("good"))),
+            &crate::NetworkAccess::new(true),
+            &row,
+            &json!({"a": "yes"}),
+        );
+        assert!(matches!(result, Err(SendError::Unconfirmed(_))));
+    }
+    let responds = tool_calls(&server.requests())
+        .iter()
+        .filter(|call| call["arguments"]["action"] == "respond")
+        .count();
+    assert_eq!(responds, 1);
+}

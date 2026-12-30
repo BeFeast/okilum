@@ -1,8 +1,8 @@
 //! Revision-bound editor Find. Source edits schedule one debounced worker;
 //! the keystroke path never flattens a Rope, builds a matcher or scans text.
 use gpui::*;
-use gpui_component::input::projection::SourceMutation;
 use gpui_component::input::{EditorState, InputEvent, InputState, RopeExt as _};
+use okilum_shell_editor::editor_ext::EditorSourceExt as _;
 use std::time::Duration;
 
 pub struct EditorTarget {
@@ -13,6 +13,8 @@ pub struct EditorTarget {
     generation: u64,
     navigation_revision: u64,
     requested_query: Option<(String, bool)>,
+    /// The source revision results were last requested for.
+    observed_revision: u64,
     task: Option<Task<()>>,
     _subscriptions: [Option<Subscription>; 2],
     #[cfg(any(test, feature = "test-support"))]
@@ -69,7 +71,15 @@ impl EditorTarget {
             }
             _ => {}
         });
-        let mutated = cx.subscribe(&source, |this, _, _: &SourceMutation, cx| {
+        // Follow the source revision, not `InputEvent::Change`: GPUI Kit 1.0
+        // `set_value` (a view or page switch) replaces the text silently.
+        let observed_revision = source.read(cx).document_revision();
+        let mutated = cx.observe(&source, |this, source, cx| {
+            let revision = source.read(cx).document_revision();
+            if revision == this.observed_revision {
+                return;
+            }
+            this.observed_revision = revision;
             if this.active && !this.query.read(cx).value().is_empty() {
                 this.apply_query(false, cx);
             }
@@ -82,6 +92,7 @@ impl EditorTarget {
             generation: 0,
             navigation_revision: 0,
             requested_query: None,
+            observed_revision,
             task: None,
             _subscriptions: [Some(changed), Some(mutated)],
             #[cfg(any(test, feature = "test-support"))]

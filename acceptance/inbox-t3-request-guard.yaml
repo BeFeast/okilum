@@ -1,0 +1,9 @@
+{
+  "runner": "inbox/bridge/test_t3_questions.py",
+  "pending": {"createdAt": "2026-12-01T00:00:00Z"},
+  "after_uncertain": [
+    {"responseCapability": {"type": "live", "providerSessionId": "new-session"}},
+    {"createdAt": "2026-12-01T00:01:00Z"}
+  ],
+  "expected": {"old_reply": "rejected", "replacement": "pending", "sent": 0}
+}

@@ -16,6 +16,8 @@ components; this is a conservative superset of any individual release.
 - FFmpeg: LGPL 2.1 or later. The Linux Okilum AppImage invokes a separate
   decoder executable. Its notices, corresponding upstream source archive and
   rebuild recipe ship in `usr/share/licenses/ffmpeg/`.
+- brain-search 0.1.0: MIT, as declared by the pinned brain-gardener workspace.
+  Source: https://git.oklabs.uk/BeFeast/brain-gardener/src/commit/4fc81b62302bf958d450b67469fbb692dc8f74f0/crates/brain-search
 - GPUI and gpui-kit: Apache-2.0; pinned by Cargo.lock and scripts/vendor-setup.sh.
   Okilum's changes are recorded in scripts/patches; retain those modification
   records with redistributed sources. No separate NOTICE exists in the pinned
@@ -38,6 +40,9 @@ components; this is a conservative superset of any individual release.
 - Shell icons: Lucide ISC, plus Feather MIT for inherited icons (including
   arrow-up-right, clock, link and list). Lucide.txt retains both notices.
   Source: https://github.com/lucide-icons/lucide/blob/main/LICENSE
+- Fenced-language glyphs use that Lucide bundle and original Okilum MIT
+  letterforms in crates/okilum-shell-kit/src/file_glyph.rs. The drawings
+  contain no brand marks.
 - Project icon picker: the complete Lucide set from lucide-static 0.564.0 (ISC,
   with the same Feather MIT portions; Lucide.txt), the release T3 Code ships,
   bundled as crates/okilum-shell/assets/lucide/lucide.tsv.gz by

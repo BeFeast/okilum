@@ -6,14 +6,16 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     process::Command,
+    sync::Mutex,
     time::{Duration, Instant},
 };
 const OWNER: &[u8] = b"Okilum managed AppImage v1\n";
+static VERIFIED_RUNNING: Mutex<Option<(PathBuf, u64, u64, u64)>> = Mutex::new(None);
 
 pub fn paths(home: &Path) -> Result<(PathBuf, PathBuf)> {
     ensure!(home.is_absolute(), "Installation home must be absolute");
     Ok((
-        crate::xdg::data_home(home).join("okilum/Okilum.AppImage"),
+        crate::xdg::data_home_for_install(home).join("okilum/Okilum.AppImage"),
         home.join(".local/bin/okilum"),
     ))
 }
@@ -40,6 +42,11 @@ fn marker(image: &Path) -> PathBuf {
 fn build_record(image: &Path) -> PathBuf {
     image.with_file_name(".appimage-build")
 }
+/// Build of a staged update's incoming bytes, kept separate from the committed
+/// `.appimage-build` record until startup confirmation (#3326).
+fn incoming_build_record(image: &Path) -> PathBuf {
+    image.with_file_name(".appimage-build-incoming")
+}
 fn identity(metadata: &fs::Metadata) -> String {
     format!(
         "{} {} {} {}",
@@ -49,26 +56,63 @@ fn identity(metadata: &fs::Metadata) -> String {
         metadata.ino()
     )
 }
-fn recorded_build(image: &Path) -> Option<u64> {
-    regular(&build_record(image)).ok()?;
-    let text = fs::read_to_string(build_record(image)).ok()?;
+fn read_build_record(record_path: &Path, current_identity: &str) -> Option<u64> {
+    // The identity binds it, so its owner is enough, as in `bound_build_sh`.
+    let record = fs::symlink_metadata(record_path).ok()?;
+    (record.is_file() && record.uid() == unsafe { libc::geteuid() }).then_some(())?;
+    let text = fs::read_to_string(record_path).ok()?;
     let (build, recorded) = text.trim().split_once(' ')?;
+    (recorded == current_identity).then_some(())?;
+    parse_build(build)
+}
+/// A build number as every writer prints it. The shell twin is `is_build_sh`.
+pub(crate) fn parse_build(text: &str) -> Option<u64> {
+    let printed = text == "0" || !text.starts_with('0');
+    (printed && text.len() <= 19 && text.bytes().all(|b| b.is_ascii_digit())).then_some(())?;
+    text.parse().ok()
+}
+pub(crate) fn committed_build(image: &Path) -> Option<u64> {
+    bound_build(&build_record(image), image)
+}
+/// The build in `record` if it is bound to `image`.
+pub(crate) fn bound_build(record: &Path, image: &Path) -> Option<u64> {
     let current = fs::symlink_metadata(image).ok()?;
-    (recorded == identity(&current)).then_some(())?;
-    build.parse().ok()
+    read_build_record(record, &identity(&current))
+}
+fn recorded_build(image: &Path) -> Option<u64> {
+    let current = fs::symlink_metadata(image).ok()?;
+    let current_identity = identity(&current);
+    // Incoming first: a commit writes the committed record before it clears the
+    // incoming one, so a reader without the lock finds one of them (#4238).
+    read_build_record(&incoming_build_record(image), &current_identity)
+        .or_else(|| read_build_record(&build_record(image), &current_identity))
+}
+fn clear_incoming_build(image: &Path) {
+    let incoming = incoming_build_record(image);
+    if regular(&incoming).is_ok() {
+        let _ = fs::remove_file(&incoming);
+        if let Some(parent) = image.parent() {
+            let _ = fs::File::open(parent).and_then(|dir| dir.sync_all());
+        }
+    }
 }
 /// `bytes` is the file that is, or is about to be renamed to, `image`.
 fn write_build(image: &Path, build: u64, bytes: &Path) -> Result<()> {
-    write_build_record(&build_record(image), build, bytes)
+    write_build_record(&build_record(image), build, bytes)?;
+    clear_incoming_build(image);
+    Ok(())
 }
 
 pub(crate) fn write_build_record(record_path: &Path, build: u64, bytes: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(bytes)?;
-    let mut record =
-        tempfile::NamedTempFile::new_in(record_path.parent().context("Missing parent")?)?;
+    let parent = record_path.parent().context("Missing parent")?;
+    let mut record = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o600))
+        .tempfile_in(parent)?;
     record.write_all(format!("{build} {}", identity(&metadata)).as_bytes())?;
     record.as_file().sync_all()?;
     record.persist(record_path)?;
+    fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
 
@@ -83,19 +127,112 @@ pub(crate) fn restore_build_record(image: &Path, build: u64) -> Result<()> {
     Ok(())
 }
 
+/// Give the installed file a committed record of its own before another file
+/// takes the incoming one (#4238). `build` is what a verified checksum says it
+/// is; without it only an existing record counts. `false`: no bound record.
+pub(crate) fn bind_installed(image: &Path, build: Option<u64>) -> Result<bool> {
+    if image.file_name() != Some(std::ffi::OsStr::new("Okilum.AppImage")) || owned(image).is_err() {
+        return Ok(false);
+    }
+    match build {
+        Some(build) if committed_build(image) == Some(build) => {}
+        Some(build) => write_build(image, build, image)?,
+        None => promote_incoming_build(image)?,
+    }
+    Ok(committed_build(image).is_some())
+}
+
+/// Commit `build` to `.appimage-build` only when `image` still resolves to the
+/// exact `(dev, ino)` that was verified. Caller holds the install + update locks.
+pub(crate) fn commit_build_for_identity(
+    image: &Path,
+    build: u64,
+    dev: u64,
+    ino: u64,
+) -> Result<()> {
+    if image.file_name() != Some(std::ffi::OsStr::new("Okilum.AppImage")) || owned(image).is_err() {
+        return Ok(());
+    }
+    let current = regular(image)?;
+    if current.dev() == dev && current.ino() == ino {
+        write_build(image, build, image)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn clear_build_records(image: &Path) {
+    if image.file_name() != Some(std::ffi::OsStr::new("Okilum.AppImage")) || owned(image).is_err() {
+        return;
+    }
+    let committed = build_record(image);
+    if regular(&committed).is_ok() {
+        let _ = fs::remove_file(&committed);
+    }
+    clear_incoming_build(image);
+}
+
+pub(crate) fn promote_incoming_build(image: &Path) -> Result<()> {
+    if image.file_name() != Some(std::ffi::OsStr::new("Okilum.AppImage")) || owned(image).is_err() {
+        return Ok(());
+    }
+    let incoming = incoming_build_record(image);
+    if regular(&incoming).is_err() {
+        return Ok(());
+    }
+    let current = fs::symlink_metadata(image)?;
+    let current_identity = identity(&current);
+    if let Some(build) = read_build_record(&incoming, &current_identity) {
+        write_build(image, build, image)?;
+    } else {
+        clear_incoming_build(image);
+    }
+    Ok(())
+}
+
 /// Before the update helper renames `staged` over `image`, record the incoming
-/// build for the staged file's identity, which the rename preserves. Until the
-/// rename, or if it never happens, the record does not match `image` and the
-/// build is unknown, exactly as before the update was armed.
+/// build separately from the committed `.appimage-build` record (#3326). Until
+/// the rename, `.appimage-build` continues to identify the currently installed
+/// bytes; after the rename and before startup confirmation, the incoming record
+/// identifies the new bytes; on auto-rollback or pre-apply abort, the committed
+/// record still matches the original inode.
 pub(crate) fn note_incoming(image: &Path, staged: &Path, build: u64) -> Result<()> {
     if image.file_name() != Some(std::ffi::OsStr::new("Okilum.AppImage")) || owned(image).is_err() {
         return Ok(());
     }
-    write_build(image, build, staged)
+    write_build_record(&incoming_build_record(image), build, staged)
+}
+
+pub(crate) fn note_verified_running(image: &Path, build: u64, dev: u64, ino: u64) {
+    if let Ok(mut guard) = VERIFIED_RUNNING.lock() {
+        *guard = Some((image.to_path_buf(), build, dev, ino));
+    }
+}
+
+fn verified_running_matches(image: &Path, build: u64, current: &fs::Metadata) -> bool {
+    VERIFIED_RUNNING
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .is_some_and(|(path, verified_build, dev, ino)| {
+            path == image && verified_build == build && current.dev() == dev && current.ino() == ino
+        })
+}
+
+fn running_identity_verified(image: &Path, build: u64, current: &fs::Metadata) -> bool {
+    let current_identity = identity(current);
+    verified_running_matches(image, build, current)
+        || read_build_record(&incoming_build_record(image), &current_identity) == Some(build)
+        || fs::metadata("/proc/self/exe")
+            .ok()
+            .is_some_and(|exe| same_file(&exe, current))
 }
 
 /// Record the build now running from `running` when it is our managed image
 /// (an applied update, or an ordinary managed launch). Anything else is ignored.
+/// Acquires the install and update locks and only writes when the current inode
+/// is verified (matching `confirm_startup`'s verified inode, the matching
+/// `.appimage-build-incoming` record, or `/proc/self/exe`), so a stale process
+/// cannot bind its build to an unrecorded or newer replacement inode.
 pub fn record_running(home: &Path, running: &Path, build: u64) -> Result<()> {
     let (image, _) = paths(home)?;
     if running != image || image.symlink_metadata().is_err() {
@@ -103,7 +240,20 @@ pub fn record_running(home: &Path, running: &Path, build: u64) -> Result<()> {
     }
     regular(&image)?;
     owned(&image)?;
-    if recorded_build(&image) != Some(build) {
+    let Some(_install_lock) = lock_install_if_managed(&image)? else {
+        return Ok(());
+    };
+    let Ok(_update_lock) = crate::update_lock(&image) else {
+        return Ok(());
+    };
+    let current = regular(&image)?;
+    owned(&image)?;
+    if !running_identity_verified(&image, build, &current) {
+        return Ok(());
+    }
+    if committed_build(&image) != Some(build)
+        || incoming_build_record(&image).symlink_metadata().is_ok()
+    {
         write_build(&image, build, &image)?;
     }
     Ok(())
@@ -160,7 +310,7 @@ fn stage_copy(
 pub(crate) fn recorded_install(home: &Path, image: &Path) -> bool {
     paths(home).is_ok_and(|(managed, _)| managed == image)
         && owned(image).is_ok()
-        && recorded_build(image).is_some()
+        && committed_build(image).is_some()
 }
 
 /// The kernel refuses `exec` of `directory` (a `noexec` mount, or a directory
@@ -224,6 +374,14 @@ fn handoff_exec_denied(image: &Path, replacing: bool) -> Result<bool> {
 /// never replaces a managed install already at the same or a newer build: a
 /// launcher pinned to an old download must not undo self-updates (#2455).
 pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
+    install_with_desktop_changed(home, source, build).map(|(path, _)| path)
+}
+
+pub(crate) fn install_with_desktop_changed(
+    home: &Path,
+    source: &Path,
+    build: u64,
+) -> Result<(PathBuf, bool)> {
     ensure!(source.is_absolute(), "AppImage source must be absolute");
     let metadata = regular(source)?;
     ensure!(
@@ -231,8 +389,23 @@ pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
         "AppImage is not executable"
     );
     if crate::desktop::external_launcher(home, source)?.is_some() {
-        crate::desktop::install(home, source)?;
-        return Ok(source.to_path_buf());
+        if let Ok((image, _)) = paths(home) {
+            if source == image && owned(&image).is_ok() {
+                if let Ok(Some(_install_lock)) = lock_install_if_managed(&image) {
+                    if let Ok(_update_lock) = crate::update_lock(&image) {
+                        if regular(&image).is_ok_and(|current| {
+                            same_file(&current, &metadata)
+                                && identity(&current) == identity(&metadata)
+                                && running_identity_verified(&image, build, &current)
+                        }) {
+                            let _ = write_build(&image, build, &image);
+                        }
+                    }
+                }
+            }
+        }
+        let desktop_changed = crate::desktop::install_if_changed(home, source)?;
+        return Ok((source.to_path_buf(), desktop_changed));
     }
     let (image, command) = paths(home)?;
     // A symlinked install directory could redirect writes outside the user's
@@ -336,13 +509,15 @@ pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
     let mut replace = !preserve_installed
         && !running_managed
         && current.is_none_or(|installed| build > installed);
+    let mut record_managed = running_managed;
     // Exclude the self-updater: from download through the apply helper it
     // holds this lock, and the installed bytes may be newer than the record.
-    let _update = if replace && image.symlink_metadata().is_ok() {
+    let _update = if (replace || running_managed) && image.symlink_metadata().is_ok() {
         match crate::update_lock(&image) {
             Ok(lock) => Some(lock),
             Err(_) => {
                 replace = false;
+                record_managed = false;
                 None
             }
         }
@@ -364,7 +539,14 @@ pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
     }
     // Ownership is explicit, independent of the changing update payload hash.
     write_owner(&image)?;
-    if replace || running_managed {
+    if replace
+        || (record_managed
+            && regular(&image).is_ok_and(|current| {
+                same_file(&current, &metadata)
+                    && identity(&current) == identity(&metadata)
+                    && running_identity_verified(&image, build, &current)
+            }))
+    {
         write_build(&image, build, &image)?;
     }
     if !foreign_launcher {
@@ -388,10 +570,13 @@ pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
     }
     // Publish both the launcher and folder action before removing their old
     // executable. A failed refresh leaves the legacy installation launchable.
-    crate::desktop::install(home, &image)?;
+    let desktop_changed = crate::desktop::install_if_changed(home, &image)?;
     if (migrated.is_some() || (retired && previous_command)) && owned(&old).is_ok() {
         if regular(&build_record(&old)).is_ok() {
             fs::remove_file(build_record(&old))?;
+        }
+        if regular(&incoming_build_record(&old)).is_ok() {
+            fs::remove_file(incoming_build_record(&old))?;
         }
         if old_launcher.symlink_metadata().is_ok()
             && crate::recovery::validate_owned_launcher(&old_launcher).is_ok()
@@ -410,7 +595,99 @@ pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
         // An absent/empty legacy directory may go; foreign files always survive.
         let _ = fs::remove_dir(legacy.parent().unwrap());
     }
-    Ok(image)
+    // The unpack itself runs after the first frame
+    // ([`publish_managed_unpacked`], #4018). The bound build record already
+    // keeps a start from running another build's tree (#4238). An active
+    // record that disagrees with it is dropped for launchers of older builds.
+    if image.file_name() == Some(std::ffi::OsStr::new("Okilum.AppImage")) && owned(&image).is_ok() {
+        if let Ok(Some(active)) = crate::unpacked::read_active_build(&image) {
+            if committed_build(&image).is_some_and(|committed| committed != active) {
+                let _ = crate::unpacked::remove_active(&image);
+                let _ = fs::File::open(image.parent().unwrap()).and_then(|dir| dir.sync_all());
+            }
+        }
+    }
+    Ok((image, desktop_changed))
+}
+
+/// True when the current process runs from `unpacked/<build>` beside `image`.
+/// Replacing that tree would unlink the running executable (#4272).
+fn running_from_unpacked_tree(image: &Path, build: u64) -> bool {
+    let Ok(tree) =
+        crate::unpacked::version_dir(image, build).and_then(|dir| Ok(fs::canonicalize(dir)?))
+    else {
+        return false;
+    };
+    let Ok(exe) = fs::canonicalize("/proc/self/exe") else {
+        return false;
+    };
+    exe.starts_with(tree)
+}
+
+/// Unpack the managed image this process runs from into `unpacked/<build>`
+/// (#3910), meant for a background thread after the first frame (#4018).
+///
+/// The extract runs without locks at the lowest CPU/IO priority into a
+/// private staging directory, whose files are then synced; nothing waits for
+/// that (#4238). Publishing then takes the install and update
+/// locks without waiting, re-checks that the image is the same inode with
+/// the same size and mtime as before the extract, and renames the staging
+/// tree into place before writing the active record. A busy lock or a
+/// changed image discards the staging tree; the next start tries again.
+/// Returns the published tree, or `None` when there was nothing to do.
+pub fn publish_managed_unpacked(home: &Path, source: &Path, build: u64) -> Result<Option<PathBuf>> {
+    let (image, _) = paths(home)?;
+    if source != image
+        || image.file_name() != Some(std::ffi::OsStr::new("Okilum.AppImage"))
+        || owned(&image).is_err()
+        || !crate::unpacked::looks_like_type2_appimage(&image)
+    {
+        return Ok(None);
+    }
+    let before = regular(&image)?;
+    let publish_build = committed_build(&image).unwrap_or(build);
+    let previous_active = crate::unpacked::read_active_build(&image).ok().flatten();
+    // After a restore the tree is there and at most the selection is missing.
+    let tree_ready = crate::unpacked::tree_intact(&image, publish_build);
+    if previous_active == Some(publish_build) && tree_ready {
+        return Ok(None);
+    }
+    if !tree_ready && running_from_unpacked_tree(&image, publish_build) {
+        return Ok(None);
+    }
+    let staging = if tree_ready {
+        None
+    } else {
+        Some(crate::unpacked::extract_to_staging(&image, publish_build)?)
+    };
+    let install_lock = open_install_lock(&image)?;
+    match install_lock.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(None),
+        Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+    }
+    let Ok(_update) = crate::update_lock(&image) else {
+        return Ok(None);
+    };
+    let after = regular(&image)?;
+    if !same_file(&before, &after)
+        || identity(&before) != identity(&after)
+        || committed_build(&image).unwrap_or(build) != publish_build
+        || crate::unpacked::read_active_build(&image).ok().flatten() != previous_active
+    {
+        return Ok(None);
+    }
+    let Some(staging) = staging else {
+        crate::unpacked::write_active_record(&image, publish_build)?;
+        return Ok(None);
+    };
+    let tree = crate::unpacked::activate_staging(&image, staging, publish_build)?;
+    let mut retain = vec![publish_build];
+    if let Some(previous) = previous_active.filter(|active| *active != publish_build) {
+        retain.push(previous);
+    }
+    let _ = crate::unpacked::prune_versions(&image, &retain);
+    Ok(Some(tree))
 }
 
 /// Locks and ownership proof taken before uninstall deletes anything else.
@@ -478,6 +755,123 @@ fn open_install_lock(image: &Path) -> Result<fs::File> {
         .open(image.with_file_name(".install-lock"))?)
 }
 
+pub(crate) fn lock_install_if_managed(image: &Path) -> Result<Option<fs::File>> {
+    if image.file_name() != Some(std::ffi::OsStr::new("Okilum.AppImage")) || owned(image).is_err() {
+        return Ok(None);
+    }
+    let lock = open_install_lock(image)?;
+    lock.lock()?;
+    Ok(Some(lock))
+}
+
+/// Rewrite the owned `okilum-launch` beside a managed `Okilum.AppImage` when
+/// it differs from this build's script, under the install lock. Returns
+/// whether it was rewritten.
+///
+/// Only an ordinary start of the image itself reaches
+/// [`install`](install_with_desktop_changed). Unpacked installs made before
+/// #3910 F1 start through a launcher that unsets `APPIMAGE`, and update
+/// receipts skip that path, so their launcher would never be refreshed
+/// (#3910 F5). A missing or foreign launcher, or an unowned image, is left
+/// alone. The write is atomic: a shell still running the old script keeps
+/// its inode. A busy install lock skips the refresh instead of delaying
+/// startup; the next launch tries again.
+pub fn refresh_managed_launcher(image: &Path) -> Result<bool> {
+    if image.file_name() != Some(std::ffi::OsStr::new("Okilum.AppImage")) || owned(image).is_err() {
+        return Ok(false);
+    }
+    let install_lock = open_install_lock(image)?;
+    match install_lock.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(false),
+        Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+    }
+    refresh_managed_launcher_locked(image)
+}
+
+/// Before an update is armed: `okilum-launch` must know how this build decides
+/// which build starts, or it could start a failed one after an interrupted
+/// rollback (#4238). The caller holds the update lock, so a busy install lock
+/// is waited for only briefly. A foreign launcher is not ours to change.
+pub(crate) fn require_current_launcher(image: &Path) -> Result<()> {
+    if image.file_name() != Some(std::ffi::OsStr::new("Okilum.AppImage")) || owned(image).is_err() {
+        return Ok(());
+    }
+    let launcher = crate::recovery::launcher_path(image);
+    if fs::read(&launcher).is_ok_and(|bytes| {
+        crate::recovery::launcher_script(image).is_ok_and(|script| script.as_bytes() == bytes)
+    }) {
+        return Ok(());
+    }
+    let install_lock = open_install_lock(image)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match install_lock.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) => {
+                ensure!(
+                    Instant::now() < deadline,
+                    "Another AppImage installation is active"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+    refresh_managed_launcher_locked(image).map(|_| ())
+}
+
+/// [`refresh_managed_launcher`] for a caller that holds the install lock.
+pub(crate) fn refresh_managed_launcher_locked(image: &Path) -> Result<bool> {
+    if image.file_name() != Some(std::ffi::OsStr::new("Okilum.AppImage")) {
+        return Ok(false);
+    }
+    regular(image)?;
+    owned(image)?;
+    let launcher = crate::recovery::launcher_path(image);
+    // Missing, or foreign (a user's own wrapper): never ours to write.
+    if launcher.symlink_metadata().is_err()
+        || crate::recovery::validate_owned_launcher(&launcher).is_err()
+    {
+        return Ok(false);
+    }
+    let current = crate::recovery::launcher_script(image)?;
+    if fs::read(&launcher)? == current.as_bytes() {
+        return Ok(false);
+    }
+    crate::recovery::write_launcher(&launcher, image)?;
+    Ok(true)
+}
+
+/// The managed image an unpacked runtime belongs to: `exe` must be
+/// `<data>/unpacked/<build>/usr/bin/okilum` inside `appdir`, and
+/// `<data>/Okilum.AppImage` must be an owned managed image.
+pub fn managed_image_for_unpacked_runtime(appdir: &Path, exe: &Path) -> Option<PathBuf> {
+    if !appdir.is_absolute() || crate::unpacked::runtime_binary(appdir) != exe {
+        return None;
+    }
+    let build = appdir.file_name()?.to_str()?;
+    if build.is_empty() || !build.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let unpacked = appdir.parent()?;
+    if unpacked.file_name() != Some(std::ffi::OsStr::new("unpacked")) {
+        return None;
+    }
+    let image = unpacked.parent()?.join("Okilum.AppImage");
+    (regular(&image).is_ok() && owned(&image).is_ok()).then_some(image)
+}
+
+/// Refresh the launcher of the managed install this unpacked runtime runs
+/// from (#3910 F5). The current process keeps its environment; the next
+/// launch through `okilum-launch` gets `APPIMAGE`. No re-exec, so no loop.
+pub fn refresh_launcher_for_unpacked_runtime(appdir: &Path, exe: &Path) -> Result<bool> {
+    match managed_image_for_unpacked_runtime(appdir, exe) {
+        Some(image) => refresh_managed_launcher(&image),
+        None => Ok(false),
+    }
+}
+
 /// `Ok(None)` when there is no managed image. On `Ok(Some)` the locks are held
 /// and the image is a regular owned file with no backup hard link.
 fn lock_owned(home: &Path) -> Result<Option<UninstallGuard>> {
@@ -517,6 +911,7 @@ fn delete_owned(home: &Path, guard: UninstallGuard) -> Result<()> {
     fs::remove_file(&image)?;
     fs::remove_file(marker(&image))?;
     let _ = fs::remove_file(build_record(&image));
+    let _ = fs::remove_file(incoming_build_record(&image));
     let _ = fs::remove_file(image.with_file_name(".install-lock"));
     fs::remove_file(crate::update_lock_path(&image)?)?;
     if launcher.symlink_metadata().is_ok() {
@@ -782,6 +1177,12 @@ mod tests {
 
     #[test]
     fn uninstall_removes_completed_updates_but_refuses_an_active_transaction() {
+        if crate::tests::run_in_child(concat!(
+            "installation::tests::",
+            "uninstall_removes_completed_updates_but_refuses_an_active_transaction"
+        )) {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let download = home.path().join("download.AppImage");
         executable(&download, b"old");
@@ -875,6 +1276,8 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let (image, command) = paths(home.path()).unwrap();
         executable(&image, b"7963");
+        let image_meta = regular(&image).unwrap();
+        note_verified_running(&image, 7963, image_meta.dev(), image_meta.ino());
         let wrapper = b"#!/bin/sh\nexec \"$HOME/.local/share/okilum/Okilum.AppImage\" \"$@\"\n";
         executable(&command, wrapper);
         assert_eq!(install(home.path(), &image, 7963).unwrap(), image);
@@ -907,7 +1310,10 @@ mod tests {
         let image = install(home.path(), &external, 7464).unwrap();
         assert_eq!(fs::read(&image).unwrap(), b"7464");
         // Applied self-update replaces the managed bytes; the new process records itself.
-        executable(&image, b"7538");
+        let staged = image.with_extension("stage");
+        executable(&staged, b"7538");
+        note_incoming(&image, &staged, 7538).unwrap();
+        fs::rename(&staged, &image).unwrap();
         record_running(home.path(), &image, 7538).unwrap();
         assert_eq!(install(home.path(), &external, 7464).unwrap(), image);
         assert_eq!(fs::read(&image).unwrap(), b"7538");
@@ -948,6 +1354,11 @@ mod tests {
 
     #[test]
     fn active_self_update_blocks_external_replacement() {
+        if crate::tests::run_in_child(
+            "installation::tests::active_self_update_blocks_external_replacement",
+        ) {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let external = home.path().join("AppImages/okilum.appimage");
         executable(&external, b"7538");
@@ -959,7 +1370,7 @@ mod tests {
             .join(".local/share/okilum/.okilum-update-x/new.AppImage");
         executable(&staged, b"7540");
         note_incoming(&image, &staged, 7540).unwrap();
-        assert_eq!(recorded_build(&image), None); // not applied yet
+        assert_eq!(recorded_build(&image), Some(7538)); // committed build intact before rename
         executable(&external, b"7539");
         assert_eq!(install(home.path(), &external, 7539).unwrap(), image);
         assert_eq!(fs::read(&image).unwrap(), b"7538");
@@ -972,6 +1383,7 @@ mod tests {
         // Not our managed install: nothing recorded.
         note_incoming(&external, &staged, 9999).unwrap();
         assert!(!build_record(&external).exists());
+        assert!(!incoming_build_record(&external).exists());
     }
 
     /// #3308: exec denial (the kernel error a noexec mount returns) must not
@@ -1234,6 +1646,7 @@ mod tests {
         let Ok(case) = std::env::var("OKILUM_XDG_TEST_CASE") else {
             for case in [
                 "running-legacy",
+                "stale-migration",
                 "older-download",
                 "stale-command",
                 "foreign",
@@ -1271,11 +1684,22 @@ mod tests {
                 write_build(&old, 11, &old).unwrap();
                 (&download, 11)
             }
-            "running-legacy" => (&old, 10), // Installed before build records.
+            "running-legacy" => {
+                let old_meta = regular(&old).unwrap();
+                note_verified_running(&image, 10, old_meta.dev(), old_meta.ino());
+                (&old, 10)
+            }
+            "stale-migration" => {
+                // Replacement at `old` carries its own build record (11); a stale
+                // process (10) migrating it must preserve 11 and never stamp 10.
+                write_build(&old, 11, &old).unwrap();
+                (&old, 11)
+            }
             "stale-command" => {
                 fs::remove_file(&old).unwrap();
                 executable(&image, b"previous");
                 fs::write(marker(&image), OWNER).unwrap();
+                write_build(&image, 10, &image).unwrap();
                 (&image, 10)
             }
             "foreign-link" => {
@@ -1357,6 +1781,11 @@ mod tests {
     }
     #[test]
     fn next_command_launch_after_helper_sigkill_restores_previous_image() {
+        if crate::tests::run_in_child(
+            "installation::tests::next_command_launch_after_helper_sigkill_restores_previous_image",
+        ) {
+            return;
+        }
         use std::os::fd::AsRawFd;
         use std::os::unix::process::ExitStatusExt;
 
@@ -1392,7 +1821,7 @@ if [ "${2-}" = "$UPDATE_TARGET" ]; then kill -KILL "$PPID"; fi
             std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&system_path)))
                 .unwrap();
         let lock = crate::update_lock(&image).unwrap();
-        let mut helper = crate::helper_command(crate::APPLY);
+        let mut helper = crate::helper_command(crate::apply_script());
         helper
             .env("PATH", test_path)
             .env("REAL_SYNC", real_sync)
@@ -1420,5 +1849,288 @@ if [ "${2-}" = "$UPDATE_TARGET" ]; then kill -KILL "$PPID"; fi
         );
         assert_eq!(launch.stdout, b"previous image launched\n");
         assert_eq!(fs::read(&image).unwrap(), original);
+    }
+
+    #[test]
+    fn auto_rollback_preserves_committed_build_metadata_against_older_download() {
+        let home = tempfile::tempdir().unwrap();
+        let v1 = home.path().join("Downloads/v1.AppImage");
+        executable(&v1, b"v1-7600");
+        let image = install(home.path(), &v1, 7600).unwrap();
+        assert_eq!(recorded_build(&image), Some(7600));
+
+        // Arm v2 (7700): hard-link backup and note incoming build.
+        let stage = crate::stage_directory(&image).unwrap();
+        let previous = stage.path().join("previous.AppImage");
+        let staged_new = stage.path().join("new.AppImage");
+        fs::hard_link(&image, &previous).unwrap();
+        executable(&staged_new, b"v2-7700");
+        note_incoming(&image, &staged_new, 7700).unwrap();
+
+        // Before rename, committed build must still identify the installed v1.
+        assert_eq!(
+            recorded_build(&image),
+            Some(7600),
+            "note_incoming must not clobber the committed build before apply"
+        );
+
+        // After rename and before confirmation, downgrade protection must see 7700.
+        fs::rename(&staged_new, &image).unwrap();
+        assert_eq!(recorded_build(&image), Some(7700));
+
+        // Auto-rollback restores the previous inode; even before relaunching v1,
+        // the committed build record must still identify v1 (7600), never unknown.
+        fs::rename(&previous, &image).unwrap();
+        assert_eq!(
+            recorded_build(&image),
+            Some(7600),
+            "auto-rollback must leave committed build 7600 intact without waiting for relaunch"
+        );
+
+        // An unrelated older downloaded AppImage must not overwrite the restored v1.
+        let older = home.path().join("Downloads/older-7400.AppImage");
+        executable(&older, b"older-7400");
+        assert_eq!(install(home.path(), &older, 7400).unwrap(), image);
+        assert_eq!(fs::read(&image).unwrap(), b"v1-7600");
+        assert_eq!(recorded_build(&image), Some(7600));
+
+        // When an update does confirm, incoming build is promoted and cleaned up.
+        let staged_v3 = stage.path().join("v3.AppImage");
+        executable(&staged_v3, b"v3-7800");
+        note_incoming(&image, &staged_v3, 7800).unwrap();
+        assert!(incoming_build_record(&image).is_file());
+        fs::rename(&staged_v3, &image).unwrap();
+        assert_eq!(recorded_build(&image), Some(7800));
+        promote_incoming_build(&image).unwrap();
+        assert!(!incoming_build_record(&image).exists());
+        assert_eq!(recorded_build(&image), Some(7800));
+    }
+
+    #[test]
+    fn record_running_does_not_overwrite_different_recorded_build_or_active_update() {
+        if crate::tests::run_in_child(concat!(
+            "installation::tests::",
+            "record_running_does_not_overwrite_different_recorded_build_or_active_update"
+        )) {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let v1 = home.path().join("Downloads/v1.AppImage");
+        executable(&v1, b"v1-7600");
+        let image = install(home.path(), &v1, 7600).unwrap();
+        let v2 = home.path().join("Downloads/v2.AppImage");
+        executable(&v2, b"v2-7700");
+        install(home.path(), &v2, 7700).unwrap();
+        assert_eq!(recorded_build(&image), Some(7700));
+
+        // A stale process from build 7600 calling record_running must never
+        // bind its stale build number to the newer installed inode.
+        record_running(home.path(), &image, 7600).unwrap();
+        assert_eq!(
+            recorded_build(&image),
+            Some(7700),
+            "stale record_running must not overwrite a different recorded build"
+        );
+
+        // Holding the update lock prevents record_running from promoting incoming metadata.
+        // Another test's fork can hold the lock for a moment after its release.
+        let lock = crate::recovery::acquire_lock_wait(&image, std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let staged = home.path().join(".local/share/okilum/tmp-incoming");
+        executable(&staged, b"v3-7800");
+        note_incoming(&image, &staged, 7800).unwrap();
+        fs::rename(&staged, &image).unwrap();
+        assert_eq!(committed_build(&image), None);
+        assert_eq!(recorded_build(&image), Some(7800));
+        record_running(home.path(), &image, 7800).unwrap();
+        assert_eq!(
+            committed_build(&image),
+            None,
+            "record_running must not promote metadata while update_lock is held"
+        );
+        drop(lock);
+        // Another test's fork can hold the lock for a moment after its release,
+        // and record_running skips a busy lock.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while committed_build(&image).is_none() && Instant::now() < deadline {
+            record_running(home.path(), &image, 7800).unwrap();
+        }
+        assert_eq!(committed_build(&image), Some(7800));
+
+        // commit_build_for_identity refuses to stamp an old build onto a replaced inode.
+        let v3_meta = fs::symlink_metadata(&image).unwrap();
+        let v4 = home.path().join("Downloads/v4.AppImage");
+        executable(&v4, b"v4-7900");
+        install(home.path(), &v4, 7900).unwrap();
+        commit_build_for_identity(&image, 7800, v3_meta.dev(), v3_meta.ino()).unwrap();
+        assert_eq!(recorded_build(&image), Some(7900));
+    }
+
+    #[test]
+    fn stale_record_running_does_not_stamp_unrecorded_replacement_inode() {
+        let home = tempfile::tempdir().unwrap();
+        let v1 = home.path().join("Downloads/v1.AppImage");
+        executable(&v1, b"v1-7600");
+        let image = install(home.path(), &v1, 7600).unwrap();
+        assert_eq!(recorded_build(&image), Some(7600));
+
+        // Replace managed image with an unrecorded replacement inode (no matching
+        // .appimage-build or .appimage-build-incoming).
+        let unrecorded = home.path().join(".local/share/okilum/tmp-manual-replace");
+        executable(&unrecorded, b"manual-unrecorded");
+        fs::rename(&unrecorded, &image).unwrap();
+        assert_eq!(recorded_build(&image), None);
+
+        // A stale process calling record_running must NOT stamp its old build onto
+        // an unverified/unrecorded replacement inode.
+        record_running(home.path(), &image, 7600).unwrap();
+        assert_eq!(
+            recorded_build(&image),
+            None,
+            "stale record_running must not stamp build 7600 onto an unrecorded replacement inode"
+        );
+    }
+
+    #[test]
+    fn managed_install_does_not_stamp_stale_build_onto_already_replaced_image() {
+        let home = tempfile::tempdir().unwrap();
+        let v1 = home.path().join("Downloads/v1.AppImage");
+        executable(&v1, b"v1-7600");
+        let image = install(home.path(), &v1, 7600).unwrap();
+        assert_eq!(recorded_build(&image), Some(7600));
+
+        // Replace managed image BEFORE install() enters (unrecorded replacement inode).
+        let unrecorded = home.path().join(".local/share/okilum/tmp-replaced");
+        executable(&unrecorded, b"manual-unrecorded");
+        fs::rename(&unrecorded, &image).unwrap();
+        assert_eq!(recorded_build(&image), None);
+
+        // Stale managed process calling install(home, &image, 7600) must NOT stamp
+        // its old build onto the already-replaced unrecorded inode.
+        assert_eq!(install(home.path(), &image, 7600).unwrap(), image);
+        assert_eq!(
+            recorded_build(&image),
+            None,
+            "running_managed install must not stamp stale build onto an already-replaced image"
+        );
+
+        // Same check on the external_launcher early-return route.
+        let applications = home.path().join(".local/share/applications");
+        fs::create_dir_all(&applications).unwrap();
+        let entry = format!(
+            "[Desktop Entry]\nType=Application\nName=Okilum\nExec=env DESKTOPINTEGRATION=1 '{}' %u\nTryExec={}\nX-AppImage-Name=Okilum\n",
+            image.display(),
+            image.display()
+        );
+        fs::write(applications.join("gearlever_okilum.desktop"), &entry).unwrap();
+        assert_eq!(install(home.path(), &image, 7600).unwrap(), image);
+        assert_eq!(
+            recorded_build(&image),
+            None,
+            "external_launcher install must not stamp stale build onto an already-replaced image"
+        );
+    }
+
+    fn type2_image(path: &Path, tag: &[u8]) {
+        let mut bytes = vec![0u8; 64];
+        bytes[..4].copy_from_slice(b"\x7fELF");
+        bytes[8..11].copy_from_slice(b"AI\x02");
+        bytes.extend_from_slice(tag);
+        executable(path, &bytes);
+    }
+
+    fn staging_leftovers(image: &Path) -> Vec<String> {
+        fs::read_dir(image.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".unpack-staging-") || n.starts_with(".tmp"))
+            .collect()
+    }
+
+    /// #4018: an ordinary managed start no longer unpacks during startup;
+    /// the tree appears only through the after-first-frame publish, and a
+    /// replaced image never keeps pointing at the previous build's tree.
+    #[test]
+    fn managed_start_defers_unpack_to_background_publish() {
+        if crate::tests::run_in_child(
+            "installation::tests::managed_start_defers_unpack_to_background_publish",
+        ) {
+            return;
+        }
+        let _env = crate::unpacked::test_support::unpack_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let fixture = home.path().join("fixture");
+        executable(
+            &crate::unpacked::runtime_binary(&fixture.join("squashfs-root")),
+            b"#!/bin/sh\n",
+        );
+        unsafe {
+            std::env::set_var("OKILUM_TEST_UNPACK_ROOT", &fixture);
+        }
+        let result = std::panic::catch_unwind(|| {
+            let download = home.path().join("Okilum-8615.AppImage");
+            type2_image(&download, b"8615");
+            let image = install(home.path(), &download, 8615).unwrap();
+            assert!(
+                !crate::unpacked::unpacked_root(&image).unwrap().exists(),
+                "install must not unpack synchronously"
+            );
+            assert_eq!(crate::unpacked::read_active_build(&image).unwrap(), None);
+
+            // Only the process running the managed image publishes.
+            assert_eq!(
+                publish_managed_unpacked(home.path(), &download, 8615).unwrap(),
+                None
+            );
+            let tree = publish_managed_unpacked(home.path(), &image, 8615)
+                .unwrap()
+                .expect("published");
+            assert_eq!(tree, crate::unpacked::version_dir(&image, 8615).unwrap());
+            assert_eq!(
+                crate::unpacked::read_active_build(&image).unwrap(),
+                Some(8615)
+            );
+            assert_eq!(
+                publish_managed_unpacked(home.path(), &image, 8615).unwrap(),
+                None,
+                "the next start has nothing to unpack"
+            );
+
+            // A newer download replaces the image: the 8615 tree must not run
+            // for it, before any unpack of 8616 has happened.
+            let newer = home.path().join("Okilum-8616.AppImage");
+            type2_image(&newer, b"8616");
+            install(home.path(), &newer, 8616).unwrap();
+            assert_eq!(crate::unpacked::read_active_build(&image).unwrap(), None);
+
+            // A busy install lock skips the publish and leaves no staging.
+            let lock = open_install_lock(&image).unwrap();
+            lock.lock().unwrap();
+            assert_eq!(
+                publish_managed_unpacked(home.path(), &image, 8616).unwrap(),
+                None
+            );
+            drop(lock);
+            assert_eq!(crate::unpacked::read_active_build(&image).unwrap(), None);
+            assert!(staging_leftovers(&image).is_empty());
+
+            let tree = publish_managed_unpacked(home.path(), &image, 8616)
+                .unwrap()
+                .expect("published");
+            assert_eq!(tree, crate::unpacked::version_dir(&image, 8616).unwrap());
+            assert_eq!(
+                crate::unpacked::read_active_build(&image).unwrap(),
+                Some(8616)
+            );
+            assert!(staging_leftovers(&image).is_empty());
+        });
+        unsafe {
+            std::env::remove_var("OKILUM_TEST_UNPACK_ROOT");
+        }
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
     }
 }

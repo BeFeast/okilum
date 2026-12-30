@@ -14,6 +14,9 @@ thread_local! {
     /// Regression injection (#1924): the volume reports "no Trash", exactly as
     /// macOS does on NFS/SMB, so the whole reader flow can be driven on Linux.
     pub static INJECT_NO_VOLUME_TRASH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Regression injection (#4495): the item reaches Trash, then building the
+    /// Undo receipt fails with `TrashedWithoutUndo`.
+    pub static INJECT_NO_UNDO_RECEIPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 fn publish(
     a: impl rustix::fd::AsFd,
@@ -30,6 +33,8 @@ fn publish(
     }
     okilum_core::unix_publish::no_replace(a, b, c, d)
 }
+
+pub use okilum_core::recycle_bin::TrashedWithoutUndo;
 
 #[derive(Debug)]
 pub struct TrashUnavailable;
@@ -95,16 +100,20 @@ pub fn stamp(_path: &Path, meta: &fs::Metadata) -> (u64, u64, u64, i64, i64) {
 
 pub fn move_to_trash(root: &Path, relative: &Path) -> Result<Trashed> {
     let root = root.canonicalize()?;
+    if okilum_core::note_symlink::is_vault_symlink_note(&root, relative) {
+        anyhow::bail!(okilum_core::note_symlink::LINK_TRASH_REFUSED);
+    }
     let (source_parent, source_name) = parent(&root, relative)?;
     let source = root.join(relative);
     let metadata = fs::symlink_metadata(&source)?;
     ensure!(
-        metadata.is_file() || metadata.is_dir(),
+        metadata.is_file() || metadata.is_dir() || metadata.file_type().is_symlink(),
         "Choose a regular file or folder, not a symbolic link"
     );
     let _scope = okilum_write_authority::operation(&root)?;
     okilum_core::vault_mutation::check_relocation(&root, relative)?;
-    let directory = if metadata.is_dir() {
+    // A symlink is the link, even when its target is a directory.
+    let directory = if metadata.is_dir() && !metadata.file_type().is_symlink() {
         &source
     } else {
         source.parent().context("Missing source folder")?
@@ -134,13 +143,17 @@ fn move_with_system(
         }
         Err(error) => return Err(error),
     };
-    let metadata = fs::symlink_metadata(&location).with_context(|| {
-        if vault_trash.is_some() {
-            "The item reached .trash in the vault, but Undo is unavailable. Restore it from there"
-        } else {
-            "The item reached Trash, but Undo is unavailable. Restore it from system Trash"
-        }
-    })?;
+    let message = if vault_trash.is_some() {
+        "The item reached .trash in the vault, but Undo is unavailable. Restore it from there"
+    } else {
+        "The item reached Trash, but Undo is unavailable. Restore it from system Trash"
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    if INJECT_NO_UNDO_RECEIPT.with(|v| v.get()) {
+        return Err(anyhow::Error::new(TrashedWithoutUndo::new(message)));
+    }
+    let metadata = fs::symlink_metadata(&location)
+        .map_err(|error| anyhow::Error::new(TrashedWithoutUndo::with_cause(message, error)))?;
     Ok(Trashed {
         root: root.to_owned(),
         relative: relative.to_owned(),
@@ -566,9 +579,11 @@ fn system_trash(
         }
         anyhow::bail!("Cannot move to system Trash; the note was kept: {error}");
     }
-    let location = resulting
-        .and_then(|url| url.path())
-        .context("The item reached Trash; restore it through Finder")?;
+    let location = resulting.and_then(|url| url.path()).ok_or_else(|| {
+        anyhow::Error::new(TrashedWithoutUndo::new(
+            "The item reached Trash; restore it through Finder",
+        ))
+    })?;
     Ok((PathBuf::from(location.to_string()), None))
 }
 
@@ -723,6 +738,26 @@ mod tests {
         );
         assert!(!trashed.location.exists());
         assert!(!trashed.info.unwrap().exists());
+    }
+
+    #[test]
+    fn trash_of_a_linked_note_is_refused_without_touching_link_or_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        fs::create_dir(&root).unwrap();
+        let outside = temp.path().join("outside.md");
+        fs::write(&outside, b"keep-target").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("Linked.md")).unwrap();
+        let error = move_to_trash(&root, Path::new("Linked.md")).unwrap_err();
+        assert!(
+            format!("{error:#}").contains(okilum_core::note_symlink::LINK_TRASH_REFUSED),
+            "{error:#}"
+        );
+        assert!(fs::symlink_metadata(root.join("Linked.md"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&outside).unwrap(), b"keep-target");
     }
 
     #[test]
@@ -1049,5 +1084,31 @@ mod local_writer_admission_tests {
             fs::read(root.join("attachments/file.bin")).unwrap(),
             b"asset"
         );
+    }
+
+    #[test]
+    fn missing_trash_receipt_returns_typed_trashed_without_undo_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("gone.md"), b"body").unwrap();
+        let fd = open(&root, directory_flags(), Mode::empty()).unwrap();
+        let missing = temp.path().join("Trash/files/vanished.md");
+        let error = move_with_system(
+            &root,
+            Path::new("gone.md"),
+            &fd,
+            std::ffi::OsStr::new("gone.md"),
+            || {
+                fs::remove_file(root.join("gone.md"))?;
+                Ok((missing, None))
+            },
+        )
+        .unwrap_err();
+        assert!(
+            error.chain().any(|cause| cause.is::<TrashedWithoutUndo>()),
+            "expected typed TrashedWithoutUndo error, got: {error:#}"
+        );
+        assert!(!root.join("gone.md").exists());
     }
 }

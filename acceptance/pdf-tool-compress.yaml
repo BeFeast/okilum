@@ -1,0 +1,47 @@
+app: okilum-pdf
+rig:
+  persistent_pointer: true
+open: [Bloated.pdf, Optimal.pdf]
+generate:
+  - {path: Bloated.pdf, kind: pdf, variant: uncompressed}
+  - {path: Optimal.pdf, kind: pdf, variant: plain-two-pages}
+  - {path: 'Bloated (compressed).pdf', kind: markdown, bytes: 80, first_line: Existing, last_line: Keep}
+snapshot_vault_files: [Bloated.pdf, Optimal.pdf, 'Bloated (compressed).pdf']
+region: [0, 0, 240, 140]
+ready_text: Bloated.pdf
+steps:
+  - id: render-fixture
+    region: [250, 50, 770, 710]
+    text: Okilum sample page 1
+    wait_for_text: 45
+  - id: choose-compress-tool
+    click_word: Compress
+    click_region: [1026, 44, 340, 42]
+    region: [1026, 44, 340, 430]
+    text: Bloated (compressed) 2.pdf
+  - id: compress-bloated
+    click_word: Compress
+    click_region: [1026, 200, 340, 140]
+    region: [1026, 44, 340, 660]
+    text: Compressed copy saved
+    vault_files:
+      'Bloated (compressed) 2.pdf': 1
+    vault_file_bytes:
+      Bloated.pdf: Bloated.pdf
+      'Bloated (compressed).pdf': 'Bloated (compressed).pdf'
+    vault_file_smaller_than:
+      'Bloated (compressed) 2.pdf': Bloated.pdf
+  - id: select-optimal-pdf
+    click_word: Optimal.pdf
+    click_region: [0, 44, 240, 210]
+    region: [1026, 44, 340, 430]
+    text: Optimal (compressed).pdf
+  - id: compress-optimal
+    click_word: Compress
+    click_region: [1026, 200, 340, 140]
+    region: [1026, 44, 340, 660]
+    text: No savings
+    vault_files:
+      'Optimal (compressed)*.pdf': 0
+    vault_file_bytes:
+      Optimal.pdf: Optimal.pdf

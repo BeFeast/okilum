@@ -1,5 +1,6 @@
 //! Whole-vault name/path matching, independent of the full-text index.
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
 
 use crate::vault::{EntryKind, LinkKey, Note, VaultEntry};
 
@@ -173,84 +174,490 @@ pub fn search_named_first_by(
     inside: impl Fn(&str) -> bool,
     limit: usize,
 ) -> Vec<Note> {
-    let query = query.trim().link_key();
-    let mut matches: Vec<_> = notes
-        .iter()
-        .filter_map(|note| {
-            let score = if query.is_empty() {
-                0
-            } else {
-                let display = titles.get(&note.path).map(|t| t.link_key());
-                score(&note.title.link_key(), &query, true)
-                    .into_iter()
-                    .chain(display.and_then(|title| score(&title, &query, true)))
-                    .chain(
-                        aliases
-                            .get(&note.path)
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|name| score(&name.link_key(), &query, true)),
-                    )
-                    .map(|s| s + 1000)
-                    .chain(score(&note.path.link_key(), &query, false))
-                    .max()?
+    search_named_first_where(
+        notes,
+        titles,
+        aliases,
+        query,
+        recent,
+        |_| true,
+        inside,
+        limit,
+    )
+}
+
+/// Rank admitted matching notes from a caller's contextual scope before other
+/// results, applying `admit` before ranking without cloning the full inventory.
+#[allow(clippy::too_many_arguments)]
+pub fn search_named_first_where(
+    notes: &[Note],
+    titles: &HashMap<String, String>,
+    aliases: &std::collections::BTreeMap<String, Vec<String>>,
+    query: &str,
+    recent: &[String],
+    admit: impl Fn(&str) -> bool,
+    inside: impl Fn(&str) -> bool,
+    limit: usize,
+) -> Vec<Note> {
+    if limit == 0 || notes.is_empty() {
+        return Vec::new();
+    }
+    let prepared = PreparedQuery::new(query);
+    let recent_rank: HashMap<&str, usize> = if recent.is_empty() {
+        HashMap::new()
+    } else {
+        let mut map = HashMap::with_capacity(recent.len());
+        for (i, path) in recent.iter().enumerate() {
+            map.insert(path.as_str(), i + 1);
+        }
+        map
+    };
+    let mut scratch = String::new();
+    // When `titles` is sparse or `aliases` is a BTreeMap with at most `notes.len()`
+    // entries, pre-score them once so non-matching queries do zero per-note map lookups.
+    let prescored_titles: Option<HashMap<&str, i64>> =
+        if !prepared.lower.is_empty() && !titles.is_empty() && titles.len() * 2 <= notes.len() {
+            let mut map = HashMap::new();
+            for (path, title) in titles {
+                if let Some(s) = score_raw(title, &prepared, true, &mut scratch) {
+                    map.insert(path.as_str(), s);
+                }
+            }
+            Some(map)
+        } else {
+            None
+        };
+    let prescored_aliases: Option<HashMap<&str, i64>> =
+        if !prepared.lower.is_empty() && !aliases.is_empty() && aliases.len() <= notes.len() {
+            let mut map = HashMap::new();
+            for (path, note_aliases) in aliases {
+                let mut best: Option<i64> = None;
+                for alias in note_aliases {
+                    if let Some(s) = score_raw(alias, &prepared, true, &mut scratch) {
+                        best = Some(best.map_or(s, |b| b.max(s)));
+                    }
+                }
+                if let Some(s) = best {
+                    map.insert(path.as_str(), s);
+                }
+            }
+            Some(map)
+        } else {
+            None
+        };
+    let has_titles = !titles.is_empty();
+    let has_aliases = !aliases.is_empty();
+    let mut heap: BinaryHeap<Candidate<'_>> =
+        BinaryHeap::with_capacity(limit.min(notes.len()).min(1024));
+
+    for (ix, note) in notes.iter().enumerate() {
+        if !admit(&note.path) {
+            continue;
+        }
+        let note_score = if prepared.lower.is_empty() {
+            0
+        } else {
+            let mut best = score_raw(&note.title, &prepared, true, &mut scratch);
+            if let Some(map) = &prescored_titles {
+                if let Some(&s) = (!map.is_empty())
+                    .then(|| map.get(note.path.as_str()))
+                    .flatten()
+                {
+                    best = Some(best.map_or(s, |b| b.max(s)));
+                }
+            } else if let Some(display) = has_titles.then(|| titles.get(&note.path)).flatten() {
+                if let Some(s) = score_raw(display, &prepared, true, &mut scratch) {
+                    best = Some(best.map_or(s, |b| b.max(s)));
+                }
+            }
+            if let Some(map) = &prescored_aliases {
+                if let Some(&s) = (!map.is_empty())
+                    .then(|| map.get(note.path.as_str()))
+                    .flatten()
+                {
+                    best = Some(best.map_or(s, |b| b.max(s)));
+                }
+            } else if let Some(note_aliases) =
+                has_aliases.then(|| aliases.get(&note.path)).flatten()
+            {
+                for alias in note_aliases {
+                    if let Some(s) = score_raw(alias, &prepared, true, &mut scratch) {
+                        best = Some(best.map_or(s, |b| b.max(s)));
+                    }
+                }
+            }
+            let mut best = best.map(|s| s + 1000);
+            if let Some(s) = score_raw(&note.path, &prepared, false, &mut scratch) {
+                best = Some(best.map_or(s, |b| b.max(s)));
+            }
+            let Some(score) = best else {
+                continue;
             };
-            let recency = recent
-                .iter()
-                .rposition(|p| p == &note.path)
-                .map(|i| i + 1)
-                .unwrap_or(0);
-            Some((note, score, recency, inside(&note.path)))
-        })
-        .collect();
-    matches.sort_by(|a, b| {
-        b.3.cmp(&a.3)
-            .then(b.1.cmp(&a.1))
-            .then(b.2.cmp(&a.2))
-            .then(is_markdown(&b.0.path).cmp(&is_markdown(&a.0.path)))
-            // Equal rank: undated names keep their place; dated names
-            // (`2026-11-28-…`) list newest first, so a fresh report is not
-            // listed after every older one (#3350).
-            .then(
-                name_date(&a.0.path)
-                    .map(std::cmp::Reverse)
-                    .cmp(&name_date(&b.0.path).map(std::cmp::Reverse)),
-            )
-            .then(a.0.path.cmp(&b.0.path))
-    });
-    matches
+            score
+        };
+        let in_scope = inside(&note.path);
+        if heap.len() == limit {
+            let worst = heap.peek().unwrap();
+            if (!in_scope && worst.inside) || (in_scope == worst.inside && note_score < worst.score)
+            {
+                continue;
+            }
+        }
+        let recency = if recent_rank.is_empty() {
+            0
+        } else {
+            recent_rank.get(note.path.as_str()).copied().unwrap_or(0)
+        };
+        let cand = Candidate {
+            note,
+            inside: in_scope,
+            score: note_score,
+            recency,
+            markdown: is_markdown(&note.path),
+            date_rank: name_date_rank(&note.path),
+            ix,
+        };
+        if heap.len() < limit {
+            heap.push(cand);
+        } else if let Some(mut worst) = heap.peek_mut() {
+            if cand.cmp_best_first(&worst).is_lt() {
+                *worst = cand;
+            }
+        }
+    }
+
+    heap.into_sorted_vec()
         .into_iter()
-        .take(limit)
-        .map(|(note, _, _, _)| note.clone())
+        .map(|cand| cand.note.clone())
         .collect()
+}
+
+struct Candidate<'a> {
+    note: &'a Note,
+    inside: bool,
+    score: i64,
+    recency: usize,
+    markdown: bool,
+    date_rank: u32,
+    ix: usize,
+}
+
+impl Candidate<'_> {
+    /// Best-first total order: returns `Less` when `self` ranks ahead of `other`.
+    /// Because `BinaryHeap` pops the maximum, keeping the worst of top-`limit`
+    /// at the root and calling `into_sorted_vec()` yields exact ranked order.
+    #[inline]
+    fn cmp_best_first(&self, other: &Self) -> Ordering {
+        other
+            .inside
+            .cmp(&self.inside)
+            .then_with(|| other.score.cmp(&self.score))
+            .then_with(|| other.recency.cmp(&self.recency))
+            .then_with(|| other.markdown.cmp(&self.markdown))
+            // Equal rank: undated names (`u32::MAX`) keep their place; dated
+            // names (`YYYYMMDD`) list newest first (#3350).
+            .then_with(|| other.date_rank.cmp(&self.date_rank))
+            .then_with(|| self.note.path.cmp(&other.note.path))
+            .then_with(|| self.ix.cmp(&other.ix))
+    }
+}
+
+impl PartialEq for Candidate<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp_best_first(other).is_eq()
+    }
+}
+
+impl Eq for Candidate<'_> {}
+
+impl PartialOrd for Candidate<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Candidate<'_> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.cmp_best_first(other)
+    }
+}
+
+struct PreparedQuery {
+    lower: String,
+    is_ascii: bool,
+    first_lower: u8,
+    first_upper: u8,
+    nonws_chars: Vec<char>,
+    nonws_ascii: Option<Vec<u8>>,
+    /// True when `nonws_ascii` contains an ASCII byte reachable via NFC +
+    /// lowercase from a non-ASCII Unicode code point (`i` from U+0130, `k` from
+    /// U+212A, `;` from U+037E, `` ` `` from U+1FEF).
+    has_special_ascii: bool,
+}
+
+impl PreparedQuery {
+    fn new(query: &str) -> Self {
+        let lower = query.trim().link_key();
+        let is_ascii = lower.is_ascii();
+        let (first_lower, first_upper) = lower
+            .as_bytes()
+            .first()
+            .map_or((0, 0), |&b| (b, b.to_ascii_uppercase()));
+        let nonws_chars: Vec<char> = lower.chars().filter(|c| !c.is_whitespace()).collect();
+        let nonws_ascii: Option<Vec<u8>> = nonws_chars
+            .iter()
+            .all(char::is_ascii)
+            .then(|| nonws_chars.iter().map(|&c| c as u8).collect());
+        let has_special_ascii = nonws_ascii.as_deref().is_some_and(|bytes| {
+            bytes
+                .iter()
+                .any(|&b| matches!(b, b'k' | b'i' | b';' | b'`'))
+        });
+        Self {
+            lower,
+            is_ascii,
+            first_lower,
+            first_upper,
+            nonws_chars,
+            nonws_ascii,
+            has_special_ascii,
+        }
+    }
+}
+
+#[inline]
+fn find_ascii_ci(
+    hay: &[u8],
+    needle_lower: &[u8],
+    first_lower: u8,
+    first_upper: u8,
+) -> Option<usize> {
+    let n = needle_lower.len();
+    if hay.len() < n {
+        return None;
+    }
+    let last_start = hay.len() - n;
+    let mut pos = 0;
+    while pos <= last_start {
+        let rel = if first_lower == first_upper {
+            memchr::memchr(first_lower, &hay[pos..=last_start])
+        } else {
+            memchr::memchr2(first_lower, first_upper, &hay[pos..=last_start])
+        }?;
+        let at = pos + rel;
+        if hay[at + 1..at + n].eq_ignore_ascii_case(&needle_lower[1..]) {
+            return Some(at);
+        }
+        pos = at + 1;
+    }
+    None
+}
+
+#[inline]
+fn fuzzy_ascii(hay: &[u8], wanted_lower: &[u8]) -> Option<i64> {
+    if wanted_lower.is_empty() || hay.len() < wanted_lower.len() {
+        return None;
+    }
+    let mut qi = 0usize;
+    let mut gaps = 0i64;
+    let mut next = wanted_lower[0];
+    let mut next_upper = next.to_ascii_uppercase();
+    for &b in hay {
+        if b == next || b == next_upper {
+            qi += 1;
+            if qi == wanted_lower.len() {
+                return Some(1000 - gaps);
+            }
+            next = wanted_lower[qi];
+            next_upper = next.to_ascii_uppercase();
+        } else {
+            gaps += 1;
+        }
+    }
+    None
+}
+
+#[inline]
+fn fuzzy_ascii_after_first(hay_tail: &[u8], wanted_tail: &[u8], mut gaps: i64) -> Option<i64> {
+    if wanted_tail.is_empty() {
+        return Some(1000 - gaps);
+    }
+    if hay_tail.len() < wanted_tail.len() {
+        return None;
+    }
+    let mut qi = 0usize;
+    let mut next = wanted_tail[0];
+    let mut next_upper = next.to_ascii_uppercase();
+    for &b in hay_tail {
+        if b == next || b == next_upper {
+            qi += 1;
+            if qi == wanted_tail.len() {
+                return Some(1000 - gaps);
+            }
+            next = wanted_tail[qi];
+            next_upper = next.to_ascii_uppercase();
+        } else {
+            gaps += 1;
+        }
+    }
+    None
+}
+
+/// Soundness-preserving pre-filter for ASCII queries against non-ASCII text:
+/// returns `false` only when `raw_text.link_key()` is guaranteed not to contain
+/// `wanted` as a subsequence, avoiding Unicode lowercasing and NFC checks on
+/// non-matching Cyrillic/Hebrew/CJK paths.
+#[inline]
+fn non_ascii_may_match_ascii_subseq(hay: &[u8], wanted: &[u8], has_special_ascii: bool) -> bool {
+    if wanted.is_empty() {
+        return false;
+    }
+    let mut qi = 0usize;
+    let mut next = wanted[0];
+    let mut next_upper = next.to_ascii_uppercase();
+    for &b in hay {
+        // Non-ASCII code points whose `link_key()` (lowercase + NFC) contains an
+        // ASCII byte (`\u{0130}` -> `i`, `\u{037E}` -> `;`, `\u{1FEF}` -> `` ` ``,
+        // `\u{212A}` -> `k`) have UTF-8 lead bytes 0xC4, 0xCD, 0xE1, 0xE2.
+        if has_special_ascii && matches!(b, 0xC4 | 0xCD | 0xE1 | 0xE2) {
+            return true;
+        }
+        if b == next || b == next_upper {
+            qi += 1;
+            if qi == wanted.len() {
+                return true;
+            }
+            next = wanted[qi];
+            next_upper = next.to_ascii_uppercase();
+        }
+    }
+    false
+}
+
+fn link_key_into(text: &str, buf: &mut String) {
+    use unicode_normalization::{is_nfc_quick, IsNormalized, UnicodeNormalization};
+    buf.clear();
+    // Greek capital sigma (Σ) has context-dependent final-sigma lowercasing in
+    // `str::to_lowercase`; fall back to `str::to_lowercase` when present.
+    if text.contains('\u{03A3}') {
+        buf.push_str(&text.to_lowercase());
+    } else {
+        let mut trivially_nfc = true;
+        for ch in text.chars() {
+            if ch.is_ascii() {
+                buf.push(ch.to_ascii_lowercase());
+            } else if ('\u{0410}'..='\u{042F}').contains(&ch) {
+                buf.push(char::from_u32(ch as u32 + 0x20).unwrap());
+            } else if ch == 'Ё' {
+                buf.push('ё');
+            } else if matches!(ch, 'а'..='я' | 'ё' | '\u{05D0}'..='\u{05EA}') {
+                buf.push(ch);
+            } else {
+                trivially_nfc = false;
+                for lower in ch.to_lowercase() {
+                    buf.push(lower);
+                }
+            }
+        }
+        if trivially_nfc {
+            return;
+        }
+    }
+    if is_nfc_quick(buf.chars()) != IsNormalized::Yes {
+        let normalized: String = buf.nfc().collect();
+        buf.clear();
+        buf.push_str(&normalized);
+    }
 }
 
 /// `name` gives a prefix its own tier above any other substring; a path
 /// prefix is only the top-level folder, so it ranks as a plain substring.
-fn score(text: &str, query: &str, name: bool) -> Option<i64> {
+/// Equivalent to `score(&raw_text.link_key(), &pq.lower, name)` without
+/// allocating per-candidate `String` keys.
+fn score_raw(raw_text: &str, pq: &PreparedQuery, name: bool, scratch: &mut String) -> Option<i64> {
+    if raw_text.is_ascii() {
+        let hay = raw_text.as_bytes();
+        if pq.is_ascii {
+            let q = pq.lower.as_bytes();
+            let first_pos = if pq.first_lower == pq.first_upper {
+                memchr::memchr(pq.first_lower, hay)
+            } else {
+                memchr::memchr2(pq.first_lower, pq.first_upper, hay)
+            }?;
+            if first_pos == 0 {
+                if hay.len() == q.len() && hay.eq_ignore_ascii_case(q) {
+                    return Some(10000);
+                }
+                if name && hay.len() >= q.len() && hay[..q.len()].eq_ignore_ascii_case(q) {
+                    return Some(7000);
+                }
+            }
+            // A leading date is the vault's naming convention for reports and logs,
+            // not part of the name: `2026-11-28-call-prep` starts with `call` (#3350).
+            if name
+                && first_pos <= 11
+                && hay.len() >= 11 + q.len()
+                && strip_date(raw_text)
+                    .is_some_and(|rest| rest.as_bytes()[..q.len()].eq_ignore_ascii_case(q))
+            {
+                return Some(7000);
+            }
+            if first_pos + q.len() <= hay.len() {
+                if hay[first_pos + 1..first_pos + q.len()].eq_ignore_ascii_case(&q[1..]) {
+                    return Some(5000 - first_pos.min(4000) as i64);
+                }
+                if let Some(rel) =
+                    find_ascii_ci(&hay[first_pos + 1..], q, pq.first_lower, pq.first_upper)
+                {
+                    return Some(5000 - (first_pos + 1 + rel).min(4000) as i64);
+                }
+            }
+            let wanted = pq.nonws_ascii.as_deref()?;
+            return fuzzy_ascii_after_first(&hay[first_pos + 1..], &wanted[1..], first_pos as i64);
+        }
+        return pq
+            .nonws_ascii
+            .as_deref()
+            .and_then(|wanted| fuzzy_ascii(hay, wanted));
+    }
+
+    if let Some(wanted) = pq.nonws_ascii.as_deref() {
+        if !non_ascii_may_match_ascii_subseq(raw_text.as_bytes(), wanted, pq.has_special_ascii) {
+            return None;
+        }
+    }
+
+    link_key_into(raw_text, scratch);
+    score_lower(scratch, &pq.lower, &pq.nonws_chars, name)
+}
+
+fn score_lower(text: &str, query: &str, nonws: &[char], name: bool) -> Option<i64> {
     if text == query {
         return Some(10000);
     }
     if name && text.starts_with(query) {
         return Some(7000);
     }
-    // A leading date is the vault's naming convention for reports and logs,
-    // not part of the name: `2026-11-28-call-prep` starts with `call` (#3350).
     if name && strip_date(text).is_some_and(|rest| rest.starts_with(query)) {
         return Some(7000);
     }
     if let Some(offset) = text.find(query) {
         return Some(5000 - offset.min(4000) as i64);
     }
-    let mut wanted = query.chars().filter(|c| !c.is_whitespace());
-    let mut next = wanted.next()?;
-    let mut gaps = 0;
+    if nonws.is_empty() {
+        return None;
+    }
+    let mut qi = 0usize;
+    let mut next = nonws[0];
+    let mut gaps = 0i64;
     for c in text.chars() {
         if c == next {
-            match wanted.next() {
-                Some(c) => next = c,
-                None => return Some(1000 - gaps),
+            qi += 1;
+            if qi == nonws.len() {
+                return Some(1000 - gaps);
             }
+            next = nonws[qi];
         } else {
             gaps += 1;
         }
@@ -279,6 +686,21 @@ fn strip_date(text: &str) -> Option<&str> {
 pub fn name_date(path: &str) -> Option<&str> {
     let name = path.rsplit('/').next().unwrap_or(path);
     strip_date(name).map(|_| &name[..10])
+}
+
+/// Descending tie-break key for [`name_date`]: undated names map to `u32::MAX`
+/// (ahead of all dated names); dated names map to `YYYYMMDD` (`0..=99_999_999`),
+/// preserving exact lexicographical ordering without allocations.
+pub(crate) fn name_date_rank(path: &str) -> u32 {
+    let Some(date) = name_date(path) else {
+        return u32::MAX;
+    };
+    let b = date.as_bytes();
+    let d = |i: usize| u32::from(b[i] - b'0');
+    let year = d(0) * 1000 + d(1) * 100 + d(2) * 10 + d(3);
+    let month = d(5) * 10 + d(6);
+    let day = d(8) * 10 + d(9);
+    year * 10_000 + month * 100 + day
 }
 
 /// Tantivy emits escaped text and `<b>` marks. Use the actual matched token,
@@ -734,5 +1156,306 @@ mod tests {
         );
         assert_eq!(matched_text("<b>A&amp;B&lt;C</b>"), Some("A&B<C".into()));
         assert_eq!(matched_text("no marks"), None);
+    }
+
+    #[test]
+    fn optimized_ranking_matches_reference_implementation_exactly() {
+        fn ref_score(text: &str, query: &str, name: bool) -> Option<i64> {
+            if text == query {
+                return Some(10000);
+            }
+            if name && text.starts_with(query) {
+                return Some(7000);
+            }
+            if name && strip_date(text).is_some_and(|rest| rest.starts_with(query)) {
+                return Some(7000);
+            }
+            if let Some(offset) = text.find(query) {
+                return Some(5000 - offset.min(4000) as i64);
+            }
+            let mut wanted = query.chars().filter(|c| !c.is_whitespace());
+            let mut next = wanted.next()?;
+            let mut gaps = 0;
+            for c in text.chars() {
+                if c == next {
+                    match wanted.next() {
+                        Some(c) => next = c,
+                        None => return Some(1000 - gaps),
+                    }
+                } else {
+                    gaps += 1;
+                }
+            }
+            None
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn reference_search(
+            notes: &[Note],
+            titles: &HashMap<String, String>,
+            aliases: &std::collections::BTreeMap<String, Vec<String>>,
+            query: &str,
+            recent: &[String],
+            admit: impl Fn(&str) -> bool,
+            inside: impl Fn(&str) -> bool,
+            limit: usize,
+        ) -> Vec<Note> {
+            let query = query.trim().link_key();
+            let mut matches: Vec<_> = notes
+                .iter()
+                .filter(|note| admit(&note.path))
+                .filter_map(|note| {
+                    let score =
+                        if query.is_empty() {
+                            0
+                        } else {
+                            let display = titles.get(&note.path).map(|t| t.link_key());
+                            ref_score(&note.title.link_key(), &query, true)
+                                .into_iter()
+                                .chain(display.and_then(|title| ref_score(&title, &query, true)))
+                                .chain(
+                                    aliases.get(&note.path).into_iter().flatten().filter_map(
+                                        |name| ref_score(&name.link_key(), &query, true),
+                                    ),
+                                )
+                                .map(|s| s + 1000)
+                                .chain(ref_score(&note.path.link_key(), &query, false))
+                                .max()?
+                        };
+                    let recency = recent
+                        .iter()
+                        .rposition(|p| p == &note.path)
+                        .map(|i| i + 1)
+                        .unwrap_or(0);
+                    Some((note, score, recency, inside(&note.path)))
+                })
+                .collect();
+            matches.sort_by(|a, b| {
+                b.3.cmp(&a.3)
+                    .then(b.1.cmp(&a.1))
+                    .then(b.2.cmp(&a.2))
+                    .then(is_markdown(&b.0.path).cmp(&is_markdown(&a.0.path)))
+                    .then(
+                        name_date(&a.0.path)
+                            .map(std::cmp::Reverse)
+                            .cmp(&name_date(&b.0.path).map(std::cmp::Reverse)),
+                    )
+                    .then(a.0.path.cmp(&b.0.path))
+            });
+            matches
+                .into_iter()
+                .take(limit)
+                .map(|(note, _, _, _)| note.clone())
+                .collect()
+        }
+
+        let notes = vec![
+            Note {
+                path: "Proj/2026-11-28-Alpha-Report.md".into(),
+                title: "2026-11-28-Alpha-Report".into(),
+            },
+            Note {
+                path: "Proj/2026-09-01-Alpha-Report.md".into(),
+                title: "2026-09-01-Alpha-Report".into(),
+            },
+            Note {
+                path: "Proj/0000-00-00-Alpha-Zero.md".into(),
+                title: "0000-00-00-Alpha-Zero".into(),
+            },
+            Note {
+                path: "Proj/Alpha.md".into(),
+                title: "Alpha".into(),
+            },
+            Note {
+                path: "Proj/Alpha.toml".into(),
+                title: "Alpha.toml".into(),
+            },
+            Note {
+                path: "Other/Alpha.md".into(),
+                title: "Alpha".into(),
+            },
+            Note {
+                path: "Other/AGENTS.md".into(),
+                title: "AGENTS".into(),
+            },
+            Note {
+                path: "Работа/2026-10-10-Заметка.md".into(),
+                title: "2026-10-10-Заметка".into(),
+            },
+            Note {
+                path: "Работа/И\u{0306}огурт.md".into(), // NFD decomposed Й
+                title: "И\u{0306}огурт".into(),
+            },
+            Note {
+                path: "Greek/ΟΔΟΣ.md".into(), // final sigma Σ -> ς
+                title: "ΟΔΟΣ".into(),
+            },
+            Note {
+                path: "Hebrew/שלום.md".into(),
+                title: "שלום".into(),
+            },
+            Note {
+                path: "Unicode/\u{212A}elvin.md".into(),
+                title: "\u{212A}elvin".into(),
+            },
+            Note {
+                path: "Unicode/\u{0130}stanbul.md".into(),
+                title: "\u{0130}stanbul".into(),
+            },
+            Note {
+                path: "plan.md".into(),
+                title: "Plan".into(),
+            },
+            Note {
+                path: "grave.md".into(),
+                title: "Code\u{1FEF}block".into(),
+            },
+            Note {
+                path: "Space/ab.md".into(),
+                title: "ab".into(),
+            },
+            // Duplicate path to verify stable tie-breaking.
+            Note {
+                path: "Dup/Same.md".into(),
+                title: "First".into(),
+            },
+            Note {
+                path: "Dup/Same.md".into(),
+                title: "Second".into(),
+            },
+        ];
+        let titles = HashMap::from([
+            (
+                "Proj/2026-09-01-Alpha-Report.md".to_string(),
+                "Executive Alpha Summary".to_string(),
+            ),
+            ("Hebrew/שלום.md".to_string(), "Shalom Greeting".to_string()),
+            ("plan.md".to_string(), "Plan\u{037E}draft".to_string()),
+        ]);
+        let aliases = std::collections::BTreeMap::from([
+            (
+                "Other/Alpha.md".to_string(),
+                vec!["Main Alpha".to_string(), "α-alias".to_string()],
+            ),
+            (
+                "Работа/2026-10-10-Заметка.md".to_string(),
+                vec!["Зам-алиас".to_string()],
+            ),
+        ]);
+        let recent = vec![
+            "Other/Alpha.md".to_string(),
+            "Proj/Alpha.toml".to_string(),
+            "Other/Alpha.md".to_string(), // duplicate: last index wins
+        ];
+
+        for query in [
+            "",
+            "   ",
+            "alpha",
+            "ALPHA",
+            "al",
+            "p/ar",
+            "a\u{00A0}r",
+            "main alpha",
+            "executive",
+            "зам",
+            "змт",
+            "йог",
+            "οδος",
+            "שלום",
+            "shalom",
+            "kelvin",
+            "istanbul",
+            "plan;draft",
+            "plan\u{037E}draft",
+            "code`block",
+            "a b",
+            "same",
+            "absent-xyz",
+        ] {
+            for filter in [FileFilter::Default, FileFilter::AgentFiles] {
+                for first in ["", "Proj"] {
+                    for limit in [0, 1, 3, 7, 100, usize::MAX] {
+                        let admit = |p: &str| filter.admits(p);
+                        let inside = |p: &str| {
+                            first.is_empty()
+                                || p.strip_prefix(first).is_some_and(|r| r.starts_with('/'))
+                        };
+                        let expected = reference_search(
+                            &notes, &titles, &aliases, query, &recent, admit, inside, limit,
+                        );
+                        let actual = search_named_first_where(
+                            &notes, &titles, &aliases, query, &recent, admit, inside, limit,
+                        );
+                        assert_eq!(
+                            actual
+                                .iter()
+                                .map(|n| (&n.path, &n.title))
+                                .collect::<Vec<_>>(),
+                            expected
+                                .iter()
+                                .map(|n| (&n.path, &n.title))
+                                .collect::<Vec<_>>(),
+                            "mismatch for query={query:?} filter={filter:?} first={first:?} limit={limit}"
+                        );
+                    }
+                }
+            }
+        }
+        // Confirm canonically equivalent Greek question mark (U+037E -> ';') and
+        // Greek varia (U+1FEF -> '`') match their ASCII queries.
+        let semi_hits = search_named_first_where(
+            &notes,
+            &titles,
+            &aliases,
+            "plan;draft",
+            &recent,
+            |_| true,
+            |_| false,
+            10,
+        );
+        assert!(
+            semi_hits.iter().any(|n| n.path == "plan.md"),
+            "expected Plan\\u{{037E}}draft to match ASCII `plan;draft`: {semi_hits:?}"
+        );
+        let grave_hits = search_named_first_where(
+            &notes,
+            &titles,
+            &aliases,
+            "code`block",
+            &recent,
+            |_| true,
+            |_| false,
+            10,
+        );
+        assert!(
+            grave_hits.iter().any(|n| n.path == "grave.md"),
+            "expected Code\\u{{1FEF}}block to match ASCII `code`block`: {grave_hits:?}"
+        );
+    }
+
+    #[test]
+    fn exhaustive_unicode_link_key_ascii_preimages_covered_by_prefilter() {
+        let mut buf = [0u8; 4];
+        for ch in '\u{80}'..=char::MAX {
+            let s = ch.encode_utf8(&mut buf);
+            let lead = s.as_bytes()[0];
+            let key = s.link_key();
+            for b in key.bytes() {
+                if b.is_ascii() {
+                    assert!(
+                        matches!(b, b'k' | b'i' | b';' | b'`'),
+                        "unexpected non-ASCII char U+{:04X} link_key produces ASCII byte {:?} ({key:?})",
+                        ch as u32,
+                        b as char
+                    );
+                    assert!(
+                        matches!(lead, 0xC4 | 0xCD | 0xE1 | 0xE2),
+                        "unexpected UTF-8 lead byte 0x{lead:02X} for U+{:04X}",
+                        ch as u32
+                    );
+                }
+            }
+        }
     }
 }

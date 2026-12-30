@@ -1,31 +1,70 @@
-# Now sidebar, slice 1 (#1927)
+# Now feed and vault sidebar
 
-Second brain is an optional module (#2091, Oleg 2026-10-31). New vaults open
-**Tree**, regardless of project discovery. The **Tree | Now** tabs remain visible
-in vault mode; selecting Now explicitly enables the module for this vault and
-makes it the saved view. Existing explicit mode choices survive migration.
-Vault settings can disable Now without deleting its saved section state.
+Now opens in the main pane when a vault has no saved workspace. A restart
+restores the open feed or note. Explicit file opens and deep links keep their
+destinations. With Agents enabled, a configured `start.dashboard` takes
+precedence over the default Now page. Single-file windows keep their existing
+document-only experience.
 
-A vault with at least 100 prepared note-link edges or three date-only daily notes
-gets one inline offer to make Now its default. This is a contextual hint from the
-accepted snapshot, never a scan performed by rendering. **Use Now** enables it;
-**Not now** remembers refusal for that vault across restarts. A plain note vault
-and a project alone do not trigger the offer. Explicit activation or disabling
-also answers the offer. The shared Settings module switches belong to #2092.
+Without a feed snapshot Now lists projects, changes and pins. After a restart
+these rows first come from the source bank the last session saved; on a first
+start they come from the finished scan, before the search data. Until the vault
+is accepted the toolbar says `Updating…`, and Now never says that there is no
+activity. The accepted rows then replace them, and a scrolled project list keeps
+its place. Opening a row whose note was deleted meanwhile fails with the
+usual message, as from any other list. A refresh keeps the shown rows; if a read fails they stay, marked
+`Not updated`. The diagnostic event `now_rows_drawn` records the first frame
+with such rows (`current: false`) and the first with accepted ones
+(`current: true`) (#4107).
 
-The Tree and Now tabs, the View menu's Now / Tree command, and the Tree shortcut
-in the Now footer save the selected mode per vault. Switching modes retains
-the tree's expanded folders, cursor and scroll position. Search, Files and
-Reveal in Tree (Cmd/Ctrl+Shift+L) show Tree temporarily. Areas is also
-session-local. Reopening the vault restores the saved mode.
+The sidebar is the file tree, with **Tree | Now** controls in its header; the
+tree stays visible alongside the feed. Switching preserves the tree's expanded
+folders, cursor and scroll.
 
-With **Now** saved, opening the vault by its root or restoring its windows on
-launch opens the Feed note declared by `start.note` in `.okilum/vault.json`.
-Set it to an existing file relative to the vault root, such as
-`{"start":{"note":"Feed.md"}}`. If the target is absent or invalid, the usual
-restore and discovery rules apply. **Tree** uses those rules regardless of
-`start.note`. Explicit file opens, deep links, exact restores and single-file
-windows keep their requested targets.
+A vault with a lifecycle layout opens on its **areas** instead, without tabs
+above them, whatever tab was saved:
+
+- An area opens in place, one at a time, and opens by itself for the note that
+  is open. Its topics join `state/<area>/<topic>` and `log/<area>/<topic>`, the
+  most recently edited first. The count is the number of entries in the Waiting
+  section of the area's home note; clicking it opens that note.
+- A topic opens its page. It ends with **All notes**: the topic's state and log
+  notes and the knowledge related to it. Notes that `scope.exclude` in
+  `@Schema/fields.yaml` keeps out of views are not listed; a caption under the
+  heading says how many of the topic's notes that is, for example
+  `3 notes hidden by @Schema/fields.yaml`. Nothing is shown when none are hidden.
+  Before the vault's index is ready the page already shows the sections its note
+  holds, and **All notes** says that the list is being prepared. The full page
+  then replaces it in one step and keeps the block being read, the focus and the
+  current Find match. It waits while text is selected or while Find is open and
+  the page is scrolled away from the current match.
+  Back, Forward, a relaunch and a split pane return to the same block of the page.
+  A generated block is saved by its section and number, with the nearest block of
+  the note as the fallback. If the index is not ready yet, the page goes to the
+  saved block when its lists arrive, unless it was scrolled in the meantime.
+- **All files** at the bottom switches to the tree and is remembered. **Areas**
+  under the tree switches back. Files and revealing a folder show the tree only
+  until the window closes. **Now** is a row there when Now is enabled.
+- The areas are saved with the sidebar state for the first frame of the next
+  start. They are not used after an area or the log root changed in the layout.
+  The first launch lists topics from the file inventory; dates and counts
+  follow with the index.
+
+A saved `left_mode: now` opens the feed in the pane beside the tree. Older window layouts without
+`sidebar_tab` fall back to the per-vault preference and then the default.
+Vaults may still show the remembered contextual offer after opening a note
+directly. The Vault settings switch opens or closes Now without clearing its
+section state.
+
+`start.note` in `.okilum/vault.json` belongs to the older sidebar Now and is
+kept only for vaults whose sidebar state still has that `left_mode: now`.
+Opening such a vault by its root, without a requested note, puts the start note
+in the pane under the feed instead of the last note; selecting **Tree** shows
+it. A restart does the same for a vault window without a note of its own in the
+saved layout, as when the vault had several windows. Selecting **Tree** also
+replaces the saved value, and selecting **Now** does not write it again, so from
+then on, as in every other vault, `start.note` has no effect. A missing or
+invalid target is ignored. Okilum never changes the field (#4362).
 
 Now keeps the In progress, Changes and Pinned section headers visible, with
 counts and collapse controls. In a vault with a lifecycle layout summary in
@@ -101,7 +140,25 @@ A single keyed question can offer quick options and a custom reply when the
 server permits it. A request with several keyed questions can accept a reply
 for each. The row also opens the manager for legacy requests and answer modes
 that require the full T3 composer. An accepted response refreshes the pending
-list. Failed responses leave the form and its text available.
+list. A response that never reached T3 leaves the form and its text available.
+
+Each answer is dispatched at most once (#2344). T3's `t3_pending_request`
+`respond` takes no caller-chosen command ID, so repeating it is not a safe retry.
+Okilum reads the request again right before sending; one that was answered,
+withdrawn or reworded gets nothing. It then records the exact question (T3
+environment, project, thread, request ID and question payload, no answer text)
+in `t3-question-answers` in the app state directory, outside the rebuildable
+index. A timeout, an unreadable reply or an unknown T3 failure keeps that
+record, also across restarts: while T3 still lists the question, its row says
+*answer sent, not confirmed* and opens the manager thread instead of offering
+the form. The same request ID with a changed question is a new question.
+The tool reports neither the run attempt nor the native answers, so Okilum never
+claims delivery, and a replacement between the last read and the send can only be
+refused by T3.
+
+A pending list that calls itself incomplete (`hasMore`, a next cursor,
+`truncated`) counts as a failed read: known rows stay, marked stale, and the
+source is shown as unavailable.
 
 A snapshot question with `answer_target: {kind: t3_manager}` (an open item of a
 project's `ops/oleg-questions.md`) and no `act` response has a reply field when

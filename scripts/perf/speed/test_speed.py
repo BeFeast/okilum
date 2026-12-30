@@ -46,6 +46,11 @@ class Budgets(unittest.TestCase):
             path.write_text(json.dumps(good))
             with self.assertRaises(ValueError):
                 judge.load_budgets(path)
+            good = json.loads((HERE / "budgets.json").read_text())
+            good["metrics"]["typing_ms"]["xvfb_ct_limit_ms"] = 10
+            path.write_text(json.dumps(good))
+            with self.assertRaises(ValueError):
+                judge.load_budgets(path)
 
 
 class Verdict(unittest.TestCase):
@@ -69,6 +74,15 @@ class Verdict(unittest.TestCase):
     def test_over_product_only_is_reported_not_failed(self):
         report = judge.judge(self.summary(typing_ms=measured(17)), self.budgets)
         self.assertEqual((report["result"], report["over_product"]), ("PASS", ["typing_ms"]))
+
+    def test_xvfb_ct_ceiling_uses_reference_ct_limit_for_typing(self):
+        ct_limit = self.budgets["metrics"]["typing_ms"]["xvfb_ct_limit_ms"]
+        self.assertLess(ct_limit, self.budgets["metrics"]["typing_ms"]["hosted_limit_ms"])
+        summary = self.summary(typing_ms=measured(ct_limit + 1))
+        self.assertEqual(judge.judge(summary, self.budgets, ceiling="hosted")["result"], "PASS")
+        ct_report = judge.judge(summary, self.budgets, ceiling="xvfb-ct")
+        self.assertEqual((ct_report["result"], ct_report["over_hosted"]), ("FAIL", ["typing_ms"]))
+        self.assertEqual(self.run_main(summary, "--ceiling", "xvfb-ct", "--enforce"), 1)
 
     def test_hosted_ceiling_fails_but_exits_zero_unless_enforced(self):
         limit = self.budgets["metrics"]["search_10k_ms"]["hosted_limit_ms"]
@@ -103,7 +117,7 @@ class Search(unittest.TestCase):
 class App(unittest.TestCase):
     files = {notes.SMALL: b"tiny", notes.LARGE: b"large"}
 
-    def fake(self, fail=None):
+    def fake(self, fail=None, edit_override=None):
         calls = []
 
         def run_once(binary, base, name, live, rnd, deadline, **options):
@@ -112,7 +126,20 @@ class App(unittest.TestCase):
                 raise collect.probe.NoEvidence("control failed")
             if options.get("open_only"):
                 return {"open_first_ms": 900.0 + rnd}, {"rep": rnd}
-            return {"open_first_ms": 200.0 + rnd, "input_frame_ms": 30.0 + rnd}, {"rep": rnd}
+            sent_ns = 1_000_000
+            presented_ns = sent_ns + (20 + rnd) * 1_000_000
+            monotonic_ns = sent_ns + (30 + rnd) * 1_000_000
+            edited = {
+                "key_received_ns": sent_ns + 1_000_000,
+                "mutation_ns": sent_ns + 2_000_000,
+                "frame_start_ns": sent_ns + 3_000_000,
+                "presented_ns": presented_ns,
+                "monotonic_ns": monotonic_ns,
+            }
+            if edit_override:
+                edited.update(edit_override(rnd, edited))
+            return ({"open_first_ms": 200.0 + rnd, "input_frame_ms": 30.0 + rnd},
+                    {"rep": rnd, "sent_ns": sent_ns, "edited": edited})
         return calls, run_once
 
     def test_interleaves_rounds_and_drops_the_warmup(self):
@@ -127,10 +154,32 @@ class App(unittest.TestCase):
         self.assertEqual(calls[1][2]["open_limit"], collect.LARGE_OPEN_LIMIT_SECONDS)
         self.assertNotIn("open_limit", calls[0][2])
         self.assertEqual(metrics["cold_start_ms"]["samples_ms"], [201.0, 202.0, 203.0, 204.0, 205.0])
-        self.assertEqual(metrics["typing_ms"]["median_ms"], 33.0)
+        self.assertEqual(metrics["typing_ms"]["samples_ms"], [21.0, 22.0, 23.0, 24.0, 25.0])
+        self.assertEqual(metrics["typing_ms"]["median_ms"], 23.0)
+        self.assertEqual(metrics["typing_ms"]["post_frame"]["median_ms"], 33.0)
         # Paired per round: the shared startup cancels out.
         self.assertEqual(metrics["open_10mib_ms"]["samples_ms"], [700.0] * 5)
         self.assertEqual(metrics["open_10mib_ms"]["absolute"]["median_ms"], 903.0)
+
+    def test_typing_ms_falls_back_to_monotonic_when_presented_is_zero(self):
+        _, run_once = self.fake(edit_override=lambda rnd, _: {"presented_ns": 0})
+        metrics, _, errors = collect.app_metrics(Path("bin"), Path("out"), self.files, 0, run_once)
+        self.assertEqual(errors, {})
+        self.assertEqual(metrics["typing_ms"]["status"], "measured")
+        self.assertEqual(metrics["typing_ms"]["median_ms"], 33.0)
+
+    def test_typing_ms_rejects_missing_or_out_of_order_presented_ns(self):
+        for bad in (
+            lambda rnd, _: {"presented_ns": None},
+            lambda rnd, edited: {"presented_ns": edited["frame_start_ns"] - 1},
+            lambda rnd, edited: {"presented_ns": edited["monotonic_ns"] + 1},
+        ):
+            _, run_once = self.fake(edit_override=bad)
+            metrics, _, errors = collect.app_metrics(Path("bin"), Path("out"), self.files, 0, run_once)
+            self.assertIn("typing", errors)
+            self.assertEqual(metrics["typing_ms"]["status"], "no_evidence")
+            self.assertEqual(metrics["cold_start_ms"]["status"], "measured")
+            self.assertEqual(metrics["open_10mib_ms"]["status"], "measured")
 
     def test_a_failed_control_marks_only_the_dependent_metrics(self):
         _, run_once = self.fake(fail=(notes.LARGE, 3))
@@ -158,13 +207,21 @@ class TypingPhases(unittest.TestCase):
         row = typing_phases.phases(self.EDIT, 1_000_000)
         self.assertEqual([row[k] for k in ("inject", "apply", "tick", "frame", "pacing")],
                          [2.0, 2.0, 8.0, 20.0, 12.0])
+        self.assertEqual(row["typing_ms"], 32.0)
         self.assertEqual(row["total"], 44.0)
 
     def test_unseparated_present_counts_as_frame_and_disorder_is_no_evidence(self):
         row = typing_phases.phases(dict(self.EDIT, presented_ns=0), 1_000_000)
-        self.assertEqual((row["frame"], row["pacing"]), (32.0, 0.0))
-        with self.assertRaises(typing_phases.probe.NoEvidence):
-            typing_phases.phases(dict(self.EDIT, frame_start_ns=4_000_000), 1_000_000)
+        self.assertEqual((row["frame"], row["pacing"], row["typing_ms"]), (32.0, 0.0, 44.0))
+        for bad in (
+            dict(self.EDIT, frame_start_ns=4_000_000),
+            dict(self.EDIT, presented_ns=None),
+            dict(self.EDIT, presented_ns=True),
+            dict(self.EDIT, presented_ns=12_000_000),
+            dict(self.EDIT, presented_ns=46_000_000),
+        ):
+            with self.assertRaises(typing_phases.probe.NoEvidence):
+                typing_phases.phases(bad, 1_000_000)
 
 
 if __name__ == "__main__":

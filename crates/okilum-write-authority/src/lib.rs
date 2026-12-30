@@ -586,7 +586,7 @@ impl Authority {
                 // a registered root may be the same physical folder. Allow one
                 // UUID-less scope; a different one is refused while any other
                 // UUID-less binding is registered, whether or not it is readable.
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 ensure!(
                     !ancestor_identities[0].is_mount_source()
                         || !b.root_identity.is_mount_source()
@@ -1242,14 +1242,6 @@ impl WriterLease {
         let _pop = Pop;
         body()
     }
-}
-pub fn with_root<T>(root: &Path, body: impl FnOnce() -> Result<T>) -> Result<T> {
-    let _operation = operation(root)?;
-    body()
-}
-pub fn with_path<T>(path: &Path, body: impl FnOnce() -> Result<T>) -> Result<T> {
-    let _operation = operation_for_path(path)?;
-    body()
 }
 
 /// Synchronous operation scope. It is intentionally !Send: transfer a cloned

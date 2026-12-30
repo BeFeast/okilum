@@ -194,3 +194,11 @@ inside attachment look external and leave its link unchanged after a move.
 The native control also replaces an inventoried file with an outgoing symlink;
 it stays refused. A compiled negative control restores the old lexical-root
 comparison and requires an actual runtime failure before restoring exact source.
+
+## Reader web-link cards
+
+When a card is shown for a public HTTPS link, Reader can request
+`/favicon.ico` from that origin. A favicon request carries no note content, link
+path, query, credentials, cookies, or referrer. Reader uses a direct, bounded
+request without redirects. It caches the icon by origin for the current session
+and shows the globe for unsupported addresses and unavailable or invalid icons.

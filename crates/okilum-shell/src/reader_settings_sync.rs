@@ -26,6 +26,6 @@ pub(crate) mod cli {
     }
 }
 
-#[cfg(all(test, unix))]
-#[path = "reader_settings_sync/reader_tests.rs"]
-mod tests;
+/// Entry points for the Sync settings integration harness (#3981, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test), unix))]
+pub mod fixture;

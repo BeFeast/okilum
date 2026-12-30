@@ -1,6 +1,5 @@
 //! Historical previews are separate from the live document and editor buffer.
 use super::*;
-use gpui_base::ElementExt as _;
 use gpui_component::{
     input::{Editor, EditorState},
     notification::Notification,
@@ -26,72 +25,8 @@ pub(super) struct Timeline {
     _subscription: Option<Subscription>,
 }
 
-pub(super) fn date(created: u64) -> String {
-    time::OffsetDateTime::from_unix_timestamp((created / 1_000_000) as i64)
-        .map(|d| format!("{} {:02}:{:02} UTC", d.date(), d.hour(), d.minute()))
-        .unwrap_or_else(|_| "Unknown date".into())
-}
-
-pub(super) fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
-fn age(created: u64) -> String {
-    age_at(created, now_secs())
-}
-
-pub(super) fn age_at(created: u64, now: u64) -> String {
-    let seconds = now.saturating_sub(created / 1_000_000);
-    match seconds {
-        0..60 => "Just now".into(),
-        60..3600 => format!("{} min ago", seconds / 60),
-        3600..86400 => format!("{} h ago", seconds / 3600),
-        _ => format!("{} d ago", seconds / 86400),
-    }
-}
-
-fn delta(old: &str, current: &str) -> String {
-    format!(
-        "{:+} B · {:+} L",
-        old.len() as i64 - current.len() as i64,
-        old.lines().count() as i64 - current.lines().count() as i64
-    )
-}
-
-// A bounded, exact comparison: retain the common prefix/suffix and show the
-// replaced span. No quadratic diff matrix for large source files.
-fn changes(old: &str, current: &str) -> String {
-    let identical_bytes = old == current;
-    let old: Vec<_> = old.lines().collect();
-    let current: Vec<_> = current.lines().collect();
-    let prefix = old.iter().zip(&current).take_while(|(a, b)| a == b).count();
-    let suffix = old[prefix..]
-        .iter()
-        .rev()
-        .zip(current[prefix..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let mut out = String::from("--- Current file\n+++ Selected version\n");
-    if old == current {
-        out.push_str(if identical_bytes {
-            "No changes.\n"
-        } else {
-            "Only line endings or final newline differ. Source shows the exact retained text.\n"
-        });
-        return out;
-    }
-    out.push_str(&format!("@@ From line {} @@\n", prefix + 1));
-    for line in &current[prefix..current.len() - suffix] {
-        out.push_str(&format!("- {line}\n"));
-    }
-    for line in &old[prefix..old.len() - suffix] {
-        out.push_str(&format!("+ {line}\n"));
-    }
-    out
-}
+use okilum_shell_text::reader_timeline::{age, changes, delta};
+pub(super) use okilum_shell_text::reader_timeline::{age_at, date, now_secs};
 
 impl Reader {
     pub(super) fn active_timeline(&self) -> Option<&Timeline> {
@@ -130,7 +65,9 @@ impl Reader {
             selection: uuid::Uuid::new_v4(),
             _subscription: None,
         });
-        self.panels.open(reader_layout::Panel::Backlinks);
+        let history = reader_layout::DockPanelId::NoteHistory;
+        self.panels
+            .open_tool(history, reader_ui_state::panel_auto_hide(history, cx));
         self.focus_handle.focus(window, cx);
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
@@ -196,6 +133,7 @@ impl Reader {
             t.selection = uuid::Uuid::new_v4();
         }
         self.focus_handle.focus(window, cx);
+        self.resume_saving(cx);
         cx.notify();
     }
 
@@ -465,80 +403,63 @@ impl Reader {
 
     pub(super) fn render_timeline(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.active_timeline().unwrap();
-        let faint = brand::reader_palette(cx).text_faint;
-        v_flex()
-            .id("note-history-timeline")
-            .key_context("ReaderHistory")
-            .h_full()
-            .min_h_0()
-            .gap_2()
-            .p_3()
-            .child(
-                reader_icon_button("history-close", IconName::ArrowLeft, "On this page", cx)
-                    .on_click(cx.listener(|r, _, window, cx| {
-                        r.pane.timeline = None;
-                        r.focus_handle.focus(window, cx);
-                        cx.notify();
-                    })),
-            )
-            .when(t.loading && t.selected.is_none(), |d| {
-                d.child("Loading history…")
+        let rows = t
+            .versions
+            .iter()
+            .enumerate()
+            .map(|(index, v)| {
+                let details = format!(
+                    "{} · {}{} · {}",
+                    date(v.created),
+                    v.label,
+                    if v.protected { " · Protected" } else { "" },
+                    t.current
+                        .as_deref()
+                        .map(|current| delta(&v.text, current))
+                        .unwrap_or_else(|| format!(
+                            "{} B · {} L",
+                            v.text.len(),
+                            v.text.lines().count()
+                        ))
+                );
+                okilum_shell_kit::reader_timeline_ui::TimelineRowItem {
+                    age: age(v.created),
+                    details,
+                    protected: v.protected,
+                    selected: t.selected == Some(index),
+                }
             })
-            .when(!t.loading && t.versions.is_empty(), |d| {
-                d.child(div().text_sm().text_color(faint).child("—"))
-            })
-            .when_some(t.message.clone(), |d, m| d.child(div().text_sm().child(m)))
-            .child(
-                v_flex()
-                    .id("history-version-list")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .gap_1()
-                    .children(t.versions.iter().enumerate().map(|(index, v)| {
-                        let details = format!(
-                            "{} · {}{} · {}",
-                            date(v.created),
-                            v.label,
-                            if v.protected { " · Protected" } else { "" },
-                            t.current
-                                .as_deref()
-                                .map(|current| delta(&v.text, current))
-                                .unwrap_or_else(|| format!(
-                                    "{} B · {} L",
-                                    v.text.len(),
-                                    v.text.lines().count()
-                                ))
-                        );
-                        h_flex()
-                            .id(("history-version", index))
-                            .debug_selector(move || format!("history-version-{index}"))
-                            .min_w_0()
-                            .min_h(px(36.))
-                            .gap_2()
-                            .px_2()
-                            .py_1()
-                            .cursor_pointer()
-                            .rounded_md()
-                            .bg(if t.selected == Some(index) {
-                                cx.theme().accent
-                            } else {
-                                cx.theme().background
-                            })
-                            .hover(|d| d.bg(cx.theme().accent))
-                            .tooltip(move |w, cx| {
-                                gpui_component::tooltip::Tooltip::new(details.clone()).build(w, cx)
-                            })
-                            .on_click(cx.listener(move |r, _, window, cx| {
-                                r.select_timeline_version(index, window, cx)
-                            }))
-                            .child(div().flex_1().min_w_0().text_sm().child(age(v.created)))
-                            .when(v.protected, |d| {
-                                d.child(Icon::new(IconName::Star).size(px(12.)).text_color(faint))
-                            })
-                    })),
-            )
-            .into_any_element()
+            .collect();
+        let close_reader = cx.entity().downgrade();
+        let select_reader = close_reader.clone();
+        okilum_shell_kit::reader_timeline_ui::render_timeline_sidebar(
+            t.loading,
+            t.selected.is_some(),
+            t.message.clone(),
+            rows,
+            Rc::new(move |window, cx| {
+                let _ = close_reader.update(cx, |r, cx| {
+                    r.pane.timeline = None;
+                    r.resume_saving(cx);
+                    if r.panels.right_panel == Some(reader_layout::DockPanelId::NoteHistory) {
+                        r.panels.right_panel = Some(reader_layout::DockPanelId::OnThisPage);
+                    }
+                    if r.panels.revealed(reader_layout::DockEdge::Right)
+                        == Some(reader_layout::DockPanelId::NoteHistory)
+                    {
+                        r.panels
+                            .collapse_edge_reveal(reader_layout::DockEdge::Right);
+                    }
+                    r.focus_handle.focus(window, cx);
+                    cx.notify();
+                });
+            }),
+            Rc::new(move |index, window, cx| {
+                let _ =
+                    select_reader.update(cx, |r, cx| r.select_timeline_version(index, window, cx));
+            }),
+            cx,
+        )
     }
 
     /// `render_timeline_preview` draws a version in place of the document.
@@ -558,711 +479,95 @@ impl Reader {
         style.bottom_padding = reader_toast::bottom_space(window, cx);
         let timeline_id = t.id;
         let selected = t.selected.unwrap();
-        Some(
-            v_flex()
-                .id("history-preview")
-                .relative()
-                .debug_selector(|| "history-preview".into())
-                .key_context("ReaderHistory")
-                .size_full()
-                .min_w_0()
-                .min_h_0()
-                .when(t.loading, |d| d.child("Loading version…"))
-                .when_some(t.source.clone().filter(|_| t.source_mode), |d, source| {
-                    d.child(
-                        Editor::new(&source)
-                            .readonly(true)
+        let body = if t.source_mode {
+            t.source.clone().map(|source| {
+                Editor::new(&source)
+                    .readonly(true)
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .into_any_element()
+            })
+        } else {
+            t.content.clone().map(|content| {
+                h_flex()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .justify_center()
+                    .child(reader_plugins(
+                        self.vault_root.clone(),
+                        TextView::new(&content)
+                            .scrollable(true)
+                            .selectable(true)
+                            .style(style)
+                            .text_size(px(BODY_FONT_SIZE))
+                            .px(px(READER_SIDE_PADDING))
+                            .py_4()
+                            .max_w(px(reader_ui_state::unzoomed_note_column_width(cx)))
                             .w_full()
                             .flex_1()
                             .min_h_0(),
-                    )
-                })
-                .when_some(
-                    t.content.clone().filter(|_| !t.source_mode),
-                    |d, content| {
-                        d.child(
-                            h_flex().w_full().flex_1().min_h_0().justify_center().child(
-                                reader_plugins(
-                                    self.vault_root.clone(),
-                                    TextView::new(&content)
-                                        .scrollable(true)
-                                        .selectable(true)
-                                        .style(style)
-                                        .text_size(px(BODY_FONT_SIZE))
-                                        .px(px(READER_SIDE_PADDING))
-                                        .py_4()
-                                        .max_w(px(reader_ui_state::unzoomed_note_column_width(cx)))
-                                        .w_full()
-                                        .flex_1()
-                                        .min_h_0(),
-                                    cx.weak_entity(),
-                                    self.sel_format,
-                                    t.states.clone(),
-                                    &self.pane.link_identities,
-                                false,
-),
-                            ),
-                        )
-                    },
-                )
-                .child(
-                    v_flex()
-                        .id("history-actions-overlay")
-                        .occlude()
-                        .on_prepaint(gpui_base::GlobalState::record_native_overlay)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .absolute()
-                        .bottom_3()
-                        .left_3()
-                        .max_w(px(440.))
-                        .rounded_lg()
-                        .shadow_md()
-                        .bg(cx.theme().background)
-                        .gap_1()
-                        .px_4()
-                        .py_2()
-                        .child(div().min_w_0().text_sm().truncate().child(format!(
-                            "{} · {}",
-                            self.pane.current_title,
-                            age(version.created)
-                        )))
-                        .child(
-                            h_flex()
-                                .flex_wrap()
-                                .gap_1()
-                                .child(
-                                    reader_icon_button(
-                                        "history-restore",
-                                        IconName::Undo2,
-                                        "Restore this version",
-                                        cx,
-                                    )
-                                    .debug_selector(|| "history-restore".into())
-                                    .disabled(t.loading || version.link_move)
-                                    .on_click(cx.listener(|r, _, w, cx| r.restore_timeline(w, cx))),
-                                )
-                                .child(
-                                    reader_icon_button(
-                                        "history-changes",
-                                        IconName::Replace,
-                                        if t.changes {
-                                            "Hide changes"
-                                        } else {
-                                            "Show changes"
-                                        },
-                                        cx,
-                                    )
-                                    .selected(t.changes)
-                                    .disabled(
-                                        t.loading || t.source.is_none() || t.current.is_none(),
-                                    )
-                                    .on_click(
-                                        cx.listener(|r, _, w, cx| r.show_timeline_changes(w, cx)),
-                                    ),
-                                )
-                                .child(
-                                    reader_icon_button(
-                                        "history-source",
-                                        if t.source_mode {
-                                            IconName::Eye
-                                        } else {
-                                            IconName::FileText
-                                        },
-                                        if t.source_mode { "Preview" } else { "Source" },
-                                        cx,
-                                    )
-                                    .selected(t.source_mode)
-                                    .on_click(
-                                        cx.listener(|r, _, w, cx| r.toggle_timeline_source(w, cx)),
-                                    ),
-                                )
-                                .child(
-                                    reader_icon_button(
-                                        "history-back",
-                                        IconName::ArrowLeft,
-                                        "Back to current (Esc)",
-                                        cx,
-                                    )
-                                    .on_click(
-                                        cx.listener(|r, _, w, cx| r.back_from_timeline(w, cx)),
-                                    ),
-                                )
-                                .child(
-                                    reader_icon_button(
-                                        "history-save-copy",
-                                        IconName::Copy,
-                                        "Save as recovered note…",
-                                        cx,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |r, _, w, cx| {
-                                            let selected = r
-                                                .active_timeline()
-                                                .filter(|t| t.id == timeline_id)
-                                                .and_then(|t| {
-                                                    t.versions
-                                                        .get(selected)
-                                                        .map(|v| (v.clone(), t.root.clone()))
-                                                });
-                                            if let Some((version, root)) = selected {
-                                                r.save_source_copy(version, root, w, cx);
-                                            }
-                                        },
-                                    )),
-                                )
-                                .when(version.raw.is_some(), |d| d.child(div().text_sm().child("Preview replaces unreadable characters; Restore and Save copy preserve exact bytes.")))
-                                .when(version.link_move, |d| {
-                                    d.child(
-                                        reader_icon_button(
-                                            "history-recover-move",
-                                            IconName::Network,
-                                            "Recover whole link move…",
-                                            cx,
-                                        )
-                                        .on_click(
-                                            cx.listener(|r, _, w, cx| r.recover_link_moves(w, cx)),
-                                        ),
-                                    )
-                                }),
-                        ),
-                )
-                .into_any_element(),
+                        cx.weak_entity(),
+                        self.sel_format,
+                        t.states.clone(),
+                        &self.pane.link_identities,
+                        false,
+                    ))
+                    .into_any_element()
+            })
+        };
+        let r = cx.entity().downgrade();
+        let (r1, r2, r3, r4, r5, r6) = (r.clone(), r.clone(), r.clone(), r.clone(), r.clone(), r);
+        Some(
+            okilum_shell_kit::reader_timeline_ui::render_timeline_preview_shell(
+                body,
+                okilum_shell_kit::reader_timeline_ui::TimelineOverlayProps {
+                    title_age: format!("{} · {}", self.pane.current_title, age(version.created)),
+                    loading: t.loading,
+                    changes: t.changes,
+                    source_mode: t.source_mode,
+                    link_move: version.link_move,
+                    has_raw: version.raw.is_some(),
+                    can_show_changes: t.source.is_some() && t.current.is_some(),
+                },
+                okilum_shell_kit::reader_timeline_ui::TimelineOverlayCallbacks {
+                    on_restore: Rc::new(move |w, cx| {
+                        let _ = r1.update(cx, |r, cx| r.restore_timeline(w, cx));
+                    }),
+                    on_changes: Rc::new(move |w, cx| {
+                        let _ = r2.update(cx, |r, cx| r.show_timeline_changes(w, cx));
+                    }),
+                    on_toggle_source: Rc::new(move |w, cx| {
+                        let _ = r3.update(cx, |r, cx| r.toggle_timeline_source(w, cx));
+                    }),
+                    on_back: Rc::new(move |w, cx| {
+                        let _ = r4.update(cx, |r, cx| r.back_from_timeline(w, cx));
+                    }),
+                    on_save_copy: Rc::new(move |w, cx| {
+                        let _ = r5.update(cx, |r, cx| {
+                            let selected = r
+                                .active_timeline()
+                                .filter(|t| t.id == timeline_id)
+                                .and_then(|t| {
+                                    t.versions
+                                        .get(selected)
+                                        .map(|v| (v.clone(), t.root.clone()))
+                                });
+                            if let Some((version, root)) = selected {
+                                r.save_source_copy(version, root, w, cx);
+                            }
+                        });
+                    }),
+                    on_recover_move: Rc::new(move |w, cx| {
+                        let _ = r6.update(cx, |r, cx| r.recover_link_moves(w, cx));
+                    }),
+                },
+                cx,
+            ),
         )
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ::core::prelude::v1::test;
-    #[cfg(unix)]
-    use gpui_component::WindowExt;
-
-    #[test]
-    fn age_is_relative_to_the_supplied_clock() {
-        let created = 1_000_000_000 * 1_000_000;
-        let at = |seconds_later: u64| age_at(created, 1_000_000_000 + seconds_later);
-        assert_eq!(at(10), "Just now");
-        assert_eq!(at(120), "2 min ago");
-        assert_eq!(at(7_200), "2 h ago");
-        assert_eq!(at(3 * 86_400), "3 d ago");
-        // A clock behind the entry must not underflow.
-        assert_eq!(age_at(created, 1), "Just now");
-    }
-
-    #[test]
-    fn comparison_handles_insertions_deletions_and_empty_files() {
-        assert_eq!(delta("a\nb\n", "a\n"), "+2 B · +1 L");
-        assert!(changes("a\nb\nz", "a\nc\nz").contains("- c\n+ b\n"));
-        assert!(changes("", "removed").contains("- removed"));
-        assert!(changes("added", "").contains("+ added"));
-        assert!(changes("same", "same").contains("No changes"));
-    }
-
-    #[cfg(unix)]
-    #[gpui::test]
-    fn timeline_preview_keyboard_restore_and_stale_guard(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            crate::test_init(cx);
-            bind_keys(cx);
-            cx.set_reduce_motion(true);
-        });
-        let directory =
-            std::env::temp_dir().join(format!("okilum-timeline-{}", uuid::Uuid::new_v4()));
-        let root = directory.join("notes");
-        std::fs::create_dir_all(&root).unwrap();
-        let old = "# Previous Привет\r\n\r\nExact bytes e\u{301}\r\n";
-        let middle = "# Middle\n";
-        let current = "# Current\n";
-        std::fs::write(root.join("note.md"), old).unwrap();
-        std::fs::write(root.join("other.md"), "# Other").unwrap();
-        {
-            let mut editor = okilum_core::file_editor::FileEditor::open(
-                &root.join("note.md"),
-                &directory.join("state/editor-drafts"),
-            )
-            .unwrap();
-            editor.set_text(middle.into()).unwrap();
-            editor.save().unwrap();
-            editor.set_text(current.into()).unwrap();
-            editor.save().unwrap();
-        }
-        let mut reader = None;
-        let (_, visual) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| {
-                Reader::new(
-                    Opts {
-                        vault: Some(root.clone()),
-                        open_path: Some(root.join("note.md")),
-                        index_dir: Some(directory.join("index")),
-                        session_directory: Some(directory.join("state")),
-                        ..Default::default()
-                    },
-                    window,
-                    cx,
-                )
-            });
-            reader = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let reader = reader.unwrap();
-        visual.run_until_parked();
-        reader.update_in(visual, |r, w, cx| {
-            assert_eq!(r.pane.current_rel, "note.md");
-            r.source_history(false, w, cx);
-            assert!(!w.has_active_dialog(cx));
-        });
-        visual.run_until_parked();
-        let index = reader.read_with(visual, |r, _| {
-            let t = r.active_timeline().unwrap();
-            assert!(!t.loading);
-            assert!(t.versions.len() >= 2);
-            t.versions.iter().position(|v| v.text == old).unwrap()
-        });
-        reader.update_in(visual, |r, w, cx| r.select_timeline_version(index, w, cx));
-        visual.run_until_parked();
-        reader.read_with(visual, |r, cx| {
-            let t = r.active_timeline().unwrap();
-            assert!(!t.loading);
-            assert!(t.content.is_some());
-            assert_eq!(t.source.as_ref().unwrap().read(cx).value().as_ref(), old);
-            assert!(r.pane.note_source.contains("Current"));
-            assert!(r.pane.editing.is_none());
-        });
-        visual.update(|w, cx| w.draw(cx).clear(cx));
-        assert!(visual.debug_bounds("source-save").is_none());
-        let preview = visual.debug_bounds("history-preview").unwrap();
-        let live_offset = reader.read_with(visual, |r, cx| {
-            r.pane.content.read(cx).list_state().logical_scroll_top()
-        });
-        visual.simulate_event(ScrollWheelEvent {
-            position: point(preview.center().x, preview.top() + px(160.)),
-            delta: ScrollDelta::Pixels(point(px(0.), px(-120.))),
-            ..Default::default()
-        });
-        visual.run_until_parked();
-        reader.read_with(visual, |r, cx| {
-            let offset = r.pane.content.read(cx).list_state().logical_scroll_top();
-            assert_eq!(
-                (offset.item_ix, offset.offset_in_item),
-                (live_offset.item_ix, live_offset.offset_in_item)
-            );
-        });
-        visual.simulate_keystrokes("up");
-        visual.run_until_parked();
-        reader.read_with(visual, |r, _| {
-            assert_eq!(
-                r.active_timeline().unwrap().selected,
-                Some(index.saturating_sub(1))
-            )
-        });
-        visual.simulate_keystrokes("escape");
-        reader.read_with(visual, |r, _| {
-            assert!(r.active_timeline().unwrap().selected.is_none())
-        });
-        reader.update_in(visual, |r, w, cx| r.select_timeline_version(index, w, cx));
-        visual.run_until_parked();
-        reader.update_in(visual, |r, w, cx| {
-            r.show_timeline_changes(w, cx);
-            assert!(r.active_timeline().unwrap().changes);
-            r.toggle_timeline_source(w, cx);
-            r.toggle_timeline_source(w, cx);
-            assert_eq!(
-                r.active_timeline()
-                    .unwrap()
-                    .source
-                    .as_ref()
-                    .unwrap()
-                    .read(cx)
-                    .value()
-                    .as_ref(),
-                old
-            );
-            std::fs::write(root.join("note.md"), "external").unwrap();
-            r.restore_timeline(w, cx);
-            assert!(r
-                .active_timeline()
-                .unwrap()
-                .message
-                .as_ref()
-                .unwrap()
-                .contains("Cannot restore"));
-            assert_eq!(
-                std::fs::read_to_string(root.join("note.md")).unwrap(),
-                "external"
-            );
-        });
-        visual.run_until_parked();
-        visual.update(|w, cx| assert_eq!(w.notifications(cx).len(), 1));
-        visual.update(|w, cx| {
-            reader_toast::dismiss(w, cx);
-        });
-        visual.executor().advance_clock(Duration::from_secs(1));
-        visual.run_until_parked();
-        reader.read_with(visual, |r, _| {
-            assert!(r.active_timeline().unwrap().message.is_none())
-        });
-        // Retrying the identical failure must show it again after dismissal.
-        reader.update_in(visual, |r, w, cx| r.restore_timeline(w, cx));
-        visual.run_until_parked();
-        visual.update(|w, cx| assert_eq!(w.notifications(cx).len(), 1));
-        reader.update_in(visual, |r, w, cx| {
-            std::fs::write(root.join("note.md"), current).unwrap();
-            r.restore_timeline(w, cx);
-            assert!(r.pane.timeline.is_none());
-            assert!(!w.has_active_dialog(cx));
-        });
-        visual.run_until_parked();
-        assert_eq!(std::fs::read(root.join("note.md")).unwrap(), old.as_bytes());
-        assert!(
-            source_history::list(&directory.join("state/editor-drafts"), &root)
-                .unwrap()
-                .versions
-                .iter()
-                .any(|v| v.text == current)
-        );
-        // Exercise the actual eight-second Undo action, not a direct restore call.
-        visual.update(|w, cx| w.draw(cx).clear(cx));
-        let undo = visual
-            .debug_bounds("history-undo")
-            .expect("Restore must offer Undo");
-        std::fs::write(root.join("note.md"), "external after restore").unwrap();
-        visual.simulate_click(undo.center(), Modifiers::default());
-        visual.run_until_parked();
-        assert_eq!(
-            std::fs::read_to_string(root.join("note.md")).unwrap(),
-            "external after restore"
-        );
-        // The actionable error is the front toast. Dismiss it before retrying
-        // the still-available Undo against the exact reviewed bytes.
-        reader.read_with(visual, |r, _| {
-            assert!(r
-                .link_notice
-                .as_ref()
-                .unwrap()
-                .contains("Cannot undo restore"))
-        });
-        visual.simulate_keystrokes("escape");
-        visual.executor().advance_clock(Duration::from_secs(1));
-        visual.run_until_parked();
-        reader.read_with(visual, |r, _| assert!(r.link_notice.is_none()));
-        std::fs::write(root.join("note.md"), old).unwrap();
-        visual.update(|w, cx| w.draw(cx).clear(cx));
-        let undo = visual.debug_bounds("history-undo").unwrap();
-        visual.simulate_click(undo.center(), Modifiers::default());
-        visual.run_until_parked();
-        assert_eq!(
-            std::fs::read_to_string(root.join("note.md")).unwrap(),
-            current
-        );
-        // A dirty live editor stays intact while historical content is shown.
-        reader.update_in(visual, |r, w, cx| r.toggle_source(w, cx));
-        visual.run_until_parked();
-        visual.simulate_input("dirty ");
-        reader.update_in(visual, |r, w, cx| r.open_timeline(w, cx));
-        visual.run_until_parked();
-        reader.update_in(visual, |r, w, cx| {
-            let index = r
-                .active_timeline()
-                .unwrap()
-                .versions
-                .iter()
-                .position(|v| v.text == old)
-                .unwrap();
-            r.select_timeline_version(index, w, cx);
-        });
-        visual.run_until_parked();
-        visual.update(|w, cx| w.draw(cx).clear(cx));
-        assert!(visual.debug_bounds("source-save").is_none());
-        reader.update_in(visual, |r, _, cx| r.request_source_save(cx));
-        visual.executor().advance_clock(Duration::from_millis(50));
-        visual.run_until_parked();
-        reader.update_in(visual, |r, w, cx| {
-            assert_eq!(
-                std::fs::read_to_string(root.join("note.md")).unwrap(),
-                current
-            );
-            r.restore_timeline(w, cx);
-            assert!(r
-                .active_timeline()
-                .unwrap()
-                .message
-                .as_ref()
-                .unwrap()
-                .contains("Cannot restore"));
-            r.back_from_timeline(w, cx);
-            assert!(r.save_source(cx));
-            assert!(std::fs::read_to_string(root.join("note.md"))
-                .unwrap()
-                .contains("dirty "));
-            r.toggle_source(w, cx);
-        });
-        visual.run_until_parked();
-        std::fs::remove_file(root.join("note.md")).unwrap();
-        reader.update_in(visual, |r, w, cx| r.open_timeline(w, cx));
-        visual.run_until_parked();
-        reader.update_in(visual, |r, w, cx| {
-            let t = r.active_timeline().unwrap();
-            assert!(!t.versions.is_empty());
-            assert!(t.current.is_none());
-            r.select_timeline_version(0, w, cx);
-        });
-        visual.run_until_parked();
-        reader.update_in(visual, |r, w, cx| {
-            r.show_timeline_changes(w, cx);
-            let t = r.active_timeline().unwrap();
-            assert!(t.content.is_some());
-            assert!(t.current.is_none());
-            assert!(!t.changes);
-        });
-        reader.update_in(visual, |r, w, cx| {
-            r.open_timeline(w, cx);
-            r.show_empty_vault(w, cx);
-            assert!(w.has_active_dialog(cx));
-            assert_eq!(r.pane.current_rel, "note.md");
-            assert!(r.active_timeline().is_some());
-        });
-        visual.run_until_parked();
-        // #2375 protects the displayed version after external deletion, even
-        // when closing from history. Explicitly decline saving before leaving.
-        visual.update(|w, cx| w.draw(cx).clear(cx));
-        let dont_save = visual
-            .debug_bounds("deleted-note-dont-save")
-            .expect("deleted displayed note requires a leave decision");
-        visual.simulate_click(dont_save.center(), Modifiers::default());
-        visual.run_until_parked();
-        reader.read_with(visual, |r, _| {
-            assert!(r.pane.current_rel.is_empty());
-            assert!(r.active_timeline().is_none());
-        });
-        assert!(
-            !root.join("note.md").exists(),
-            "Don't Save never restores it"
-        );
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-    #[cfg(unix)]
-    #[gpui::test]
-    fn issue2045_sync_history_uses_native_restore_and_deleted_recovery(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            crate::test_init(cx);
-            bind_keys(cx);
-            cx.set_reduce_motion(true);
-        });
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().join("notes");
-        std::fs::create_dir_all(root.join(".stversions")).unwrap();
-        let root = root.canonicalize().unwrap();
-        let old = b"\xef\xbb\xbf# Sync preimage\r\n";
-        std::fs::write(root.join("note.md"), b"# Current").unwrap();
-        std::fs::write(root.join(".stversions/note~20261102-120000.md"), old).unwrap();
-        let mut reader = None;
-        let (_, visual) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| {
-                Reader::new(
-                    Opts {
-                        vault: Some(root.clone()),
-                        open_path: Some(root.join("note.md")),
-                        index_dir: Some(directory.path().join("index")),
-                        session_directory: Some(directory.path().join("state")),
-                        ..Default::default()
-                    },
-                    window,
-                    cx,
-                )
-            });
-            reader = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let reader = reader.unwrap();
-        visual.run_until_parked();
-        reader.update_in(visual, |r, w, cx| r.source_history(false, w, cx));
-        visual.run_until_parked();
-        reader.update_in(visual, |r, w, cx| {
-            let t = r.active_timeline().unwrap();
-            assert_eq!(
-                t.versions.len(),
-                1,
-                "Sync archive must enter ordinary Note history"
-            );
-            assert_eq!(t.versions[0].bytes(), old);
-            r.select_timeline_version(0, w, cx);
-        });
-        visual.run_until_parked();
-        std::fs::write(root.join("note.md"), b"newer local edit").unwrap();
-        reader.update_in(visual, |r, w, cx| {
-            r.restore_timeline(w, cx);
-            assert!(r
-                .active_timeline()
-                .unwrap()
-                .message
-                .as_ref()
-                .unwrap()
-                .contains("changed"));
-            r.select_timeline_version(0, w, cx);
-        });
-        visual.run_until_parked();
-        reader.update_in(visual, |r, w, cx| r.restore_timeline(w, cx));
-        assert_eq!(std::fs::read(root.join("note.md")).unwrap(), old);
-        visual.run_until_parked();
-        std::fs::remove_file(root.join("note.md")).unwrap();
-        reader.update_in(visual, |r, w, cx| r.source_history(false, w, cx));
-        visual.run_until_parked();
-        reader.update_in(visual, |r, w, cx| {
-            let index = r
-                .active_timeline()
-                .unwrap()
-                .versions
-                .iter()
-                .position(|v| v.bytes() == old)
-                .unwrap();
-            r.select_timeline_version(index, w, cx);
-        });
-        visual.run_until_parked();
-        reader.update_in(visual, |r, w, cx| r.restore_timeline(w, cx));
-        visual.run_until_parked();
-        visual.update(|w, cx| w.draw(cx).clear(cx));
-        let button = visual
-            .debug_bounds("recover-source-original")
-            .expect("deleted note Restore action");
-        visual.simulate_click(button.center(), Modifiers::default());
-        visual.run_until_parked();
-        visual.update(|w, cx| w.draw(cx).clear(cx));
-        let confirm = visual
-            .debug_bounds("confirm-action")
-            .expect("Restore asks before creating the note (#2568)");
-        // A file appearing after the confirmation opened is never overwritten.
-        std::fs::write(root.join("note.md"), b"racing local creation").unwrap();
-        visual.simulate_click(confirm.center(), Modifiers::default());
-        visual.run_until_parked();
-        assert_eq!(
-            std::fs::read(root.join("note.md")).unwrap(),
-            b"racing local creation"
-        );
-        std::fs::remove_file(root.join("note.md")).unwrap();
-        reader.update_in(visual, |r, w, cx| {
-            let listing = source_history::sync::list(&root, None).unwrap();
-            r.preview_source_version(listing.versions[0].clone(), root.clone(), w, cx);
-        });
-        visual.run_until_parked();
-        visual.update(|w, cx| w.draw(cx).clear(cx));
-        let button = visual.debug_bounds("recover-source-original").unwrap();
-        visual.simulate_click(button.center(), Modifiers::default());
-        visual.run_until_parked();
-        visual.update(|w, cx| w.draw(cx).clear(cx));
-        let confirm = visual.debug_bounds("confirm-action").unwrap();
-        visual.simulate_click(confirm.center(), Modifiers::default());
-        visual.run_until_parked();
-        assert_eq!(std::fs::read(root.join("note.md")).unwrap(), old);
-        assert_eq!(
-            std::fs::read(root.join(".stversions/note~20261102-120000.md")).unwrap(),
-            old
-        );
-    }
-    /// #2568: a Sync archive under an old path may belong to a note renamed on
-    /// another computer. Its preview names that possibility and the exact
-    /// destination, Restore writes nothing until confirmed, and Cancel leaves
-    /// the vault untouched. A same-content note elsewhere changes nothing.
-    #[cfg(unix)]
-    #[gpui::test]
-    fn issue2568_restore_names_destination_and_waits_for_confirmation(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            crate::test_init(cx);
-            bind_keys(cx);
-            cx.set_reduce_motion(true);
-        });
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().join("notes");
-        std::fs::create_dir_all(root.join(".stversions/Projects")).unwrap();
-        std::fs::create_dir_all(root.join("Projects")).unwrap();
-        let root = root.canonicalize().unwrap();
-        let old = b"# Plan\nShared text\n";
-        std::fs::write(
-            root.join(".stversions/Projects/Plan~20261102-120000.md"),
-            old,
-        )
-        .unwrap();
-        // The renamed note and an independent note carry the same bytes.
-        std::fs::write(root.join("Projects/Renamed.md"), old).unwrap();
-        std::fs::write(root.join("Independent.md"), old).unwrap();
-        let mut reader = None;
-        let (_, visual) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| {
-                Reader::new(
-                    Opts {
-                        vault: Some(root.clone()),
-                        open_path: Some(root.join("Independent.md")),
-                        index_dir: Some(directory.path().join("index")),
-                        session_directory: Some(directory.path().join("state")),
-                        ..Default::default()
-                    },
-                    window,
-                    cx,
-                )
-            });
-            reader = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let reader = reader.unwrap();
-        visual.run_until_parked();
-        let listing = source_history::sync::list(&root, None).unwrap();
-        assert_eq!(
-            listing.versions.len(),
-            1,
-            "only the archived old path is recoverable"
-        );
-        let version = listing.versions[0].clone();
-        let notice = source_history::restore_notice(&root, &version).unwrap();
-        assert_eq!(notice.destination, "Projects/Plan.md");
-        let text = notice.lines.join("\n");
-        assert!(text.contains("renamed or moved") && text.contains("second, separate copy"));
-        assert!(!text.contains("Renamed") && !text.contains("Independent"));
-        reader.update_in(visual, |r, w, cx| {
-            r.preview_source_version(version.clone(), root.clone(), w, cx)
-        });
-        visual.run_until_parked();
-        visual.update(|w, cx| w.draw(cx).clear(cx));
-        assert!(
-            visual.debug_bounds("recover-restore-notice").is_some(),
-            "the preview explains a possible rename before Restore"
-        );
-        let button = visual.debug_bounds("recover-source-original").unwrap();
-        visual.simulate_click(button.center(), Modifiers::default());
-        visual.run_until_parked();
-        assert!(
-            !root.join("Projects/Plan.md").exists(),
-            "Restore must not create the note before confirmation"
-        );
-        visual.update(|w, cx| w.draw(cx).clear(cx));
-        let cancel = visual
-            .debug_bounds("cancel-confirm")
-            .expect("Restore confirmation");
-        visual.simulate_click(cancel.center(), Modifiers::default());
-        visual.run_until_parked();
-        assert!(
-            !root.join("Projects/Plan.md").exists(),
-            "Cancel writes nothing"
-        );
-        // Cancel returns to the read-only preview with its notice.
-        visual.update(|w, cx| w.draw(cx).clear(cx));
-        assert!(visual.debug_bounds("recover-restore-notice").is_some());
-        let button = visual.debug_bounds("recover-source-original").unwrap();
-        visual.simulate_click(button.center(), Modifiers::default());
-        visual.run_until_parked();
-        visual.update(|w, cx| w.draw(cx).clear(cx));
-        let confirm = visual.debug_bounds("confirm-action").unwrap();
-        visual.simulate_click(confirm.center(), Modifiers::default());
-        visual.run_until_parked();
-        assert_eq!(std::fs::read(root.join("Projects/Plan.md")).unwrap(), old);
-        assert_eq!(
-            std::fs::read(root.join("Projects/Renamed.md")).unwrap(),
-            old
-        );
-        assert_eq!(std::fs::read(root.join("Independent.md")).unwrap(), old);
-        assert_eq!(
-            std::fs::read(root.join(".stversions/Projects/Plan~20261102-120000.md")).unwrap(),
-            old,
-            "the archive is retained"
-        );
-    }
-}
+#[cfg(all(unix, feature = "reader-test-support", not(test)))]
+mod fixture;

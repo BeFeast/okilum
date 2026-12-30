@@ -1,0 +1,77 @@
+diff --git a/crates/component/src/dialog/dialog.rs b/crates/component/src/dialog/dialog.rs
+index 942e47c1..9867ab85 100644
+--- a/crates/component/src/dialog/dialog.rs
++++ b/crates/component/src/dialog/dialog.rs
+@@ -778,13 +778,26 @@ impl RenderOnce for Dialog {
+                     // aimed at what is already usable again beneath it.
+                     .when(!closing, |this| {
+                         this.on_prepaint(gpui_base::GlobalState::record_native_overlay)
+-                            .occlude()
+                     })
+                     .w(view_size.width)
+                     .h(view_size.height)
+                     .when(paint_overlay, |this| {
+                         this.child(div().absolute().inset_0().bg(overlay_color(true, cx)))
+                     })
++                    // The window's title bar stays usable under a modal: its
++                    // Close and window controls still take presses, as the
++                    // backdrop's `dismiss_below_y` already assumes.
++                    .when(!closing, |this| {
++                        this.child(
++                            div()
++                                .absolute()
++                                .left_0()
++                                .right_0()
++                                .bottom_0()
++                                .top(TITLE_BAR_HEIGHT)
++                                .occlude(),
++                        )
++                    })
+                     .child(
+                         self.base
+                             .take()
+@@ -807,7 +820,10 @@ impl RenderOnce for Dialog {
+                                 this.backdrop(
+                                     div()
+                                         .absolute()
+-                                        .size_full()
++                                        .left_0()
++                                        .right_0()
++                                        .bottom_0()
++                                        .top(TITLE_BAR_HEIGHT)
+                                         .window_control_area(WindowControlArea::Drag),
+                                 )
+                             })
+@@ -1596,6 +1612,32 @@ pub(crate) mod tests {
+ 
+     /// A leaving dialog releases input: a press that the open backdrop used to
+     /// swallow now reaches the application beneath it.
++    /// The title bar strip stays usable under an open dialog: a press there
++    /// reaches the window's own controls (a Close button), while the rest of
++    /// the window stays blocked.
++    #[gpui::test]
++    fn an_open_dialog_leaves_the_title_bar_usable(cx: &mut TestAppContext) {
++        let (cx, clicks) = window_with_click_count(cx, size(px(1000.), px(800.)));
++        open(cx, |dialog, _, _| {
++            dialog
++                .title("Modal")
++                .child("body")
++                .margin_top(px(300.))
++                .overlay_closable(false)
++        });
++
++        cx.simulate_click(point(px(100.), px(60.)), gpui::Modifiers::default());
++        assert_eq!(clicks.get(), 0, "the dialog must block the window body");
++        cx.simulate_click(
++            point(px(100.), TITLE_BAR_HEIGHT / 2.),
++            gpui::Modifiers::default(),
++        );
++        assert_eq!(clicks.get(), 1, "the dialog swallowed a title bar press");
++        cx.update(|window, cx| {
++            assert!(window.has_active_dialog(cx), "the dialog stays open");
++        });
++    }
++
+     #[gpui::test]
+     fn closing_dialog_does_not_block_input_beneath_it(cx: &mut TestAppContext) {
+         let (cx, clicks) = window_with_click_count(cx, size(px(1000.), px(800.)));

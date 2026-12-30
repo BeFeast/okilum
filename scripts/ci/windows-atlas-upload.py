@@ -7,12 +7,14 @@ import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE = ROOT / "vendor/gpui-pre-windows-0.3.3/src/directx_atlas.rs"
+SOURCE = ROOT / "vendor/gpui_renderer_d3d11-0.3.0/src/directx_atlas.rs"
 OUT = ROOT / "target/windows-atlas-upload-controls"
+READBACK = "atlas_upload_copies_padded_rows_at_nonzero_offsets_and_keeps_existing_pixels"
+FAILURE = "atlas_upload_failure_releases_allocation_and_does_not_cache_missing_pixels"
 
 
 def build(label):
-    args = ["cargo", "test", "--locked", "-p", "gpui-pre-windows", "--lib", "--no-run", "--message-format=json-render-diagnostics"]
+    args = ["cargo", "test", "--locked", "-p", "gpui_renderer_d3d11", "--lib", "--no-run", "--message-format=json-render-diagnostics"]
     result = subprocess.run(args, cwd=ROOT, text=True, stdout=subprocess.PIPE)
     (OUT / (label + ".jsonl")).write_text(result.stdout, encoding="utf-8")
     assert result.returncode == 0, "a compile failure is never a fired negative control"
@@ -35,7 +37,10 @@ def run(binary, label, test="directx_atlas::tests", *, control=None, failure=Non
     if failure:
         assert result.returncode != 0 and "test result: FAILED" in result.stdout and failure in result.stdout, label
     else:
-        assert result.returncode == 0 and "test result: ok. 3 passed" in result.stdout, label
+        # The two upload tests must run by name; GPUI may add more tests to the module.
+        assert result.returncode == 0 and "test result: ok." in result.stdout, label
+        for required in (READBACK, FAILURE):
+            assert f"test directx_atlas::tests::{required} ... ok" in result.stdout, (label, required)
 
 
 def instrument(original):
@@ -57,9 +62,10 @@ def instrument(original):
     source = source.replace(anchor, '''        #[cfg(test)]
     if std::env::var("OKILUM_ATLAS_UPLOAD_CONTROL").ok().as_deref() == Some("invalid-success") && bytes.len() < expected {return Ok(());}
 ''' + anchor)
-    anchor = "                lock.discard(tile);"
+    anchor = "            self.remove(tile);\n            return Err(error);"
     assert source.count(anchor) == 1
-    source = source.replace(anchor, '''                if std::env::var("OKILUM_ATLAS_UPLOAD_CONTROL").ok().as_deref() != Some("leak") { lock.discard(tile); }''')
+    source = source.replace(anchor, '''            if std::env::var("OKILUM_ATLAS_UPLOAD_CONTROL").ok().as_deref() != Some("leak") { self.remove(tile); }
+            return Err(error);''')
     # Limit the destination mutant to the upload; leave the readback oracle intact.
     start = source.index("    fn upload(")
     end = source.index("    fn decrement_ref_count", start)
@@ -87,19 +93,17 @@ def main():
         SOURCE.write_text(instrument(original), encoding="utf-8")
         negative = build("compiled-controls")
         run(negative, "compiled-positive")
-        readback = "atlas_upload_copies_padded_rows_at_nonzero_offsets_and_keeps_existing_pixels"
-        failure = "atlas_upload_failure_releases_allocation_and_does_not_cache_missing_pixels"
         for control, test, message in [
-            ("legacy", readback, "real upload must use staging/copy"),
-            ("invalid-success", failure, "truncated upload must not claim success"),
-            ("leak", failure, "failed upload must release its tile"),
-            ("packed-pitch", readback, "atlas tile readback mismatch for Monochrome at packed byte 3"),
-            ("wrong-origin", readback, "atlas tile readback mismatch for Monochrome at packed byte 0"),
+            ("legacy", READBACK, "real upload must use staging/copy"),
+            ("invalid-success", FAILURE, "truncated upload must not claim success"),
+            ("leak", FAILURE, "failed upload must release its tile"),
+            ("packed-pitch", READBACK, "atlas tile readback mismatch for Monochrome at packed byte 3"),
+            ("wrong-origin", READBACK, "atlas tile readback mismatch for Monochrome at packed byte 0"),
         ]:
             run(negative, control, test, control=control, failure=message)
     finally:
         SOURCE.write_bytes(original)
-    subprocess.run(["python", "scripts/gpui-pre-windows-setup.py", "--verify"], cwd=ROOT, check=True)
+    subprocess.run(["python", "scripts/gpui-0.3.0-setup.py", "--verify", "--crate", "gpui_renderer_d3d11"], cwd=ROOT, check=True)
     # Leave the normal test artifact in Cargo's cache, not the runtime mutants.
     run(build("restored-positive"), "restored-positive")
     print("WINDOWS_ATLAS_REAL_WARP_AND_FIVE_COMPILED_CONTROLS_PASS", flush=True)

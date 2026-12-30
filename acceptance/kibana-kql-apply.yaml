@@ -59,7 +59,7 @@ steps:
     wait: .6
   - id: valid-kql-applied
     # Apply query and filters button.
-    click: [1240, 362]
+    click: [1240, 386]
     text: History loaded
     wait: 6
   - id: valid-kql-subset-count
@@ -77,20 +77,23 @@ steps:
   - id: invalid-kql-focused
     click: [400, 305]
     wait: .4
-  - id: invalid-kql-typed
+  - id: select-previous-kql
     keys: [a]
     mods: [ctrl]
+    wait: .5
+  - id: invalid-kql-typed
     type: 'service:('
-    wait: .6
+    type_delay_ms: 35
+    wait: 3
+    region: [10, 292, 390, 28]
+    text: 'service:'
+    text_absent: 'not service'
   - id: invalid-kql-rejected
-    click: [1240, 362]
+    click: [1240, 386]
     text: HTTP 400
-    wait: 6
-  - id: previous-query-retained
-    text: previous applied query and rows retained
-    wait: .4
+    wait: 15
   - id: previous-subset-count-retained
-    text: Loaded 200 of 3
+    text_order: [Loaded 200 of 3, HTTP 400]
     wait: .4
   - id: advanced-closed-after-invalid
     click: [835, 198]

@@ -5,13 +5,149 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub(super) struct OpenDrafts {
+    view: Option<Entity<OpenDraftsView>>,
     scratch: Vec<reader_untitled::Listed>,
     scan: Option<Task<()>>,
+    notify_task: Option<Task<()>>,
     live_scratch: Option<LiveScratch>,
     vault: Vec<VaultNote>,
     minute: u64,
     /// The open «New draft of type» / «Change type» picker (#3474).
     pub(super) type_picker: Option<Entity<reader_untitled::types::TypePicker>>,
+}
+
+/// Own GPUI view for the Open / Drafts sidebar section (#3564).
+///
+/// Embedded as a sibling above the cached Notes tree [`reader_side_panel::SidePanel`]
+/// so throttled typing updates notify only this view without notifying the root
+/// `Reader` or invalidating either cached side panel.
+///
+/// Observes `Reader` through [`OpenDraftsKey`] so unrelated `Reader` notifies
+/// (outline updates, focus changes, live preview, status bar) do not invalidate
+/// or re-render this view, and tracks [`Self::visible_rows`] so the cached box
+/// always reserves the exact intrinsic height of the section.
+pub(crate) struct OpenDraftsView {
+    reader: WeakEntity<Reader>,
+    _reader: Subscription,
+    last_key: Option<OpenDraftsKey>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct OpenDraftKeyRow {
+    key: String,
+    label: String,
+    suffix: Option<String>,
+    modified_minute: u64,
+    dirty: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct OpenDraftsKey {
+    visible: bool,
+    collapsed: bool,
+    minute: u64,
+    vault_root: PathBuf,
+    theme_mode: gpui_component::ThemeMode,
+    rows: Vec<OpenDraftKeyRow>,
+}
+
+impl OpenDraftsKey {
+    fn visible_rows(&self) -> Option<usize> {
+        if !self.visible || self.rows.is_empty() {
+            None
+        } else if self.collapsed {
+            Some(0)
+        } else {
+            Some(self.rows.len())
+        }
+    }
+}
+
+impl OpenDraftsView {
+    pub(crate) fn new(cx: &mut Context<Reader>) -> Entity<Self> {
+        let reader = cx.entity();
+        cx.new(|cx| Self {
+            reader: reader.downgrade(),
+            _reader: cx.observe(&reader, |this: &mut Self, reader, cx| {
+                let key = reader.read(cx).open_drafts_key(reader.entity_id(), cx);
+                this.sync_key(key, cx);
+            }),
+            last_key: None,
+        })
+    }
+
+    fn visible_rows(&self) -> Option<usize> {
+        self.last_key.as_ref().and_then(OpenDraftsKey::visible_rows)
+    }
+
+    fn sync_key(&mut self, key: OpenDraftsKey, cx: &mut Context<Self>) {
+        if self.last_key.as_ref() != Some(&key) {
+            self.last_key = Some(key);
+            cx.notify();
+        }
+    }
+}
+
+impl Render for OpenDraftsView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let rendered = self
+            .reader
+            .update(cx, |reader, cx| reader.render_open_drafts_with_key(cx))
+            .ok();
+        match rendered {
+            Some((key, Some(element))) => {
+                self.last_key = Some(key);
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .child(element)
+                    .into_any_element()
+            }
+            Some((key, None)) => {
+                self.last_key = Some(key);
+                div().into_any_element()
+            }
+            None => div().into_any_element(),
+        }
+    }
+}
+
+/// Maximum delay before coalesced sidebar Open-drafts repaints flush off the
+/// hot typing frame (#3564).
+const OPEN_DRAFTS_NOTIFY_THROTTLE: Duration = Duration::from_millis(100);
+
+#[cfg(all(feature = "reader-test-support", not(test)))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderedOpenDraftRow {
+    pub label: String,
+    pub dirty: bool,
+}
+
+#[cfg(all(feature = "reader-test-support", not(test)))]
+thread_local! {
+    static RENDERED_OPEN_DRAFTS: std::cell::RefCell<HashMap<EntityId, Vec<RenderedOpenDraftRow>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+#[cfg(all(feature = "reader-test-support", not(test)))]
+fn record_rendered_open_drafts(reader: EntityId, rows: &[Row]) {
+    let snapshot = rows
+        .iter()
+        .map(|row| RenderedOpenDraftRow {
+            label: row.label.clone(),
+            dirty: row.dirty,
+        })
+        .collect();
+    RENDERED_OPEN_DRAFTS.with(|rendered| {
+        rendered.borrow_mut().insert(reader, snapshot);
+    });
+}
+
+/// The Open drafts rows last drawn for `reader` (#3564).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub fn rendered_open_drafts(reader: EntityId) -> Vec<RenderedOpenDraftRow> {
+    RENDERED_OPEN_DRAFTS
+        .with(|rendered| rendered.borrow().get(&reader).cloned().unwrap_or_default())
 }
 
 struct LiveScratch {
@@ -21,10 +157,15 @@ struct LiveScratch {
     modified: u64,
 }
 
-struct VaultNote {
+pub(super) struct VaultNote {
     path: String,
     label: String,
     modified: u64,
+}
+
+pub(crate) struct TrashedListedWindow {
+    pub(crate) reader: WeakEntity<Reader>,
+    pub(crate) notes: Vec<(usize, VaultNote)>,
 }
 
 #[derive(Clone)]
@@ -42,6 +183,84 @@ struct Row {
 }
 
 impl Reader {
+    pub(super) fn init_open_drafts_view(&mut self, cx: &mut Context<Self>) {
+        self.open_drafts.view = Some(OpenDraftsView::new(cx));
+    }
+
+    #[cfg(all(feature = "reader-test-support", not(test)))]
+    pub(super) fn open_drafts_view(&self) -> Option<Entity<OpenDraftsView>> {
+        self.open_drafts.view.clone()
+    }
+
+    pub(super) fn open_drafts_panel(&self, window: &Window, cx: &App) -> AnyElement {
+        let Some(view) = &self.open_drafts.view else {
+            return div().into_any_element();
+        };
+        let height = okilum_shell_kit::reader_open_drafts_ui::open_drafts_height(
+            view.read(cx).visible_rows(),
+            window.rem_size(),
+        );
+        let view = AnyView::from(view.clone());
+        if reader_side_panel::cache_panels() {
+            view.cached(
+                StyleRefinement::default()
+                    .w_full()
+                    .h(height)
+                    .flex_shrink_0(),
+            )
+            .into_any_element()
+        } else {
+            view.into_any_element()
+        }
+    }
+
+    fn open_drafts_key_from_rows(&self, visible: bool, rows: &[Row], cx: &App) -> OpenDraftsKey {
+        let key_rows = if visible {
+            rows.iter()
+                .map(|row| OpenDraftKeyRow {
+                    key: match &row.item {
+                        Item::Scratch(file) => file.to_string_lossy().into_owned(),
+                        Item::Note(path) => path.clone(),
+                    },
+                    label: row.label.clone(),
+                    suffix: row.suffix.clone(),
+                    modified_minute: row.modified / 60,
+                    dirty: row.dirty,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        OpenDraftsKey {
+            visible,
+            collapsed: self.sidebar.open_drafts_collapsed,
+            minute: self.open_drafts.minute,
+            vault_root: self.vault_root.clone(),
+            theme_mode: cx.theme().mode,
+            rows: key_rows,
+        }
+    }
+
+    fn open_drafts_key(&self, reader_id: EntityId, cx: &App) -> OpenDraftsKey {
+        let visible = self.shows_notes_sidebar();
+        let rows = if visible {
+            self.open_draft_rows(reader_id, cx)
+        } else {
+            Vec::new()
+        };
+        self.open_drafts_key_from_rows(visible, &rows, cx)
+    }
+
+    fn notify_open_drafts(&self, cx: &mut Context<Self>) {
+        if let Some(view) = self.open_drafts.view.clone() {
+            let key = self.open_drafts_key(cx.entity_id(), cx);
+            view.update(cx, move |view, cx| {
+                view.last_key = Some(key);
+                cx.notify();
+            });
+        }
+    }
+
     pub(super) fn load_open_drafts(&mut self, cx: &mut Context<Self>) {
         let Some(session) = self.session_directory.clone() else {
             return;
@@ -76,9 +295,9 @@ impl Reader {
         self.open_drafts.vault.clear();
     }
 
-    pub(super) fn remap_open_vault_notes(&mut self, plan: &reader_path_moves::Plan) {
+    pub(super) fn remap_open_vault_notes(&mut self, remap: impl Fn(&mut String)) {
         for note in &mut self.open_drafts.vault {
-            plan.remap(&mut note.path);
+            remap(&mut note.path);
         }
         let mut paths = HashSet::new();
         self.open_drafts
@@ -86,16 +305,62 @@ impl Reader {
             .retain(|note| paths.insert(note.path.clone()));
     }
 
+    pub(super) fn take_open_vault_notes(
+        &mut self,
+        mut remove: impl FnMut(&str) -> bool,
+    ) -> Vec<(usize, VaultNote)> {
+        let mut taken = Vec::new();
+        let mut kept = Vec::with_capacity(self.open_drafts.vault.len());
+        for (index, note) in self.open_drafts.vault.drain(..).enumerate() {
+            if remove(&note.path) {
+                taken.push((index, note));
+            } else {
+                kept.push(note);
+            }
+        }
+        self.open_drafts.vault = kept;
+        taken
+    }
+
+    pub(super) fn restore_open_vault_notes(&mut self, notes: Vec<(usize, VaultNote)>) {
+        for (index, note) in notes {
+            if !self.open_drafts.vault.iter().any(|n| n.path == note.path) {
+                let at = index.min(self.open_drafts.vault.len());
+                self.open_drafts.vault.insert(at, note);
+            }
+        }
+    }
+
     pub(super) fn refresh_open_drafts_clock(&mut self, cx: &mut Context<Self>) {
         let minute = reader_sidebar::now() / 60;
         if self.open_drafts.minute != minute {
             self.open_drafts.minute = minute;
+            if !self.open_drafts.scratch.is_empty() {
+                self.load_open_drafts(cx);
+            }
             if self.panels.notes
                 && (!self.open_drafts.scratch.is_empty() || !self.open_drafts.vault.is_empty())
             {
-                cx.notify();
+                self.notify_open_drafts(cx);
             }
         }
+    }
+
+    pub(super) fn schedule_open_drafts_notify(&mut self, cx: &mut Context<Self>) {
+        if !self.panels.notes || self.open_drafts.notify_task.is_some() {
+            return;
+        }
+        self.open_drafts.notify_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(OPEN_DRAFTS_NOTIFY_THROTTLE)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.open_drafts.notify_task = None;
+                if this.panels.notes {
+                    this.notify_open_drafts(cx);
+                }
+            });
+        }));
     }
 
     pub(super) fn record_open_draft_edit(
@@ -145,13 +410,14 @@ impl Reader {
             if changed {
                 let source = cx.entity_id();
                 let session = self.session_directory.clone();
-                cx.notify();
+                self.schedule_open_drafts_notify(cx);
                 cx.defer(move |cx| {
                     for reader in reader_open::readers(cx) {
                         if reader.entity_id() != source
                             && reader.read(cx).session_directory == session
+                            && reader.read(cx).panels.notes
                         {
-                            reader.update(cx, |_, cx| cx.notify());
+                            reader.update(cx, |reader, cx| reader.schedule_open_drafts_notify(cx));
                         }
                     }
                 });
@@ -171,7 +437,7 @@ impl Reader {
                 first.label = label;
                 first.modified = modified;
                 if changed {
-                    cx.notify();
+                    self.schedule_open_drafts_notify(cx);
                 }
                 return;
             }
@@ -184,7 +450,7 @@ impl Reader {
                     modified,
                 },
             );
-            cx.notify();
+            self.schedule_open_drafts_notify(cx);
         }
     }
 
@@ -201,7 +467,18 @@ impl Reader {
         .then_some(draft)
     }
 
-    fn open_draft_rows(&self, cx: &Context<Self>) -> Vec<Row> {
+    #[cfg(all(feature = "reader-test-support", not(test)))]
+    pub(super) fn listed_notes(&self, cx: &Context<Self>) -> Vec<String> {
+        self.open_draft_rows(cx.entity_id(), cx)
+            .into_iter()
+            .filter_map(|row| match row.item {
+                Item::Note(path) => Some(path),
+                Item::Scratch(_) => None,
+            })
+            .collect()
+    }
+
+    fn open_draft_rows(&self, reader_id: EntityId, cx: &App) -> Vec<Row> {
         let mut rows: Vec<_> = self
             .open_drafts
             .vault
@@ -217,7 +494,7 @@ impl Reader {
         if !self.open_drafts.scratch.is_empty() {
             let others: Vec<_> = reader_open::readers(cx)
                 .into_iter()
-                .filter(|reader| reader.entity_id() != cx.entity_id())
+                .filter(|reader| reader.entity_id() != reader_id)
                 .collect();
             let live: HashMap<_, _> = others
                 .iter()
@@ -346,124 +623,93 @@ impl Reader {
         }
     }
 
-    fn dismiss_open_note(&mut self, path: &str, cx: &mut Context<Self>) {
+    pub(super) fn dismiss_open_note(&mut self, path: &str, cx: &mut Context<Self>) {
         self.open_drafts.vault.retain(|note| note.path != path);
         cx.notify();
     }
 
-    pub(super) fn render_open_drafts(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let rows = self.open_draft_rows(cx);
-        if rows.is_empty() {
-            return None;
+    fn render_open_drafts_with_key(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> (OpenDraftsKey, Option<AnyElement>) {
+        let visible = self.shows_notes_sidebar();
+        if !visible {
+            let key = self.open_drafts_key_from_rows(false, &[], cx);
+            return (key, None);
         }
-        let collapsed = self.sidebar.open_drafts_collapsed;
-        let now = reader_sidebar::now();
-        let muted = cx.theme().muted_foreground;
-        let accent = cx.theme().accent;
-        Some(
-            v_flex()
-                .flex_shrink_0()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .child(
-                    Button::new("open-drafts-collapse")
-                        .small()
-                        .ghost()
-                        .w_full()
-                        .icon(if collapsed {
-                            IconName::ChevronRight
-                        } else {
-                            IconName::ChevronDown
-                        })
-                        .label("Open / Drafts")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sidebar.open_drafts_collapsed =
-                                !this.sidebar.open_drafts_collapsed;
-                            this.save_sidebar(cx);
-                            cx.notify();
-                        })),
-                )
-                .when(!collapsed, |section| {
-                    section.child(
-                        v_flex()
-                            .id("open-drafts-rows")
-                            .max_h(px(192.))
-                            .overflow_y_scroll()
-                            .children(rows.into_iter().map(|row| {
-                                let open = row.item.clone();
-                                let key = SharedString::from(match &row.item {
-                                    Item::Scratch(file) => file.to_string_lossy().into_owned(),
-                                    Item::Note(path) => path.clone(),
-                                });
-                                let close_label = row.label.clone();
-                                h_flex()
-                                    .id(key)
-                                    .w_full()
-                                    .px_1()
-                                    .child(
-                                        div()
-                                            .id("open")
-                                            .flex_1()
-                                            .min_w_0()
-                                            .h(px(24.))
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .pl_1()
-                                            .rounded_sm()
-                                            .cursor_pointer()
-                                            .hover(move |style| style.bg(accent))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.open_draft_item(&open, window, cx);
-                                            }))
-                                            .child(div().w(px(8.)).flex_shrink_0().when(
-                                                row.dirty,
-                                                |marker| {
-                                                    marker.child(
-                                                        div()
-                                                            .size(px(5.))
-                                                            .rounded_full()
-                                                            .bg(cx.theme().primary),
-                                                    )
-                                                },
-                                            ))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .text_sm()
-                                                    .truncate()
-                                                    .child(row.label),
-                                            )
-                                            .children(row.suffix.map(|suffix| {
-                                                div().flex_shrink_0().text_sm().child(suffix)
-                                            }))
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .text_xs()
-                                                    .text_color(muted)
-                                                    .child(reader_sidebar::age_label(
-                                                        row.modified,
-                                                        now,
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        reader_icon_button("close", IconName::Close, "Close", cx)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.close_draft_item(
-                                                    &row.item,
-                                                    &close_label,
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                            })),
-                    )
+        let rows = self.open_draft_rows(cx.entity_id(), cx);
+        let key = self.open_drafts_key_from_rows(true, &rows, cx);
+        #[cfg(all(feature = "reader-test-support", not(test)))]
+        record_rendered_open_drafts(cx.entity_id(), &rows);
+        if rows.is_empty() {
+            return (key, None);
+        }
+        let reader = cx.entity().downgrade();
+        let view_rows = (!self.sidebar.open_drafts_collapsed).then(|| {
+            let now = reader_sidebar::now();
+            let vault_root = self.vault_root.clone();
+            rows.into_iter()
+                .map(|row| {
+                    let open = row.item.clone();
+                    let close_item = row.item.clone();
+                    let key = SharedString::from(match &row.item {
+                        Item::Scratch(file) => file.to_string_lossy().into_owned(),
+                        Item::Note(path) => path.clone(),
+                    });
+                    let entry = match &row.item {
+                        Item::Scratch(file) => reader_title_nav::Entry {
+                            path: file.to_string_lossy().into_owned(),
+                            label: row.label.clone(),
+                            vault_root: file.parent().map(Path::to_path_buf),
+                            unsaved: true,
+                            ..Default::default()
+                        },
+                        Item::Note(path) => self.list_preview_entry(path, row.label.clone()),
+                    };
+                    let close_label = row.label.clone();
+                    let open_reader = reader.clone();
+                    let close_reader = reader.clone();
+                    let root = vault_root.clone();
+                    okilum_shell_kit::reader_open_drafts_ui::OpenDraftRowView {
+                        glyph: okilum_shell_kit::file_glyph::for_path(&key),
+                        key,
+                        label: row.label,
+                        suffix: row.suffix,
+                        dirty: row.dirty,
+                        age: reader_sidebar::age_label(row.modified, now),
+                        wrap_hover: Box::new(move |el| {
+                            reader_recent::list_hover(el, &root, entry).into_any_element()
+                        }),
+                        on_open: Rc::new(move |window, cx| {
+                            let _ = open_reader.update(cx, |this, cx| {
+                                this.open_draft_item(&open, window, cx);
+                            });
+                        }),
+                        on_close: Rc::new(move |window, cx| {
+                            let _ = close_reader.update(cx, |this, cx| {
+                                this.close_draft_item(&close_item, &close_label, window, cx);
+                            });
+                        }),
+                    }
                 })
-                .into_any_element(),
+                .collect()
+        });
+        let toggle_reader = reader;
+        (
+            key,
+            Some(okilum_shell_kit::reader_open_drafts_ui::render_open_drafts(
+                view_rows,
+                Rc::new(move |cx| {
+                    let _ = toggle_reader.update(cx, |this, cx| {
+                        this.sidebar.open_drafts_collapsed = !this.sidebar.open_drafts_collapsed;
+                        this.sidebar
+                            .chose(reader_sidebar::recovery::Choice::Drafts, "");
+                        this.save_sidebar(cx);
+                        cx.notify();
+                    });
+                }),
+                cx,
+            )),
         )
     }
 }

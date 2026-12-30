@@ -1,0 +1,235 @@
+diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
+index c6c35ef2..f5483dd7 100644
+--- a/crates/base/src/input/base/state.rs
++++ b/crates/base/src/input/base/state.rs
+@@ -13768,6 +13768,150 @@ mod tests {
+         InputView::build_textarea(cx, |state| state)
+     }
+ 
++    /// The test platform's glyphs placed in visual order, as a platform shaper places them.
++    ///
++    /// `NoopTextSystem` lays a line out left to right in source order, so right-to-left text
++    /// comes out reversed. The arrows move over the painted glyphs (Okilum patch 0036), so on
++    /// that layout Right in Arabic text steps to the next character in source order. Here each
++    /// right-to-left run is placed right to left, with `NoopTextSystem`'s advances and metrics.
++    struct VisualOrderTextSystem;
++
++    use gpui::PlatformTextSystem as _;
++
++    impl gpui::PlatformTextSystem for VisualOrderTextSystem {
++        fn add_fonts(&self, fonts: Vec<std::borrow::Cow<'static, [u8]>>) -> anyhow::Result<()> {
++            gpui::NoopTextSystem.add_fonts(fonts)
++        }
++
++        fn all_font_names(&self) -> Vec<String> {
++            gpui::NoopTextSystem.all_font_names()
++        }
++
++        fn font_id(&self, descriptor: &gpui::Font) -> anyhow::Result<gpui::FontId> {
++            gpui::NoopTextSystem.font_id(descriptor)
++        }
++
++        fn font_metrics(&self, font_id: gpui::FontId) -> gpui::FontMetrics {
++            gpui::NoopTextSystem.font_metrics(font_id)
++        }
++
++        fn typographic_bounds(
++            &self,
++            font_id: gpui::FontId,
++            glyph_id: gpui::GlyphId,
++        ) -> anyhow::Result<gpui::Bounds<f32>> {
++            gpui::NoopTextSystem.typographic_bounds(font_id, glyph_id)
++        }
++
++        fn advance(
++            &self,
++            font_id: gpui::FontId,
++            glyph_id: gpui::GlyphId,
++        ) -> anyhow::Result<gpui::Size<f32>> {
++            gpui::NoopTextSystem.advance(font_id, glyph_id)
++        }
++
++        fn glyph_for_char(&self, font_id: gpui::FontId, ch: char) -> Option<gpui::GlyphId> {
++            gpui::NoopTextSystem.glyph_for_char(font_id, ch)
++        }
++
++        fn glyph_raster_bounds(
++            &self,
++            params: &gpui::RenderGlyphParams,
++        ) -> anyhow::Result<gpui::Bounds<gpui::DevicePixels>> {
++            gpui::NoopTextSystem.glyph_raster_bounds(params)
++        }
++
++        fn rasterize_glyph(
++            &self,
++            params: &gpui::RenderGlyphParams,
++            raster_bounds: gpui::Bounds<gpui::DevicePixels>,
++        ) -> anyhow::Result<(gpui::Size<gpui::DevicePixels>, Vec<u8>)> {
++            gpui::NoopTextSystem.rasterize_glyph(params, raster_bounds)
++        }
++
++        fn recommended_rendering_mode(
++            &self,
++            font_id: gpui::FontId,
++            font_size: gpui::Pixels,
++        ) -> gpui::TextRenderingMode {
++            gpui::NoopTextSystem.recommended_rendering_mode(font_id, font_size)
++        }
++
++        fn layout_line(
++            &self,
++            text: &str,
++            font_size: gpui::Pixels,
++            runs: &[gpui::FontRun],
++        ) -> gpui::LineLayout {
++            let mut layout = gpui::NoopTextSystem.layout_line(text, font_size, runs);
++            let bidi = unicode_bidi::BidiInfo::new(text, None);
++            if !bidi.has_rtl() {
++                return layout;
++            }
++            let width = layout.width;
++            for run in &mut layout.runs {
++                let glyphs = std::mem::take(&mut run.glyphs).into_vec();
++                let advances: Vec<gpui::Pixels> = glyphs
++                    .iter()
++                    .enumerate()
++                    .map(|(i, glyph)| {
++                        glyphs.get(i + 1).map_or(width, |next| next.position.x) - glyph.position.x
++                    })
++                    .collect();
++                let mut order = Vec::with_capacity(glyphs.len());
++                for paragraph in &bidi.paragraphs {
++                    let (levels, level_runs) = bidi.visual_runs(paragraph, paragraph.range.clone());
++                    for level_run in level_runs {
++                        let mut in_run: Vec<usize> = (0..glyphs.len())
++                            .filter(|&i| level_run.contains(&glyphs[i].index))
++                            .collect();
++                        if levels[level_run.start].is_rtl() {
++                            in_run.reverse();
++                        }
++                        order.extend(in_run);
++                    }
++                }
++                let mut x = gpui::px(0.);
++                let placed = order
++                    .into_iter()
++                    .map(|i| {
++                        let mut glyph = glyphs[i].clone();
++                        glyph.position.x = x;
++                        x += advances[i];
++                        glyph
++                    })
++                    .collect();
++                run.glyphs = gpui::ShapedGlyphs::from_vec(placed);
++            }
++            layout
++        }
++    }
++
++    /// A test app whose text system places right-to-left runs as a platform shaper does.
++    fn visual_order_app() -> TestAppContext {
++        TestAppContext::build_with_text_system(
++            gpui::TestDispatcher::new(0),
++            None,
++            std::sync::Arc::new(VisualOrderTextSystem),
++        )
++    }
++
++    #[test]
++    fn visual_order_text_system_places_right_to_left_runs_right_to_left() {
++        let text = "ab مر";
++        let layout = VisualOrderTextSystem.layout_line(text, gpui::px(10.), &[]);
++        let xs: Vec<(usize, f32)> = layout.runs[0]
++            .glyphs
++            .iter()
++            .map(|glyph| (glyph.index, f32::from(glyph.position.x)))
++            .collect();
++        // a, b and the space keep their order; ر (index 5) paints left of م (index 3).
++        assert_eq!(xs, vec![(0, 0.), (1, 6.), (2, 12.), (5, 18.), (3, 24.)]);
++        let plain = gpui::NoopTextSystem.layout_line(text, gpui::px(10.), &[]);
++        assert_eq!(plain.width, layout.width, "the same advances");
++    }
++
+     /// Set the text and cursor positions from a spec (see [`parse_cursor_spec`]).
+     fn setup_cursors<M: InputModeKind>(
+         cx: &mut VisualTestContext,
+@@ -16525,8 +16669,10 @@ mod tests {
+         });
+     }
+ 
+-    #[gpui::test]
+-    fn test_rtl_arrow_keys_move_visually(cx: &mut TestAppContext) {
++    #[test]
++    fn test_rtl_arrow_keys_move_visually() {
++        let mut app = visual_order_app();
++        let cx = &mut app;
+         let view = multi_line(cx);
+         let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+         let input = view.input;
+@@ -16581,15 +16727,19 @@ mod tests {
+         });
+         assert_eq!(selection(&mut cx).2, text.find(' ').unwrap());
+ 
+-        // Left to right keeps the logical meaning.
++        // In a left-to-right layout the arrows still follow the drawn glyphs (Okilum patch
++        // 0036, native check #737): Right moves right, which in this right-to-left paragraph is
++        // toward its start, as in the right-to-left layout above.
+         cx.update(|_, cx| crate::LayoutDirection::Ltr.set_global(cx));
+         place(&mut cx, 4);
+         cx.update(|window, cx| input.update(cx, |s, cx| s.right(&MoveRight, window, cx)));
+-        assert_eq!(selection(&mut cx).2, 6);
++        assert_eq!(selection(&mut cx).2, 2);
+     }
+ 
+-    #[gpui::test]
+-    fn test_rtl_layout_keeps_arrows_logical_in_ltr_runs(cx: &mut TestAppContext) {
++    #[test]
++    fn test_rtl_layout_keeps_arrows_logical_in_ltr_runs() {
++        let mut app = visual_order_app();
++        let cx = &mut app;
+         let view = multi_line(cx);
+         let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+         let input = view.input;
+@@ -16634,8 +16784,10 @@ mod tests {
+         });
+         assert_eq!(selection(&mut cx).2, 5);
+ 
+-        // Mixed content follows the line's paragraph direction (first strong
+-        // character), and repeated presses keep crossing run boundaries.
++        // Mixed content moves over the drawn glyphs (Okilum patch 0036), and repeated presses
++        // keep crossing run boundaries. "abc مرحبا" is drawn `abc ابحرم`: from after "c",
++        // Right passes the space, then walks the Arabic run leftmost glyph first, which is
++        // its end in the source: 3 -> 4 -> 12 -> 10.
+         let latin_first = "abc مرحبا";
+         place(&mut cx, latin_first, 0);
+         for _ in 0..3 {
+@@ -16648,22 +16800,24 @@ mod tests {
+         for _ in 0..3 {
+             cx.update(|window, cx| input.update(cx, |s, cx| s.right(&MoveRight, window, cx)));
+         }
+-        assert_eq!(selection(&mut cx).2, 8);
++        assert_eq!(selection(&mut cx).2, 10);
+ 
+-        // A right-to-left paragraph with a Latin word stays mirrored, and Left
+-        // walks out of the Latin word without bouncing back.
++        // A right-to-left paragraph with a Latin word is drawn `abc ابحرم`, the Latin word at
++        // the left edge. Left from inside it reaches the left edge before "a" and stays there
++        // without bouncing back. From there (the caret keeps its place at that edge) Right
++        // walks the drawn row rightward through the Latin word: 11 -> 12 -> 13 -> 14.
+         let arabic_first = "مرحبا abc";
+         let latin = arabic_first.find('a').unwrap();
+         place(&mut cx, arabic_first, latin + 1);
+         for _ in 0..3 {
+             cx.update(|window, cx| input.update(cx, |s, cx| s.left(&MoveLeft, window, cx)));
+         }
+-        assert_eq!(selection(&mut cx).2, arabic_first.len());
++        assert_eq!(selection(&mut cx).2, latin);
+         place(&mut cx, arabic_first, latin);
+         for _ in 0..3 {
+             cx.update(|window, cx| input.update(cx, |s, cx| s.right(&MoveRight, window, cx)));
+         }
+-        assert_eq!(selection(&mut cx).2, latin - 5);
++        assert_eq!(selection(&mut cx).2, arabic_first.len());
+     }
+ 
+     #[gpui::test]

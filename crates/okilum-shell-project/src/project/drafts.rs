@@ -1,8 +1,10 @@
 //! Per-conversation durable composer state. Disk work is serialized off the UI
-//! thread, and quit awaits a barrier behind every queued edit.
+//! thread, and quit blocks on a barrier behind every queued edit.
 use super::*;
 use super::{composer::TypedScope, message_types::DraftMetadata};
 use futures::channel::oneshot;
+use okilum_shell_kit::quit_watchdog::{self, Saving};
+use okilum_shell_kit::wrapped_label::wrapped_label;
 use okilum_t3::chat_drafts::{Attachment, Draft, Snapshot, Store};
 use std::sync::{mpsc, Mutex, OnceLock};
 
@@ -69,7 +71,9 @@ pub(super) struct DraftCheckpoint {
 enum Work {
     Save(Arc<Mutex<Pending>>),
     Flush(Arc<Mutex<Pending>>, oneshot::Sender<Result<(), String>>),
-    Drain(oneshot::Sender<Result<(), String>>),
+    /// The guard is the worker's: a quit is not forced before it gets here,
+    /// even when nobody waits for the reply any more (#4193).
+    Drain(oneshot::Sender<Result<(), String>>, Saving),
 }
 
 struct Pending {
@@ -131,7 +135,7 @@ fn queue() -> std::io::Result<mpsc::Sender<Work>> {
                         failed |= result.is_err();
                         let _ = reply.send(result);
                     }
-                    Work::Drain(reply) => {
+                    Work::Drain(reply, _saving) => {
                         let _ = reply.send(if failed {
                             Err("A Manager draft could not be saved".into())
                         } else {
@@ -143,6 +147,15 @@ fn queue() -> std::io::Result<mpsc::Sender<Work>> {
         })?;
     let _ = QUEUE.set(sender.clone());
     Ok(sender)
+}
+
+/// Ask for a reply once all work queued so far is on disk.
+fn drain() -> DiskBarrier {
+    let (reply, barrier) = oneshot::channel();
+    if let Ok(sender) = queue() {
+        let _ = sender.send(Work::Drain(reply, quit_watchdog::saving()));
+    }
+    barrier
 }
 
 struct Writer {
@@ -162,22 +175,21 @@ fn install_shutdown(cx: &mut App) {
         return;
     }
     cx.set_global(Writers::default());
-    cx.on_app_quit(|cx| {
+    let mut saving = Some(quit_watchdog::saving());
+    cx.on_app_quit(move |cx| {
+        let _saving = saving.take();
         let views = cx.global::<Writers>().views.clone();
         for view in views {
             let _ = view.update(cx, |view, cx| view.draft_capture(cx));
         }
         // This FIFO barrier follows work from both live and released windows.
-        let (reply, barrier) = oneshot::channel();
-        if let Ok(sender) = queue() {
-            let _ = sender.send(Work::Drain(reply));
+        // Wait here, not in the returned future: GPUI drops that after
+        // `SHUTDOWN_TIMEOUT`, `run` returns and the process exits, cutting a
+        // slower write short (#4193). The worker never needs this thread.
+        if !matches!(futures::executor::block_on(drain()), Ok(Ok(()))) {
+            diagnostic_error!("Manager draft could not be flushed before quit");
         }
-        let barrier = wait_for_disk(barrier, cx.background_executor());
-        async move {
-            if !matches!(barrier.await, Ok(Ok(()))) {
-                diagnostic_error!("Manager draft could not be flushed before quit");
-            }
-        }
+        async {}
     })
     .detach();
 }
@@ -800,7 +812,10 @@ impl ProjectView {
                             .min_w_0()
                             .flex_1()
                             .whitespace_normal()
-                            .child(attachment.name.clone()),
+                            .child(wrapped_label(
+                                SharedString::from(format!("draft-name-{id}")),
+                                attachment.name.clone(),
+                            )),
                     )
                     .child(
                         div()
@@ -836,15 +851,6 @@ fn merge_initial_typed(
         None => Ok(saved),
         Some(initial) if saved == LocalDraft::default() || saved == initial => Ok(initial),
         Some(_) => Err("Current draft differs from the saved draft; neither was overwritten. Keep this window open and copy your draft before closing".into()),
-    }
-}
-
-#[cfg_attr(not(test), allow(dead_code, reason = "exercised only by tests"))]
-fn merge_initial(initial: Option<ChatDraft>, saved: ChatDraft) -> Result<ChatDraft, String> {
-    match initial.filter(|initial| *initial != ChatDraft::default()) {
-        None => Ok(saved),
-        Some(initial) if saved == ChatDraft::default() || saved == initial => Ok(initial),
-        Some(_) => Err("Current text differs from the saved draft; neither was overwritten. Keep this window open and copy your text before closing".into()),
     }
 }
 
@@ -913,20 +919,21 @@ mod tests {
 
     #[test]
     fn first_connection_preserves_early_input_without_overwriting_a_different_saved_draft() {
-        let local = ChatDraft {
-            text: "Typed before connection".into(),
-            attachments: vec![],
+        let draft = |text: &str| LocalDraft {
+            draft: ChatDraft {
+                text: text.into(),
+                attachments: vec![],
+            },
+            ..LocalDraft::default()
         };
-        let saved = ChatDraft {
-            text: "Retained on disk".into(),
-            attachments: vec![],
-        };
+        let local = draft("Typed before connection");
+        let saved = draft("Retained on disk");
         assert_eq!(
-            merge_initial(Some(local.clone()), ChatDraft::default()).unwrap(),
+            merge_initial_typed(Some(local.clone()), LocalDraft::default()).unwrap(),
             local
         );
-        assert_eq!(merge_initial(None, saved.clone()).unwrap(), saved);
-        assert!(merge_initial(Some(local), saved).is_err());
+        assert_eq!(merge_initial_typed(None, saved.clone()).unwrap(), saved);
+        assert!(merge_initial_typed(Some(local), saved).is_err());
     }
 
     #[test]
@@ -947,8 +954,7 @@ mod tests {
             stores.push(store);
             drop(writer);
         }
-        let (reply, barrier) = oneshot::channel();
-        queue().unwrap().send(Work::Drain(reply)).unwrap();
+        let barrier = drain();
         // Other tests deliberately inject persistence failures into the shared
         // queue. This test checks its own retained writes and releases directly.
         let _ = futures::executor::block_on(barrier).unwrap();
@@ -962,6 +968,113 @@ mod tests {
                 format!("Retained after close {n}")
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    const QUIT_DIRECTORY: &str = "OKILUM_DRAFT_QUIT_DIRECTORY";
+    #[cfg(target_os = "linux")]
+    const QUIT_DRAFT: &str = "Written after GPUI stopped waiting";
+
+    #[cfg(target_os = "linux")]
+    fn quit_store(directory: &std::path::Path) -> Store<Attachment> {
+        let env = Environment::new("qa", "https://drafts.invalid").unwrap();
+        Store::new(directory, &env, "project", "thread")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn quit_child(test: &str, directory: &std::path::Path) -> std::process::ExitStatus {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("{module}::{test}")])
+            .env(QUIT_DIRECTORY, directory)
+            .env("GPUI_HEADLESS", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+    }
+
+    /// Runs only as a subprocess: a quit that hangs while the disk is slow.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn slow_drain_quit_child() {
+        let Some(directory) = std::env::var_os(QUIT_DIRECTORY) else {
+            return;
+        };
+        let grace = std::time::Duration::from_millis(300);
+        let store = quit_store(std::path::Path::new(&directory));
+        let writer = Writer::new(store.clone(), store.load().unwrap()).unwrap();
+        // The worker needs this lock to write, so it is held up here.
+        let disk = writer.pending.lock().unwrap();
+        writer.save(ChatDraft {
+            text: QUIT_DRAFT.into(),
+            attachments: vec![],
+        });
+        quit_watchdog::arm(grace, |_, _| {}).unwrap();
+        // Nobody waits for the reply: only the worker's guard is left.
+        drop(drain());
+        std::thread::sleep(grace * 5);
+        drop(disk);
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        std::process::exit(9);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_forced_quit_waits_for_the_disk_worker_to_drain() {
+        let state = tempfile::tempdir().unwrap();
+        let status = quit_child("slow_drain_quit_child", state.path());
+        assert_eq!(status.code(), Some(quit_watchdog::FORCED_EXIT));
+        let saved = quit_store(state.path()).load().unwrap();
+        assert_eq!(saved.draft.text, QUIT_DRAFT);
+    }
+
+    /// Runs only as a subprocess: an ordinary quit of a real, headless GPUI app
+    /// while the disk is slow. Returning from `run` ends the process, as `main` does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn slow_disk_ordinary_quit_child() {
+        let Some(directory) = std::env::var_os(QUIT_DIRECTORY) else {
+            return;
+        };
+        let store = quit_store(std::path::Path::new(&directory));
+        let writer = Writer::new(store.clone(), store.load().unwrap()).unwrap();
+        // The worker needs this lock to write. It is released only well after
+        // GPUI's limit on the futures of quit observers.
+        let pending = writer.pending.clone();
+        let (locked, wait_locked) = mpsc::channel();
+        let (quitting, wait_quitting) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _disk = pending.lock().unwrap();
+            locked.send(()).unwrap();
+            wait_quitting.recv().unwrap();
+            std::thread::sleep(gpui::SHUTDOWN_TIMEOUT * 8);
+        });
+        wait_locked.recv().unwrap();
+        writer.save(ChatDraft {
+            text: QUIT_DRAFT.into(),
+            attachments: vec![],
+        });
+        crate::platform::text_platform::application().run(move |cx| {
+            install_shutdown(cx);
+            // From the event loop: a quit before it starts would be lost.
+            cx.spawn(async move |cx| {
+                quitting.send(()).unwrap();
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        std::process::exit(0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_ordinary_quit_waits_for_the_disk_worker_to_drain() {
+        let state = tempfile::tempdir().unwrap();
+        let status = quit_child("slow_disk_ordinary_quit_child", state.path());
+        assert_eq!(status.code(), Some(0));
+        let saved = quit_store(state.path()).load().unwrap();
+        assert_eq!(saved.draft.text, QUIT_DRAFT);
     }
 
     fn typed_local(text: &str, kind: okilum_t3::message_types::MessageType) -> LocalDraft {

@@ -1,0 +1,60 @@
+# #3752: Recent (all vaults) is one newest-first list. Cedar is read first,
+# then Harbor in another vault, then Orchard back in the first vault. The
+# fresh Orchard leads the other vault's Harbor, which leads the older Cedar;
+# the current vault is no longer appended after every other vault.
+appearance: light
+preferences:
+  note_open_mode: read
+  vault_open: current
+  recent_previews: false
+open: cedar.md
+ready_text: Cedar Cabin
+region: [0, 55, 680, 640]
+rig:
+  persistent_pointer: true
+generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"version": 1, "name": "OrchardVault"}'
+  - path: orchard.md
+    kind: text
+    text: |
+      # Autumn Orchard
+
+      Crisp apples in the quiet meadow.
+  - path: cedar.md
+    kind: text
+    text: |
+      # Cedar Cabin
+
+      Warm hearth smoke in the valley.
+companion_vault:
+  dir: coastal-vault
+  generate:
+    - path: harbor.md
+      kind: text
+      text: |
+        # Harbor Beacon
+
+        Distant foghorn over calm water.
+steps:
+  - id: read-cedar-first
+    wait: 2
+    text: Warm hearth smoke in the valley
+  - id: read-harbor-in-another-vault
+    open_args: ["--vault", "{companion}", "--note", "harbor.md"]
+    wait: 2
+    text: Distant foghorn over calm water
+  - id: read-orchard-last
+    open_args: ["--vault", "{vault}", "--note", "orchard.md"]
+    wait: 2
+    text: Crisp apples in the quiet meadow
+  - id: everywhere-opens-all-vaults
+    click_word: Everywhere
+    click_region: [750, 0, 616, 45]
+    wait: 1.5
+    region: [283, 150, 800, 400]
+    text_order: [Autumn Orchard, Harbor Beacon, Cedar Cabin]
+    layout:
+      - {a: Autumn, b: Harbor, axis: y, min: 1}
+      - {a: Harbor, b: Cedar, axis: y, min: 1}

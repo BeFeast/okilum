@@ -20,6 +20,9 @@ test-support = []
 
 [dependencies]
 anyhow = "1"
+async-lock = "3"
+brain-search = { path = "../../third_party/brain-search" }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 gpui = { package = "okilum-gpui", path = "../okilum-gpui" }
 gpui-base = { path = "../../vendor/gpui-component/crates/base" }
 gpui-component = { workspace = true, features = ["tree-sitter-languages"] }
@@ -28,15 +31,22 @@ gpui-kit-assets.workspace = true
 # kit test builds): enables rust-embed `debug-embed` for gpui-kit-assets.
 rust-embed = { version = "8.12.0", features = ["debug-embed"] }
 okilum-core = { workspace = true, default-features = false }
+okilum-shell-editor = { path = "../okilum-shell-editor" }
+okilum-shell-feedback = { path = "../okilum-shell-feedback" }
 okilum-t3 = { path = "../okilum-t3" }
+okilum-write-authority = { path = "../okilum-write-authority" }
 serde.workspace = true
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
+unicode-bidi = "0.3.18"
+unicode-linebreak = "0.1.5"
 unicode-segmentation = "1.12.0"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+# window_state/macos.rs and settings_caption read native window handles.
+raw-window-handle = { version = "0.6", features = ["std"] }
 
 [dev-dependencies]
 # Private writer state and temp directory per test process (#3271).
@@ -46,7 +56,7 @@ okilum-core = { workspace = true, features = ["test-support"] }
 resvg = "=0.45.1"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-gpui_wgpu = { package = "gpui-pre-wgpu", version = "0.3.3" }
+gpui_wgpu = { package = "gpui_renderer_wgpu", version = "=0.3.0" }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { version = "=1.1.6", features = ["fs"] }
@@ -54,9 +64,10 @@ rustix = { version = "=1.1.6", features = ["fs"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 # window_state/macos.rs reads AppKit frames and screens (#2708); same pins as
 # the app crate, which already has them in the graph.
+# settings_caption/manual.rs: the macOS 27.2 Settings drag workaround (#2770).
+block2 = "=0.6.2"
 objc2 = "=0.6.4"
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString", "NSGeometry", "objc2-core-foundation"] }
-raw-window-handle = { version = "0.6", features = ["std"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString", "NSGeometry", "NSProcessInfo", "objc2-core-foundation"] }
 
 [target.'cfg(windows)'.dependencies]
 dirs = "6"

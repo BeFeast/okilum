@@ -37,7 +37,7 @@ Public installer URLs:
 
 Every install follows **stable** unless beta was chosen explicitly (#1307), on
 both installers: the update-channel preference is separate from the downloaded
-installer. Beta is an opt-in: **Settings → Updates →
+installer. Beta is an opt-in: **Settings → Updates and About →
 Beta**, which writes `beta` to `%LOCALAPPDATA%\okilum\windows-update-channel`.
 No file, or any other value, means stable. QA machines that must follow every
 merge write that file before installing.
@@ -143,7 +143,7 @@ sign commercially distributed software.
 
 ## Owner acceptance on bragi
 
-1. Install build N with Setup.exe. Select Beta in Settings → Updates. Open the
+1. Install build N with Setup.exe. Select Beta in Settings → Updates and About. Open the
    existing vault and document; set a distinct window size and theme.
 2. After N+1 publishes, use ⋯ → Check for Updates. Wait for **Update ready**;
    dismiss the toast and verify **Restart to update** remains in About/menu.

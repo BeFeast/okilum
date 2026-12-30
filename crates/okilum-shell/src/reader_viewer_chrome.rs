@@ -2,31 +2,45 @@
 use super::*;
 use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 pub(crate) use okilum_shell_viewers::reader_viewer_chrome::*;
-#[cfg(test)]
-pub(crate) mod tests;
+/// Entry points for the file viewer integration harnesses (#3976, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;
 
-#[cfg(test)]
+// The «Open with» popup as built, for the app's tests and the file viewer
+// harness (tests/reader.rs (reader_viewer_chrome)).
+#[cfg(any(test, feature = "reader-test-support"))]
 thread_local! {
     static OPEN_WITH_ITEMS: std::cell::RefCell<Option<(WeakEntity<PopupMenu>, Vec<SharedString>)>> = const { std::cell::RefCell::new(None) };
+}
+
+// Header slot instrumentation for the app's tests and the reader-test-support
+// harnesses (tests/reader.rs (reader_log)).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+thread_local! {
     static HEADER_RENDERS: std::cell::RefCell<std::collections::HashMap<EntityId, usize>> = Default::default();
+}
+
+// Only the log harness reads the rendered slot values (tests/reader.rs (reader_log)).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+thread_local! {
     static RENDERED_ACTIONS: std::cell::RefCell<std::collections::HashMap<EntityId, Vec<RenderedAction>>> = Default::default();
 }
 
-#[cfg(test)]
+#[cfg(all(feature = "reader-test-support", not(test)))]
 pub(crate) fn header_renders(reader: EntityId) -> usize {
     HEADER_RENDERS.with(|counts| counts.borrow().get(&reader).copied().unwrap_or(0))
 }
 
-#[cfg(test)]
+#[cfg(all(feature = "reader-test-support", not(test)))]
 #[derive(Clone)]
-pub(crate) struct RenderedAction {
+pub struct RenderedAction {
     pub id: &'static str,
     pub label: SharedString,
     pub filled: bool,
     pub tooltip: SharedString,
 }
 
-#[cfg(test)]
+#[cfg(all(feature = "reader-test-support", not(test)))]
 pub(crate) fn rendered_actions(reader: EntityId) -> Vec<RenderedAction> {
     RENDERED_ACTIONS.with(|states| states.borrow().get(&reader).cloned().unwrap_or_default())
 }
@@ -54,48 +68,6 @@ struct HeaderKey {
     action_text_after: Option<&'static str>,
     deleted: bool,
 }
-#[derive(PartialEq)]
-struct ActionKey {
-    id: &'static str,
-    label: SharedString,
-    tooltip: SharedString,
-    reason: Option<SharedString>,
-    flags: (bool, bool, bool, bool, bool, bool),
-    priority: (u16, u16),
-    menu: (bool, bool),
-    minimum_width: f32,
-    live: Option<EntityId>,
-}
-impl From<&ViewerAction> for ActionKey {
-    fn from(action: &ViewerAction) -> Self {
-        Self {
-            id: action.id,
-            label: action.label.clone(),
-            tooltip: action.tooltip.clone(),
-            reason: action.disabled_reason.clone(),
-            flags: (
-                action.enabled,
-                action.toggled,
-                action.labelled,
-                action.label_by_default,
-                action.filled,
-                action.never_dropped,
-            ),
-            priority: (action.priority, action.collapse_priority),
-            menu: (action.menu.is_some(), action.caret),
-            minimum_width: action.minimum_width,
-            live: action.live.as_ref().map(|slot| slot.view.entity_id()),
-        }
-    }
-}
-
-#[derive(PartialEq)]
-struct FindKey {
-    input: EntityId,
-    scope: SharedString,
-    large_file: bool,
-}
-
 impl HeaderKey {
     fn new(reader: &Reader, _window: &Window, cx: &App) -> Self {
         let chrome = reader.viewer_header_chrome(cx);
@@ -402,48 +374,10 @@ impl Reader {
             .h(px(48.))
             .child(header)
             .children(live.into_iter().map(LiveSlot::overlay))
-            .children(find.map(|find| {
-                let bounds = self.viewer_find_bounds.clone();
-                canvas(
-                    move |_, window, cx| {
-                        bounds.get().map(|bounds| {
-                            let mut element = find.into_any_element();
-                            element.layout_as_root(bounds.size.into(), window, cx);
-                            element.prepaint_at(bounds.origin, window, cx);
-                            element
-                        })
-                    },
-                    |_, element, window, cx| {
-                        if let Some(mut element) = element {
-                            element.paint(window, cx);
-                        }
-                    },
-                )
-                .absolute()
-                .size_full()
-            }))
+            .children(find.map(|find| measured_overlay(self.viewer_find_bounds.clone(), find)))
             // GPUI invalidates cached ancestors of notified child views. Save
             // therefore occupies its measured slot as a sibling overlay.
-            .children(save.map(|save| {
-                let bounds = self.viewer_save_bounds.clone();
-                canvas(
-                    move |_, window, cx| {
-                        bounds.get().map(|bounds| {
-                            let mut element = save.into_any_element();
-                            element.layout_as_root(bounds.size.into(), window, cx);
-                            element.prepaint_at(bounds.origin, window, cx);
-                            element
-                        })
-                    },
-                    |_, element, window, cx| {
-                        if let Some(mut element) = element {
-                            element.paint(window, cx);
-                        }
-                    },
-                )
-                .absolute()
-                .size_full()
-            }))
+            .children(save.map(|save| measured_overlay(self.viewer_save_bounds.clone(), save)))
             .into_any_element()
     }
     pub(super) fn viewer_find_target(&self, cx: &App) -> Option<ViewerFindTarget> {
@@ -455,7 +389,7 @@ impl Reader {
             .file_preview
             .as_ref()
             .filter(|_| self.pane.editing.is_none())
-            .and_then(|p| p.code.as_ref())
+            .and_then(reader_files::FilePreview::visible_code)
         {
             return code
                 .read(cx)
@@ -474,7 +408,7 @@ impl Reader {
             .file_preview
             .as_ref()
             .filter(|_| self.pane.editing.is_none())
-            .and_then(|p| p.code.as_ref())
+            .and_then(reader_files::FilePreview::visible_code)
         {
             let chrome = code.read(cx).header_chrome(code.clone(), cx);
             return self.with_har_views(chrome, cx);
@@ -500,7 +434,7 @@ impl Reader {
         if let Some(log) = &preview.log {
             return reader_log::chrome::describe(log, cx);
         }
-        if let Some(code) = &preview.code {
+        if let Some(code) = preview.visible_code() {
             return if self.pane.editing.is_none() {
                 self.with_har_views(code.read(cx).chrome(code.clone(), cx), cx)
             } else {
@@ -565,7 +499,7 @@ impl Reader {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        #[cfg(test)]
+        #[cfg(all(feature = "reader-test-support", not(test)))]
         HEADER_RENDERS.with(|counts| {
             *counts.borrow_mut().entry(cx.entity_id()).or_default() += 1;
         });
@@ -595,7 +529,7 @@ impl Reader {
         }
         // A test observes the values actually handed to the slot builders,
         // not a fresh description that could hide an incorrectly cached Header.
-        #[cfg(test)]
+        #[cfg(all(feature = "reader-test-support", not(test)))]
         RENDERED_ACTIONS.with(|states| {
             states.borrow_mut().insert(
                 cx.entity_id(),
@@ -1090,11 +1024,11 @@ fn open_menu(
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     let mut rendered_labels = Vec::new();
     if let Some(target) = reader.upgrade() {
         for action in target.read(cx).viewer_chrome(cx).open_actions {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "reader-test-support"))]
             rendered_labels.push(action.label.clone());
             menu = menu.item(action.menu_item());
         }
@@ -1111,13 +1045,13 @@ fn open_menu(
                     reader_files::run(action, &r.vault_root, r.selected_file(), w, cx)
                 });
             });
-        #[cfg(test)]
+        #[cfg(any(test, feature = "reader-test-support"))]
         if let PopupMenuItem::Item { label, .. } = &item {
             rendered_labels.push(label.clone());
         }
         menu = menu.item(item);
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     OPEN_WITH_ITEMS
         .with(|record| *record.borrow_mut() = Some((cx.entity().downgrade(), rendered_labels)));
     menu
@@ -1188,8 +1122,7 @@ fn window_slot(
     let width_applies = plan.width_applies;
     let hidden_width = width_applies && !plan.shows("width");
     let hidden_maximize = !plan.shows("maximize");
-    let hidden_copy = !plan.shows("copy");
-    let hidden_open = !plan.shows("open-with");
+    let (hidden_copy, hidden_open) = (!plan.shows("copy"), !plan.shows("open-with"));
     let overflow: Vec<_> = chrome
         .actions
         .iter()
@@ -1200,6 +1133,7 @@ fn window_slot(
         reader_icon_button("document-more", IconName::Ellipsis, "Document actions", cx)
             .debug_selector(|| "document-more".into())
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut m, w, cx| {
+                m = m.max_h((w.viewport_size().height - px(80.)).max(px(40.)));
                 m = m.menu_with_icon(
                     "Reveal in sidebar",
                     Icon::default().path(brand::READER_FOCUS_ICON),

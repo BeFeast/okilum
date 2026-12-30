@@ -33,6 +33,9 @@ pub struct LinkState {
     pub target_revision: Option<String>,
     #[serde(default)]
     pub action_url: Option<String>,
+    /// Local file byte length from background preparation; never read on hover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_bytes: Option<u64>,
 }
 impl LinkState {
     pub fn unknown() -> Self {
@@ -44,6 +47,7 @@ impl LinkState {
             reason: reason.into(),
             target_revision: None,
             action_url: None,
+            file_bytes: None,
         }
     }
 }
@@ -141,6 +145,7 @@ impl<'a, F: FnMut(&str) -> Result<TargetSnapshot, String>> LinkPreparation<'a, F
                 LinkState::new(LinkStatus::Resolved, "File outside vault: choose Reveal")
             }
             "attachment" => LinkState::new(LinkStatus::Resolved, "Preview file"),
+            "folder" => LinkState::new(LinkStatus::Resolved, "Reveal folder in tree"),
             "resolved" => LinkState::new(LinkStatus::Resolved, "Open document"),
             _ => LinkState::unknown(),
         };

@@ -48,12 +48,15 @@ class Source:
             raise Unavailable('source_offline')
         return copy.deepcopy(self.value)
 
-    def respond(self, command):
+    def respond(self, command, before_send):
+        if not before_send():
+            return False
         self.sent.append(copy.deepcopy(command))
         self.value['snapshotSequence'] += 1
         self.value['projection']['runtimeRequests'][0].update(status='resolved',answers=command['answers'])
         if self.lose_ack:
             raise Unavailable('source_outcome_uncertain')
+        return True
 
 
 class Inbox:
@@ -107,6 +110,7 @@ class ProjectionTests(unittest.TestCase):
                      lambda s:s['projection']['thread'].update(projectId='production-project'),
                      lambda s:s['projection'].update(turnItems=[]),
                      lambda s:s['projection'].update(providerTurns=[]),
+                     lambda s:s['projection']['runtimeRequests'][0]['responseCapability'].update(providerSessionId=''),
                      lambda s:s['projection']['turnItems'][0].update(nodeId='another-node'),
                      lambda s:s['projection']['turnItems'][0]['questions'][0].update(required=False),
                      lambda s:s['projection']['runtimeRequests'].append(copy.deepcopy(s['projection']['runtimeRequests'][0]))]
@@ -159,6 +163,84 @@ class RecoveryTests(unittest.TestCase):
         self.journal.db.close()
         self.journal = Journal(self.path,CONFIG)
         self.runner = Runner(CONFIG,self.journal,self.source,self.inbox)
+
+    def test_upgrade_same_cursor_preserves_conflicts_and_blocks_legacy_reply(self):
+        op = self.enqueue()
+        q = op['question']
+        legacy = q['source_revision'].split('.')[0]
+        q['source_revision'] = op['request']['expected_revision'] = legacy
+        with self.journal.db:
+            self.journal.db.execute('UPDATE observations SET body=?',
+                                    (json.dumps({q['id']: [q, None]}),))
+        self.runner.step()
+        self.assertEqual(self.source.sent, [])
+        self.assertEqual(op['state'], 'rejected')
+        shown, cursor = self.inbox.observations[-1]
+        self.assertGreater(cursor, self.source.value['snapshotSequence'])
+        self.assertNotEqual(shown['source_revision'], legacy)
+        self.source.value['projection']['runtimeRequests'][0]['createdAt'] = 'changed'
+        with self.assertRaisesRegex(Unavailable, 'source_cursor_conflict'):
+            self.runner.step()
+
+    def test_lost_ack_then_identical_reissue_is_neither_accepted_nor_resent(self):
+        op = self.enqueue()
+        self.source.lose_ack = True
+        with self.assertRaisesRegex(Unavailable, 'source_outcome_uncertain'):
+            self.runner.step()
+        self.source.value['snapshotSequence'] += 1
+        self.source.value['projection']['runtimeRequests'][0]['createdAt'] = 'new'
+        self.restart()
+        self.runner.step()
+        self.runner.step()
+        self.assertEqual((op['state'], len(self.source.sent)), ('uncertain', 1))
+
+    def test_changed_request_after_uncertain_is_reshown_without_send(self):
+        scenario = json.loads((Path(__file__).resolve().parents[2] /
+                               'acceptance/inbox-t3-request-guard.yaml').read_text())
+        expected = scenario['expected']
+        advance = self.inbox.advance
+        for change in scenario['after_uncertain']:
+            with self.subTest(change=change):
+                snap = self.source.value
+                request = snap['projection']['runtimeRequests'][0]
+                request.update(scenario['pending'])
+                snap['snapshotSequence'] += 1
+                self.runner.step()
+                op = operation(snap)
+                self.inbox.ops.append(op)
+
+                def replace(operation, state, error=None):
+                    advance(operation, state, error)
+                    if state == 'uncertain':
+                        request.update(change)
+                        snap['snapshotSequence'] += 1
+
+                self.inbox.advance = replace
+                self.runner.step()
+                self.assertEqual(len(self.source.sent), expected['sent'])
+                self.assertEqual((op['state'], op['error_code']),
+                                 (expected['old_reply'], 'source_stale'))
+                shown, _ = self.inbox.observations[-1]
+                self.assertEqual(shown['state'], expected['replacement'])
+                self.assertTrue(shown['can_reply'])
+                self.assertNotEqual(shown['source_revision'], op['question']['source_revision'])
+                self.assertEqual(self.journal.db.execute(
+                    'SELECT count(*) FROM dispatch_attempts').fetchone()[0], 0)
+                self.restart()
+                self.runner.step()
+                self.assertEqual(len(self.source.sent), expected['sent'])
+
+    def test_same_attempt_new_turn_is_a_new_revision(self):
+        op = self.enqueue()
+        snap = self.source.value
+        snap['snapshotSequence'] += 1
+        p = snap['projection']
+        p['providerTurns'][0]['id'] = 'new-turn'
+        for row in (p['runtimeRequests'][0], p['turnItems'][0]):
+            row['providerTurnId'] = 'new-turn'
+        self.runner.step()
+        self.assertEqual(self.source.sent, [])
+        self.assertEqual(op['state'], 'rejected')
 
     def test_answer_and_lost_ack_reconcile_once_even_after_restart(self):
         op = self.enqueue(); self.source.lose_ack = True

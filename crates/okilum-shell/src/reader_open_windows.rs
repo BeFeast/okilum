@@ -1,39 +1,49 @@
-//! The vault windows that were open, so a launch reopens every one of them
-//! (#1325). The set is rewritten whenever a vault window opens, closes or
+//! The windows that were open, so a launch can restore the workspace (#1325).
+//! The set is rewritten whenever a window opens, closes or
 //! shows another vault, so a crash, a forced quit or a logout keeps the latest
 //! one; quit writes the final set and later closes no longer change it.
 //! Each window reopens on the note it showed (#1375); a window on its vault's
 //! last note also gets its position back, which is stored per vault.
 //! Each window retains its explicit vault or single-file mode (#1527).
 use gpui::{App, Global};
-use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 
-const FILE: &str = "open-windows.json";
-const SCHEMA: u32 = 1;
+use okilum_shell_kit::reader_open_windows::{keep_recorded_windows, write_modes, Unrestored};
+pub(crate) use okilum_shell_kit::reader_open_windows::{
+    load_session_windows, read_recorded_windows, Recorded, Unknown, Window,
+};
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-struct Saved {
-    version: u32,
-    /// One vault root per window, in window order; a vault open in two
-    /// windows is listed twice. The window that was in front comes last, so
-    /// reopening them in this order leaves it in front again. Builds before
-    /// #1335 wrote one entry per vault, which still reads as one window each.
-    roots: Vec<PathBuf>,
-    /// The note each window showed, matching `roots` by position; empty when
-    /// unknown (#1375). A separate list, so builds before it still read the
-    /// roots.
-    notes: Vec<String>,
-    single_file: Vec<bool>,
-}
+/// The least time between two attempts to read a list that could not be read, or
+/// to save one that was refused.
+const RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// A window to reopen: its vault and the note it showed, if known.
-pub(crate) type Window = (PathBuf, Option<String>);
+type Change = Box<dyn Fn(&mut Unrestored)>;
 
 struct State {
     directory: PathBuf,
-    written: Option<(Vec<Window>, Vec<bool>)>,
+    written: Option<Vec<Recorded>>,
+    /// The last save failed; [`retry`] repeats it (#4397).
+    refused: bool,
+    retrying: bool,
+    /// The number of the latest save, locked while the file is written: a retry
+    /// must not put an older list over a newer one.
+    saves: Arc<Mutex<u64>>,
+    /// The saved list was not read at the start (#4240). Nothing replaces it
+    /// until it is read, in the background or once at quit.
+    unread: bool,
+    rereading: bool,
+    reread_after: std::time::Duration,
+    /// Saved windows that no window of this session stands for. They stay in
+    /// every list it saves, unchanged.
+    unrestored: Unrestored,
+    /// What changed them while the list is unread, to repeat on it.
+    changes: Vec<Change>,
+    /// The window that opens each of them. Until it is up, the entry is saved.
+    standing: Vec<(gpui::AnyWindowHandle, Recorded)>,
+    /// The windows that finished opening, each as it opened (see [`opened`]);
+    /// `None` when that stands for no saved window.
+    opened: Vec<(gpui::AnyWindowHandle, Option<Recorded>)>,
     quitting: bool,
     /// The vault window focused last; it stays the front one while another
     /// application has the focus (#1329).
@@ -42,24 +52,245 @@ struct State {
 }
 impl Global for State {}
 
+impl State {
+    /// A window that is still opening, or did not open, shows no note. While a
+    /// saved window of its folder and mode is kept, that one stands for it.
+    fn still_saved(&self, window: gpui::AnyWindowHandle, ((root, note), mode): &Recorded) -> bool {
+        if self.standing.iter().any(|(other, _)| *other == window) {
+            return true;
+        }
+        note.is_none()
+            && !(self.opened.iter()).any(|(other, shown)| *other == window && shown.is_some())
+            && (self.unrestored.iter()).any(|((saved, _), m)| saved == root && m == mode)
+    }
+
+    fn change(&mut self, change: impl Fn(&mut Unrestored) + 'static) {
+        change(&mut self.unrestored);
+        if self.unread {
+            self.changes.push(Box::new(change));
+        }
+    }
+
+    /// Decide once which saved windows this session has not restored.
+    fn reread(&mut self, read: Result<Vec<Recorded>, Unknown>) {
+        match keep_recorded_windows(&self.directory, read) {
+            Ok(saved) => {
+                self.unread = false;
+                self.unrestored = saved.into();
+                for change in std::mem::take(&mut self.changes) {
+                    change(&mut self.unrestored);
+                }
+                for recorded in self.opened.clone().into_iter().filter_map(|(_, w)| w) {
+                    self.unrestored.replace(&recorded, None);
+                }
+            }
+            Err(error) => diagnostic_error!("The saved open windows are kept: {error:#}"),
+        }
+    }
+}
+
 pub(crate) fn install(directory: PathBuf, cx: &mut App) {
     cx.set_global(State {
         directory,
         written: None,
+        refused: false,
+        retrying: false,
+        saves: Default::default(),
+        unread: false,
+        rereading: false,
+        reread_after: std::time::Duration::ZERO,
+        unrestored: Unrestored::default(),
+        changes: Vec::new(),
+        standing: Vec::new(),
+        opened: Vec::new(),
         quitting: false,
         front: None,
         pending: None,
     });
-    cx.on_window_closed(|cx, _| record(cx)).detach();
-    cx.on_app_quit(|cx| {
+    cx.on_window_closed(|cx, id| {
+        let state = cx.global_mut::<State>();
+        (state.opened).retain(|(window, _)| window.window_id() != id);
+        (state.standing).retain(|(window, _)| window.window_id() != id);
+        record(cx);
+    })
+    .detach();
+    let mut saving = Some(okilum_shell_kit::quit_watchdog::saving());
+    cx.on_app_quit(move |cx| {
+        let _saving = saving.take();
         quit(cx);
         async {}
     })
     .detach();
 }
 
+/// A reader of the startup snapshot did not get it: keep the saved list. Once
+/// this session has saved, the list on disk is its own.
+pub(crate) fn hold(unknown: &Unknown, cx: &mut App) {
+    diagnostic_error!("Cannot restore the open windows: {unknown}");
+    if cx.has_global::<State>() {
+        let state = cx.global_mut::<State>();
+        state.unread = state.written.is_none();
+    }
+}
+
+impl super::Reader {
+    /// This window's first opening ended, and with it its one chance to stand
+    /// for a saved window: on `note`, empty for a folder view, or on `None`
+    /// when it failed, was cancelled or was replaced. Later calls do nothing.
+    /// A window that startup opened for a saved one stands for it on any note
+    /// once its folder is up, also after Retry (#4346).
+    pub(crate) fn window_opened(&self, note: Option<&str>, cx: &mut App) {
+        // A window that joined a session opens its note afterwards. If that
+        // failed, the first note it does show is not how it opened.
+        let asked = (self.shared_session.is_some())
+            .then(|| self.loading.as_ref()?.opts.note.as_deref())
+            .flatten();
+        // Read-only windows are not in the list, so they replace nothing in it.
+        let shown = note.filter(|note| !self.read_only && asked.is_none_or(|a| a == *note));
+        let recorded = shown.map(|note| {
+            let note = Some(note.to_owned()).filter(|note| !note.is_empty());
+            ((self.vault_root.clone(), note), self.single_file)
+        });
+        let up =
+            self.shared_session.is_some() || self.loading.as_ref().is_some_and(|l| l.published);
+        opened(self.reader_window, recorded, up, cx);
+    }
+}
+
+fn opened(window: gpui::AnyWindowHandle, recorded: Option<Recorded>, up: bool, cx: &mut App) {
+    if !cx.has_global::<State>() {
+        return;
+    }
+    let state = cx.global_mut::<State>();
+    let standing = state.standing.iter().position(|(w, _)| *w == window);
+    let saved = standing.map(|index| state.standing.remove(index).1);
+    let saved = saved.filter(|_| up);
+    let up = saved.is_some();
+    if up {
+        state.opened.retain(|(other, _)| *other != window);
+    } else if state.opened.iter().any(|(other, _)| *other == window) {
+        return;
+    }
+    let recorded = saved.or(recorded);
+    // While the list is unread, `reread` does this for every such window.
+    if let Some(recorded) = recorded.as_ref().filter(|_| !state.unread) {
+        state.unrestored.replace(recorded, None);
+    }
+    state.opened.push((window, recorded));
+    record_soon(cx);
+    if up {
+        super::reader_startup::unopened::has_opened(window, cx);
+    }
+}
+
+/// These saved windows are about to open. Each stays in the list until its
+/// window is up, so a quit or a crash meanwhile loses none (#4346).
+pub(crate) fn restoring(windows: &[Recorded], cx: &mut App) {
+    if cx.has_global::<State>() {
+        let windows = windows.to_vec();
+        (cx.global_mut::<State>()).change(move |kept| kept.restoring(&windows));
+    }
+}
+
+/// An update restart opens these windows, not the list. What else is saved is
+/// read off the UI thread meanwhile, and nothing is written before that (#4384).
+pub(crate) fn restarting(windows: Vec<Recorded>, cx: &mut App) {
+    if cx.has_global::<State>() {
+        let state = cx.global_mut::<State>();
+        state.unread = true;
+        state.change(move |kept| kept.restarting(&windows));
+        reread(cx);
+    }
+}
+
+/// `window` opens this saved one.
+pub(crate) fn stands_for(window: gpui::AnyWindowHandle, saved: Recorded, cx: &mut App) {
+    if cx.has_global::<State>() {
+        cx.global_mut::<State>().standing.push((window, saved));
+    }
+}
+
+/// The saved window of this folder and mode that was in front.
+pub(crate) fn kept(root: &std::path::Path, single_file: bool, cx: &App) -> Option<Recorded> {
+    let mut kept = cx.try_global::<State>()?.unrestored.iter().rev();
+    kept.find(|((r, _), mode)| r == root && *mode == single_file)
+        .cloned()
+}
+
+/// The saved window that `window` is still opening.
+pub(crate) fn standing(window: gpui::AnyWindowHandle, cx: &App) -> Option<Recorded> {
+    let standing = &cx.try_global::<State>()?.standing;
+    let found = standing.iter().find(|(other, _)| *other == window);
+    found.map(|(_, saved)| saved.clone())
+}
+
+pub(crate) fn is_kept(saved: &Recorded, cx: &App) -> bool {
+    cx.try_global::<State>()
+        .is_some_and(|state| state.unrestored.contains(saved))
+}
+
+/// Keep `other` instead of this saved window, or give it up.
+pub(crate) fn replace(saved: &Recorded, other: Option<Recorded>, cx: &mut App) {
+    if cx.has_global::<State>() {
+        let saved = saved.clone();
+        (cx.global_mut::<State>()).change(move |kept| kept.replace(&saved, other.clone()));
+        record_soon(cx);
+    }
+}
+
+/// Startup closes this window, which had opened: it stays saved.
+pub(crate) fn keep(window: gpui::AnyWindowHandle, cx: &mut App) {
+    let open = open_windows(cx).into_iter().find(|(w, _)| *w == window);
+    if let Some((_, recorded)) = open.filter(|_| standing(window, cx).is_none()) {
+        if cx.has_global::<State>() {
+            cx.global_mut::<State>().unrestored.keep(recorded);
+        }
+    }
+}
+
+/// The user took this vault off the list or replaced it.
+pub(crate) fn forget(vault: &std::path::Path, cx: &mut App) {
+    if cx.has_global::<State>() {
+        let vault = vault.to_owned();
+        (cx.global_mut::<State>()).change(move |kept| kept.forget(&vault));
+        record_soon(cx);
+    }
+}
+
+/// The folders and notes of the saved windows that were not restored; `None`
+/// while the list is unread.
+pub(crate) fn unrestored_paths(cx: &App) -> Option<Vec<PathBuf>> {
+    let Some(state) = cx.try_global::<State>() else {
+        return Some(Vec::new());
+    };
+    let windows = state.unrestored.iter().map(|(window, _)| window);
+    (!state.unread).then(|| windows.flat_map(paths).collect())
+}
+
+/// A window's folder and note.
+pub(crate) fn paths((root, note): &Window) -> impl Iterator<Item = PathBuf> {
+    let note = note.as_ref().map(|note| root.join(note));
+    note.into_iter().chain([root.clone()])
+}
+
+/// [`hold`] when that kept the windows of the last session from opening.
+pub(crate) fn not_restored(unknown: &Unknown, cx: &mut App) {
+    hold(unknown, cx);
+    if matches!(unknown, Unknown::Unreadable(_)) {
+        okilum_shell_platform::startup_failure::show_unread_session(cx);
+    }
+}
+
 /// Write the final set. Windows closing as the app ends leave it as it is.
 pub(crate) fn quit(cx: &mut App) {
+    if cx
+        .try_global::<State>()
+        .is_some_and(|s| s.unread && !s.quitting)
+    {
+        let state = cx.global_mut::<State>();
+        let read = read_recorded_windows(&state.directory);
+        state.reread(read);
+    }
     record(cx);
     if cx.has_global::<State>() {
         cx.global_mut::<State>().quitting = true;
@@ -97,25 +328,130 @@ fn record(cx: &mut App) {
     if state.quitting {
         return;
     }
-    let windows = open_windows(cx);
-    let state = cx.global::<State>();
-    if state.written.as_ref() == Some(&windows) {
+    if state.unread {
+        reread(cx);
         return;
     }
-    match write_modes(&state.directory, &windows.0, &windows.1) {
-        Ok(()) => cx.global_mut::<State>().written = Some(windows),
-        Err(error) => diagnostic_error!("Cannot save the open windows: {error:#}"),
+    let list = current(cx);
+    let state = cx.global_mut::<State>();
+    if !state.refused && state.written.as_ref() == Some(&list) {
+        return;
+    }
+    let saved = {
+        let mut latest = state.saves.lock().unwrap_or_else(PoisonError::into_inner);
+        *latest += 1;
+        write(&state.directory, &list)
+    };
+    state.refused = saved.is_err();
+    match saved {
+        Ok(()) => state.written = Some(list),
+        Err(error) => {
+            diagnostic_error!("Cannot save the open windows: {error:#}");
+            retry(cx);
+        }
     }
 }
 
+/// The list to save now.
+fn current(cx: &App) -> Vec<Recorded> {
+    let state = cx.global::<State>();
+    let windows = (open_windows(cx).into_iter())
+        .filter(|(window, recorded)| !state.still_saved(*window, recorded))
+        .map(|(_, recorded)| recorded);
+    state.unrestored.iter().cloned().chain(windows).collect()
+}
+
+fn write(directory: &std::path::Path, list: &[Recorded]) -> anyhow::Result<()> {
+    let (windows, modes): (Vec<_>, Vec<_>) = list.iter().cloned().unzip();
+    write_modes(directory, &windows, &modes)
+}
+
+/// Save the refused list again off the UI thread, one attempt at a time, until
+/// it or a newer one is saved: no window may change after space is free (#4397).
+fn retry(cx: &mut App) {
+    if std::mem::replace(&mut cx.global_mut::<State>().retrying, true) {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        let executor = cx.background_executor().clone();
+        loop {
+            executor.timer(RETRY).await;
+            let next = cx.update(|cx| {
+                let state = cx.global_mut::<State>();
+                if state.quitting || !state.refused {
+                    state.retrying = false;
+                    return None;
+                }
+                let (directory, saves) = (state.directory.clone(), state.saves.clone());
+                let number = *saves.lock().unwrap_or_else(PoisonError::into_inner);
+                Some((state.unread, directory, saves, number, current(cx)))
+            });
+            let Some((unread, directory, saves, number, list)) = next else {
+                return;
+            };
+            if unread {
+                // Saves once the list was read.
+                cx.update(reread);
+                continue;
+            }
+            let saved = executor
+                .spawn(async move {
+                    let latest = saves.lock().unwrap_or_else(PoisonError::into_inner);
+                    // Told as refused again, which keeps the disk notice.
+                    (*latest == number && write(&directory, &list).is_ok()).then_some(list)
+                })
+                .await;
+            cx.update(|cx| {
+                let state = cx.global_mut::<State>();
+                let latest = *state.saves.lock().unwrap_or_else(PoisonError::into_inner);
+                if saved.is_some() && latest == number {
+                    state.written = saved;
+                    state.refused = false;
+                }
+            });
+        }
+    })
+    .detach();
+}
+
+/// Read the list again off the UI thread, one attempt at a time and only when
+/// there is something to save: its disk may be slow or away.
+fn reread(cx: &mut App) {
+    let state = cx.global_mut::<State>();
+    if std::mem::replace(&mut state.rereading, true) {
+        return;
+    }
+    let after = std::mem::replace(&mut state.reread_after, RETRY);
+    let directory = state.directory.clone();
+    cx.spawn(async move |cx| {
+        let executor = cx.background_executor().clone();
+        executor.timer(after).await;
+        let read = executor
+            .spawn(async move { read_recorded_windows(&directory) })
+            .await;
+        cx.update(|cx| {
+            let state = cx.global_mut::<State>();
+            state.rereading = false;
+            if state.quitting || !state.unread {
+                return;
+            }
+            state.reread(read);
+            if !state.unread {
+                record(cx);
+            }
+        });
+    })
+    .detach();
+}
+
 /// Vault windows that are open now, the one focused last at the end.
-fn open_windows(cx: &App) -> (Vec<Window>, Vec<bool>) {
+pub(crate) fn open_windows(cx: &App) -> Vec<(gpui::AnyWindowHandle, Recorded)> {
     let windows = cx.windows();
     let active = cx
         .try_global::<State>()
         .and_then(|state| state.front)
         .or_else(|| cx.active_window());
-    let mut roots: Vec<(bool, Window, bool)> = Vec::new();
+    let mut roots = Vec::new();
     for reader in super::reader_open::readers(cx) {
         let reader = reader.read(cx);
         // One entry per window: two windows of a vault are listed twice and
@@ -127,168 +463,14 @@ fn open_windows(cx: &App) -> (Vec<Window>, Vec<bool>) {
         let note = Some(reader.selected_file().to_owned()).filter(|note| !note.is_empty());
         roots.push((
             active == Some(reader.reader_window),
-            (reader.vault_root.clone(), note),
-            reader.single_file,
+            reader.reader_window,
+            ((reader.vault_root.clone(), note), reader.single_file),
         ));
     }
     // A stable sort keeps the opening order and moves the front window last.
     roots.sort_by_key(|(front, _, _)| *front);
     roots
         .into_iter()
-        .map(|(_, window, mode)| (window, mode))
-        .unzip()
-}
-
-#[cfg(test)]
-fn write(directory: &Path, windows: &[Window]) -> anyhow::Result<()> {
-    write_modes(directory, windows, &[])
-}
-
-fn write_modes(directory: &Path, windows: &[Window], modes: &[bool]) -> anyhow::Result<()> {
-    std::fs::create_dir_all(directory)?;
-    let saved = Saved {
-        version: SCHEMA,
-        single_file: modes.to_vec(),
-        roots: windows.iter().map(|(root, _)| root.clone()).collect(),
-        notes: windows
-            .iter()
-            .map(|(_, note)| note.clone().unwrap_or_default())
-            .collect(),
-    };
-    let temporary = directory.join(format!("{FILE}.{}.tmp", uuid::Uuid::new_v4()));
-    std::fs::write(&temporary, serde_json::to_vec_pretty(&saved)?)?;
-    std::fs::rename(&temporary, directory.join(FILE)).inspect_err(|_| {
-        let _ = std::fs::remove_file(&temporary);
-    })?;
-    Ok(())
-}
-
-/// The vault roots to reopen, in order; empty when none were recorded or the
-/// file cannot be read, so startup falls back to the last vault.
-#[cfg(test)]
-pub(crate) fn load(directory: &Path) -> Vec<PathBuf> {
-    load_windows(directory)
-        .into_iter()
-        .map(|(root, _)| root)
+        .map(|(_, window, recorded)| (window, recorded))
         .collect()
-}
-
-/// The windows to reopen, each with the note it showed. A note that is not
-/// a plain relative path is dropped, and the window opens as its vault would.
-#[cfg(test)]
-pub(crate) fn load_windows(directory: &Path) -> Vec<Window> {
-    load_session_windows(directory)
-        .into_iter()
-        .map(|(window, _)| window)
-        .collect()
-}
-
-/// Read targets and their modes from one snapshot, before restoration rewrites it.
-/// Missing mode entries in older sessions mean vault mode.
-pub(crate) fn load_session_windows(directory: &Path) -> Vec<(Window, bool)> {
-    let Some(saved) = std::fs::read(directory.join(FILE))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Saved>(&bytes).ok())
-        .filter(|saved| saved.version == SCHEMA)
-    else {
-        return Vec::new();
-    };
-    let mut notes = saved.notes.into_iter();
-    let mut modes = saved.single_file.into_iter();
-    saved
-        .roots
-        .into_iter()
-        .map(|root| {
-            let note = notes.next().filter(|note| {
-                !note.is_empty()
-                    && Path::new(note)
-                        .components()
-                        .all(|part| matches!(part, std::path::Component::Normal(_)))
-            });
-            ((root, note), modes.next().unwrap_or(false))
-        })
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ::core::prelude::v1::test;
-
-    #[test]
-    fn window_modes_round_trip_independently_for_the_same_vault() {
-        let fixture = tempfile::tempdir().unwrap();
-        let windows = vec![
-            (PathBuf::from("/a"), Some("one.md".into())),
-            (PathBuf::from("/a"), Some("one.md".into())),
-        ];
-        write_modes(fixture.path(), &windows, &[false, true]).unwrap();
-        assert_eq!(load_windows(fixture.path()), windows);
-        assert_eq!(
-            load_session_windows(fixture.path()),
-            vec![(windows[0].clone(), false), (windows[1].clone(), true)]
-        );
-        write(fixture.path(), &windows).unwrap();
-        assert!(
-            load_session_windows(fixture.path())
-                .iter()
-                .all(|(_, mode)| !mode),
-            "legacy sessions default to vault mode"
-        );
-    }
-
-    #[test]
-    fn the_set_round_trips_and_a_damaged_file_reads_as_none() {
-        let fixture = tempfile::tempdir().unwrap();
-        let roots = vec![PathBuf::from("/a"), PathBuf::from("/b")];
-        let windows: Vec<Window> = roots.iter().map(|root| (root.clone(), None)).collect();
-        write(fixture.path(), &windows).unwrap();
-        assert_eq!(load(fixture.path()), roots);
-        std::fs::write(fixture.path().join(FILE), b"{ not json").unwrap();
-        assert!(load(fixture.path()).is_empty());
-        // Positive control: an empty set is written and read as empty too.
-        write(fixture.path(), &[]).unwrap();
-        assert!(load(fixture.path()).is_empty());
-        assert!(fixture.path().join(FILE).exists());
-    }
-
-    #[test]
-    fn each_window_keeps_its_note_and_older_files_still_read() {
-        // #1375: two windows of one vault, each on its own note.
-        let fixture = tempfile::tempdir().unwrap();
-        let windows = vec![
-            (PathBuf::from("/vault"), Some("Alpha.md".to_string())),
-            (PathBuf::from("/vault"), Some("Folder/Beta.md".to_string())),
-            (PathBuf::from("/other"), None),
-        ];
-        write(fixture.path(), &windows).unwrap();
-        assert_eq!(load_windows(fixture.path()), windows);
-        // A file from before #1375 has no notes: each window opens as its
-        // vault would.
-        std::fs::write(
-            fixture.path().join(FILE),
-            br#"{"version":1,"roots":["/vault","/vault"]}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            load_windows(fixture.path()),
-            vec![
-                (PathBuf::from("/vault"), None),
-                (PathBuf::from("/vault"), None)
-            ]
-        );
-        // A note that leaves its vault is not trusted.
-        std::fs::write(
-            fixture.path().join(FILE),
-            br#"{"version":1,"roots":["/vault","/vault"],"notes":["../x.md","/etc/x.md"]}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            load_windows(fixture.path()),
-            vec![
-                (PathBuf::from("/vault"), None),
-                (PathBuf::from("/vault"), None)
-            ]
-        );
-    }
 }

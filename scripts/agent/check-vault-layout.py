@@ -25,10 +25,15 @@ ALLOW = {
     "quick_open.rs": {"Projects", "projects"},
     "reader_shortcuts.rs": {"Projects"},
     "reader_title_nav.rs": {"Projects"},
+    # reader-test-support fixture moved out of an inline #[cfg(test)] module (38cb76a8c).
+    "reader_title_nav/fixture.rs": {"_Assets/Templates"},
     "reader_window_view.rs": {"Projects"},
     "reader_workbench.rs": {"Areas"},
+    # reader-test-support fixture moved out of an inline #[cfg(test)] module (#4081).
+    "reader_workbench/fixture.rs": {"Dev/Projects/App/Note {i:03}.md", "Dev/Projects/App/Note 090.md"},
     "brain/maestro_ui.rs": {"projects"},
     "connectors.rs": {"projects"},
+    "project_template.rs": {"projects"},  # Top-level key of the portfolio mapping YAML.
     "daily_notes.rs": {"daily", "daily notes"},
     "kubernetes_workspace/harness.rs": {"resources"},
     "kubernetes_workspace/inspector.rs": {"RESOURCES"},

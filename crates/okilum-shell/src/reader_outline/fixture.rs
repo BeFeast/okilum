@@ -1,5 +1,5 @@
 //! Fixture entry points for the Reader outline integration harness
-//! (`tests/reader_outline.rs`, #3517). Compiled only into the
+//! (`tests/reader.rs` (`reader_outline`), #3517). Compiled only into the
 //! `reader-test-support` library; `Reader` stays private to the app and is
 //! reached through borrowed views that expose what the outline tests assert.
 use super::*;
@@ -82,16 +82,6 @@ pub fn hold_publication(
     (waiting, release)
 }
 
-/// Puts the caret at the start of `line` and scrolls it to the top.
-pub fn place_caret(
-    input: &mut EditorState,
-    line: u32,
-    window: &mut Window,
-    cx: &mut Context<EditorState>,
-) {
-    place(input, line, window, cx);
-}
-
 /// A Reader window opened by [`open`].
 #[derive(Clone)]
 pub struct OutlineReader {
@@ -117,8 +107,8 @@ impl OutlineReader {
 
 /// Read access to the Reader state the outline tests assert.
 pub struct ReaderRef<'a> {
-    reader: &'a Reader,
-    cx: &'a App,
+    pub(crate) reader: &'a Reader,
+    pub(crate) cx: &'a App,
 }
 
 impl<'a> ReaderRef<'a> {
@@ -185,13 +175,22 @@ impl<'a> ReaderRef<'a> {
     pub fn current_section(&self) -> Option<usize> {
         self.reader.current_section(self.cx)
     }
+    /// The source line at the top of the painted editor: the Live Preview
+    /// host in Live Preview, the native input in Source.
+    pub fn editor_top_visible_line(&self) -> Option<usize> {
+        self.reader.pane.editing.as_ref()?.top_visible_line(self.cx)
+    }
+    /// The painted editor's scroll offset (non-positive while scrolled down).
+    pub fn editor_scroll_offset(&self) -> Option<gpui::Point<gpui::Pixels>> {
+        Some(self.reader.pane.editing.as_ref()?.scroll_offset(self.cx))
+    }
 }
 
 /// Mutable access to a Reader inside its window, for outline test actions.
 pub struct ReaderMut<'a, 'w> {
-    reader: &'a mut Reader,
-    window: &'a mut Window,
-    cx: &'a mut Context<'w, Reader>,
+    pub(crate) reader: &'a mut Reader,
+    pub(crate) window: &'a mut Window,
+    pub(crate) cx: &'a mut Context<'w, Reader>,
 }
 
 impl ReaderMut<'_, '_> {
@@ -229,6 +228,20 @@ impl ReaderMut<'_, '_> {
     }
     pub fn save_source(&mut self) -> bool {
         self.reader.save_source(self.cx)
+    }
+    /// Puts the caret at the start of `line` and that line at the top of the
+    /// painted editor, as a user's caret move and scroll would.
+    pub fn place_caret(&mut self, line: u32) {
+        let editing = self.reader.pane.editing.as_ref().expect("an open editor");
+        let window = &mut *self.window;
+        editing.input().update(self.cx, |input, cx| {
+            input.set_cursor_position(
+                gpui_component::input::Position { line, character: 0 },
+                window,
+                cx,
+            )
+        });
+        editing.scroll_line_to_top(line as usize, self.cx);
     }
     /// Opens the heading at `index` of the visible outline.
     pub fn open_outline_heading(&mut self, index: usize) {

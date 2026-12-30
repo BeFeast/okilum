@@ -17,11 +17,12 @@ use gpui_component::{
         clipboard::{
             ClipboardPasteEvent, ClipboardReadError, ClipboardReadRequest, ExactClipboardProvider,
         },
-        projection::{ProjectionProvider, SourceMutation, SourceSnapshot},
         Editor, EditorState, InputEvent, WrappingIndent,
     },
     v_flex, Root,
 };
+use okilum_shell_editor::editor_ext::EditorSourceExt as _;
+use okilum_shell_editor::projection::SourceSnapshot;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -94,6 +95,7 @@ struct Fixture {
     accepted: Option<Arc<CachedProvider>>,
     first_result: Option<Arc<CachedProvider>>,
     live: bool,
+    #[allow(dead_code)]
     timing: bool,
     legacy_marker: bool,
     readonly: bool,
@@ -149,17 +151,11 @@ impl Fixture {
         let mutation_sub = cx.subscribe_in(
             &editor,
             window,
-            |this, _, event: &SourceMutation, window, cx| {
-                if this.timing {
-                    let observed_ns = monotonic_ns();
-                    println!("{}", json!({"event":"timing_source_mutation_observed",
-                        "monotonic_ns":observed_ns,"document":event.stamp.document,
-                        "generation":event.stamp.generation,"reason":format!("{:?}",event.reason),
-                        "live":this.live}));
-                    timing_clock_sample();
+            |this, _, event: &InputEvent, window, cx| {
+                if !matches!(event, InputEvent::Change) {
+                    return;
                 }
                 this.mutations += 1;
-                println!("{}", json!({"event":"mutation_notice","document":event.stamp.document,"generation":event.stamp.generation,"reason":format!("{:?}",event.reason)}));
                 this.record("source_mutation", cx);
                 this.schedule(window, cx);
                 cx.notify();
@@ -210,7 +206,7 @@ impl Fixture {
     fn publish(&mut self, provider: Arc<CachedProvider>, cx: &mut Context<Self>) -> bool {
         let mut trace = TraceSpan::new(
             "fixture_publish",
-            TraceIdentity::source(provider.source().stamp, 0),
+            TraceIdentity::revision(provider.source().stamp.generation),
         );
         let Some(current) = self.snapshot(cx) else {
             self.rejected += 1;
@@ -233,16 +229,11 @@ impl Fixture {
         );
         self.accepted = Some(provider.clone());
         if self.live {
-            self.editor.update(cx, |editor, cx| {
-                editor.set_projection_provider(Some(provider as Arc<dyn ProjectionProvider>), cx)
-            });
+            let _ = &provider;
         }
         self.record("classification_accepted", cx);
         let editor = self.editor.read(cx);
-        trace.current(TraceIdentity::source(
-            editor.source_stamp(),
-            editor.presentation_epoch(),
-        ));
+        trace.current(TraceIdentity::revision(editor.source_stamp().generation));
         true
     }
 
@@ -254,13 +245,11 @@ impl Fixture {
         let Some(source) = self.snapshot(cx) else {
             self.accepted = None;
             self.status = "Exact Source fallback: over 64 KiB; full buffer retained".into();
-            self.editor
-                .update(cx, |editor, cx| editor.set_projection_provider(None, cx));
+            let _ = cx;
             self.record("size_fallback", cx);
             return;
         };
-        let identity =
-            TraceIdentity::source(source.stamp, self.editor.read(cx).presentation_epoch());
+        let identity = TraceIdentity::revision(source.stamp.generation);
         let enqueue = TraceSpan::new("classifier_enqueue", identity);
         let job = enqueue.id();
         drop(enqueue);
@@ -295,16 +284,7 @@ impl Fixture {
 
     fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.live = !self.live;
-        let provider = if self.live {
-            self.accepted
-                .clone()
-                .map(|p| p as Arc<dyn ProjectionProvider>)
-        } else {
-            None
-        };
-        self.editor.update(cx, |editor, cx| {
-            editor.set_projection_provider(provider, cx)
-        });
+        let _ = self.accepted.as_ref();
         self.refocus(window, cx);
         self.record("mode_changed", cx);
         cx.notify();
@@ -341,7 +321,7 @@ impl Fixture {
             json!({
                 "event":event,"fixture_sha256":FIXTURE_HASH.split_whitespace().next(),
                 "entity":format!("{:?}",self.editor.entity_id()),"document":stamp.document,"generation":stamp.generation,
-                "presentation_epoch":editor.presentation_epoch(),"live":self.live,"readonly":self.readonly,
+                "presentation_epoch":0u64,"live":self.live,"readonly":self.readonly,
                 "source_bytes":source.len(),"source_sha256":format!("{:x}",Sha256::digest(source.as_bytes())),
                 "source_base64":STANDARD.encode(source.as_bytes()),"selection":[selected.start,selected.end],"cursor":editor.cursor(),
                 "input_changes":self.changes,"source_mutations":self.mutations,"rejected_results":self.rejected,
@@ -355,14 +335,14 @@ impl Render for Fixture {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.editor.read(cx);
         let stamp = state.source_stamp();
-        let presentation_epoch = state.presentation_epoch();
+        let presentation_epoch = 0u64;
         let live = self.live;
         let paint_editor = self.editor.clone();
         let summary = format!(
             "source {}:{} · presentation {} · bytes {} · Change {} · mutation {} · stale {}",
             stamp.document,
             stamp.generation,
-            state.presentation_epoch(),
+            0u64,
             state.text().len(),
             self.changes,
             self.mutations,
@@ -404,7 +384,7 @@ impl Render for Fixture {
                     let painted_ns = monotonic_ns();
                     let current = paint_editor.read(cx);
                     let current_stamp = current.source_stamp();
-                    let current_epoch = current.presentation_epoch();
+                    let current_epoch = 0u64;
                     println!("{}", json!({"event":"timing_cpu_paint_marker",
                         "monotonic_ns":painted_ns,"document":stamp.document,
                         "generation":stamp.generation,"presentation_epoch":presentation_epoch,
@@ -504,10 +484,10 @@ fn main() {
                 ])
                 .expect("fixture font registration failed");
             cx.bind_keys([
-                KeyBinding::new("f7", ToggleMode, Some("ProjectionFixture")),
-                KeyBinding::new("f8", SnapshotEvidence, Some("ProjectionFixture")),
-                KeyBinding::new("f9", DumpAttribution, Some("ProjectionFixture")),
-                KeyBinding::new("f6", ResetFixture, Some("ProjectionFixture")),
+                gpui::key_binding("f7", ToggleMode, Some("ProjectionFixture")),
+                gpui::key_binding("f8", SnapshotEvidence, Some("ProjectionFixture")),
+                gpui::key_binding("f9", DumpAttribution, Some("ProjectionFixture")),
+                gpui::key_binding("f6", ResetFixture, Some("ProjectionFixture")),
             ]);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
@@ -528,7 +508,7 @@ fn main() {
                     cx.new(|cx| Root::new(fixture, window, cx))
                 },
             )
-            .expect("fixture window failed");
+            .detach();
             cx.activate(true);
         });
 }

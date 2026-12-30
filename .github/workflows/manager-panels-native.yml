@@ -59,18 +59,23 @@ jobs:
           cargo test --locked -p okilum-shell-project --lib project:: -- --list > "$RUNNER_TEMP/manager-tests.txt"
           grep -q ': test$' "$RUNNER_TEMP/manager-tests.txt"
           cargo test --locked -p okilum-shell-project --lib project:: -- --nocapture --test-threads=1
-          for filter in project:: reader_project_navigation::; do
-            cargo test --locked -p okilum-shell --lib "$filter" -- --list > "$RUNNER_TEMP/manager-tests.txt"
-            grep -q ': test$' "$RUNNER_TEMP/manager-tests.txt"
-            cargo test --locked -p okilum-shell --lib "$filter" -- --nocapture --test-threads=1
-          done
+          # The mounted Project tests and the Project navigation Reader tests
+          # (workspace #3983; icons and local-without-T3 #4008) run from the
+          # reader-test-support target.
+          harness=(-p okilum-shell --features reader-test-support --test reader)
+          cargo test --locked "${harness[@]}" project:: -- --list > "$RUNNER_TEMP/manager-tests.txt"
+          grep -q ': test$' "$RUNNER_TEMP/manager-tests.txt"
+          cargo test --locked "${harness[@]}" project:: -- --nocapture --test-threads=1
+          cargo test --locked "${harness[@]}" reader_project_navigation:: -- --list > "$RUNNER_TEMP/manager-tests.txt"
+          grep -q ': test$' "$RUNNER_TEMP/manager-tests.txt"
+          cargo test --locked "${harness[@]}" reader_project_navigation:: -- --nocapture --test-threads=1
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: manager-panels-macOS
           path: qa/manager-panels-2693-2694/
           if-no-files-found: warn
-          retention-days: 7
+          retention-days: 3
       # Cargo caches are 1-4 GB: only main saves them, so branch runs cannot
       # evict main's caches from the 10 GB repo quota (#2880, #2881).
       - name: Save Cargo cache

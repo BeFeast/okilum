@@ -10,29 +10,50 @@
 #[path = "../../okilum-core/src/diagnostic_io.rs"]
 mod diagnostic_io;
 
+pub mod contents_tree;
+pub mod file_chrome_ui;
+pub mod file_preview_ui;
 pub mod hooks;
+pub mod now_left_modes_ui;
+pub mod outline_parser;
 pub mod reader_archive;
 pub mod reader_audio;
 pub mod reader_canvas;
 pub mod reader_code_file;
+pub mod reader_code_operations;
 pub mod reader_delimited;
 pub mod reader_drawing;
 pub mod reader_drawing_edit;
 pub mod reader_file_copy;
+pub mod reader_file_outline;
+pub mod reader_files;
 pub mod reader_find_field;
+pub mod reader_folder_listing;
 pub mod reader_har;
+pub mod reader_html;
 pub mod reader_image;
+pub mod reader_image_actions;
+pub mod reader_image_metadata;
 pub mod reader_media;
+pub mod reader_open_intent;
 pub mod reader_pdf;
 pub mod reader_pin_row;
 pub mod reader_plain_text;
+pub mod reader_quick_look;
 pub mod reader_read_menu;
+pub mod reader_recent_gallery;
+pub mod reader_right_panel_file;
 pub mod reader_segmented;
+pub mod reader_shortcut;
 pub mod reader_split;
+pub mod reader_startup_data;
 pub mod reader_status_line;
 pub mod reader_table_copy;
+#[cfg(test)]
+mod reader_table_tests;
 #[cfg(any(target_os = "macos", all(any(test, feature = "test-support"), unix)))]
 pub mod reader_thumbnail;
+pub mod reader_url;
 pub mod reader_viewer_chrome;
 pub mod shortcut_hint;
 
@@ -120,6 +141,10 @@ pub(crate) mod reader_editor {
 }
 
 pub(crate) mod reader_fonts {
+    pub(crate) fn text_style(cx: &gpui::App) -> gpui_component::text::TextViewStyle {
+        crate::hooks::text_style(cx)
+    }
+
     pub(crate) fn code(cx: &gpui::App) -> gpui::SharedString {
         crate::hooks::code_font(cx)
     }
@@ -151,41 +176,18 @@ pub(crate) mod reader_toast {
     }
 }
 
-pub(crate) mod reader_files {
-    use gpui::{App, ImageSource, Window};
-    use std::path::{Path, PathBuf};
-
-    #[derive(Clone, Copy)]
-    pub(crate) enum FileAction {
-        Open,
-    }
-
-    pub(crate) fn checked_path(root: &Path, rel: &str) -> anyhow::Result<PathBuf> {
-        crate::checked_path(root, rel)
-    }
-
-    pub(crate) fn run(
-        action: FileAction,
-        root: &Path,
-        rel: &str,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        match action {
-            FileAction::Open => crate::hooks::open_file(root, rel, window, cx),
-        }
-    }
-
-    pub(crate) fn image_source(path: PathBuf, cx: &App) -> ImageSource {
-        crate::hooks::image_source(path, cx)
-    }
-}
-
 #[cfg(test)]
 pub(crate) fn test_init(cx: &mut gpui::App) {
     okilum_shell_kit::test_support::init(cx);
     hooks::install(
         hooks::ViewerHooks {
+            text_style: |cx| {
+                use gpui_component::ActiveTheme as _;
+                reader_text_style(cx.theme())
+            },
+            markdown_plugins,
+            vault_name: |root, _| root.display().to_string(),
+            home_directory: || None,
             code_font: |_| gpui::SharedString::from("monospace"),
             note_font: |_| gpui::SharedString::from("sans-serif"),
             toast_error: |_, _, _| {},

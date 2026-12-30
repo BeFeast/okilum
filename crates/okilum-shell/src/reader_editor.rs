@@ -1,66 +1,93 @@
 //! Reader source mode. No Brain enrollment or changes to the reader protocol.
-mod block_context;
 mod block_entry;
 mod code_comforts;
 mod code_operations;
 pub(crate) use code_operations::file_chrome::FileChrome;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use code_operations::fixture as code_operations_fixture;
 pub(crate) use code_operations::{FormatCode, RepairCode, ValidateCode};
 pub(crate) use link_complete::ShowCodeLanguages;
 mod context_menu;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use context_menu::fixture as context_menu_fixture;
+mod deferred_exit;
+mod explicit_save;
 mod external_edit;
+/// Entry points for the autosave and mode navigation integration harnesses (#4093, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;
 mod focus_save;
 pub(crate) mod format;
 mod ime_guard;
-mod latency;
 mod link_complete;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use link_complete::fixture as link_complete_fixture;
 mod lists;
 mod live_preview;
 pub(crate) mod math_preview;
-#[cfg(test)]
-mod note_open_mode_tests;
+mod move_editors;
+/// Entry points for the note open mode integration harness (#3981, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod note_open_mode_fixture;
 mod open_note_sync;
 mod paste_jobs;
 mod paste_upload;
 mod recovery;
+mod spelling;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use spelling::fixture as spelling_fixture;
+pub(crate) use spelling::{ApplySpellingCorrection, IgnoreSpellingMatch, ShowSpellingCorrections};
 mod status;
 mod tables;
-#[cfg(test)]
+mod viewport;
+#[cfg(any(test, feature = "reader-test-support"))]
 pub(crate) mod work;
 mod writing_modes;
+/// Hotfix #3695 (showstopper #3688): the edit-mode code toolbar and blank-line
+/// hints stay off until fenced-code editing keeps a constant height.
+pub(crate) const EDIT_CODE_CHROME: bool = false;
+
+#[cfg(any(test, feature = "reader-test-support"))]
+thread_local! {
+    static EDIT_CODE_CHROME_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The shipped switch is [`EDIT_CODE_CHROME`]. Tests of the dormant code
+/// toolbar turn it on for their own thread so its behaviour stays covered
+/// while the hotfix keeps it hidden in the product (#3695).
+pub(crate) fn edit_code_chrome() -> bool {
+    #[cfg(any(test, feature = "reader-test-support"))]
+    if EDIT_CODE_CHROME_IN_TEST.with(std::cell::Cell::get) {
+        return true;
+    }
+    EDIT_CODE_CHROME
+}
+
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub(crate) fn set_edit_code_chrome_for_test(on: bool) {
+    EDIT_CODE_CHROME_IN_TEST.with(|cell| cell.set(on));
+}
+
 use super::*;
 use crate::platform::labels::Os;
-use block_context::BlockNote;
 pub(crate) use block_entry::OpenRenderedBlock;
 pub(crate) use external_edit::{OpenBlockExternally, StopBlockExternally};
 use gpui_component::input::clipboard::{ClipboardPasteEvent, ClipboardReadError, PasteMode};
-use gpui_component::input::projection::{
+use gpui_component::input::{Editor, EditorState, WrappingIndent};
+use gpui_component::RopeExt as _;
+use okilum_shell_editor::line_numbers;
+use okilum_shell_editor::projection::{
     ActiveSource, MarkerClick, MarkerKind, ProjectionProvider, SourceClick, SourceMutation,
     SourceProjection, SourceSnapshot, SourceStamp,
 };
-use gpui_component::input::{Editor, EditorState, WrappingIndent};
+use okilum_shell_platform::reader_editor_latency as latency;
+use okilum_shell_text::block_context::{self, BlockNote};
+use okilum_shell_text::reader_tasks::{caret_task_toggle, task_toggle};
 pub(crate) use writing_modes::{toggle_focus_mode, toggle_typewriter_mode};
 
 /// The editor «Open block in …» names (#1993).
 pub(crate) fn external_editor_label(cx: &App) -> String {
     external_edit::editor_label(cx)
-}
-
-/// What a paste that inserted nothing tells the user (#1602); it is never
-/// silent. `None` for a second paste while the first is still reading.
-fn paste_failure_text(error: &ClipboardReadError, image: bool) -> Option<&'static str> {
-    use ClipboardReadError as E;
-    Some(match error {
-        E::Unavailable if image => "Images can’t be pasted into a note yet, only text.",
-        E::Unavailable => "Nothing to paste: the clipboard has no text or image.",
-        E::Busy => return None,
-        E::Cancelled => "Paste was cancelled. Click in the note and paste again.",
-        E::Timeout => "The clipboard didn’t answer in time. Paste again.",
-        E::TooLarge => "The clipboard text is too large to paste.",
-        E::InvalidUtf8 => "The clipboard text isn’t valid UTF-8, so it wasn’t pasted.",
-        E::ChangedOffer => "The clipboard changed while pasting. Paste again.",
-        E::Unsupported | E::AmbiguousSeat => "Paste isn’t available here.",
-        E::Io => "The clipboard couldn’t be read.",
-    })
 }
 
 #[cfg(test)]
@@ -82,12 +109,20 @@ impl ProjectionProvider for ExactSource {
 
 use okilum_core::file_editor::{DiskStamp, FileEditor, Save};
 use okilum_core::source_projection::revision::Text as DraftText;
+use okilum_shell_platform::reader_instance::close_wait;
+use okilum_shell_text::reader_editor_format::{image_embed_start, replace_clean_source};
+use okilum_shell_text::reader_save::{
+    conflict_copy_rel, edit_error_text, file_access_notice, missing_source,
+    pending_agents_revision, LifecycleSave, SaveOutcome,
+};
 
 /// The pause in typing after which an edit is saved (#1353).
 const RECOVERY_PAUSE: std::time::Duration = std::time::Duration::from_millis(300);
-#[cfg(test)]
+#[cfg(any(test, feature = "reader-test-support"))]
 thread_local! { static LIVE_PREPARES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
-#[cfg(test)]
+#[cfg(all(feature = "reader-test-support", not(test)))]
+thread_local! { static UNCHANGED_REREADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(any(test, feature = "reader-test-support"))]
 thread_local! { static FAIL_AUTOSAVE_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 const AUTOSAVE_START_NOTICE: &str = "Automatic Save couldn’t start. Your edits are still here. Retry Save or keep this window open.";
 const AUTOSAVE_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
@@ -97,53 +132,7 @@ pub(super) static SOURCE_READER_RENDERS: std::sync::atomic::AtomicU64 =
 /// How every conflict notice starts, so a conflict that went away takes its
 /// notice with it and leaves any other notice alone (#1376).
 const CONFLICT_NOTICE: &str = "This file changed outside Okilum.";
-
-fn conflict_copy_rel(current_rel: &str) -> String {
-    let path = Path::new(current_rel);
-    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let extension = path
-        .extension()
-        .map(|value| format!(".{}", value.to_string_lossy()))
-        .unwrap_or_default();
-    let id = uuid::Uuid::new_v4();
-    // This random discriminator is not a claim about a device identity.
-    let suffix: String = id
-        .as_bytes()
-        .iter()
-        .take(7)
-        .map(|b| b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[(b & 31) as usize] as char)
-        .collect();
-    let name = format!(
-        "{stem}.okilum-conflict-{}-{suffix}{extension}",
-        chrono::Local::now().format("%Y%m%d-%H%M%S")
-    );
-    // Syncthing prunes *.sync-conflict-*. Even an original named by Syncthing
-    // must not pass its retention marker on to an Okilum-owned copy.
-    let name = name.replace(".sync-conflict-", ".syncthing-conflict-");
-    okilum_core::vault::note_path(&path.with_file_name(name))
-}
-
-/// A disk reload keeps the native editor entity, focus, cursor and viewport.
-/// set_value deliberately clears undo: the old base must not be undoable over
-/// a newly arrived remote version without another revision-checked save.
-fn replace_clean_source(
-    input: &mut EditorState,
-    text: String,
-    window: &mut Window,
-    cx: &mut Context<EditorState>,
-) {
-    let selection = input.selected_range();
-    let cursor = input.cursor();
-    let directed = if cursor == selection.start && !selection.is_empty() {
-        selection.end..selection.start
-    } else {
-        selection
-    };
-    let scroll = input.scroll_offset();
-    input.set_value(text, window, cx);
-    input.set_selected_range_preserving_view(directed, cursor, cx);
-    input.set_scroll_offset(scroll, cx);
-}
+const CHANGED_AGAIN: &str = "It changed again after you opened Compare.";
 
 /// Paint-only status. Destructive actions keep using source_is_dirty, which
 /// reads the current native buffer directly rather than trusting this cache.
@@ -163,16 +152,6 @@ struct SourceStatus {
     key: SourceStatusKey,
     store_dirty: bool,
     dirty: bool,
-}
-
-#[cfg(test)]
-thread_local! {
-    static SOURCE_STATUS_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-fn take_source_status_bytes() -> usize {
-    SOURCE_STATUS_BYTES.with(|bytes| bytes.replace(0))
 }
 
 #[derive(Default)]
@@ -195,19 +174,21 @@ pub(super) struct Editing {
     block_context: BlockContext,
     block_cache: block_context::WorkerCache,
     input: Entity<EditorState>,
-    conflict: Option<String>,
+    pub(crate) live_host: Entity<okilum_shell_editor::live_preview_host::LivePreviewHost>,
+    conflict: okilum_shell_text::conflict_compare::ConflictCompare,
     conflict_detected: bool,
     conflict_copy: Option<(SourceStamp, String)>,
-    compare: bool,
     save_failed: bool,
     protecting: bool,
     recovery_epoch: u64,
-    draft_stamp: gpui_component::input::projection::SourceStamp,
+    draft_stamp: okilum_shell_editor::projection::SourceStamp,
     recovery_task: Option<Task<()>>,
     recovery_pending: Option<recovery::Pending>,
     save_pending: bool,
+    explicit_save: explicit_save::ExplicitSave,
     /// The text an autosave is writing on a worker (#1353).
     autosaving: Option<DraftText>,
+    exit: Option<deferred_exit::ExitAction>,
     autosave_schedule: AutosaveSchedule,
     focus_save_pending: bool,
     focus_save_requests: u64,
@@ -220,10 +201,9 @@ pub(super) struct Editing {
     /// Saves made on the UI thread; an autosave result older than one is dropped.
     saves: u64,
     saved_at: Option<time::OffsetDateTime>,
-    current_input: Entity<EditorState>,
     /// Snapshot for the editor's context menu, which cannot read the editor.
     menu_facts: reader_reminder::MenuFacts,
-    #[cfg(test)]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     paste_outbox: crate::note_paste::PasteOutbox,
     /// A Markdown note, not a code or text file: lists continue (#1635).
     markdown: bool,
@@ -236,114 +216,15 @@ pub(super) struct Editing {
     external: external_edit::Sessions,
     /// The note list under a `[[` being typed (#1921).
     link_complete: link_complete::State,
+    /// Edit-mode spelling marks and checks (#3929).
+    spelling: spelling::Spelling,
     _subscriptions: Vec<Subscription>,
 }
 
-/// The authored reason an editor could not start, or plain words for an OS
-/// error with no authored context. The raw chain stays in stderr.
-fn edit_error_text(error: &anyhow::Error) -> String {
-    use std::io::ErrorKind;
-    // `downcast_ref` looks through context, so inspect only the outermost layer.
-    let outermost = error.chain().next();
-    let Some(io) = outermost.and_then(|e| e.downcast_ref::<std::io::Error>()) else {
-        return error.to_string();
-    };
-    match io.kind() {
-        ErrorKind::PermissionDenied => "Okilum doesn’t have permission to change this note.",
-        ErrorKind::NotFound => "This note no longer exists. It may have been moved or deleted.",
-        _ => "This note couldn’t be opened for editing.",
-    }
-    .into()
-}
-
-/// The editor's notice for a note that went away (the deleted-note notice of
-/// #1986 says more and replaces it).
-pub(super) const MOVED_OR_DELETED_NOTICE: &str = "This file was moved or deleted. Your edits are still here. Copy them or close, keeping a draft.";
+pub(super) use okilum_shell_text::reader_save::MOVED_OR_DELETED_NOTICE;
 
 const DRAFT_WRITE_NOTICE: &str =
     "The recovery copy couldn’t be saved. Keep this window open and retry Save or copy your draft.";
-
-fn missing_source(error: &anyhow::Error) -> bool {
-    if error.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-    }) {
-        return true;
-    }
-    #[cfg(unix)]
-    if error
-        .chain()
-        .any(|cause| cause.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT))
-    {
-        return true;
-    }
-    false
-}
-
-fn file_access_notice(error: &anyhow::Error) -> &'static str {
-    if let Some(notice) = crate::reader_file_access_notice::publication_notice(error) {
-        return notice;
-    }
-    if error.is::<okilum_core::file_editor::PublishedSaveNeedsAttention>() {
-        return "The save was published, but recovery changed during verification. Your draft is preserved. Inspect the file before saving again.";
-    }
-    #[cfg(unix)]
-    if error.chain().any(|cause| {
-        cause
-            .downcast_ref::<rustix::io::Errno>()
-            .is_some_and(|e| okilum_core::unix_publish::unsupported(*e))
-            || cause
-                .downcast_ref::<std::io::Error>()
-                .and_then(|e| e.raw_os_error())
-                .is_some_and(|e| {
-                    okilum_core::unix_publish::unsupported(rustix::io::Errno::from_raw_os_error(e))
-                })
-    }) {
-        return "This drive does not support the required safe file operation. Your edits are preserved. Copy them or keep a draft.";
-    }
-    if error.chain().any(|cause| {
-        #[cfg(unix)]
-        if cause.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT) {
-            return true;
-        }
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-    }) {
-        MOVED_OR_DELETED_NOTICE
-    } else {
-        "Okilum couldn’t access this file. Your edits are still here. Copy them or close, keeping a draft."
-    }
-}
-
-/// A revision of the exact saved UTF-8 source, never a native editor generation.
-/// Only files in the open project's rules scope get this receipt (decided by
-/// the caller from the Rules stack); callers publish it after confirmed success.
-fn saved_agents_revision(path: &Path, changed: bool, text: &str) -> Option<(PathBuf, String)> {
-    if !changed || !path.is_absolute() {
-        return None;
-    }
-    use sha2::{Digest, Sha256};
-    Some((
-        path.to_owned(),
-        format!("sha256:{:x}", Sha256::digest(text.as_bytes())),
-    ))
-}
-
-/// FileEditor returns Saved for an already matching file too. Exclude that
-/// no-op before attempting the save; a failed/ambiguous read produces no offer.
-fn pending_agents_revision(
-    store: &FileEditor,
-    changed: bool,
-    in_scope: bool,
-) -> Option<(PathBuf, String)> {
-    if !changed || !in_scope {
-        return None;
-    }
-    let current = store.current().ok()?;
-    saved_agents_revision(store.path(), current != store.text(), store.text())
-}
 
 impl Reader {
     /// Rules-scope decision for the open source, taken before a save borrows it.
@@ -355,28 +236,6 @@ impl Reader {
     }
 }
 
-#[cfg(test)]
-mod saved_agents_revision_tests {
-    use super::saved_agents_revision;
-    use ::core::prelude::v1::test;
-    use std::path::Path;
-
-    #[test]
-    fn receipt_is_exact_source_sha256_and_only_for_a_changed_absolute_file() {
-        let path = std::env::temp_dir().join("AGENTS.md");
-        let (absolute_path, revision) = saved_agents_revision(&path, true, "abc").unwrap();
-        assert_eq!(absolute_path, path);
-        assert_eq!(
-            revision,
-            "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert!(saved_agents_revision(&path, false, "abc").is_none());
-        assert!(saved_agents_revision(Path::new("AGENTS.md"), true, "abc").is_none());
-        // Scope is the caller's Rules-stack decision, not a file-name list.
-        assert!(saved_agents_revision(&path.with_file_name("CLAUDE.md"), true, "abc").is_some());
-    }
-}
-
 #[derive(Default)]
 struct Editors(Vec<(WeakEntity<Reader>, AnyWindowHandle)>);
 impl Global for Editors {}
@@ -384,12 +243,10 @@ impl Global for Editors {}
 /// Ask one deleted-note window at a time before the app-owned Quit path saves
 /// editors. A toast about a canonical conflict cannot substitute for a choice.
 pub(crate) fn confirm_deleted_for_quit(retry: fn(&mut App), cx: &mut App) -> bool {
+    close_wait::replace_window_closes(cx);
     let editors = cx.default_global::<Editors>().0.clone();
     let windows = cx.windows();
-    for (editor, owner) in editors {
-        if !windows.contains(&owner) {
-            continue;
-        }
+    for (editor, owner) in editors.into_iter().filter(|(_, w)| windows.contains(w)) {
         let asking = owner
             .update(cx, |_, window, cx| {
                 editor.update(cx, |reader, cx| {
@@ -410,7 +267,7 @@ pub(crate) fn confirm_deleted_for_quit(retry: fn(&mut App), cx: &mut App) -> boo
             return false;
         }
     }
-    true
+    close_wait::request_quit(deferred_exit::poll_close_saves, retry, cx)
 }
 
 #[cfg(test)]
@@ -421,19 +278,20 @@ pub(crate) fn save_all(cx: &mut App) -> bool {
 /// Explicit Quit keeps the conflict decision, but an access failure must not
 /// trap the user when the latest recovery draft is already durable.
 pub(crate) fn save_all_for_quit(cx: &mut App) -> bool {
-    let editors = cx.default_global::<Editors>().0.clone();
-    editors.into_iter().fold(true, |allowed, (editor, _)| {
-        // Every pane of the window, inactive ones included (#773).
-        let result = editor
-            .update(cx, |reader, cx| {
-                reader
-                    .for_each_pane(cx, |reader, cx| reader.save_source_for_close(cx))
-                    .into_iter()
-                    .all(|saved| saved)
-            })
-            .unwrap_or(true);
-        allowed && result
-    })
+    save_editors_for_close(None, cx)
+}
+
+fn save_editors_for_close(target: Option<AnyWindowHandle>, cx: &mut App) -> bool {
+    let mut ok = true;
+    for (e, owner) in cx.default_global::<Editors>().0.clone() {
+        if target.is_none_or(|w| owner == w) {
+            let s = e.update(cx, |r, cx| {
+                r.for_each_pane(cx, |r, cx| r.save_source_for_close(cx))
+            });
+            ok &= s.map_or(true, |v| v.into_iter().all(|s| s));
+        }
+    }
+    ok
 }
 
 /// Canonical conflicts are safe to quit with only when the latest draft is durable.
@@ -463,21 +321,13 @@ fn save_all_outcomes(cx: &mut App) -> (bool, bool) {
 }
 
 #[cfg(all(unix, feature = "brain"))]
-pub(crate) fn save_window(window: AnyWindowHandle, cx: &mut App) -> bool {
-    let editors = cx.default_global::<Editors>().0.clone();
-    editors
-        .into_iter()
-        .filter(|(_, owner)| *owner == window)
-        .all(|(editor, _)| {
-            editor
-                .update(cx, |reader, cx| {
-                    reader
-                        .for_each_pane(cx, |reader, cx| reader.save_source_for_close(cx))
-                        .into_iter()
-                        .all(|saved| saved)
-                })
-                .unwrap_or(true)
-        })
+pub(crate) fn save_window(
+    w: AnyWindowHandle,
+    retry: close_wait::WindowRetry,
+    cx: &mut App,
+) -> bool {
+    close_wait::request_window(w, deferred_exit::poll_close_saves, retry, cx)
+        && save_editors_for_close(Some(w), cx)
 }
 
 impl Editing {
@@ -486,6 +336,24 @@ impl Editing {
             || self.input.read(cx).source_stamp() != self.draft_stamp
             || self.conflict_detected
             || self.protecting
+    }
+
+    /// Hand the store the text on screen now: a command may run before the
+    /// SourceMutation subscribers. A clean revision stays clean.
+    fn capture_buffer(&mut self, cx: &App) {
+        let snapshot = self.input.read(cx).source_snapshot();
+        let text =
+            DraftText::from_identified_rope(snapshot.text.rope().clone(), snapshot.text.id());
+        self.draft_stamp = snapshot.stamp;
+        if !self.store.snapshot().same(&text) {
+            self.store.queue_reset_snapshot(text);
+        }
+    }
+
+    /// A table cell holds text that is not in the note; its grid says so.
+    fn table_pending(&self, cx: &mut App) -> bool {
+        self.table_grid
+            .update(cx, |grid, cx| grid.retain_pending_cells(cx))
     }
 
     /// The file this editor owns through its FileEditor (#773 ownership).
@@ -514,6 +382,20 @@ impl Editing {
             ));
     }
 
+    /// Show the store's text after a move. GPUI Kit 1.0 `set_value` is a new
+    /// revision even for the same text, which `is_dirty` reads as an edit: a
+    /// note the move left alone keeps its input, revision and Undo, and a
+    /// rewritten one takes the synced revision as the store's.
+    fn sync_input_to_store(&mut self, window: &mut Window, cx: &mut Context<Reader>) {
+        if *self.input.read(cx).text() == *self.store.text() {
+            return;
+        }
+        let text = self.store.text().to_owned();
+        self.input
+            .update(cx, |input, cx| input.set_value(text, window, cx));
+        self.draft_stamp = self.input.read(cx).source_stamp();
+    }
+
     pub(super) fn input(&self) -> &Entity<EditorState> {
         &self.input
     }
@@ -522,30 +404,58 @@ impl Editing {
         self.markdown
     }
 
+    /// Live Preview is on (`tests/reader.rs` (`reader_editor::context_menu`), #4001).
+    #[cfg(all(feature = "reader-test-support", not(test)))]
+    pub(crate) fn live_preview_enabled(&self) -> bool {
+        self.live_preview.enabled
+    }
+
+    pub(super) fn is_editor_focused(&self, window: &Window, cx: &App) -> bool {
+        self.input.focus_handle(cx).is_focused(window)
+            || (self.live_preview.enabled
+                && self.markdown
+                && self.live_host.focus_handle(cx).is_focused(window))
+    }
+
+    /// Live Preview accepted a worker publication (`tests/reader.rs` (`reader_editor::live_preview`), #4004).
+    #[cfg(all(feature = "reader-test-support", not(test)))]
+    pub(crate) fn live_preview_accepted(&self) -> bool {
+        self.live_preview.accepted.is_some()
+    }
+
     pub(super) fn selected_markdown(&self, window: &Window, cx: &App) -> Option<String> {
-        (self.markdown && self.input.focus_handle(cx).is_focused(window))
+        (self.markdown && self.is_editor_focused(window, cx))
             .then(|| self.input.read(cx).selected_text().to_string())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
+    #[cfg_attr(test, allow(dead_code))]
     pub(super) fn menu_facts(&self) -> &reader_reminder::MenuFacts {
         &self.menu_facts
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
+    #[cfg_attr(test, allow(dead_code))]
     pub(super) fn test_input(&self) -> Entity<EditorState> {
         self.input.clone()
     }
 
     #[cfg(any(test, feature = "reader-test-support"))]
     pub(super) fn set_value(&self, value: &str, window: &mut Window, cx: &mut Context<Reader>) {
-        self.input
-            .update(cx, |input, cx| input.set_value(value, window, cx));
+        self.input.update(cx, |input, cx| {
+            // GPUI Kit 1.0 suppresses events during `set_value`; recovery
+            // listens for `InputEvent::Change`.
+            input.set_value(value, window, cx);
+            cx.emit(gpui_component::input::InputEvent::Change);
+        });
     }
 
     // UI subscriptions stay on the foreground executor; only the locked file
     // store crosses to the worker. Reassembly preserves undo/input state.
     fn park(mut self, cx: &mut App) -> (FileEditor, impl FnOnce(FileEditor) -> Self) {
+        if self.exit.take().is_some() {
+            self.autosaving = None;
+        }
         self.recovery_pending = None;
         self.operations.park();
         // A second window can still hold its painted input until the next frame.
@@ -557,6 +467,7 @@ impl Editing {
             operations,
             file_chrome,
             store,
+            exit: _,
             source_status: _,
             live_preview,
             math_preview,
@@ -565,10 +476,10 @@ impl Editing {
             block_context,
             block_cache,
             input,
+            live_host,
             conflict,
             conflict_detected,
             conflict_copy,
-            compare,
             save_failed,
             protecting,
             recovery_epoch,
@@ -576,6 +487,7 @@ impl Editing {
             recovery_task,
             recovery_pending,
             save_pending,
+            explicit_save,
             autosaving,
             autosave_schedule,
             focus_save_pending,
@@ -584,15 +496,15 @@ impl Editing {
             kept_preference,
             saves,
             saved_at,
-            current_input,
             menu_facts,
-            #[cfg(test)]
+            #[cfg(all(feature = "reader-test-support", not(test)))]
             paste_outbox,
             markdown,
             list_revert,
             code_indentation,
             external,
             link_complete,
+            spelling,
             _subscriptions,
         } = self;
         (store, move |store| Self {
@@ -607,10 +519,10 @@ impl Editing {
             block_context,
             block_cache,
             input,
+            live_host,
             conflict,
             conflict_detected,
             conflict_copy,
-            compare,
             save_failed,
             protecting,
             recovery_epoch,
@@ -618,7 +530,9 @@ impl Editing {
             recovery_task,
             recovery_pending,
             save_pending,
+            explicit_save,
             autosaving,
+            exit: None,
             autosave_schedule,
             focus_save_pending,
             focus_save_requests,
@@ -626,15 +540,15 @@ impl Editing {
             kept_preference,
             saves,
             saved_at,
-            current_input,
             menu_facts,
-            #[cfg(test)]
+            #[cfg(all(feature = "reader-test-support", not(test)))]
             paste_outbox,
             markdown,
             list_revert,
             code_indentation,
             external,
             link_complete,
+            spelling,
             _subscriptions,
         })
     }
@@ -642,6 +556,15 @@ impl Editing {
     #[cfg(test)]
     fn status(&self) -> &'static str {
         self.status_with_dirty(self.store.has_pending_revision())
+    }
+
+    fn conflict_notice(&self) -> String {
+        let what = if self.conflict.is_outdated() {
+            CHANGED_AGAIN
+        } else {
+            "Reload, keep your version, or compare before saving."
+        };
+        format!("{CONFLICT_NOTICE} Your edits are still here. {what}")
     }
 
     fn status_with_dirty(&self, store_dirty: bool) -> &'static str {
@@ -668,6 +591,14 @@ impl Reader {
             .is_some_and(|editing| editing.live_preview.enabled)
     }
 
+    /// In Live Preview, the parse it draws, if there is one yet.
+    pub(super) fn live_preview_parse(
+        &self,
+    ) -> Option<Option<std::sync::Arc<crate::source_presentation::CachedProvider>>> {
+        let live = &self.pane.editing.as_ref()?.live_preview;
+        live.enabled.then(|| live.accepted.clone())
+    }
+
     /// The source editor's input, while editing.
     pub(super) fn source_input(&self) -> Option<Entity<EditorState>> {
         self.pane
@@ -681,7 +612,7 @@ impl Reader {
         self.pane.editing.as_ref()?.file_chrome.clone()
     }
 
-    #[cfg(test)]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     pub(crate) fn source_paste_outbox(&self) -> crate::note_paste::PasteOutbox {
         self.pane.editing.as_ref().unwrap().paste_outbox.clone()
     }
@@ -718,11 +649,14 @@ impl Reader {
             let source_hover = editing
                 .markdown
                 .then(|| reader_image_actions::source_hover(cx.entity().downgrade()));
+            editing.live_host.update(cx, |host, cx| {
+                host.end_composition(cx);
+                host.set_projection_provider(None, cx);
+            });
             editing.input.update(cx, |input, cx| {
                 if let Some(source_hover) = source_hover {
                     input.lsp_mut().hover_provider = Some(source_hover);
                 }
-                input.set_projection_provider(None, cx);
                 input.set_searchable(true, cx);
                 let query = input.search_session().query.clone();
                 input.set_search_query(query, !sensitive, cx);
@@ -795,15 +729,16 @@ impl Reader {
                     this.save_source_in_background(window, cx);
                 }
             }));
-        self._subs.push(cx.on_app_quit(|this, cx| {
+        let mut saving = Some(okilum_shell_kit::quit_watchdog::saving());
+        self._subs.push(cx.on_app_quit(move |this, cx| {
+            let _saving = saving.take();
             this.save_source(cx);
             async {}
         }));
     }
 
-    /// Focus loss starts the existing serialized atomic save on a worker. Quit
-    /// and explicit lifecycle transitions still synchronously protect the latest
-    /// native snapshot before relinquishing ownership.
+    /// Focus loss starts the existing serialized atomic save on a worker.
+    /// A note or pane exit still needs a receipt for the latest native snapshot.
     fn save_source_in_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.read_only {
             return;
@@ -844,14 +779,14 @@ impl Reader {
     }
 
     pub(super) fn toggle_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only {
+        if self.read_only || (self.pane.outside_link && self.pane.file_preview.is_none()) {
             return;
         }
         if self.move_applying {
             return;
         }
-        if self.note_encoding_damaged && self.pane.file_preview.is_none() {
-            self.link_notice = Some(reader_loading::ENCODING_NOTICE.into());
+        if self.note_encoding.read_only() && self.pane.file_preview.is_none() {
+            self.link_notice = Some(self.note_encoding.notice().into());
             cx.notify();
             return;
         }
@@ -873,9 +808,11 @@ impl Reader {
                 .as_ref()
                 .map(|editing| editing.input.clone());
             // The Reader opens where the editor was, not at the top (#1296).
-            let place = input
+            let place = self
+                .pane
+                .editing
                 .as_ref()
-                .and_then(|input| input.read(cx).top_visible_line())
+                .and_then(|editing| editing.top_visible_line(cx))
                 .and_then(|line| u32::try_from(line + 1).ok());
             if !self.leave_source(cx) {
                 return;
@@ -959,9 +896,9 @@ impl Reader {
             let drafts = state.join("editor-drafts");
             // An automatic Edit (#2817) takes no ownership until the first edit.
             let store = if self.ui_state.opening_by_default {
-                FileEditor::open_deferred(&path, &drafts)?
+                FileEditor::open_deferred_in_vault(&self.vault_root, &path, &drafts)?
             } else {
-                FileEditor::open(&path, &drafts)?
+                FileEditor::open_in_vault(&self.vault_root, &path, &drafts)?
             };
             if self
                 .pane
@@ -1018,8 +955,8 @@ impl Reader {
                     .pane
                     .navigation
                     .pending_landing
-                    .unwrap_or_else(|| self.pane.content.read(cx).list_state().logical_scroll_top())
-                    .item_ix;
+                    .unwrap_or_else(|| self.pane.place(cx))
+                    .item;
                 Some((
                     top,
                     self.pane.note_canonical_source.clone()?,
@@ -1099,25 +1036,33 @@ impl Reader {
             if !plain_file {
                 input.set_typed_text_hook(Some(code_comforts::typed_hook(format::typed_hook())));
             }
-            input.set_projection_provider(Some(Arc::new(ExactSource)), cx);
             input.set_exact_clipboard_provider(clipboard, cx);
             input.set_value(store.text().to_owned(), window, cx);
             if !plain_file {
                 input.lsp_mut().hover_provider = Some(embed_hover);
-                okilum_shell_text::extra_blank_line_hints::install(cx);
+                if edit_code_chrome() {
+                    okilum_shell_text::extra_blank_line_hints::install(cx);
+                }
             }
             if !plain_file {
                 input.set_direction_exempt_lines(direction_exempt_lines(store.text()));
             }
-            let press = input.block_press_slot();
-            input.set_block_renderer(blocks.map(|(root, rel, reader, context)| {
-                live_blocks(root, rel, reader, press, context)
-            }));
             input.ensure_highlighter_factory(
                 gpui_component::highlighter::input_highlighter_factory(),
             );
             input.prepare_highlighting(window, cx);
             input
+        });
+        let live_host = cx.new(|cx| {
+            let mut host =
+                okilum_shell_editor::live_preview_host::LivePreviewHost::new(input.clone(), cx);
+            let press = host.block_press_slot();
+            host.set_block_renderer(blocks.map(|(root, rel, reader, context)| {
+                live_blocks(root, rel, reader, press, context)
+            }));
+            host.set_projection_provider(Some(Arc::new(ExactSource)), cx);
+            host.set_hover_renderer(Some(Rc::new(live_hover)));
+            host
         });
         // The first frame of the editor wraps the whole note on the UI thread
         // (#3073): log that re-wrap as its own phase, after the frame.
@@ -1150,6 +1095,7 @@ impl Reader {
         let mut last_embed_hover = None;
         let mut last_code_selection = None;
         let mut last_code_target = None;
+        let mut last_text_stamp = None;
         let highlighting = cx.observe_in(&input, window, move |this, input, window, cx| {
             // Editor/Input are RenderOnce wrappers owned by Reader. Native
             // hover state alone redraws the text engine, not its overlay host.
@@ -1179,6 +1125,45 @@ impl Reader {
                     last_code_target = target;
                     cx.notify();
                 }
+            }
+
+            // Kit 1.0 `set_value` replaces the text without `InputEvent::Change`
+            // (#4007). Live Preview still follows that revision: a provider of
+            // the previous text must not stay accepted for the new one, and a
+            // revision with none accepted yet is classified too. A save right
+            // after `set_value` binds the revision before the deferred Change
+            // below, while the first classification (of the old text) is still
+            // running and is then dropped as obsolete; nothing else would ask
+            // for the new one.
+            let stamp = input.read(cx).source_stamp();
+            // Kit 1.0 `set_value` replaces the text without
+            // `InputEvent::Change` (#4007). A revision this editor has not
+            // bound is reported once, so recovery, Save, block context and
+            // every other Change listener follow it as they did before. An
+            // edit's own Change arrives in the same update as this notify, so
+            // wait for it; a clean reset binds its revision itself.
+            if this.silent_revision(&input, cx) {
+                let input = input.clone();
+                cx.defer_in(window, move |this, _, cx| {
+                    if this.silent_revision(&input, cx) {
+                        input.update(cx, |_, cx| {
+                            cx.emit(gpui_component::input::InputEvent::Change)
+                        });
+                    }
+                });
+            }
+            if last_text_stamp.replace(stamp) != Some(stamp)
+                && this.pane.editing.as_ref().is_some_and(|editing| {
+                    editing.input == input
+                        && editing.live_preview.enabled
+                        && editing
+                            .live_preview
+                            .accepted
+                            .as_ref()
+                            .is_none_or(|provider| provider.source().stamp != stamp)
+                })
+            {
+                this.schedule_live_preview(cx);
             }
 
             if this.pane.editing.as_ref().is_some_and(|editing| {
@@ -1220,10 +1205,17 @@ impl Reader {
                 this.save_source_in_background(window, cx);
             }
         });
-        let changed = cx.subscribe(&input, move |this, input, mutation: &SourceMutation, cx| {
-            #[cfg(test)]
+        let changed = cx.subscribe(&input, move |this, input, event: &gpui_component::input::InputEvent, cx| {
+            if !matches!(event, gpui_component::input::InputEvent::Change) {
+                return;
+            }
+            let mutation = &SourceMutation {
+                stamp: input.read(cx).source_stamp(),
+                reason: okilum_shell_editor::projection::SourceMutationReason::Edit,
+            };
+            #[cfg(any(test, feature = "reader-test-support"))]
             let _work = work::scope();
-            if mutation.reason != gpui_component::input::projection::SourceMutationReason::Reset {
+            if mutation.reason != okilum_shell_editor::projection::SourceMutationReason::Reset {
                 if let Some(trace) = reader_diagnostics::trace(cx) {
                     let started = std::time::Instant::now();
                     let renders = SOURCE_READER_RENDERS.load(std::sync::atomic::Ordering::Relaxed);
@@ -1267,8 +1259,6 @@ impl Reader {
             }
             // A hover popup describes the text before this edit (#2953).
             this.sync_hover_revision(cx);
-            // The recovery write below answers to this pane's editor (#773).
-            let pane = this.pane.id();
             let Some(editing) = &mut this.pane.editing else {
                 return;
             };
@@ -1318,7 +1308,7 @@ impl Reader {
             let write = if editing.store.snapshot().same(&value) {
                 editing.store.recovery_write()
             } else if mutation.reason
-                == gpui_component::input::projection::SourceMutationReason::Reset
+                == okilum_shell_editor::projection::SourceMutationReason::Reset
             {
                 editing.store.queue_reset_snapshot(value.clone())
             } else {
@@ -1343,7 +1333,7 @@ impl Reader {
                 .map(recovery::Pending::ticket);
             let context = editing.block_context.clone();
             let cache = editing.block_cache.clone();
-            #[cfg(test)]
+            #[cfg(any(test, feature = "reader-test-support"))]
             drop(_work); // GPUI scheduling traces are outside snapshot/persistence work.
             let sidebar_source = (!plain_file).then(|| value.clone());
             editing.recovery_task = Some(cx.spawn(async move |this, cx| {
@@ -1381,7 +1371,7 @@ impl Reader {
                     })
                     .await;
                 let _ = this.update(cx, move |this, cx| {
-                    this.run_for_pane_without_window(pane, cx, move |this, cx| {
+                    this.for_editor(input_id, cx, move |this, cx| {
                         let Some(editing) = &mut this.pane.editing else {
                             return;
                         };
@@ -1429,17 +1419,19 @@ impl Reader {
                 let dirty = this.source_is_dirty(cx);
                 this.record_open_draft_edit(&source, dirty, cx);
                 if dirty != was_dirty && this.has_open_vault_notes() {
-                    cx.notify();
+                    this.schedule_open_drafts_notify(cx);
                 }
                 this.refresh_draft_outline(cx);
             }
             this.schedule_autosave(input_id, epoch, cx);
             this.schedule_live_preview(cx);
         });
+        let clicked_input = input.clone();
         let clicked = cx.subscribe_in(
-            &input,
+            &live_host,
             window,
-            move |this, input, click: &SourceClick, window, cx| {
+            move |this, _, click: &SourceClick, window, cx| {
+                let input = clicked_input.clone();
                 if plain_file
                     || this
                         .pane
@@ -1486,10 +1478,11 @@ impl Reader {
                     &this.vault,
                     &this.pane.current_rel,
                 );
-                // Protect the current draft before navigation, including browser links.
-                if !this.save_source(cx) {
+                // Note links wait in the pane exit guard; other destinations save here.
+                if resolved.status != "resolved" && !this.save_source(cx) {
                     return;
                 }
+                this.dismiss_link_click_notices(window, cx);
                 match resolved.status {
                     "resolved" => this.open_note_at(
                         &resolved.candidates[0],
@@ -1500,11 +1493,12 @@ impl Reader {
                     ),
                     "external" => cx.open_url(&resolved.url),
                     "attachment" => this.preview_file(&resolved.candidates[0], window, cx),
+                    "folder" => this.reveal_folder_link(&resolved.candidates[0], window, cx),
                     "outside_file" => this.outside_file_menu(&resolved.url, window, cx),
                     "ambiguous" => {
-                        this.link_notice = Some(
-                            reader_link_navigation::ambiguous_notice(&resolved.candidates).into(),
-                        );
+                        this.set_link_click_notice(reader_link_navigation::ambiguous_notice(
+                            &resolved.candidates,
+                        ));
                         this.pane.link_choices = resolved
                             .candidates
                             .into_iter()
@@ -1512,12 +1506,8 @@ impl Reader {
                             .collect();
                     }
                     _ => {
-                        this.pane.link_choices.clear();
-                        this.link_notice = Some(
-                            resolved
-                                .reason
-                                .unwrap_or("No document matches this link.")
-                                .into(),
+                        this.set_link_click_notice(
+                            resolved.reason.unwrap_or("No document matches this link."),
                         );
                     }
                 }
@@ -1525,11 +1515,18 @@ impl Reader {
             },
         );
         let blurred = input.entity_id();
-        let blur = cx.on_blur(&input.focus_handle(cx), window, move |this, window, cx| {
+        let focus = input.focus_handle(cx);
+        let blur = cx.on_blur(&focus.clone(), window, move |this, window, cx| {
+            // Only the window became inactive: the input method may still
+            // finish here, and would insert its text a second time.
+            let still_input = !window.is_window_active() && focus.is_focused(window);
             // History is a read-only detour; preserve a dirty live buffer.
             // Focus moving to the other pane swaps first: save the pane whose
             // editor lost focus, not the one that gained it (#773).
-            this.with_pane_of_input(blurred, cx, |this, cx| {
+            this.for_editor(blurred, cx, |this, cx| {
+                if let Some(editing) = this.pane.editing.as_ref().filter(|_| !still_input) {
+                    editing.end_composition(window, cx);
+                }
                 if this.active_timeline().is_none() {
                     this.save_source_in_background(window, cx);
                 }
@@ -1540,10 +1537,12 @@ impl Reader {
         }
         // A click on a Live Preview task checkbox is one source edit and one
         // undo step; the caret stays where it was (S5, #1034).
+        let toggled_input = input.clone();
         let toggled = cx.subscribe_in(
-            &input,
+            &live_host,
             window,
-            move |_, input, click: &MarkerClick, window, cx| {
+            move |_, _, click: &MarkerClick, window, cx| {
+                let input = toggled_input.clone();
                 if !matches!(click.kind, MarkerKind::Task { .. })
                     || input.read(cx).source_stamp() != click.stamp
                 {
@@ -1561,12 +1560,14 @@ impl Reader {
         );
         // #1602: every paste outcome reaches the log (sizes and kinds only,
         // never clipboard text); one that inserts nothing also says why.
-        #[cfg(test)]
+        #[cfg(all(feature = "reader-test-support", not(test)))]
         let test_paste_outbox = paste_outbox.clone();
+        let editing_guard = crate::note_paste::install_orphaned_cancel_guard(&input, cx);
         let pasted = cx.subscribe_in(
             &input,
             window,
             move |this, input, event: &ClipboardPasteEvent, window, cx| {
+                let _ = &editing_guard;
                 // #1611: the paste's notice and background work (file copies,
                 // a page title) run whatever was inserted now.
                 let pending = paste_outbox
@@ -1584,16 +1585,17 @@ impl Reader {
                     pending.follow_up,
                     Some(crate::note_paste::router::FollowUp::RemoteImages { .. })
                 );
-                if let Some(follow_up) = pending.follow_up {
+                if let Some(mut follow_up) = pending.follow_up {
+                    crate::note_paste::retarget_async_follow_up(input, &mut follow_up, cx);
                     // Decided and tracked at the paste, run after the downloads.
                     let upload_after = match event {
                         ClipboardPasteEvent::Applied { bytes, .. } if downloads => {
-                            let caret = input.read(cx).cursor();
+                            let span = crate::note_paste::exact_paste_span(input, *bytes, cx);
                             let target = this.paste_target(input.clone(), cx);
                             paste_upload::track(
                                 target,
                                 input,
-                                caret.saturating_sub(*bytes)..caret,
+                                span,
                                 &pending.saved_files,
                                 window,
                                 cx,
@@ -1605,11 +1607,8 @@ impl Reader {
                 }
                 match event {
                     ClipboardPasteEvent::Applied { bytes, .. } => {
-                        // #1073: the pasted text ends at the caret; its links
-                        // to the files this paste saved may be uploaded.
                         if !pending.saved_files.is_empty() && !downloads {
-                            let caret = input.read(cx).cursor();
-                            let span = caret.saturating_sub(*bytes)..caret;
+                            let span = crate::note_paste::exact_paste_span(input, *bytes, cx);
                             let target = this.paste_target(input.clone(), cx);
                             paste_upload::start(
                                 target,
@@ -1630,6 +1629,9 @@ impl Reader {
                             editing
                                 .table_grid
                                 .update(cx, |grid, cx| grid.claim_paste_edit(stamp, window, cx));
+                            // The clipboard may answer after the frame that
+                            // followed the key.
+                            editing.reveal_caret(cx);
                         }
                         this.suppress_pasted_completion(cx);
                         diagnostic_error!("Paste: inserted {bytes} bytes");
@@ -1656,15 +1658,26 @@ impl Reader {
                                     .iter()
                                     .any(|entry| matches!(entry, ClipboardEntry::Image(_)))
                             });
-                        if let Some(text) = paste_failure_text(error, image) {
-                            reader_toast::error(text, window, cx);
-                        }
+                        crate::note_paste::show_paste_failure(error, image, window, cx);
                     }
                 }
             },
         );
         let (menu_facts, menu_watch) =
             reader_reminder::MenuFacts::watch(self, &input, !plain_file, cx);
+        let spelling_watch = if plain_file {
+            Vec::new()
+        } else {
+            spelling::watch(&input, cx)
+        };
+        #[cfg(any(unix, windows))]
+        let agent_queue_watch = if plain_file {
+            Vec::new()
+        } else {
+            reader_agent_edit_queue::watch_editor(&input, cx)
+        };
+        #[cfg(not(any(unix, windows)))]
+        let agent_queue_watch: Vec<Subscription> = Vec::new();
         let live_preview =
             live_preview::LivePreview::new(self, cx.entity_id(), &store, &input, !plain_file);
         let reader = cx.entity();
@@ -1672,7 +1685,8 @@ impl Reader {
             cx.new(|cx| math_preview::MathPreview::new(reader.clone(), input.clone(), cx));
         let block_cache = block_context::WorkerCache::default();
         let save_status = cx.new(|cx| status::SaveStatus::new(reader.clone(), &input, cx));
-        let table_grid = cx.new(|cx| tables::TableGrid::new(reader, input.clone(), window, cx));
+        let table_grid = cx
+            .new(|cx| tables::TableGrid::new(reader, input.clone(), live_host.clone(), window, cx));
         self.pane.editing = Some(Editing {
             operations: Default::default(),
             file_chrome: None,
@@ -1685,10 +1699,10 @@ impl Reader {
             block_context,
             block_cache,
             input: input.clone(),
-            conflict: None,
+            live_host,
+            conflict: okilum_shell_text::conflict_compare::ConflictCompare::new(current_input),
             conflict_detected: false,
             conflict_copy: None,
-            compare: false,
             save_failed: false,
             protecting: false,
             recovery_epoch: 0,
@@ -1696,7 +1710,9 @@ impl Reader {
             recovery_task: None,
             recovery_pending: None,
             save_pending: false,
+            explicit_save: Default::default(),
             autosaving: None,
+            exit: None,
             autosave_schedule: Default::default(),
             focus_save_pending: false,
             focus_save_requests: 0,
@@ -1704,16 +1720,16 @@ impl Reader {
             kept_preference: None,
             saves: 0,
             saved_at: None,
-            current_input,
             menu_facts,
-            #[cfg(test)]
+            #[cfg(all(feature = "reader-test-support", not(test)))]
             paste_outbox: test_paste_outbox,
             markdown: !plain_file,
             list_revert: None,
             code_indentation: Default::default(),
             external: Default::default(),
             link_complete: Default::default(),
-            _subscriptions: vec![
+            spelling: Default::default(),
+            _subscriptions: [
                 changed,
                 blur,
                 clicked,
@@ -1721,7 +1737,11 @@ impl Reader {
                 highlighting,
                 menu_watch,
                 pasted,
-            ],
+            ]
+            .into_iter()
+            .chain(spelling_watch)
+            .chain(agent_queue_watch)
+            .collect(),
         });
         if plain_file {
             self.install_file_editor_chrome(read_state, window, cx);
@@ -1756,7 +1776,23 @@ impl Reader {
         self.ui_state.read_chosen = None;
         self.ui_state.auto_edit = self.ui_state.opening_by_default;
         self.start_editor_layout_diagnostics(input.clone(), cx);
-        input.focus_handle(cx).focus(window, cx);
+        self.start_spelling(cx);
+        if self
+            .pane
+            .editing
+            .as_ref()
+            .is_some_and(|e| e.live_preview.enabled && e.markdown)
+        {
+            self.pane
+                .editing
+                .as_ref()
+                .unwrap()
+                .live_host
+                .focus_handle(cx)
+                .focus(window, cx);
+        } else {
+            input.update(cx, |input, cx| input.focus(window, cx));
+        }
         cx.notify();
     }
 
@@ -1790,14 +1826,11 @@ impl Reader {
                 .timer(std::time::Duration::from_millis(32))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this
-                    .pane
-                    .editing
-                    .as_ref()
-                    .is_some_and(|e| e.input.entity_id() == input_id && e.save_pending)
-                {
-                    this.save_source_explicit(cx);
-                }
+                this.for_editor(input_id, cx, |this, cx| {
+                    if this.pane.editing.as_ref().is_some_and(|e| e.save_pending) {
+                        this.save_explicit(cx);
+                    }
+                });
             });
         })
         .detach();
@@ -1920,50 +1953,86 @@ impl Reader {
         cx.spawn_in(window, async move |this, cx| {
             let (observed, reviewed, refresh) = task.await;
             let _ = this.update_in_own_window(cx, |this, window, cx| {
-                if this.pane.navigation.reconciliation_generation != generation || this.vault_root != root || this.pane.current_rel != rel { return; }
-                let Some(editing) = this.pane.editing.as_mut().filter(|e| e.input.entity_id() == input_id) else { return; };
-                if editing.autosaving.is_some() { editing.refresh_deferred = true; return; }
-                if editing.saves != saves { this.refresh_source_in_background(window, cx); return; }
-                if editing.input.read(cx).source_stamp() != snapshot.stamp || editing.recovery_epoch != recovery {
-
-                    this.refresh_source_in_background(window, cx); return;
+                if this.pane.navigation.reconciliation_generation != generation
+                    || this.vault_root != root
+                    || this.pane.current_rel != rel
+                {
+                    return;
+                }
+                let Some(editing) = this
+                    .pane
+                    .editing
+                    .as_mut()
+                    .filter(|e| e.input.entity_id() == input_id)
+                else {
+                    return;
+                };
+                if editing.autosaving.is_some() {
+                    editing.refresh_deferred = true;
+                    return;
+                }
+                if editing.saves != saves {
+                    this.refresh_source_in_background(window, cx);
+                    return;
+                }
+                if editing.input.read(cx).source_stamp() != snapshot.stamp
+                    || editing.recovery_epoch != recovery
+                {
+                    this.refresh_source_in_background(window, cx);
+                    return;
                 }
                 let held = match observed {
                     Ok(raw) => this.track_deleted_observation(Some(raw), cx),
-                    Err(ref error) if missing_source(error) => this.track_deleted_observation(None, cx),
+                    Err(ref error) if missing_source(error) => {
+                        this.track_deleted_observation(None, cx)
+                    }
                     Err(_) => false,
                 };
                 let retained_cleared = this.deleted_current().is_none();
                 let editing = this.pane.editing.as_mut().unwrap();
                 if held {
-                    if this.pane.deleted_note.as_ref().is_some_and(|note| note.disk == reader_deleted_note::Disk::Different) {
+                    if this
+                        .pane
+                        .deleted_note
+                        .as_ref()
+                        .is_some_and(|note| note.disk == reader_deleted_note::Disk::Different)
+                    {
                         editing.conflict_detected = true;
-                        editing.conflict = reviewed;
+                        editing.conflict.found(reviewed, cx);
                     } else {
                         editing.save_failed = true;
                     }
-                    cx.notify(); return;
+                    cx.notify();
+                    return;
                 }
                 let was_conflict = editing.conflict_detected;
                 let was_save_failed = editing.save_failed;
-                let was_compare = editing.compare;
+                let was_compare = editing.conflict.is_open();
                 let had_notice = this.link_notice.clone();
                 let mut resume = None;
                 match refresh {
-                    Ok(Some(okilum_core::file_editor::PublicationRefresh { editor: store, outcome: result, conflict, replacement })) => {
+                    Ok(Some(okilum_core::file_editor::PublicationRefresh {
+                        editor: store,
+                        outcome: result,
+                        conflict,
+                        replacement,
+                    })) => {
                         editing.store = store;
                         editing.source_status.set(None);
-                        editing.conflict = conflict;
                         editing.conflict_detected = result == Save::Conflict;
                         let replaced = replacement.is_some();
                         let save_status = editing.save_status.clone();
                         if result != Save::Conflict {
                             editing.save_failed = false;
-                            editing.compare = false;
+                            editing.conflict.clear();
                             if was_conflict && editing.store.has_pending_revision() {
                                 resume = Some((editing.input.entity_id(), editing.recovery_epoch));
                             }
-                            if this.link_notice.as_deref().is_some_and(|n| n.starts_with(CONFLICT_NOTICE)) {
+                            if this
+                                .link_notice
+                                .as_deref()
+                                .is_some_and(|n| n.starts_with(CONFLICT_NOTICE))
+                            {
                                 this.link_notice = None;
                             }
                             if let Some(updated) = replacement {
@@ -1973,36 +2042,58 @@ impl Reader {
                         }
                         let state_changed = editing.conflict_detected != was_conflict
                             || editing.save_failed != was_save_failed
-                            || editing.compare != was_compare;
+                            || editing.conflict.is_open() != was_compare;
                         if result == Save::Conflict {
-                            this.link_notice = Some(format!("{CONFLICT_NOTICE} Your edits are still here. Reload, keep your version, or compare before saving.").into());
+                            // The same version again: what is said about it,
+                            // such as the name of the copy, stays (#4430).
+                            let told = was_conflict
+                                && conflict
+                                    .as_deref()
+                                    .is_some_and(|disk| editing.conflict.is_noticed(disk))
+                                && had_notice
+                                    .as_deref()
+                                    .is_some_and(|n| n.starts_with(CONFLICT_NOTICE));
+                            editing.conflict.found(conflict, cx);
+                            if !told {
+                                this.link_notice = Some(editing.conflict_notice().into());
+                                editing.conflict.noticed();
+                            }
                             this.describe_source_conflict(cx);
                         }
-                        let chrome_changed =
-                            replaced || state_changed || this.link_notice != had_notice;
+                        // In a conflict, the disk may hold a newer version than before.
+                        let chrome_changed = replaced
+                            || state_changed
+                            || result == Save::Conflict
+                            || this.link_notice != had_notice;
                         if chrome_changed {
                             cx.notify();
                         } else {
+                            #[cfg(all(feature = "reader-test-support", not(test)))]
+                            UNCHANGED_REREADS.with(|count| count.set(count.get() + 1));
                             save_status.update(cx, |_, cx| cx.notify());
                         }
                     }
-                    Ok(None) if !retained || retained_cleared => this.refresh_source_in_background(window, cx),
-                    Ok(None) => {},
+                    Ok(None) if !retained || retained_cleared => {
+                        this.refresh_source_in_background(window, cx)
+                    }
+                    Ok(None) => {}
                     Err(error) => {
-
                         editing.save_failed = true;
                         this.link_notice = Some(file_access_notice(&error).into());
                         cx.notify();
                     }
                 }
-                if let Some((input_id, epoch)) = resume { this.schedule_autosave(input_id, epoch, cx); }
+                if let Some((input_id, epoch)) = resume {
+                    this.schedule_autosave(input_id, epoch, cx);
+                }
             });
-        }).detach();
+        })
+        .detach();
     }
 
     #[cfg_attr(not(test), allow(dead_code, reason = "exercised only by tests"))]
     pub(super) fn refresh_source_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "reader-test-support"))]
         let _work = work::scope();
         // Every refresh entry point (including shared-window publications and
         // deferred autosave refreshes) preserves an observed deletion. Do this
@@ -2054,7 +2145,7 @@ impl Reader {
                 .is_some_and(|deleted| deleted.disk == reader_deleted_note::Disk::Different)
             {
                 editing.conflict_detected = true;
-                editing.conflict = editing.store.current().ok();
+                editing.conflict.found(editing.store.current().ok(), cx);
             }
             cx.notify();
             return;
@@ -2069,19 +2160,17 @@ impl Reader {
             Ok(Save::Conflict) => {
                 outcome = "conflict";
                 editing.conflict_detected = true;
-                if editing.conflict.is_none() {
-                    editing.conflict = editing.store.current().ok();
-                }
-                self.link_notice = Some(format!("{CONFLICT_NOTICE} Your edits are still here. Reload, keep your version, or compare before saving.").into());
+                editing.conflict.found(editing.store.current().ok(), cx);
+                self.link_notice = Some(editing.conflict_notice().into());
+                editing.conflict.noticed();
             }
             Ok(Save::Saved) => {
                 if editing.conflict_detected && editing.store.text() == text {
                     // The disk holds the base or this text again: no conflict
                     // is left to resolve, so autosave may go on (#1376).
                     outcome = "conflict_cleared";
-                    editing.conflict = None;
+                    editing.conflict.clear();
                     editing.conflict_detected = false;
-                    editing.compare = false;
                     if self
                         .link_notice
                         .as_deref()
@@ -2096,7 +2185,7 @@ impl Reader {
                     outcome = "replaced";
                     let updated = editing.store.text().to_owned();
                     editing.replace_clean_source(updated, window, cx);
-                    editing.conflict = None;
+                    editing.conflict.clear();
                     editing.conflict_detected = false;
                     editing.save_failed = false;
                     editing.saved_at = None;
@@ -2116,7 +2205,7 @@ impl Reader {
                 serde_json::json!({"outcome": outcome,
                 "refresh_ms": refresh_ms,
                 "generation": editing.input.read(cx).source_stamp().generation,
-                "presentation_epoch": editing.input.read(cx).presentation_epoch()}),
+                "presentation_epoch": editing.live_host.read(cx).presentation_epoch()}),
             );
         }
         if let Some((input_id, epoch)) = resume_autosave {
@@ -2184,9 +2273,8 @@ impl Reader {
             .and_then(|_| editing.store.saved_as(text));
         match acknowledged {
             Ok(()) => {
-                editing.conflict = None;
+                editing.conflict.clear();
                 editing.conflict_detected = false;
-                editing.compare = false;
                 editing.save_failed = false;
                 self.clear_moved_or_deleted_notice();
                 cx.notify();
@@ -2263,6 +2351,11 @@ impl Reader {
         if self.read_only {
             return false;
         }
+        if self.move_applying && self.pane.editing.is_some() {
+            // Runs, with the copy, as soon as the move is over.
+            self.save_explicit(cx);
+            return false;
+        }
         if let Some(editing) = &mut self.pane.editing {
             editing.save_pending = false;
         }
@@ -2274,7 +2367,7 @@ impl Reader {
                 .pane
                 .editing
                 .as_ref()
-                .is_some_and(|e| e.conflict_detected && e.conflict.is_some())
+                .is_some_and(|e| e.conflict_detected && e.conflict.disk().is_some())
         {
             self.keep_both_source(cx);
         }
@@ -2282,29 +2375,39 @@ impl Reader {
     }
 
     fn save_source_outcome(&mut self, cx: &mut Context<Self>) -> (bool, bool) {
-        if self.pane.editing.as_ref().is_some_and(|editing| {
-            editing
-                .table_grid
-                .update(cx, |grid, cx| grid.retain_pending_cells(cx))
-        }) {
-            return (false, false);
+        let save = match self.prepare_lifecycle_save(cx) {
+            Ok(save) => save,
+            Err(answer) => return answer,
+        };
+        let editing = self.pane.editing.as_mut().unwrap();
+        let outcome = save.run(&mut editing.store, false);
+        self.finish_lifecycle_save(outcome, cx)
+    }
+
+    fn prepare_lifecycle_save(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Result<LifecycleSave, (bool, bool)> {
+        let editing = self.pane.editing.as_ref();
+        if editing.is_some_and(|editing| editing.table_pending(cx)) {
+            return Err((false, false));
         }
         if self.move_applying {
-            return (false, false);
+            return Err((false, false));
         }
         let rules_scope = self.editing_in_rules_scope(cx);
         // A refused automatic editor has nothing of its own to protect: its
         // refused keystrokes were never the note's (#2817).
         if !self.own_modified_buffer(cx) {
-            return (true, true);
+            return Err((true, true));
         }
         let Some(editing) = &mut self.pane.editing else {
-            return (true, true);
+            return Err((true, true));
         };
         // Defense-in-depth: a read-only window must never flush drafts or
         // write to disk even if an editor were somehow attached (#3491).
         if self.read_only {
-            return (false, false);
+            return Err((false, false));
         }
         let explicit_pending = std::mem::take(&mut editing.save_pending);
         editing.autosave_schedule = Default::default();
@@ -2318,49 +2421,52 @@ impl Reader {
         // This save checks the disk itself, so a deferred refresh is moot.
         editing.refresh_deferred = false;
         editing.autosaving = None;
-        // Lifecycle commands may run before SourceMutation subscribers. Capture
-        // the canonical native revision directly, even in that same UI turn.
-        let snapshot = editing.input.read(cx).source_snapshot();
-        let text =
-            DraftText::from_identified_rope(snapshot.text.rope().clone(), snapshot.text.id());
-        editing.draft_stamp = snapshot.stamp;
-        // Lifecycle capture is a bulk equality check, not a new input edit.
-        // Retain a clean native revision as clean instead of manufacturing
-        // pending input that would require canonical admission during a hold.
-        if !editing.store.snapshot().same(&text) {
-            editing.store.queue_reset_snapshot(text);
-        }
-        let source_changed = editing.store.dirty();
-        let draft = if recovery_pending || editing.store.has_pending_revision() {
-            editing.store.flush_draft()
-        } else {
-            Ok(())
-        };
-        let protected = draft.is_ok();
-        let rules_revision = protected
-            .then(|| pending_agents_revision(&editing.store, editing.store.dirty(), rules_scope))
-            .flatten();
-        let retained = self.pane.deleted_note.is_some();
-        let result = draft.and_then(|_| {
-            if retained {
-                Ok(Save::Conflict)
-            } else {
-                editing.store.save()
-            }
-        });
+        editing.exit = None;
+        let asked = std::mem::take(&mut editing.explicit_save).wants_copy();
+        editing.capture_buffer(cx);
+        Ok(LifecycleSave {
+            explicit_pending,
+            asked,
+            recovery_pending,
+            rules_scope,
+            retained: self.pane.deleted_note.is_some(),
+        })
+    }
+
+    fn finish_lifecycle_save(
+        &mut self,
+        outcome: SaveOutcome,
+        cx: &mut Context<Self>,
+    ) -> (bool, bool) {
+        let SaveOutcome {
+            result,
+            protected,
+            source_changed,
+            rules_revision,
+            conflict,
+            explicit_pending,
+            asked,
+            ..
+        } = outcome;
+        let editing = self.pane.editing.as_mut().unwrap();
         let saved = match result {
             Ok(Save::Saved) => {
                 editing.saved_at = Some(
                     time::OffsetDateTime::now_local()
                         .unwrap_or_else(|_| time::OffsetDateTime::now_utc()),
                 );
-                editing.conflict = None;
+                editing.conflict.clear();
                 editing.conflict_detected = false;
                 editing.save_failed = false;
                 editing.protecting = false;
                 if matches!(
                     self.link_notice.as_deref(),
-                    Some(DRAFT_WRITE_NOTICE | AUTOSAVE_START_NOTICE)
+                    Some(
+                        DRAFT_WRITE_NOTICE
+                            | AUTOSAVE_START_NOTICE
+                            | explicit_save::SLOW_SAVE_NOTICE
+                            | explicit_save::COMPOSITION_NOTICE
+                    )
                 ) {
                     self.link_notice = None;
                 }
@@ -2376,15 +2482,9 @@ impl Reader {
             Ok(Save::Conflict) => {
                 editing.save_failed = false;
                 editing.conflict_detected = true;
-                if editing.conflict.is_none() {
-                    editing.conflict = editing.store.current().ok();
-                }
-                self.link_notice = Some(
-                    format!(
-                        "{CONFLICT_NOTICE} Reload, keep your version, or compare before saving."
-                    )
-                    .into(),
-                );
+                editing.conflict.found(conflict, cx);
+                self.link_notice = Some(editing.conflict_notice().into());
+                editing.conflict.noticed();
                 cx.notify();
                 false
             }
@@ -2415,6 +2515,20 @@ impl Reader {
             // callback only protected the draft. It must not consume Save.
             self.pane.editing.as_mut().unwrap().save_pending = true;
         }
+        // The worker's answer to a Save is ignored after this one, so what it
+        // would have done with a conflict is done here (#4430).
+        if !saved
+            && protected
+            && asked
+            && self.pane.deleted_note.is_none()
+            && self
+                .pane
+                .editing
+                .as_ref()
+                .is_some_and(|e| e.conflict_detected && e.conflict.disk().is_some())
+        {
+            self.keep_both_source(cx);
+        }
         if !saved {
             self.describe_source_conflict(cx);
         }
@@ -2427,7 +2541,6 @@ impl Reader {
     /// a change made outside Okilum: the store refuses that and the conflict
     /// view opens.
     fn schedule_autosave(&mut self, input_id: EntityId, epoch: u64, cx: &mut Context<Self>) {
-        let pane = self.pane.id();
         let Some(editing) = self
             .pane
             .editing
@@ -2448,10 +2561,10 @@ impl Reader {
         editing.autosave_schedule.task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(pause).await;
             let _ = handle.update(cx, |_, window, cx| {
-                // A pane made inactive before the timer fired autosaves when
-                // it is active again (#773), not the pane active now.
+                // Save for the editor's own pane even when another pane is
+                // active (#4438), so edits never stay only in the draft.
                 let _ = this.update(cx, |this, cx| {
-                    this.run_for_pane(pane, window, cx, move |this, window, cx| {
+                    this.for_editor(input_id, cx, |this, cx| {
                         this.autosave(input_id, epoch, window, cx)
                     })
                 });
@@ -2472,7 +2585,6 @@ impl Reader {
         {
             return;
         }
-        let rules_scope = self.editing_in_rules_scope(cx);
         let Some(editing) = &mut self.pane.editing else {
             return;
         };
@@ -2483,33 +2595,55 @@ impl Reader {
         {
             return;
         }
-        // Mid-composition text is not what the person typed yet; the commit
-        // is an edit of its own and schedules the next autosave.
-        if editing
+        // Mid-composition text is not what the person typed yet. The commit is
+        // an edit of its own, but a composition can also end without one.
+        // Live Preview keeps its own mark, which the input does not know.
+        let marked = editing
             .input
-            .update(cx, |input, cx| input.marked_text_range(window, cx))
-            .is_some()
-        {
+            .update(cx, |input, cx| input.marked_text_range(window, cx));
+        if marked.is_some() || editing.live_host.read(cx).composing(cx) {
+            editing.autosave_schedule.deadline = None;
+            self.schedule_autosave(input_id, epoch, cx);
             return;
         }
         if !editing.store.has_pending_revision() {
             editing.focus_save_pending = false;
             return;
         }
+        self.start_save(input_id, cx);
+    }
+
+    #[cfg(all(feature = "reader-test-support", not(test)))]
+    pub(super) fn trigger_autosave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editing) = self.pane.editing.as_ref() {
+            let (input_id, epoch) = (editing.input.entity_id(), editing.recovery_epoch);
+            self.autosave(input_id, epoch, window, cx);
+        }
+    }
+
+    /// Write the store's text on a worker. The caller has checked that no
+    /// other save is running and that there is something to write.
+    fn start_save(&mut self, input_id: EntityId, cx: &mut Context<Self>) {
+        let rules_scope = self.editing_in_rules_scope(cx);
+        let Some(editing) = &mut self.pane.editing else {
+            return;
+        };
         editing.focus_save_pending = false;
         editing.autosave_schedule.deadline = None;
         let text = editing.store.snapshot();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "reader-test-support"))]
         let copy = if FAIL_AUTOSAVE_COPY.with(|fail| fail.replace(false)) {
             Err(anyhow::anyhow!("Injected save-copy failure"))
         } else {
             editing.store.save_copy()
         };
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "reader-test-support")))]
         let copy = editing.store.save_copy();
         let copy = match copy {
             Ok(copy) => copy,
             Err(error) => {
+                editing.explicit_save = Default::default();
+                editing.autosaving = None; // The answer of a save taken over is ignored.
                 editing.save_failed = true;
                 self.link_notice = Some(AUTOSAVE_START_NOTICE.into());
                 diagnostic_error!("Autosave could not start: {error:#}");
@@ -2519,6 +2653,7 @@ impl Reader {
         };
         editing.autosaving = Some(text.clone());
         let saves = editing.saves;
+        let asked = editing.explicit_save != explicit_save::ExplicitSave::None;
         // Only SaveStatus displays autosaving; avoid invalidating cached SidePanels/Header.
         editing.save_status.update(cx, |_, cx| cx.notify());
         let worker = cx.background_executor().spawn(async move {
@@ -2529,15 +2664,22 @@ impl Reader {
             let conflict = matches!(result, Ok(Save::Conflict))
                 .then(|| copy.current().ok())
                 .flatten();
-            (result, copy.disk_stamp(), rules_revision, conflict)
+            // A Save asked for says when not even the recovery copy is safe.
+            let protected = !asked || result.is_ok() || copy.flush_draft().is_ok();
+            (
+                result,
+                copy.disk_stamp(),
+                rules_revision,
+                conflict,
+                protected,
+            )
         });
-        // The autosave belongs to this pane's editor even if another pane is
-        // active when it finishes (#773).
-        let pane = self.pane.id();
+        // The save belongs to this pane's editor even if another pane is
+        // active when it finishes (#773, #4438).
         cx.spawn(async move |this, cx| {
-            let (result, stamp, rules_revision, conflict) = worker.await;
+            let (result, stamp, rules_revision, conflict, protected) = worker.await;
             let _ = this.update(cx, move |this, cx| {
-                this.run_for_pane_without_window(pane, cx, move |this, cx| {
+                this.for_editor(input_id, cx, move |this, cx| {
                     let accepted = matches!(&result, Ok(Save::Saved))
                         && this.pane.editing.as_ref().is_some_and(|editing| {
                             editing.input.entity_id() == input_id
@@ -2545,6 +2687,13 @@ impl Reader {
                                 && editing.autosaving.as_ref() == Some(&text)
                         });
                     this.autosaved_observed(input_id, saves, text, result, stamp, conflict, cx);
+                    let failed = this.pane.editing.as_ref().is_some_and(|e| {
+                        e.input.entity_id() == input_id && e.saves == saves && e.save_failed
+                    });
+                    if !protected && failed {
+                        this.link_notice = Some(DRAFT_WRITE_NOTICE.into());
+                        cx.notify();
+                    }
                     if accepted {
                         if let Some((absolute_path, saved_revision)) = rules_revision {
                             this.agents_rules_saved(&absolute_path, &saved_revision, cx);
@@ -2554,19 +2703,6 @@ impl Reader {
             });
         })
         .detach();
-    }
-
-    #[cfg(test)]
-    fn autosaved(
-        &mut self,
-        input_id: EntityId,
-        saves: u64,
-        text: DraftText,
-        result: anyhow::Result<Save>,
-        stamp: Option<DiskStamp>,
-        cx: &mut Context<Self>,
-    ) {
-        self.autosaved_observed(input_id, saves, text, result, stamp, None, cx);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2580,12 +2716,17 @@ impl Reader {
         conflict: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "reader-test-support"))]
         let _work = work::scope();
         let Some(editing) = &mut self.pane.editing else {
             return;
         };
-        if editing.input.entity_id() != input_id || editing.autosaving.as_ref() != Some(&text) {
+        // A save on the UI thread came after this one started: it decided, and
+        // a save running now is a newer one.
+        if editing.input.entity_id() != input_id
+            || editing.saves != saves
+            || editing.autosaving.as_ref() != Some(&text)
+        {
             return;
         }
         editing.autosaving = None;
@@ -2597,12 +2738,7 @@ impl Reader {
         let had_save_failed = editing.save_failed;
         let had_conflict = editing.conflict_detected;
         let had_notice = self.link_notice.clone();
-        // A save on the UI thread came after this one started; it decided.
         editing.source_status.set(None);
-        if editing.saves != saves {
-            cx.notify();
-            return;
-        }
         match result {
             Ok(Save::Saved) => {
                 // The recovery copy of a large note is written off the UI thread too.
@@ -2618,23 +2754,29 @@ impl Reader {
                         .spawn(async move { write.persist() })
                         .await;
                     let _ = this.update(cx, |this, cx| {
-                        let Some(editing) = this.pane.editing.as_mut().filter(|e| {
-                            e.input.entity_id() == input_id && e.recovery_epoch == epoch
-                        }) else {
-                            return;
-                        };
-                        editing.protecting = false;
-                        editing.save_status.update(cx, |_, cx| cx.notify());
-                        if let Err(error) = result {
-                            editing.save_failed = true;
-                            diagnostic_error!(
-                                "Autosaved, but recovery acknowledgement failed: {error:#}"
-                            );
-                            this.link_notice = Some(DRAFT_WRITE_NOTICE.into());
-                            cx.notify();
-                        } else if this.has_open_vault_notes() {
-                            cx.notify();
-                        }
+                        this.for_editor(input_id, cx, |this, cx| {
+                            let Some(editing) = this
+                                .pane
+                                .editing
+                                .as_mut()
+                                .filter(|e| e.recovery_epoch == epoch)
+                            else {
+                                return;
+                            };
+                            editing.protecting = false;
+                            editing.save_status.update(cx, |_, cx| cx.notify());
+                            if let Err(error) = result {
+                                editing.save_failed = true;
+                                diagnostic_error!(
+                                    "Autosaved, but recovery acknowledgement failed: {error:#}"
+                                );
+                                this.link_notice = Some(DRAFT_WRITE_NOTICE.into());
+                                cx.notify();
+                            } else if this.panels.notes && this.has_open_vault_notes() {
+                                cx.notify();
+                            }
+                            close_wait::notify_save_done(cx);
+                        });
                     });
                 })
                 .detach();
@@ -2645,7 +2787,12 @@ impl Reader {
                 editing.save_failed = false;
                 if matches!(
                     self.link_notice.as_deref(),
-                    Some(DRAFT_WRITE_NOTICE | AUTOSAVE_START_NOTICE)
+                    Some(
+                        DRAFT_WRITE_NOTICE
+                            | AUTOSAVE_START_NOTICE
+                            | explicit_save::SLOW_SAVE_NOTICE
+                            | explicit_save::COMPOSITION_NOTICE
+                    )
                 ) {
                     self.link_notice = None;
                 }
@@ -2665,10 +2812,9 @@ impl Reader {
             }
             Ok(Save::Conflict) => {
                 editing.conflict_detected = true;
-                if editing.conflict.is_none() {
-                    editing.conflict = conflict;
-                }
-                self.link_notice = Some(format!("{CONFLICT_NOTICE} Your edits are still here. Reload, keep your version, or compare before saving.").into());
+                editing.conflict.found(conflict, cx);
+                self.link_notice = Some(editing.conflict_notice().into());
+                editing.conflict.noticed();
             }
             Err(ref error) => {
                 editing.save_failed = true;
@@ -2690,15 +2836,22 @@ impl Reader {
         } else if let Some(editing) = &self.pane.editing {
             editing.save_status.update(cx, |_, cx| cx.notify());
         }
+        self.finish_explicit_save(matches!(result, Ok(Save::Conflict)), cx);
+        close_wait::notify_save_done(cx);
     }
 
     /// Run the refresh that came while an autosave was writing, after the
     /// result has updated the store (#1376).
     fn refresh_after_autosave(&mut self, cx: &mut Context<Self>) {
         let handle = self.reader_window;
+        let pane = self.pane.id();
         cx.spawn(async move |this, cx| {
             let _ = handle.update(cx, |_, window, cx| {
-                let _ = this.update(cx, |this, cx| this.refresh_source_in_background(window, cx));
+                let _ = this.update(cx, |this, cx| {
+                    this.run_for_pane(pane, window, cx, |this, window, cx| {
+                        this.refresh_source_in_background(window, cx)
+                    })
+                });
             });
         })
         .detach();
@@ -2708,6 +2861,11 @@ impl Reader {
         if !self.save_source_for_navigation(cx) {
             return false;
         }
+        self.finish_source_exit(cx);
+        true
+    }
+
+    fn finish_source_exit(&mut self, cx: &mut Context<Self>) {
         self.refresh_recent_draft_label(cx);
         if self.current_draft().is_some() && self.pane.editing.is_some() {
             self.load_open_drafts(cx);
@@ -2719,7 +2877,6 @@ impl Reader {
         self.resume_code_presentation(cx);
         self.outline_list
             .reset_with_uniform_height(self.pane.outline.len(), px(OUTLINE_ROW_HEIGHT));
-        true
     }
 
     /// Remember only presentation preference before a successful navigation exit.
@@ -2819,6 +2976,7 @@ impl Reader {
             || self.pane.editing.is_some()
             || self.pane.file_preview.is_some()
             || self.pane.current_rel.is_empty()
+            || reader_typed_view::is_area_home(self)
         {
             return;
         }
@@ -2892,31 +3050,43 @@ impl Reader {
         cx.spawn(async move |this, cx| {
             let _ = handle.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |this, cx| {
-                    if this
+                    let active = this
                         .pane
                         .editing
                         .as_ref()
-                        .is_none_or(|editing| editing.input.entity_id() != input)
-                    {
-                        return;
+                        .is_some_and(|editing| editing.input.entity_id() == input);
+                    this.for_editor(input, cx, |this, cx| {
+                        // Read opens where the editor was, as an explicit Read does
+                        // (#1296); the refused keystroke never reaches the note.
+                        let place = this
+                            .pane
+                            .editing
+                            .as_ref()
+                            .and_then(|editing| editing.top_visible_line(cx))
+                            .and_then(|line| u32::try_from(line + 1).ok());
+                        this.pane.editing = None;
+                        if active {
+                            this.ui_state.auto_edit = false;
+                            this.outline_list.reset_with_uniform_height(
+                                this.pane.outline.len(),
+                                px(OUTLINE_ROW_HEIGHT),
+                            );
+                        }
+                        let rel = this.pane.current_rel.clone();
+                        this.prepare_document_at_place(&rel, place, window, cx);
+                        this.link_notice = Some(notice.into());
+                        if active {
+                            this.focus_handle.focus(window, cx);
+                        }
+                        cx.notify();
+                    });
+                    if !active {
+                        // Contents shows the active pane, as in guard_pane_exit.
+                        this.outline_list.reset_with_uniform_height(
+                            this.pane.outline.len(),
+                            px(OUTLINE_ROW_HEIGHT),
+                        );
                     }
-                    // Read opens where the editor was, as an explicit Read does
-                    // (#1296); the refused keystroke never reaches the note.
-                    let place = this
-                        .pane
-                        .editing
-                        .as_ref()
-                        .and_then(|editing| editing.input.read(cx).top_visible_line())
-                        .and_then(|line| u32::try_from(line + 1).ok());
-                    this.pane.editing = None;
-                    this.ui_state.auto_edit = false;
-                    this.outline_list
-                        .reset_with_uniform_height(this.pane.outline.len(), px(OUTLINE_ROW_HEIGHT));
-                    let rel = this.pane.current_rel.clone();
-                    this.prepare_document_at_place(&rel, place, window, cx);
-                    this.link_notice = Some(notice.into());
-                    this.focus_handle.focus(window, cx);
-                    cx.notify();
                 });
             });
         })
@@ -2928,16 +3098,18 @@ impl Reader {
     /// still block navigation. Explicit Save continues to report failure.
     pub(super) fn save_source_for_navigation(&mut self, cx: &mut Context<Self>) -> bool {
         let (saved, protected) = self.save_source_outcome(cx);
-        if saved {
-            return true;
-        }
-        if !protected
-            || !self.pane.editing.as_ref().is_some_and(|editing| {
+        let missing = !saved
+            && protected
+            && self.pane.editing.as_ref().is_some_and(|editing| {
                 std::fs::symlink_metadata(editing.store.path())
                     .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-            })
-        {
-            return false;
+            });
+        self.allow_source_exit(saved, missing, cx)
+    }
+
+    fn allow_source_exit(&mut self, saved: bool, missing: bool, cx: &mut Context<Self>) -> bool {
+        if saved || !missing {
+            return saved;
         }
         let handle = self.reader_window;
         cx.spawn(async move |_, cx| {
@@ -2978,67 +3150,87 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Keep both promises preservation. A later Reload must not throw away
-        // typing since that copy (even before mutation subscribers have run).
-        // Revalidate the copy's bytes too: it may have been changed or removed.
-        if reload
-            && self
-                .pane
-                .editing
-                .as_ref()
-                .is_some_and(|e| e.conflict_detected && e.conflict_copy.is_some())
-        {
-            let (_, protected) = self.save_source_outcome(cx);
-            if !protected || !self.keep_both_source(cx) {
-                return;
-            }
+        if self.move_applying {
+            self.link_notice = Some("Wait for the move to finish, then try again.".into());
+            cx.notify();
+            return;
         }
-        let rules_scope = self.editing_in_rules_scope(cx);
-        let Some(mut editing) = self.pane.editing.take() else {
+        let Some(editing) = self.pane.editing.as_ref() else {
             return;
         };
-        editing.recovery_epoch = editing.recovery_epoch.wrapping_add(1);
-        editing.protecting = false;
-        let rules_revision = (!reload)
-            .then(|| pending_agents_revision(&editing.store, true, rules_scope))
-            .flatten();
+        if editing.table_pending(cx) {
+            return;
+        }
+        if !reload && editing.composing(cx) {
+            self.link_notice =
+                Some("Finish or cancel the text you are composing, then try again.".into());
+            cx.notify();
+            return;
+        }
+        // Reload may discard the editor only after honoring a promised copy,
+        // including edits since a previous copy. Do not try a canonical save:
+        // the incoming file may already have changed back to the saved base.
+        if reload
+            && editing.conflict_detected
+            && (editing.conflict_copy.is_some() || editing.save_asked() || editing.save_failed)
+            && !self.keep_both_source(cx)
+        {
+            return;
+        }
+        let rules_scope = self.editing_in_rules_scope(cx);
+        let mut editing = self.pane.editing.take().unwrap();
+        let mut rules_revision = None;
         let result = if reload {
             editing.store.reload().map(|_| Save::Saved)
-        } else if let Some(current) = &editing.conflict {
-            editing.store.keep_mine(current)
+        } else if let Some(shown) = editing.conflict.reviewed(cx) {
+            editing.capture_buffer(cx);
+            rules_revision = pending_agents_revision(&editing.store, true, rules_scope);
+            editing.store.keep_mine(&shown)
         } else {
-            Ok(Save::Conflict)
+            editing.store.current().map(|_| Save::Conflict)
         };
         let changed_rules_saved = matches!(&result, Ok(Save::Saved));
         match result {
             Ok(Save::Saved) => {
+                editing.save_pending = false;
+                // A save still running answers for the text before this.
+                editing.saves = editing.saves.wrapping_add(1);
+                editing.explicit_save = Default::default();
+                editing.autosaving = None;
+                editing.exit = None;
+                editing.autosave_schedule = Default::default();
+                editing.focus_save_pending = false;
+                editing.refresh_deferred = false;
+                editing.recovery_epoch = editing.recovery_epoch.wrapping_add(1);
+                editing.recovery_pending = None;
                 editing.saved_at = Some(
                     time::OffsetDateTime::now_local()
                         .unwrap_or_else(|_| time::OffsetDateTime::now_utc()),
                 );
                 if reload {
+                    editing.end_composition(window, cx);
                     editing.input.update(cx, |input, cx| {
                         input.set_value(editing.store.text().to_owned(), window, cx)
                     });
                 }
-                editing.conflict = None;
+                editing.conflict.clear();
                 editing.conflict_detected = false;
-                editing.compare = false;
                 editing.save_failed = false;
                 editing.protecting = false;
                 self.link_notice = None;
             }
             Ok(Save::Conflict) => {
                 editing.conflict_detected = true;
-                editing.conflict = editing.store.current().ok();
-                if let Some(current) = &editing.conflict {
-                    editing
-                        .current_input
-                        .update(cx, |input, cx| input.set_value(current.clone(), window, cx));
-                    editing.compare = true;
-                }
+                editing.conflict.found(editing.store.current().ok(), cx);
+                let changed = editing.conflict.is_outdated();
+                editing.conflict.show(window, cx);
                 self.link_notice = Some(
-                    "The file changed again. Compare the current version before retrying.".into(),
+                    if changed {
+                        "The file changed again. Check the current version, then choose Keep my version again."
+                    } else {
+                        "Check the file on disk, then choose Keep my version again to replace it."
+                    }
+                    .into(),
                 );
             }
             Err(error) => {
@@ -3049,8 +3241,23 @@ impl Reader {
         self.pane.editing = Some(editing);
         if changed_rules_saved {
             self.pane.deleted_note = None;
+            close_wait::notify_save_done(cx);
             if let Some((absolute_path, saved_revision)) = rules_revision {
                 self.agents_rules_saved(&absolute_path, &saved_revision, cx);
+            }
+        }
+        cx.notify();
+    }
+    /// Compare versions always opens on what is on disk now.
+    pub(super) fn toggle_compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editing) = &mut self.pane.editing {
+            editing.conflict.found(editing.store.current().ok(), cx);
+            editing.conflict.toggle(window, cx);
+            let notice = self.link_notice.as_deref();
+            if notice.is_some_and(|n| n.contains(CHANGED_AGAIN)) {
+                self.link_notice = Some(editing.conflict_notice().into());
+                editing.conflict.noticed();
+                self.describe_source_conflict(cx);
             }
         }
         cx.notify();
@@ -3060,7 +3267,7 @@ impl Reader {
         let Some(editing) = self.pane.editing.as_ref().filter(|e| e.conflict_detected) else {
             return;
         };
-        let Some(reviewed) = editing.conflict.clone() else {
+        let Some(reviewed) = editing.conflict.disk().map(str::to_owned) else {
             return;
         };
         let Some(controller) = reader_settings_sync::active_controller(cx) else {
@@ -3086,33 +3293,39 @@ impl Reader {
                 return;
             };
             let _ = this.update(cx, |reader, cx| {
-                if reader.vault_root != root || reader.pane.current_rel != rel {
-                    return;
-                }
-                if reader.pane.editing.as_ref().is_some_and(|e| {
-                    e.input.entity_id() == input
-                        && e.conflict_detected
-                        && e.conflict.as_ref() == Some(&reviewed)
-                }) {
-                    if let Some(notice) = reader
-                        .link_notice
-                        .as_deref()
-                        .filter(|n| n.starts_with(CONFLICT_NOTICE))
-                    {
-                        reader.link_notice = Some(
-                            notice
-                                .replacen(
-                                    CONFLICT_NOTICE,
-                                    &format!(
-                                        "{CONFLICT_NOTICE} A newer version arrived from {name}."
-                                    ),
-                                    1,
-                                )
-                                .into(),
-                        );
-                        cx.notify();
+                reader.for_editor(input, cx, |reader, cx| {
+                    if reader.vault_root != root || reader.pane.current_rel != rel {
+                        return;
                     }
-                }
+                    if reader.pane.editing.as_ref().is_some_and(|e| {
+                        e.input.entity_id() == input
+                            && e.conflict_detected
+                            && e.conflict.disk() == Some(reviewed.as_str())
+                    }) {
+                        if let Some(notice) = reader
+                            .link_notice
+                            .as_deref()
+                            // Lookups of one version overlap (#4380): say it once.
+                            .filter(|n| {
+                                n.starts_with(CONFLICT_NOTICE)
+                                    && !n.contains("A newer version arrived from")
+                            })
+                        {
+                            reader.link_notice = Some(
+                                notice
+                                    .replacen(
+                                        CONFLICT_NOTICE,
+                                        &format!(
+                                            "{CONFLICT_NOTICE} A newer version arrived from {name}."
+                                        ),
+                                        1,
+                                    )
+                                    .into(),
+                            );
+                            cx.notify();
+                        }
+                    }
+                });
             });
         })
         .detach();
@@ -3163,6 +3376,7 @@ impl Reader {
         match result {
             Ok(()) => {
                 editing.conflict_copy = Some((stamp, rel.clone()));
+                editing.conflict.noticed();
                 editing.save_failed = false;
                 self.link_notice = Some(format!("{CONFLICT_NOTICE} Both versions are kept. A local snapshot was saved as {rel}. The incoming file is unchanged. Reload keeps any later edits in another copy before loading the incoming file.").into());
                 self.queue_vault_mutation(
@@ -3175,7 +3389,14 @@ impl Reader {
             }
             Err(error) => {
                 editing.save_failed = true;
-                self.link_notice = Some(format!("{CONFLICT_NOTICE} Could not save both versions: {error:#}. Your draft is still protected; the incoming file is unchanged.").into());
+                // No copy: the recovery draft is the only other place for the latest text.
+                editing.capture_buffer(cx);
+                if let Err(error) = editing.store.flush_draft() {
+                    diagnostic_error!(
+                        "Could not protect the draft after a refused copy: {error:#}"
+                    );
+                }
+                self.link_notice = Some(format!("{CONFLICT_NOTICE} Could not save both versions: {error:#}. The incoming file is unchanged. Keep this editor open or copy your latest edits.").into());
             }
         }
         cx.notify();
@@ -3244,15 +3465,10 @@ impl Reader {
                 return;
             };
             let _ = this.update_in(cx, |this, _window, cx| {
-                if this
-                    .pane
-                    .editing
-                    .as_ref()
-                    .is_none_or(|editing| editing.input != input)
-                {
+                let Some(editing) = this.pane.editing.as_ref().filter(|e| e.input == input) else {
                     return;
-                }
-                input.update(cx, |input, cx| {
+                };
+                let placed = input.update(cx, |input, cx| {
                     // Find does not move the editing selection. Its activation
                     // still supersedes an older Reader-to-editor handoff, even
                     // if Find has already closed when this parse completes.
@@ -3262,11 +3478,10 @@ impl Reader {
                         input.search_activation_revision(),
                     ) != untouched
                     {
-                        return;
+                        return false;
                     }
                     // Place the source selection without changing keyboard
                     // focus (including an IME in a later sidebar action).
-                    use gpui_component::input::RopeExt as _;
                     let offset =
                         input
                             .text()
@@ -3275,8 +3490,12 @@ impl Reader {
                                 character: 0,
                             });
                     input.set_selected_range(offset..offset, cx);
-                    input.scroll_line_to_top(line as usize - 1, cx);
+                    true
                 });
+                if placed {
+                    // The painted viewport scrolls: the host in Live Preview.
+                    editing.scroll_line_to_top(line as usize - 1, cx);
+                }
             });
         })
         .detach();
@@ -3289,12 +3508,18 @@ impl Reader {
         _: &mut Context<Self>,
     ) {
         if let Some(editing) = &self.pane.editing {
-            let input = editing.input.clone();
+            let (live, host, input) = (
+                editing.live_host_painted(),
+                editing.live_host.clone(),
+                editing.input.clone(),
+            );
             window.on_next_frame(move |_, cx| {
-                input.update(cx, |input, cx| {
-                    input
-                        .set_scroll_offset(point(px(offset[0].min(0.)), px(offset[1].min(0.))), cx);
-                });
+                let at = point(px(offset[0].min(0.)), px(offset[1].min(0.)));
+                if live {
+                    host.update(cx, |host, cx| host.set_scroll_offset(at, cx));
+                } else {
+                    input.update(cx, |input, cx| input.set_scroll_offset(at, cx));
+                }
             });
         }
     }
@@ -3310,22 +3535,104 @@ impl Reader {
         self.pane
             .editing
             .as_ref()
-            .map(|editing| editing.input.read(cx).scroll_offset())
+            .map(|editing| editing.scroll_offset(cx))
+    }
+
+    /// The margins of the note text in Edit, and its line numbers while
+    /// Settings → Line numbers in Edit is on (#4383). Files with a code
+    /// language have the kit's own gutter.
+    fn edit_margins(
+        &self,
+        text_font: SharedString,
+        text_size: Pixels,
+        window: &Window,
+        cx: &App,
+    ) -> ((Pixels, Pixels), Option<line_numbers::LineNumbers>) {
+        let (left, right) = self.note_text_margins(window, cx);
+        let editing = self.pane.editing.as_ref().unwrap();
+        let own_gutter = !editing.markdown && self.selected_code_language(cx).is_some();
+        if own_gutter || !reader_ui_state::note_line_numbers(cx) {
+            return ((left, right), None);
+        }
+        let palette = brand::palette(cx);
+        let numbers = line_numbers::LineNumbers {
+            font: reader_fonts::code(cx),
+            size: px(11. * reader_ui_state::font_size(cx) / BODY_FONT_SIZE),
+            color: palette.text_muted,
+            active_color: palette.text,
+            text_font,
+            text_size,
+        };
+        let needed = numbers.margin(editing.input.read(cx).text().lines_len(), window);
+        ((left.max(needed), right), Some(numbers))
     }
 
     #[inline(never)]
-    fn render_source_input(&self, window: &Window, cx: &App) -> AnyElement {
+    fn render_source_input(&self, window: &Window, cx: &mut App) -> AnyElement {
         let editing = self.pane.editing.as_ref().unwrap();
+        if editing.live_preview.enabled && editing.markdown {
+            let text_font = reader_fonts::note(cx);
+            let font_size = px(reader_ui_state::font_size(cx));
+            let (margins, numbers) = self.edit_margins(text_font.clone(), font_size, window, cx);
+            let font = Some(text_font);
+            let palette = brand::palette(cx);
+            let marker_color = palette.text_muted;
+            let selection_color = cx.theme().selection;
+            let caret_color = palette.accent;
+            let host = editing.live_host.clone();
+            let facts = editing.menu_facts.clone();
+            let markdown = editing.markdown;
+            let spelling = editing.spelling.shared();
+            let context_menu = std::rc::Rc::new(
+                move |position: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut App| {
+                    let menu = gpui_component::native_menu::NativeMenu::new();
+                    let menu = spelling::menu(menu, &spelling, facts.caret());
+                    let menu = context_menu::editor_menu(menu, &facts, markdown, cx);
+                    let menu = if markdown && facts.editable() {
+                        menu.separator().submenu(
+                            "Table",
+                            gpui_component::native_menu::NativeMenu::from(tables::menu()),
+                        )
+                    } else {
+                        menu
+                    };
+                    menu.show(position, window, cx);
+                },
+            );
+            let background_color = cx.theme().background;
+            let inline_code = okilum_shell_text::reader_text_zoom::inline_code_style(cx);
+            host.update(cx, |host, _| {
+                host.set_appearance(
+                    font,
+                    font_size,
+                    margins,
+                    background_color,
+                    marker_color,
+                    selection_color,
+                    caret_color,
+                );
+                host.set_line_numbers(numbers);
+                host.set_inline_code_style(Some(inline_code));
+                host.set_context_menu(Some(context_menu));
+            });
+            return host.into_any_element();
+        }
+        let (font, font_size) = if editing.live_preview.enabled {
+            (reader_fonts::note(cx), reader_ui_state::font_size(cx))
+        } else {
+            let size = 13. * reader_ui_state::font_size(cx) / BODY_FONT_SIZE;
+            (reader_fonts::code(cx), size)
+        };
+        let ((left, right), numbers) = self.edit_margins(font.clone(), px(font_size), window, cx);
         let editor = Editor::new(&editing.input)
             .appearance(false)
-            .map(|editor| {
-                let (left, right) = self.note_text_margins(window, cx);
-                editor.text_margins(left, right)
-            })
+            .text_margins(left, right)
             .context_menu({
                 let facts = editing.menu_facts.clone();
                 let markdown = editing.markdown;
+                let spelling = editing.spelling.shared();
                 move |menu, _, cx| {
+                    let menu = spelling::menu(menu, &spelling, facts.caret());
                     let menu = context_menu::editor_menu(menu, &facts, markdown, cx);
                     if markdown && facts.editable() {
                         menu.separator().submenu(
@@ -3337,20 +3644,29 @@ impl Reader {
                     }
                 }
             })
-            .font_family(if editing.live_preview.enabled {
-                reader_fonts::note(cx)
-            } else {
-                reader_fonts::code(cx)
-            })
-            .text_size(px(if editing.live_preview.enabled {
-                reader_ui_state::font_size(cx)
-            } else {
-                13. * reader_ui_state::font_size(cx) / BODY_FONT_SIZE
-            }))
+            .font_family(font)
+            .text_size(px(font_size))
             .size_full()
             .into_any_element();
+        let editor = match numbers {
+            Some(numbers) => div()
+                .debug_selector(|| "source-line-numbers".into())
+                .relative()
+                .size_full()
+                .child(editor)
+                .child(line_numbers::source_overlay(
+                    numbers,
+                    editing.input.clone(),
+                    left,
+                ))
+                .into_any_element(),
+            None => editor,
+        };
         if editing.markdown {
-            editor
+            okilum_shell_editor::live_preview_host::LivePreviewHost::source_click_capture(
+                &editing.live_host,
+                editor,
+            )
         } else {
             div()
                 .debug_selector(|| "file-edit-body".into())
@@ -3513,40 +3829,23 @@ impl Reader {
                                         cx,
                                     )
                                     .on_click(cx.listener(
-                                        |this, _, window, cx| {
-                                            if let Some(editing) = &mut this.pane.editing {
-                                                editing.compare = !editing.compare;
-                                                if let Some(current) = &editing.conflict {
-                                                    editing.current_input.update(
-                                                        cx,
-                                                        |input, cx| {
-                                                            input.set_value(
-                                                                current.clone(),
-                                                                window,
-                                                                cx,
-                                                            )
-                                                        },
-                                                    );
-                                                }
-                                            }
-                                            cx.notify();
-                                        },
+                                        |this, _, window, cx| this.toggle_compare(window, cx),
                                     )),
                                 )
                             }),
                     )
                 },
             )
-            .when(editing.compare, |column| {
+            .when(editing.conflict.is_open(), |column| {
                 column
                     .child(
                         div()
                             .px_4()
                             .text_color(palette.text_muted)
-                            .child("File on disk (above) · Your version (below)"),
+                            .child(editing.conflict.heading()),
                     )
                     .child(
-                        Editor::new(&editing.current_input)
+                        Editor::new(editing.conflict.view())
                             .appearance(false)
                             .readonly(true)
                             .context_menu(|menu, _, _| {
@@ -3569,6 +3868,45 @@ impl Reader {
 
 type BlockContext = Rc<std::cell::RefCell<BlockNote>>;
 
+/// The term hover Live Preview shows over a marked word (#2953, #4007): the
+/// Source editor's hover answer, drawn under the word in the Reader's theme.
+fn live_hover(
+    popover: &gpui_component::input::HoverPopoverState,
+    _: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    use lsp_types::{HoverContents, MarkedString};
+    let marked = |item: &MarkedString| match item {
+        MarkedString::String(text) => text.clone(),
+        MarkedString::LanguageString(code) => code.value.clone(),
+    };
+    let text = match &popover.hover.contents {
+        HoverContents::Markup(markup) => markup.value.clone(),
+        HoverContents::Scalar(item) => marked(item),
+        HoverContents::Array(items) => items.iter().map(marked).collect::<Vec<_>>().join("\n\n"),
+    };
+    let theme = cx.theme();
+    div()
+        .id("live-hover-popover")
+        .debug_selector(|| "live-hover-popover".into())
+        .max_w(px(480.))
+        .max_h(px(320.))
+        .overflow_y_scroll()
+        .p_2()
+        .rounded(theme.radius)
+        .bg(theme.popover)
+        .text_color(theme.popover_foreground)
+        .border_1()
+        .border_color(theme.border)
+        .shadow_md()
+        // The pointer on the popover keeps it open for reading, so it must not
+        // occlude the editor; a press must not reach the text beneath (#4260).
+        .on_mouse_move(|_, _, cx| cx.stop_propagation())
+        .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+        .child(TextView::markdown("live-hover-text", text))
+        .into_any_element()
+}
+
 /// Live Preview's rendered blocks (tables, images; S7, #936), drawn the way
 /// Reader draws them: the block's Markdown is prepared like a Reader document
 /// (embeds and relative images resolved against the vault), once per block
@@ -3579,9 +3917,9 @@ fn live_blocks(
     root: PathBuf,
     rel: String,
     reader: WeakEntity<Reader>,
-    press: gpui_component::input::projection::BlockPressSlot,
+    press: okilum_shell_editor::projection::BlockPressSlot,
     context: BlockContext,
-) -> gpui_component::input::projection::BlockRenderer {
+) -> okilum_shell_editor::projection::BlockRenderer {
     // Prepared Markdown per block, keyed by the exact Markdown it was prepared
     // from, for the vault it was prepared against: a rescanned vault (a new
     // image) prepares again.
@@ -3682,7 +4020,7 @@ fn live_blocks(
             let entry = prepared.0.entry(block.key).or_default();
             if entry.1.is_empty() || entry.0 != input || (entry.3 && entry.2 != identity) {
                 let source = input.to_string();
-                #[cfg(test)]
+                #[cfg(any(test, feature = "reader-test-support"))]
                 LIVE_PREPARES.with(|count| count.set(count.get() + 1));
                 let dependent = input.contains('[');
                 *entry = (
@@ -3705,9 +4043,9 @@ fn live_blocks(
             move |event: &gpui::MouseDownEvent, _: &mut Window, _: &mut App| {
                 if let Ok(mut slot) = press.lock() {
                     if slot.is_none_or(|known| known.position != event.position) {
-                        *slot = Some(gpui_component::input::projection::BlockPress {
+                        *slot = Some(okilum_shell_editor::projection::BlockPress {
                             position: event.position,
-                            offset: gpui_component::input::projection::SourceByte(offset),
+                            offset: okilum_shell_editor::projection::SourceByte(offset),
                         });
                     }
                 }
@@ -3768,9 +4106,9 @@ fn live_blocks(
                     return;
                 };
                 if let Ok(mut slot) = press.lock() {
-                    *slot = Some(gpui_component::input::projection::BlockPress {
+                    *slot = Some(okilum_shell_editor::projection::BlockPress {
                         position: event.position,
-                        offset: gpui_component::input::projection::SourceByte(base + at),
+                        offset: okilum_shell_editor::projection::SourceByte(base + at),
                     });
                 }
             }
@@ -3804,6 +4142,7 @@ fn live_blocks(
                 .style(style)
                 .font_family(reader_fonts::note(cx))
                 .text_size(font_size)
+                .inline_code_style(reader_text_zoom::inline_code_style(cx))
                 .w_full(),
             )
             // Drawn over the block, not around it: its height is unchanged.
@@ -3822,91 +4161,10 @@ fn live_blocks(
     })
 }
 
-/// Where a rendered block made of one image embed (`![[x.png]]` or
-/// `![alt](x.png)`) starts its embed, past any indentation; None for any
-/// other block.
-fn image_embed_start(source: &str) -> Option<usize> {
-    let body = source.trim();
-    (body.starts_with("![") && !body.contains('\n'))
-        .then(|| source.len() - source.trim_start().len())
-}
-
-/// Lines that keep one alignment when paragraphs take their own direction:
-/// fenced code blocks, fences included, and table rows (S6c, #1034). A
-/// right-to-left comment in code or a Hebrew table cell must not move its line.
 fn direction_exempt_lines(source: &str) -> Vec<std::ops::Range<usize>> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     work::inspect(source.len());
-    let mut lines: Vec<std::ops::Range<usize>> = Vec::new();
-    let mut push = |line: std::ops::Range<usize>| match lines.last_mut() {
-        Some(last) if last.end >= line.start => last.end = last.end.max(line.end),
-        _ => lines.push(line),
-    };
-    let mut fence: Option<(char, usize, usize)> = None;
-    let mut count = 0;
-    for (ix, line) in source.split('\n').enumerate() {
-        count = ix + 1;
-        let indent = line.len() - line.trim_start_matches(' ').len();
-        let body = line
-            .trim_start_matches(' ')
-            .trim_end_matches(['\r', ' ', '\t']);
-        let run = |ch: char| body.chars().take_while(|&c| c == ch).count();
-        if let Some((ch, len, start)) = fence {
-            if indent < 4 && run(ch) >= len && body.chars().all(|c| c == ch) {
-                push(start..ix + 1);
-                fence = None;
-            }
-            continue;
-        }
-        if indent < 4 {
-            if let Some(ch) = ['`', '~'].into_iter().find(|&ch| run(ch) >= 3) {
-                fence = Some((ch, run(ch), ix));
-                continue;
-            }
-            if body.starts_with('|') {
-                push(ix..ix + 1);
-            }
-        }
-    }
-    if let Some((_, _, start)) = fence {
-        push(start..count);
-    }
-    lines
-}
-
-/// The task toggle for the line holding `caret`: a bullet or ordered task,
-/// possibly indented or quoted (#1051). The same edit as a click on its box.
-fn caret_task_toggle(source: &str, caret: usize) -> Option<(std::ops::Range<usize>, &'static str)> {
-    let caret = caret.min(source.len());
-    let start = source.get(..caret)?.rfind('\n').map_or(0, |at| at + 1);
-    let end = source[start..]
-        .find('\n')
-        .map_or(source.len(), |at| start + at);
-    let line = &source[start..end];
-    let mut at = 0;
-    let bytes = line.as_bytes();
-    // Indentation and quote markers.
-    while at < bytes.len() && matches!(bytes[at], b' ' | b'\t' | b'>') {
-        at += 1;
-    }
-    let marker = at;
-    let digits = bytes[at..]
-        .iter()
-        .take_while(|b| b.is_ascii_digit())
-        .count();
-    at += match bytes.get(at) {
-        Some(b'-' | b'+' | b'*') => 1,
-        Some(b'0'..=b'9') if matches!(bytes.get(at + digits), Some(b'.' | b')')) => digits + 1,
-        _ => return None,
-    };
-    let gap = bytes[at..]
-        .iter()
-        .take_while(|b| matches!(b, b' ' | b'\t'))
-        .count();
-    if gap == 0 || bytes.get(at + gap) != Some(&b'[') {
-        return None;
-    }
-    task_toggle(source, start + marker..start + at + gap + 3)
+    okilum_shell_text::reader_editor_format::direction_exempt_lines(source)
 }
 
 impl Reader {
@@ -3919,193 +4177,23 @@ impl Reader {
         let Some(input) = self.source_input() else {
             return;
         };
-        input.update(cx, |state, cx| {
+        let toggled = input.update(cx, |state, cx| {
             let source = state.value().to_string();
-            if let Some((range, text)) = caret_task_toggle(&source, state.cursor()) {
-                state.replace_source_range(range, text, window, cx);
-            }
+            caret_task_toggle(&source, state.cursor())
+                .is_some_and(|(range, text)| state.replace_source_range(range, text, window, cx))
         });
+        if let Some(editing) = self.pane.editing.as_ref().filter(|_| toggled) {
+            editing.reveal_caret(cx);
+        }
     }
 }
 
-/// The edit that toggles the task checkbox whose marker (`- [ ]`) is at
-/// `marker`: the byte between the brackets becomes `x` or a space.
-fn task_toggle(
-    source: &str,
-    marker: std::ops::Range<usize>,
-) -> Option<(std::ops::Range<usize>, &'static str)> {
-    let text = source.get(marker.clone())?;
-    let open = text.find('[')?;
-    let at = marker.start + open + 1;
-    if source.as_bytes().get(at + 1) != Some(&b']') {
-        return None;
-    }
-    match source.as_bytes()[at] {
-        b' ' => Some((at..at + 1, "x")),
-        b'x' | b'X' => Some((at..at + 1, " ")),
-        _ => None,
-    }
-}
-
-fn same_move_root(a: &Path, b: &Path) -> bool {
-    a == b
-        || a.canonicalize()
-            .ok()
-            .zip(b.canonicalize().ok())
-            .is_some_and(|(a, b)| a == b)
-}
 impl Reader {
-    pub(super) fn revert_link_move(
-        &mut self,
-        path: &Path,
-        state: &Path,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.read_only, "This vault is read-only.");
-        let operation = okilum_core::link_rewrite::Operation::load(path)?;
-        anyhow::ensure!(
-            same_move_root(&operation.root, &self.vault_root),
-            "Recovery belongs to a different folder"
-        );
-        let paths: Vec<_> = operation
-            .files
-            .keys()
-            .flat_map(|p| {
-                [
-                    p.clone(),
-                    okilum_core::link_rewrite::moved_path(p, &operation.from, &operation.to),
-                ]
-            })
-            .chain([operation.from.clone(), operation.to.clone()])
-            .collect();
-        self.check_move_editors(&paths, cx)?;
-        let self_affected = paths.iter().any(|p| {
-            self.pane.current_rel == *p || self.pane.current_rel.starts_with(&format!("{p}/"))
-        });
-        let self_editing = if self_affected {
-            self.pane.editing.take().is_some()
-        } else {
-            false
-        };
-        let readers = cx.default_global::<Editors>().0.clone();
-        let mut parked = vec![];
-        for (reader, owner) in readers {
-            if reader.entity_id() == cx.entity_id() {
-                continue;
-            }
-            if let Ok(Some(was_editing)) = reader.update(cx, |r, _| {
-                if same_move_root(&r.vault_root, &operation.root)
-                    && paths.iter().any(|p| {
-                        r.pane.current_rel == *p || r.pane.current_rel.starts_with(&format!("{p}/"))
-                    })
-                {
-                    Some(r.pane.editing.take().is_some())
-                } else {
-                    None
-                }
-            }) {
-                parked.push((reader, owner, was_editing));
-            }
-        }
-        let result = okilum_core::link_rewrite::Operation::revert(path, state);
-        for (reader, owner, was_editing) in parked {
-            let _ = owner.update(cx, |_, window, cx| {
-                reader.update(cx, |r, cx| {
-                    if result.is_ok() {
-                        r.pane.current_rel = okilum_core::link_rewrite::moved_path(
-                            &r.pane.current_rel,
-                            &operation.to,
-                            &operation.from,
-                        );
-                        for p in &mut r.pane.navigation.history {
-                            *p = okilum_core::link_rewrite::moved_path(
-                                p,
-                                &operation.to,
-                                &operation.from,
-                            );
-                        }
-                    }
-                    let rel = r.pane.current_rel.clone();
-                    r.prepare_document(&rel, None, None, window, cx);
-                    if was_editing {
-                        r.toggle_source(window, cx);
-                    }
-                    cx.notify();
-                })
-            });
-        }
-        if self_affected {
-            if result.is_ok() {
-                self.pane.current_rel = okilum_core::link_rewrite::moved_path(
-                    &self.pane.current_rel,
-                    &operation.to,
-                    &operation.from,
-                );
-                for p in &mut self.pane.navigation.history {
-                    *p = okilum_core::link_rewrite::moved_path(p, &operation.to, &operation.from);
-                }
-            }
-            let rel = self.pane.current_rel.clone();
-            self.prepare_document(&rel, None, None, window, cx);
-            if self_editing {
-                self.toggle_source(window, cx);
-            }
-        }
-        if result.is_ok() && same_move_root(&self.vault_root, &operation.root) {
-            if let Some(opened) = self.inbox_opened.as_mut() {
-                opened.undo_move(&operation.from, &operation.to);
-            }
-            self.tree.note_moved(&operation.to, &operation.from);
-            self.remap_move_sidebar(&operation.to, &operation.from, cx);
-            // Pinned/recent paths also belong to readers displaying unrelated notes.
-            for (reader, _) in cx.default_global::<Editors>().0.clone() {
-                if reader.entity_id() != cx.entity_id() {
-                    let _ = reader.update(cx, |r, cx| {
-                        if same_move_root(&r.vault_root, &operation.root) {
-                            r.tree.note_moved(&operation.to, &operation.from);
-                            r.remap_move_sidebar(&operation.to, &operation.from, cx);
-                            cx.notify();
-                        }
-                    });
-                }
-            }
-            let mut changes = okilum_core::Changes {
-                changed: operation.files.keys().cloned().collect(),
-                removed: std::collections::BTreeSet::from([operation.to.clone()]),
-                ..Default::default()
-            };
-            if operation.directory.is_some() {
-                changes
-                    .directories
-                    .extend([operation.from.clone(), operation.to.clone()]);
-            }
-            changes.changed.insert(operation.from);
-            self.queue_vault_mutation(changes, cx);
-        }
-        result
-    }
     pub(super) fn sync_move_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(e) = self.pane.editing.as_mut() {
-            e.input.update(cx, |input, cx| {
-                input.set_value(e.store.text().to_owned(), window, cx)
-            });
+            e.sync_input_to_store(window, cx);
         }
         self.resume_live_preview(cx);
-    }
-    pub(super) fn source_has_other_editor(&self, cx: &mut Context<Self>) -> bool {
-        let readers = cx.default_global::<Editors>().0.clone();
-        readers
-            .into_iter()
-            .filter(|(r, _)| r.entity_id() != cx.entity_id())
-            .any(|(r, _)| {
-                r.upgrade().is_some_and(|r| {
-                    let r = r.read(cx);
-                    same_move_root(&r.vault_root, &self.vault_root)
-                        && r.pane.current_rel == self.pane.current_rel
-                        && r.pane.editing.is_some()
-                })
-            })
     }
     /// Reuse exact status facts while only selection/presentation changes.
     /// This cache paints the dot and Save affordance; action guards deliberately
@@ -4149,221 +4237,19 @@ impl Reader {
             .is_some_and(|status| status.dirty)
     }
 
-    pub(super) fn source_is_dirty(&self, cx: &App) -> bool {
-        self.pane.editing.as_ref().is_some_and(|e| e.is_dirty(cx))
-    }
-    pub(super) fn check_move_editors(
-        &self,
-        paths: &[String],
-        cx: &mut Context<Self>,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !self.move_applying,
-            "A move is already being applied in this window"
-        );
-        anyhow::ensure!(
-            !paths.iter().any(|p| self.pane.current_rel == *p
-                || self.pane.current_rel.starts_with(&format!("{p}/")))
-                || !self.source_is_dirty(cx),
-            "Save or discard this note's unsaved edits before moving"
-        );
-        let readers = cx.default_global::<Editors>().0.clone();
-        for (reader, _) in readers {
-            if reader.entity_id() == cx.entity_id() {
-                continue;
-            }
-            if let Some(reader) = reader.upgrade() {
-                let reader = reader.read(cx);
-                anyhow::ensure!(
-                    !same_move_root(&reader.vault_root, &self.vault_root)
-                        || !paths.iter().any(|p| reader.pane.current_rel == *p
-                            || reader.pane.current_rel.starts_with(&format!("{p}/")))
-                        || (!reader.source_is_dirty(cx) && !reader.move_applying),
-                    "{} has unsaved edits in another window; save or discard them first",
-                    reader.pane.current_rel
-                );
-            }
-        }
-        Ok(())
-    }
-    pub(super) fn finish_move_editor(&mut self, cx: &mut Context<Self>) {
-        self.move_applying = false;
-        if let Some(editing) = &self.pane.editing {
-            editing
-                .input
-                .update(cx, |input, cx| input.set_disabled(false, cx));
-        }
-        self.resume_live_preview(cx);
+    /// The note's input holds a settled revision its editor has not bound:
+    /// text replaced without `InputEvent::Change` (#4007).
+    fn silent_revision(&self, input: &Entity<EditorState>, cx: &App) -> bool {
+        let state = input.read(cx);
+        self.pane.editing.as_ref().is_some_and(|editing| {
+            editing.input == *input
+                && editing.draft_stamp != state.source_stamp()
+                && !state.ime_composing()
+        })
     }
 
-    pub(super) fn apply_link_move(
-        &mut self,
-        preview: &okilum_core::link_rewrite::Preview,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> anyhow::Result<Task<anyhow::Result<okilum_core::link_rewrite::Applied>>> {
-        let paths = preview.editor_paths();
-        self.check_move_editors(&paths, cx)?;
-        let state = self
-            .session_directory
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("No recovery storage"))?;
-        let readers = cx.default_global::<Editors>().0.clone();
-        let mut parked = vec![];
-        for (reader, window) in readers {
-            if reader.entity_id() == cx.entity_id() {
-                continue;
-            }
-            if let Ok(Some((path, editing))) = reader.update(cx, |r, cx| {
-                if same_move_root(&r.vault_root, &self.vault_root)
-                    && (paths.contains(&r.pane.current_rel)
-                        || okilum_core::link_rewrite::moved_path(
-                            r.selected_file(),
-                            &preview.from,
-                            &preview.to,
-                        ) != r.selected_file())
-                {
-                    r.move_applying = true;
-                    r.pane.navigation.preparation_generation =
-                        r.pane.navigation.preparation_generation.wrapping_add(1);
-                    cx.notify();
-                    Some((r.pane.current_rel.clone(), r.pane.editing.take()))
-                } else {
-                    None
-                }
-            }) {
-                parked.push((reader, window, path, editing));
-            }
-        }
-        let root = self.vault_root.clone();
-        let preview = preview.clone();
-        let park_own = paths.contains(&self.pane.current_rel);
-        let editing = if park_own {
-            self.pane.editing.take()
-        } else {
-            None
-        };
-        let (own_store, own_ui) = match editing {
-            Some(editing) => {
-                let (store, ui) = editing.park(cx);
-                (Some(store), Some(ui))
-            }
-            None => (None, None),
-        };
-        let mut stores = vec![(self.pane.current_rel.clone(), own_store)];
-        let parked: Vec<_> = parked
-            .into_iter()
-            .map(|(reader, window, path, editing)| {
-                let ui = editing.map(|editing| {
-                    let (store, ui) = editing.park(cx);
-                    stores.push((path.clone(), Some(store)));
-                    ui
-                });
-                if ui.is_none() {
-                    stores.push((path.clone(), None));
-                }
-                (reader, window, path, ui)
-            })
-            .collect();
-        self.move_applying = true;
-        self.pane.navigation.preparation_generation =
-            self.pane.navigation.preparation_generation.wrapping_add(1);
-        let worker_preview = preview.clone();
-        let worker = cx.background_executor().spawn(async move {
-            let result = (|| -> anyhow::Result<_> {
-                let mut open = std::collections::BTreeMap::new();
-                for (path, store) in &mut stores {
-                    if let Some(store) = store {
-                        anyhow::ensure!(open.insert(path.clone(), store).is_none(), "{path} is open in multiple source editors; close duplicate editors before moving");
-                    }
-                }
-                open.values_mut().try_for_each(|store| store.refresh_from_disk().map(|_| ()))?;
-                worker_preview.apply(&root, &state, &mut open)
-            })();
-            (result, stores)
-        });
-        Ok(cx.spawn_in(window, async move |this, cx| {
-            let (result, stores) = worker.await;
-            let mut stores = stores.into_iter();
-            let own_editing = own_ui
-                .zip(stores.next().and_then(|(_, s)| s))
-                .map(|(ui, store)| ui(store));
-            let moved = result.as_ref().is_ok_and(|a| a.moved);
-            let _ = this.update_in_own_window(cx, |this, _, cx| {
-                // Keep the initiating window frozen until complete_move has
-                // replaced the old source path and synchronized its input.
-                if park_own {
-                    this.pane.editing = own_editing;
-                }
-                cx.notify();
-            });
-            for ((reader, window, path, ui), (_, store)) in parked.into_iter().zip(stores) {
-                let editing = ui.zip(store).map(|(ui, store)| ui(store));
-                let _ = window.update(cx, |_, window, cx| {
-                    reader.update(cx, |r, cx| {
-                        r.move_applying = false;
-                        let was_editing = editing.is_some();
-                        if let Some(editing) = &editing {
-                            editing
-                                .input
-                                .update(cx, |input, cx| input.set_disabled(false, cx));
-                        }
-                        r.pane.editing = editing;
-                        if moved {
-                            r.tree.note_moved(&preview.from, &preview.to);
-                            r.remap_move_sidebar(&preview.from, &preview.to, cx);
-                        }
-                        let next_path = okilum_core::link_rewrite::moved_path(
-                            &path,
-                            &preview.from,
-                            &preview.to,
-                        );
-                        if moved && next_path != path {
-                            r.pane.editing = None;
-                            r.pane.current_rel = next_path;
-                            for p in &mut r.pane.navigation.history {
-                                *p = okilum_core::link_rewrite::moved_path(
-                                    p,
-                                    &preview.from,
-                                    &preview.to,
-                                );
-                            }
-                        }
-                        if let Some(file) = &r.pane.file_preview {
-                            let next = okilum_core::link_rewrite::moved_path(
-                                &file.rel,
-                                &preview.from,
-                                &preview.to,
-                            );
-                            if moved && next != file.rel {
-                                r.preview_file(&next, window, cx);
-                            }
-                        } else if let Some(e) = r.pane.editing.as_mut() {
-                            e.input.update(cx, |input, cx| {
-                                input.set_value(e.store.text().to_owned(), window, cx)
-                            });
-                        } else {
-                            let rel = r.pane.current_rel.clone();
-                            r.prepare_document(&rel, None, None, window, cx);
-                            if moved
-                                && okilum_core::link_rewrite::moved_path(
-                                    &path,
-                                    &preview.from,
-                                    &preview.to,
-                                ) != path
-                                && was_editing
-                                && result.as_ref().is_ok_and(|a| a.warning.is_none())
-                            {
-                                r.toggle_source(window, cx);
-                            }
-                        }
-                        r.resume_live_preview(cx);
-                        cx.notify();
-                    })
-                });
-            }
-            result
-        }))
+    pub(super) fn source_is_dirty(&self, cx: &App) -> bool {
+        self.pane.editing.as_ref().is_some_and(|e| e.is_dirty(cx))
     }
 }
 
@@ -4379,7 +4265,8 @@ impl Reader {
             !self.source_is_dirty(cx),
             "Save or discard unsaved edits before restoring a version"
         );
-        self.check_move_editors(std::slice::from_ref(&self.pane.current_rel), cx)?;
+        let rel = self.pane.current_rel.clone();
+        self.check_move_editors(std::slice::from_ref(&rel), cx)?;
         let state = self
             .session_directory
             .as_ref()
@@ -4439,69 +4326,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn code_blocks_and_tables_keep_one_alignment() {
-        let source = "שלום\n```\n# הערה\n```\n| שם | Name |\n|---|---|\nטקסט\n~~~~\nopen";
-        assert_eq!(
-            super::direction_exempt_lines(source),
-            [1..6, 7..9],
-            "adjacent ranges merge"
-        );
-        assert!(
-            super::direction_exempt_lines("a\n    ```\nb").is_empty(),
-            "indented: not a fence"
-        );
-        assert_eq!(
-            super::direction_exempt_lines("```\nx\n`````\ny"),
-            vec![std::ops::Range { start: 0, end: 3 }],
-            "longer close fence"
-        );
-    }
-
-    #[test]
-    fn task_toggle_flips_only_the_box_byte() {
-        let source = "- [ ] open\n* [x] done\n+\t[X] tab\n- [y] odd\n";
-        assert_eq!(super::task_toggle(source, 0..5), Some((3..4, "x")));
-        assert_eq!(super::task_toggle(source, 11..16), Some((14..15, " ")));
-        assert_eq!(super::task_toggle(source, 22..27), Some((25..26, " ")));
-        assert_eq!(super::task_toggle(source, 32..37), None, "not a task box");
-        assert_eq!(super::task_toggle(source, 0..99), None, "stale range");
-    }
-
-    #[test]
-    fn caret_task_toggle_finds_the_box_on_the_caret_line() {
-        let source = "# Plan\n- [ ] one\n  1. [x] two\n> 3) [ ] quoted\nplain line\n- [ ]tight\n";
-        let at = |needle: &str| source.find(needle).unwrap();
-        // Anywhere on the line, including inside the task text.
-        assert_eq!(
-            super::caret_task_toggle(source, at("one") + 2),
-            Some((10..11, "x"))
-        );
-        assert_eq!(
-            super::caret_task_toggle(source, at("- [ ] one")),
-            Some((10..11, "x"))
-        );
-        // Ordered and indented, and inside a quote.
-        let two = at("[x] two") + 1;
-        assert_eq!(
-            super::caret_task_toggle(source, at("two")),
-            Some((two..two + 1, " "))
-        );
-        let quoted = at("[ ] quoted") + 1;
-        assert_eq!(
-            super::caret_task_toggle(source, at("quoted")),
-            Some((quoted..quoted + 1, "x"))
-        );
-        // Positive controls: not a task line.
-        assert_eq!(super::caret_task_toggle(source, at("plain")), None);
-        assert_eq!(super::caret_task_toggle(source, at("# Plan")), None);
-        assert_eq!(
-            super::caret_task_toggle(source, source.len()),
-            None,
-            "end of text"
-        );
     }
 
     /// #1051: «Toggle task» from the keyboard flips the caret's box as one
@@ -5661,6 +5485,14 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    /// The painted row of the caret at the end of `source`, in window
+    /// coordinates.
+    fn last_rendered_line(content: &TextViewState, source: &str) -> Bounds<Pixels> {
+        content
+            .bounds_for_source_offset(source.len(), gpui_component::text::CaretAffinity::Upstream)
+            .expect("the last line was painted")
+    }
+
     #[gpui::test]
     fn document_end_space_resizes_in_reader_and_editor(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
@@ -5692,6 +5524,13 @@ mod tests {
             Root::new(view, window, cx)
         });
         let reader = reader.unwrap();
+        // Record painted text positions so the test can find the last line;
+        // this changes no layout (only images get a wrapper, and there are none).
+        reader.update_in(visual, |v, _, cx| {
+            v.pane
+                .content
+                .update(cx, |content, cx| content.set_hit_testable(true, cx));
+        });
         visual.run_until_parked();
         // Establish the no-notification baseline independently of fixture startup notices.
         visual.update(|window, cx| {
@@ -5714,13 +5553,22 @@ mod tests {
             visual.run_until_parked();
             visual.update(|w, cx| w.draw(cx).clear(cx));
             reader.read_with(visual, |v, cx| {
-                let list = v.pane.content.read(cx).list_state();
+                let content = v.pane.content.read(cx);
+                let list = content.list_state();
                 assert!(
                     list.logical_scroll_top().item_ix > 0,
                     "document actually scrolled"
                 );
+                // Since Kit patch 0214 (#4034) the end space is part of the
+                // final list item, so measure the painted last line itself.
                 let last = list.bounds_for_item(list.item_count() - 1).unwrap();
-                let gap = list.viewport_bounds().bottom() - last.bottom();
+                let viewport = list.viewport_bounds();
+                let line = last_rendered_line(content, &source);
+                let gap = viewport.bottom() - line.bottom();
+                assert!(
+                    (last.bottom() - viewport.bottom()).abs() < px(2.),
+                    "scrolled to the end, the final item reaches the viewport bottom"
+                );
                 assert!(
                     (gap - reader_bottom_space(px(height))).abs() < px(2.),
                     "Reader gap {gap:?}"
@@ -5749,14 +5597,14 @@ mod tests {
         visual.run_until_parked();
         let toast = visual.debug_bounds("end-space-toast").unwrap();
         reader.read_with(visual, |v, cx| {
-            let list = v.pane.content.read(cx).list_state();
-            let last = list.bounds_for_item(list.item_count() - 1).unwrap();
+            let content = v.pane.content.read(cx);
+            let line = last_rendered_line(content, &source);
             assert!(
-                last.bottom() < toast.top(),
+                line.bottom() < toast.top(),
                 "last Reader line scrolls above the overlay"
             );
             assert!(
-                last.top() >= list.viewport_bounds().top(),
+                line.top() >= content.list_state().viewport_bounds().top(),
                 "last line remains in view"
             );
         });
@@ -5769,7 +5617,7 @@ mod tests {
                 v.pane.editing.as_ref().unwrap().input.clone()
             });
             let bounds = input.read_with(visual, |v, _| v.input_bounds());
-            visual.simulate_event(ScrollWheelEvent {
+            visual.simulate_event(ScrollEvent {
                 position: bounds.center(),
                 delta: ScrollDelta::Pixels(point(px(0.), px(-100000.))),
                 ..Default::default()
@@ -5868,19 +5716,20 @@ mod tests {
                 });
                 visual.run_until_parked();
                 visual.update(|w, cx| w.draw(cx).clear(cx));
-                let input = reader.read_with(visual, |v, _| {
-                    v.pane.editing.as_ref().unwrap().input.clone()
-                });
-                let line = input
-                    .read_with(visual, |v, _| v.top_visible_line())
-                    .unwrap();
+                let line =
+                    crate::reader_editor::viewport::test_support::top_visible_line(&reader, visual)
+                        .unwrap();
                 assert_eq!(
                     line,
                     2 * block,
                     "{note} live={live_preview}: editor opens at the place"
                 );
                 // Move the editor further down, then leave it with Esc.
-                input.update(visual, |v, cx| v.scroll_line_to_top(2 * (block + 5), cx));
+                crate::reader_editor::viewport::test_support::scroll_line_to_top(
+                    &reader,
+                    visual,
+                    2 * (block + 5),
+                );
                 visual.run_until_parked();
                 visual.update(|w, cx| w.draw(cx).clear(cx));
                 // Esc ends in Dismiss → toggle_source once nothing else is
@@ -5969,9 +5818,10 @@ mod tests {
         let input = reader.read_with(visual, |v, _| {
             v.pane.editing.as_ref().unwrap().input.clone()
         });
+        use crate::reader_editor::viewport::test_support as viewport;
         let scroll_to_bottom = |visual: &mut VisualTestContext| {
-            let bounds = input.read_with(visual, |v, _| v.input_bounds());
-            visual.simulate_event(ScrollWheelEvent {
+            let bounds = viewport::input_bounds(&reader, visual);
+            visual.simulate_event(ScrollEvent {
                 position: bounds.center(),
                 delta: ScrollDelta::Pixels(point(px(0.), px(-100000.))),
                 ..Default::default()
@@ -5979,20 +5829,19 @@ mod tests {
             visual.run_until_parked();
             visual.update(|w, cx| w.draw(cx).clear(cx));
             // Positive control: the edit is out of view before Undo/Redo.
-            input.read_with(visual, |v, _| {
-                assert!(v.scroll_offset().y < px(-500.), "editor actually scrolled");
-            });
+            assert!(
+                viewport::scroll_offset(&reader, visual).y < px(-500.),
+                "editor actually scrolled"
+            );
         };
         let edit_in_view = |visual: &mut VisualTestContext, what: &str| {
             visual.update(|w, cx| w.draw(cx).clear(cx));
-            input.read_with(visual, |v, _| {
-                let caret = v.range_to_bounds(&(0..1)).unwrap();
-                let view = v.input_bounds();
-                assert!(
-                    caret.top() >= view.top() && caret.bottom() <= view.bottom(),
-                    "{what} shows the restored caret: {caret:?} in {view:?}"
-                );
-            });
+            let caret = viewport::range_to_bounds(&reader, visual, &(0..1)).unwrap();
+            let view = viewport::input_bounds(&reader, visual);
+            assert!(
+                caret.top() >= view.top() && caret.bottom() <= view.bottom(),
+                "{what} shows the restored caret: {caret:?} in {view:?}"
+            );
         };
         for live_preview in [false, true] {
             reader.update_in(visual, |v, window, cx| {
@@ -6158,7 +6007,7 @@ mod tests {
         reader.update_in(visual, |reader, _, _| {
             let editing = reader.pane.editing.as_mut().unwrap();
             // A file can disappear between conflict detection and snapshot read.
-            editing.conflict = None;
+            editing.conflict.clear();
             assert_eq!(editing.status(), "Conflict");
         });
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "external conflict");
@@ -6331,7 +6180,7 @@ mod tests {
         });
         // Read mode uses rendered link ranges over Unicode label text.
         let origin = reader.read_with(visual, |reader, cx| {
-            crate::reader_scroll_geometry_tests::paragraph_origin(reader, cx, 0)
+            crate::reader_paragraph_geometry::paragraph_origin(reader, cx, 0)
         });
         visual.simulate_click(origin + point(px(25.), px(10.)), gpui::Modifiers::default());
         visual.run_until_parked();
@@ -6456,9 +6305,13 @@ mod tests {
             "the formula is drawn, money and an unknown command stay as written"
         );
         let click = |offset: usize, visual: &mut gpui::VisualTestContext| {
-            let position = input.read_with(visual, |input, _| {
-                input.range_to_bounds(&(offset..offset)).unwrap().center()
-            });
+            let position = crate::reader_editor::viewport::test_support::range_to_bounds(
+                &reader,
+                visual,
+                &(offset..offset),
+            )
+            .unwrap()
+            .center();
             visual.simulate_click(position, gpui::Modifiers::default());
             visual.run_until_parked();
         };
@@ -6474,9 +6327,12 @@ mod tests {
             .expect("the caret in a formula shows its card");
         assert!(visual.debug_bounds("math-preview-formula").is_some());
         assert!(visual.debug_bounds("math-preview-error").is_none());
-        let line = input.read_with(visual, |input, _| {
-            input.range_to_bounds(&(formula..formula + 5)).unwrap()
-        });
+        let line = crate::reader_editor::viewport::test_support::range_to_bounds(
+            &reader,
+            visual,
+            &(formula..formula + 5),
+        )
+        .unwrap();
         assert!(
             card.top() >= line.bottom(),
             "the card sits under the line: {card:?} {line:?}"
@@ -6653,12 +6509,13 @@ mod tests {
             });
             let offset = original.find("היעד").unwrap();
             input.read_with(visual, |input, _| assert_eq!(input.value(), original));
-            let position = input.read_with(visual, |input, _| {
-                input
-                    .range_to_bounds(&(offset..offset + "ה".len()))
-                    .unwrap()
-                    .center()
-            });
+            let position = crate::reader_editor::viewport::test_support::range_to_bounds(
+                &reader,
+                visual,
+                &(offset..offset + "ה".len()),
+            )
+            .unwrap()
+            .center();
             visual.simulate_click(
                 position,
                 gpui::Modifiers {
@@ -6830,7 +6687,14 @@ mod tests {
         visual.run_until_parked();
         reader.update_in(visual, |reader, _, cx| {
             assert_eq!(reader.vault_root, first);
-            assert!(reader.pane.editing.as_ref().unwrap().conflict.is_some());
+            assert!(reader
+                .pane
+                .editing
+                .as_ref()
+                .unwrap()
+                .conflict
+                .disk()
+                .is_some());
             assert!(!reader.save_source(cx));
             assert_eq!(
                 std::fs::read_to_string(first.join("note.md")).unwrap(),
@@ -6958,28 +6822,39 @@ mod tests {
         std::fs::write(root.join("first.md"), "external").unwrap();
         reader.update_in(visual, |reader, window, cx| {
             reader.open_note("second.md", None, window, cx);
+        });
+        visual.run_until_parked();
+        reader.update_in(visual, |reader, window, cx| {
             assert_eq!(reader.pane.current_rel, "first.md");
-            assert!(reader.pane.editing.as_ref().unwrap().conflict.is_some());
+            assert!(reader
+                .pane
+                .editing
+                .as_ref()
+                .unwrap()
+                .conflict
+                .disk()
+                .is_some());
             assert!(!reader.save_source(cx));
             std::fs::write(root.join("first.md"), "external v2").unwrap();
             assert!(!reader.save_source(cx));
             assert_eq!(
-                reader.pane.editing.as_ref().unwrap().conflict.as_deref(),
-                Some("external")
+                reader.pane.editing.as_ref().unwrap().conflict.disk(),
+                Some("external v2")
             );
             reader.resolve_source(false, window, cx);
             assert_eq!(
                 std::fs::read_to_string(root.join("first.md")).unwrap(),
                 "external v2"
             );
-            assert!(reader.pane.editing.as_ref().unwrap().compare);
+            assert!(reader.pane.editing.as_ref().unwrap().conflict.is_open());
             assert_eq!(
                 reader
                     .pane
                     .editing
                     .as_ref()
                     .unwrap()
-                    .current_input
+                    .conflict
+                    .view()
                     .read(cx)
                     .value()
                     .as_ref(),
@@ -7034,6 +6909,8 @@ mod tests {
                 reader.pane.editing.is_none(),
                 "failed canonical save can exit with durable recovery"
             );
+            assert!(reader.pane.note_source.contains("Second"));
+            assert!(!reader.pane.note_source.contains("recover me"));
         });
         assert!(std::fs::read_dir(directory.join("state/editor-drafts"))
             .unwrap()
@@ -7243,1645 +7120,5 @@ mod tests {
         assert!(root.join("start.md").exists());
         assert!(!root.join("New/renamed.md").exists());
         std::fs::remove_dir_all(directory).unwrap();
-    }
-}
-
-#[cfg(test)]
-mod edit_error_tests {
-    use super::*;
-    use ::core::prelude::v1::test;
-
-    #[test]
-    fn edit_failures_show_authored_reasons_or_plain_words() {
-        use std::io::{Error as Io, ErrorKind};
-        let recovery = anyhow::Error::from(Io::from(ErrorKind::PermissionDenied))
-            .context(okilum_core::file_editor::RECOVERY_UNAVAILABLE);
-        assert_eq!(
-            edit_error_text(&recovery),
-            okilum_core::file_editor::RECOVERY_UNAVAILABLE
-        );
-        for (kind, expected) in [
-            (
-                ErrorKind::PermissionDenied,
-                "Okilum doesn’t have permission",
-            ),
-            (ErrorKind::NotFound, "This note no longer exists"),
-            (
-                ErrorKind::Other,
-                "This note couldn’t be opened for editing.",
-            ),
-        ] {
-            let raw = anyhow::Error::from(Io::new(kind, "Access is denied. (os error 5)"));
-            let text = edit_error_text(&raw);
-            assert!(text.starts_with(expected), "{text}");
-            assert!(!text.contains("os error"), "{text}");
-            // Positive control: stderr keeps the OS detail.
-            assert!(format!("{raw:#}").contains("os error 5"));
-        }
-    }
-
-    /// #1602: a paste that inserts nothing is never silent, except a second
-    /// paste while the first is still reading.
-    #[test]
-    fn paste_failures_are_explained_in_plain_words() {
-        use ClipboardReadError as E;
-        for error in [
-            E::Unsupported,
-            E::Unavailable,
-            E::Cancelled,
-            E::Timeout,
-            E::TooLarge,
-            E::InvalidUtf8,
-            E::ChangedOffer,
-            E::AmbiguousSeat,
-            E::Io,
-        ] {
-            let text = paste_failure_text(&error, false).expect("explained");
-            assert!(
-                !text.contains("Unavailable") && !text.contains("Err"),
-                "{text}"
-            );
-        }
-        assert_eq!(paste_failure_text(&E::Busy, false), None);
-        assert!(paste_failure_text(&E::Unavailable, true)
-            .unwrap()
-            .starts_with("Images can’t be pasted"));
-        assert_eq!(
-            paste_failure_text(&E::Unavailable, false),
-            Some("Nothing to paste: the clipboard has no text or image.")
-        );
-    }
-}
-
-/// #1353: autosave a second after typing stops, off the UI thread.
-#[cfg(test)]
-mod autosave_tests {
-    use super::*;
-    use ::core::prelude::v1::test;
-    use std::time::Duration;
-
-    struct Fixture {
-        _temp: tempfile::TempDir,
-        file: PathBuf,
-        reader: Entity<Reader>,
-    }
-
-    fn open<'a>(cx: &'a mut TestAppContext, text: &str) -> (Fixture, &'a mut VisualTestContext) {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("vault");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("note.md"), text).unwrap();
-        cx.update(|cx| {
-            crate::test_init(cx);
-            bind_keys(cx);
-        });
-        let mut reader = None;
-        let (_, visual) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| {
-                Reader::new(
-                    Opts {
-                        vault: Some(root.clone()),
-                        note: Some("note.md".into()),
-                        index_dir: Some(temp.path().join("index")),
-                        session_directory: Some(temp.path().join("state")),
-                        ..Default::default()
-                    },
-                    window,
-                    cx,
-                )
-            });
-            reader = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let reader = reader.unwrap();
-        visual.run_until_parked();
-        reader.update_in(visual, |r, window, cx| r.toggle_source(window, cx));
-        visual.run_until_parked();
-        (
-            Fixture {
-                file: root.join("note.md"),
-                reader,
-                _temp: temp,
-            },
-            visual,
-        )
-    }
-
-    fn input(f: &Fixture, visual: &mut VisualTestContext) -> Entity<EditorState> {
-        f.reader.read_with(visual, |r, _| {
-            r.pane.editing.as_ref().unwrap().input.clone()
-        })
-    }
-
-    fn type_at_start(f: &Fixture, visual: &mut VisualTestContext, text: &str) {
-        let input = input(f, visual);
-        visual.update(|window, cx| {
-            input.update(cx, |input, cx| {
-                input.replace_text_in_range(Some(0..0), text, window, cx)
-            })
-        });
-        visual.run_until_parked();
-    }
-
-    fn wait(visual: &mut VisualTestContext, millis: u64) {
-        visual
-            .executor()
-            .advance_clock(Duration::from_millis(millis));
-        visual.run_until_parked();
-    }
-
-    fn on_disk(f: &Fixture) -> String {
-        std::fs::read_to_string(&f.file).unwrap()
-    }
-
-    #[gpui::test]
-    fn a_pause_saves_typing_continues_and_undo_reaches_past_the_save(cx: &mut TestAppContext) {
-        let (f, visual) = open(cx, "original");
-        type_at_start(&f, visual, "edit ");
-        wait(visual, 500);
-        assert_eq!(on_disk(&f), "original", "nothing is saved mid-pause");
-        wait(visual, 700);
-        assert_eq!(
-            on_disk(&f),
-            "edit original",
-            "saved a second after typing stopped"
-        );
-        f.reader.read_with(visual, |r, cx| {
-            assert!(!r.source_is_dirty(cx), "no dot once saved");
-            assert!(r.link_notice.is_none());
-        });
-        // A burst of typing is saved once it pauses, not in the middle.
-        type_at_start(&f, visual, "a");
-        wait(visual, 600);
-        type_at_start(&f, visual, "b");
-        wait(visual, 600);
-        assert_eq!(on_disk(&f), "edit original", "still typing: not saved yet");
-        wait(visual, 500);
-        assert_eq!(on_disk(&f), "baedit original");
-        // Undo goes back past the autosave, and that is saved too.
-        #[cfg(target_os = "macos")]
-        visual.simulate_keystrokes("cmd-z");
-        #[cfg(not(target_os = "macos"))]
-        visual.simulate_keystrokes("ctrl-z");
-        visual.run_until_parked();
-        let undone = input(&f, visual).read_with(visual, |v, _| v.value().to_string());
-        assert_ne!(undone, "baedit original", "undo works after an autosave");
-        wait(visual, 1200);
-        assert_eq!(on_disk(&f), undone);
-    }
-
-    #[gpui::test]
-    fn issue2405_autosave_publication_work_and_prepared_cache(cx: &mut TestAppContext) {
-        let mut violations = Vec::new();
-        for shared in [false, true] {
-            for bytes in [25 * 1024, 130 * 1024, 1024 * 1024] {
-                let mut source =
-                    "# Note [[note]]\r\n\r\n```rust\r\nlet value = 1;\r\n```\r\n\r\n".to_owned();
-                source
-                    .push_str(&"Ordinary prose with unchanged semantics. ".repeat(bytes / 40 + 1));
-                source.truncate(bytes);
-                let before_preparation = LIVE_PREPARES.with(|n| n.get());
-                let mut sibling_cx = cx.clone();
-                let (f, visual) = open(cx, &source);
-                let original = f.reader.update_in(visual, |r, window, cx| {
-                    r.pane
-                        .editing
-                        .as_ref()
-                        .unwrap()
-                        .input
-                        .update(cx, |i, _| i.enable_layout_diagnostics());
-                    r.set_live_preview(true, window, cx);
-                    if shared {
-                        assert!(r.share_session().is_some());
-                    }
-                    r.vault.clone()
-                });
-                let sibling = if shared {
-                    let (session, opts) = f.reader.read_with(visual, |r, _| {
-                        (
-                            r.shared_session.clone().unwrap(),
-                            Opts {
-                                vault: Some(r.vault_root.clone()),
-                                note: Some("note.md".into()),
-                                session_directory: Some(f._temp.path().join("other-state")),
-                                defer_loading: true,
-                                ..Default::default()
-                            },
-                        )
-                    });
-                    let mut sibling = None;
-                    let (_, other_visual) = sibling_cx.add_window_view(|window, cx| {
-                        let view = cx.new(|cx| Reader::new(opts, window, cx));
-                        view.update(cx, |r, cx| {
-                            r.attach_session(session, "note.md".into(), window, cx)
-                        });
-                        sibling = Some(view.clone());
-                        Root::new(view, window, cx)
-                    });
-                    other_visual.run_until_parked();
-                    Some((sibling.unwrap(), other_visual))
-                } else {
-                    None
-                };
-                visual.run_until_parked();
-                visual.update(|window, cx| window.draw(cx).clear(cx));
-                let prepared = LIVE_PREPARES.with(|n| n.get());
-                assert!(
-                    prepared > before_preparation,
-                    "prepared block positive control must fire for each fixture"
-                );
-                // Real native edit, debounce, worker save, and both publication paths.
-                let native = input(&f, visual);
-                native.update_in(visual, |i, window, cx| {
-                    i.take_layout_frames();
-                    i.replace_text_in_range(Some(0..1), "x", window, cx);
-                });
-                visual.run_until_parked();
-                visual.update(|window, cx| window.draw(cx).clear(cx));
-                let prepared = LIVE_PREPARES.with(|n| n.get());
-                // Retain the edited frame: an unchanged autosave correctly
-                // performs no new native layout. The final stamp must match.
-                work::reset();
-                wait(visual, 1200);
-                f.reader.update_in(visual, |r, window, cx| {
-                    if shared {
-                        r.poll_shared_session(window, cx);
-                    }
-                });
-                visual.run_until_parked();
-                let measured = work::take();
-                let mut sibling_same = true;
-                if let Some((other, other_visual)) = sibling {
-                    other.update_in(other_visual, |r, window, cx| {
-                        r.poll_shared_session(window, cx)
-                    });
-                    other_visual.run_until_parked();
-                    sibling_same = other.read_with(other_visual, |r, _| {
-                        assert_eq!(
-                            r.pane.note_canonical_source.as_deref(),
-                            Some(format!("x{}", &source[1..]).as_str()),
-                            "duplicate reader receives the actual edited source, not just its unchanged length"
-                        );
-                        Arc::ptr_eq(&r.vault, &original)
-                    });
-                    other_visual.update(|window, _| window.remove_window());
-                    other_visual.run_until_parked();
-                }
-                let same = f.reader.read_with(visual, |r, cx| {
-                    assert_eq!(on_disk(&f), format!("x{}", &source[1..]));
-                    assert!(!r.source_is_dirty(cx));
-                    assert!(!r.pane.editing.as_ref().unwrap().conflict_detected);
-                    Arc::ptr_eq(&original, &r.vault) && sibling_same
-                });
-                visual.update(|window, cx| window.draw(cx).clear(cx));
-                native.read_with(visual, |i, _| {
-                    let frames = i.take_layout_frames();
-                    let frame = frames.last().expect("actual edited native frame");
-                    assert!(!frame.raw, "autosaved fixture must remain projected");
-                    assert_eq!(frame.generation, i.source_stamp().generation);
-                    assert_eq!(frame.presentation_epoch, i.presentation_epoch());
-                });
-                let cache_kept = LIVE_PREPARES.with(|n| n.get()) == prepared;
-                diagnostic_println!(
-                    "EDITOR_SAVE_WORK bytes={bytes} shared={shared} measured={measured:?} same_vault={same} cache_kept={cache_kept}"
-                );
-                if !same
-                    || !cache_kept
-                    || measured.largest >= 16 * 1024
-                    || measured.bytes >= 128 * 1024
-                    || measured.frees >= 512
-                {
-                    violations.push((bytes, shared, measured, same, cache_kept));
-                }
-                // The exact legacy UI refresh must expose the same note-size
-                // copies even when its timestamp fast path avoids a disk read.
-                work::reset();
-                f.reader.update_in(visual, |r, window, cx| {
-                    r.refresh_source_from_disk(window, cx)
-                });
-                let control = work::take();
-                assert!(
-                    control.largest >= bytes && control.bytes >= 2 * bytes,
-                    "unfired refresh control {control:?}"
-                );
-                diagnostic_println!(
-                    "EDITOR_SAVE_CONTROL bytes={bytes} shared={shared} measured={control:?}"
-                );
-                // Each size owns its windows. Old watcher timers must not join
-                // the next fixture's measured autosave after its vault is gone.
-                visual.update(|window, _| window.remove_window());
-                visual.run_until_parked();
-            }
-        }
-        assert!(
-            violations.is_empty(),
-            "own-save publication regression: {violations:?}"
-        );
-    }
-
-    #[gpui::test]
-    fn issue2405_external_publication_refreshes_clean_and_conflicts_dirty(cx: &mut TestAppContext) {
-        for shared in [false, true] {
-            let (f, visual) = open(cx, "\u{feff}base\r\n");
-            f.reader.update_in(visual, |r, _, _| {
-                if shared {
-                    assert!(r.share_session().is_some());
-                }
-            });
-            std::fs::write(&f.file, "\u{feff}outside\r\n").unwrap();
-            f.reader.update_in(visual, |r, window, cx| {
-                r.apply_vault_changes(
-                    okilum_core::Changes {
-                        changed: ["note.md".into()].into(),
-                        ..Default::default()
-                    },
-                    window,
-                    cx,
-                )
-            });
-            visual.run_until_parked();
-            if shared {
-                f.reader
-                    .update_in(visual, |r, window, cx| r.poll_shared_session(window, cx));
-                visual.run_until_parked();
-            }
-            assert_eq!(
-                input(&f, visual).read_with(visual, |i, _| i.value().to_string()),
-                "\u{feff}outside\r\n"
-            );
-            type_at_start(&f, visual, "mine");
-            std::fs::write(&f.file, "\u{feff}external conflict\r\n").unwrap();
-            f.reader.update_in(visual, |r, window, cx| {
-                r.apply_vault_changes(
-                    okilum_core::Changes {
-                        changed: ["note.md".into()].into(),
-                        ..Default::default()
-                    },
-                    window,
-                    cx,
-                )
-            });
-            visual.run_until_parked();
-            if shared {
-                f.reader
-                    .update_in(visual, |r, window, cx| r.poll_shared_session(window, cx));
-                visual.run_until_parked();
-            }
-            f.reader.read_with(visual, |r, _| {
-                assert!(r.pane.editing.as_ref().unwrap().conflict_detected)
-            });
-            assert_eq!(
-                input(&f, visual).read_with(visual, |i, _| i.value().to_string()),
-                "\u{feff}mineoutside\r\n"
-            );
-            wait(visual, 1200);
-            assert_eq!(on_disk(&f), "\u{feff}external conflict\r\n");
-            // Its original timer has exited while the conflict was visible.
-            // Returning the confirmed base must restart autosave without a key.
-            std::fs::write(&f.file, "\u{feff}outside\r\n").unwrap();
-            f.reader.update_in(visual, |r, window, cx| {
-                r.apply_vault_changes(
-                    okilum_core::Changes {
-                        changed: ["note.md".into()].into(),
-                        ..Default::default()
-                    },
-                    window,
-                    cx,
-                )
-            });
-            visual.run_until_parked();
-            if shared {
-                f.reader
-                    .update_in(visual, |r, window, cx| r.poll_shared_session(window, cx));
-                visual.run_until_parked();
-            }
-            wait(visual, 1200);
-            assert_eq!(
-                on_disk(&f),
-                "\u{feff}mineoutside\r\n",
-                "conflict-cleared autosave resumes without new input"
-            );
-        }
-    }
-
-    #[gpui::test]
-    fn issue2404_key_has_no_note_sized_foreground_allocation_or_reader_notification(
-        cx: &mut TestAppContext,
-    ) {
-        let mut violations = Vec::new();
-        for bytes in [25 * 1024, 130 * 1024, 1024 * 1024] {
-            let mut source = "Ordinary prose line.\r\n\r\n".repeat(bytes / 24 + 1);
-            source.truncate(bytes);
-            let (f, visual) = open(cx, &source);
-            let input = input(&f, visual);
-            // The first edit of a clean note enters the sidebar's Open section
-            // (#3464), a one-time Reader notify. Make it before measuring a key;
-            // the measured key edits a later line, not the row's label line.
-            input.update_in(visual, |input, window, cx| {
-                input.replace_text_in_range(Some(0..1), "x", window, cx);
-            });
-            visual.run_until_parked();
-            // Warm drawing/observer registrations before measuring a key.
-            visual.update(|window, cx| window.draw(cx).clear(cx));
-            let notified = Rc::new(std::cell::Cell::new(0));
-            let seen = notified.clone();
-            let _watch =
-                visual.update(|_, cx| cx.observe(&f.reader, move |_, _| seen.set(seen.get() + 1)));
-            work::reset();
-            input.update_in(visual, |input, window, cx| {
-                input.replace_text_in_range(Some(24..25), "x", window, cx);
-            });
-            let measured = work::take();
-            if measured.largest >= 16 * 1024
-                || measured.bytes >= 128 * 1024
-                || measured.frees >= 512
-                || measured.inspected >= 16 * 1024
-                || notified.get() != 0
-            {
-                violations.push((bytes, measured, notified.get()));
-            }
-            // Positive control runs the legacy value/String snapshot operation
-            // under the same allocator; it must exceed the key's bound.
-            work::reset();
-            let flat = input.read_with(visual, |i, _| {
-                let _work = work::scope();
-                i.value().to_string()
-            });
-            let control = work::take();
-            assert!(
-                control.largest >= bytes && control.bytes >= 2 * bytes && control.frees > 0,
-                "unfired positive control: {control:?}"
-            );
-            assert!(flat.starts_with('x'));
-            f.reader.read_with(visual, |r, _| {
-                assert_eq!(
-                    r.pane.editing.as_ref().unwrap().store.text(),
-                    flat,
-                    "the measured mutation must reach the real persistence subscription"
-                );
-            });
-            diagnostic_println!(
-                "EDITOR_KEY_WORK bytes={bytes} measured={measured:?} control={control:?}"
-            );
-        }
-        assert!(
-            violations.is_empty(),
-            "bounded per-key UI work failed: {violations:?}"
-        );
-    }
-
-    #[gpui::test]
-    fn issue2404_recovery_debounces_then_restores_latest_bom_crlf(cx: &mut TestAppContext) {
-        let (f, visual) = open(cx, "\u{feff}base\r\n");
-        type_at_start(&f, visual, "first");
-        wait(visual, 150);
-        type_at_start(&f, visual, "latest");
-        let path = f.reader.read_with(visual, |r, _| {
-            r.session_directory.as_ref().unwrap().join("editor-drafts")
-        });
-        // No recovery write until the pause after the most recent mutation.
-        assert!(!FileEditor::has_unsaved_draft(&f.file, &path).unwrap());
-        wait(visual, 200);
-        assert!(!FileEditor::has_unsaved_draft(&f.file, &path).unwrap());
-        wait(visual, 150);
-        assert!(FileEditor::has_unsaved_draft(&f.file, &path).unwrap());
-        let text = input(&f, visual).read_with(visual, |i, _| i.value().to_string());
-        f.reader.update_in(visual, |r, _, _| {
-            r.pane.editing = None;
-        });
-        let recovered = FileEditor::open(&f.file, &path).unwrap();
-        assert_eq!(recovered.text(), text);
-        assert!(recovered.text().starts_with('\u{feff}'));
-        assert!(recovered.text().ends_with("\r\n"));
-        drop(recovered);
-    }
-
-    #[gpui::test]
-    fn issue2404_close_and_quit_flush_before_debounce(cx: &mut TestAppContext) {
-        let (f, visual) = open(cx, "\u{feff}base\r\n");
-        type_at_start(&f, visual, "latest");
-        let text = input(&f, visual).read_with(visual, |i, _| i.value().to_string());
-        let path = f.reader.read_with(visual, |r, _| {
-            r.session_directory.as_ref().unwrap().join("editor-drafts")
-        });
-        // Keep Draft closes immediately, before the recovery timer can run.
-        f.reader
-            .update_in(visual, |r, window, cx| r.park_source(window, cx));
-        let recovered = FileEditor::open(&f.file, &path).unwrap();
-        assert_eq!(recovered.text(), text);
-        assert_eq!(on_disk(&f), "\u{feff}base\r\n");
-        drop(recovered);
-        f.reader
-            .update_in(visual, |r, window, cx| r.toggle_source(window, cx));
-        visual.run_until_parked();
-        type_at_start(&f, visual, "quit");
-        let expected = input(&f, visual).read_with(visual, |i, _| i.value().to_string());
-        visual.update(|_, cx| assert!(protect_all_for_quit(cx)));
-        assert_eq!(on_disk(&f), expected);
-        f.reader.update_in(visual, |r, _, _| {
-            r.pane.editing = None;
-        });
-        assert_eq!(FileEditor::open(&f.file, &path).unwrap().text(), expected);
-    }
-
-    /// The drawn GNOME close button (client-side decorations) closes the
-    /// Reader like a platform close: pending edit saved, origin recorded.
-    #[cfg(target_os = "linux")]
-    #[gpui::test]
-    fn issue2805_title_bar_close_saves_and_records_like_platform_close(cx: &mut TestAppContext) {
-        let state = tempfile::tempdir().unwrap();
-        cx.update(|cx| {
-            crate::reader_diagnostics::record_closes_with_drawn_controls(state.path(), cx)
-        });
-        let (f, visual) = open(cx, "base");
-        type_at_start(&f, visual, "closed ");
-        let expected = input(&f, visual).read_with(visual, |i, _| i.value().to_string());
-        assert_ne!(on_disk(&f), expected, "the edit must still be pending");
-        visual.update(|window, cx| window.draw(cx).clear(cx));
-        let close = visual
-            .debug_bounds("window-control-close")
-            .expect("the Reader title bar draws GNOME's close button");
-        visual.simulate_click(close.center(), gpui::Modifiers::default());
-        visual.run_until_parked();
-        assert_eq!(on_disk(&f), expected);
-        let requested = crate::reader_diagnostics::logged(state.path(), "window_close_requested");
-        assert_eq!(requested.len(), 1);
-        assert_eq!(requested[0]["details"]["origin"], "title bar close button");
-        let closed = crate::reader_diagnostics::logged(state.path(), "window_closed");
-        assert_eq!(closed.len(), 1, "the click closed the Reader window");
-        assert_eq!(closed[0]["details"]["origin"], "title bar close button");
-    }
-
-    #[gpui::test]
-    fn issue2404_debounced_worker_failure_is_visible_and_latest_draft_retries(
-        cx: &mut TestAppContext,
-    ) {
-        let (f, visual) = open(cx, "base");
-        let state = f.reader.read_with(visual, |r, _| {
-            r.session_directory.as_ref().unwrap().join("editor-drafts")
-        });
-        // The locked state folder exists already. Replacing its journal file
-        // with a directory deterministically refuses the worker's rename.
-        use sha2::{Digest, Sha256};
-        let key = format!(
-            "{:x}",
-            Sha256::digest(
-                f.file
-                    .canonicalize()
-                    .unwrap()
-                    .as_os_str()
-                    .as_encoded_bytes()
-            )
-        );
-        let journal = state.join(format!("{key}.json"));
-        std::fs::create_dir(&journal).unwrap();
-        type_at_start(&f, visual, "latest");
-        wait(visual, 350);
-        f.reader.read_with(visual, |r, _| {
-            assert!(r.pane.editing.as_ref().unwrap().save_failed);
-            assert_eq!(r.link_notice.as_deref(), Some(DRAFT_WRITE_NOTICE));
-        });
-        std::fs::remove_dir(&journal).unwrap();
-        f.reader
-            .update_in(visual, |r, _, cx| assert!(r.save_source(cx)));
-        assert_eq!(on_disk(&f), "latestbase");
-        f.reader
-            .read_with(visual, |r, _| assert!(r.link_notice.is_none()));
-    }
-
-    #[gpui::test]
-    fn issue2404_save_worker_start_failure_is_visible_and_explicit_save_retries(
-        cx: &mut TestAppContext,
-    ) {
-        let (f, visual) = open(cx, "base");
-        type_at_start(&f, visual, "latest");
-        wait(visual, 350);
-        FAIL_AUTOSAVE_COPY.with(|fail| fail.set(true));
-        wait(visual, 800);
-        f.reader.read_with(visual, |r, _| {
-            assert!(r.pane.editing.as_ref().unwrap().save_failed);
-            assert_eq!(r.link_notice.as_deref(), Some(AUTOSAVE_START_NOTICE));
-        });
-        assert_eq!(on_disk(&f), "base", "failed worker never published");
-        f.reader
-            .update_in(visual, |r, _, cx| assert!(r.save_source(cx)));
-        assert_eq!(on_disk(&f), "latestbase");
-        f.reader
-            .read_with(visual, |r, _| assert!(r.link_notice.is_none()));
-    }
-
-    #[gpui::test]
-    fn issue2404_save_does_not_cancel_same_revision_context_preparation(cx: &mut TestAppContext) {
-        let (f, visual) = open(cx, "[id]: https://example.com/old\r\n");
-        let input = input(&f, visual);
-        input.update_in(visual, |i, window, cx| {
-            i.set_value("[id]: https://example.com/new\r\n", window, cx)
-        });
-        visual.run_until_parked();
-        f.reader
-            .update_in(visual, |r, _, cx| assert!(r.save_source(cx)));
-        wait(visual, 350);
-        f.reader.read_with(visual, |r, _| {
-            let context = r.pane.editing.as_ref().unwrap().block_context.borrow();
-            let source = context.with_definitions("[label][id]".into());
-            assert!(source.contains("https://example.com/new"));
-            assert!(!source.contains("https://example.com/old"));
-        });
-    }
-
-    #[gpui::test]
-    fn issue2404_save_acknowledgement_owns_protection_of_newer_typing(cx: &mut TestAppContext) {
-        let (f, visual) = open(cx, "base");
-        type_at_start(&f, visual, "a");
-        let saves = autosave_in_flight(&f, visual, "abase");
-        type_at_start(&f, visual, "b");
-        let path = f.reader.read_with(visual, |r, _| {
-            r.session_directory.as_ref().unwrap().join("editor-drafts")
-        });
-        let input_id = input(&f, visual).entity_id();
-        f.reader.update(visual, |r, cx| {
-            let before = r.pane.editing.as_ref().unwrap().recovery_epoch;
-            r.autosaved(input_id, saves, "abase".into(), Ok(Save::Saved), None, cx);
-            let editing = r.pane.editing.as_ref().unwrap();
-            assert!(editing.protecting);
-            assert!(
-                editing.recovery_epoch > before,
-                "the previous journal worker lost acknowledgement ownership"
-            );
-        });
-        visual.run_until_parked();
-        f.reader.read_with(visual, |r, _| {
-            assert!(!r.pane.editing.as_ref().unwrap().protecting)
-        });
-        // Crash-style release without Save/close flush. The acknowledged draft
-        // must contain the typing made after the canonical save's snapshot.
-        f.reader.update(visual, |r, _| {
-            r.pane.editing = None;
-        });
-        visual.run_until_parked();
-        let recovered = FileEditor::open(&f.file, &path).unwrap();
-        assert_eq!(recovered.text(), "babase");
-        assert_eq!(on_disk(&f), "abase");
-    }
-
-    /// A change made outside Okilum before the autosave is never overwritten:
-    /// the conflict view opens, the typing stays, and no save is retried.
-    #[gpui::test]
-    fn an_outside_change_is_never_overwritten(cx: &mut TestAppContext) {
-        let (f, visual) = open(cx, "original");
-        type_at_start(&f, visual, "mine ");
-        std::fs::write(&f.file, "theirs").unwrap();
-        wait(visual, 1200);
-        assert_eq!(on_disk(&f), "theirs", "the outside version stays");
-        f.reader.read_with(visual, |r, cx| {
-            let editing = r.pane.editing.as_ref().unwrap();
-            assert!(editing.conflict_detected);
-            assert_eq!(editing.input.read(cx).value().as_ref(), "mine original");
-        });
-        type_at_start(&f, visual, "more ");
-        wait(visual, 3000);
-        assert_eq!(
-            on_disk(&f),
-            "theirs",
-            "no autosave while the conflict is open"
-        );
-    }
-
-    /// Our own autosave is not an outside change: the next watcher poll
-    /// replaces nothing, opens no conflict and shows no notice.
-    #[gpui::test]
-    fn the_watcher_does_not_echo_an_autosave(cx: &mut TestAppContext) {
-        let (f, visual) = open(cx, "original");
-        type_at_start(&f, visual, "edit ");
-        wait(visual, 1200);
-        assert_eq!(on_disk(&f), "edit original");
-        let before = input(&f, visual).read_with(visual, |v, _| v.scroll_offset());
-        // Several real watcher and poll intervals.
-        for _ in 0..30 {
-            std::thread::sleep(Duration::from_millis(100));
-            wait(visual, 300);
-        }
-        f.reader.update_in(visual, |r, window, cx| {
-            r.refresh_source_from_disk(window, cx)
-        });
-        visual.run_until_parked();
-        f.reader.read_with(visual, |r, cx| {
-            let editing = r.pane.editing.as_ref().unwrap();
-            assert!(!editing.conflict_detected, "no conflict from our own save");
-            assert!(r.link_notice.is_none(), "{:?}", r.link_notice);
-            assert_eq!(editing.input.read(cx).value().as_ref(), "edit original");
-            assert!(!r.source_is_dirty(cx));
-        });
-        let after = input(&f, visual).read_with(visual, |v, _| v.scroll_offset());
-        assert_eq!(before, after, "no reload, no scroll jump");
-    }
-
-    /// IME composition is not saved half-way; the commit is.
-    #[gpui::test]
-    fn composition_is_saved_only_after_the_commit(cx: &mut TestAppContext) {
-        let (f, visual) = open(cx, "original");
-        let input = input(&f, visual);
-        visual.update(|window, cx| {
-            input.update(cx, |input, cx| {
-                input.replace_and_mark_text_in_range(Some(0..0), "か", None, window, cx)
-            })
-        });
-        visual.run_until_parked();
-        wait(visual, 1500);
-        assert_eq!(on_disk(&f), "original", "not during composition");
-        visual.update(|window, cx| {
-            input.update(cx, |input, cx| {
-                let marked = input.marked_text_range(window, cx);
-                input.replace_text_in_range(marked, "漢", window, cx)
-            })
-        });
-        visual.run_until_parked();
-        wait(visual, 1200);
-        assert_eq!(on_disk(&f), "漢original", "the committed text is saved");
-    }
-
-    /// Typing while an autosave is still writing: that edit's timer finds the
-    /// save running and skips; when the save completes it schedules another,
-    /// so the last edit is saved without a further keystroke (review of #1362).
-    #[gpui::test]
-    fn typing_during_an_autosave_is_saved_after_it(cx: &mut TestAppContext) {
-        let (f, visual) = open(cx, "original");
-        type_at_start(&f, visual, "a");
-        // A save of «aoriginal» is still in flight.
-        let input_id = input(&f, visual).entity_id();
-        let saves = f.reader.update(visual, |r, _| {
-            let editing = r.pane.editing.as_mut().unwrap();
-            editing.autosaving = Some("aoriginal".into());
-            editing.saves
-        });
-        type_at_start(&f, visual, "b");
-        wait(visual, 1200);
-        assert_eq!(on_disk(&f), "original", "the timer found the save running");
-        // That save completes (it wrote «aoriginal»).
-        std::fs::write(&f.file, "aoriginal").unwrap();
-        f.reader.update(visual, |r, cx| {
-            r.autosaved(
-                input_id,
-                saves,
-                "aoriginal".into(),
-                Ok(Save::Saved),
-                None,
-                cx,
-            )
-        });
-        visual.run_until_parked();
-        wait(visual, 1200);
-        assert_eq!(
-            on_disk(&f),
-            "baoriginal",
-            "the edit made during the save is saved"
-        );
-    }
-
-    #[gpui::test]
-    fn edit2803_focus_loss_during_save_follows_up_without_an_idle_delay(cx: &mut TestAppContext) {
-        for outcome in 0..3 {
-            let (f, visual) = open(cx, "original");
-            type_at_start(&f, visual, "a");
-            let input_id = input(&f, visual).entity_id();
-            let saves = f.reader.update(visual, |r, _| {
-                let e = r.pane.editing.as_mut().unwrap();
-                e.autosaving = Some("aoriginal".into());
-                e.saves
-            });
-            type_at_start(&f, visual, "b");
-            f.reader.update_in(visual, |r, window, cx| {
-                r.save_source_in_background(window, cx)
-            });
-            visual.run_until_parked();
-            assert_eq!(
-                on_disk(&f),
-                "original",
-                "the in-flight save remains serialized"
-            );
-            let result = match outcome {
-                0 => {
-                    std::fs::write(&f.file, "aoriginal").unwrap();
-                    Ok(Save::Saved)
-                }
-                1 => Err(anyhow::anyhow!("injected failed in-flight save")),
-                _ => {
-                    std::fs::write(&f.file, "remote").unwrap();
-                    Ok(Save::Conflict)
-                }
-            };
-            f.reader.update(visual, |r, cx| {
-                r.autosaved(input_id, saves, "aoriginal".into(), result, None, cx)
-            });
-            visual.run_until_parked();
-            if outcome < 2 {
-                assert_eq!(
-                    on_disk(&f),
-                    "baoriginal",
-                    "focus request follows Saved/Err immediately"
-                );
-            } else {
-                assert_eq!(
-                    on_disk(&f),
-                    "remote",
-                    "a conflict never overwrites remote bytes"
-                );
-            }
-            f.reader.update(visual, |r, _| r.pane.editing = None);
-            visual.run_until_parked();
-            let recovered =
-                FileEditor::open(&f.file, &f._temp.path().join("state/editor-drafts")).unwrap();
-            assert_eq!(
-                recovered.text(),
-                "baoriginal",
-                "latest focus-loss text is durable for every outcome"
-            );
-            drop(recovered);
-            visual.update(|window, _| window.remove_window());
-        }
-    }
-
-    #[gpui::test]
-    fn edit2803_unfocused_ime_commit_saves_without_an_idle_delay(cx: &mut TestAppContext) {
-        let (f, visual) = open(cx, "original");
-        let entity = input(&f, visual);
-        f.reader.update_in(visual, |_, window, cx| {
-            entity.focus_handle(cx).focus(window, cx);
-            entity.update(cx, |i, cx| {
-                i.replace_and_mark_text_in_range(Some(0..0), "か", Some(1..1), window, cx)
-            });
-        });
-        visual.run_until_parked();
-        f.reader.update_in(visual, |r, window, cx| {
-            r.tree_focus.focus(window, cx);
-            r.save_source_in_background(window, cx);
-        });
-        visual.run_until_parked();
-        assert_eq!(on_disk(&f), "original", "composition is not published");
-        f.reader.update_in(visual, |_, window, cx| {
-            entity.update(cx, |i, cx| {
-                let marked = i.marked_text_range(window, cx);
-                i.replace_text_in_range(marked, "漢", window, cx)
-            });
-        });
-        visual.run_until_parked();
-        assert_eq!(
-            on_disk(&f),
-            "漢original",
-            "unfocused commit publishes without a timer advance"
-        );
-    }
-
-    /// Start an autosave of `text` by hand and let its worker "write" it, the
-    /// way a watcher can see the file before the save is back (#1376).
-    fn autosave_in_flight(f: &Fixture, visual: &mut VisualTestContext, text: &str) -> u64 {
-        let saves = f.reader.update(visual, |r, _| {
-            let editing = r.pane.editing.as_mut().unwrap();
-            editing.autosaving = Some(text.into());
-            editing.saves
-        });
-        std::fs::write(&f.file, text).unwrap();
-        saves
-    }
-
-    fn autosave_back(f: &Fixture, visual: &mut VisualTestContext, saves: u64, text: &str) {
-        let input_id = input(f, visual).entity_id();
-        f.reader.update(visual, |r, cx| {
-            r.autosaved(input_id, saves, text.into(), Ok(Save::Saved), None, cx)
-        });
-        visual.run_until_parked();
-    }
-
-    fn refresh(f: &Fixture, visual: &mut VisualTestContext) {
-        f.reader.update_in(visual, |r, window, cx| {
-            r.refresh_source_from_disk(window, cx)
-        });
-        visual.run_until_parked();
-    }
-
-    /// #1376: a refresh that lands while an autosave is writing finds that
-    /// save's text on disk and newer typing in the buffer. It is our own
-    /// write, not a conflict: no banner, and every later edit is saved.
-    #[gpui::test]
-    fn a_refresh_during_an_autosave_is_not_a_conflict(cx: &mut TestAppContext) {
-        let (f, visual) = open(cx, "original");
-        type_at_start(&f, visual, "a");
-        let saves = autosave_in_flight(&f, visual, "aoriginal");
-        type_at_start(&f, visual, "b");
-        refresh(&f, visual);
-        f.reader.read_with(visual, |r, _| {
-            let editing = r.pane.editing.as_ref().unwrap();
-            assert!(!editing.conflict_detected, "our own save is not a conflict");
-            assert!(r.link_notice.is_none(), "{:?}", r.link_notice);
-        });
-        autosave_back(&f, visual, saves, "aoriginal");
-        wait(visual, 1200);
-        assert_eq!(on_disk(&f), "baoriginal", "the edit after it is saved too");
-        // Twenty keys, each a pause apart, with a refresh racing every save.
-        for _ in 0..20 {
-            type_at_start(&f, visual, "x");
-            let text = input(&f, visual).read_with(visual, |v, _| v.value().to_string());
-            let saves = autosave_in_flight(&f, visual, &text);
-            refresh(&f, visual);
-            autosave_back(&f, visual, saves, &text);
-        }
-        // And the real autosave still runs after all of them.
-        type_at_start(&f, visual, "end ");
-        wait(visual, 1200);
-        assert_eq!(on_disk(&f), format!("end {}baoriginal", "x".repeat(20)));
-        f.reader.read_with(visual, |r, cx| {
-            let editing = r.pane.editing.as_ref().unwrap();
-            assert!(!editing.conflict_detected);
-            assert!(r.link_notice.is_none(), "{:?}", r.link_notice);
-            assert!(!r.source_is_dirty(cx));
-        });
-    }
-
-    /// A real outside change made while an autosave is writing is still a
-    /// conflict once the save is back, and both versions are kept.
-    #[gpui::test]
-    fn an_outside_change_during_an_autosave_is_still_a_conflict(cx: &mut TestAppContext) {
-        let (f, visual) = open(cx, "original");
-        type_at_start(&f, visual, "a");
-        let saves = autosave_in_flight(&f, visual, "aoriginal");
-        type_at_start(&f, visual, "b");
-        std::fs::write(&f.file, "theirs").unwrap();
-        refresh(&f, visual);
-        autosave_back(&f, visual, saves, "aoriginal");
-        wait(visual, 1200);
-        assert_eq!(on_disk(&f), "theirs", "the outside version stays");
-        f.reader.read_with(visual, |r, cx| {
-            let editing = r.pane.editing.as_ref().unwrap();
-            assert!(editing.conflict_detected, "the deferred refresh saw it");
-            assert_eq!(editing.conflict.as_deref(), Some("theirs"));
-            assert_eq!(editing.input.read(cx).value().as_ref(), "baoriginal");
-            assert!(r.link_notice.is_some());
-        });
-    }
-
-    /// A conflict whose outside change is gone again (the file holds the base
-    /// once more) no longer blocks autosave, and its banner goes (#1376).
-    #[gpui::test]
-    fn a_conflict_that_went_away_lets_autosave_go_on(cx: &mut TestAppContext) {
-        let (f, visual) = open(cx, "original");
-        type_at_start(&f, visual, "mine ");
-        std::fs::write(&f.file, "theirs").unwrap();
-        wait(visual, 1200);
-        f.reader.read_with(visual, |r, _| {
-            assert!(r.pane.editing.as_ref().unwrap().conflict_detected)
-        });
-        std::fs::write(&f.file, "original").unwrap();
-        refresh(&f, visual);
-        f.reader.read_with(visual, |r, _| {
-            assert!(!r.pane.editing.as_ref().unwrap().conflict_detected);
-            assert!(r.link_notice.is_none(), "{:?}", r.link_notice);
-        });
-        wait(visual, 1200);
-        assert_eq!(on_disk(&f), "mine original", "the waiting edit is saved");
-    }
-
-    /// A save that fails keeps the text, says so, and is not retried in a loop.
-    #[cfg(unix)]
-    #[gpui::test]
-    fn a_failed_autosave_keeps_the_text_and_says_so(cx: &mut TestAppContext) {
-        use std::os::unix::fs::PermissionsExt;
-        let (f, visual) = open(cx, "original");
-        let folder = f.file.parent().unwrap().to_owned();
-        type_at_start(&f, visual, "mine ");
-        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
-        wait(visual, 1200);
-        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
-        if on_disk(&f) == "mine original" {
-            // Running as a user that ignores directory permissions.
-            return;
-        }
-        f.reader.read_with(visual, |r, cx| {
-            let editing = r.pane.editing.as_ref().unwrap();
-            assert!(editing.save_failed, "the failure is shown");
-            assert!(r.link_notice.is_some());
-            assert_eq!(editing.input.read(cx).value().as_ref(), "mine original");
-        });
-        wait(visual, 3000);
-        assert_eq!(on_disk(&f), "original", "no retry loop until the next edit");
-    }
-}
-
-#[cfg(test)]
-mod mode_navigation_tests {
-    use super::*;
-    use ::core::prelude::v1::test;
-
-    fn fixture(
-        cx: &mut TestAppContext,
-    ) -> (Entity<Reader>, &mut VisualTestContext, tempfile::TempDir) {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("vault");
-        std::fs::create_dir(&root).unwrap();
-        for (path, text) in [
-            ("first.md", "# First\r\n\r\n**one** e\u{301} 🧠\r\n"),
-            ("second.md", "# Second\n\n[[first|one]]\n"),
-            ("third.md", "# Third\n\n| a | b |\n| - | - |\n| c | d |\n"),
-            ("plain.txt", "Plain text follows the chosen editing mode.\n"),
-            ("table.csv", "a,b\n1,2\n"),
-            ("tool.py", "print('code follows the chosen editing mode')\n"),
-        ] {
-            std::fs::write(root.join(path), text).unwrap();
-        }
-        // Neither text nor code: always a read-only preview.
-        std::fs::write(root.join("asset.bin"), [0u8, 159, 146, 150]).unwrap();
-        cx.update(|cx| {
-            crate::test_init(cx);
-            bind_keys(cx);
-        });
-        let mut reader = None;
-        let (_, visual) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| {
-                Reader::new(
-                    Opts {
-                        vault: Some(root.clone()),
-                        note: Some("first.md".into()),
-                        index_dir: Some(temp.path().join("index")),
-                        session_directory: Some(temp.path().join("state")),
-                        ..Default::default()
-                    },
-                    window,
-                    cx,
-                )
-            });
-            reader = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        visual.run_until_parked();
-        (reader.unwrap(), visual, temp)
-    }
-
-    fn assert_mode(reader: &Reader, expected: &str, live: Option<bool>, cx: &App) {
-        assert_eq!(
-            reader.selected_file(),
-            expected,
-            "actual selected file positive control"
-        );
-        match live {
-            None => assert!(
-                reader.pane.editing.is_none(),
-                "explicit Read must remain Read"
-            ),
-            Some(live) => {
-                let editing = reader
-                    .pane
-                    .editing
-                    .as_ref()
-                    .expect("chosen editing mode must survive the real file-switch pipeline");
-                assert_eq!(reader.source_live_preview(), live);
-                assert_eq!(editing.store.path(), reader.vault_root.join(expected));
-                assert_eq!(
-                    editing.input.read(cx).value().as_ref(),
-                    std::fs::read_to_string(editing.store.path()).unwrap()
-                );
-            }
-        }
-    }
-
-    #[gpui::test]
-    fn new_note_keeps_read_mode_for_later_file_choices(cx: &mut TestAppContext) {
-        let (reader, visual, temp) = fixture(cx);
-        reader.update_in(visual, |r, window, cx| {
-            assert_mode(r, "first.md", None, cx);
-            r.new_note(None, window, cx);
-        });
-        visual.run_until_parked();
-        visual.simulate_input("Created from Read");
-        visual.simulate_keystrokes("enter");
-        visual.run_until_parked();
-        reader.update_in(visual, |r, window, cx| {
-            assert_mode(r, "Created from Read.md", Some(true), cx);
-            assert!(r
-                .pane
-                .editing
-                .as_ref()
-                .unwrap()
-                .input
-                .focus_handle(cx)
-                .is_focused(window));
-            r.open_note("second.md", None, window, cx);
-        });
-        visual.run_until_parked();
-        reader.read_with(visual, |r, cx| assert_mode(r, "second.md", None, cx));
-        reader.update_in(visual, |r, window, cx| {
-            r.open_note("third.md", None, window, cx);
-        });
-        visual.run_until_parked();
-        reader.read_with(visual, |r, cx| assert_mode(r, "third.md", None, cx));
-        assert_eq!(
-            std::fs::read_to_string(temp.path().join("vault/Created from Read.md")).unwrap(),
-            "# Created from Read\n"
-        );
-    }
-
-    #[gpui::test]
-    fn sidebar_mode_reopen_keeps_rename_keys_out_of_editor(cx: &mut TestAppContext) {
-        let (reader, visual, temp) = fixture(cx);
-        visual.simulate_resize(size(px(1400.), px(860.)));
-        reader.update_in(visual, |r, window, cx| {
-            r.toggle_source(window, cx);
-            r.set_live_preview(false, window, cx);
-            r.reveal_in_tree("second.md", window, cx);
-        });
-        visual.run_until_parked();
-        let before = std::fs::read_to_string(temp.path().join("vault/second.md")).unwrap();
-        let row = visual.debug_bounds("tree-row-second.md").unwrap();
-        visual.simulate_click(
-            point(row.left() + px(70.), row.center().y),
-            Modifiers::default(),
-        );
-        visual.run_until_parked();
-        reader.update_in(visual, |r, window, cx| {
-            assert_mode(r, "second.md", Some(false), cx);
-            assert!(
-                r.tree_focus.is_focused(window),
-                "async reopen must retain tree focus"
-            );
-        });
-        visual.simulate_keystrokes("enter");
-        visual.run_until_parked();
-        reader.read_with(visual, |r, cx| {
-            assert!(
-                r.renaming.is_some(),
-                "Enter reaches the actual rename action"
-            );
-            assert_eq!(
-                r.pane
-                    .editing
-                    .as_ref()
-                    .unwrap()
-                    .input
-                    .read(cx)
-                    .value()
-                    .as_ref(),
-                before
-            );
-            assert!(!r.source_is_dirty(cx), "tree keys must not edit the note");
-        });
-        assert_eq!(
-            std::fs::read_to_string(temp.path().join("vault/second.md")).unwrap(),
-            before
-        );
-    }
-
-    #[gpui::test]
-    fn selected_mode_follows_real_file_choices_and_latest_request(cx: &mut TestAppContext) {
-        let (reader, visual, _temp) = fixture(cx);
-        reader.read_with(visual, |r, cx| assert_mode(r, "first.md", None, cx));
-        reader.update_in(visual, |r, window, cx| {
-            r.toggle_source(window, cx); // Actual explicit Source choice.
-            r.set_live_preview(false, window, cx);
-            assert_mode(r, "first.md", Some(false), cx);
-            r.open_note("second.md", None, window, cx);
-        });
-        visual.run_until_parked();
-        reader.read_with(visual, |r, cx| assert_mode(r, "second.md", Some(false), cx));
-        reader.update_in(visual, |r, window, cx| {
-            r.set_live_preview(true, window, cx); // Actual explicit LP choice.
-            r.open_note("third.md", None, window, cx);
-        });
-        visual.run_until_parked();
-        reader.read_with(visual, |r, cx| assert_mode(r, "third.md", Some(true), cx));
-        reader.update_in(visual, |r, window, cx| {
-            r.open_note("third.md", None, window, cx)
-        });
-        visual.run_until_parked();
-        reader.read_with(visual, |r, cx| assert_mode(r, "third.md", Some(true), cx));
-        reader.update_in(visual, |r, window, cx| r.toggle_source(window, cx)); // Explicit Read.
-        visual.run_until_parked();
-        reader.read_with(visual, |r, cx| assert_mode(r, "third.md", None, cx));
-        reader.update_in(visual, |r, window, cx| {
-            r.open_note("first.md", None, window, cx)
-        });
-        visual.run_until_parked();
-        reader.read_with(visual, |r, cx| assert_mode(r, "first.md", None, cx));
-        reader.update_in(visual, |r, window, cx| {
-            r.toggle_source(window, cx);
-            r.set_live_preview(false, window, cx);
-            r.open_note("second.md", None, window, cx);
-            r.open_note("third.md", None, window, cx); // Supersedes before the first worker is polled.
-        });
-        visual.run_until_parked();
-        reader.read_with(visual, |r, cx| assert_mode(r, "third.md", Some(false), cx));
-    }
-
-    #[gpui::test]
-    fn selected_mode_keeps_preview_fallback_and_failed_target_without_forced_editing(
-        cx: &mut TestAppContext,
-    ) {
-        let (reader, visual, temp) = fixture(cx);
-        reader.update_in(visual, |r, window, cx| {
-            r.open_live_preview(window, cx);
-            assert_mode(r, "first.md", Some(true), cx);
-            r.open_note("asset.bin", None, window, cx);
-        });
-        visual.run_until_parked();
-        reader.read_with(visual, |r, cx| {
-            assert_mode(r, "asset.bin", None, cx);
-            assert!(
-                r.pane.file_preview.is_some(),
-                "actual unsupported-Markdown preview fallback"
-            );
-        });
-        reader.update_in(visual, |r, window, cx| {
-            r.open_note("second.md", None, window, cx)
-        });
-        visual.run_until_parked();
-        reader.read_with(visual, |r, cx| assert_mode(r, "second.md", Some(true), cx));
-        reader.update_in(visual, |r, window, cx| {
-            r.set_live_preview(false, window, cx);
-            r.open_note("missing.md", None, window, cx);
-        });
-        visual.run_until_parked();
-        reader.read_with(visual, |r, _| {
-            assert_eq!(r.pane.current_rel, "second.md");
-            assert!(
-                r.link_notice.is_some(),
-                "failed prepare reports absence rather than fabricating an editor"
-            );
-            assert!(r.pane.editing.is_none());
-        });
-        reader.update_in(visual, |r, window, cx| {
-            r.open_note("third.md", None, window, cx)
-        });
-        visual.run_until_parked();
-        reader.read_with(visual, |r, cx| assert_mode(r, "third.md", Some(false), cx));
-        assert!(!temp.path().join("vault/missing.md").exists());
-    }
-    /// GitHub #6: a file chosen from the list kept Read for text, CSV and
-    /// code files, so the chosen editing mode was lost on the way.
-    #[gpui::test]
-    fn chosen_editing_mode_carries_to_editable_files_and_back(cx: &mut TestAppContext) {
-        let (reader, visual, _temp) = fixture(cx);
-        reader.update_in(visual, |r, window, cx| {
-            r.toggle_source(window, cx);
-            r.set_live_preview(true, window, cx);
-            assert_mode(r, "first.md", Some(true), cx);
-            r.open_note("plain.txt", None, window, cx);
-        });
-        visual.run_until_parked();
-        reader.read_with(visual, |r, cx| {
-            assert!(
-                r.pane.file_preview.is_some(),
-                "positive control: a file view"
-            );
-            assert_mode(r, "plain.txt", Some(false), cx);
-        });
-        reader.update_in(visual, |r, window, cx| {
-            r.open_note("table.csv", None, window, cx)
-        });
-        visual.run_until_parked();
-        reader.read_with(visual, |r, cx| assert_mode(r, "table.csv", Some(false), cx));
-        reader.update_in(visual, |r, window, cx| {
-            r.open_note("tool.py", None, window, cx)
-        });
-        visual.run_until_parked();
-        reader.read_with(visual, |r, cx| {
-            assert!(
-                r.pane
-                    .file_preview
-                    .as_ref()
-                    .is_some_and(|preview| preview.code.is_some()),
-                "positive control: the code view, which loads asynchronously"
-            );
-            assert_mode(r, "tool.py", Some(false), cx);
-        });
-        // Back to a note: Live Preview, not the code editor's plain Source.
-        reader.update_in(visual, |r, window, cx| {
-            r.open_note("second.md", None, window, cx)
-        });
-        visual.run_until_parked();
-        reader.read_with(visual, |r, cx| assert_mode(r, "second.md", Some(true), cx));
-        reader.update_in(visual, |r, window, cx| {
-            r.set_live_preview(false, window, cx);
-            r.open_note("plain.txt", None, window, cx);
-        });
-        visual.run_until_parked();
-        reader.update_in(visual, |r, window, cx| {
-            assert_mode(r, "plain.txt", Some(false), cx);
-            r.open_note("third.md", None, window, cx);
-        });
-        visual.run_until_parked();
-        reader.read_with(visual, |r, cx| assert_mode(r, "third.md", Some(false), cx));
-        // Explicit Read on a file is kept for the next files and notes.
-        reader.update_in(visual, |r, window, cx| {
-            r.open_note("table.csv", None, window, cx)
-        });
-        visual.run_until_parked();
-        reader.update_in(visual, |r, window, cx| {
-            assert_mode(r, "table.csv", Some(false), cx);
-            r.toggle_source(window, cx);
-        });
-        visual.run_until_parked();
-        reader.update_in(visual, |r, window, cx| {
-            assert_mode(r, "table.csv", None, cx);
-            r.open_note("plain.txt", None, window, cx);
-        });
-        visual.run_until_parked();
-        reader.update_in(visual, |r, window, cx| {
-            assert_mode(r, "plain.txt", None, cx);
-            r.open_note("tool.py", None, window, cx);
-        });
-        visual.run_until_parked();
-        reader.update_in(visual, |r, window, cx| {
-            assert_mode(r, "tool.py", None, cx);
-            r.open_note("first.md", None, window, cx);
-        });
-        visual.run_until_parked();
-        reader.read_with(visual, |r, cx| assert_mode(r, "first.md", None, cx));
-    }
-
-    /// Leaving a text file's editor must not replace the notes' Live Preview
-    /// choice with that editor's plain Source.
-    #[gpui::test]
-    fn text_file_editor_keeps_note_live_preview_choice(cx: &mut TestAppContext) {
-        let (reader, visual, _temp) = fixture(cx);
-        reader.update_in(visual, |r, window, cx| {
-            r.open_live_preview(window, cx);
-            assert_mode(r, "first.md", Some(true), cx);
-            r.toggle_source(window, cx); // Explicit Read.
-        });
-        visual.run_until_parked();
-        reader.update_in(visual, |r, window, cx| {
-            assert_mode(r, "first.md", None, cx);
-            r.open_note("plain.txt", None, window, cx);
-        });
-        visual.run_until_parked();
-        reader.update_in(visual, |r, window, cx| {
-            assert_mode(r, "plain.txt", None, cx);
-            r.toggle_source(window, cx); // Explicit Edit of the text file.
-            assert_mode(r, "plain.txt", Some(false), cx);
-            r.open_note("second.md", None, window, cx);
-        });
-        visual.run_until_parked();
-        reader.read_with(visual, |r, cx| assert_mode(r, "second.md", Some(true), cx));
-    }
-
-    #[gpui::test]
-    fn tree_choice_of_text_file_keeps_mode_and_tree_focus(cx: &mut TestAppContext) {
-        let (reader, visual, temp) = fixture(cx);
-        visual.simulate_resize(size(px(1400.), px(860.)));
-        reader.update_in(visual, |r, window, cx| {
-            r.toggle_source(window, cx);
-            r.set_live_preview(false, window, cx);
-            r.reveal_in_tree("plain.txt", window, cx);
-        });
-        visual.run_until_parked();
-        let row = visual.debug_bounds("tree-row-plain.txt").unwrap();
-        visual.simulate_click(
-            point(row.left() + px(70.), row.center().y),
-            Modifiers::default(),
-        );
-        visual.run_until_parked();
-        reader.update_in(visual, |r, window, cx| {
-            assert_mode(r, "plain.txt", Some(false), cx);
-            assert!(
-                r.tree_focus.is_focused(window),
-                "the reopened editor must not take tree keys"
-            );
-            assert!(!r.source_is_dirty(cx));
-        });
-        assert_eq!(
-            std::fs::read_to_string(temp.path().join("vault/plain.txt")).unwrap(),
-            "Plain text follows the chosen editing mode.\n"
-        );
-    }
-
-    /// #3287: Edit mode keyboard selection shortcuts (word, line, page,
-    /// document, select-all) and viewport auto-scroll when extending a
-    /// selection past the top or bottom edge, in both Source and Live Preview.
-    #[gpui::test]
-    fn edit_keyboard_selection_shortcuts_and_autoscroll(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
-            crate::test_init(cx);
-            bind_keys(cx);
-        });
-        let root = std::env::temp_dir().join(format!("okilum-sel3287-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
-        let mut source = String::from("FirstWord SecondWord ThirdWord\n");
-        for i in 2..=60 {
-            source.push_str(&format!("Line {i:02} body text\n"));
-        }
-        source.push_str("FinalBottomLine");
-        std::fs::write(root.join("long.md"), &source).unwrap();
-
-        let mut reader = None;
-        let (_, visual) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| {
-                Reader::new(
-                    Opts {
-                        vault: Some(root.clone()),
-                        note: Some("long.md".into()),
-                        session_directory: Some(root.join("state")),
-                        ..Opts::default()
-                    },
-                    window,
-                    cx,
-                )
-            });
-            reader = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let reader = reader.unwrap();
-        visual.simulate_resize(size(px(1200.), px(440.)));
-        visual.run_until_parked();
-        reader.update_in(visual, |v, window, cx| v.toggle_source(window, cx));
-        visual.run_until_parked();
-
-        let input = reader.read_with(visual, |v, _| {
-            v.pane.editing.as_ref().unwrap().input.clone()
-        });
-
-        let word_left = if cfg!(target_os = "macos") {
-            "alt-shift-left"
-        } else {
-            "ctrl-shift-left"
-        };
-        let word_right = if cfg!(target_os = "macos") {
-            "alt-shift-right"
-        } else {
-            "ctrl-shift-right"
-        };
-        let doc_start = if cfg!(target_os = "macos") {
-            "cmd-shift-up"
-        } else {
-            "ctrl-shift-home"
-        };
-        let doc_end = if cfg!(target_os = "macos") {
-            "cmd-shift-down"
-        } else {
-            "ctrl-shift-end"
-        };
-        let select_all_key = if cfg!(target_os = "macos") {
-            "cmd-a"
-        } else {
-            "ctrl-a"
-        };
-
-        let assert_cursor_visible = |visual: &mut VisualTestContext, label: &str| {
-            visual.run_until_parked();
-            visual.update(|w, cx| w.draw(cx).clear(cx));
-            input.read_with(visual, |v, _| {
-                let cursor = v.cursor();
-                let probe = if cursor < v.value().len() {
-                    cursor..cursor + 1
-                } else {
-                    cursor.saturating_sub(1)..cursor
-                };
-                let bounds = v
-                    .range_to_bounds(&probe)
-                    .unwrap_or_else(|| panic!("{label}: cursor at {cursor} not in visible layout"));
-                let view = v.input_bounds();
-                assert!(
-                    bounds.top() >= view.top() - px(2.)
-                        && bounds.bottom() <= view.bottom() + px(2.),
-                    "{label}: cursor bounds {bounds:?} outside viewport {view:?}"
-                );
-            });
-        };
-
-        for live_preview in [false, true] {
-            let mode = if live_preview {
-                "live-preview"
-            } else {
-                "source"
-            };
-            reader.update_in(visual, |v, window, cx| {
-                v.set_live_preview(live_preview, window, cx);
-                let input = v.pane.editing.as_ref().unwrap().input().clone();
-                input.update(cx, |i, cx| {
-                    i.focus_handle(cx).focus(window, cx);
-                    i.set_selected_range(0..0, cx);
-                });
-            });
-            visual.run_until_parked();
-            visual.update(|w, cx| w.draw(cx).clear(cx));
-
-            // 1. Word selection forward, then shrink backward by one word.
-            visual.simulate_keystrokes(&format!("{word_right} {word_right}"));
-            visual.run_until_parked();
-            let after_two_words = input.read_with(visual, |i, _| i.selected_range());
-            assert_eq!(
-                &source[after_two_words.clone()],
-                "FirstWord SecondWord",
-                "{mode}: two word-right selections"
-            );
-            visual.simulate_keystrokes(word_left);
-            visual.run_until_parked();
-            let after_one_back = input.read_with(visual, |i, _| i.selected_range());
-            assert_eq!(
-                &source[after_one_back.clone()],
-                "FirstWord ",
-                "{mode}: word-left shrinks forward selection from active cursor"
-            );
-
-            // 2. Shift+End and Shift+Home.
-            input.update(visual, |i, cx| i.set_selected_range(0..0, cx));
-            visual.run_until_parked();
-            visual.simulate_keystrokes("shift-end");
-            visual.run_until_parked();
-            assert_eq!(
-                &source[input.read_with(visual, |i, _| i.selected_range())],
-                "FirstWord SecondWord ThirdWord",
-                "{mode}: shift-end selects to end of line"
-            );
-            visual.simulate_keystrokes("end shift-home");
-            visual.run_until_parked();
-            assert_eq!(
-                &source[input.read_with(visual, |i, _| i.selected_range())],
-                "FirstWord SecondWord ThirdWord",
-                "{mode}: shift-home selects to start of line"
-            );
-
-            // 3. Shift+PageDown and Shift+PageUp scroll viewport and extend selection.
-            input.update(visual, |i, cx| i.set_selected_range(0..0, cx));
-            visual.run_until_parked();
-            visual.update(|w, cx| w.draw(cx).clear(cx));
-            let top_y = input.read_with(visual, |i, _| i.scroll_offset().y);
-            visual.simulate_keystrokes("shift-pagedown shift-pagedown");
-            assert_cursor_visible(visual, &format!("{mode} shift-pagedown"));
-            let after_pgdn_y = input.read_with(visual, |i, _| i.scroll_offset().y);
-            assert!(
-                after_pgdn_y < top_y - px(50.),
-                "{mode}: shift-pagedown must scroll down (was {top_y:?}, now {after_pgdn_y:?})"
-            );
-            assert!(
-                !input
-                    .read_with(visual, |i, _| i.selected_range())
-                    .is_empty(),
-                "{mode}: shift-pagedown selects text"
-            );
-
-            visual.simulate_keystrokes("shift-pageup shift-pageup");
-            assert_cursor_visible(visual, &format!("{mode} shift-pageup"));
-            let after_pgup_y = input.read_with(visual, |i, _| i.scroll_offset().y);
-            assert!(
-                after_pgup_y > after_pgdn_y + px(50.),
-                "{mode}: shift-pageup must scroll back up (was {after_pgdn_y:?}, now {after_pgup_y:?})"
-            );
-
-            // 4. Ctrl+Shift+End / Home (Cmd+Shift+Down / Up on macOS) select to doc edges & scroll.
-            input.update(visual, |i, cx| i.set_selected_range(0..0, cx));
-            visual.run_until_parked();
-            visual.update(|w, cx| w.draw(cx).clear(cx));
-            visual.simulate_keystrokes(doc_end);
-            assert_cursor_visible(visual, &format!("{mode} {doc_end}"));
-            assert_eq!(
-                input.read_with(visual, |i, _| i.selected_range()),
-                0..source.len(),
-                "{mode}: {doc_end} selects to end of document"
-            );
-            assert!(
-                input.read_with(visual, |i, _| i.scroll_offset().y) < px(-200.),
-                "{mode}: {doc_end} scrolls to bottom"
-            );
-
-            // Place caret at end, then select to start of document.
-            input.update(visual, |i, cx| {
-                let end = i.value().len();
-                i.set_selected_range(end..end, cx);
-            });
-            visual.run_until_parked();
-            visual.update(|w, cx| w.draw(cx).clear(cx));
-            visual.simulate_keystrokes(doc_start);
-            assert_cursor_visible(visual, &format!("{mode} {doc_start}"));
-            assert_eq!(
-                input.read_with(visual, |i, _| i.selected_range()),
-                0..source.len(),
-                "{mode}: {doc_start} selects to start of document"
-            );
-            assert!(
-                input.read_with(visual, |i, _| i.scroll_offset().y) >= px(-10.),
-                "{mode}: {doc_start} scrolls back to top"
-            );
-
-            // 5. Shift+Down past bottom edge auto-scrolls viewport with active cursor.
-            input.update(visual, |i, cx| i.set_selected_range(0..0, cx));
-            visual.run_until_parked();
-            visual.update(|w, cx| w.draw(cx).clear(cx));
-            for _ in 0..35 {
-                visual.simulate_keystrokes("shift-down");
-            }
-            assert_cursor_visible(visual, &format!("{mode} shift-down"));
-            assert!(
-                input.read_with(visual, |i, _| i.scroll_offset().y) < px(-100.),
-                "{mode}: shift-down past viewport bottom must scroll"
-            );
-
-            // 6. Ctrl+A / Cmd+A selects all.
-            input.update(visual, |i, cx| i.set_selected_range(5..5, cx));
-            visual.run_until_parked();
-            visual.simulate_keystrokes(select_all_key);
-            visual.run_until_parked();
-            assert_eq!(
-                input.read_with(visual, |i, _| i.selected_range()),
-                0..source.len(),
-                "{mode}: {select_all_key} selects entire document"
-            );
-        }
     }
 }

@@ -67,12 +67,13 @@ steps:
     wait: 0.5
   - id: inbox-menu
     click: [1312, 22]
+    type: inbox
     hover: [700, 400]
     wait: 2.5
     region: [900, 30, 466, 600]
     text: Inbox
   - id: capture-is-pending
-    click: [1126, 74]
+    keys: [Return]
     wait: 2.5
     region: [550, 85, 265, 140]
     text: Field capture
@@ -103,12 +104,13 @@ steps:
     text: Remove from Inbox
   - id: return-to-inbox-menu
     click: [1312, 22]
+    type: inbox
     hover: [700, 400]
     wait: 2.5
     region: [900, 30, 466, 600]
     text: Inbox
   - id: undo-restores-the-row
-    click: [1126, 74]
+    keys: [Return]
     wait: 2.5
     region: [550, 85, 265, 140]
     text: Field capture

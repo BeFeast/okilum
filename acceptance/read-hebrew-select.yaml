@@ -1,0 +1,92 @@
+# #4413: in Read, a drag over right-to-left text selects the text under the
+# pointer. The highlight is under that text and not beside it, over two rows
+# too, and the copy of a link, pasted in Edit, is the text of the link.
+# The strips counted are above the letters, whose edges have colours of their own.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+note: |
+  Harbor ledger
+
+  נמל קטן על החוף [ומגדלור גבוה](Tower.md) שמאיר את הים בלילה
+
+  נמל קטן על החוף ומגדלור גבוה שמאיר את הים בלילה לכל הספינות החוזרות הביתה אחרי מסע ארוך מאוד מעבר לים הגדול נמל קטן על החוף ומגדלור גבוה שמאיר את הים בלילה
+
+  Last words
+
+region: [290, 90, 780, 640]
+ready_text: Harbor ledger
+steps:
+  - id: before
+    wait: 1
+    text: [Harbor ledger, Last words]
+    pixels: {region: [340, 183, 690, 3], expression: 'b-r>0.1 && r>0.6 ? 1 : 0', min: 0, max: 0}
+  - id: drag-words
+    # The three words after the link, from the right.
+    drag: [806, 196, 716, 196]
+    wait: 1
+    text: Last words
+    pixels: {region: [720, 183, 84, 3], expression: 'b-r>0.1 && r>0.6 ? 1 : 0', min: 252, max: 252}
+  - id: words-right-of-them
+    text: Last words
+    pixels: {region: [812, 183, 210, 3], expression: 'b-r>0.1 && r>0.6 ? 1 : 0', min: 0, max: 0}
+  - id: words-left-of-them
+    text: Last words
+    pixels: {region: [660, 183, 48, 3], expression: 'b-r>0.1 && r>0.6 ? 1 : 0', min: 0, max: 0}
+  - id: drag-rows
+    # From the middle of the first row to the second one.
+    drag: [700, 238, 800, 265]
+    wait: 1
+    text: Last words
+    pixels: {region: [400, 226, 280, 3], expression: 'b-r>0.1 && r>0.6 ? 1 : 0', min: 840, max: 840}
+  - id: rows-before-the-press
+    text: Last words
+    pixels: {region: [720, 226, 300, 3], expression: 'b-r>0.1 && r>0.6 ? 1 : 0', min: 0, max: 0}
+  - id: rows-up-to-the-release
+    text: Last words
+    pixels: {region: [820, 255, 190, 3], expression: 'b-r>0.1 && r>0.6 ? 1 : 0', min: 570, max: 570}
+  - id: rows-after-the-release
+    text: Last words
+    pixels: {region: [360, 255, 420, 3], expression: 'b-r>0.1 && r>0.6 ? 1 : 0', min: 0, max: 0}
+  - id: drag-link
+    drag: [897, 196, 812, 196]
+    wait: 1
+    text: Last words
+    pixels: {region: [816, 183, 78, 3], expression: 'b-r>0.1 && r>0.6 ? 1 : 0', min: 234, max: 234}
+  - id: link-right-of-it
+    text: Last words
+    pixels: {region: [903, 183, 120, 3], expression: 'b-r>0.1 && r>0.6 ? 1 : 0', min: 0, max: 0}
+  - id: link-left-of-it
+    text: Last words
+    pixels: {region: [660, 183, 148, 3], expression: 'b-r>0.1 && r>0.6 ? 1 : 0', min: 0, max: 0}
+  - id: copy
+    keys: [c]
+    mods: [ctrl]
+  - id: edit
+    keys: [e]
+    mods: [ctrl]
+    wait: 2
+    text: Last words
+  - id: end
+    keys: [End]
+    mods: [ctrl]
+  - id: paste
+    keys: [v]
+    mods: [ctrl]
+    wait: 1
+  - id: save
+    keys: [s]
+    mods: [ctrl]
+    wait: 1.5
+    vault_text:
+      scenario.md: |-
+        Harbor ledger
+
+        נמל קטן על החוף [ומגדלור גבוה](Tower.md) שמאיר את הים בלילה
+
+        נמל קטן על החוף ומגדלור גבוה שמאיר את הים בלילה לכל הספינות החוזרות הביתה אחרי מסע ארוך מאוד מעבר לים הגדול נמל קטן על החוף ומגדלור גבוה שמאיר את הים בלילה
+
+        Last words
+        ומגדלור גבוה

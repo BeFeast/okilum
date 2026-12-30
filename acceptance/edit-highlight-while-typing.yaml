@@ -1,0 +1,82 @@
+# Issue #3564 / PR #4070: in Edit (Source) mode, continuous typing (< 100 ms
+# between keys for > 1 s) must still update Markdown heading, bold, and fenced
+# Rust keyword syntax highlighting within the max-wait cap during typing and
+# within 400 ms after the last key, without affecting Live Preview rendering.
+note: |
+  Intro normword.
+appearance: light
+preferences: {note_open_mode: read}
+region: [292, 100, 782, 560]
+ready_text: Intro normword
+steps:
+  - id: enter-source
+    keys: [e]
+    mods: [ctrl]
+    wait: 1.0
+    text: Intro normword
+
+  - id: go-to-end
+    keys: [End]
+    mods: [ctrl]
+    wait: 0.3
+
+  # Type continuously at 70 ms per key (~5.4 s total, > 1 s, < 100 ms/key),
+  # using ONLY text-mutating keys (no cursor-movement pause that could exceed
+  # PARSE_DEBOUNCE = 150 ms):
+  #   \n# heading\n**a boldword b**\n```rust\nlet value = x;\n```\nplain tail + 24 chars
+  # At wait: 4.0 s, heading, boldword, and the Rust fence finished ~0.6 s ago
+  # while the trailing "plain tail..." burst is still actively typing every
+  # 70 ms (< PARSE_DEBOUNCE = 150 ms). Without PARSE_MAX_WAIT, the restarting
+  # debounce starves and none of the new constructs are styled during typing;
+  # with PARSE_MAX_WAIT (250 ms), heading, boldword, and Rust `let` are styled.
+  - id: during-continuous-typing
+    key_sequence: [
+      Return, 70,
+      numbersign, 70, space, 70, h, 70, e, 70, a, 70, d, 70, i, 70, n, 70, g, 70, Return, 70,
+      asterisk, 70, asterisk, 70, a, 70, space, 70, b, 70, o, 70, l, 70, d, 70, w, 70, o, 70, r, 70, d, 70, space, 70, b, 70, asterisk, 70, asterisk, 70, Return, 70,
+      grave, 70, grave, 70, grave, 70, r, 70, u, 70, s, 70, t, 70, Return, 70,
+      l, 70, e, 70, t, 70, space, 70, v, 70, a, 70, l, 70, u, 70, e, 70, space, 70, equal, 70, space, 70, x, 70, semicolon, 70, Return, 70,
+      grave, 70, grave, 70, grave, 70, Return, 70,
+      p, 70, l, 70, a, 70, i, 70, n, 70, space, 70,
+      t, 70, a, 70, i, 70, l, 70,
+      a, 70, b, 70, c, 70, d, 70, e, 70, f, 70, g, 70, h, 70, i, 70, j, 70, k, 70, l, 70,
+      m, 70, n, 70, o, 70, p, 70, q, 70, r, 70, s, 70, t, 70, u, 70, v, 70, w, 70, z
+    ]
+    wait: 4.0
+    text: [heading, boldword, let, value]
+    # Proof that typing is still in progress (end of sequence not yet reached).
+    text_absent: rstuvwz
+    word_pixels:
+      # Light theme title & keyword colour (#0433FF): strict blue ink avoids
+      # subpixel LCD fringing on regular dark text (normword = ~1 px).
+      - {word: heading, expression: &blue 'b-r>0.55 && b>0.70 ? 1 : 0', min: 80}
+      - {word: let, expression: *blue, min: 25}
+      # Control: plain regular-weight word has no blue syntax ink.
+      - {word: normword, expression: *blue, max: 5}
+      # Bold (boldword inside **a boldword b**, font_weight 700) carries
+      # significantly more dark ink than the regular-weight 8-letter control
+      # word (normword ~42 px).
+      - {word: boldword, expression: &ink 'r<0.35 && g<0.35 && b<0.35 ? 1 : 0', min: 75}
+      - {word: normword, expression: *ink, min: 20, max: 60}
+
+  # Wait for the continuous key sequence to finish, then assert within a
+  # bounded 400 ms after the last key that all three constructs are styled.
+  - id: after-typing-bounded
+    finish_key_sequence: true
+    wait: 0.4
+    text: [heading, boldword, let, value, plain, rstuvwz]
+    word_pixels:
+      - {word: heading, expression: *blue, min: 80}
+      - {word: let, expression: *blue, min: 25}
+      - {word: plain, expression: *blue, max: 5}
+      - {word: normword, expression: *blue, max: 5}
+      - {word: boldword, expression: *ink, min: 75}
+      - {word: normword, expression: *ink, min: 20, max: 60}
+
+  # Switch to Live Preview (Ctrl+Shift+E) to verify Live Preview rendering of
+  # the typed Markdown + Rust fence is unaffected.
+  - id: live-preview
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 0.8
+    text: [heading, boldword, let, value, plain]

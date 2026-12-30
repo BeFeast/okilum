@@ -30,13 +30,20 @@ pub fn replacements(
 /// lines; pairing the cached events never reads unchanged source bytes.
 #[derive(Clone)]
 pub struct Inventory {
-    rows: Vec<Row>,
+    rows: std::sync::Arc<[ShiftedRow]>,
+    shift: isize,
+}
+#[derive(Clone)]
+struct ShiftedRow {
+    row: std::sync::Arc<Row>,
+    shift: isize,
 }
 #[derive(Clone)]
 struct Row {
     range: Range<usize>,
     blank: bool,
-    russian: Vec<Range<usize>>,
+    /// Relative byte offsets of 2-byte UTF-8 Cyrillic letters inside this row.
+    russian: Vec<u32>,
     events: Vec<Event>,
 }
 #[derive(Clone)]
@@ -52,18 +59,30 @@ enum EventKind {
     Open(char),
     Close(char),
 }
+
+#[inline]
+fn shift_range(range: &Range<usize>, shift: isize) -> Range<usize> {
+    range.start.wrapping_add_signed(shift)..range.end.wrapping_add_signed(shift)
+}
+
 impl Inventory {
     pub fn new(source: &str, origin: usize, boundary: impl Fn(&Range<usize>) -> bool) -> Self {
         let mut at = origin;
-        let rows = source
+        let rows: Vec<ShiftedRow> = source
             .split_inclusive('\n')
             .map(|line| {
                 let row = lex(line, at, &boundary);
                 at += line.len();
-                row
+                ShiftedRow {
+                    row: std::sync::Arc::new(row),
+                    shift: 0,
+                }
             })
             .collect();
-        Self { rows }
+        Self {
+            rows: rows.into(),
+            shift: 0,
+        }
     }
     pub fn remap(
         &self,
@@ -72,58 +91,46 @@ impl Inventory {
         edit: &okilum_core::source_projection::revision::Edit,
         boundary: impl Fn(&Range<usize>) -> bool,
     ) -> Self {
-        let mut rows: Vec<_> = self
-            .rows
-            .iter()
-            .filter(|r| r.range.end <= old_lines.start)
-            .cloned()
-            .collect();
-        rows.extend(Self::new(new_lines, old_lines.start, boundary).rows);
-        rows.extend(
-            self.rows
-                .iter()
-                .filter(|r| r.range.start >= old_lines.end)
-                .map(|r| {
-                    let map = |r: &Range<usize>| edit.forward(r.start)..edit.forward(r.end);
-                    Row {
-                        range: map(&r.range),
-                        blank: r.blank,
-                        russian: r.russian.iter().map(map).collect(),
-                        events: r
-                            .events
-                            .iter()
-                            .map(|e| Event {
-                                range: map(&e.range),
-                                context: map(&e.context),
-                                ..e.clone()
-                            })
-                            .collect(),
-                    }
-                }),
-        );
-        Self { rows }
-    }
-    pub fn shifted(&self, map: impl Fn(usize) -> usize) -> Self {
-        let range = |r: &Range<usize>| map(r.start)..map(r.end);
+        let delta = edit.inserted as isize - edit.old.len() as isize;
+        let mut rows: Vec<ShiftedRow> = Vec::with_capacity(self.rows.len() + 2);
+        for sr in self.rows.iter() {
+            let eff_shift = self.shift + sr.shift;
+            let eff_end = sr.row.range.end.wrapping_add_signed(eff_shift);
+            if eff_end <= old_lines.start {
+                rows.push(ShiftedRow {
+                    row: std::sync::Arc::clone(&sr.row),
+                    shift: eff_shift,
+                });
+            }
+        }
+        let mut at = old_lines.start;
+        for line in new_lines.split_inclusive('\n') {
+            let row = lex(line, at, &boundary);
+            at += line.len();
+            rows.push(ShiftedRow {
+                row: std::sync::Arc::new(row),
+                shift: 0,
+            });
+        }
+        for sr in self.rows.iter() {
+            let eff_shift = self.shift + sr.shift;
+            let eff_start = sr.row.range.start.wrapping_add_signed(eff_shift);
+            if eff_start >= old_lines.end {
+                rows.push(ShiftedRow {
+                    row: std::sync::Arc::clone(&sr.row),
+                    shift: eff_shift + delta,
+                });
+            }
+        }
         Self {
-            rows: self
-                .rows
-                .iter()
-                .map(|r| Row {
-                    range: range(&r.range),
-                    blank: r.blank,
-                    russian: r.russian.iter().map(range).collect(),
-                    events: r
-                        .events
-                        .iter()
-                        .map(|e| Event {
-                            range: range(&e.range),
-                            context: range(&e.context),
-                            ..e.clone()
-                        })
-                        .collect(),
-                })
-                .collect(),
+            rows: rows.into(),
+            shift: 0,
+        }
+    }
+    pub fn shifted_by(&self, delta: isize) -> Self {
+        Self {
+            rows: std::sync::Arc::clone(&self.rows),
+            shift: self.shift + delta,
         }
     }
     pub fn replacements(
@@ -131,39 +138,54 @@ impl Inventory {
         eligible: impl Fn(&Range<usize>) -> bool,
     ) -> Vec<(Range<usize>, Cow<'static, str>)> {
         let mut out = Vec::new();
-        for paragraph in self.rows.split(|r| r.blank) {
-            let russian = paragraph
-                .iter()
-                .any(|row| row.russian.iter().any(&eligible));
+        for paragraph in self.rows.split(|r| r.row.blank) {
+            let mut russian: Option<bool> = None;
             let mut double = None;
             let mut single = None;
-            for event in paragraph.iter().flat_map(|r| &r.events) {
-                let admitted = event.boundary && eligible(&event.range) && eligible(&event.context);
-                match event.kind {
-                    EventKind::Fixed(ref glyph) if admitted => {
-                        out.push((event.range.clone(), glyph.clone()))
-                    }
-                    EventKind::Open(ch) => {
-                        let pending = if ch == '"' { &mut double } else { &mut single };
-                        *pending = Some((event.range.clone(), admitted));
-                    }
-                    EventKind::Close(ch) => {
-                        let pending = if ch == '"' { &mut double } else { &mut single };
-                        if let Some((open, true)) = pending.take() {
-                            if admitted {
-                                let (left, right) = if ch == '\'' {
-                                    ("‘", "’")
-                                } else if russian {
-                                    ("«", "»")
-                                } else {
-                                    ("“", "”")
-                                };
-                                out.push((open, left.into()));
-                                out.push((event.range.clone(), right.into()));
+            for sr in paragraph {
+                let eff_shift = self.shift + sr.shift;
+                for event in &sr.row.events {
+                    let range = shift_range(&event.range, eff_shift);
+                    let context = shift_range(&event.context, eff_shift);
+                    let admitted = event.boundary && eligible(&range) && eligible(&context);
+                    match event.kind {
+                        EventKind::Fixed(ref glyph) if admitted => out.push((range, glyph.clone())),
+                        EventKind::Open(ch) => {
+                            let pending = if ch == '"' { &mut double } else { &mut single };
+                            *pending = Some((range, admitted));
+                        }
+                        EventKind::Close(ch) => {
+                            let pending = if ch == '"' { &mut double } else { &mut single };
+                            if let Some((open, true)) = pending.take() {
+                                if admitted {
+                                    let (left, right) = if ch == '\'' {
+                                        ("‘", "’")
+                                    } else {
+                                        let is_russian = *russian.get_or_insert_with(|| {
+                                            paragraph.iter().any(|p_sr| {
+                                                let base =
+                                                    p_sr.row.range.start.wrapping_add_signed(
+                                                        self.shift + p_sr.shift,
+                                                    );
+                                                p_sr.row.russian.iter().any(|&rel| {
+                                                    let start = base + rel as usize;
+                                                    eligible(&(start..start + 2))
+                                                })
+                                            })
+                                        });
+                                        if is_russian {
+                                            ("«", "»")
+                                        } else {
+                                            ("“", "”")
+                                        }
+                                    };
+                                    out.push((open, left.into()));
+                                    out.push((range, right.into()));
+                                }
                             }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
         }
@@ -187,19 +209,23 @@ fn lex(source: &str, origin: usize, boundary: &impl Fn(&Range<usize>) -> bool) -
     let mut row = Row {
         range: origin..origin + source.len(),
         blank: source.trim().is_empty(),
-        russian: source
-            .char_indices()
-            .filter(|(_, ch)| {
-                ('а'..='я').contains(ch) || ('А'..='Я').contains(ch) || *ch == 'ё' || *ch == 'Ё'
-            })
-            .map(|(at, ch)| global(at..at + ch.len_utf8()))
-            .collect(),
+        russian: Vec::new(),
         events: Vec::new(),
     };
     let mut at = 0;
     while at < source.len() {
         let tail = &source[at..];
         let ch = tail.chars().next().unwrap();
+        if ('а'..='я').contains(&ch) || ('А'..='Я').contains(&ch) || ch == 'ё' || ch == 'Ё' {
+            debug_assert_eq!(ch.len_utf8(), 2);
+            row.russian.push(at as u32);
+            at += 2;
+            continue;
+        }
+        if !matches!(ch, '<' | '&' | '.' | '-' | '"' | '\'') {
+            at += ch.len_utf8();
+            continue;
+        }
         let escaped = source[..at]
             .bytes()
             .rev()
@@ -210,23 +236,16 @@ fn lex(source: &str, origin: usize, boundary: &impl Fn(&Range<usize>) -> bool) -
         // A mid-row `<br>` the classifier admitted draws a line break; a
         // character reference draws its character (#3259). Row-edge tags
         // are concealed markers, never eligible here.
-        let reference = (ch == '&')
-            .then(|| okilum_core::source_classifier::character_reference(tail))
-            .flatten();
-        let (len, glyph): (usize, Option<Cow<'static, str>>) =
-            if let Some(len) = okilum_core::source_classifier::break_tag(tail) {
-                (len, Some("\n".into()))
-            } else if let Some((len, decoded)) = reference {
-                (len, Some(decoded.into()))
-            } else if tail.starts_with("...") {
-                (3, Some("…".into()))
-            } else if tail.starts_with("---") {
-                (3, Some("—".into()))
-            } else if tail.starts_with("--") {
-                (2, Some("—".into()))
-            } else {
-                (ch.len_utf8(), None)
-            };
+        let (len, glyph): (usize, Option<Cow<'static, str>>) = match ch {
+            '<' => okilum_core::source_classifier::break_tag(tail)
+                .map_or((1, None), |len| (len, Some("\n".into()))),
+            '&' => okilum_core::source_classifier::character_reference(tail)
+                .map_or((1, None), |(len, decoded)| (len, Some(decoded.into()))),
+            '.' if tail.starts_with("...") => (3, Some("…".into())),
+            '-' if tail.starts_with("---") => (3, Some("—".into())),
+            '-' if tail.starts_with("--") => (2, Some("—".into())),
+            _ => (1, None),
+        };
         let range = at..at + len;
         if !escaped {
             let event = if let Some(glyph) = glyph {

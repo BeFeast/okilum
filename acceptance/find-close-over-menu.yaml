@@ -1,0 +1,32 @@
+# #4236: the Find bar floats over the note header, and its ✕ covers the "…"
+# button. One click on ✕ closes Find and must not open that menu; before the fix
+# the menu opened on the same click. The last step clicks the uncovered button.
+# The menu is recognised by rows that OCR reads reliably in this layout; it reads
+# the first one as "Revealin sidebar", which would hide an open menu.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+note: |
+  # Cedar notebook
+
+  Cedar forest trail.
+region: [280, 40, 1086, 722]
+ready_text: Cedar forest trail
+steps:
+  - id: open-find
+    keys: [f]
+    mods: [ctrl]
+    wait: 0.6
+    text: Find in note
+    text_absent: Copy Okilum link
+  - id: close-find-only
+    click: [1052, 71]
+    wait: 0.8
+    text: Cedar forest trail
+    text_absent: [Find in note, Copy Okilum link, Show in File Manager]
+  - id: menu-button-still-works
+    click: [1058, 69]
+    wait: 0.8
+    text: Copy Okilum link

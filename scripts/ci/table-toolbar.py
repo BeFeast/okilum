@@ -11,12 +11,15 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / 'target/table-toolbar-controls'
 OUT.mkdir(parents=True, exist_ok=True)
-BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib',
-        '--features', 'data-view-native-harness']
+# table2812_ runs from the reader-test-support integration target
+# tests/reader.rs (#3983, #4016).
+TARGET = 'reader'
+BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--test', TARGET,
+        '--features', 'data-view-native-harness,reader-test-support']
 if '--release' in sys.argv:
     BASE.append('--release')
 if '--linux-sprint' in sys.argv:
-    BASE[BASE.index('data-view-native-harness')] = 'linux-sprint,data-view-native-harness'
+    BASE[BASE.index('data-view-native-harness,reader-test-support')] = 'linux-sprint,data-view-native-harness,reader-test-support'
 if '--shell-no-opt' in sys.argv:
     BASE.extend(['--config', 'profile.release.package.okilum-shell.opt-level=0'])
 ENV = {k:v for k,v in os.environ.items() if k != 'OKILUM_TABLE2812_CONTROL'}
@@ -76,11 +79,21 @@ CONTROLS = [
  ('window-sized-compact', 'narrow_header_and_measured_compact_pane_keep_controls_inside'),
 ]
 try:
-    edit('main.rs', 'fn main() {', '''#[cfg(test)]
+    # The tests link the app's lib built without cfg(test) (#3983), so this
+    # control is not cfg(test) either.
+    edit('lib.rs', 'mod diagnostic_io;', '''mod diagnostic_io;
+
+#[allow(dead_code)]
+fn table2812_control(name: &str) -> bool {
+    std::env::var("OKILUM_TABLE2812_CONTROL").is_ok_and(|v|v==name)
+}''', crate='okilum-shell')
+    # Toasts moved into okilum-shell-platform (#3234); the app's test binary
+    # compiles it as a plain dependency, so this control is not cfg(test).
+    edit('lib.rs', 'pub mod hooks;', '''#[allow(dead_code)]
 fn table2812_control(name: &str) -> bool {
     std::env::var("OKILUM_TABLE2812_CONTROL").is_ok_and(|v|v==name)
 }
-fn main() {''', crate='okilum-shell')
+pub mod hooks;''', crate='okilum-shell-platform')
     edit('lib.rs', 'pub mod hooks;', '''#[allow(dead_code)]
 pub(crate) fn table2812_control(name: &str) -> bool {
     std::env::var("OKILUM_TABLE2812_CONTROL").is_ok_and(|v|v==name)
@@ -89,7 +102,10 @@ pub mod hooks;''')
     edit('reader_code_file.rs', 'if initial == View::Raw {', 'if initial == View::Raw || crate::table2812_control("eager-raw") {')
     edit('reader_code_file/view.rs', 'if focused_table && self.view != View::Table {', 'if focused_table && self.view != View::Table && !crate::table2812_control("strand-focus") {')
     edit('reader_code_file/toolbar.rs', 'None => table_chrome.state = Some(own),', 'None if crate::table2812_control("drop-lock") => {}\n                        None => table_chrome.state = Some(own),')
-    edit('reader_code_file/toolbar.rs', 'None => chrome.state = Some(warning),', 'None if crate::table2812_control("hidden-table-badge") => {}\n                None => chrome.state = Some(warning),')
+    # The failed-table fallback can already hold a state, so the badge may land
+    # in either arm: drop it from both.
+    edit('reader_code_file/toolbar.rs', '            match chrome.state {\n                Some(_) => chrome.badges.push(warning),\n                None => chrome.state = Some(warning),\n            }',
+         '            if !crate::table2812_control("hidden-table-badge") {\n            match chrome.state {\n                Some(_) => chrome.badges.push(warning),\n                None => chrome.state = Some(warning),\n            }\n            }')
     edit('reader_code_file/loading.rs', '        if reader_delimited::eligible(&self.rel)\n            && self.view == View::Raw\n            && self.table.is_some()', '        if !crate::table2812_control("raw-before-admission")\n            && reader_delimited::eligible(&self.rel)\n            && self.view == View::Raw\n            && self.table.is_some()')
     edit('reader_code_file.rs', '        if reader_delimited::eligible(&self.rel) {\n            None', '        if reader_delimited::eligible(&self.rel) && !crate::table2812_control("csv-edit-cap") {\n            None')
     edit('reader_delimited.rs', '        self.projection_cancel\n            .store(true, std::sync::atomic::Ordering::Relaxed);', '        if !crate::table2812_control("scan-survives-close") {\n            self.projection_cancel\n                .store(true, std::sync::atomic::Ordering::Relaxed);\n        }')
@@ -116,7 +132,7 @@ pub mod hooks;''')
     edit('reader_code_file/loading.rs', 'this.apply_view(View::Raw, window, cx);', 'if !crate::table2812_control("no-raw-fallback") {this.apply_view(View::Raw, window, cx);}')
     edit(chrome, 'if !self.json() {', 'if !self.json() || crate::table2812_control("json-header-toggle") {')
     edit('reader_viewer_chrome.rs', 'reader.selected_title(),', 'reader.selected_title()+&if crate::table2812_control("query-in-header-key") {reader.viewer_find_target(cx).map(|f|f.input.read(cx).value().to_string()).unwrap_or_default()} else {String::new()},', crate='okilum-shell')
-    edit('reader_toast.rs', 'pub(super) fn duckdb_error(message: String, window: &mut Window, cx: &mut App) {', 'pub(super) fn duckdb_error(message: String, window: &mut Window, cx: &mut App) {\n    if crate::table2812_control("no-duckdb-toast") {return;}', crate='okilum-shell')
+    edit('reader_toast.rs', 'pub fn duckdb_error(message: String, window: &mut Window, cx: &mut App) {', 'pub fn duckdb_error(message: String, window: &mut Window, cx: &mut App) {\n    if crate::table2812_control("no-duckdb-toast") {return;}', crate='okilum-shell-platform')
     edit('reader_code_file/view.rs', 'reader_ui_state::set_code_view(kind, view, cx);', 'if !crate::table2812_control("no-view-memory") {reader_ui_state::set_code_view(kind, view, cx);}')
     edit('reader_code_file/view.rs', 'self.source_bytes.is_some_and(|n| n as u64 > MAX_BYTES)', 'self.source_bytes.is_some_and(|n| n as u64 > MAX_BYTES) && !crate::table2812_control("no-raw-cap")')
     edit('reader_code_file.rs', '&chrome,\n                        bounds.size.width.as_f32(),', '&chrome,\n                        if crate::table2812_control("window-sized-compact") {window.viewport_size().width.as_f32()} else {bounds.size.width.as_f32()},')
@@ -127,7 +143,7 @@ pub mod hooks;''')
     result = run('compile', BASE + ['--no-run', '--message-format=json-render-diagnostics'])
     assert result.returncode == 0, 'compiled controls must build'
     rows = [json.loads(s) for s in result.stdout.splitlines() if s.startswith('{')]
-    binary = next(x['executable'] for x in rows if x.get('reason')=='compiler-artifact' and x.get('executable') and x.get('profile',{}).get('test') and x['target']['name'] == 'okilum_shell')
+    binary = next(x['executable'] for x in rows if x.get('reason')=='compiler-artifact' and x.get('executable') and x.get('profile',{}).get('test') and x['target']['name'] == TARGET)
     result = run('positive', [binary, 'table2812_', '--nocapture', '--test-threads=1'])
     assert result.returncode == 0 and re.search(r'test result: ok\. (1[7-9]|[2-9]\d) passed; 0 failed', result.stdout)
     for control, suffix in CONTROLS:

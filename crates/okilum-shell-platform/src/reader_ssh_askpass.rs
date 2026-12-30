@@ -4,6 +4,8 @@
 //! this window appears only when OpenSSH runs `SSH_ASKPASS`. Closing the
 //! window, Escape or Cancel answers nothing and the connection fails.
 use crate::prelude::*;
+#[cfg(unix)]
+use okilum_shell_kit::wrapped_label::wrapped_label;
 
 #[cfg(unix)]
 use okilum_core::ssh_askpass::{Kind, Request};
@@ -62,10 +64,13 @@ fn show(request: Request, cx: &mut App) {
         window.activate_window();
         cx.new(|cx| Root::new(prompt, window, cx))
     });
-    // On failure the request was dropped with the closure: Cancel.
-    if let Err(error) = opened {
-        diagnostic_error!("SSH askpass window: {error}");
-    }
+    cx.spawn(async move |_| {
+        // On failure the request was dropped with the closure: Cancel.
+        if let Err(error) = opened.await {
+            diagnostic_error!("SSH askpass window: {error}");
+        }
+    })
+    .detach();
 }
 
 #[cfg(unix)]
@@ -187,8 +192,8 @@ impl Render for Prompt {
                     .gap_2()
                     .children(
                         self.lines
-                            .iter()
-                            .map(|line| div().text_sm().whitespace_normal().child(line.clone())),
+                            .iter().enumerate()
+                            .map(|(index, line)| div().text_sm().whitespace_normal().child(wrapped_label(("ssh-prompt", index), line.clone()))),
                     )
                     .children(self.input.as_ref().map(|input| Input::new(input).w_full()))
                     .child(div().text_xs().text_color(muted).child(if confirm {

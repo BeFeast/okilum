@@ -35,7 +35,7 @@ impl SidePanel {
 
     fn new(reader: &Entity<Reader>, left: bool, cx: &mut Context<Self>) -> Self {
         let file_outline =
-            (!left).then(|| cx.new(|_| reader_right_panel::file_outline::View::new()));
+            (!left).then(|| cx.new(|_| reader_right_panel::file_outline::View::default()));
         let outline_observer = file_outline
             .as_ref()
             .map(|outline| cx.observe(outline, |_, _, cx| cx.notify()));
@@ -109,12 +109,14 @@ impl Render for SidePanel {
                 if left {
                     reader.render_sidebar(window, cx)
                 } else if let Some(outline) = file_outline.filter(|_| {
-                    reader.pane.file_preview.is_some() && reader.active_timeline().is_none()
+                    reader.pane.file_preview.is_some()
+                        && reader.visible_right_dock_panel()
+                            != reader_layout::DockPanelId::NoteHistory
                 }) {
                     reader_right_panel::render_file(reader, outline, cx)
                 } else {
                     if let Some(outline) = &self.file_outline {
-                        reader_right_panel::file_outline::View::bind(outline, reader, cx);
+                        reader_right_panel::file_outline::bind(outline, reader, cx);
                     }
                     reader.render_right_panel(cx)
                 }
@@ -139,6 +141,13 @@ pub(super) fn cache_panels() -> bool {
     CACHE_IN_TESTS.with(std::cell::Cell::get)
 }
 
+/// Draws the panels through the cache in tests (`tests::CachedPanels`, and
+/// the reader-test-support harnesses).
+#[cfg(any(test, feature = "reader-test-support"))]
+pub(crate) fn set_cache_in_tests(cached: bool) {
+    CACHE_IN_TESTS.with(|cache| cache.set(cached));
+}
+
 #[cfg(not(any(test, feature = "reader-test-support")))]
 pub(super) fn cache_panels() -> bool {
     true
@@ -146,7 +155,7 @@ pub(super) fn cache_panels() -> bool {
 
 impl Reader {
     /// The panel's cached view (made with the Reader, see [`SidePanel::pair`]).
-    pub(super) fn side_panel(&self, left: bool) -> AnyElement {
+    pub(super) fn side_panel(&self, left: bool, window: &Window, cx: &App) -> AnyElement {
         let Some(panel) = &self.side_panels[usize::from(!left)] else {
             return div().into_any_element();
         };
@@ -167,6 +176,12 @@ impl Reader {
                     move |cx| weak_panel.upgrade()?.read(cx).file_outline.clone(),
                 ))
                 .into_any_element()
+        } else if self.shows_notes_sidebar() {
+            v_flex()
+                .size_full()
+                .child(self.open_drafts_panel(window, cx))
+                .child(div().flex_1().min_h_0().w_full().child(panel))
+                .into_any_element()
         } else {
             panel
         }
@@ -176,9 +191,7 @@ impl Reader {
     /// top of the note, which moves without a Reader notify while scrolling.
     pub(super) fn sync_outline_section(&mut self, cx: &mut Context<Self>) {
         if let Some(editing) = &self.pane.editing {
-            if self.draft_outline.snapshot.is_pending()
-                || editing.input().read(cx).top_visible_line().is_none()
-            {
+            if self.draft_outline.snapshot.is_pending() || editing.top_visible_line(cx).is_none() {
                 // Keep the last highlighted section while the background draft
                 // outline or editor layout is updating instead of flickering
                 // Some(s) -> None -> Some(s) and redrawing the right panel
@@ -228,13 +241,13 @@ pub(super) mod tests {
     pub(crate) struct CachedPanels;
     impl CachedPanels {
         pub(crate) fn on() -> Self {
-            CACHE_IN_TESTS.with(|cache| cache.set(true));
+            set_cache_in_tests(true);
             Self
         }
     }
     impl Drop for CachedPanels {
         fn drop(&mut self) {
-            CACHE_IN_TESTS.with(|cache| cache.set(false));
+            set_cache_in_tests(false);
         }
     }
 
@@ -302,7 +315,7 @@ pub(super) mod tests {
             .debug_bounds("reader-document")
             .expect("the document is drawn");
         let wheel = |visual: &mut VisualTestContext, pixels: f32| {
-            visual.simulate_event(ScrollWheelEvent {
+            visual.simulate_event(ScrollEvent {
                 position: point(document.center().x, document.top() + px(200.)),
                 delta: ScrollDelta::Pixels(point(px(0.), px(-pixels))),
                 ..Default::default()

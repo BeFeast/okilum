@@ -5,12 +5,15 @@ import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
-COMMAND = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib']
+SHELL = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--features', 'reader-test-support']
+FORMAT = SHELL + ['--test', 'reader']
+EDITOR = ['cargo', 'test', '--locked', '-p', 'okilum-shell-editor', '--lib']
+KEYMAP = SHELL + ['--test', 'reader']
 PREFIX = 'reader_editor::format::key_tests::quote_2625_'
 
 
-def run(name, *args):
-    result = subprocess.run(COMMAND + [name, '--', *args], cwd=ROOT,
+def run(name, *args, command=FORMAT):
+    result = subprocess.run(command + [name, '--', *args], cwd=ROOT,
                             capture_output=True, text=True, timeout=1200)
     print(result.stdout, end='', flush=True)
     print(result.stderr, end='', flush=True)
@@ -39,10 +42,11 @@ def main():
     finally:
         path.write_bytes(original)
         assert path.read_bytes() == original
-    inventory = run('quote_2625_', '--list')
-    assert inventory.returncode == 0
-    assert len(re.findall(r'^.*quote_2625_.*: test$', inventory.stdout, re.M)) >= 5
-    assert run('quote_2625_', '--nocapture', '--test-threads=1').returncode == 0
+    for command, minimum in ((FORMAT, 2), (EDITOR, 3), (KEYMAP, 1)):
+        inventory = run('quote_2625_', '--list', command=command)
+        assert inventory.returncode == 0
+        assert len(re.findall(r'^.*quote_2625_.*: test$', inventory.stdout, re.M)) >= minimum
+        assert run('quote_2625_', '--nocapture', '--test-threads=1', command=command).returncode == 0
     print('QUOTE_RESTORED_PASS', flush=True)
 
 

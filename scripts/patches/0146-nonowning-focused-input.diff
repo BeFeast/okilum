@@ -1,77 +1,9 @@
---- a/crates/component/src/input/state.rs
-+++ b/crates/component/src/input/state.rs
-@@ -1,4 +1,4 @@
--use gpui::{App, Entity, FocusHandle, Focusable as _, SharedString, Window};
-+use gpui::{App, Entity, FocusHandle, Focusable as _, SharedString, WeakEntity, Window};
- use gpui_base::OtpState;
- use ropey::Rope;
- 
-@@ -25,6 +25,26 @@
-     Otp(Entity<OtpState>),
- }
- 
-+/// Window focus metadata must not extend an input's actual owning lifetime.
-+#[derive(Debug, Clone, PartialEq, Eq)]
-+pub(crate) enum WeakInputState {
-+    Input(WeakEntity<InputState>),
-+    Textarea(WeakEntity<TextareaState>),
-+    Editor(WeakEntity<EditorState>),
-+    Otp(WeakEntity<OtpState>),
-+}
-+
-+impl WeakInputState {
-+    pub(crate) fn upgrade(&self) -> Option<AnyInputState> {
-+        match self {
-+            Self::Input(state) => state.upgrade().map(AnyInputState::Input),
-+            Self::Textarea(state) => state.upgrade().map(AnyInputState::Textarea),
-+            Self::Editor(state) => state.upgrade().map(AnyInputState::Editor),
-+            Self::Otp(state) => state.upgrade().map(AnyInputState::Otp),
-+        }
-+    }
-+}
-+
- /// The three states the [`crate::input::Input`] element can render.
- ///
- /// [`AnyInputState`] also covers `OtpState`, which is a different engine with
-@@ -190,6 +210,14 @@
- }
- 
- impl AnyInputState {
-+    pub(crate) fn downgrade(&self) -> WeakInputState {
-+        match self {
-+            Self::Input(state) => WeakInputState::Input(state.downgrade()),
-+            Self::Textarea(state) => WeakInputState::Textarea(state.downgrade()),
-+            Self::Editor(state) => WeakInputState::Editor(state.downgrade()),
-+            Self::Otp(state) => WeakInputState::Otp(state.downgrade()),
-+        }
-+    }
-     /// Returns the [`InputState`], if this is an `Input` state.
-     pub fn as_input(&self) -> Option<&Entity<InputState>> {
-         match self {
-@@ -278,9 +306,10 @@
- ) {
-     let state = state.into();
-     let focused = state.focus_handle(cx).is_focused(window);
-+    let state = state.downgrade();
-     Root::try_update(window, cx, |root, _, cx| {
-         if focused {
--            root.focused_input = Some(state.clone());
-+            root.focused_input = Some(state);
-         } else if root.focused_input.as_ref() == Some(&state) {
-             root.focused_input = None;
-         }
---- a/crates/component/src/input/mod.rs
-+++ b/crates/component/src/input/mod.rs
-@@ -42,4 +42,5 @@
- pub use number_input::{NumberInput, NumberInputEvent, NumberStep, StepAction};
- pub use otp_input::*;
- pub use state::AnyInputState;
-+pub(crate) use state::WeakInputState;
- pub use textarea::Textarea;
+diff --git a/crates/component/src/input/input.rs b/crates/component/src/input/input.rs
+index aa4a8c2..e996ceb 100644
 --- a/crates/component/src/input/input.rs
 +++ b/crates/component/src/input/input.rs
-@@ -991,22 +991,31 @@
-         ];
+@@ -1628,13 +1628,25 @@ mod tests {
+             vec![input.into(), textarea.into(), editor.into(), otp.into()];
          for expected in cases {
              cx.update(|window, cx| {
 -                let _ = window.draw(cx);
@@ -83,11 +15,10 @@
 -                let _ = window.draw(cx);
 +                window.draw(cx).clear(cx);
              });
-             assert_eq!(
-                 cx.update(|window, cx| window.focused_input(cx)),
--                Some(expected)
++            assert_eq!(
++                cx.update(|window, cx| window.focused_input(cx)),
 +                Some(expected.clone())
-             );
++            );
 +
 +            // A modal temporarily owns focus, then returns it to this input.
 +            cx.update(|window, cx| window.open_dialog(cx, |dialog, _, _| dialog));
@@ -96,8 +27,10 @@
 +            cx.update(|window, cx| window.close_dialog(cx));
 +            cx.run_until_parked();
 +            cx.update(|window, cx| window.draw(cx).clear(cx));
-+            assert_eq!(cx.update(|window, cx| window.focused_input(cx)), Some(expected));
- 
+             assert_eq!(
+                 cx.update(|window, cx| window.focused_input(cx)),
+                 Some(expected)
+@@ -1643,7 +1655,7 @@ mod tests {
              cx.update(|window, cx| other_focus.clone().focus(window, cx));
              cx.run_until_parked();
              cx.update(|window, cx| {
@@ -106,7 +39,7 @@
              });
              assert_eq!(cx.update(|window, cx| window.focused_input(cx)), None);
          }
-@@ -1018,74 +1027,122 @@
+@@ -1655,83 +1667,133 @@ mod tests {
          use gpui::{AppContext as _, Render};
  
          struct Probe {
@@ -139,92 +72,33 @@
          }
  
          cx.update(crate::init);
--        let mut input = None;
--        let mut other_focus = None;
--        let mut probe_entity = None;
+-        let input_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+-        let other_focus_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+-        let probe_entity_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
 -        let window = cx.update(|cx| {
--            cx.open_window(Default::default(), |window, cx| {
--                let state = cx.new(|cx| InputState::new(window, cx));
--                input = Some(state.clone());
--                let other = cx.focus_handle();
--                other_focus = Some(other.clone());
--                let probe = cx.new(|_| Probe {
--                    input: state,
--                    show_input: true,
--                    other,
-+        for kind in 0..4 {
-+            let mut input = None;
-+            let mut other_focus = None;
-+            let mut probe_entity = None;
-+            let released = std::rc::Rc::new(std::cell::Cell::new(0));
-+            let seen = released.clone();
-+            let mut release_watch = None;
-+            let window = cx.update(|cx| {
-+                cx.open_window(Default::default(), |window, cx| {
-+                    let state: AnyInputState = match kind {
-+                        0 => cx.new(|cx| InputState::new(window, cx)).into(),
-+                        1 => cx
-+                            .new(|cx| crate::input::TextareaState::new(window, cx))
-+                            .into(),
-+                        2 => cx
-+                            .new(|cx| crate::input::EditorState::new(window, cx).language("rust"))
-+                            .into(),
-+                        _ => cx.new(|cx| gpui_base::OtpState::new(6, window, cx)).into(),
-+                    };
-+                    macro_rules! watch {
-+                        ($state:expr) => {
-+                            $state.update(cx, |_, cx| {
-+                                cx.on_release(move |_, _| seen.set(seen.get() + 1))
-+                            })
-+                        };
-+                    }
-+                    release_watch = Some(match &state {
-+                        AnyInputState::Input(s) => watch!(s),
-+                        AnyInputState::Textarea(s) => watch!(s),
-+                        AnyInputState::Editor(s) => watch!(s),
-+                        AnyInputState::Otp(s) => watch!(s),
-+                    });
-+                    input = Some(state.clone());
-+                    let other = cx.focus_handle();
-+                    other_focus = Some(other.clone());
-+                    let probe = cx.new(|_| Probe {
-+                        input: Some(state),
-+                        other,
-+                    });
-+                    probe_entity = Some(probe.clone());
-+                    cx.new(|cx| Root::new(probe, window, cx))
-+                })
-+                .unwrap()
-+            });
-+            let input = input.unwrap();
-+            // Existing GPUI weak handles only: this test also compiles against
-+            // the old registry implementation for its negative control.
-+            let weak: gpui::AnyWeakEntity = match &input {
-+                AnyInputState::Input(s) => s.downgrade().into(),
-+                AnyInputState::Textarea(s) => s.downgrade().into(),
-+                AnyInputState::Editor(s) => s.downgrade().into(),
-+                AnyInputState::Otp(s) => s.downgrade().into(),
-+            };
-+            let probe = probe_entity.unwrap();
-+            let other_focus = other_focus.unwrap();
-+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
-+            visual.update(|window, cx| input.focus_handle(cx).focus(window, cx));
-+            visual.run_until_parked();
-+            visual.update(|window, cx| window.draw(cx).clear(cx));
-+            assert_eq!(
-+                visual.update(|window, cx| window.focused_input(cx)),
-+                Some(input.clone())
-+            );
-+            visual.update(|window, cx| {
-+                probe.update(cx, |probe, cx| {
-+                    probe.input = None;
-+                    cx.notify();
-                 });
--                probe_entity = Some(probe.clone());
--                cx.new(|cx| Root::new(probe, window, cx))
+-            cx.open_window(Default::default(), {
+-                let input_slot = input_slot.clone();
+-                let other_focus_slot = other_focus_slot.clone();
+-                let probe_entity_slot = probe_entity_slot.clone();
+-                move |window, cx| {
+-                    let state = cx.new(|cx| InputState::new(window, cx));
+-                    *input_slot.borrow_mut() = Some(state.clone());
+-                    let other = cx.focus_handle();
+-                    *other_focus_slot.borrow_mut() = Some(other.clone());
+-                    let probe = cx.new(|_| Probe {
+-                        input: state,
+-                        show_input: true,
+-                        other,
+-                    });
+-                    *probe_entity_slot.borrow_mut() = Some(probe.clone());
+-                    cx.new(|cx| Root::new(probe, window, cx))
+-                }
 -            })
--            .unwrap()
 -        });
+-        let window = cx.foreground_executor().block_test(window).unwrap();
+-        let input = input_slot.take();
+-        let other_focus = other_focus_slot.take();
+-        let probe_entity = probe_entity_slot.take();
 -        let input: AnyInputState = input.unwrap().into();
 -        let other_focus = other_focus.unwrap();
 -        let probe = probe_entity.unwrap();
@@ -242,7 +116,78 @@
 -            cx.update(|window, cx| window.focused_input(cx)),
 -            Some(input.clone())
 -        );
--
++        for kind in 0..4 {
++            let input_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
++            let other_focus_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
++            let probe_entity_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
++            let release_watch_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
++            let released = std::rc::Rc::new(std::cell::Cell::new(0));
++            let window = cx.update(|cx| {
++                cx.open_window(Default::default(), {
++                    let input_slot = input_slot.clone();
++                    let other_focus_slot = other_focus_slot.clone();
++                    let probe_entity_slot = probe_entity_slot.clone();
++                    let release_watch_slot = release_watch_slot.clone();
++                    let seen = released.clone();
++                    move |window, cx| {
++                        let state: AnyInputState = match kind {
++                            0 => cx.new(|cx| InputState::new(window, cx)).into(),
++                            1 => cx
++                                .new(|cx| crate::input::TextareaState::new(window, cx))
++                                .into(),
++                            2 => cx
++                                .new(|cx| {
++                                    crate::input::EditorState::new(window, cx).language("rust")
++                                })
++                                .into(),
++                            _ => cx.new(|cx| gpui_base::OtpState::new(6, window, cx)).into(),
++                        };
++                        macro_rules! watch {
++                            ($state:expr) => {
++                                $state.update(cx, |_, cx| {
++                                    cx.on_release(move |_, _| seen.set(seen.get() + 1))
++                                })
++                            };
++                        }
++                        *release_watch_slot.borrow_mut() = Some(match &state {
++                            AnyInputState::Input(s) => watch!(s),
++                            AnyInputState::Textarea(s) => watch!(s),
++                            AnyInputState::Editor(s) => watch!(s),
++                            AnyInputState::Otp(s) => watch!(s),
++                        });
++                        *input_slot.borrow_mut() = Some(state.clone());
++                        let other = cx.focus_handle();
++                        *other_focus_slot.borrow_mut() = Some(other.clone());
++                        let probe = cx.new(|_| Probe {
++                            input: Some(state),
++                            other,
++                        });
++                        *probe_entity_slot.borrow_mut() = Some(probe.clone());
++                        cx.new(|cx| Root::new(probe, window, cx))
++                    }
++                })
++            });
++            let window = cx.foreground_executor().block_test(window).unwrap();
++            let input = input_slot.take().unwrap();
++            let release_watch = release_watch_slot.take();
++            let weak: gpui::AnyWeakEntity = match &input {
++                AnyInputState::Input(s) => s.downgrade().into(),
++                AnyInputState::Textarea(s) => s.downgrade().into(),
++                AnyInputState::Editor(s) => s.downgrade().into(),
++                AnyInputState::Otp(s) => s.downgrade().into(),
++            };
++            let other_focus = other_focus_slot.take().unwrap();
++            let probe = probe_entity_slot.take().unwrap();
++            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
++
++            visual.update(|window, cx| input.focus_handle(cx).focus(window, cx));
++            visual.run_until_parked();
++            visual.update(|window, cx| window.draw(cx).clear(cx));
++            assert_eq!(
++                visual.update(|window, cx| window.focused_input(cx)),
++                Some(input.clone())
++            );
+ 
 -        // Remove the input from the tree while it holds focus and move focus
 -        // elsewhere in the same update (e.g. closing a sidebar containing the
 -        // input) — the input never re-renders to unregister itself.
@@ -250,6 +195,13 @@
 -            probe.update(cx, |probe, cx| {
 -                probe.show_input = false;
 -                cx.notify();
++            // Remove the input from the tree while it holds focus and move focus
++            // elsewhere in the same update — the input never re-renders to unregister.
++            visual.update(|window, cx| {
++                probe.update(cx, |probe, cx| {
++                    probe.input = None;
++                    cx.notify();
++                });
 +                other_focus.focus(window, cx);
              });
 -            other_focus.focus(window, cx);
@@ -260,7 +212,6 @@
 -        });
 -        assert!(!cx.update(|window, cx| window.has_focused_input(cx)));
 -        assert_eq!(cx.update(|window, cx| window.focused_input(cx)), None);
--    }
 +            drop(input);
 +            for _ in 0..3 {
 +                visual.run_until_parked();
@@ -284,39 +235,140 @@
 +            assert_eq!(visual.update(|window, cx| window.focused_input(cx)), None);
 +            drop(release_watch);
 +        }
+     }
+ 
+     #[gpui::test]
+diff --git a/crates/component/src/input/mod.rs b/crates/component/src/input/mod.rs
+index 4296a2b..a206ca2 100644
+--- a/crates/component/src/input/mod.rs
++++ b/crates/component/src/input/mod.rs
+@@ -67,6 +67,7 @@ pub use number_input::{NumberInput, NumberInputEvent, NumberStep, StepAction};
+ pub use otp_input::*;
+ pub use search::{ReplaceAll, ReplaceNext};
+ pub use state::AnyInputState;
++pub(crate) use state::WeakInputState;
+ pub use textarea::Textarea;
+ 
+ pub(crate) fn init(cx: &mut gpui::App) {
+diff --git a/crates/component/src/input/state.rs b/crates/component/src/input/state.rs
+index 69759cb..cf492d4 100644
+--- a/crates/component/src/input/state.rs
++++ b/crates/component/src/input/state.rs
+@@ -1,5 +1,7 @@
+ use crate::root::WindowState;
+-use gpui::{App, Bounds, Entity, FocusHandle, Focusable as _, Pixels, SharedString, Window};
++use gpui::{
++    App, Bounds, Entity, FocusHandle, Focusable as _, Pixels, SharedString, WeakEntity, Window,
++};
+ use gpui_base::OtpState;
+ use ropey::Rope;
+ use std::rc::Rc;
+@@ -26,6 +28,26 @@ pub enum AnyInputState {
+     Otp(Entity<OtpState>),
+ }
+ 
++/// Window focus metadata must not extend an input's actual owning lifetime.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) enum WeakInputState {
++    Input(WeakEntity<InputState>),
++    Textarea(WeakEntity<TextareaState>),
++    Editor(WeakEntity<EditorState>),
++    Otp(WeakEntity<OtpState>),
++}
++
++impl WeakInputState {
++    pub(crate) fn upgrade(&self) -> Option<AnyInputState> {
++        match self {
++            Self::Input(state) => state.upgrade().map(AnyInputState::Input),
++            Self::Textarea(state) => state.upgrade().map(AnyInputState::Textarea),
++            Self::Editor(state) => state.upgrade().map(AnyInputState::Editor),
++            Self::Otp(state) => state.upgrade().map(AnyInputState::Otp),
++        }
++    }
++}
++
+ /// The three states the [`crate::input::Input`] element can render.
+ ///
+ /// [`AnyInputState`] also covers `OtpState`, which is a different engine with
+@@ -292,6 +314,15 @@ impl From<Entity<EditorState>> for TextInputState {
+ }
+ 
+ impl AnyInputState {
++    pub(crate) fn downgrade(&self) -> WeakInputState {
++        match self {
++            Self::Input(state) => WeakInputState::Input(state.downgrade()),
++            Self::Textarea(state) => WeakInputState::Textarea(state.downgrade()),
++            Self::Editor(state) => WeakInputState::Editor(state.downgrade()),
++            Self::Otp(state) => WeakInputState::Otp(state.downgrade()),
++        }
 +    }
 +
- }
+     pub(crate) fn input_bounds(&self, cx: &App) -> Option<Bounds<Pixels>> {
+         match self {
+             Self::Input(state) => Some(state.read(cx).input_bounds()),
+@@ -404,6 +435,7 @@ pub(super) fn sync_focused_input_registry(
+ ) {
+     let state = state.into();
+     let focused = state.focus_handle(cx).is_focused(window);
++    let state = state.downgrade();
+     // Every input syncs as it renders; only one that gains or loses focus
+     // changes the registry, and notifying the window state otherwise would
+     // draw the whole window again on every frame an input renders in.
+@@ -414,7 +446,7 @@ pub(super) fn sync_focused_input_registry(
+     }
+     WindowState::try_update(window, cx, |root, _, cx| {
+         if focused {
+-            root.focused_input = Some(state.clone());
++            root.focused_input = Some(state);
+         } else if root.focused_input.as_ref() == Some(&state) {
+             root.focused_input = None;
+         }
+diff --git a/crates/component/src/menu/context_menu.rs b/crates/component/src/menu/context_menu.rs
+index fa234b9..fcc59a8 100644
+--- a/crates/component/src/menu/context_menu.rs
++++ b/crates/component/src/menu/context_menu.rs
+@@ -597,6 +597,7 @@ fn open_menu(trigger: &Rc<Trigger>, position: Point<Pixels>, window: &mut Window
+             let selection_input =
+                 WindowState::try_update(window, cx, |state, _, _| state.focused_input.clone())
+                     .flatten()
++                    .and_then(|input| input.upgrade())
+                     .filter(|input| input.focus_handle(cx).is_focused(window))
+                     .or(previous_selection_input);
+             // An empty menu is never drawn, so nothing would dismiss it and
+diff --git a/crates/component/src/root.rs b/crates/component/src/root.rs
+index e57aea3..2183a09 100644
 --- a/crates/component/src/root.rs
 +++ b/crates/component/src/root.rs
 @@ -1,7 +1,7 @@
  use crate::{
-     ActiveTheme, ElementExt, Placement, StyledExt,
-     dialog::{ANIMATION_DURATION, Dialog},
--    input::{AnyInputState, Copy},
-+    input::{Copy, WeakInputState},
+     ActiveTheme, ElementExt, Placement,
+     dialog::{ANIMATION_DURATION, Dialog, DialogId, DialogMotion},
+-    input::AnyInputState,
++    input::WeakInputState,
      native_menu::FallbackMenuOverlay,
      notification::{Notification, NotificationList},
      sheet::Sheet,
-@@ -38,7 +38,7 @@
-     view: AnyView,
+@@ -81,7 +81,7 @@ impl Render for WindowStateHost {
+ pub(crate) struct WindowState {
      pub(crate) active_sheet: Option<ActiveSheet>,
      pub(crate) active_dialogs: Vec<ActiveDialog>,
 -    pub(super) focused_input: Option<AnyInputState>,
 +    pub(super) focused_input: Option<WeakInputState>,
      pub notification: Entity<NotificationList>,
      pub(crate) tooltip_overlay: Entity<gpui_base::TooltipOverlay>,
-     pub(crate) native_menu_overlay: Entity<FallbackMenuOverlay>,
+     tooltip_hovered_trigger: Option<GlobalElementId>,
+diff --git a/crates/component/src/window_ext.rs b/crates/component/src/window_ext.rs
+index c2e8e30..186bd06 100644
 --- a/crates/component/src/window_ext.rs
 +++ b/crates/component/src/window_ext.rs
-@@ -221,15 +221,17 @@
+@@ -276,15 +276,17 @@ impl WindowExt for Window {
      }
  
      fn focused_input(&mut self, cx: &mut App) -> Option<AnyInputState> {
--        let state = Root::read(self, cx).focused_input.clone()?;
+-        let state = WindowState::read(self, cx).focused_input.clone()?;
 -        if state.focus_handle(cx).is_focused(self) {
 -            return Some(state);
-+        let registered = Root::read(self, cx).focused_input.clone()?;
++        let registered = WindowState::read(self, cx).focused_input.clone()?;
 +        if let Some(state) = registered.upgrade() {
 +            if state.focus_handle(cx).is_focused(self) {
 +                return Some(state);
@@ -327,7 +379,7 @@
 -        // unregister itself; drop the stale registration lazily.
 +        // Removed inputs need not render again to release their state. Retire
 +        // expired or unfocused metadata lazily without owning the input.
-         Root::try_update(self, cx, |root, _, cx| {
+         WindowState::try_update(self, cx, |root, _, cx| {
 -            if root.focused_input.as_ref() == Some(&state) {
 +            if root.focused_input.as_ref() == Some(&registered) {
                  root.focused_input = None;

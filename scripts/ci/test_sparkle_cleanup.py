@@ -430,5 +430,35 @@ class SparkleCleanupTests(unittest.TestCase):
                 sleep.assert_not_called()
 
 
+class BridgeStuckPreparingContractTests(unittest.TestCase):
+    """Source-contract checks for #3708: abandoned Preparing must not deadlock Quit or Retry."""
+
+    def test_abandoned_preparing_clears_quit_waiter_and_reports_stuck_retry(self):
+        bridge = (
+            Path(__file__).resolve().parents[2]
+            / "crates/okilum-shell/src/updater/bridge.m"
+        ).read_text()
+
+        # TSSend must allow kind 15 (stuck-retry guidance) while TSPreparingAbandoned is set.
+        send_fn = bridge.split("static void TSSend(", 1)[1].split("}", 1)[0]
+        self.assertIn("kind != 15", send_fn)
+
+        # Foreground Retry while abandoned + sessionInProgress must emit kind 15.
+        check_fn = bridge.split("bool okilum_updater_check(", 1)[1].split(
+            "TSPreparingAbandoned = NO;", 1
+        )[0]
+        self.assertIn("TSSend(15, nil);", check_fn)
+
+        # TSAbandonPreparing must not set TSCancelledCycle unconditionally and must
+        # clear TSQuitAfterCycle when there is no Ready installer to skip, so Cmd+Q
+        # after pressing Quit during stuck extraction cannot deadlock.
+        abandon_fn = bridge.split("static void TSAbandonPreparing(void) {", 1)[1].split(
+            "void okilum_updater_abandon_preparing", 1
+        )[0]
+        self.assertNotIn("TSCancelledCycle = YES;", abandon_fn)
+        self.assertIn("if (TSDriver.restartReply) [TSDriver cancel];", abandon_fn)
+        self.assertIn("else TSQuitAfterCycle = nil;", abandon_fn)
+
+
 if __name__ == "__main__":
     unittest.main()

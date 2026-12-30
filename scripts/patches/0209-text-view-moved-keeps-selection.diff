@@ -1,0 +1,17 @@
+diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
+index a52e2a94..5605f618 100644
+--- a/crates/base/src/text/state.rs
++++ b/crates/base/src/text/state.rs
+@@ -2118,8 +2118,12 @@ impl Render for TextViewState {
+                     let has_selection_snapshot = state.selection_adapter.has_selection_snapshot(cx);
+                     // Lifecycle cancellation updates the snapshot synchronously, but
+                     // the SelectionChanged observer can run after a resize redraw.
++                    // A view that moves keeps its width but not its window
++                    // points either: a capped column that a side panel shifts.
+                     let preserve_layout_selection = state.selection_adapter.selecting_points(cx).is_none()
+                         && (state.bounds().size.width != bounds.size.width
++                            || (state.bounds().size.width > gpui::px(0.)
++                                && state.bounds().origin != bounds.origin)
+                             || (state.retain_selection_on_layout
+                                 && state.bounds().size != bounds.size))
+                         && (has_selection_snapshot || state.has_view_selection());

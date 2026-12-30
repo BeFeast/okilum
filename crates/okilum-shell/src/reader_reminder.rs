@@ -7,14 +7,16 @@ use gpui_component::native_menu::NativeMenu;
 use gpui_component::{notification::Notification, WindowExt};
 #[cfg(any(unix, windows))]
 use okilum_core::reminder_append::write::{self, Receipt};
-use okilum_core::{reminder_context, reminder_dates, reminder_task};
+#[cfg(any(test, feature = "reader-test-support"))]
+use okilum_core::reminder_task;
+use okilum_core::{reminder_context, reminder_dates};
 
 gpui::actions!(reader_reminder, [CopyLinkToLine]);
 
 #[cfg(any(unix, windows))]
 mod confirm;
-#[cfg(all(test, unix))]
-mod selected_tests;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;
 #[cfg(any(unix, windows))]
 mod selection;
 
@@ -25,10 +27,6 @@ pub(super) struct RemindOnSelection {
     request: Option<selection::Request>,
 }
 
-/// The default reminders note; Settings can choose another per vault.
-#[cfg(test)]
-pub(super) const NOTE: &str = reader_reminder_settings::DEFAULT_NOTE;
-
 struct ReminderToast;
 
 fn today() -> time::Date {
@@ -37,21 +35,8 @@ fn today() -> time::Date {
         .date()
 }
 
-/// `Sun, 1 Nov 2026`: the resolved date, so the user sees what a year-less
-/// selection became before choosing it.
-pub(super) fn date_label(date: time::Date) -> String {
-    const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    format!(
-        "{}, {} {} {}",
-        DAYS[date.weekday().number_days_from_monday() as usize],
-        date.day(),
-        MONTHS[date.month() as usize - 1],
-        date.year()
-    )
-}
+pub(super) use okilum_shell_text::reader_reminder_menu::date_label;
+use okilum_shell_text::reader_reminder_menu::{editor_entries, Command, Entry};
 
 /// The Read background menu: a selected date, or with nothing selected the
 /// date under the right press at `position` (#724).
@@ -85,129 +70,14 @@ pub(super) fn menu_at(
     )
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Command {
-    GoToDefinition,
-    ShowCodeActions,
-    Cut,
-    Copy,
-    Paste,
-    PastePlain,
-    PasteTitledLink,
-    PasteFromJira,
-    SelectAll,
-    CopyLinkToLine,
-    Remind,
-    OpenBlockExternally,
-    StopBlockExternally,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Entry {
-    Item {
-        label: String,
-        disabled: bool,
-        command: Command,
-    },
-    Separator,
-}
-
-/// The source editor's context menu as plain data. `Editor::context_menu`
-/// replaces the built-in menu, so its items are reproduced from the same
-/// capabilities; the reminder entry follows when the selection is a whole date.
-fn editor_entries(
-    capabilities: &gpui_base::input::InputContextMenuCapabilities,
-    clipboard: bool,
-    date: Option<time::Date>,
-    code_block: Option<(bool, &str)>,
-) -> Vec<Entry> {
-    let item = |label: &str, disabled, command| Entry::Item {
-        label: label.into(),
-        disabled,
-        command,
-    };
-    let enabled = !capabilities.is_disabled();
-    let editable = enabled && !capabilities.is_readonly();
-    let mut entries = Vec::new();
-    // Language-server items appear only where a server provides them; notes
-    // never have one, so the menu shows text actions only (#1010).
-    if capabilities.is_code_editor() && capabilities.has_definition() {
-        entries.push(item("Go to Definition", !enabled, Command::GoToDefinition));
-    }
-    if capabilities.is_code_editor() && capabilities.has_code_actions() {
-        entries.push(item(
-            "Show Code Actions",
-            !editable,
-            Command::ShowCodeActions,
-        ));
-    }
-    if !entries.is_empty() {
-        entries.push(Entry::Separator);
-    }
-    entries.push(item(
-        "Cut",
-        !(editable && capabilities.is_copyable()),
-        Command::Cut,
-    ));
-    entries.push(item("Copy", !capabilities.is_copyable(), Command::Copy));
-    entries.push(item("Paste", !(editable && clipboard), Command::Paste));
-    // #1611: the other paste commands, beside Paste.
-    entries.push(item(
-        "Paste as Plain Text",
-        !(editable && clipboard),
-        Command::PastePlain,
-    ));
-    entries.push(item(
-        "Paste as Titled Link",
-        !(editable && clipboard),
-        Command::PasteTitledLink,
-    ));
-    entries.push(item(
-        "Paste as Markdown from Jira",
-        !(editable && clipboard),
-        Command::PasteFromJira,
-    ));
-    entries.push(Entry::Separator);
-    entries.push(item("Select All", false, Command::SelectAll));
-    entries.push(Entry::Separator);
-    entries.push(item("Copy link to line", false, Command::CopyLinkToLine));
-    // #1993: the caret's fenced code block, in a real editor.
-    if let Some((open, editor)) = code_block {
-        entries.push(Entry::Separator);
-        entries.push(item(
-            &format!("Open block in {editor}"),
-            !editable,
-            Command::OpenBlockExternally,
-        ));
-        if open {
-            entries.push(item(
-                "Stop external editing",
-                false,
-                Command::StopBlockExternally,
-            ));
-        }
-    }
-    if let Some(date) = date {
-        entries.push(Entry::Separator);
-        entries.push(item(
-            &format!("Remind me on {}", date_label(date)),
-            false,
-            Command::Remind,
-        ));
-    }
-    entries
-}
-
-#[cfg(test)]
+#[cfg(any(test, feature = "reader-test-support"))]
 thread_local! {
     /// How many times the real builder ran: a right-click test must prove the
     /// callback was reached, or "no panic" would prove nothing.
     pub(super) static MENU_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// A selection longer than this cannot be a date, so it is never read out of
-/// the document.
-const MAX_DATE_BYTES: usize = 96;
+use okilum_shell_text::reader_reminder_dates::MAX_DATE_BYTES;
 
 /// Plain `Copy` data on purpose: the builder reads it with `Cell::get` and holds
 /// no borrow. Keep it that way; a `RefCell` borrow held across the menu's
@@ -235,8 +105,9 @@ pub(super) struct MenuFacts(
 );
 
 struct MenuSource {
-    source: gpui_component::input::projection::SourceSnapshot,
+    source: okilum_shell_editor::projection::SourceSnapshot,
     cursor: usize,
+    selection: std::ops::Range<usize>,
     reader: WeakEntity<Reader>,
     markdown: bool,
 }
@@ -248,12 +119,22 @@ impl MenuFacts {
         !capabilities.is_disabled() && !capabilities.is_readonly()
     }
 
-    #[cfg(test)]
+    /// The caret and the text revision it is in, as last mirrored.
+    pub(super) fn caret(&self) -> Option<(okilum_shell_editor::projection::SourceStamp, usize)> {
+        self.2
+            .borrow()
+            .as_ref()
+            .map(|source| (source.source.stamp, source.cursor))
+    }
+
+    #[cfg(any(test, feature = "reader-test-support"))]
+    #[cfg_attr(test, allow(dead_code))]
     pub(super) fn date(&self) -> Option<time::Date> {
         self.0.get().date
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
+    #[cfg_attr(test, allow(dead_code))]
     pub(super) fn code_block(&self, cx: &App) -> Option<bool> {
         self.prepare(cx);
         self.0.get().code_block
@@ -297,6 +178,7 @@ impl MenuFacts {
         *self.2.borrow_mut() = Some(MenuSource {
             source: state.source_snapshot(),
             cursor: state.cursor(),
+            selection: state.selected_range(),
             reader: cx.entity().downgrade(),
             markdown,
         });
@@ -334,10 +216,10 @@ impl MenuFacts {
 pub(super) fn editor_menu(menu: NativeMenu, facts: &MenuFacts, cx: &App) -> NativeMenu {
     facts.prepare(cx);
     use gpui_base::input::{Copy, Cut, GoToDefinition, Paste, SelectAll, ToggleCodeActions};
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     MENU_BUILDS.with(|builds| builds.set(builds.get() + 1));
-    #[cfg(all(test, unix))]
-    selected_tests::record_editor_request(facts.3.borrow().clone());
+    #[cfg(all(feature = "reader-test-support", not(test), any(unix, windows)))]
+    fixture::record_editor_request(facts.3.borrow().clone());
     let Facts {
         capabilities,
         date,
@@ -350,11 +232,15 @@ pub(super) fn editor_menu(menu: NativeMenu, facts: &MenuFacts, cx: &App) -> Nati
             .try_global::<crate::note_paste::ManagedNoteClipboard>()
             .is_some_and(|clipboard| clipboard.0.has_content());
     let code_block = code_block.zip(editor.as_deref());
-    let markdown = facts
-        .2
-        .borrow()
-        .as_ref()
-        .is_some_and(|source| source.markdown);
+    let (markdown, web_search) = facts.2.borrow().as_ref().map_or((false, None), |s| {
+        let live = s.reader.upgrade().filter(|_| s.markdown);
+        let live = live.and_then(|reader| reader.read(cx).live_preview_parse());
+        let live = live.as_ref().map(|parsed| parsed.as_deref());
+        (
+            s.markdown,
+            okilum_shell_text::web_search::editor_search_url(&s.source, s.selection.clone(), live),
+        )
+    });
     let menu = editor_entries(&capabilities, clipboard, date, code_block)
         .into_iter()
         .fold(menu, |menu, entry| match entry {
@@ -387,7 +273,7 @@ pub(super) fn editor_menu(menu: NativeMenu, facts: &MenuFacts, cx: &App) -> Nati
                     }
                 };
                 let menu = menu.menu_with_disabled(label, disabled, action);
-                if command == Command::Copy && markdown {
+                let menu = if command == Command::Copy && markdown {
                     menu.menu_with_disabled(
                         "Copy as Markdown",
                         disabled,
@@ -398,8 +284,30 @@ pub(super) fn editor_menu(menu: NativeMenu, facts: &MenuFacts, cx: &App) -> Nati
                         false,
                         Box::new(crate::reader_read_menu::CopyAsJira),
                     )
+                    .menu_with_disabled(
+                        "Copy for agent",
+                        disabled,
+                        Box::new(crate::reader_agent_context::CopyForAgent),
+                    )
+                } else if command == Command::CopyLinkToLine && markdown {
+                    menu.menu_with_disabled(
+                        "Copy link to block",
+                        false,
+                        Box::new(crate::reader_block_link::CopyLinkToBlock),
+                    )
                 } else {
                     menu
+                };
+                match (command == Command::Copy)
+                    .then(|| web_search.clone())
+                    .flatten()
+                {
+                    Some(url) => menu.menu_with_disabled(
+                        okilum_shell_text::web_search::LABEL,
+                        false,
+                        Box::new(crate::reader_read_menu::SearchTheWeb { url }),
+                    ),
+                    None => menu,
                 }
             }
         });
@@ -407,8 +315,9 @@ pub(super) fn editor_menu(menu: NativeMenu, facts: &MenuFacts, cx: &App) -> Nati
 }
 
 /// The editor's selection and its date, when the whole selection is one.
-#[cfg(all(test, any(unix, windows)))]
-fn selected_date(state: &Entity<EditorState>, cx: &App) -> Option<(String, time::Date)> {
+#[cfg(all(any(test, feature = "reader-test-support"), any(unix, windows)))]
+#[cfg_attr(test, allow(dead_code))]
+pub fn selected_date(state: &Entity<EditorState>, cx: &App) -> Option<(String, time::Date)> {
     let selection = state.read(cx).selected_text().to_string();
     let date = reminder_dates::parse(&selection, today())?;
     Some((selection, date))
@@ -475,7 +384,8 @@ impl Reader {
 
     /// Existing explicit caller compatibility; menu routes retain their own
     /// request at menu construction instead of recapturing the current note.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
+    #[cfg_attr(test, allow(dead_code))]
     pub(super) fn add_reminder(
         &mut self,
         selection: String,
@@ -605,7 +515,7 @@ impl Reader {
             drop(subscription);
             drop(release);
             let _ = this.update_in_own_window(cx, |reader, window, cx| {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "reader-test-support"))]
                 {
                     if cx.try_global::<selection::test_hooks::Harness>().is_none() {
                         cx.set_global(selection::test_hooks::Harness::default());
@@ -633,531 +543,5 @@ impl Reader {
             });
         })
         .detach();
-    }
-}
-
-#[cfg(all(test, any(unix, windows)))]
-mod tests {
-    // No glob import: it would bring gpui's `test` macro over the built-in one.
-    use super::date_label;
-    use time::macros::date;
-
-    #[test]
-    fn label_shows_weekday_month_and_year() {
-        assert_eq!(date_label(date!(2026 - 11 - 01)), "Sun, 1 Nov 2026");
-        assert_eq!(date_label(date!(2027 - 01 - 31)), "Sun, 31 Jan 2027");
-        assert_eq!(date_label(date!(2026 - 12 - 07)), "Mon, 7 Dec 2026");
-    }
-}
-
-#[cfg(all(test, any(unix, windows)))]
-mod visual_tests {
-    use super::*;
-    use ::core::prelude::v1::test;
-
-    fn mount<'a>(
-        cx: &'a mut TestAppContext,
-        root: &Path,
-        state: &Path,
-    ) -> (Entity<Reader>, &'a mut VisualTestContext) {
-        cx.update(|cx| {
-            cx.set_reduce_motion(true);
-            crate::test_init(cx);
-            bind_keys(cx);
-        });
-        let mut reader = None;
-        let (_, visual) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| {
-                Reader::new(
-                    Opts {
-                        vault: Some(root.to_owned()),
-                        note: Some("start.md".into()),
-                        session_directory: Some(state.to_owned()),
-                        ..Default::default()
-                    },
-                    window,
-                    cx,
-                )
-            });
-            reader = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        visual.run_until_parked();
-        (reader.unwrap(), visual)
-    }
-
-    #[gpui::test]
-    fn selected_date_survives_right_click_and_becomes_one_undoable_task(cx: &mut TestAppContext) {
-        let temp = std::env::temp_dir().join(format!("okilum-remind-{}", uuid::Uuid::new_v4()));
-        let (root, state) = (temp.join("vault"), temp.join("state"));
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&state).unwrap();
-        std::fs::write(
-            root.join("start.md"),
-            "2026-11-01\n\nA second paragraph that is not a date.\n",
-        )
-        .unwrap();
-        let (reader, visual) = mount(cx, &root, &state);
-
-        let origin = reader.read_with(visual, |v, cx| {
-            crate::reader_scroll_geometry_tests::paragraph_origin(v, cx, 0)
-        });
-        // A selection that is more than a date must not offer the action. The
-        // positive case below proves this probe would see the item if present.
-        reader.update(visual, |v, cx| {
-            v.pane
-                .content
-                .update(cx, |content, cx| content.select_all(cx))
-        });
-        let at = origin + point(px(20.), px(10.));
-        visual.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
-        visual.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
-        visual.run_until_parked();
-        assert!(visual.debug_bounds("remind-me-item").is_none());
-        visual.simulate_keystrokes("escape");
-        visual.run_until_parked();
-
-        // Positive control: a real drag selects exactly the date line.
-        let start = origin + point(px(2.), px(10.));
-        let end = origin + point(px(400.), px(10.));
-        visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
-        visual.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
-        visual.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
-        visual.run_until_parked();
-        let selected = reader.read_with(visual, |v, cx| v.pane.content.read(cx).selected_text());
-        assert_eq!(selected.trim(), "2026-11-01", "drag precondition");
-
-        // The right click that opens the menu must not discard the selection.
-        let inside = origin + point(px(20.), px(10.));
-        visual.simulate_mouse_down(inside, MouseButton::Right, Modifiers::default());
-        visual.simulate_mouse_up(inside, MouseButton::Right, Modifiers::default());
-        visual.run_until_parked();
-        assert!(
-            visual.debug_bounds("remind-me-item").is_some(),
-            "the context menu offers the reminder for a selected date"
-        );
-        let offered = reader.read_with(visual, |v, cx| v.reminder_for_selection(cx));
-        let (selection, date) = offered.expect("the date selection offers a reminder");
-        assert_eq!(selection.trim(), "2026-11-01");
-        assert_eq!(date, time::macros::date!(2026 - 11 - 01));
-
-        reader.update_in(visual, |v, window, cx| {
-            v.add_reminder(selection, date, None, window, cx)
-        });
-        visual.run_until_parked();
-        let note = root.join(NOTE);
-        let expected = "- [ ] 2026-11-01 [[start.md]] 📅 2026-11-01\n";
-        assert_eq!(std::fs::read_to_string(&note).unwrap(), expected);
-        assert_eq!(
-            okilum_core::tasks::parse(NOTE, expected).len(),
-            1,
-            "the line is an ordinary Tasks item"
-        );
-
-        let receipt = reader
-            .read_with(visual, |v, _| v.reminder_undo.clone())
-            .expect("a successful save issues an Undo receipt");
-        reader.update_in(visual, |v, window, cx| {
-            v.undo_reminder(&receipt, &root, &state.join("editor-drafts"), window, cx)
-        });
-        visual.run_until_parked();
-        assert_eq!(std::fs::read_to_string(&note).unwrap(), "");
-        assert!(reader.read_with(visual, |v, _| v.reminder_undo.is_none()));
-
-        // Negative control: a selection that is more than a date offers nothing.
-        reader.update(visual, |v, cx| {
-            v.pane
-                .content
-                .update(cx, |content, cx| content.select_all(cx))
-        });
-        visual.run_until_parked();
-        let everything = reader.read_with(visual, |v, cx| v.pane.content.read(cx).selected_text());
-        assert!(everything.contains("second paragraph"), "{everything:?}");
-        assert!(reader
-            .read_with(visual, |v, cx| v.reminder_for_selection(cx))
-            .is_none());
-        std::fs::remove_dir_all(temp).unwrap();
-    }
-
-    /// #943: with a date selected, a right-click on a link opens only the
-    /// link's menu; the reminder entry stays with the selection.
-    #[gpui::test]
-    fn right_click_on_a_link_opens_one_menu_while_a_date_is_selected(cx: &mut TestAppContext) {
-        let temp = std::env::temp_dir().join(format!("okilum-remind-{}", uuid::Uuid::new_v4()));
-        let (root, state) = (temp.join("vault"), temp.join("state"));
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&state).unwrap();
-        std::fs::write(root.join("other.md"), "# Other\n").unwrap();
-        std::fs::write(
-            root.join("start.md"),
-            "2026-11-01\n\n[Other note](other.md) and more words after the link.\n",
-        )
-        .unwrap();
-        let (reader, visual) = mount(cx, &root, &state);
-        let bounds = reader.read_with(visual, |v, cx| v.pane.content.read(cx).bounds());
-        let origin = reader.read_with(visual, |v, cx| {
-            crate::reader_scroll_geometry_tests::paragraph_origin(v, cx, 0)
-        });
-        let start = origin + point(px(2.), px(10.));
-        let end = origin + point(px(400.), px(10.));
-        visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
-        visual.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
-        visual.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
-        visual.run_until_parked();
-        let selected = reader.read_with(visual, |v, cx| v.pane.content.read(cx).selected_text());
-        assert_eq!(selected.trim(), "2026-11-01", "drag precondition");
-        // Find the link by real hover events, not by guessed coordinates.
-        let link = (20..200).step_by(4).find_map(|y| {
-            let at = bounds.origin + point(px(20.), px(y as f32));
-            visual.simulate_mouse_move(at, None, Modifiers::default());
-            visual.run_until_parked();
-            reader
-                .read_with(visual, |v, _| v.pointer_on_link())
-                .then_some(at)
-        });
-        let link = link.expect("positive control: hovering the link is reported");
-        visual.simulate_mouse_down(link, MouseButton::Right, Modifiers::default());
-        visual.simulate_mouse_up(link, MouseButton::Right, Modifiers::default());
-        visual.run_until_parked();
-        assert!(
-            visual.debug_bounds("remind-me-item").is_none(),
-            "no reminder menu for a right-click on a link"
-        );
-        assert!(
-            reader.read_with(visual, |v, _| v.file_menu.is_some()),
-            "the link's own menu opened"
-        );
-        visual.simulate_keystrokes("escape");
-        visual.run_until_parked();
-        // A link left under the pointer by navigation is stale (review).
-        reader.update(visual, |v, _| {
-            v.pane.navigation.preparation_generation =
-                v.pane.navigation.preparation_generation.wrapping_add(1)
-        });
-        assert!(!reader.read_with(visual, |v, _| v.pointer_on_link()));
-        reader.update(visual, |v, _| {
-            v.pane.navigation.preparation_generation =
-                v.pane.navigation.preparation_generation.wrapping_sub(1)
-        });
-        // Positive control: on the selection the reminder is still offered.
-        let inside = origin + point(px(20.), px(10.));
-        visual.simulate_mouse_move(inside, None, Modifiers::default());
-        visual.run_until_parked();
-        visual.simulate_mouse_down(inside, MouseButton::Right, Modifiers::default());
-        visual.simulate_mouse_up(inside, MouseButton::Right, Modifiers::default());
-        visual.run_until_parked();
-        assert!(
-            visual.debug_bounds("remind-me-item").is_some(),
-            "the selection still offers the reminder"
-        );
-        std::fs::remove_dir_all(temp).unwrap();
-    }
-
-    #[gpui::test]
-    fn add_reminder_writes_to_the_configured_note_not_the_default(cx: &mut TestAppContext) {
-        let temp = std::env::temp_dir().join(format!("okilum-remind-{}", uuid::Uuid::new_v4()));
-        let (root, state) = (temp.join("vault"), temp.join("state"));
-        std::fs::create_dir_all(root.join("Inbox")).unwrap();
-        std::fs::create_dir_all(&state).unwrap();
-        std::fs::write(root.join("start.md"), "2026-11-01\n").unwrap();
-        let (reader, visual) = mount(cx, &root, &state);
-        reader.update(visual, |v, cx| {
-            let mut prefs = v.reminder_prefs.clone();
-            prefs.note = "Inbox/Remind.md".into();
-            v.set_reminder_prefs(prefs, cx);
-        });
-        reader.update_in(visual, |v, window, cx| {
-            v.add_reminder(
-                "2026-11-01".into(),
-                time::macros::date!(2026 - 11 - 01),
-                None,
-                window,
-                cx,
-            )
-        });
-        visual.run_until_parked();
-        let line = std::fs::read_to_string(root.join("Inbox/Remind.md")).unwrap();
-        assert!(
-            line.starts_with("- [ ] 2026-11-01 [[start.md]] 📅 2026-11-01"),
-            "{line}"
-        );
-        assert!(!root.join(NOTE).exists(), "the default note is not created");
-        std::fs::remove_dir_all(temp).unwrap();
-    }
-
-    /// #955: Editor::context_menu runs its builder while the editor's own state
-    /// is being updated (the vendor defers it with `defer_in`), so the builder
-    /// must not read that state. Right-click it for real, once per app: the menu
-    /// stays open afterwards and would swallow a second click.
-    fn right_click_in_the_source_editor(
-        cx: &mut TestAppContext,
-        range: std::ops::Range<usize>,
-        date: Option<time::Date>,
-    ) {
-        let temp = std::env::temp_dir().join(format!("okilum-remind-{}", uuid::Uuid::new_v4()));
-        let (root, state) = (temp.join("vault"), temp.join("state"));
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&state).unwrap();
-        std::fs::write(root.join("start.md"), "Winter 2026-11-01 time\n").unwrap();
-        let (reader, visual) = mount(cx, &root, &state);
-        visual.simulate_resize(size(px(1400.), px(960.)));
-        reader.update_in(visual, |v, window, cx| v.toggle_source(window, cx));
-        visual.run_until_parked();
-        let input = reader.read_with(visual, |v, _| {
-            v.pane.editing.as_ref().unwrap().input().clone()
-        });
-        let bounds = input.read_with(visual, |i, _| i.input_bounds());
-        assert!(
-            bounds.size.width > px(100.),
-            "the editor is laid out: {bounds:?}"
-        );
-        input.update(visual, |i, cx| i.set_selected_range(range, cx));
-        visual.run_until_parked();
-        let mirrored = reader.read_with(visual, |v, _| {
-            v.pane.editing.as_ref().unwrap().menu_facts().date()
-        });
-        assert_eq!(mirrored, date, "the snapshot follows the selection");
-        let before = MENU_BUILDS.with(|builds| builds.get());
-        let at = bounds.origin + point(px(40.), px(12.));
-        visual.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
-        visual.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
-        visual.run_until_parked();
-        assert_eq!(
-            MENU_BUILDS.with(|builds| builds.get()) - before,
-            1,
-            "positive control: the real builder ran for the right-click"
-        );
-        std::fs::remove_dir_all(temp).unwrap();
-    }
-
-    #[gpui::test]
-    fn right_click_on_a_selected_date_reaches_the_menu_builder_without_panicking(
-        cx: &mut TestAppContext,
-    ) {
-        right_click_in_the_source_editor(cx, 7..17, Some(time::macros::date!(2026 - 11 - 01)));
-    }
-
-    #[gpui::test]
-    fn right_click_with_nothing_selected_reaches_the_menu_builder_without_panicking(
-        cx: &mut TestAppContext,
-    ) {
-        right_click_in_the_source_editor(cx, 0..0, None);
-    }
-
-    #[gpui::test]
-    fn source_editor_action_writes_the_selected_date_and_leaves_the_note_alone(
-        cx: &mut TestAppContext,
-    ) {
-        let temp = std::env::temp_dir().join(format!("okilum-remind-{}", uuid::Uuid::new_v4()));
-        let (root, state) = (temp.join("vault"), temp.join("state"));
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&state).unwrap();
-        let note = "Winter time starts 2026-11-01 in Israel.\n";
-        std::fs::write(root.join("start.md"), note).unwrap();
-        let (reader, visual) = mount(cx, &root, &state);
-        reader.update_in(visual, |v, window, cx| v.toggle_source(window, cx));
-        visual.run_until_parked();
-        let input = reader.read_with(visual, |v, _| {
-            v.pane.editing.as_ref().unwrap().input().clone()
-        });
-
-        // The menu builder sees the same selection the action will use.
-        let offered = |visual: &mut VisualTestContext, range: std::ops::Range<usize>| {
-            input.update(visual, |i, cx| i.set_selected_range(range, cx));
-            visual.update(|_, cx| selected_date(&input, cx))
-        };
-        assert!(offered(visual, 0..6).is_none(), "plain words offer nothing");
-        let (selection, date) = offered(visual, 19..29).expect("a whole date is offered");
-        assert_eq!(
-            (selection.as_str(), date),
-            ("2026-11-01", time::macros::date!(2026 - 11 - 01))
-        );
-
-        // Dispatching the menu's action writes one task and touches nothing else.
-        input.update_in(visual, |i, window, cx| i.focus(window, cx));
-        let request = reader.read_with(visual, |v, _| {
-            v.pane
-                .editing
-                .as_ref()
-                .unwrap()
-                .menu_facts()
-                .3
-                .borrow()
-                .clone()
-        });
-        visual.dispatch_action(RemindOnSelection { request });
-        visual.run_until_parked();
-        visual.update(|window, _| window.refresh());
-        visual.run_until_parked();
-        let submit = visual
-            .debug_bounds("remind-confirm-submit")
-            .expect("confirm dialog submit button");
-        visual.simulate_mouse_move(submit.center(), None, Modifiers::default());
-        visual.simulate_click(submit.center(), Modifiers::default());
-        visual.run_until_parked();
-        assert_eq!(
-            std::fs::read_to_string(root.join(NOTE)).unwrap(),
-            "- [ ] Winter time starts 2026-11-01 in Israel. [[start.md]] 📅 2026-11-01\n"
-        );
-        assert_eq!(
-            std::fs::read_to_string(root.join("start.md")).unwrap(),
-            note
-        );
-        assert!(reader.read_with(visual, |v, cx| !v.source_is_dirty(cx)));
-
-        // Without a date selection the same action does nothing.
-        std::fs::remove_file(root.join(NOTE)).unwrap();
-        input.update(visual, |i, cx| i.set_selected_range(0..6, cx));
-        let request = reader.read_with(visual, |v, _| {
-            v.pane
-                .editing
-                .as_ref()
-                .unwrap()
-                .menu_facts()
-                .3
-                .borrow()
-                .clone()
-        });
-        visual.dispatch_action(RemindOnSelection { request });
-        visual.run_until_parked();
-        assert!(!root.join(NOTE).exists());
-        std::fs::remove_dir_all(temp).unwrap();
-    }
-}
-
-#[cfg(test)]
-mod menu_tests {
-    use super::*;
-    use ::core::prelude::v1::test;
-    use gpui_base::input::InputContextMenuCapabilities as Capabilities;
-
-    fn labels(entries: &[Entry]) -> Vec<(String, bool)> {
-        entries
-            .iter()
-            .filter_map(|entry| match entry {
-                Entry::Item {
-                    label, disabled, ..
-                } => Some((label.clone(), *disabled)),
-                Entry::Separator => None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn builtin_items_follow_the_editor_capabilities() {
-        // A note editor is a code editor without a language server (#1010).
-        let editor = Capabilities::new().code_editor(true).selection(true);
-        let plain = labels(&editor_entries(&editor, true, None, None));
-        let names: Vec<_> = plain.iter().map(|(label, _)| label.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "Cut",
-                "Copy",
-                "Paste",
-                "Paste as Plain Text",
-                "Paste as Titled Link",
-                "Paste as Markdown from Jira",
-                "Select All",
-                "Copy link to line"
-            ]
-        );
-        assert_ne!(
-            editor_entries(&editor, true, None, None).first(),
-            Some(&Entry::Separator),
-            "no leading separator without server items"
-        );
-        // Positive control: a server's capabilities bring the items back.
-        let served = editor.go_to_definition(true).code_actions(true);
-        let served = labels(&editor_entries(&served, true, None, None));
-        let names: Vec<_> = served.iter().map(|(label, _)| label.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "Go to Definition",
-                "Show Code Actions",
-                "Cut",
-                "Copy",
-                "Paste",
-                "Paste as Plain Text",
-                "Paste as Titled Link",
-                "Paste as Markdown from Jira",
-                "Select All",
-                "Copy link to line"
-            ]
-        );
-        assert!(served.contains(&("Go to Definition".into(), false)));
-        assert!(plain.contains(&("Copy".into(), false)));
-        assert!(plain.contains(&("Cut".into(), false)));
-        assert!(plain.contains(&("Paste".into(), false)));
-
-        // No selection or clipboard disables the matching items; read-only
-        // rejects what would change the text.
-        let idle = labels(&editor_entries(
-            &Capabilities::new().code_editor(true),
-            false,
-            None,
-            None,
-        ));
-        for name in ["Cut", "Copy", "Paste"] {
-            assert!(idle.contains(&(name.into(), true)), "{name} disabled");
-        }
-        let readonly = Capabilities::new().selection(true).readonly(true);
-        let readonly = labels(&editor_entries(&readonly, true, None, None));
-        assert!(readonly.contains(&("Cut".into(), true)));
-        assert!(readonly.contains(&("Paste".into(), true)));
-        assert!(readonly.contains(&("Copy".into(), false)));
-        assert!(!readonly
-            .iter()
-            .any(|(label, _)| label == "Go to Definition"));
-    }
-
-    #[test]
-    fn a_date_adds_exactly_one_reminder_entry_at_the_end() {
-        let editor = Capabilities::new().code_editor(true).selection(true);
-        let without = editor_entries(&editor, true, None, None);
-        let with = editor_entries(
-            &editor,
-            true,
-            Some(time::macros::date!(2026 - 11 - 01)),
-            None,
-        );
-        assert_eq!(with[..without.len()], without[..]);
-        assert_eq!(with.len(), without.len() + 2);
-        assert_eq!(with[with.len() - 2], Entry::Separator);
-        assert_eq!(
-            with.last(),
-            Some(&Entry::Item {
-                label: "Remind me on Sun, 1 Nov 2026".into(),
-                disabled: false,
-                command: Command::Remind,
-            })
-        );
-    }
-
-    /// #1993: a caret in a code block adds «Open block in …», and «Stop
-    /// external editing» while the block is open; nothing outside a block.
-    #[test]
-    fn a_code_block_adds_the_external_editor_entries() {
-        let editor = Capabilities::new().code_editor(true).selection(true);
-        let without = editor_entries(&editor, true, None, None);
-        let closed = editor_entries(&editor, true, None, Some((false, "Zed")));
-        assert_eq!(closed[..without.len()], without[..], "positive control");
-        assert_eq!(
-            closed[without.len()..],
-            [
-                Entry::Separator,
-                Entry::Item {
-                    label: "Open block in Zed".into(),
-                    disabled: false,
-                    command: Command::OpenBlockExternally,
-                }
-            ]
-        );
-        let open = labels(&editor_entries(&editor, true, None, Some((true, "Zed"))));
-        assert!(open.contains(&("Stop external editing".into(), false)));
-        let readonly = Capabilities::new().readonly(true);
-        let readonly = labels(&editor_entries(&readonly, true, None, Some((false, "Zed"))));
-        assert!(readonly.contains(&("Open block in Zed".into(), true)));
     }
 }

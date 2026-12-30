@@ -1,64 +1,17 @@
-diff --git a/crates/base/src/text/document.rs b/crates/base/src/text/document.rs
-index 6b34fa26..6a3cc17a 100644
---- a/crates/base/src/text/document.rs
-+++ b/crates/base/src/text/document.rs
-@@ -200,7 +200,8 @@ impl ParsedDocument {
-                 .id("document")
-                 .pt(node_cx.style.top_padding())
-                 .children(self.blocks.iter().enumerate().map(move |(ix, node)| {
--                    let is_last = ix + 1 == blocks_len;
-+                    let is_last = ix + 1 == blocks_len
-+                        || node.joins_bare_text(&self.blocks[ix + 1]);
-                     node.render_block(
-                         NodeRenderOptions {
-                             ix,
-@@ -228,7 +229,9 @@ impl ParsedDocument {
-             let node_cx = node_cx.clone();
-             let blocks = blocks.clone();
-             move |ix, window, cx| {
--                let is_last = ix + 1 == blocks.len();
-+                // Bare raw HTML text running on into more of it has no gap.
-+                let is_last = ix + 1 == blocks.len()
-+                    || blocks[ix].joins_bare_text(&blocks[ix + 1]);
-                 let block = blocks[ix]
-                     .render_block(
-                         NodeRenderOptions {
-diff --git a/crates/base/src/text/format/html.rs b/crates/base/src/text/format/html.rs
-index 44914dbf..b1106440 100644
---- a/crates/base/src/text/format/html.rs
-+++ b/crates/base/src/text/format/html.rs
-@@ -765,7 +765,14 @@ fn parse_node(
-                             children.push(child_node);
-                         }
-                     }
-+                    let before = children.len();
-                     consume_paragraph(&mut children, paragraph);
-+                    // The text a `<p>` encloses is a paragraph, with its gap.
-+                    if name.local == local_name!("p") && children.len() > before {
-+                        if let Some(BlockNode::Paragraph(text)) = children.last_mut() {
-+                            text.bare = false;
-+                        }
-+                    }
- 
-                     if children.is_empty() {
-                         None
-@@ -860,7 +867,10 @@ fn consume_paragraph(children: &mut Vec<BlockNode>, paragraph: &mut Paragraph) {
-         return;
-     }
- 
--    children.push(BlockNode::Paragraph(paragraph.take()));
-+    // Loose text, not (yet) known to be inside a `<p>`: see `Paragraph::bare`.
-+    let mut text = paragraph.take();
-+    text.bare = true;
-+    children.push(BlockNode::Paragraph(text));
- }
- 
- #[cfg(test)]
 diff --git a/crates/base/src/text/format/markdown.rs b/crates/base/src/text/format/markdown.rs
-index b8e1cdfd..7de699e8 100644
+index 72ba97d0..ecc54fe1 100644
 --- a/crates/base/src/text/format/markdown.rs
 +++ b/crates/base/src/text/format/markdown.rs
-@@ -131,12 +131,197 @@ fn inline_code_value(source: &str, code: &mdast::InlineCode) -> Option<String> {
+@@ -407,6 +407,8 @@ pub(crate) fn parse(source: &str, cx: &mut NodeContext) -> Result<ParsedDocument
+         None => return Ok(ast_to_document(source, plain_text_root(source), cx)),
+     };
+     normalize_inline_code(&mut root, source);
++    restore_indented_code_columns(&mut root, source);
++    restore_nested_image_alt(&mut root, source, &options);
+     let mut prose = options;
+     prose.constructs.math_text = false;
+     prose.constructs.math_flow = false;
+@@ -456,6 +458,192 @@ fn inline_code_value(source: &str, code: &mdast::InlineCode) -> Option<String> {
      Some(value)
  }
  
@@ -185,7 +138,7 @@ index b8e1cdfd..7de699e8 100644
 +/// mdast flattens an image description to plain text, where a nested image
 +/// contributes nothing. The description is parsed again as a link, from the
 +/// image's source span, and its text taken with every nested image's alt.
-+fn restore_nested_image_alt(node: &mut Node, source: &str, options: &markdown::ParseOptions) {
++fn restore_nested_image_alt(node: &mut Node, source: &str, options: &ParseOptions) {
 +    if let Node::Image(image) = node {
 +        if let Some(alt) = nested_image_alt(source, image, options) {
 +            image.alt = alt;
@@ -202,7 +155,7 @@ index b8e1cdfd..7de699e8 100644
 +fn nested_image_alt(
 +    source: &str,
 +    image: &mdast::Image,
-+    options: &markdown::ParseOptions,
++    options: &ParseOptions,
 +) -> Option<String> {
 +    let position = image.position.as_ref()?;
 +    let raw = source.get(position.start.offset..position.end.offset)?;
@@ -210,14 +163,17 @@ index b8e1cdfd..7de699e8 100644
 +    if !link.contains("![") {
 +        return None;
 +    }
-+    let options = markdown::ParseOptions {
++    let options = ParseOptions {
 +        constructs: options.constructs.clone(),
 +        gfm_strikethrough_single_tilde: options.gfm_strikethrough_single_tilde,
 +        math_text_single_dollar: options.math_text_single_dollar,
 +        mdx_expression_parse: None,
 +        mdx_esm_parse: None,
 +    };
-+    let mut tree = markdown::to_mdast(link, &options).ok()?;
++    // Through `to_mdast`, so a parser panic on this fragment is caught too.
++    let Some(Ok(mut tree)) = to_mdast(link, &options) else {
++        return None;
++    };
 +    restore_nested_image_alt(&mut tree, link, &options);
 +    let Node::Root(root) = tree else {
 +        return None;
@@ -245,133 +201,68 @@ index b8e1cdfd..7de699e8 100644
 +    Some(alt)
 +}
 +
- /// Parse Markdown into a tree of nodes.
- pub(crate) fn parse(source: &str, cx: &mut NodeContext) -> Result<ParsedDocument, SharedString> {
-     let options = cx.markdown_extensions.parse_options();
-     to_mdast(source, &options)
-         .map(|mut n| {
-             normalize_inline_code(&mut n, source);
-+            restore_indented_code_columns(&mut n, source);
-+            restore_nested_image_alt(&mut n, source, &options);
-             ast_to_document(source, n, cx)
-         })
-         .map_err(|e| e.to_string().into())
-diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
-index dc1a715b..1164524d 100644
---- a/crates/base/src/text/node.rs
-+++ b/crates/base/src/text/node.rs
-@@ -117,6 +117,25 @@ impl BlockNode {
-         }
+ /// Math parsing is on by default, so prose that merely contains two dollar
+ /// signs ("$5 and $10") parses as an inline math node. When no plugin claims
+ /// such a node, the text between the dollars must stay ordinary Markdown:
+@@ -2707,6 +2895,61 @@ mod tests {
+         assert_eq!(bold.color, Some(gpui::rgb(0x00ff00).into()));
      }
  
-+    /// Whether this block ends with, or `next` starts with, bare raw HTML text
-+    /// on both sides: `<div>a</div>` then `<div>b</div>` are two lines with
-+    /// no paragraph gap between them, as in a browser. Before a Markdown
-+    /// paragraph, heading or list the gap stays (their own top margin in a
-+    /// browser).
-+    pub(crate) fn joins_bare_text(&self, next: &BlockNode) -> bool {
-+        fn edge(block: &BlockNode, last: bool) -> bool {
++    fn code_texts(source: &str) -> Vec<String> {
++        fn collect(block: &BlockNode, out: &mut Vec<String>) {
 +            match block {
-+                BlockNode::Paragraph(paragraph) => paragraph.bare,
-+                BlockNode::Root { children, .. } => {
-+                    let child = if last { children.last() } else { children.first() };
-+                    child.is_some_and(|child| edge(child, last))
++                BlockNode::Root { children, .. }
++                | BlockNode::Blockquote { children, .. }
++                | BlockNode::List { children, .. }
++                | BlockNode::ListItem { children, .. } => {
++                    children.iter().for_each(|child| collect(child, out))
 +                }
-+                _ => false,
++                BlockNode::CodeBlock(code) => out.push(code.code().to_string()),
++                _ => {}
 +            }
 +        }
-+        edge(self, true) && edge(next, false)
++        let mut cx = NodeContext::default();
++        let document = parse(source, &mut cx).unwrap();
++        let mut out = vec![];
++        document.blocks.iter().for_each(|block| collect(block, &mut out));
++        out
 +    }
 +
-     /// Get the span of the node.
-     pub(crate) fn span(&self) -> Option<Span> {
-         match self {
-@@ -875,6 +894,10 @@ pub(crate) struct Paragraph {
-     ///
-     /// The key is the identifier, the value is the url.
-     pub(super) link_refs: HashMap<SharedString, SharedString>,
-+    /// Text of a raw HTML block that no `<p>` encloses (`<div>\n*foo*\n</div>`).
-+    /// A browser gives it no paragraph margin of its own, so it sits directly
-+    /// against the next such text; see [`BlockNode::joins_bare_text`].
-+    pub(crate) bare: bool,
- 
-     pub(crate) state: Arc<Mutex<InlineState>>,
- }
-@@ -884,6 +907,7 @@ impl PartialEq for Paragraph {
-         self.span == other.span
-             && self.children == other.children
-             && self.link_refs == other.link_refs
-+            && self.bare == other.bare
-     }
- }
- 
-@@ -893,6 +917,7 @@ impl Paragraph {
-             span: None,
-             children: vec![InlineNode::new(&text)],
-             link_refs: HashMap::new(),
-+            bare: false,
-             state: Arc::new(Mutex::new(InlineState::default())),
-         }
-     }
-@@ -1235,6 +1260,7 @@ impl Paragraph {
-                 span: None,
-                 children: vec![],
-                 link_refs: Default::default(),
-+                bare: false,
-                 state: Arc::new(Mutex::new(InlineState::default())),
-             },
-         )
-@@ -3070,7 +3096,23 @@ impl BlockNode {
-             BlockNode::Root { children, .. } => div()
-                 .id(("div", ix))
-                 .children(children.into_iter().enumerate().map(move |(ix, node)| {
--                    node.render_block(NodeRenderOptions { ix, ..options }, node_cx, window, cx)
-+                    // Only the last child takes the container's place; the
-+                    // others keep their own gap, except bare text running on
-+                    // into more bare text.
-+                    let is_last = match children.get(ix + 1) {
-+                        Some(next) => node.joins_bare_text(next),
-+                        None => options.is_last,
-+                    };
-+                    node.render_block(
-+                        NodeRenderOptions {
-+                            ix,
-+                            is_last,
-+                            ..options
-+                        },
-+                        node_cx,
-+                        window,
-+                        cx,
-+                    )
-                 }))
-                 .into_any_element(),
-             BlockNode::Paragraph(paragraph) => div()
-@@ -3529,6 +3571,7 @@ mod tests {
-             span: None,
-             children,
-             link_refs: HashMap::new(),
-+            bare: false,
-             state: Arc::new(Mutex::new(InlineState::default())),
-         };
-         if let Ok(mut state) = paragraph.state.lock() {
-@@ -3967,6 +4010,7 @@ mod tests {
-             span: None,
-             children: vec![InlineNode::image(image)],
-             link_refs: HashMap::new(),
-+            bare: false,
-             state: Arc::new(Mutex::new(InlineState::default())),
-         }
-     }
-diff --git a/crates/base/src/text/render_model.rs b/crates/base/src/text/render_model.rs
-index 8c0c32ba..d8c6d795 100644
---- a/crates/base/src/text/render_model.rs
-+++ b/crates/base/src/text/render_model.rs
-@@ -34,7 +34,7 @@ fn write_block(out: &mut String, block: &BlockNode, cx: &NodeContext, tight: boo
-             }
-         }
-         BlockNode::Paragraph(paragraph) => {
--            if tight {
-+            if tight || paragraph.bare {
-                 write_inline(out, paragraph, cx);
-                 out.push('\n');
-             } else {
++    /// A tab the indentation of an indented code block only partly used
++    /// keeps its remaining columns (CommonMark tabs, examples 6 and 7).
++    #[test]
++    fn test_indented_code_keeps_partial_tab_columns() {
++        assert_eq!(code_texts(">\t\tfoo\n"), ["  foo"]);
++        assert_eq!(code_texts("- foo\n\n\t\tbar\n"), ["  bar"]);
++        // Positive control: a tab that the indentation uses up adds nothing.
++        assert_eq!(code_texts("\tfoo\tbaz\t\tbim\n"), ["foo\tbaz\t\tbim"]);
++    }
++
++    /// markdown-rs splits an indented code block inside a block quote into
++    /// one node per line; it is one block.
++    #[test]
++    fn test_indented_code_in_a_block_quote_is_one_block() {
++        assert_eq!(code_texts(">     a\n>     b\n"), ["a\nb"]);
++        assert_eq!(code_texts(">     a\n>\n>     b\n"), ["a\n\nb"]);
++    }
++
++    /// The alt text of an image inside a link's text is the plain text of
++    /// that text, nested images included (CommonMark example 573).
++    #[test]
++    fn test_nested_image_alt_is_plain_text() {
++        let mut cx = NodeContext::default();
++        let document = parse("![foo ![bar](/url)](/url2)\n", &mut cx).unwrap();
++        let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
++            panic!("expected paragraph");
++        };
++        let alt = paragraph
++            .children
++            .iter()
++            .find_map(|node| node.image.as_ref())
++            .and_then(|image| image.alt.clone());
++        assert_eq!(alt.as_deref(), Some("foo bar"));
++    }
++
+     /// An unclosed tag ends with its paragraph; a stray close tag is dropped.
+     #[test]
+     fn test_inline_html_unbalanced_tags() {

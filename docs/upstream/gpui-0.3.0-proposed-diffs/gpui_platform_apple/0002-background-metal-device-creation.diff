@@ -1,0 +1,272 @@
+gpui_apple: move Metal device enumeration onto the pipeline startup thread
+
+Select the device in the existing background pipeline task. Publish the
+owned device before compilation so window setup can overlap with it, and
+use the same device for windowed and offscreen renderers. Propagate a
+selection failure to waiting renderers as well as pipeline waiters.
+
+diff --git a/src/metal_renderer.rs b/src/metal_renderer.rs
+index 1dc06ac..4add37d 100644
+--- a/src/metal_renderer.rs
++++ b/src/metal_renderer.rs
+@@ -135,7 +135,6 @@ pub struct MetalRenderer {
+     /// Whether the last scene drawn to the layer let native views show through it.
+     shows_native_views: bool,
+     command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+-    shared_pipelines: Arc<SharedPipelines>,
+     pipelines: OnceLock<Arc<Pipelines>>,
+     depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+@@ -156,7 +155,7 @@ impl MetalRenderer {
+         transparent: bool,
+         use_display_p3: bool,
+     ) -> Result<Self> {
+-        let device = Self::create_device()?;
++        let device = shared_startup().device()?;
+         let layer = CAMetalLayer::new();
+         Self::configure_layer(&layer, &device, transparent, use_display_p3);
+         Self::new_internal(device, Some(layer), !transparent, instance_buffer_pool)
+@@ -170,7 +169,7 @@ impl MetalRenderer {
+         layer: &CAMetalLayer,
+         transparent: bool,
+     ) -> Result<Self> {
+-        let device = Self::create_device()?;
++        let device = shared_startup().device()?;
+         let layer = layer.retain();
+         Self::configure_layer(&layer, &device, transparent, false);
+         Self::new_internal(device, Some(layer), !transparent, instance_buffer_pool)
+@@ -218,7 +217,7 @@ impl MetalRenderer {
+     /// window, or AppKit. Use `render_scene_to_image()` to render scenes.
+     #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+     pub fn new_headless(instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>) -> Result<Self> {
+-        let device = Self::create_device()?;
++        let device = shared_startup().device()?;
+         Self::new_internal(device, None, true, instance_buffer_pool)
+     }
+ 
+@@ -257,10 +256,9 @@ impl MetalRenderer {
+         opaque: bool,
+         instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
+     ) -> Result<Self> {
+-        // Built once per device on a background thread; see `SharedPipelines`.
+-        let shared_pipelines = shared_pipelines(&device);
+-        // A build that already failed fails the renderer, as building here did.
+-        shared_pipelines.check()?;
++        // Built once on a background thread; see `SharedStartup`. A build that
++        // already failed fails the renderer, as building here did.
++        shared_startup().check()?;
+ 
+         // Shared memory can be used only if CPU and GPU share the same memory space.
+         // https://developer.apple.com/documentation/metal/setting-resource-storage-modes
+@@ -303,7 +301,6 @@ impl MetalRenderer {
+             opaque,
+             shows_native_views: false,
+             command_queue,
+-            shared_pipelines,
+             pipelines: OnceLock::new(),
+             depth_write_state,
+             depth_test_state,
+@@ -320,7 +317,7 @@ impl MetalRenderer {
+     /// frame is never encoded without them. A failed build fails the frame.
+     fn resolve_pipelines(&self) -> Result<()> {
+         if self.pipelines.get().is_none() {
+-            let pipelines = self.shared_pipelines.wait()?;
++            let pipelines = shared_startup().pipelines()?;
+             let _ = self.pipelines.set(pipelines);
+         }
+         Ok(())
+@@ -1281,12 +1278,7 @@ fn read_texture_to_image(texture: &ProtocolObject<dyn MTLTexture>) -> Result<Rgb
+ /// takes most of a second, and renderers created later reuse the result
+ /// instead of building it on the main thread.
+ pub fn prepare_pipelines() {
+-    match MetalRenderer::create_device() {
+-        Ok(device) => {
+-            shared_pipelines(&device);
+-        }
+-        Err(error) => log::error!("preparing Metal pipelines: {error:#}"),
+-    }
++    shared_startup();
+ }
+ 
+ /// The library and pipelines depend only on the device, not on a window.
+@@ -1307,98 +1299,108 @@ struct Pipelines {
+ unsafe impl Send for Pipelines {}
+ unsafe impl Sync for Pipelines {}
+ 
+-struct SharedPipelines {
+-    registry_id: u64,
+-    result: Mutex<Option<std::result::Result<Arc<Pipelines>, String>>>,
++/// A Metal device moved to and from the startup thread.
++#[derive(Clone)]
++struct SendDevice(Retained<ProtocolObject<dyn MTLDevice>>);
++
++// SAFETY: `MTLDevice` is thread-safe; Apple documents creating resources and
++// pipeline states from any thread.
++unsafe impl Send for SendDevice {}
++
++#[derive(Default)]
++struct StartupResult {
++    device: Option<SendDevice>,
++    pipelines: Option<std::result::Result<Arc<Pipelines>, String>>,
++}
++
++#[derive(Default)]
++struct SharedStartup {
++    result: Mutex<StartupResult>,
+     ready: Condvar,
+ }
+ 
+-impl SharedPipelines {
+-    fn wait(&self) -> Result<Arc<Pipelines>> {
++impl SharedStartup {
++    /// The selected device. Waits only while the selection runs.
++    fn device(&self) -> Result<Retained<ProtocolObject<dyn MTLDevice>>> {
++        let mut result = self.result.lock();
++        self.ready.wait_while(&mut result, |result| {
++            result.device.is_none() && result.pipelines.is_none()
++        });
++        if let Some(device) = &result.device {
++            return Ok(device.0.clone());
++        }
++        match result.pipelines.as_ref() {
++            Some(Err(message)) => Err(anyhow::anyhow!("{message}")),
++            _ => unreachable!("Metal pipelines were built without a device"),
++        }
++    }
++
++    fn pipelines(&self) -> Result<Arc<Pipelines>> {
+         let mut result = self.result.lock();
+-        self.ready.wait_while(&mut result, |result| result.is_none());
+-        match result.as_ref() {
++        self.ready
++            .wait_while(&mut result, |result| result.pipelines.is_none());
++        match result.pipelines.as_ref() {
+             Some(Ok(pipelines)) => Ok(pipelines.clone()),
+             Some(Err(message)) => Err(anyhow::anyhow!("{message}")),
+             None => unreachable!("waited for the build result"),
+         }
+     }
+ 
+-    /// Fails only when the build already finished with an error; never waits.
++    /// Fails only when startup already finished with an error; never waits.
+     fn check(&self) -> Result<()> {
+-        match self.result.lock().as_ref() {
++        match self.result.lock().pipelines.as_ref() {
+             Some(Err(message)) => Err(anyhow::anyhow!("{message}")),
+             _ => Ok(()),
+         }
+     }
+-}
+-
+-/// A Metal device moved to the build thread.
+-struct SendDevice(Retained<ProtocolObject<dyn MTLDevice>>);
+-
+-// SAFETY: `MTLDevice` is thread-safe; Apple documents creating resources and
+-// pipeline states from any thread.
+-unsafe impl Send for SendDevice {}
+ 
+-/// One background build per process for the first device; another device
+-/// (rare) gets its own build.
+-fn shared_pipelines(device: &ProtocolObject<dyn MTLDevice>) -> Arc<SharedPipelines> {
+-    static FIRST: OnceLock<Arc<SharedPipelines>> = OnceLock::new();
+-    let first = FIRST.get_or_init(|| start_pipelines(device.retain()));
+-    if first.registry_id == device.registryID() {
+-        first.clone()
+-    } else {
+-        start_pipelines(device.retain())
++    fn run(&self) {
++        // This thread has no autorelease pool of its own: drain the strings
++        // and descriptors the bindings autorelease. The pool sits outside
++        // `catch_unwind`, so it is popped on a panic too, and a panic before
++        // the device is published still wakes the device waiters.
++        let result = objc2::rc::autoreleasepool(|_| {
++            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++                let device = MetalRenderer::create_device()?;
++                // Renderers can set up their layer and queue while the same
++                // device builds the pipelines.
++                self.result.lock().device = Some(SendDevice(device.clone()));
++                self.ready.notify_all();
++                build_pipelines(&device)
++            }))
++        })
++        .unwrap_or_else(|panic| {
++            Err(anyhow::anyhow!(
++                "{}",
++                panic
++                    .downcast_ref::<&str>()
++                    .map(|message| message.to_string())
++                    .or_else(|| panic.downcast_ref::<String>().cloned())
++                    .unwrap_or_else(|| "initializing the Metal device or pipelines panicked".into())
++            ))
++        })
++        .map(Arc::new)
++        .map_err(|error| format!("{error:#}"));
++        self.result.lock().pipelines = Some(result);
++        self.ready.notify_all();
+     }
+ }
+ 
+-fn start_pipelines(device: Retained<ProtocolObject<dyn MTLDevice>>) -> Arc<SharedPipelines> {
+-    let shared = Arc::new(SharedPipelines {
+-        registry_id: device.registryID(),
+-        result: Mutex::new(None),
+-        ready: Condvar::new(),
+-    });
+-    let fallback_device = device.clone();
+-    let device = SendDevice(device);
+-    let build = {
+-        let shared = shared.clone();
+-        move || {
+-            // This thread has no autorelease pool of its own: drain the strings
+-            // and descriptors the bindings autorelease. The pool sits outside
+-            // `catch_unwind`, so it is popped on a panic too, and a panic still
+-            // wakes the waiters.
+-            let result = objc2::rc::autoreleasepool(|_| {
+-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+-                    build_pipelines(&device.0)
+-                }))
+-            })
+-            .unwrap_or_else(|panic| {
+-                Err(anyhow::anyhow!(
+-                    "{}",
+-                    panic
+-                        .downcast_ref::<&str>()
+-                        .map(|message| message.to_string())
+-                        .or_else(|| panic.downcast_ref::<String>().cloned())
+-                        .unwrap_or_else(|| "building Metal pipelines panicked".into())
+-                ))
+-            })
+-            .map(Arc::new)
+-            .map_err(|error| format!("{error:#}"));
+-            *shared.result.lock() = Some(result);
+-            shared.ready.notify_all();
++fn shared_startup() -> &'static SharedStartup {
++    static STARTUP: OnceLock<Arc<SharedStartup>> = OnceLock::new();
++    STARTUP.get_or_init(|| {
++        let startup = Arc::new(SharedStartup::default());
++        let builder = std::thread::Builder::new().name("gpui-metal-pipelines".into());
++        let spawned = builder.spawn({
++            let startup = startup.clone();
++            move || startup.run()
++        });
++        if let Err(error) = spawned {
++            log::error!("initializing Metal on the calling thread: {error}");
++            startup.run();
+         }
+-    };
+-    let builder = std::thread::Builder::new().name("gpui-metal-pipelines".into());
+-    if let Err(error) = builder.spawn(build) {
+-        // The closure moved into the failed spawn; build on this thread instead.
+-        log::error!("building Metal pipelines on the calling thread: {error}");
+-        let result = build_pipelines(&fallback_device)
+-            .map(Arc::new)
+-            .map_err(|error| format!("{error:#}"));
+-        *shared.result.lock() = Some(result);
+-        shared.ready.notify_all();
+-    }
+-    shared
++        startup
++    })
+ }
+ 
+ fn build_pipelines(device: &ProtocolObject<dyn MTLDevice>) -> Result<Pipelines> {

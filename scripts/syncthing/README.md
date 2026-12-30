@@ -55,3 +55,37 @@ publisher/issuer chain before selecting a staged runtime. The release build
 receives `OKILUM_WINDOWS_SIGN_SUBJECT` and `OKILUM_WINDOWS_SIGN_ISSUER_CHAIN` (a JSON
 array of RFC2253 intermediate/root subjects, leaf issuer first). Those identities
 come from the release configuration; annual leaf renewal does not change policy.
+
+A release that changes the publisher or issuer chain is a two-release transition
+(#3317): helper refresh must authenticate the outgoing helper before its Stop,
+and that helper must accept the incoming app as its client. Build both releases
+with the other side in `OKILUM_WINDOWS_SIGN_TRANSITION_SUBJECT` and
+`OKILUM_WINDOWS_SIGN_TRANSITION_ISSUER_CHAIN` (same formats; both or neither,
+a half configuration fails the policy): the last outgoing release names the
+incoming publisher, the first incoming release names the outgoing one. Without
+that, refresh fails closed and the old background task keeps its own Sync.
+Helper refresh keeps the selected runtime, which stays signed by the outgoing
+publisher: a later release that drops the transition settings rejects that
+retained runtime again (fail closed). Keep the transition settings for as long
+as installs may still select an outgoing-signed runtime.
+The release workflows take the pair from the Forgejo variables
+`OKILUM_WINDOWS_SIGN_TRANSITION_SUBJECT` and `_ISSUER_CHAIN` (#3921): the
+Windows beta waiter forwards them to the hosted build, which embeds them in the
+app and the supervisor. Each build records its policy (`sign-policy.json`,
+kept by publication in `builds/<build>/release.json`), and the waiter refuses,
+before anything is built, a half pair, a pair naming the build's own policy, or a
+publisher or issuer-chain change against the newest beta unless that beta named
+the new policy and this build names the old one
+(`scripts/windows/sign_policy.py`). So the procedure is: set the transition
+variables to the incoming policy and ship one beta (the last outgoing release);
+then set the main variables to the incoming policy and the transition variables
+to the outgoing one and ship (the first incoming release). A re-sign keeps the
+record of the build it re-signs. Betas published before #3921 have no record;
+the guard starts with the first recorded one. Stable promotion is not checked:
+promote a last outgoing release to Stable before any incoming one, and keep the
+incoming transition variables until Stable has an incoming release too.
+A prepared runtime is always read through its published selection, never
+recomputed from the current `CLIENT_VERSION`. Helper refresh never switches the
+selected runtime (Windows has no runtime-update host yet), so a runtime bump keeps
+every previous body pin that installs may still select after the new one in
+`RUNTIME_PINS` (`crates/okilum-sync-controller/src/sidecar/windows_transition.rs`).

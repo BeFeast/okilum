@@ -1,41 +1,6 @@
-//! What this binary was built with, for QA tooling (#1043). A binary compiled
-//! in the same cargo invocation as an example gets the dev-dependency feature
-//! gpui `test-support` (resolver 2), which changes runtime behaviour (leak
-//! detection, test hooks) and made native checks fail falsely.
+//! Build facts for the QA binary guard.
 
-/// Whether GPUI was compiled with its `test-support` feature.
-///
-/// GPUI defines `HitboxId::placeholder()` only with that feature. An inherent
-/// associated function shadows a trait one of the same name, so the call
-/// below resolves to GPUI's when it exists and to the fallback otherwise; the
-/// return type then tells which.
-pub(crate) fn gpui_test_support() -> bool {
-    use gpui::HitboxId;
-
-    struct Absent;
-    #[allow(dead_code)] // Unused whenever GPUI's own function exists.
-    trait Fallback {
-        fn placeholder() -> Absent;
-    }
-    impl Fallback for HitboxId {
-        fn placeholder() -> Absent {
-            Absent
-        }
-    }
-    trait Probe {
-        const PRESENT: bool;
-    }
-    impl Probe for HitboxId {
-        const PRESENT: bool = true;
-    }
-    impl Probe for Absent {
-        const PRESENT: bool = false;
-    }
-    fn present<T: Probe>(_: T) -> bool {
-        T::PRESENT
-    }
-    present(HitboxId::placeholder())
-}
+pub(crate) use gpui::gpui_test_support;
 
 /// One line per fact, `key: value`, for `okilum --build-info`. `package:`
 /// appears only when the installed package differs from the build (#1319).
@@ -45,7 +10,7 @@ pub(crate) fn report() -> String {
     #[cfg(not(all(unix, feature = "brain")))]
     let shell_brain_test_support = false;
     format!(
-        "version: {}\n{}build: {}\nsource: {}\ngpui-test-support: {}\nshell-kit-test-support: {}\nshell-platform-test-support: {}\nshell-text-test-support: {}\nshell-viewers-test-support: {}\nshell-logs-test-support: {}\nshell-sync-test-support: {}\nshell-project-test-support: {}\nshell-brain-test-support: {}\nappimage-gui-acceptance: {}\ninstall: {}\nchannel: {}\n",
+        "version: {}\n{}build: {}\nsource: {}\ngpui-test-support: {}\nshell-kit-test-support: {}\nshell-platform-test-support: {}\nshell-text-test-support: {}\nshell-viewers-test-support: {}\nshell-logs-test-support: {}\nshell-sync-test-support: {}\nshell-project-test-support: {}\nshell-brain-test-support: {}\nappimage-gui-acceptance: {}\ninstall: {}\nchannel: {}\n{}",
         env!("OKILUM_RELEASE_VERSION"),
         crate::version_info::package()
             .map(|package| format!("package: {package}\n"))
@@ -63,7 +28,10 @@ pub(crate) fn report() -> String {
         if shell_brain_test_support { "yes" } else { "no" },
         if cfg!(all(target_os = "linux", feature = "appimage-acceptance-harness")) { "yes" } else { "no" },
         crate::version_info::install_kind(),
-        crate::updater::channel()
+        crate::updater::channel(),
+        crate::version_info::test_build()
+            .map(|mark| format!("test-build: {mark}\n"))
+            .unwrap_or_default()
     )
 }
 

@@ -10,14 +10,12 @@
 //! `tools/list`, `tools/call`, `ping`, and the `notifications/initialized`
 //! no-op. Everything else returns method-not-found rather than pretending.
 
-use std::{
-    io::{BufRead, Write},
-    path::Path,
-};
+use std::{io::BufRead, path::Path};
 
-use crate::view_cmd::{self, ValidateRequest};
+use crate::agent_ops::{call_agent_op, AgentOpResult, SearchIndex};
+use crate::program;
 
-use okilum_core::{ir, render_html, Resolution, Searcher, Vault};
+use okilum_core::Vault;
 use serde_json::{json, Value};
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -47,12 +45,64 @@ fn tools() -> Value {
         },
         {
             "name": "read_note",
-            "description": "A note's Markdown source, with [[wikilinks]] rewritten to okilum:// links. \
-                            Frontmatter stripped.",
+            "description": "A note's Markdown source for display (not for editing — use read_source \
+                            for exact bytes and revision). Rewrites [[wikilinks]] to okilum:// links \
+                            and strips frontmatter.",
             "inputSchema": {
                 "type": "object",
                 "properties": {"path": {"type": "string", "description": "vault-relative path"}},
                 "required": ["path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "read_source",
+            "description": "Lossless exact bytes and SHA-256 revision of a vault-relative file \
+                            (SourceRead contract: preserves frontmatter, wikilinks, CRLF, BOM; \
+                            includes `text` only when valid UTF-8).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "vault-relative path"}
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "note_outline",
+            "description": "Headings and `^id` blocks of a note, each with a stable address \
+                            (`Note#Heading`, `Note#^id`), level (for headings), exact source byte \
+                            range `[start, end)`, and the note's SHA-256 revision.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "vault-relative path"}
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "read_fragment",
+            "description": "Read a heading section or `^id` block by wikilink-style address \
+                            (`Note#Heading` or `Note#^id`, optionally with `from` for relative \
+                            targets). Returns exact fragment bytes/text, byte range, path, and \
+                            note revision; returns `kind: ambiguous` with `candidates` when a \
+                            note or heading is ambiguous.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "address": {
+                        "type": "string",
+                        "description": "Fragment address as in [[Note#Heading]] or [[Note#^id]]"
+                    },
+                    "from": {
+                        "type": "string",
+                        "description": "vault-relative path of the linking note; needed for ./, ../, or same-note #Heading targets"
+                    }
+                },
+                "required": ["address"],
                 "additionalProperties": false
             }
         },
@@ -138,6 +188,109 @@ fn tools() -> Value {
                 "required": ["query", "path"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "propose_edit",
+            "description": "Store a reviewable edit proposal for a vault-relative note without modifying \
+                            the note. Checks `expected_revision` (returns `conflict` with `current_revision` \
+                            if stale). Provide either `content_base64` or non-overlapping `edits`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "vault-relative path"},
+                    "expected_revision": {
+                        "type": ["string", "null"],
+                        "description": "sha256:<hex> revision from read_source, or null to propose creating a new note"
+                    },
+                    "content_base64": {"type": "string", "description": "complete proposed file bytes (base64)"},
+                    "edits": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "byte_range": {
+                                    "type": "array",
+                                    "items": {"type": "integer", "minimum": 0},
+                                    "minItems": 2,
+                                    "maxItems": 2
+                                },
+                                "replacement": {"type": "string"},
+                                "replacement_base64": {"type": "string"}
+                            },
+                            "required": ["byte_range"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "rationale": {"type": "string"},
+                    "sources": {"type": "array", "items": {"type": "string"}},
+                    "operation_id": {"type": "string", "description": "idempotency key for safe retries"}
+                },
+                "required": ["path", "expected_revision"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "list_proposals",
+            "description": "List stored agent edit proposals for this vault, optionally filtered by `path` or `status`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "status": {"type": "string", "enum": ["pending", "accepted", "rejected", "conflict"]}
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "proposal_status",
+            "description": "Inspect the full durable state of a proposal by `proposal_id`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "proposal_id": {"type": "string"}
+                },
+                "required": ["proposal_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "write_source",
+            "description": "Revision-checked direct source write into a folder explicitly selected by the \
+                            user in Okilum Settings -> Agents and T3 (default: none). Outside selected folders \
+                            returns `forbidden` with a hint to use `propose_edit`. Stale revisions always \
+                            return `conflict` with a durable `conflict_id` and never overwrite.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "vault-relative path"},
+                    "expected_revision": {
+                        "type": ["string", "null"],
+                        "description": "sha256:<hex> revision from read_source, or null for create-only"
+                    },
+                    "content_base64": {"type": "string"},
+                    "edits": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "byte_range": {
+                                    "type": "array",
+                                    "items": {"type": "integer", "minimum": 0},
+                                    "minItems": 2,
+                                    "maxItems": 2
+                                },
+                                "replacement": {"type": "string"},
+                                "replacement_base64": {"type": "string"}
+                            },
+                            "required": ["byte_range"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "operation_id": {"type": "string", "description": "required idempotency key"}
+                },
+                "required": ["path", "expected_revision", "operation_id"],
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -156,92 +309,50 @@ fn tool_error(msg: impl Into<String>) -> Value {
     json!({"content": [{"type": "text", "text": msg.into()}], "isError": true})
 }
 
-// Opening a disk index writes derived files. Defer it until a tool needs it,
-// so a session using only view tools can use a read-only vault.
-struct Search<'a> {
-    directory: &'a Path,
-    searcher: Option<Searcher>,
+fn source_error(err: &okilum_core::agent_source::AgentSourceError) -> Value {
+    let payload = json!({"error": err.code_str(), "message": err.message});
+    tool_error(serde_json::to_string_pretty(&payload).unwrap_or_else(|_| err.to_string()))
 }
 
-impl Search<'_> {
-    fn get(&mut self, vault: &Vault) -> anyhow::Result<&Searcher> {
-        if self.searcher.is_none() {
-            self.searcher = Some(Searcher::open_or_build(vault, self.directory)?);
-        }
-        Ok(self.searcher.as_ref().expect("opened search index"))
+fn write_error(err: &okilum_core::agent_write::AgentWriteError) -> Value {
+    let payload = err.to_json_value();
+    tool_error(serde_json::to_string_pretty(&payload).unwrap_or_else(|_| err.to_string()))
+}
+
+fn call_tool(
+    vault: &Vault,
+    search: &mut SearchIndex<'_>,
+    state_dir: Option<&Path>,
+    name: &str,
+    args: &Value,
+) -> Value {
+    match call_agent_op(vault, search, state_dir, name, args) {
+        AgentOpResult::Success(value) => mcp_success(name, value),
+        AgentOpResult::Source(err) => source_error(&err),
+        AgentOpResult::Write(err) => write_error(&err),
+        AgentOpResult::Failed(msg) => tool_error(msg),
     }
 }
 
-fn call_tool(vault: &Vault, search: &mut Search<'_>, name: &str, args: &Value) -> Value {
-    let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
+fn mcp_success(name: &str, value: Value) -> Value {
     match name {
-        "list_notes" => json_result(&json!(vault.notes)),
-        "search" => {
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .unwrap_or(30)
-                .clamp(1, 100) as usize;
-            match search
-                .get(vault)
-                .and_then(|searcher| searcher.search(s("query"), limit))
-            {
-                Ok(hits) => json_result(&json!(hits)),
-                Err(e) => tool_error(e.to_string()),
+        "read_note" => text_result(value["text"].as_str().unwrap_or_default().to_owned()),
+        "render_note" => text_result(value["html"].as_str().unwrap_or_default().to_owned()),
+        "run_view" => {
+            if value.get("is_error") == Some(&json!(true)) {
+                tool_error(serde_json::to_string_pretty(&value["findings"]).unwrap_or_default())
+            } else {
+                text_result(value["text"].as_str().unwrap_or_default().to_owned())
             }
         }
-        "read_note" => match okilum_core::render::note_source(vault, s("path")) {
-            Ok(src) => text_result(src),
-            Err(e) => tool_error(e.to_string()),
-        },
-        "render_note" => match render_html(vault, s("path"), "InspiredGitHub") {
-            Ok(html) => text_result(html),
-            Err(e) => tool_error(e.to_string()),
-        },
-        "note_blocks" => match ir::build_doc(vault, s("path")) {
-            Ok(d) => json_result(&json!(d)),
-            Err(e) => tool_error(e.to_string()),
-        },
-        "backlinks" => json_result(&json!(vault.backlinks(s("path")))),
-        "resolve_link" => {
-            let r = match vault.resolve_from(s("target"), s("from")) {
-                Resolution::Resolved { path } => json!({"kind": "resolved", "path": path}),
-                Resolution::Ambiguous { candidates } => {
-                    json!({"kind": "ambiguous", "candidates": candidates})
-                }
-                Resolution::Unresolved => json!({"kind": "unresolved"}),
-            };
-            json_result(&r)
-        }
-        "explain_hit" => {
-            match search
-                .get(vault)
-                .and_then(|searcher| searcher.explain(s("query"), s("path")))
-            {
-                Ok(e) => json_result(&json!({"explanation": e})),
-                Err(e) => tool_error(e.to_string()),
-            }
-        }
-        "run_view" => run_view(&vault.root, args).unwrap_or_else(|e| tool_error(format!("{e:#}"))),
         "validate_view" => {
-            validate_view(&vault.root, args).unwrap_or_else(|e| tool_error(format!("{e:#}")))
+            text_result(serde_json::to_string_pretty(&value["validation"]).unwrap_or_default())
         }
-        other => tool_error(format!("unknown tool: {other}")),
+        "note_blocks" => json_result(&value["doc"].clone()),
+        "backlinks" => json_result(&value["backlinks"].clone()),
+        "list_proposals" => json_result(&value),
+        _ => json_result(&value),
     }
-}
-
-fn run_view(root: &Path, args: &Value) -> anyhow::Result<Value> {
-    let request = serde_json::from_value(args.clone())?;
-    Ok(match view_cmd::run(root, request)? {
-        Ok(result) => text_result(okilum_core::view::render_json(&result)?),
-        Err(findings) => tool_error(serde_json::to_string_pretty(&findings)?),
-    })
-}
-
-fn validate_view(root: &Path, args: &Value) -> anyhow::Result<Value> {
-    let request: ValidateRequest = serde_json::from_value(args.clone())?;
-    let validation = view_cmd::validate(root, &request.path, false)?;
-    Ok(text_result(serde_json::to_string_pretty(&validation)?))
 }
 
 fn rpc_error(id: Value, code: i64, msg: impl Into<String>) -> Value {
@@ -253,7 +364,12 @@ fn rpc_ok(id: Value, result: Value) -> Value {
 }
 
 /// Handle one JSON-RPC message. `None` for notifications, which get no reply.
-fn handle(vault: &Vault, search: &mut Search<'_>, line: &str) -> Option<Value> {
+fn handle(
+    vault: &Vault,
+    search: &mut SearchIndex<'_>,
+    state_dir: Option<&Path>,
+    line: &str,
+) -> Option<Value> {
     let req: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(e) => return Some(rpc_error(Value::Null, -32700, format!("parse error: {e}"))),
@@ -270,8 +386,10 @@ fn handle(vault: &Vault, search: &mut Search<'_>, line: &str) -> Option<Value> {
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "okilum", "version": env!("CARGO_PKG_VERSION")},
-            "instructions": "Read-only access to a plain-Markdown vault: list, search, read, \
-                             render, resolve links, backlinks, run and validate views."
+            "instructions": "Local stdio MCP access to a plain-Markdown vault: lossless reads, \
+                             proposals (propose_edit/list_proposals/proposal_status), and \
+                             revision-checked write_source into folders the user selected in \
+                             Settings -> Agents and T3."
         }),
         "ping" => json!({}),
         "tools/list" => json!({"tools": tools()}),
@@ -281,7 +399,7 @@ fn handle(vault: &Vault, search: &mut Search<'_>, line: &str) -> Option<Value> {
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            call_tool(vault, search, name, &args)
+            call_tool(vault, search, state_dir, name, &args)
         }
         other => return Some(rpc_error(id, -32601, format!("method not found: {other}"))),
     };
@@ -289,22 +407,21 @@ fn handle(vault: &Vault, search: &mut Search<'_>, line: &str) -> Option<Value> {
 }
 
 /// Serve MCP over stdio until stdin closes.
-pub fn serve(vault: &Vault, index_dir: &Path) -> anyhow::Result<()> {
-    let mut search = Search {
-        directory: index_dir,
-        searcher: None,
-    };
+pub fn serve(vault: &Vault, index_dir: &Path, state_dir: Option<&Path>) -> anyhow::Result<()> {
+    let mut search = SearchIndex::new(index_dir);
     let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
     for line in stdin.lock().lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(resp) = handle(vault, &mut search, &line) {
-            writeln!(out, "{resp}")?;
-            out.flush()?;
+        if let Some(resp) = handle(vault, &mut search, state_dir, &line) {
+            let sent = program::write(format_args!("{resp}\n"));
+            if sent.is_err() {
+                // Nobody reads the answers any more, so the server ends.
+                program::unless_closed(sent)?;
+                return Ok(());
+            }
         }
     }
     Ok(())

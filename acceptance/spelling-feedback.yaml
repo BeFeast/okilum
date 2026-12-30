@@ -1,0 +1,38 @@
+# Issue #3948: Feedback description underlines LanguageTool matches when Settings
+# → Spelling is on and follows the Edit-mode Highlight switch (not corrections).
+note: |
+  # Feedback spelling
+
+  Fixture note for the acceptance Reader.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  spellcheck:
+    enabled: true
+    endpoint: '{languagetool_endpoint}'
+    language: auto
+    read: {show: false, correct: false}
+    edit: {show: true, correct: false}
+languagetool_mock: true
+feedback_export: true
+region: [200, 120, 560, 260]
+ready_text: Feedback spelling
+steps:
+  - id: feedback-open
+    wait: 2.5
+    text: [Problem, Idea, Enter to send]
+    region: [200, 80, 760, 720]
+  - id: type-mistake
+    click: [420, 280]
+    type: 'A speling slip'
+    wait: 2.5
+    text: A speling slip
+    languagetool_requests:
+      count: 1
+      last: {language: auto}
+    pixels: &underline
+      region: [200, 120, 560, 260]
+      expression: 'r>0.7 && g<0.45 && b<0.45 ? 1 : 0'
+      min: 12
+      max: 4000

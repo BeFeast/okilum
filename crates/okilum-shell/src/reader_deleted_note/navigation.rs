@@ -22,7 +22,7 @@ impl Reader {
         ) {
             return false;
         }
-        self.finish_window_close(cx)
+        self.wait_for_reader_close(cx) && self.finish_window_close(cx)
     }
 
     /// The first pane of this window whose deleted note would be left
@@ -93,6 +93,28 @@ impl Reader {
         self.pane.deleted_note.is_some() && target != Some(self.pane.current_rel.as_str())
     }
 
+    pub(crate) fn ask_leaving_deleted_note_for(
+        &mut self,
+        rel: &str,
+        retry: Continue,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.deleted_note_asking {
+            return;
+        }
+        let (flag, guard) = crate::reader_instance::pending_flag();
+        let nav = &mut self.pane.navigation;
+        nav.preparing_note = Some((nav.preparation_generation, rel.to_owned(), flag));
+        let retry = Box::new(
+            move |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| {
+                let _guard = guard;
+                retry(this, w, cx);
+            },
+        );
+        self.ask_leaving_deleted_note(retry, window, cx);
+    }
+
     /// Ask before a deleted note's contents are left behind; `retry` runs the
     /// navigation once the person has decided to save them or not.
     pub(crate) fn ask_leaving_deleted_note(
@@ -134,6 +156,7 @@ impl Reader {
                         }
                         this.pane.deleted_note = None;
                         this.continue_deleted_navigation(retry, window, cx);
+                        this.dismiss_left_deleted_note(&root, &rel, cx);
                     }
                     Leave::SaveAs if current && this.pane.deleted_note.is_some() => {
                         this.save_deleted_note_as(Some(retry), window, cx);
@@ -160,5 +183,36 @@ impl Reader {
             self.pane.navigation.generation,
         ));
         retry(self, window, cx);
+    }
+
+    /// Drops a left retained note from Open / Drafts only when the file is gone
+    /// on disk, no pane retains or edits it, and no recovery draft exists (#4495).
+    fn dismiss_left_deleted_note(&mut self, root: &Path, rel: &str, cx: &mut Context<Self>) {
+        if self.vault_root != root {
+            return;
+        }
+        let path = root.join(rel);
+        let gone = matches!(
+            std::fs::symlink_metadata(&path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        );
+        if !gone
+            || self.surfaces().any(|pane| {
+                pane.current_rel == rel && (pane.deleted_note.is_some() || pane.editing.is_some())
+            })
+            || self.edited_in_any_pane(rel, cx)
+        {
+            return;
+        }
+        let Some(state) = self.session_directory.as_deref() else {
+            return;
+        };
+        let drafts = state.join("editor-drafts");
+        if matches!(
+            okilum_core::file_editor::FileEditor::waiting_draft_text(&path, &drafts),
+            Ok(None)
+        ) {
+            self.dismiss_open_note(rel, cx);
+        }
     }
 }

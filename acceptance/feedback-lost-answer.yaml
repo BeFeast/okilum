@@ -1,0 +1,51 @@
+# #4135: the intake files the report but its answer is lost. The same draft, sent
+# again after a restart, brings the first issue. Before the fix it files a second one.
+note: |
+  # Feedback lost answer
+appearance: light
+rig:
+  persistent_pointer: true
+region: [195, 675, 555, 54]
+ready_text: Open Feedback Folder
+feedback_intake:
+  lose_answers: 1
+steps:
+  - id: open-feedback
+    wait: 2.5
+    text: Open Feedback Folder
+    region: [180, 60, 1000, 700]
+  - id: describe
+    click: [420, 280]
+    type: 'Keep one report'
+    wait: 1
+  - id: answer-lost
+    keys: [Return]
+    wait: 2
+    region: [180, 60, 1000, 700]
+    feedback_intake_check: {text_contains: Keep one report, count: 1, issues: 1}
+  - id: restart
+    restart: true
+    wait: 2.5
+    text: Reopen saved draft
+    region: [180, 60, 600, 700]
+  - id: recover
+    click_word: Reopen
+    click_region: [180, 60, 600, 260]
+    wait: 1
+    text: Keep one report
+    region: [180, 60, 600, 700]
+  - id: first-attempt-is-shown
+    wait: 0.5
+    text: Logs of the first attempt
+    region: [750, 80, 420, 650]
+  - id: read-status
+    scroll: [450, 400, 220]
+    wait: 0.6
+    text: check the tracker
+    region: [180, 60, 600, 700]
+  - id: send-again
+    click: [715, 704]
+    wait: 2
+    text: Thank you
+    region: [180, 60, 600, 700]
+    feedback_intake_check: {count: 2, issues: 1}

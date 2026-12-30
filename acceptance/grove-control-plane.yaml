@@ -1,22 +1,26 @@
 # The vault-root dashboard shows work from other projects and drills into one.
 note: '# Workspace entry'
+open: null
 appearance: light
 features:
   agents: true
 preferences:
   note_open_mode: read
-ready_text: Workspace entry
+ready_text: Firing Worker
 rig:
   persistent_pointer: true
 region: [0, 38, 1040, 710]
 generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"name":"Grove Desk","start":{"dashboard":true}}'
   - {path: '@Index.md', kind: text, text: "# Workspace\n\nMaintain the shared archive."}
   - {path: state/dev/ceramics/@index.md, kind: text, text: "# Ceramics\n\nPrepare the kiln."}
   - {path: state/dev/printing/@index.md, kind: text, text: "# Printing\n\nPrepare the press."}
   - path: state/dev/ceramics/ops/items/2026-12.jsonl
     kind: text
     text: |
-      {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9RA","rev":1,"at":"2026-12-04T10:00:00Z","project":"ceramics","topic":{"id":"ceramics/kiln","title":"Kiln delivery"},"kind":"question","status":"open","blocking":true,"title":"Confirm delivery"}
+      {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9RA","rev":1,"at":"{now-1h}","project":"ceramics","topic":{"id":"ceramics/kiln","title":"Kiln delivery"},"kind":"question","status":"open","blocking":true,"title":"Confirm delivery"}
       {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9RB","rev":1,"at":"2026-12-04T09:00:00Z","project":"ceramics","topic":{"id":"ceramics/old","title":"Archived proposal"},"kind":"question","status":"resolved","blocking":false,"title":"Archived proposal"}
   - path: '@views/out/control-plane.json'
     kind: text
@@ -30,42 +34,46 @@ t3_projects:
   threads:
     - {id: firing, projectId: ceramics, title: Firing Worker, status: running, updatedAt: '{now}'}
 steps:
-  - id: picker
-    keys: [p]
-    mods: [ctrl, alt]
-    wait: 2
-    text: Grove Desk
-  - id: grove
-    type: Grove Desk
-    keys_after_type: [Return]
-    wait: 3
+  - id: restore-grove
+    restart: session
+    wait_for_text: 30  # a loaded host needs over 10 s for the restart
     text: Firing Worker
     text_absent: Archived proposal
+  # «Нужно от меня» sits above the stage goal since #3582 (first screen); the
+  # topic title is behind «Подробности», the item title is on the line.
   - id: root-index
-    text_order: [Maintain the shared archive, Kiln delivery]
-  # «Ждёт тебя» header counts «1 срочно · 1 к ответу»; English-only OCR reads
-  # the Cyrillic as Latin look-alikes (ТЕБЯ → TEBA, ответу → oTBETY).
+    text_order: [Confirm delivery, Maintain the shared archive]
+  # The Projects card lists a project by its rollup name; one without open
+  # items sits under its own «Простой» heading, so the two names are apart.
+  - id: idle-project-apart
+    region: &right [688, 38, 657, 710]
+    text_order: [ceramics, printing]
+    layout: [{a: ceramics, b: printing, axis: y, min: 75, max: 110}]
+  # «Нужно от меня» header counts «1 срочно · 1 к ответу», and «В работе» sits
+  # beside it; English-only OCR reads the Cyrillic as Latin look-alikes.
+  # The «к ответу» word OCRs as oTBeTy or oTBeTY (both seen 18.12); the counts
+  # are pinned by unit tests, the step keeps the two cards' order.
   - id: waiting-counts
-    text_order: [TEBA, TBETY, PABOTA]
+    text_order: [MEHA, PABOTE]
   - id: refresh-rollup
     vault_replace:
       path: '@views/out/control-plane.json'
       before: '"printing":{"open":0'
       after: '"printing":{"open":1'
-    wait: 1
-    text: Printing Room
+    wait: 3
+    region: *right
+    text_order: [ceramics, printing]
+    # With an open item it joins the active projects: no heading in between.
+    layout: [{a: ceramics, b: printing, axis: y, min: 30, max: 70}]
   - id: project
-    click_word: Ceramic
-    click_region: [414, 235, 365, 195]
+    click_word: {word: ceramics, region: *right}
     wait: 2
     text_order: [Ceramic Studio, Prepare the kiln]
-  - id: restore-grove
-    vault_create:
-      path: .okilum/vault.json
-      source: '{"name":"Grove Desk","start":{"dashboard":true}}'
+  - id: restore-project
     restart: session
-    wait: 3
-    text: Firing Worker
+    text: Prepare the kiln
+    text_order: [Prepare the kiln, Confirm delivery]
+    text_absent: Maintain the shared archive
   - id: explicit-note
     reopen: scenario.md
     wait: 7

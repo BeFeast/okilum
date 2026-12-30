@@ -22,7 +22,7 @@ state_files:
     text: "# Golden Scratch"
 steps:
   - id: show-draft-in-recent
-    click: [86, 23]
+    click: [1197, 22]
     wait: 1.2
     text: Golden Scratch
   - id: draft-context-menu
@@ -36,22 +36,23 @@ steps:
     wait: 0.7
     text: Golden Scratch
   - id: confirm-shows-age
+    region: [440, 80, 480, 170]
     text: Draft age
   - id: confirm-discard
     click: [872, 219]
     wait: 1
     text: Orchard destination stays open
   - id: draft-gone-from-recent
-    click: [86, 23]
+    click: [1197, 22]
     wait: 1
     text: Recent (all vaults)
     text_absent: Golden Scratch
   - id: undo-discard
-    click: [1299, 706]
+    click: [1299, 668]
     wait: 1
     text: Draft restored
   - id: restored-draft-in-recent
-    click: [86, 23]
+    click: [1197, 22]
     wait: 1
     text: Golden Scratch
   - id: open-restored-draft
@@ -86,7 +87,7 @@ steps:
     text: create a new scratch draft
     text_absent: Cannot list folder
   - id: autosave-does-not-bring-it-back
-    click: [739, 22]
+    click: [1252, 22]
     wait: 1
     text: Recent (all vaults)
     text_absent: Golden Scratch

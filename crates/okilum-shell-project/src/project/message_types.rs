@@ -107,17 +107,6 @@ impl TypedDraft {
         self.conversion_suppressed = true;
         true
     }
-    /// Suggestions remain suggestions until explicitly accepted by the user.
-    #[cfg_attr(not(test), allow(dead_code, reason = "exercised only by tests"))]
-    pub fn accept_suggestion(&mut self, kind: MessageType) {
-        if self.selection.is_none() {
-            self.selection = Some(Metadata {
-                kind,
-                provenance: Provenance::ManagerClassification,
-                author: Author::User,
-            });
-        }
-    }
 }
 
 /// Versioned local draft payload. Store alongside the existing attachments with
@@ -371,7 +360,6 @@ mod tests {
         let mut draft = TypedDraft::from_text("BUG broken".into());
         draft.select(MessageType::Status);
         assert!(!draft.detect_token());
-        draft.accept_suggestion(MessageType::FeatureRequest);
         assert_eq!(draft.selection.unwrap().kind, MessageType::Status);
         assert_eq!(draft.source_text(), "BUG broken");
         assert!(!draft.undo_token());

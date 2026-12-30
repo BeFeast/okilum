@@ -488,3 +488,169 @@ fn a_non_utf8_note_leaves_links_between_readable_notes_working() {
         "Link unavailable while the vault is loading."
     );
 }
+
+/// #3950: a note in a subfolder links to sibling notes with ordinary Markdown
+/// links whose destination is a bare file name (`[opus55.md](opus55.md)`), plain
+/// and percent-encoded Cyrillic. Both the Read click (prepared state) and the
+/// Edit Ctrl+click (`document_links::resolve`) must open the sibling. The
+/// Windows hosted runner runs this (`windows_` filter in forgejo-native-core).
+#[test]
+fn windows_sibling_markdown_links_open_the_sibling_note() {
+    let dir = tempfile::Builder::new()
+        .prefix("okilum-sibling-")
+        .tempdir()
+        .unwrap();
+    let folder = dir.path().join("jira").join("SFDCI-189-agent-blocks");
+    std::fs::create_dir_all(&folder).unwrap();
+    let source =
+        "# English\n\n[opus55.md](opus55.md)\n\n[Б.md](%D0%91.md)\n\n[missing.md](missing.md)\n";
+    std::fs::write(folder.join("opus55.en.md"), source).unwrap();
+    std::fs::write(folder.join("opus55.md"), "# Russian original\n").unwrap();
+    std::fs::write(folder.join("Б.md"), "# Б\n").unwrap();
+    let from = "jira/SFDCI-189-agent-blocks/opus55.en.md";
+
+    for (label, root) in [
+        ("as given", dir.path().to_path_buf()),
+        ("canonical", dir.path().canonicalize().unwrap()),
+    ] {
+        let (vault, sources) = Vault::scan_snapshot_with(&root, &mut |_, _| Ok(())).unwrap();
+        assert!(vault.paths_complete(), "{label}");
+        let parsed = document_links::parse(source);
+        let targets: Vec<_> = parsed.iter().map(|l| l.target.as_str()).collect();
+        assert_eq!(targets, ["opus55.md", "%D0%91.md", "missing.md"], "{label}");
+        for (link, expected) in [
+            ("opus55.md", "jira/SFDCI-189-agent-blocks/opus55.md"),
+            ("%D0%91.md", "jira/SFDCI-189-agent-blocks/Б.md"),
+        ] {
+            let edit = document_links::resolve(link, false, &vault, from);
+            assert_eq!(
+                (edit.status, edit.candidates.as_slice()),
+                ("resolved", [expected.to_owned()].as_slice()),
+                "{label}: Edit Ctrl+click on {link}: {edit:?}"
+            );
+            let mut prep = LinkPreparation::new(&vault, from, |path| {
+                let bytes = sources
+                    .get(path)
+                    .ok_or_else(|| format!("Document source is unavailable: {path}"))?;
+                Ok(target(&String::from_utf8_lossy(bytes)))
+            });
+            let (read, state) = prep.link(link, false);
+            assert_eq!(
+                (state.status, read.candidates.as_slice()),
+                (LinkStatus::Resolved, [expected.to_owned()].as_slice()),
+                "{label}: Read click on {link}: {read:?} {state:?}"
+            );
+        }
+        // A missing sibling keeps today's missing-document behaviour.
+        let mut prep = LinkPreparation::new(&vault, from, |_| Ok(target("")));
+        assert_eq!(
+            prep.link("missing.md", false).1.status,
+            LinkStatus::MissingDocument,
+            "{label}"
+        );
+    }
+}
+
+/// #3950: the reporter's note sits in a folder that is its own vault inside the
+/// opened one (an `.obsidian` folder or `.okilum/vault.json` marks it). The outer
+/// vault does not index it, but the tree opens its notes, so a relative Markdown
+/// link there must open the file it names, within that nested vault only.
+#[test]
+fn markdown_links_inside_a_nested_vault_open_files_of_that_vault() {
+    for marker in [".obsidian", ".okilum"] {
+        let dir = tempfile::Builder::new()
+            .prefix("okilum-nested-links-")
+            .tempdir()
+            .unwrap();
+        let folder = dir.path().join("jira").join("SFDCI-189-agent-blocks");
+        for (path, source) in [
+            ("opus55.en.md", "# English\n"),
+            ("opus55.md", "# Russian original\n"),
+            ("Б.md", "# Б\n"),
+            ("with space.md", "# Space\n"),
+            ("sub/child.md", "# Child\n"),
+        ] {
+            let path = folder.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, source).unwrap();
+        }
+        std::fs::create_dir_all(folder.join(marker)).unwrap();
+        if marker == ".okilum" {
+            std::fs::write(folder.join(marker).join("vault.json"), "{}").unwrap();
+        }
+        std::fs::write(dir.path().join("jira").join("outer.md"), "# Outer\n").unwrap();
+        let from = "jira/SFDCI-189-agent-blocks/opus55.en.md";
+        let nested = "jira/SFDCI-189-agent-blocks";
+
+        for (label, root) in [
+            ("as given", dir.path().to_path_buf()),
+            ("canonical", dir.path().canonicalize().unwrap()),
+        ] {
+            let vault = Vault::scan(&root).unwrap();
+            assert!(vault.nested_boundary(from).is_some(), "{marker} {label}");
+            for (link, expected) in [
+                ("opus55.md", "opus55.md"),
+                ("./opus55.md", "opus55.md"),
+                ("%D0%91.md", "Б.md"),
+                ("with%20space.md", "with space.md"),
+                ("sub/child.md", "sub/child.md"),
+                ("sub/../opus55.md", "opus55.md"),
+                ("/sub/child.md", "sub/child.md"),
+            ] {
+                let expected = format!("{nested}/{expected}");
+                let edit = document_links::resolve(link, false, &vault, from);
+                assert_eq!(
+                    (edit.status, edit.candidates.as_slice()),
+                    ("resolved", [expected.clone()].as_slice()),
+                    "{marker} {label}: Edit Ctrl+click on {link}: {edit:?}"
+                );
+                let mut prep = LinkPreparation::new(&vault, from, |path| {
+                    let source = vault.read_note(path).map_err(|error| error.to_string())?;
+                    Ok(target(&source))
+                })
+                .with_local_files();
+                let (read, state) = prep.link(link, false);
+                assert_eq!(
+                    (state.status, read.candidates.as_slice()),
+                    (LinkStatus::Resolved, [expected].as_slice()),
+                    "{marker} {label}: Read click on {link}: {read:?} {state:?}"
+                );
+            }
+            // Links without an extension stay unsupported, as everywhere.
+            assert_eq!(
+                document_links::resolve("opus55", false, &vault, from).status,
+                "unsupported",
+                "{marker} {label}"
+            );
+            // Missing files and files outside this nested vault stay closed.
+            for link in ["missing.md", "../outer.md", "/../outer.md", "outer.md"] {
+                let edit = document_links::resolve(link, false, &vault, from);
+                assert_ne!(
+                    edit.status, "resolved",
+                    "{marker} {label}: {link}: {edit:?}"
+                );
+                let mut prep = LinkPreparation::new(&vault, from, |path| {
+                    panic!("{marker} {label}: {link} loaded {path}")
+                })
+                .with_local_files();
+                assert_ne!(
+                    prep.link(link, false).1.status,
+                    LinkStatus::Resolved,
+                    "{marker} {label}: {link}"
+                );
+            }
+            // The outer vault still cannot reach into the nested one.
+            assert_ne!(
+                document_links::resolve(
+                    "SFDCI-189-agent-blocks/opus55.md",
+                    false,
+                    &vault,
+                    "jira/outer.md"
+                )
+                .status,
+                "resolved",
+                "{marker} {label}"
+            );
+        }
+    }
+}

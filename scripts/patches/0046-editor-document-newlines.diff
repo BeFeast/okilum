@@ -1,22 +1,24 @@
+diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
+index c3c20381..361d3eed 100644
 --- a/crates/base/src/input/base/state.rs
 +++ b/crates/base/src/input/base/state.rs
-@@ -317,6 +317,7 @@
-     pub(super) projection: ProjectionSession,
-     pub(super) marker_source_cache: std::cell::RefCell<Option<std::sync::Arc<super::marker_paint::MarkerSource>>>,
+@@ -463,6 +463,7 @@ pub struct InputBaseState<M: InputModeKind> {
+     pub(super) mode: LayoutMode,
+     pub(super) text: Rope,
      exact_clipboard: ClipboardSession,
 +    document_newlines: bool,
-     projection_mouse_hold: bool,
-     pub(super) projection_pending_click: Option<(MouseDownEvent, bool)>,
-     pub(super) projection_pending_vertical: Option<super::movement::PendingVertical>,
-@@ -667,6 +668,7 @@
-             projection: ProjectionSession::default(),
-             marker_source_cache: Default::default(),
+     pub(super) display_map: DisplayMap,
+     /// The display rows version the spacer provider was last asked at, `None`
+     /// when it must be asked again.
+@@ -1080,6 +1081,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+             selection_focus: None,
+             text: "".into(),
              exact_clipboard: ClipboardSession::default(),
 +            document_newlines: false,
-             projection_mouse_hold: false,
-             projection_pending_click: None,
-             projection_pending_vertical: None,
-@@ -1277,6 +1279,29 @@
+             display_map: DisplayMap::new(text_style.font(), window.rem_size(), None),
+             spacers_asked: None,
+             search_session: super::SearchSession::default(),
+@@ -1650,6 +1652,29 @@ impl<M: InputModeKind> InputBaseState<M> {
          self.clean_on_escape = clean;
      }
  
@@ -46,42 +48,95 @@
      /// Set true to treat `Enter` as a submit action in multi-line mode,
      /// while `Shift+Enter` inserts a newline.
      ///
-@@ -1913,7 +1938,8 @@
-             };
+@@ -2644,13 +2669,14 @@ impl<M: InputModeKind> InputBaseState<M> {
+                 self.selections.merge_overlapping();
+                 let selections: Vec<CursorSelection> = self.selections.iter().copied().collect();
+                 let mut edits: Vec<(Range<usize>, String)> = Vec::with_capacity(selections.len());
++                let newline = self.insertion_newline();
+                 for sel in &selections {
+                     let indent = if self.is_code_editor() {
+                         self.indent_of_next_line_at(sel.cursor_offset())
+                     } else {
+                         String::new()
+                     };
+-                    edits.push((sel.start..sel.end, format!("\n{}", indent)));
++                    edits.push((sel.start..sel.end, format!("{newline}{indent}")));
+                 }
+                 edits.sort_by_key(|(range, _)| range.start);
+                 self.replace_text_in_ranges(&edits, window, cx);
+@@ -2699,9 +2725,10 @@ impl<M: InputModeKind> InputBaseState<M> {
+                                         }
+                                     }
+                                 }
+-                                let new_line_text = format!("\n{inner}\n{indent}");
++                                let newline = self.insertion_newline();
++                                let new_line_text = format!("{newline}{inner}{newline}{indent}");
+                                 self.replace_text_in_range_silent(None, &new_line_text, window, cx);
+-                                self.set_cursor_to(off + 1 + inner.len());
++                                self.set_cursor_to(off + newline.len() + inner.len());
+                                 self.update_preferred_column();
+                                 let cursors = self.selections.iter().copied().collect::<Vec<_>>();
+                                 self.undo_manager
+@@ -2721,7 +2748,8 @@ impl<M: InputModeKind> InputBaseState<M> {
+                     };
  
-             // Add newline and indent
--            let new_line_text = format!("\n{}", indent);
-+            let newline = self.insertion_newline();
-+            let new_line_text = format!("{}{}", newline, indent);
-             self.replace_text_in_range_silent(None, &new_line_text, window, cx);
-             self.pause_blink_cursor(cx);
-         } else {
-@@ -2339,6 +2365,7 @@
-         }
-         if let Some(clipboard) = cx.read_from_clipboard() {
-             let new_text = clipboard.text().unwrap_or_default();
-+            let new_text = self.clipboard_newlines(&new_text);
-             self.undo_manager.pending_intent = Some(EditIntent::Atomic);
-             self.replace_text_in_range_silent(None, &new_text, window, cx);
-             self.scroll_to(self.cursor(), None, cx);
-@@ -2383,6 +2410,7 @@
+                     // Add newline and indent
+-                    let new_line_text = format!("\n{}", indent);
++                    let newline = self.insertion_newline();
++                    let new_line_text = format!("{newline}{indent}");
+                     self.replace_text_in_range_silent(None, &new_line_text, window, cx);
+                     self.pause_blink_cursor(cx);
+                 }
+@@ -3790,6 +3818,7 @@ impl<M: InputModeKind> InputBaseState<M> {
                  }
                  match result {
                      Ok(Some(text)) => {
 +                        let text = state.clipboard_newlines(&text);
-                         state.undo_manager.pending_intent = Some(EditIntent::Atomic);
+                         state.undo_manager.set_pending_intent(EditIntent::Atomic);
                          state.replace_text_in_range_silent(None, &text, window, cx);
                          state.scroll_to(state.cursor(), None, cx);
---- a/crates/base/src/input/mod.rs
-+++ b/crates/base/src/input/mod.rs
-@@ -17,6 +17,7 @@
- #[path = "base/change.rs"]
- mod change;
- pub mod clipboard;
-+mod document_newlines;
- #[path = "base/cursor.rs"]
- mod cursor;
- #[path = "editor/decorations.rs"]
+@@ -3875,6 +3904,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+                 .collect();
+             self.replace_text_in_ranges(&edits, window, cx);
+         } else {
++            let new_text = self.clipboard_newlines(&new_text);
+             self.replace_text_in_range_silent(None, &new_text, window, cx);
+         }
+         self.scroll_to(self.cursor(), None, cx);
+@@ -16085,6 +16115,30 @@ mod tests {
+             }
+         }
+     }
++
++    #[gpui::test]
++    fn document_newlines_preserves_crlf_on_enter_and_paste(cx: &mut TestAppContext) {
++        cx.update(crate::init);
++        for enabled in [true, false] {
++            let view = InputView::build_editor(cx, move |state| state.document_newlines(enabled));
++            let mut v = VisualTestContext::from_window(view.window_handle.into(), cx);
++            v.update(|window, cx| {
++                view.input.update(cx, |state, cx| {
++                    state.set_value("a\r\nb\r\n", window, cx);
++                    state.set_selected_range(1..1, cx);
++                    state.enter(&Enter { secondary: false, shift: false }, window, cx);
++                    let expected_enter = if enabled { "a\r\n\r\nb\r\n" } else { "a\n\r\nb\r\n" };
++                    assert_eq!(state.value().as_ref(), expected_enter, "enabled={enabled}");
++                    state.set_value("a\r\nb\r\n", window, cx);
++                    state.set_selected_range(1..1, cx);
++                    cx.write_to_clipboard(ClipboardItem::new_string("x\ny".into()));
++                    state.paste(&Paste, window, cx);
++                    let expected_paste = if enabled { "ax\r\ny\r\nb\r\n" } else { "ax\ny\r\nb\r\n" };
++                    assert_eq!(state.value().as_ref(), expected_paste, "enabled={enabled}");
++                })
++            });
++        }
++    }
+ }
+ 
+ /// Methods that only a single-line input offers.
+diff --git a/crates/base/src/input/document_newlines.rs b/crates/base/src/input/document_newlines.rs
+new file mode 100644
+index 00000000..d0fdc1f9
 --- /dev/null
 +++ b/crates/base/src/input/document_newlines.rs
 @@ -0,0 +1,87 @@
@@ -172,3 +227,15 @@
 +        assert_eq!(edited.as_bytes(), original.as_bytes());
 +    }
 +}
+diff --git a/crates/base/src/input/mod.rs b/crates/base/src/input/mod.rs
+index 1fb522ad..f491ca7a 100644
+--- a/crates/base/src/input/mod.rs
++++ b/crates/base/src/input/mod.rs
+@@ -20,6 +20,7 @@ mod change;
+ pub mod clipboard;
+ #[path = "base/cursor.rs"]
+ mod cursor;
++mod document_newlines;
+ #[path = "editor/decorations.rs"]
+ mod decorations;
+ #[path = "editor/diagnostics.rs"]

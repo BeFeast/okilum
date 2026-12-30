@@ -1,23 +1,11 @@
 diff --git a/crates/base/src/text/format/html.rs b/crates/base/src/text/format/html.rs
-index 96b72231..44914dbf 100644
+index d23465a8..51876867 100644
 --- a/crates/base/src/text/format/html.rs
 +++ b/crates/base/src/text/format/html.rs
-@@ -11,8 +11,8 @@ use markup5ever_rcdom::{Node, NodeData, RcDom};
- 
- use crate::text::document::ParsedDocument;
- use crate::text::node::{
--    self, BlockNode, ImageNode, InlineNode, LinkMark, NodeContext, Paragraph, Table, TableRow,
--    TextMark,
-+    self, BlockNode, CodeBlock, ImageNode, InlineNode, LinkMark, NodeContext, Paragraph, Table,
-+    TableRow, TextMark,
- };
- 
- const BLOCK_ELEMENTS: [&str; 35] = [
-@@ -139,6 +139,107 @@ fn parse_mark_color(value: &str) -> Option<Hsla> {
+@@ -211,6 +211,101 @@ fn parse_mark_color(value: &str) -> Option<Hsla> {
      }
  }
  
-+/// A CSS text colour: `#rgb`, `#rrggbb`, `rgb(r, g, b)` or a common colour name.
 +fn parse_css_color(value: &str) -> Option<Hsla> {
 +    let value = value.trim().trim_end_matches("!important").trim();
 +    if value.starts_with('#') {
@@ -104,30 +92,24 @@ index 96b72231..44914dbf 100644
 +    Some(gpui::rgb(hex).into())
 +}
 +
-+/// The text colour of a `<span style="color:…">` or `<font color="…">`.
-+fn text_color(attrs: &RefCell<Vec<html5ever::Attribute>>, font: bool) -> Option<Hsla> {
-+    if let Some(color) = style_attrs(attrs)
-+        .get("color")
-+        .and_then(|value| parse_css_color(value))
-+    {
++/// The foreground colour of a `<span>` (`style="color:…"`) or a `<font>`
++/// (also `color="…"`).
++pub(super) fn text_color_from_values(style: Option<&str>, color: Option<&str>) -> Option<Hsla> {
++    if let Some(color) = style.and_then(|css_text| parse_css_color(style_attrs(css_text).get("color")?)) {
 +        return Some(color);
 +    }
-+    if font {
-+        return attr_value(attrs, local_name!("color")).and_then(|value| parse_css_color(&value));
-+    }
-+    None
++    color.and_then(parse_css_color)
 +}
 +
  /// Get style properties to HashMap
  /// TODO: Use cssparser to parse style attribute.
- fn style_attrs(attrs: &RefCell<Vec<html5ever::Attribute>>) -> HashMap<String, String> {
-@@ -208,9 +309,12 @@ fn attr_width_height(
+ fn style_attrs(css_text: &str) -> HashMap<String, String> {
+@@ -281,9 +376,11 @@ fn attr_width_height(
      (width, height)
  }
  
 -fn parse_table_row(table: &mut Table, node: &Rc<Node>) {
-+/// Parse one `<tr>` into `table`. Returns whether the row was added and
-+/// whether any of its cells is a `<th>`.
++/// Adds the row's cells; returns whether it had any and whether one was a `<th>`.
 +fn parse_table_row(table: &mut Table, node: &Rc<Node>) -> (bool, bool) {
      let mut row = TableRow::default();
      let mut count = 0;
@@ -135,7 +117,7 @@ index 96b72231..44914dbf 100644
      for child in node.children.borrow().iter() {
          match child.data {
              NodeData::Element {
-@@ -223,6 +327,7 @@ fn parse_table_row(table: &mut Table, node: &Rc<Node>) {
+@@ -296,6 +393,7 @@ fn parse_table_row(table: &mut Table, node: &Rc<Node>) {
                  }
  
                  count += 1;
@@ -143,7 +125,7 @@ index 96b72231..44914dbf 100644
                  parse_table_cell(&mut row, child, attrs);
              }
              _ => {}
-@@ -232,6 +337,7 @@ fn parse_table_row(table: &mut Table, node: &Rc<Node>) {
+@@ -305,6 +403,7 @@ fn parse_table_row(table: &mut Table, node: &Rc<Node>) {
      if count > 0 {
          table.children.push(row);
      }
@@ -151,27 +133,33 @@ index 96b72231..44914dbf 100644
  }
  
  fn parse_table_cell(
-@@ -369,6 +475,14 @@ fn parse_paragraph(paragraph: &mut Paragraph, node: &Rc<Node>) {
-                     Some(TextMark::default().highlight(color)),
-                 );
+@@ -446,6 +545,20 @@ fn parse_paragraph(paragraph: &mut HtmlParagraph, node: &Rc<Node>) {
+             local_name!("code") | local_name!("kbd") | local_name!("samp") => {
+                 merge_children_with_mark(node, paragraph, Some(TextMark::default().code()));
              }
 +            local_name!("span") | local_name!("font") => {
-+                let color = text_color(attrs, name.local == local_name!("font"));
++                let color = text_color_from_values(
++                    attr_value(attrs, local_name!("style")).as_deref(),
++                    (name.local == local_name!("font"))
++                        .then(|| attr_value(attrs, local_name!("color")))
++                        .flatten()
++                        .as_deref(),
++                );
 +                merge_children_with_mark(
 +                    node,
 +                    paragraph,
 +                    color.map(|color| TextMark::default().color(color)),
 +                );
 +            }
-             local_name!("a") => {
-                 let link_mark = LinkMark {
-                     url: attr_value(&attrs, local_name!("href"))
-@@ -558,21 +672,32 @@ fn parse_node(
+             local_name!("mark") => {
+                 let color = mark_color(&attrs).unwrap_or_else(default_mark_color);
+                 merge_children_with_mark(
+@@ -703,21 +816,32 @@ fn parse_node(
                  consume_paragraph(&mut children, paragraph);
  
                  let mut table = Table::default();
-+                // Only a `<thead>` or `<th>` row is a header: the first row
-+                // of `<table><tr><td>…` is a body row like any other.
++                // The first row is a header only when it is in `<thead>` or
++                // has a `<th>`, as a browser draws it.
 +                let mut first_row_is_header = None;
                  for child in node.children.borrow().iter() {
                      match child.data {
@@ -201,91 +189,10 @@ index 96b72231..44914dbf 100644
                  consume_paragraph(&mut children, paragraph);
  
                  let table = BlockNode::Table(table);
-@@ -593,6 +718,35 @@ fn parse_node(
-                     span: None,
-                 })
-             }
-+            // `<pre>` (with or without `<code>`) is a code block: text,
-+            // newlines and indentation exactly as written.
-+            local_name!("pre") => {
-+                let mut children = vec![];
-+                consume_paragraph(&mut children, paragraph);
-+
-+                let mut code = String::new();
-+                let mut lang = None;
-+                collect_pre_text(node, &mut code, &mut lang);
-+                // As in a Markdown code block, the final line ending is not
-+                // part of the code.
-+                if code.ends_with('\n') {
-+                    code.pop();
-+                }
-+                let code: SharedString = code.into();
-+                let block = BlockNode::CodeBlock(
-+                    CodeBlock::new(code.clone(), lang.map(Into::into), None::<node::Span>)
-+                        .with_copy_code(code),
-+                );
-+                if children.is_empty() {
-+                    Some(block)
-+                } else {
-+                    children.push(block);
-+                    Some(BlockNode::Root {
-+                        children,
-+                        span: None,
-+                    })
-+                }
-+            }
-             local_name!("style") | local_name!("script") => None,
-             _ => {
-                 if BLOCK_ELEMENTS.contains(&name.local.trim()) {
-@@ -646,6 +800,31 @@ fn parse_node(
-     }
- }
- 
-+/// The text of a `<pre>`, `<br>` as a line ending, and the language a nested
-+/// `<code class="language-x">` names.
-+fn collect_pre_text(node: &Node, out: &mut String, lang: &mut Option<String>) {
-+    for child in node.children.borrow().iter() {
-+        match &child.data {
-+            NodeData::Text { contents } => out.push_str(&contents.borrow()),
-+            NodeData::Element { name, attrs, .. } => {
-+                if name.local == local_name!("br") {
-+                    out.push('\n');
-+                    continue;
-+                }
-+                if name.local == local_name!("code") && lang.is_none() {
-+                    *lang = attr_value(attrs, local_name!("class")).and_then(|class| {
-+                        class
-+                            .split_whitespace()
-+                            .find_map(|name| name.strip_prefix("language-").map(str::to_string))
-+                    });
-+                }
-+                collect_pre_text(child, out, lang);
-+            }
-+            _ => {}
-+        }
-+    }
-+}
-+
- fn consume_children_nodes(
-     node: &Node,
-     paragraph: &mut Paragraph,
-@@ -779,6 +958,105 @@ mod tests {
-         );
+@@ -1134,6 +1258,87 @@ mod tests {
      }
  
-+    fn code_blocks(block: &BlockNode, out: &mut Vec<(String, Option<String>)>) {
-+        match block {
-+            BlockNode::Root { children, .. } => {
-+                children.iter().for_each(|child| code_blocks(child, out))
-+            }
-+            BlockNode::CodeBlock(code) => out.push((
-+                code.code().to_string(),
-+                code.lang().map(|lang| lang.to_string()),
-+            )),
-+            _ => {}
-+        }
-+    }
-+
+     /// The text of the one paragraph `html` parses to.
 +    fn first_table(document: &ParsedDocument) -> crate::text::node::Table {
 +        fn find(block: &BlockNode) -> Option<crate::text::node::Table> {
 +            match block {
@@ -297,51 +204,28 @@ index 96b72231..44914dbf 100644
 +        document.blocks.iter().find_map(find).expect("a table")
 +    }
 +
++    /// A raw HTML table has a header row only with `<th>` in its first row
++    /// or a `<thead>`.
 +    #[test]
 +    fn test_table_header_needs_th_or_thead() {
 +        let mut cx = NodeContext::default();
-+        let parse = |html: &str, cx: &mut NodeContext| first_table(&super::parse(html, cx).unwrap());
-+
-+        let table = parse("<table><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>", &mut cx);
++        let mut parse = |html: &str| first_table(&super::parse(html, &mut cx).unwrap());
++        let table =
++            parse("<table><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>");
 +        assert!(table.headerless);
 +        assert!(!table.is_header_row(0));
 +        assert_eq!(table.children.len(), 2);
-+
-+        let table = parse("<table><tr><th>a</th><th>b</th></tr><tr><td>c</td><td>d</td></tr></table>", &mut cx);
++        let table =
++            parse("<table><tr><th>a</th><th>b</th></tr><tr><td>c</td><td>d</td></tr></table>");
 +        assert!(!table.headerless);
 +        assert!(table.is_header_row(0) && !table.is_header_row(1));
-+
-+        let table = parse("<table><thead><tr><td>a</td></tr></thead><tbody><tr><td>c</td></tr></tbody></table>", &mut cx);
-+        assert!(!table.headerless);
-+
-+        // A `<th>` in a later row does not make the first row a header.
-+        let table = parse("<table><tr><td>a</td></tr><tr><th>c</th></tr></table>", &mut cx);
-+        assert!(table.headerless);
-+    }
-+
-+    #[test]
-+    fn test_pre_is_a_code_block_with_exact_text() {
-+        let mut cx = NodeContext::default();
-+        let mut found = vec![];
-+        let document = super::parse("<pre>\none\n    two\n\n        three\n</pre>", &mut cx).unwrap();
-+        document.blocks.iter().for_each(|block| code_blocks(block, &mut found));
-+        assert_eq!(found, [("one\n    two\n\n        three".to_string(), None)]);
-+
-+        let mut found = vec![];
-+        let html = "<pre><code class=\"language-rust\">fn main() {\n    run();\n}\n</code></pre>";
-+        let document = super::parse(html, &mut cx).unwrap();
-+        document.blocks.iter().for_each(|block| code_blocks(block, &mut found));
-+        assert_eq!(
-+            found,
-+            [("fn main() {\n    run();\n}".to_string(), Some("rust".to_string()))]
++        let table = parse(
++            "<table><thead><tr><td>a</td></tr></thead><tbody><tr><td>c</td></tr></tbody></table>",
 +        );
-+
-+        // Whitespace inside nested elements, and a leading blank line, survive.
-+        let mut found = vec![];
-+        let html = "<pre><b>a</b>  <i> b</i>\n\n  c</pre>";
-+        let document = super::parse(html, &mut cx).unwrap();
-+        document.blocks.iter().for_each(|block| code_blocks(block, &mut found));
-+        assert_eq!(found, [("a   b\n\n  c".to_string(), None)]);
++        assert!(!table.headerless);
++        // A `<th>` in a later row does not make the first row a header.
++        let table = parse("<table><tr><td>a</td></tr><tr><th>c</th></tr></table>");
++        assert!(table.headerless);
 +    }
 +
 +    #[test]
@@ -351,105 +235,115 @@ index 96b72231..44914dbf 100644
 +        assert_eq!(parse_css_color(" Teal "), Some(gpui::rgb(0x008080).into()));
 +        assert_eq!(parse_css_color("#f00"), Some(gpui::rgb(0xff0000).into()));
 +        assert_eq!(parse_css_color("#336699"), Some(gpui::rgb(0x336699).into()));
-+        assert_eq!(parse_css_color("rgb(255, 0, 0)"), Some(gpui::rgb(0xff0000).into()));
++        assert_eq!(
++            parse_css_color("rgb(255, 0, 0)"),
++            Some(gpui::rgb(0xff0000).into())
++        );
 +        assert_eq!(parse_css_color("notacolour"), None);
++        let mut cx = NodeContext::default();
++        let html = r##"<p>a <span style="color: red">red</span> <font color="#00ff00">green</font></p>"##;
++        let document = super::parse(html, &mut cx).unwrap();
++        let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
++            panic!("expected one paragraph, got {:?}", document.blocks);
++        };
++        let colors: Vec<_> = paragraph
++            .children
++            .iter()
++            .flat_map(|node| node.marks.iter().filter_map(|(_, mark)| mark.color))
++            .collect();
++        assert_eq!(
++            colors,
++            [gpui::rgb(0xff0000).into(), gpui::rgb(0x00ff00).into()]
++        );
 +    }
 +
 +    #[test]
 +    fn test_readable_colour_keeps_contrast() {
 +        use crate::text::node::readable_color;
-+        let dark_text = gpui::rgb(0x1f2328).into();
-+        let light_text = gpui::rgb(0xe6e6e6).into();
++        let (dark_text, white) = (gpui::rgb(0x1f2328).into(), gpui::rgb(0xffffff).into());
++        let (light_text, black) = (gpui::rgb(0xe6e6e6).into(), gpui::rgb(0x0d1117).into());
 +        // Red reads on both pages; yellow on white and black on dark do not.
 +        let red = gpui::rgb(0xff0000).into();
-+        assert_eq!(readable_color(red, dark_text), red);
-+        assert_eq!(readable_color(red, light_text), red);
++        assert_eq!(readable_color(red, dark_text, white), red);
++        assert_eq!(readable_color(red, light_text, black), red);
 +        let yellow = gpui::rgb(0xffff00).into();
-+        assert_ne!(readable_color(yellow, dark_text), yellow);
-+        assert_eq!(readable_color(yellow, light_text), yellow);
-+        let black = gpui::rgb(0x000000).into();
-+        assert_ne!(readable_color(black, light_text), black);
-+        assert_eq!(readable_color(black, dark_text), black);
++        assert_ne!(readable_color(yellow, dark_text, white), yellow);
++        assert_eq!(readable_color(yellow, light_text, black), yellow);
++        let ink = gpui::rgb(0x000000).into();
++        assert_ne!(readable_color(ink, light_text, black), ink);
++        assert_eq!(readable_color(ink, dark_text, white), ink);
 +    }
 +
+     /// `<strike>`, `<ins>`, `<kbd>` and `<samp>` mark their text as their
+     /// Markdown inline counterparts do.
      #[test]
-     fn test_value_to_length() {
-         assert_eq!(super::value_to_length("100px"), Some(px(100.).into()));
-diff --git a/crates/base/src/text/format/html5minify/mod.rs b/crates/base/src/text/format/html5minify/mod.rs
-index 44e609dc..9a58f3e2 100644
---- a/crates/base/src/text/format/html5minify/mod.rs
-+++ b/crates/base/src/text/format/html5minify/mod.rs
-@@ -58,6 +58,9 @@ pub struct Minifier<'a, W: io::Write> {
-     collapse_whitespace: bool,
-     preserve_comments: bool,
-     preceding_whitespace: bool,
-+    /// How many `<pre>`/`<textarea>` elements enclose the node being written:
-+    /// their text keeps its whitespace even inside `<code>` or `<span>`.
-+    preformatted_depth: usize,
- }
- 
- /// Holds node positional context.
-@@ -131,6 +134,7 @@ where
-             collapse_whitespace: true,
-             preserve_comments: false,
-             preceding_whitespace: false,
-+            preformatted_depth: 0,
-         }
-     }
- 
-@@ -203,7 +207,20 @@ where
-                         }
-                     });
- 
--                if skip_collapse_whitespace {
-+                if skip_collapse_whitespace || self.preformatted_depth > 0 {
-+                    // The parser drops one line ending right after `<pre>`;
-+                    // when the text itself starts with one, write it twice so
-+                    // the output parses back to the same text.
-+                    let first_in_parent = ctx.as_ref().is_some_and(|ctx| {
-+                        ctx.parent
-+                            .children
-+                            .borrow()
-+                            .first()
-+                            .is_some_and(|first| std::ptr::eq(&**first, node))
-+                    });
-+                    if skip_collapse_whitespace && first_in_parent && contents.starts_with('\n') {
-+                        self.w.write_all(b"\n")?;
-+                    }
-                     return self.w.write_all(contents.as_bytes());
-                 }
- 
-@@ -271,7 +288,11 @@ where
-                     self.write_start_tag(name, &attrs)?;
-                 }
- 
--                self.minify_children(ctx, node)?;
-+                let preformatted = preserve_whitespace(tag);
-+                self.preformatted_depth += usize::from(preformatted);
-+                let children = self.minify_children(ctx, node);
-+                self.preformatted_depth -= usize::from(preformatted);
-+                children?;
- 
-                 if !omit_end_tag {
-                     self.write_end_tag(name)?;
 diff --git a/crates/base/src/text/format/markdown.rs b/crates/base/src/text/format/markdown.rs
-index baa5cbde..b8e1cdfd 100644
+index 34dad0b6..72ba97d0 100644
 --- a/crates/base/src/text/format/markdown.rs
 +++ b/crates/base/src/text/format/markdown.rs
-@@ -813,17 +813,113 @@ fn ast_to_document(source: &str, root: mdast::Node, cx: &mut NodeContext) -> Par
-         _ => panic!("expected root node"),
-     };
- 
--    let blocks = root
+@@ -715,6 +715,12 @@ fn inline_html_mark(name: &str, attrs: &str) -> Option<TextMark> {
+         "s" | "del" | "strike" => TextMark::default().strikethrough(),
+         "sup" => TextMark::default().superscript(),
+         "sub" => TextMark::default().subscript(),
++        "span" | "font" => TextMark::default().color(super::html::text_color_from_values(
++            inline_html_attr(attrs, "style"),
++            (name == "font")
++                .then(|| inline_html_attr(attrs, "color"))
++                .flatten(),
++        )?),
+         "mark" => {
+             let color = super::html::mark_color_from_values(
+                 inline_html_attr(attrs, "color"),
+@@ -2032,16 +2038,26 @@ fn ast_to_document(source: &str, mut root: mdast::Node, cx: &mut NodeContext) ->
+     // closes, as in a README's `<div align="center">`, a blank line, Markdown,
+     // then `</div>`. The Markdown between them is aligned as in a browser.
+     let mut open_divs: Vec<Option<TextAlign>> = vec![];
+-    let mut blocks = root
 -        .children
 -        .into_iter()
--        .map(|c| ast_to_node(source, c, cx))
--        .collect();
-+    let blocks = root_blocks(source, root.children, cx);
-     ParsedDocument {
-         source: source.to_string().into(),
-         blocks: Arc::new(blocks),
-     }
+-        .map(|node| {
+-            let div = html_block_div(&node);
+-            let align = open_divs.iter().rev().find_map(|align| *align);
+-            let block = match node {
++    // Markdown ends an HTML block at a blank line, but a browser parses the
++    // whole document as one, so a `<table>` with blank lines inside it falls
++    // apart into pieces. An HTML block that leaves a table open is joined,
++    // with every block up to the one that closes it and the Markdown between
++    // them, into one HTML fragment (`join_open_table`).
++    let mut pending: std::collections::VecDeque<Node> = root.children.into();
++    let mut blocks = Vec::with_capacity(pending.len());
++    while let Some(node) = pending.pop_front() {
++        let div = html_block_div(&node);
++        let align = open_divs.iter().rev().find_map(|align| *align);
++        let block = if let Some((count, block)) = join_open_table(source, &node, &pending, cx) {
++            pending.drain(..count);
++            block
++        } else {
++            match node {
+                 Node::Blockquote(quote) if has_surfaces => blockquote_to_node(source, quote, cx),
+                 node => ast_to_node(source, node, cx),
+-            };
++            }
++        };
++        blocks.push(
+             match div {
+                 Some(HtmlBlockDiv::Open(align)) => {
+                     open_divs.push(align);
+@@ -2063,9 +2079,9 @@ fn ast_to_document(source: &str, mut root: mdast::Node, cx: &mut NodeContext) ->
+                     }
+                     None => block,
+                 },
+-            }
+-        })
+-        .collect::<Vec<_>>();
++            },
++        );
++    }
+     let footnotes = defines_footnotes.then(|| {
+         blocks.extend(footnote_list(source, cx));
+         Arc::new(std::mem::take(&mut cx.footnotes).targets(cx.offset))
+@@ -2174,6 +2190,84 @@ fn take_surface_marker(
+     Some(name)
  }
  
 +/// Follow the `<table>` and `</table>` tags of one raw HTML block, keeping
@@ -488,30 +382,6 @@ index baa5cbde..b8e1cdfd 100644
 +    }
 +}
 +
-+/// The root's children as blocks. Markdown ends an HTML block at a blank
-+/// line, but a browser parses the whole document as one, so a `<table>` with
-+/// blank lines inside it falls apart into pieces. An HTML block that leaves a
-+/// table open is joined, with every block up to the one that closes it and the
-+/// Markdown between them, into one HTML fragment. The blocks keep the span of
-+/// the whole range. A table that is never closed stays as it was.
-+///
-+/// Only tables are joined: elsewhere (a `<div>` around Markdown, say) the
-+/// blocks between are Markdown, and CommonMark renders them as such.
-+fn root_blocks(source: &str, children: Vec<Node>, cx: &mut NodeContext) -> Vec<BlockNode> {
-+    let mut pending: std::collections::VecDeque<Node> = children.into();
-+    let mut blocks = Vec::with_capacity(pending.len());
-+    while let Some(node) = pending.pop_front() {
-+        if let Some(joined) = join_open_table(source, &node, &pending, cx) {
-+            let (count, block) = joined;
-+            pending.drain(..count);
-+            blocks.push(block);
-+            continue;
-+        }
-+        blocks.push(ast_to_node(source, node, cx));
-+    }
-+    blocks
-+}
-+
 +/// The block for `first` (an HTML block opening a table) and the `count`
 +/// following nodes that belong to the same table, if it is closed later.
 +fn join_open_table(
@@ -547,6 +417,8 @@ index baa5cbde..b8e1cdfd 100644
 +        last + 1,
 +        BlockNode::Root {
 +            children: Arc::unwrap_or_clone(parsed.blocks),
++            align: None,
++            indent: false,
 +            span: new_span(Some(markdown::unist::Position { start, end }), cx),
 +        },
 +    ))
@@ -555,7 +427,7 @@ index baa5cbde..b8e1cdfd 100644
  fn new_span(pos: Option<markdown::unist::Position>, cx: &NodeContext) -> Option<Span> {
      let pos = pos?;
  
-@@ -1231,6 +1327,65 @@ mod tests {
+@@ -2537,6 +2631,82 @@ mod tests {
          mark
      }
  
@@ -572,7 +444,8 @@ index baa5cbde..b8e1cdfd 100644
 +                _ => {}
 +            }
 +        }
-+        let source = "<table>\n\n<tr>\n\n<td>Echo</td>\n\n<td>Foxtrot</td>\n\n</tr>\n\n</table>\n\nafter";
++        let source =
++            "<table>\n\n<tr>\n\n<td>Echo</td>\n\n<td>Foxtrot</td>\n\n</tr>\n\n</table>\n\nafter";
 +        let mut cx = NodeContext::default();
 +        let document = parse(source, &mut cx).unwrap();
 +        assert_eq!(document.blocks.len(), 2, "table, then the paragraph");
@@ -591,7 +464,10 @@ index baa5cbde..b8e1cdfd 100644
 +            panic!("expected the joined table to be a root block");
 +        };
 +        let span = span.expect("the joined blocks keep a source span");
-+        assert_eq!(&source[span.start..span.end], &source[..source.len() - "\n\nafter".len()]);
++        assert_eq!(
++            &source[span.start..span.end],
++            &source[..source.len() - "\n\nafter".len()]
++        );
 +    }
 +
 +    /// Markdown between the blocks of a `<div>` stays Markdown (CommonMark),
@@ -607,25 +483,38 @@ index baa5cbde..b8e1cdfd 100644
 +
 +    #[test]
 +    fn test_inline_span_and_font_colour() {
-+        let paragraph = first_paragraph(
-+            "plain <span style=\"color:red\">red</span> <font color=\"#0000ff\">blue</font> **<span style=\"color: #0f0\">bold</span>**",
++        let mut cx = NodeContext::default();
++        let document = parse(
++            "plain <span style=\"color:red\">red</span> <font color=\"#0000ff\">blue</font> \
++             **<span style=\"color: #0f0\">bold</span>**",
++            &mut cx,
++        )
++        .unwrap();
++        let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
++            panic!("expected paragraph");
++        };
++        assert_eq!(mark_at(paragraph, "plain").color, None);
++        assert_eq!(
++            mark_at(paragraph, "red").color,
++            Some(gpui::rgb(0xff0000).into())
 +        );
-+        assert_eq!(mark_at(&paragraph, "plain").color, None);
-+        assert_eq!(mark_at(&paragraph, "red").color, Some(gpui::rgb(0xff0000).into()));
-+        assert_eq!(mark_at(&paragraph, "blue").color, Some(gpui::rgb(0x0000ff).into()));
-+        let bold = mark_at(&paragraph, "bold");
++        assert_eq!(
++            mark_at(paragraph, "blue").color,
++            Some(gpui::rgb(0x0000ff).into())
++        );
++        let bold = mark_at(paragraph, "bold");
 +        assert!(bold.bold);
 +        assert_eq!(bold.color, Some(gpui::rgb(0x00ff00).into()));
 +    }
 +
-     fn first_paragraph(source: &str) -> Paragraph {
-         let mut cx = NodeContext::default();
-         let document = parse(source, &mut cx).unwrap();
+     /// An unclosed tag ends with its paragraph; a stray close tag is dropped.
+     #[test]
+     fn test_inline_html_unbalanced_tags() {
 diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
-index 65d0e6b6..dc1a715b 100644
+index bbdb2463..3e00818e 100644
 --- a/crates/base/src/text/node.rs
 +++ b/crates/base/src/text/node.rs
-@@ -416,6 +416,9 @@ pub struct TextMark {
+@@ -892,6 +892,9 @@ pub struct TextMark {
      ///
      /// `None` means the text is not highlighted.
      pub highlight: Option<Hsla>,
@@ -633,9 +522,9 @@ index 65d0e6b6..dc1a715b 100644
 +    /// Rendering adjusts it to stay readable on the theme background.
 +    pub color: Option<Hsla>,
      pub link: Option<LinkMark>,
+     pub script: Option<TextScript>,
  }
- 
-@@ -451,6 +454,12 @@ impl TextMark {
+@@ -943,7 +946,16 @@ impl TextMark {
          self
      }
  
@@ -645,46 +534,57 @@ index 65d0e6b6..dc1a715b 100644
 +        self
 +    }
 +
-     pub fn link(mut self, link: impl Into<LinkMark>) -> Self {
-         self.link = Some(link.into());
-         self
-@@ -465,6 +474,9 @@ impl TextMark {
-         if other.highlight.is_some() {
-             self.highlight = other.highlight;
-         }
+     pub fn merge(&mut self, other: TextMark) {
 +        if other.color.is_some() {
 +            self.color = other.color;
 +        }
-         if let Some(link) = other.link {
-             self.link = Some(link);
-         }
-@@ -1002,6 +1014,10 @@ impl Paragraph {
- pub(crate) struct Table {
-     pub(crate) children: Vec<TableRow>,
-     pub(crate) column_aligns: Vec<ColumnumnAlign>,
+         self.bold |= other.bold;
+         self.italic |= other.italic;
+         self.strikethrough |= other.strikethrough;
+@@ -2305,6 +2317,10 @@ pub struct Table {
+     /// frames; see [`Table::cached_table_data`].
+     pub(crate) table_data_cache: TableDataCache,
+     pub(crate) column_widths_cache: TableColumnWidthsCache,
 +    /// A raw HTML table without `<th>`/`<thead>`: no row is a header. The
 +    /// default (Markdown tables, HTML tables with a header) treats row 0 as
 +    /// the header.
 +    pub(crate) headerless: bool,
-     pub(crate) span: Option<Span>,
-     /// The exact source bytes the table was parsed from (its `span`).
-     pub(crate) source: Option<SharedString>,
-@@ -1066,6 +1082,11 @@ pub struct TableData {
+ }
+ 
+ /// Derived state, invisible to `Debug` and equality.
+@@ -2416,12 +2432,12 @@ impl TableTextStyles {
+         }
+     }
+ 
+-    fn row(&self, row_ix: usize) -> &gpui::TextStyle {
+-        if row_ix == 0 { &self.head } else { &self.body }
++    fn row(&self, header: bool) -> &gpui::TextStyle {
++        if header { &self.head } else { &self.body }
+     }
+ 
+-    fn row_refinement(&self, row_ix: usize) -> &TextStyleRefinement {
+-        if row_ix == 0 {
++    fn row_refinement(&self, header: bool) -> &TextStyleRefinement {
++        if header {
+             &self.head_refinement
+         } else {
+             &self.body_refinement
+@@ -2453,6 +2469,11 @@ pub struct TableData {
  }
  
  impl Table {
-+    /// Whether row `row_ix` is drawn (and measured, and exported) as the header.
++    /// Whether row `row_ix` is drawn (and measured) as the header.
 +    pub(crate) fn is_header_row(&self, row_ix: usize) -> bool {
 +        row_ix == 0 && !self.headerless
 +    }
 +
-     pub(crate) fn column_align(&self, index: usize) -> ColumnumnAlign {
-         self.column_aligns.get(index).copied().unwrap_or_default()
-     }
-@@ -1780,6 +1801,53 @@ impl PartialEq for NodeContext {
-     }
- }
+     /// A table of `rows` (one paragraph per cell) with the column alignments.
+     pub fn new(rows: Vec<Vec<Paragraph>>, column_aligns: Vec<ColumnumnAlign>) -> Self {
+         Self {
+@@ -3451,6 +3472,50 @@ fn mark_text_color(highlight: Hsla, background: Hsla) -> Hsla {
  
+ /// The highlight a text mark renders with. The link decoration is applied by
+ /// the caller, which also has to record the link range.
 +fn relative_luminance(color: Hsla) -> f32 {
 +    let rgba = gpui::Rgba::from(color);
 +    let channel = |c: f32| {
@@ -702,15 +602,13 @@ index 65d0e6b6..dc1a715b 100644
 +    (hi + 0.05) / (lo + 0.05)
 +}
 +
-+/// An author's text colour, kept readable: the page background is inferred
-+/// from the theme's text colour (dark text means a light page and the other
-+/// way round), and a colour with too little contrast against it (`yellow` on
-+/// white, `black` on a dark theme) is blended toward the theme text colour
-+/// until it clears a contrast ratio of 3.
-+pub(crate) fn readable_color(color: Hsla, foreground: Hsla) -> Hsla {
++/// An author's text colour, kept readable on the page `background`: a colour
++/// with too little contrast against it (`yellow` on white, `black` on a dark
++/// theme) is blended toward the theme's text colour until it clears a
++/// contrast ratio of 3.
++pub(crate) fn readable_color(color: Hsla, foreground: Hsla, background: Hsla) -> Hsla {
 +    const MIN_CONTRAST: f32 = 3.0;
-+    let foreground_luminance = relative_luminance(foreground);
-+    let background = if foreground_luminance > 0.4 { 0.0 } else { 1.0 };
++    let background = relative_luminance(background);
 +    if contrast_ratio(relative_luminance(color), background) >= MIN_CONTRAST {
 +        return color;
 +    }
@@ -718,13 +616,12 @@ index 65d0e6b6..dc1a715b 100644
 +    let to = gpui::Rgba::from(foreground);
 +    for step in 1..=10 {
 +        let t = step as f32 / 10.0;
-+        let blended = gpui::Rgba {
++        let blended = Hsla::from(gpui::Rgba {
 +            r: from.r + (to.r - from.r) * t,
 +            g: from.g + (to.g - from.g) * t,
 +            b: from.b + (to.b - from.b) * t,
 +            a: from.a,
-+        };
-+        let blended = Hsla::from(blended);
++        });
 +        if contrast_ratio(relative_luminance(blended), background) >= MIN_CONTRAST {
 +            return blended;
 +        }
@@ -732,29 +629,44 @@ index 65d0e6b6..dc1a715b 100644
 +    foreground
 +}
 +
- /// The highlight a text mark renders with. The link decoration is applied by
- /// the caller, which also has to record the link range.
- fn mark_highlight(mark: &TextMark, node_cx: &NodeContext) -> InlineHighlight {
-@@ -1813,6 +1881,9 @@ fn mark_highlight(mark: &TextMark, node_cx: &NodeContext) -> InlineHighlight {
-         highlight = highlight.highlight(node_cx.style.inline_code_highlight());
-         font_family = node_cx.style.inline_code_font_family().cloned();
+ pub(crate) fn mark_highlight(mark: &TextMark, node_cx: &NodeContext, cx: &App) -> InlineHighlight {
+     let mut highlight = HighlightStyle::default();
+     if mark.bold {
+@@ -3512,6 +3577,13 @@ pub(crate) fn mark_highlight(mark: &TextMark, node_cx: &NodeContext, cx: &App) -
+             highlight.color = Some(mark_text_color(color, cx.theme().tokens.colors.background));
+         }
      }
 +    if let Some(color) = mark.color {
-+        highlight.color = Some(readable_color(color, node_cx.style.foreground()));
++        highlight.color = Some(readable_color(
++            color,
++            node_cx.style.foreground(),
++            cx.theme().tokens.colors.background,
++        ));
 +    }
-     if let Some(color) = mark.highlight {
-         let themed = node_cx.style.decorations().highlight;
-         highlight.background_color = Some(match themed {
-@@ -2146,7 +2217,7 @@ fn measure_table_widths(
-     let mut col_w = vec![0.0_f32; col_count];
+     let font_size_scale = match (mark.code, mark.script) {
+         (true, Some(_)) => Some(0.875 * 0.75),
+         (true, None) => Some(0.875),
+@@ -4265,7 +4337,9 @@ fn measure_table_column_bounds(
+     for &(row_ix, ix) in &measured.custom_cells {
+         let cell = &table.children[row_ix].children[ix];
+         let items = cell.children.inline_flow_items(None, &[], &[], node_cx, cx);
+-        let style = text_styles.row_refinement(row_ix).clone();
++        let style = text_styles
++            .row_refinement(table.is_header_row(row_ix))
++            .clone();
+         let width = window.with_text_style(Some(style), |window| {
+             super::inline_flow::intrinsic_width(&items, window, cx)
+         });
+@@ -4306,7 +4380,7 @@ fn measure_table_text_column_widths(
+     let mut col_w = vec![if minimum { 0.0_f32 } else { CELL_MIN_PX }; col_count];
+     let mut custom_cells = Vec::new();
      for (row_ix, row) in table.children.iter().enumerate() {
-         let mut text_style = window.text_style();
--        if row_ix == 0 {
-+        if table.is_header_row(row_ix) {
-             text_style.refine(&node_cx.style.table_head().text);
-         }
-         text_style.refine(&node_cx.style.table_cell().text);
-@@ -2702,7 +2773,7 @@ impl BlockNode {
+-        let text_style = text_styles.row(row_ix);
++        let text_style = text_styles.row(table.is_header_row(row_ix));
+         let font_size = text_style.font_size.to_pixels(window.rem_size());
+         for (ix, cell) in row.children.iter().enumerate() {
+             let Some(slot) = col_w.get_mut(ix) else {
+@@ -5321,7 +5395,7 @@ impl BlockNode {
                      // The first row is the header, as everywhere else that
                      // reads a table (`table_data`, `to_markdown`). The
                      // refinement comes last so it can override the defaults.
@@ -762,45 +674,44 @@ index 65d0e6b6..dc1a715b 100644
 +                    .when(table.is_header_row(row_ix), |this| {
                          this.bg(style.code_background())
                              .text_color(style.foreground())
-                             .refine_style(&style.table_head())
-@@ -2939,7 +3010,7 @@ impl BlockNode {
-                     // The first row is the header, as everywhere else that
-                     // reads a table (`table_data`, `to_markdown`). The
-                     // refinement comes last so it can override the defaults.
--                    .when(row_ix == 0, |this| {
-+                    .when(table.is_header_row(row_ix), |this| {
-                         this.bg(style.code_background())
-                             .text_color(style.foreground())
-                             .refine_style(&style.table_head())
-@@ -3308,6 +3379,7 @@ mod tests {
-             span: None,
+                             .when_some(top_left, |this, radius| this.rounded_tl(radius))
+@@ -7113,6 +7187,7 @@ mod tests {
              source: None,
-             frame_cache: Default::default(),
+             table_data_cache: TableDataCache::default(),
+             column_widths_cache: TableColumnWidthsCache::default(),
 +            headerless: false,
          };
-         let node_cx = NodeContext {
-             style: TextViewStyle::default().with_inline_code_font_family(Some(MONO.into())),
-@@ -3706,6 +3778,7 @@ mod tests {
-             span: None,
+         let node_cx = NodeContext::default();
+ 
+@@ -7171,6 +7246,7 @@ mod tests {
              source: None,
-             frame_cache: Default::default(),
+             table_data_cache: TableDataCache::default(),
+             column_widths_cache: TableColumnWidthsCache::default(),
++            headerless: false,
+         };
+         let node_cx = NodeContext::default();
+ 
+@@ -7767,6 +7843,7 @@ mod tests {
+             source: None,
+             table_data_cache: TableDataCache::default(),
+             column_widths_cache: TableColumnWidthsCache::default(),
 +            headerless: false,
          };
          let block = BlockNode::Table(table);
          assert_eq!(
-@@ -3733,6 +3806,7 @@ mod tests {
-             span: None,
+@@ -7817,6 +7894,7 @@ mod tests {
              source: None,
-             frame_cache: Default::default(),
+             table_data_cache: TableDataCache::default(),
+             column_widths_cache: TableColumnWidthsCache::default(),
 +            headerless: false,
          }
      }
  
 diff --git a/crates/base/src/text/render_model.rs b/crates/base/src/text/render_model.rs
-index 7e559eec..8c0c32ba 100644
+index 0dd0962b..aac1ea52 100644
 --- a/crates/base/src/text/render_model.rs
 +++ b/crates/base/src/text/render_model.rs
-@@ -124,11 +124,15 @@ fn write_block(out: &mut String, block: &BlockNode, cx: &NodeContext, tight: boo
+@@ -118,11 +118,15 @@ fn write_block(out: &mut String, block: &BlockNode, cx: &NodeContext, tight: boo
          }
          BlockNode::Table(table) => {
              out.push_str("<table>\n");
@@ -819,7 +730,7 @@ index 7e559eec..8c0c32ba 100644
                      out.push_str("<tbody>\n");
                  }
                  out.push_str("<tr>\n");
-@@ -143,11 +147,11 @@ fn write_block(out: &mut String, block: &BlockNode, cx: &NodeContext, tight: boo
+@@ -137,11 +141,11 @@ fn write_block(out: &mut String, block: &BlockNode, cx: &NodeContext, tight: boo
                      out.push_str(&format!("</{cell}>\n"));
                  }
                  out.push_str("</tr>\n");

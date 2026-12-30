@@ -71,7 +71,10 @@ canonical note as an implicit resolution. Resolution is another write with the
 then-current expected revision. Independent edits may be merged only with an
 available common base and demonstrated non-overlap; overlapping edits keep both
 versions. Missing base means conflict, not invented merge history. The current POC
-uses explicit resolution, not automatic merging. The application API can retain
+uses explicit resolution, not automatic merging. Agent edit proposals (#4261) are
+not writes: after an Accept, a pending proposal of the same base may move to the new
+revision when the retained preimage proves that its byte ranges do not meet the
+accepted ones; its own Accept is again an ordinary `SourceWrite`. The application API can retain
 an optional validated base snapshot and expose the preserved versions for review;
 see [source conflict inspection](ai-brain-application-api.md#source-conflict-inspection-and-explicit-resolution).
 

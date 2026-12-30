@@ -80,91 +80,52 @@ pub fn connect_current_app(
         "Connect requires its signed installed app"
     );
     let state = super::active_state_directory()?;
-    // A failed first preparation can leave the state folder without a generated
-    // configuration. Keep it aside for diagnosis and prepare from scratch (#2589).
-    if super::isolation::selected()?.is_none()
-        && fs::symlink_metadata(&state).is_ok()
-        && fs::symlink_metadata(state.join("config/config.xml")).is_err()
-    {
-        let aside = state.with_file_name(format!(
-            "Sync.incomplete-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_secs()
-        ));
-        fs::rename(&state, &aside)?;
-    }
-    let fresh = match fs::symlink_metadata(&state) {
-        Ok(_) => false,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-        Err(e) => return Err(e.into()),
-    };
-    let (binding, identity) = if fresh {
-        require_fresh_scope(deadline)?;
-        // Independent package verification precedes identity generation: no fake Binding.
-        let (source, digest, provenance) = bundle::trusted_preparation_runtime(
-            app,
-            executable,
-            &policy.app,
-            &policy.helper,
-            &policy.runtime,
-        )?;
-        ensure!(Instant::now() < deadline, "preparation deadline elapsed");
-        let parent = state.parent().context("state parent missing")?;
-        private::directory(parent)?;
-        let mut identity = None;
-        let binding = preparation::fresh(&state, deadline, |installation, instance| {
-            let prepared = prepare_payload(&state, &source, &digest, &provenance, deadline)?;
-            let binding = Binding {
-                installation,
-                instance,
-                owner: rustix::process::geteuid().as_raw().to_string(),
-                supervisor: app
-                    .join(bundle::HELPER)
-                    .to_str()
-                    .context("helper path must be UTF-8")?
-                    .into(),
-                state_directory: state.to_str().context("state path must be UTF-8")?.into(),
-                device_identity: prepared.device_id.clone(),
+    let parent = state.parent().context("state parent missing")?;
+    private::directory(parent)?;
+    // Serialize classification, set-aside, preparation/resume, and Envelope
+    // publication under one lock outside the movable state root (#3314).
+    let prep_lock = preparation::PreparationLock::acquire(&state, deadline)?;
+    let (binding, identity) = match preparation::inspect(&state)? {
+        preparation::ExistingState::HasJournal => {
+            // No inference from a missing endpoint, config, or interrupted intent.
+            let store = UnixStore::open_existing(&state)?;
+            let binding = {
+                let tx = store.begin(deadline)?;
+                tx.current()?
+                    .context("recovery pending: incomplete preparation")?
+                    .binding()
+                    .clone()
             };
-            let guard = BundleGuard::new(
-                app,
-                executable,
-                binding.clone(),
-                policy.app.clone(),
-                policy.helper.clone(),
-                NativeSignature,
-            )?;
-            let (_, bound_digest, bound_provenance) =
-                guard.bundled_runtime(&binding, &policy.runtime)?;
+            let saved: Receipt =
+                serde_json::from_slice(&private::read(&state.join("prepared-identity.json"))?)?;
             ensure!(
-                bound_digest == digest && bound_provenance == provenance,
-                "signed bundle changed during preparation"
+                saved.identity.device_id == binding.device_identity,
+                "saved identity binding changed"
             );
-            // Repeat complete absence evidence before publishing launch authority.
+            (binding, saved.identity)
+        }
+        preparation::ExistingState::Absent => {
+            prepare_fresh(&state, app, executable, &policy, deadline, &prep_lock)?
+        }
+        preparation::ExistingState::Resumable(intent) => resume_incomplete(
+            &state, &intent, app, executable, &policy, deadline, &prep_lock,
+        )?,
+        preparation::ExistingState::UnrecoverableNotStarted { .. } => {
+            // A provably not-started, unrecoverable preparation can be kept
+            // aside for diagnosis and prepared from scratch (#2589, #3314).
+            ensure!(
+                super::isolation::selected()?.is_none(),
+                "recovery pending: incomplete isolated preparation"
+            );
             require_fresh_scope(deadline)?;
-            identity = Some(prepared);
-            Ok(binding)
-        })?;
-        (binding, identity.context("prepared identity unavailable")?)
-    } else {
-        // No inference from a missing endpoint, config, or interrupted intent.
-        let store = UnixStore::open_existing(&state)?;
-        let binding = {
-            let tx = store.begin(deadline)?;
-            tx.current()?
-                .context("recovery pending: incomplete preparation")?
-                .binding()
-                .clone()
-        };
-        let saved: Receipt =
-            serde_json::from_slice(&private::read(&state.join("prepared-identity.json"))?)?;
-        ensure!(
-            saved.identity.device_id == binding.device_identity,
-            "saved identity binding changed"
-        );
-        (binding, saved.identity)
+            preparation::set_aside_incomplete(&state, &prep_lock)?;
+            prepare_fresh(&state, app, executable, &policy, deadline, &prep_lock)?
+        }
+        preparation::ExistingState::RecoveryRequired { reason } => {
+            anyhow::bail!("recovery pending: {reason}");
+        }
     };
+    drop(prep_lock);
     let store = UnixStore::open_existing(&state)?;
     let selection = store
         .read_selection(deadline)?
@@ -273,7 +234,7 @@ pub(crate) fn managed_transport_identity(state: &Path) -> Result<DaemonIdentity>
 
 impl ConnectRegistration for NativeRegistrationGuard {
     fn register_prepared(&mut self) -> Result<ManagedStatus> {
-        NativeRegistrationGuard::register_prepared(self)
+        NativeRegistrationGuard::register_or_retry_prepared(self)
     }
     fn native_status(&mut self) -> Result<Status> {
         NativeRegistrationGuard::native_status(self)
@@ -283,13 +244,201 @@ impl ConnectRegistration for NativeRegistrationGuard {
     }
 }
 
-fn prepare_payload(
+const PRIVATE_LAN_OPTIONS: [(&str, &str); 8] = [
+    ("globalAnnounceEnabled", "false"),
+    ("localAnnounceEnabled", "true"),
+    ("natEnabled", "false"),
+    ("relaysEnabled", "false"),
+    ("startBrowser", "false"),
+    ("autoUpgradeIntervalH", "0"),
+    ("urAccepted", "-1"),
+    ("crashReportingEnabled", "false"),
+];
+
+fn prepare_fresh(
+    state: &Path,
+    app: &Path,
+    executable: &str,
+    policy: &SigningPolicy,
+    deadline: Instant,
+    prep_lock: &preparation::PreparationLock,
+) -> Result<(Binding, DaemonIdentity)> {
+    require_fresh_scope(deadline)?;
+    // Independent package verification precedes identity generation: no fake Binding.
+    let (source, digest, provenance) = bundle::trusted_preparation_runtime(
+        app,
+        executable,
+        &policy.app,
+        &policy.helper,
+        &policy.runtime,
+    )?;
+    ensure!(Instant::now() < deadline, "preparation deadline elapsed");
+    let parent = state.parent().context("state parent missing")?;
+    private::directory(parent)?;
+    let mut identity = None;
+    let binding =
+        preparation::fresh_with_lock(state, deadline, prep_lock, |installation, instance| {
+            let prepared = prepare_payload_with_intent(
+                state,
+                &source,
+                &digest,
+                &provenance,
+                deadline,
+                Some((installation, instance)),
+            )?;
+            let binding = bind_prepared_bundle(
+                state,
+                app,
+                executable,
+                policy,
+                installation,
+                instance,
+                &prepared,
+                &digest,
+                &provenance,
+                deadline,
+            )?;
+            identity = Some(prepared);
+            Ok(binding)
+        })?;
+    Ok((binding, identity.context("prepared identity unavailable")?))
+}
+
+fn resume_incomplete(
+    state: &Path,
+    intent: &preparation::Intent,
+    app: &Path,
+    executable: &str,
+    policy: &SigningPolicy,
+    deadline: Instant,
+    prep_lock: &preparation::PreparationLock,
+) -> Result<(Binding, DaemonIdentity)> {
+    require_fresh_scope(deadline)?;
+    let (source, digest, provenance) = bundle::trusted_preparation_runtime(
+        app,
+        executable,
+        &policy.app,
+        &policy.helper,
+        &policy.runtime,
+    )?;
+    ensure!(Instant::now() < deadline, "preparation deadline elapsed");
+    let mut identity = None;
+    let binding = preparation::resume(state, intent, deadline, prep_lock, |intent| {
+        let prepared = resume_payload(state, intent, &source, &digest, &provenance, deadline)?;
+        let binding = bind_prepared_bundle(
+            state,
+            app,
+            executable,
+            policy,
+            intent.installation,
+            intent.instance,
+            &prepared,
+            &digest,
+            &provenance,
+            deadline,
+        )?;
+        identity = Some(prepared);
+        Ok(binding)
+    })?;
+    Ok((binding, identity.context("prepared identity unavailable")?))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_prepared_bundle(
+    state: &Path,
+    app: &Path,
+    executable: &str,
+    policy: &SigningPolicy,
+    installation: uuid::Uuid,
+    instance: uuid::Uuid,
+    prepared: &DaemonIdentity,
+    digest: &str,
+    provenance: &[u8],
+    deadline: Instant,
+) -> Result<Binding> {
+    let binding = Binding {
+        installation,
+        instance,
+        owner: rustix::process::geteuid().as_raw().to_string(),
+        supervisor: app
+            .join(bundle::HELPER)
+            .to_str()
+            .context("helper path must be UTF-8")?
+            .into(),
+        state_directory: state.to_str().context("state path must be UTF-8")?.into(),
+        device_identity: prepared.device_id.clone(),
+    };
+    let guard = BundleGuard::new(
+        app,
+        executable,
+        binding.clone(),
+        policy.app.clone(),
+        policy.helper.clone(),
+        NativeSignature,
+    )?;
+    let (_, bound_digest, bound_provenance) = guard.bundled_runtime(&binding, &policy.runtime)?;
+    ensure!(
+        bound_digest == digest && bound_provenance == provenance,
+        "signed bundle changed during preparation"
+    );
+    // Repeat complete absence evidence before publishing launch authority.
+    require_fresh_scope(deadline)?;
+    Ok(binding)
+}
+
+fn copy_runtime_file(
+    source: &Path,
+    runtime: &Path,
+    deadline: Instant,
+    replace: bool,
+) -> Result<()> {
+    let mut input = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(source)?;
+    ensure!(
+        input.metadata()?.is_file() && input.metadata()?.len() <= 128 * 1024 * 1024,
+        "invalid signed runtime size"
+    );
+    let destination = if replace {
+        runtime.with_file_name(format!(".syncthing-{}.tmp", uuid::Uuid::new_v4()))
+    } else {
+        runtime.to_path_buf()
+    };
+    let mut target = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o500)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&destination)?;
+    let copied = std::io::copy(
+        &mut std::io::Read::by_ref(&mut input).take(128 * 1024 * 1024 + 1),
+        &mut target,
+    )?;
+    if copied > 128 * 1024 * 1024 || Instant::now() >= deadline {
+        drop(target);
+        if replace {
+            let _ = fs::remove_file(&destination);
+        }
+        anyhow::bail!("runtime copy exceeded preparation bounds");
+    }
+    target.sync_all()?;
+    drop(target);
+    if replace {
+        fs::rename(&destination, runtime)?;
+    }
+    fs::File::open(runtime.parent().unwrap())?.sync_all()?;
+    Ok(())
+}
+
+fn stage_runtime(
     state: &Path,
     source: &Path,
     digest: &str,
     provenance: &[u8],
     deadline: Instant,
-) -> Result<DaemonIdentity> {
+    allow_replace: bool,
+) -> Result<(Selection, std::path::PathBuf)> {
     for directory in [
         state.join("runtime"),
         state.join("runtime").join(CLIENT_VERSION),
@@ -299,51 +448,25 @@ fn prepare_payload(
         private::directory(&directory)?;
     }
     let runtime = state.join("runtime").join(CLIENT_VERSION).join("syncthing");
-    let mut input = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(source)?;
-    let mut target = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o500)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&runtime)?;
-    ensure!(
-        input.metadata()?.is_file() && input.metadata()?.len() <= 128 * 1024 * 1024,
-        "invalid signed runtime size"
-    );
-    let copied = std::io::copy(
-        &mut std::io::Read::by_ref(&mut input).take(128 * 1024 * 1024 + 1),
-        &mut target,
-    )?;
-    ensure!(
-        copied <= 128 * 1024 * 1024 && Instant::now() < deadline,
-        "runtime copy exceeded preparation bounds"
-    );
-    target.sync_all()?;
-    drop(target);
-    fs::File::open(runtime.parent().unwrap())?.sync_all()?;
     let selection = Selection::new(CLIENT_VERSION, digest, &runtime)?;
+    let already_valid = allow_replace && selection.verify_file(state).is_ok();
+    if !already_valid {
+        copy_runtime_file(source, &runtime, deadline, allow_replace)?;
+    }
     selection.verify_file(state)?;
     private::write(&runtime.with_file_name("provenance.json"), provenance)?;
-    let config = state.join("config");
-    let command = |args: &[&str]| {
-        let mut cmd = Command::new(&runtime);
-        cmd.args(args);
-        cmd
-    };
-    let version = inventory::output(&mut command(&["--version"]), deadline, 16384)?;
+    let mut version_cmd = Command::new(&runtime);
+    version_cmd.arg("--version");
+    let version = inventory::output(&mut version_cmd, deadline, 16384)?;
     ensure!(
         std::str::from_utf8(&version)?.split_whitespace().nth(1) == Some(CLIENT_VERSION),
         "unsupported signed runtime version"
     );
     selection.verify_file(state)?;
-    inventory::output(
-        command(&["generate", "--home"]).arg(&config),
-        deadline,
-        65536,
-    )?;
+    Ok((selection, runtime))
+}
+
+fn ensure_identity_permissions(config: &Path) -> Result<()> {
     for name in ["config.xml", "cert.pem", "key.pem"] {
         let path = config.join(name);
         let m = fs::symlink_metadata(&path)?;
@@ -353,11 +476,80 @@ fn prepare_payload(
         );
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
-    let config_file = config.join("config.xml");
-    let mut xml = xmltree::Element::parse(private::read(&config_file)?.as_slice())?;
+    Ok(())
+}
+
+fn is_configured_lan_xml(xml: &xmltree::Element) -> bool {
+    if xml
+        .children
+        .iter()
+        .any(|n| matches!(n, xmltree::XMLNode::Element(e) if e.name == "folder"))
+    {
+        return false;
+    }
+    let Some(gui) = xml.get_child("gui") else {
+        return false;
+    };
+    if gui.attributes.get("tls").map(String::as_str) != Some("false") {
+        return false;
+    }
+    let rest_ok = gui
+        .get_child("address")
+        .and_then(xmltree::Element::get_text)
+        .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+        .is_some_and(|addr| addr.ip().is_loopback() && addr.port() != 0);
+    if !rest_ok {
+        return false;
+    }
+    let Some(options) = xml.get_child("options") else {
+        return false;
+    };
+    let options_ok = PRIVATE_LAN_OPTIONS.iter().all(|(name, expected)| {
+        options
+            .get_child(*name)
+            .and_then(xmltree::Element::get_text)
+            .as_deref()
+            == Some(*expected)
+    });
+    if !options_ok {
+        return false;
+    }
+    let listen_addresses: Vec<_> = options
+        .children
+        .iter()
+        .filter_map(|n| match n {
+            xmltree::XMLNode::Element(e) if e.name == "listenAddress" => e.get_text(),
+            _ => None,
+        })
+        .collect();
+    listen_addresses.len() == 1
+        && listen_addresses[0]
+            .strip_prefix("tcp://")
+            .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+            .is_some_and(|addr| addr.port() != 0)
+}
+
+fn configure_generated_config(
+    config_file: &Path,
+    stage: Option<preparation::Stage>,
+) -> Result<Option<(TcpListener, TcpListener)>> {
+    let mut xml = xmltree::Element::parse(private::read(config_file)?.as_slice())?;
+    if is_configured_lan_xml(&xml) {
+        return Ok(None);
+    }
+    if let Some(recorded) = stage {
+        ensure!(
+            recorded < preparation::Stage::Configured,
+            "configured config.xml unexpectedly changed or contains folders"
+        );
+        ensure!(
+            preparation::folders_safe_for_stage(&xml, recorded),
+            "refusing to rewrite configuration with existing or unexpected vault folders"
+        );
+    }
     // These are newly generated defaults only. No existing config is rewritten.
     xml.children
-        .retain(|n| !matches!(n,xmltree::XMLNode::Element(e) if e.name=="folder"));
+        .retain(|n| !matches!(n, xmltree::XMLNode::Element(e) if e.name == "folder"));
     let rest = TcpListener::bind("127.0.0.1:0")?;
     let rest_address = rest.local_addr()?;
     let listener = TcpListener::bind("0.0.0.0:0")?;
@@ -368,31 +560,31 @@ fn prepare_payload(
     let options = xml
         .get_mut_child("options")
         .context("generated options missing")?;
-    for (name, value) in [
-        ("globalAnnounceEnabled", "false"),
-        ("localAnnounceEnabled", "true"),
-        ("natEnabled", "false"),
-        ("relaysEnabled", "false"),
-        ("startBrowser", "false"),
-        ("autoUpgradeIntervalH", "0"),
-        ("urAccepted", "-1"),
-        ("crashReportingEnabled", "false"),
-    ] {
+    for (name, value) in PRIVATE_LAN_OPTIONS {
         set(options, name, value);
     }
     options
         .children
-        .retain(|n| !matches!(n,xmltree::XMLNode::Element(e) if e.name=="listenAddress"));
+        .retain(|n| !matches!(n, xmltree::XMLNode::Element(e) if e.name == "listenAddress"));
     set(options, "listenAddress", &format!("tcp://{listen_address}"));
     let mut bytes = Vec::new();
     xml.write(&mut bytes)?;
-    private::write(&config_file, &bytes)?;
+    private::write(config_file, &bytes)?;
+    Ok(Some((rest, listener)))
+}
+
+fn finalize_identity_and_selection(
+    state: &Path,
+    config: &Path,
+    config_file: std::path::PathBuf,
+    runtime: &Path,
+    selection: &Selection,
+    deadline: Instant,
+) -> Result<DaemonIdentity> {
     selection.verify_file(state)?;
-    let id = inventory::output(
-        command(&["device-id", "--home"]).arg(&config),
-        deadline,
-        16384,
-    )?;
+    let mut id_cmd = Command::new(runtime);
+    id_cmd.args(["device-id", "--home"]).arg(config);
+    let id = inventory::output(&mut id_cmd, deadline, 16384)?;
     let device_id = std::str::from_utf8(&id)?.trim().to_owned();
     ensure!(
         device_id.len() == 63
@@ -410,17 +602,117 @@ fn prepare_payload(
         ),
     };
     identity.verify_local()?;
-    private::write(
-        &state.join("prepared-identity.json"),
-        &serde_json::to_vec(&Receipt {
-            identity: identity.clone(),
-            launch: None,
-        })?,
+    let receipt_path = state.join("prepared-identity.json");
+    match fs::symlink_metadata(&receipt_path) {
+        Ok(_) => {
+            let existing: Receipt = serde_json::from_slice(&private::read(&receipt_path)?)?;
+            ensure!(
+                existing.launch.is_none(),
+                "prepared identity already pinned a managed launch"
+            );
+            ensure!(
+                existing.identity == identity,
+                "existing prepared identity does not match generated certificate/config"
+            );
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            private::write(
+                &receipt_path,
+                &serde_json::to_vec(&Receipt {
+                    identity: identity.clone(),
+                    launch: None,
+                })?,
+            )?;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    UnixStore::open_existing(state)?.publish_selection(deadline, selection)?;
+    Ok(identity)
+}
+
+#[cfg(test)]
+fn prepare_payload(
+    state: &Path,
+    source: &Path,
+    digest: &str,
+    provenance: &[u8],
+    deadline: Instant,
+) -> Result<DaemonIdentity> {
+    prepare_payload_with_intent(state, source, digest, provenance, deadline, None)
+}
+
+fn prepare_payload_with_intent(
+    state: &Path,
+    source: &Path,
+    digest: &str,
+    provenance: &[u8],
+    deadline: Instant,
+    intent: Option<(uuid::Uuid, uuid::Uuid)>,
+) -> Result<DaemonIdentity> {
+    let record = |stage| -> Result<()> {
+        if let Some((installation, instance)) = intent {
+            preparation::record_stage(state, installation, instance, stage)?;
+        }
+        Ok(())
+    };
+    let (selection, runtime) = stage_runtime(state, source, digest, provenance, deadline, false)?;
+    record(preparation::Stage::RuntimeStaged)?;
+    let config = state.join("config");
+    let mut generate_cmd = Command::new(&runtime);
+    generate_cmd.args(["generate", "--home"]).arg(&config);
+    inventory::output(&mut generate_cmd, deadline, 65536)?;
+    ensure_identity_permissions(&config)?;
+    record(preparation::Stage::IdentityGenerated)?;
+    let config_file = config.join("config.xml");
+    let reserved = configure_generated_config(&config_file, None)?;
+    record(preparation::Stage::Configured)?;
+    let identity = finalize_identity_and_selection(
+        state,
+        &config,
+        config_file,
+        &runtime,
+        &selection,
+        deadline,
     )?;
-    UnixStore::open_existing(state)?.publish_selection(deadline, &selection)?;
+    record(preparation::Stage::ReceiptWritten)?;
     // Releasing ephemeral reservations has a normal bind race: startup/readback must fail,
     // never select another endpoint or kill an occupant to compensate.
-    drop((rest, listener));
+    drop(reserved);
+    Ok(identity)
+}
+
+fn resume_payload(
+    state: &Path,
+    intent: &preparation::Intent,
+    source: &Path,
+    digest: &str,
+    provenance: &[u8],
+    deadline: Instant,
+) -> Result<DaemonIdentity> {
+    let record = |stage: preparation::Stage| -> Result<()> {
+        if stage > intent.stage {
+            preparation::record_stage(state, intent.installation, intent.instance, stage)?;
+        }
+        Ok(())
+    };
+    let (selection, runtime) = stage_runtime(state, source, digest, provenance, deadline, true)?;
+    record(preparation::Stage::RuntimeStaged)?;
+    let config = state.join("config");
+    ensure_identity_permissions(&config)?;
+    record(preparation::Stage::IdentityGenerated)?;
+    let config_file = config.join("config.xml");
+    let reserved = configure_generated_config(&config_file, Some(intent.stage))?;
+    record(preparation::Stage::Configured)?;
+    let identity = finalize_identity_and_selection(
+        state,
+        &config,
+        config_file,
+        &runtime,
+        &selection,
+        deadline,
+    )?;
+    record(preparation::Stage::ReceiptWritten)?;
+    drop(reserved);
     Ok(identity)
 }
 fn set(parent: &mut xmltree::Element, name: &str, value: &str) {
@@ -522,10 +814,9 @@ pub fn stop_isolated_current_app(policy: SigningPolicy) -> Result<()> {
     Ok(())
 }
 
-/// Authenticated owned-tree Stop of the live claimed generation, captured
-/// supervisor exit, then the durable verified retirement. Resumes its own
-/// interrupted Disable; no missing hint, PID or absence grants this.
-fn retire_live_generation(
+/// Stop the claimed generation or finish its saved Disable after observing
+/// exit of the helper and its tree. The caller serializes native lifecycle work.
+fn retire_native_generation(
     store: &UnixStore,
     saved: &crate::sidecar::authority::Envelope,
     app: &Path,
@@ -534,10 +825,7 @@ fn retire_live_generation(
     deadline: Instant,
 ) -> Result<()> {
     use super::connection::NativeSupervisor;
-    use crate::sidecar::{
-        authority::{Reason, StopToken},
-        discovery::Discovered,
-    };
+
     let binding = saved.binding();
     let supervisor = NativeSupervisor::open(
         app,
@@ -547,40 +835,75 @@ fn retire_live_generation(
         policy.helper.clone(),
         std::time::Duration::from_secs(20),
     )?;
-    let Discovered::Live(scope) = supervisor.inspect_until(deadline)? else {
-        anyhow::bail!(
-            "existing native Sync helper needs verified recovery; no replacement was started"
-        );
+    // Preserve time for process observations when the old helper is unreachable.
+    let inspect_deadline = if saved.stop().is_some() {
+        deadline.min(Instant::now() + std::time::Duration::from_secs(2))
+    } else {
+        deadline
     };
-    let token = {
-        let mut tx = store.begin(deadline)?;
-        ensure!(
-            tx.current()? == Some(saved),
-            "native journal changed during upgrade inspection"
-        );
-        if let Some(operation) = saved.stop() {
-            ensure!(
-                operation.reason == Reason::Disable && operation.scope == scope,
-                "a different native operation needs recovery"
-            );
-            StopToken {
-                journal_epoch: saved.journal_epoch(),
-                operation: operation.clone(),
-            }
-        } else {
-            let (next, token) = saved.disable(scope)?;
-            tx.commit(next)?;
-            token
-        }
+    let peer = supervisor.inspect_until(inspect_deadline)?;
+    super::retirement::retire(
+        store,
+        saved,
+        peer,
+        deadline,
+        |token| supervisor.retire_for_upgrade(token),
+        |token| {
+            let state = Path::new(&binding.state_directory);
+            let reference = managed_launch_reference(state)?
+                .context("no pinned runtime launch receipt for this connection")?;
+            crate::managed_launch::observe_stopped_tree(
+                &reference,
+                &state.join("config"),
+                token.operation.scope.generation,
+                deadline,
+            )
+        },
+    )
+}
+
+/// Settings → Sync → Fix can finish the saved account Stop. It does not re-arm
+/// Sync. A later explicit Connect may start the next generation.
+pub fn resume_current_app_stop(policy: impl FnOnce() -> Result<SigningPolicy>) -> Result<bool> {
+    use crate::sidecar::authority::launch::UninstallStop;
+    if super::isolation::selected()?.is_some() {
+        return Ok(false);
+    }
+    let state = super::account_state_directory()?;
+    if !state.try_exists()? {
+        return Ok(false);
+    }
+    let store = UnixStore::open_existing(&state)?;
+    let read = |deadline| -> Result<_> { Ok(store.begin(deadline)?.current()?.cloned()) };
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    let pending = |saved: &crate::sidecar::authority::Envelope| {
+        saved.native_launch_retired() || saved.stop().is_some()
     };
-    let proof = supervisor.retire_for_upgrade(&token)?;
-    let mut tx = store.begin(deadline)?;
-    let retired = tx
-        .current()?
-        .context("native stop journal missing")?
-        .complete_native_retirement(proof)?;
-    tx.commit(retired)?;
-    Ok(())
+    if !read(deadline)?.as_ref().is_some_and(pending) {
+        return Ok(false);
+    }
+    let lock_path = state.join("native-upgrade");
+    private::directory(&lock_path)?;
+    let _upgrade_lock = private::lock(&lock_path)?;
+    let saved = read(deadline)?.context("native stop journal missing")?;
+    if !pending(&saved) {
+        return Ok(false);
+    }
+    let outcome = saved.uninstall_stop()?;
+    let mut port = NativeUninstall {
+        policy: Some(policy),
+        signed: None,
+    };
+    use super::uninstall::Port as _;
+    port.verify_bundle(saved.binding())?;
+    match outcome {
+        UninstallStop::Retire => port.retire(&store, &saved, deadline)?,
+        UninstallStop::Unregister => (),
+        UninstallStop::NotLaunched => anyhow::bail!("pending Sync Stop has no claimed helper"),
+    }
+    port.verify_bundle(saved.binding())?;
+    port.unregister_retired(saved.binding(), deadline)?;
+    Ok(true)
 }
 
 /// Settings → Uninstall Okilum… (#588), the macOS counterpart of Windows
@@ -649,7 +972,7 @@ impl<F: FnOnce() -> Result<SigningPolicy>> super::uninstall::Port for NativeUnin
         deadline: Instant,
     ) -> Result<()> {
         let (app, executable, policy) = self.signed()?;
-        retire_live_generation(store, saved, app, executable, policy, deadline)
+        retire_native_generation(store, saved, app, executable, policy, deadline)
     }
     fn unregister_retired(&mut self, binding: &Binding, deadline: Instant) -> Result<()> {
         super::native::unregister_retired(binding, deadline)
@@ -853,8 +1176,14 @@ fn prepare_launch_ownership(
     managed_launch_reference(state)?;
     if saved
         .launch_registration()
-        .is_some_and(|launch| launch.phase() == Phase::Ready)
+        .is_some_and(|launch| matches!(launch.phase(), Phase::Ready | Phase::Dispatched))
     {
+        ensure!(
+            saved.intent() == crate::sidecar::Intent::Enabled
+                && saved.stop().is_none()
+                && saved.update().is_none(),
+            "native launch has a pending lifecycle operation; retain its existing generation"
+        );
         pin_launch_reference(state, &instance)?;
         return Ok(());
     }
@@ -871,7 +1200,7 @@ fn prepare_launch_ownership(
         return Ok(());
     }
     if !saved.native_launch_retired() {
-        retire_live_generation(&store, &saved, app, executable, policy, deadline)?;
+        retire_native_generation(&store, &saved, app, executable, policy, deadline)?;
     }
     // The durable retirement can resume after interruption. No missing hint,
     // REST pause, process name or PID provides this permission.

@@ -2,6 +2,27 @@
 //! footnotes, math, Mermaid, code actions/languages) and base plugin wiring
 //! (#3235, epic #3241).
 use crate::prelude::*;
+use okilum_shell_kit::reading_density::ReadingDensity;
+
+#[cfg(test)]
+mod density_tests;
+
+pub fn with_reading_density(style: TextViewStyle, cx: &App) -> TextViewStyle {
+    with_density(style, reader_ui_state::reading_density(cx))
+}
+
+/// Every value is explicit: without them GPUI Kit computes its own gaps around headings.
+pub fn with_density(mut style: TextViewStyle, density: ReadingDensity) -> TextViewStyle {
+    let (line_height, paragraph_gap, above_heading, below_heading) = match density {
+        ReadingDensity::Compact => (std::f32::consts::GOLDEN_RATIO, 0.75, 0., 0.30),
+        ReadingDensity::Comfortable => (1.65, 0.90, 0.65, 0.50),
+        ReadingDensity::Spacious => (1.80, 1.10, 0.90, 0.65),
+    };
+    style.prose_line_height = Some(line_height);
+    style.paragraph_gap = rems(paragraph_gap);
+    style.heading_spacing = Some((rems(above_heading), rems(below_heading)));
+    style
+}
 
 /// Reader typography, derived from the live theme.
 ///
@@ -9,6 +30,17 @@ use crate::prelude::*;
 /// light and dark while the app runs (#37), and the highlight theme plus
 /// `is_dark` (code background, heading colours) have to follow it. Colours
 /// not set here are refined onto the themed defaults at layout time.
+pub(crate) fn with_heading_base_font_size(
+    style: gpui_base::TextViewStyle,
+    base: Pixels,
+) -> gpui_base::TextViewStyle {
+    style.with_heading(move |level| {
+        let mut s = StyleRefinement::default();
+        s.text.font_size = Some((base * source_presentation::heading_scale(level)).into());
+        s
+    })
+}
+
 pub fn reader_text_style(theme: &Theme) -> TextViewStyle {
     let tokens = brand::reader_palette_for_theme(theme);
     let mut style = TextViewStyle {
@@ -282,6 +314,10 @@ pub fn text_markdown_plugins(
     let embed_link_handler = link_handler.clone();
     let footnote_link_handler = link_handler.clone();
     view.selection_format(sel_format)
+        // Core turns `$…$` into `okilum://math/` images before rendering
+        // (#2596); Kit's own math construct would pair a leftover prose `$`
+        // with one inside a code span or an image's alt text.
+        .markdown_math(false)
         .code_block_language(reader_code_language::resolver())
         .code_block_actions(reader_code::actions)
         .markdown_block_parser(reader_mermaid::parse)
@@ -347,7 +383,7 @@ pub fn text_markdown_plugins(
                         .debug_selector(move || format!("reader-callout-body-{offset}"))
                         .child(node.render_part(
                             "body",
-                            |style| style.with_heading_base_font_size(px(font_size)),
+                            |style| with_heading_base_font_size(style, px(font_size)),
                             _window,
                             cx,
                         )),
@@ -412,7 +448,7 @@ pub fn text_markdown_plugins(
                 )
                 .child(div().px_3().py_2().child(node.render_part(
                     "body",
-                    |style| style.with_heading_base_font_size(px(font_size)),
+                    |style| with_heading_base_font_size(style, px(font_size)),
                     _window,
                     cx,
                 )))

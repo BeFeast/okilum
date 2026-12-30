@@ -11,12 +11,14 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / 'target/header-closing-controls'
 OUT.mkdir(parents=True, exist_ok=True)
-BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib',
-        '--features', 'data-view-native-harness']
+# Both suites run from the reader-test-support integration harness
+# tests/reader.rs (#3976, #4016, #4178).
+BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--test', 'reader',
+        '--features', 'data-view-native-harness,reader-test-support']
 if '--release' in sys.argv:
     BASE.append('--release')
 if '--linux-sprint' in sys.argv:
-    BASE[BASE.index('data-view-native-harness')] = 'linux-sprint,data-view-native-harness'
+    BASE[BASE.index('data-view-native-harness,reader-test-support')] = 'linux-sprint,data-view-native-harness,reader-test-support'
 if '--shell-no-opt' in sys.argv:
     BASE.extend(['--config', 'profile.release.package.okilum-shell.opt-level=0'])
 ENV = {k:v for k,v in os.environ.items() if k != 'OKILUM_CLOSE2813_CONTROL'}
@@ -57,17 +59,20 @@ WINDOWS_CHORDS = [
 if sys.platform == 'win32':
     CONTROLS += [(control, 'altgr2813_no_default_uses_ctrl_alt_letter') for control, _ in WINDOWS_CHORDS]
 INJECTED = [('ctrl-alt-letter', 'ctrl-alt-k')] + WINDOWS_CHORDS
-INJECT = ''.join('\n    #[cfg(test)]\n    if crate::close2813_control("%s") {\n'
+# The harness links the shell library, which is built without cfg(test).
+TEST_BUILD = '#[cfg(any(test, feature = "reader-test-support"))]'
+INJECT = ''.join('\n    ' + TEST_BUILD + '\n    if crate::close2813_control("%s") {\n'
                  '        cx.bind_keys([KeyBinding::new("%s", reader_code_file::FoldAll, None)]);\n    }'
                  % (control, chord.replace('\\', '\\\\')) for control, chord in INJECTED)
 TESTS = ['labels2813_', 'altgr2813_']
-CONTROL_FN = '''#[cfg(test)]
+CONTROL_FN = '''mod diagnostic_io;
+
+''' + TEST_BUILD + '''
 fn close2813_control(name: &str) -> bool {
     std::env::var("OKILUM_CLOSE2813_CONTROL").is_ok_and(|v| v == name)
-}
-fn main() {'''
+}'''
 try:
-    edit('main.rs', 'fn main() {', CONTROL_FN)
+    edit('lib.rs', 'mod diagnostic_io;', CONTROL_FN)
     edit('lib.rs', 'pub mod hooks;', '''#[allow(dead_code)]
 pub(crate) fn close2813_control(name: &str) -> bool {
     std::env::var("OKILUM_CLOSE2813_CONTROL").is_ok_and(|v| v == name)
@@ -75,7 +80,7 @@ pub(crate) fn close2813_control(name: &str) -> bool {
 pub mod hooks;''', crate='okilum-shell-viewers')
     edit('reader_code_file/toolbar.rs', '                action.labelled = true;\n                if let Availability::Disabled(reason) = &folding {',
          '                action.labelled = !crate::close2813_control("fold-unlabelled");\n                if let Availability::Disabled(reason) = &folding {', crate='okilum-shell-viewers')
-    edit('main.rs', 'fn bind_keys(cx: &mut App) {', 'fn bind_keys(cx: &mut App) {' + INJECT)
+    edit('reader_actions.rs', 'pub(super) fn bind_keys(cx: &mut App) {', 'pub(super) fn bind_keys(cx: &mut App) {' + INJECT)
     edit('reader_viewer_chrome.rs', '                step.priority = self.collapse_priority;', '                step.priority = if crate::close2813_control("labels-after-overflow") { 60_000 } else { self.collapse_priority };', crate='okilum-shell-viewers')
     edit('reader_viewer_chrome/overflow.rs', '            steps.push(OverflowStep {\n                priority: 0,\n                width: minimum,', '            steps.push(OverflowStep {\n                priority: if crate::close2813_control("labels-after-overflow") { 60_000 } else { 0 },\n                width: minimum,', crate='okilum-shell-viewers')
     (OUT / 'mutations.diff').write_text('\n'.join(patches))
@@ -85,8 +90,9 @@ pub mod hooks;''', crate='okilum-shell-viewers')
     result = run('compile', BASE + ['--no-run', '--message-format=json-render-diagnostics'])
     assert result.returncode == 0, 'compiled controls must build'
     rows = [json.loads(s) for s in result.stdout.splitlines() if s.startswith('{')]
-    binary = next(x['executable'] for x in rows if x.get('reason') == 'compiler-artifact' and x.get('executable')
-                  and x.get('profile', {}).get('test') and x['target']['name'] == 'okilum_shell')
+    [binary] = {x['executable'] for x in rows if x.get('reason') == 'compiler-artifact'
+                and x.get('executable') and x.get('profile', {}).get('test')
+                and x['target']['name'] == 'reader'}
     for prefix in TESTS:
         result = run('positive-' + prefix, [binary, prefix, '--test-threads=1'])
         assert result.returncode == 0 and re.search(r'test result: ok\. [1-9]\d* passed;', result.stdout), prefix

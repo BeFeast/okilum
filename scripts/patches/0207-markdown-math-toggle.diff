@@ -1,0 +1,124 @@
+diff --git a/crates/base/src/text/format/markdown.rs b/crates/base/src/text/format/markdown.rs
+index 44e74113..04080ba4 100644
+--- a/crates/base/src/text/format/markdown.rs
++++ b/crates/base/src/text/format/markdown.rs
+@@ -5444,6 +5444,32 @@ mod tests {
+         assert!(!plain.parses_whole());
+     }
+ 
++    /// With math off, a dollar sign in prose cannot pair with one inside a
++    /// code span or an image's alt text; with math on (the control) it does,
++    /// and the code span loses its delimiter.
++    #[test]
++    fn math_off_keeps_code_spans_and_images_whole() {
++        let source = "pay $5 and $2$; `$x^2$`; ![$a$](math:a); end";
++        let mut cx = NodeContext {
++            markdown_extensions: MarkdownExtensions::default().math(false).into(),
++            ..Default::default()
++        };
++        let document = parse(source, &mut cx).unwrap();
++        let text = document.text();
++        assert!(text.starts_with("pay $5 and $2$; $x^2$; "), "{text:?}");
++        assert!(!text.contains('`'), "{text:?}");
++        assert!(text.ends_with("; end\n"), "{text:?}");
++        let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
++            panic!()
++        };
++        assert!(paragraph.children.iter().any(|node| node.marks.iter().any(|(_, mark)| mark.code)));
++
++        let control = parse(source, &mut NodeContext::default()).unwrap().text();
++        assert!(control.contains('`'), "math on pairs across the code span: {control:?}");
++        assert!(MarkdownExtensions::default().parse_options().constructs.math_text);
++        assert!(!MarkdownExtensions::default().math(false).parse_options().constructs.math_text);
++    }
++
+     #[test]
+     fn unclaimed_inline_math_keeps_its_literal_source() {
+         // Math parsing is on by default, so prose that merely contains dollar
+diff --git a/crates/base/src/text/markdown_ext.rs b/crates/base/src/text/markdown_ext.rs
+index bc9ba7b2..c5bac59e 100644
+--- a/crates/base/src/text/markdown_ext.rs
++++ b/crates/base/src/text/markdown_ext.rs
+@@ -361,6 +361,7 @@ pub struct MarkdownExtensions {
+     enable_mdx: bool,
+     enable_frontmatter: bool,
+     disable_raw_html: bool,
++    disable_math: bool,
+     block_parsers: Vec<Arc<MarkdownBlockParserFn>>,
+     block_renderers: HashMap<SharedString, Arc<MarkdownBlockRenderFn>>,
+     inline_parsers: Vec<Arc<MarkdownInlineParserFn>>,
+@@ -415,6 +416,19 @@ impl MarkdownExtensions {
+         self
+     }
+ 
++    /// Set whether `$…$` and `$$…$$` parse as math nodes (the default).
++    ///
++    /// When `false`, dollar signs are ordinary text, as in CommonMark and
++    /// GFM. Use this when math is resolved before the source reaches the
++    /// view: an inline math construct can otherwise pair a dollar sign in
++    /// prose with one inside a code span or an image's alt text and break
++    /// both apart.
++    pub fn math(mut self, enabled: bool) -> Self {
++        self.disable_math = !enabled;
++        self.bump_revision();
++        self
++    }
++
+     /// Register a parser for block-level Markdown AST nodes.
+     pub fn block_parser<F>(mut self, parser: F) -> Self
+     where
+@@ -539,6 +553,7 @@ impl MarkdownExtensions {
+             && self.enable_mdx == other.enable_mdx
+             && self.enable_frontmatter == other.enable_frontmatter
+             && self.disable_raw_html == other.disable_raw_html
++            && self.disable_math == other.disable_math
+             && self.block_parsers.len() == other.block_parsers.len()
+             && self.block_renderers.len() == other.block_renderers.len()
+             && self.inline_parsers.len() == other.inline_parsers.len()
+@@ -590,6 +605,10 @@ impl MarkdownExtensions {
+         // construct swallows a `$$` block, so a block plugin matching
+         // `Node::Math` never fires and the formula renders inline.
+         options.constructs.math_flow = true;
++        if self.disable_math {
++            options.constructs.math_text = false;
++            options.constructs.math_flow = false;
++        }
+         if self.disable_raw_html {
+             options.constructs.html_flow = false;
+             options.constructs.html_text = false;
+diff --git a/crates/base/src/text/text_view.rs b/crates/base/src/text/text_view.rs
+index 7946b889..2d0f67a7 100644
+--- a/crates/base/src/text/text_view.rs
++++ b/crates/base/src/text/text_view.rs
+@@ -1046,6 +1046,14 @@ impl TextView {
+         self
+     }
+ 
++    /// Set whether `$…$` and `$$…$$` parse as math (the default). See
++    /// [`MarkdownExtensions::math`].
++    pub fn markdown_math(mut self, enabled: bool) -> Self {
++        let extensions = Arc::make_mut(&mut self.markdown_extensions);
++        *extensions = extensions.clone().math(enabled);
++        self
++    }
++
+     /// Register a custom block-level Markdown parser.
+     ///
+     /// The parser runs during Markdown AST conversion and must be independent
+diff --git a/crates/component/src/text/compat.rs b/crates/component/src/text/compat.rs
+index fb6dee98..7aed2511 100644
+--- a/crates/component/src/text/compat.rs
++++ b/crates/component/src/text/compat.rs
+@@ -327,6 +327,12 @@ impl TextView {
+     pub fn render_model_html(&self) -> Option<String> {
+         self.inner.render_model_html()
+     }
++    /// Sets whether `$…$` and `$$…$$` parse as math (the default).
++    pub fn markdown_math(mut self, enabled: bool) -> Self {
++        self.inner = self.inner.markdown_math(enabled);
++        self
++    }
++
+     /// Replaces inline Markdown nodes with ordinary styled paragraph text.
+     pub fn markdown_inline_parser<F>(mut self, parser: F) -> Self
+     where

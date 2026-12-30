@@ -29,11 +29,7 @@ pub fn validate(text: &str) -> Result<()> {
         text.len() <= LIMIT && text.lines().count() <= 1024,
         "Shared ignore policy exceeds the limit"
     );
-    let rules: Vec<_> = text
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with("//"))
-        .collect();
+    let rules = rules(text);
     ensure!(
         create_ignores::lines()
             .iter()
@@ -84,6 +80,33 @@ pub fn validate(text: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+fn rules(text: &str) -> Vec<&str> {
+    text.lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("//"))
+        .collect()
+}
+/// Okilum's own recorded local bytes may gain the include when every rule in
+/// them is already a rule of the synced policy: the include then adds only
+/// that policy and no local rule changes meaning. This covers the generated
+/// standard block and a receiver's copy of the source's policy (#3764),
+/// including a copy recorded before the staging rule existed: the validated
+/// policy supplies the standard exclusions it lacks.
+fn upgradable(local: &[u8], expected: &[u8], policy: &[u8]) -> bool {
+    let (Ok(text), Ok(policy)) = (std::str::from_utf8(local), std::str::from_utf8(policy)) else {
+        return false;
+    };
+    let (local_rules, policy) = (rules(text), rules(policy));
+    local == expected
+        && !text.contains('\r')
+        && has_standard_rules(&policy)
+        && local_rules.iter().all(|rule| policy.contains(rule))
+}
+fn has_standard_rules(policy: &[&str]) -> bool {
+    create_ignores::lines()
+        .iter()
+        .all(|rule| policy.contains(&rule.as_str()))
 }
 /// Legacy exclusions must never disappear when proposing a new fleet policy.
 /// Metadata inspection only; existing policies bypass template resolution.
@@ -239,6 +262,10 @@ impl Controller {
         let _guard = self.shared.transfer_lock.lock().unwrap();
         validate(text)?;
         let fresh = self.ignore_preview(&preview.vault.path)?;
+        // #3764: background ignore loops skip a read-only archive; an explicit
+        // save refuses it, or an unverifiable lifecycle, whatever the
+        // filesystem permissions allow.
+        crate::admission::ensure_writable_lifecycle(&fresh.vault.path)?;
         ensure!(
             existing::same_binding(&fresh.vault, &preview.vault)
                 && fresh.policy == preview.policy
@@ -317,13 +344,15 @@ impl Controller {
             .local()?
             .context("Local ignores disappeared; review required")?;
         let after = proposed(Some(expected))?;
+        // #3764: no rescan or file write for an archive or an unverifiable
+        // lifecycle; the loops already skip a confirmed archive.
+        crate::admission::ensure_writable_lifecycle(path)?;
         if local == after {
             let vault = self.ignore_binding(path)?;
             self.verify_policy_revision(&vault, &policy)?;
             return Ok((local != expected).then_some(local));
         }
-        let standard = format!("{}\n", create_ignores::lines().join("\n")).into_bytes();
-        ensure!(local == expected && local == standard,
+        ensure!(upgradable(&local, expected, &policy),
             "Local .stignore differs from the shared policy; review its exact bytes before adding an include");
         let vault = self.ignore_binding(path)?;
         self.check()?;
@@ -336,6 +365,60 @@ impl Controller {
         );
         Ok(Some(after))
     }
+}
+/// #3764 fixture: a source's device-local block recorded on a receiver before
+/// the staging rule existed (29 lines, LF, one trailing LF, no include).
+#[cfg(all(test, unix))]
+pub(super) fn pre_staging_copy() -> String {
+    [
+        "// Synced vault: Syncthing ignore rules, copied to every device.",
+        "// Edit the template, then copy it to every device.",
+        "",
+        "// Okilum: derived index and in-flight safe-save files stay per machine.",
+        ".okilum-index",
+        ".okilum-save-*",
+        "// Index of an older app. Never sync.",
+        ".legacy-index",
+        "",
+        "// Editor app state is not synced.",
+        "/.obsidian",
+        ".obsidian/workspace*.json",
+        "",
+        "// Agent worktrees and local settings stay per machine.",
+        "/.claude/worktrees",
+        "**/.claude/worktrees",
+        "/.claude/settings.local.json",
+        "",
+        "// Git metadata stays local.",
+        ".git",
+        "",
+        "// OS and sync artefacts",
+        "(?d).DS_Store",
+        "(?d)._*",
+        "*.icloud",
+        "*.sync-conflict-*",
+        "",
+        "// Large media stays per machine.",
+        "/media-cache",
+    ]
+    .map(|line| format!("{line}\n"))
+    .concat()
+}
+/// #3764 fixture: the shared policy that carries every rule of that block.
+#[cfg(all(test, unix))]
+pub(super) fn shared_policy() -> String {
+    let mut policy = String::from("// Shared vault exclusions.\n\n");
+    for rule in create_ignores::lines()
+        .iter()
+        .map(String::as_str)
+        .chain(rules(&pre_staging_copy()))
+    {
+        if !policy.lines().any(|line| line == rule) {
+            policy.push_str(rule);
+            policy.push('\n');
+        }
+    }
+    policy
 }
 fn check_daemon(api: &okilum_sync::Syncthing, id: &str) -> Result<()> {
     let observed = api.ignores(id)?;
@@ -357,6 +440,87 @@ fn check_daemon(api: &okilum_sync::Syncthing, id: &str) -> Result<()> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    #[test]
+    fn issue3764_receiver_copy_of_the_policy_gains_the_include() -> Result<()> {
+        let policy = default_text(Some(b"/private-a\n*.tmp\n"))?;
+        let standard = format!("{}\n", create_ignores::lines().join("\n"));
+        assert!(upgradable(
+            standard.as_bytes(),
+            standard.as_bytes(),
+            policy.as_bytes()
+        ));
+        // The receiver recorded the source's policy rules as its own bytes.
+        let copy = format!("{}\n", rules(&policy).join("\n"));
+        assert!(upgradable(
+            copy.as_bytes(),
+            copy.as_bytes(),
+            policy.as_bytes()
+        ));
+        // Bytes Okilum did not record, local-only rules and CRLF stay for review.
+        assert!(!upgradable(
+            copy.as_bytes(),
+            standard.as_bytes(),
+            policy.as_bytes()
+        ));
+        let custom = format!("{copy}/local-only\n");
+        assert!(!upgradable(
+            custom.as_bytes(),
+            custom.as_bytes(),
+            policy.as_bytes()
+        ));
+        let crlf = copy.replace('\n', "\r\n");
+        assert!(!upgradable(
+            crlf.as_bytes(),
+            crlf.as_bytes(),
+            policy.as_bytes()
+        ));
+        // A copy recorded before the staging rule existed: the policy's own
+        // standard exclusions arrive with the include.
+        assert!(upgradable(
+            b"/private-a\n",
+            b"/private-a\n",
+            policy.as_bytes()
+        ));
+        let mut partial: Vec<_> = rules(&policy)
+            .into_iter()
+            .filter(|rule| *rule != create_ignores::STAGING)
+            .collect();
+        partial.push("/private-a");
+        let partial = format!("{}\n", partial.join("\n"));
+        assert!(
+            !upgradable(b"/private-a\n", b"/private-a\n", partial.as_bytes()),
+            "a policy without the standard exclusions never gains the include"
+        );
+        Ok(())
+    }
+    /// #3764: the exact shape of a received vault's local file: the source's
+    /// device-local block (comments, blank lines, no include) recorded before
+    /// the staging rule, next to a shared policy that has it.
+    #[test]
+    fn issue3764_pre_staging_received_copy_gains_the_shared_include() -> Result<()> {
+        let local = pre_staging_copy();
+        assert!(!local
+            .lines()
+            .any(|line| line == create_ignores::STAGING || line == "/worktrees"));
+        assert_eq!(local.lines().count(), 29);
+        let policy = shared_policy();
+        validate(&policy)?;
+        assert!(upgradable(
+            local.as_bytes(),
+            local.as_bytes(),
+            policy.as_bytes()
+        ));
+        let after = String::from_utf8(proposed(Some(local.as_bytes()))?)?;
+        assert!(after.starts_with(INCLUDE) && after.ends_with(&local));
+        // The exact recorded bytes only: one more local rule stays for review.
+        let custom = format!("{local}/local-only\n");
+        assert!(!upgradable(
+            custom.as_bytes(),
+            custom.as_bytes(),
+            policy.as_bytes()
+        ));
+        Ok(())
+    }
     #[test]
     fn shared_policy_preserves_local_bytes_and_rejects_self_exclusion() -> Result<()> {
         let local = b"// exact local CRLF\r\n/Life/private\r\n";

@@ -12,8 +12,15 @@
 mod diagnostic_io;
 
 pub mod hooks;
+#[cfg(test)]
+mod native_overlay_frame_tests;
 pub mod project;
 pub mod project_terminal;
+#[cfg(any(unix, windows))]
+pub mod reader_agent_batch;
+#[cfg(any(unix, windows))]
+pub mod reader_agent_proposals;
+pub mod reader_manager_links;
 pub mod reader_manager_start;
 pub mod reader_project_create;
 pub mod reader_project_navigation;
@@ -134,15 +141,6 @@ pub(crate) mod reader_diagnostics {
     }
 }
 
-pub(crate) mod reader_manager_links {
-    /// An http(s) URL the system browser may open; anything else is refused.
-    pub(crate) fn external_url(raw: &str) -> Option<url::Url> {
-        url::Url::parse(raw)
-            .ok()
-            .filter(|url| matches!(url.scheme(), "http" | "https"))
-    }
-}
-
 pub(crate) mod reader_features {
     use gpui::App;
     use okilum_t3::NetworkAccess;
@@ -181,8 +179,8 @@ pub(crate) fn test_init(cx: &mut gpui::App) {
 pub(crate) fn bind_keys(cx: &mut gpui::App) {
     project_terminal::bind_keys(cx);
     cx.bind_keys([
-        gpui::KeyBinding::new("escape", Dismiss, None),
-        gpui::KeyBinding::new("escape", DismissManagerModel, None),
+        gpui::key_binding("escape", Dismiss, None),
+        gpui::key_binding("escape", DismissManagerModel, None),
     ]);
 }
 

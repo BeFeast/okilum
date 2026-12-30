@@ -1,0 +1,95 @@
+# #4395: right-to-left paragraphs wrap inside the note's column in Edit, in
+# Live Preview and in Source: nothing is drawn in either margin, and the right
+# end of the column, where the Hebrew rows start, has text on every row. Read
+# draws the same rows.
+# #4407: in Read the underline of the link is under the link, on both of its
+# rows, and not under the words beside it.
+# The OCR reads English only, so Latin words mark the ends of the rows. In Edit
+# the caret blinks at the "H" of the first line and can hide that word from it.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+note: |
+  Harbor ledger
+
+  נמל קטן על החוף ומגדלור גבוה שמאיר את הים בלילה לכל הספינות החוזרות הביתה אחרי מסע ארוך מאוד מעבר לים הגדול נמל קטן על החוף ומגדלור גבוה שמאיר את הים בלילה
+
+  abc 123 נמל קטן על החוף ומגדלור גבוה שמאיר את הים בלילה לכל הספינות החוזרות הביתה אחרי מסע ארוך מאוד מעבר לים הגדול xyz end
+
+  נמל קטן על החוף
+
+  נמל קטן על החוף ומגדלור **גבוה שמאיר את הים בלילה לכל הספינות** החוזרות הביתה [אחרי מסע ארוך](https://example.com) מאוד מעבר לים הגדול
+
+  - נמל קטן על החוף ומגדלור גבוה שמאיר את הים בלילה לכל הספינות החוזרות הביתה אחרי מסע ארוך מאוד מעבר לים
+
+  Last words
+
+region: [290, 90, 780, 640]
+ready_text: Harbor ledger
+steps:
+  - id: live-left-margin
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 4
+    text: [ledger, Last words]
+    pixels: {region: [290, 100, 64, 620], expression: 'r<0.75 ? 1 : 0', min: 0, max: 0}
+  - id: live-right-margin
+    text: Last words
+    pixels: {region: [1030, 100, 48, 620], expression: 'r<0.75 ? 1 : 0', min: 0, max: 0}
+  - id: live-rows-start-right
+    # Both rows of the first Hebrew paragraph.
+    text: Last words
+    pixels: {region: [940, 150, 84, 46], expression: 'r<0.75 ? 1 : 0', min: 300, max: 2500}
+  - id: live-mixed-rows
+    # The second row starts in Hebrew. Its Latin ending follows that run.
+    region: [355, 215, 330, 50]
+    text: [abc 123, xyz end]
+    layout:
+      - {a: '@origin', b: '123', axis: x, min: 380, max: 410}
+      - {a: '@origin', b: xyz, axis: x, min: 500, max: 620}
+  - id: source-left-margin
+    # The Source button of the header.
+    click: [934, 70]
+    wait: 1.5
+    text: [ledger, Last words]
+    pixels: {region: [290, 100, 64, 620], expression: 'r<0.75 ? 1 : 0', min: 0, max: 0}
+  - id: source-right-margin
+    text: Last words
+    pixels: {region: [1030, 100, 48, 620], expression: 'r<0.75 ? 1 : 0', min: 0, max: 0}
+  - id: source-rows-start-right
+    text: Last words
+    pixels: {region: [930, 143, 84, 40], expression: 'r<0.75 ? 1 : 0', min: 300, max: 2500}
+  - id: source-mixed-rows
+    # The OCR reads "abc" as "abe" in the code font.
+    # The second row starts in Hebrew. Its Latin ending follows that run.
+    region: [355, 202, 330, 42]
+    text: ['123', xyz end]
+    layout:
+      - {a: '@origin', b: '123', axis: x, min: 380, max: 410}
+      - {a: '@origin', b: xyz, axis: x, min: 500, max: 620}
+  - id: read-first-row
+    # The Read button of the header.
+    click: [903, 70]
+    wait: 1.5
+    text: [Harbor ledger, Last words]
+    pixels: {region: [930, 184, 84, 24], expression: 'r<0.75 ? 1 : 0', min: 100, max: 2000}
+  - id: read-mixed-rows
+    # The second row starts in Hebrew. Its Latin ending follows that run.
+    region: [355, 255, 330, 50]
+    text: [abc 123, xyz end]
+    layout:
+      - {a: '@origin', b: '123', axis: x, min: 380, max: 410}
+      - {a: '@origin', b: xyz, axis: x, min: 500, max: 620}
+  - id: read-link-underline
+    # Under the two words of the link that end its first row.
+    text: Last words
+    pixels: {region: [388, 388, 45, 3], expression: 'b-r>0.1 ? 1 : 0', min: 40, max: 60}
+  - id: read-link-underline-second-row
+    text: Last words
+    pixels: {region: [984, 415, 14, 3], expression: 'b-r>0.1 ? 1 : 0', min: 12, max: 20}
+  - id: read-beside-link
+    # A few letters reach down to here; an underline would be 552 pixels.
+    text: Last words
+    pixels: {region: [460, 388, 552, 3], expression: 'b-r>0.1 ? 1 : 0', min: 0, max: 20}

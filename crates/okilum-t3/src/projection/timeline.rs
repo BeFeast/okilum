@@ -290,46 +290,6 @@ pub struct Input<'a> {
     pub activity: &'a Activity,
 }
 
-/// Hooks for a retained adapter: text flushes never require history replanning.
-/// Timing-only updates can refresh a fold label without rebuilding topology.
-/// Scope updates invalidate that run, adjacent group boundaries and the active
-/// visual response containing it (including restart siblings). Activity changes
-/// need that same response scope. Order, insert/remove, source changes and reset
-/// require Topology. derive() itself is an initial/full planner; this enum does
-/// not claim an incremental cache.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Invalidation {
-    ContentOnly,
-    Timing(RunKey),
-    Scope(RunKey),
-    Topology,
-}
-pub fn row_invalidation(before: &SourceRow, after: &SourceRow) -> Invalidation {
-    if before == after {
-        return Invalidation::ContentOnly;
-    }
-    if before.key != after.key || before.run != after.run {
-        return Invalidation::Topology;
-    }
-    let Some(run) = &after.run else {
-        return Invalidation::Topology;
-    };
-    if before.kind == after.kind && before.streaming == after.streaming {
-        Invalidation::Timing(run.clone())
-    } else {
-        Invalidation::Scope(run.clone())
-    }
-}
-pub fn run_invalidation(before: &RunFact, after: &RunFact) -> Invalidation {
-    if before == after {
-        Invalidation::ContentOnly
-    } else if before.key == after.key {
-        Invalidation::Scope(after.key.clone())
-    } else {
-        Invalidation::Topology
-    }
-}
-
 pub fn derive(input: Input<'_>) -> Result<Plan, PlanError> {
     let runs = validate(&input)?;
     let terminal_assistants = terminals(input.rows);
@@ -1301,35 +1261,6 @@ mod tests {
         assert_eq!(summary(&live).live_member, Some(key("running")));
         assert!(summary(&live).working);
         assert_eq!(summary(&live).members.len(), 2);
-    }
-
-    #[test]
-    fn metadata_hooks_separate_content_timing_lifecycle_and_identity() {
-        let before = tool("one");
-        assert_eq!(
-            row_invalidation(&before, &before),
-            Invalidation::ContentOnly
-        );
-        let mut after = before.clone();
-        after.ended_at = Some(1);
-        assert_eq!(
-            row_invalidation(&before, &after),
-            Invalidation::Timing(run_key("run"))
-        );
-        after.streaming = true;
-        assert_eq!(
-            row_invalidation(&before, &after),
-            Invalidation::Scope(run_key("run"))
-        );
-        after.run = Some(run_key("different"));
-        assert_eq!(row_invalidation(&before, &after), Invalidation::Topology);
-        assert_eq!(
-            run_invalidation(
-                &run("run", RunState::Running),
-                &run("run", RunState::Completed)
-            ),
-            Invalidation::Scope(run_key("run"))
-        );
     }
 
     #[test]

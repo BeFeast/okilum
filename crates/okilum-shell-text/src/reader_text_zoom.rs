@@ -11,6 +11,18 @@ pub fn code_block_font_size(cx: &App) -> Pixels {
     cx.theme().mono_font_size * (reader_ui_state::font_size(cx) / BODY_FONT_SIZE)
 }
 
+/// GPUI Kit's fixed horizontal inline code inset at the default text size.
+const INLINE_CODE_PADDING: f32 = 4.;
+
+/// Inline code box padding, scaled like body text. Kit 1.0 pads every inline
+/// code span by a fixed 4 px, so without this a zoomed note keeps the same box
+/// around larger glyphs (#4007).
+pub fn inline_code_style(cx: &App) -> gpui::StyleRefinement {
+    use gpui::Styled as _;
+    let scale = reader_ui_state::font_size(cx) / BODY_FONT_SIZE;
+    gpui::StyleRefinement::default().px(px(INLINE_CODE_PADDING * scale))
+}
+
 /// Keyboard, menu and overlay steps land on whole 10% values, so a zoom left
 /// at 113% by a precision wheel goes to 120% / 110%, not 123% / 103%.
 pub fn step(zoom: f32, direction: f32) -> f32 {

@@ -1,23 +1,28 @@
+diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
+index f34c86fa..530104f4 100644
 --- a/crates/base/src/input/base/state.rs
 +++ b/crates/base/src/input/base/state.rs
-@@ -9,6 +9,9 @@
-     pub source_shape_cache_hits: u64,
-     pub source_row_cache_hits: u64,
-     pub source_row_materialized_bytes: u64,
+@@ -29,6 +29,9 @@ pub struct LayoutDiagnostics {
+     /// Re-wraps of the whole document for a new font, wrap width or wrapping
+     /// indent (#3073).
+     pub relayouts: u64,
 +    pub paragraph_direction_queries: u64,
 +    /// Source bytes read to prepare paragraph direction, including any copy.
 +    pub paragraph_direction_source_bytes: u64,
-     pub metric_changes: u64,
-     pub provider_applies: u64,
-     pub projection_composes: u64,
-@@ -1177,7 +1180,15 @@
+ }
+ 
+ /// The last re-wrap of the whole document for a new font, wrap width or
+@@ -1175,7 +1178,18 @@ impl<M: InputModeKind> InputBaseState<M> {
          if self.direction_exempt.get(exempt).is_some_and(|r| r.start <= line) {
              return false;
          }
 -        crate::input::bidi_geometry::paragraph_is_rtl(&self.text.slice_line(line).to_string())
 +        let mut source_bytes = 0;
 +        let rtl = crate::input::bidi_geometry::paragraph_is_rtl_chars(
-+            self.text.slice_line(line).chars().inspect(|ch| source_bytes += ch.len_utf8()),
++            self.text
++                .slice_line(line)
++                .chars()
++                .inspect(|ch| source_bytes += ch.len_utf8()),
 +        );
 +        self.record_layout_diagnostic(|d| {
 +            d.paragraph_direction_queries += 1;
@@ -26,10 +31,12 @@
 +        rtl
      }
  
-     /// Room left of the text for a hanging prefix: the empty space from the
+     pub fn set_text_align(&mut self, text_align: TextAlign, cx: &mut Context<Self>) {
+diff --git a/crates/base/src/input/bidi_geometry.rs b/crates/base/src/input/bidi_geometry.rs
+index 00a140e7..442791a6 100644
 --- a/crates/base/src/input/bidi_geometry.rs
 +++ b/crates/base/src/input/bidi_geometry.rs
-@@ -11,8 +11,13 @@
+@@ -11,8 +11,13 @@ use unicode_segmentation::UnicodeSegmentation;
  // Okilum's bidi examples compile this file by `#[path]` without the editor.
  #[allow(dead_code)]
  pub(crate) fn paragraph_is_rtl(text: &str) -> bool {
@@ -44,7 +51,7 @@
          .map(unicode_bidi::bidi_class)
          .find(|class| matches!(class, L | R | AL))
          .is_some_and(|class| matches!(class, R | AL))
-@@ -288,6 +293,45 @@
+@@ -284,6 +289,44 @@ pub(crate) fn covering<T>(
  
  #[cfg(test)]
  mod tests {
@@ -66,7 +73,6 @@
 +            "\u{feff}ع",
 +        ];
 +        for text in cases {
-+            // Frozen rule from before the borrowed-iterator path.
 +            let expected = text
 +                .chars()
 +                .map(unicode_bidi::bidi_class)

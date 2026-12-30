@@ -54,7 +54,10 @@ def receipt():
                 "Run native Windows atlas upload controls",
                 "Run native Windows terminal console controls",
                 "Run native Windows Kubernetes transport controls",
-                "Run native Windows okilum-cored CLI and MCP suites")]}]}
+                "Run native Windows okilum-cored CLI and MCP suites")]},
+        {"name": "linux-workspace", "conclusion": "success", "steps": [
+            {"name": n, "conclusion": "success"} for n in (
+                "Prepare and verify pinned vendor and comrak", "Run Linux Rust workspace census offline")]}]}
 
 
 
@@ -317,6 +320,8 @@ class VerdictTests(unittest.TestCase):
         info['jobs'][0]['steps'] += [dict(name=n, conclusion='success') for n in (
             'Warm build Linux desktop offline', 'Warm complete okilum-core suite offline',
             'Warm Linux Rust suites offline')]
+        self.assertEqual(helper.verdict(info, SHA, benchmark=True), 75, 'the census has a warm pass too')
+        info['jobs'][2]['steps'].append(dict(name='Warm Linux Rust workspace census offline', conclusion='success'))
         self.assertEqual(helper.verdict(info, SHA, benchmark=True), 0)
 
     def test_native_mac_sync_is_required_only_when_requested(self):
@@ -335,18 +340,60 @@ class VerdictTests(unittest.TestCase):
         data["jobs"].append(dict(mac))
         self.assertEqual(helper.verdict(data, SHA, macos_sync=True), 75)
 
-    def test_requested_publication_control_is_a_required_successful_step(self):
-        data = receipt()
-        self.assertEqual(helper.verdict(data, SHA, publication_controls=True), 75)
-        data["jobs"][0]["steps"].append(dict(name="Compare editor publication with pinned main on this host", conclusion="success"))
-        self.assertEqual(helper.verdict(data, SHA, publication_controls=True), 0)
-
     def test_other_head_or_missing_tests_cannot_pass(self):
         self.assertEqual(helper.verdict(receipt(), "b" * 40), 75)
         for index in range(len(receipt()["jobs"][0]["steps"])):
             data = receipt()
             data["jobs"][0]["steps"].pop(index)
             self.assertEqual(helper.verdict(data, SHA), 75)
+
+    def test_a_lost_skipped_or_cancelled_census_job_is_never_green(self):
+        self.assertEqual(helper.verdict(receipt(), SHA), 0)
+        lost = receipt()
+        lost["jobs"].pop(2)
+        self.assertEqual(helper.verdict(lost, SHA), 75)
+        for conclusion in ("skipped", "cancelled", "timed_out", "failure", None):
+            # Even if GitHub called the whole run a success.
+            data = receipt()
+            data["jobs"][2]["conclusion"] = conclusion
+            self.assertEqual(helper.verdict(data, SHA), 75, conclusion)
+        for index in range(len(receipt()["jobs"][2]["steps"])):
+            data = receipt()
+            data["jobs"][2]["steps"].pop(index)
+            self.assertEqual(helper.verdict(data, SHA), 75)
+        red = receipt()
+        red["conclusion"] = red["jobs"][2]["conclusion"] = "failure"
+        red["jobs"][2]["steps"][1]["conclusion"] = "failure"
+        self.assertEqual(helper.verdict(red, SHA), 1)
+
+    def test_the_two_hosted_linux_jobs_run_every_rust_group_between_them(self):
+        jobs = yaml.safe_load((ROOT / ".github/workflows/agent-checks.yml").read_text())["jobs"]
+        linux, census = jobs["linux"], jobs["linux-workspace"]
+        parts = {name: [step["run"].split("linux-rust-tests.sh", 1)[1].strip() for step in jobs[name]["steps"]
+                        if "linux-rust-tests.sh" in step.get("run", "")] for name in jobs}
+        # Ordinary and warm (benchmark) pass; the parts are the disjoint halves
+        # of test_linux_suite_parts_split_the_full_list_into_two_disjoint_halves.
+        self.assertEqual({name: found for name, found in parts.items() if found},
+                         {"linux": ["checks"] * 2, "linux-workspace": ["workspace"] * 2})
+        # Whatever starts `linux` starts the census too, with the same build.
+        self.assertEqual(census["if"], linux["if"])
+        self.assertEqual(census["env"], linux["env"])
+        self.assertNotIn("needs", census)
+        self.assertNotIn("continue-on-error", yaml.dump(census))
+        step = next(s for s in census["steps"] if s.get("name") == "Run Linux Rust workspace census offline")
+        self.assertNotIn("if", step)
+        # The group limit must fire before the job limit: a job that reaches its
+        # own limit ends as `cancelled`, not as a failure.
+        limit = int(re.search(r"agent-linux-workspace (\d+) ", step["run"])[1])
+        self.assertGreater(limit, workspace.LIMIT)
+        # A benchmark ref runs the group a second time, under its own limit.
+        warm = next(s for s in census["steps"] if s.get("name") == "Warm Linux Rust workspace census offline")
+        self.assertIn(f"agent-linux-workspace {limit} ", warm["run"])
+        benchmark, ordinary = map(int, re.fullmatch(
+            r"\$\{\{ startsWith\(github\.ref, 'refs/heads/agent-checks-benchmark/'\) && (\d+) \|\| (\d+) \}\}",
+            census["timeout-minutes"]).groups())
+        self.assertGreaterEqual(ordinary * 60, limit + 25 * 60)
+        self.assertGreaterEqual(benchmark * 60, 2 * limit + 25 * 60)
 
     def test_failure_vs_infrastructure_and_cancelled(self):
         for name, expected in (("Lint every workspace target offline", 1),
@@ -385,6 +432,7 @@ class VerdictTests(unittest.TestCase):
             job["steps"] = []
         data["jobs"].append({"name": "pre-merge", "conclusion": "success", "steps": [
             {"name": n, "conclusion": "success"} for n in sorted(helper.FAST_REQUIRED)]})
+        data["jobs"][:0] = [{"name": n, "conclusion": "success", "steps": []} for n in sorted(helper.FAST_PARTS)]
         return data
 
     def test_pre_merge_gate_accepts_only_its_own_scope(self):
@@ -398,8 +446,31 @@ class VerdictTests(unittest.TestCase):
                 data = self.pre_merge_receipt()
                 data["jobs"][-1]["steps"] = [s for s in data["jobs"][-1]["steps"] if s["name"] != name]
                 self.assertEqual(helper.verdict(data, SHA, fast=True), 75)
+        for name in sorted(helper.FAST_PARTS):
+            lost, red = self.pre_merge_receipt(), self.pre_merge_receipt()
+            lost["jobs"] = [job for job in lost["jobs"] if job["name"] != name]
+            next(job for job in red["jobs"] if job["name"] == name)["conclusion"] = "failure"
+            for data in (lost, red):
+                self.assertEqual(helper.verdict(data, SHA, fast=True), 75, name)
+        # A full run skips the parts; GitHub then shows the matrix job once.
+        full = receipt()
+        full["jobs"].append({"name": "pre-merge-part", "conclusion": "skipped", "steps": []})
+        self.assertEqual(helper.verdict(full, SHA), 0)
+        full["jobs"][-1]["conclusion"] = "success"
+        self.assertEqual(helper.verdict(full, SHA), 75)
+        lost_part = self.pre_merge_receipt()
+        lost_part["conclusion"] = "failure"
+        lost_part["jobs"][-1]["steps"] = [{"name": "Collect pre-merge part receipts", "conclusion": "failure"}]
+        self.assertEqual(helper.verdict(lost_part, SHA, fast=True), 75, "a lost part is infrastructure")
+        # A newer push cancels the run, and `pre-merge` still runs and fails: no
+        # verdict for that commit, and none at all for the newer one.
+        lost_part["conclusion"] = "cancelled"
+        for sha in (SHA, "b" * 40):
+            self.assertEqual(helper.verdict(lost_part, sha, fast=True), 75)
+        lost_part["conclusion"] = "failure"
+        self.assertEqual(helper.verdict(lost_part, "b" * 40, fast=True), 75)
         ran = self.pre_merge_receipt()
-        ran["jobs"][0]["conclusion"] = "success"
+        next(job for job in ran["jobs"] if job["name"] == "linux")["conclusion"] = "success"
         self.assertEqual(helper.verdict(ran, SHA, fast=True), 75, "a compiling job must not run")
         failed = self.pre_merge_receipt()
         failed["conclusion"] = "failure"
@@ -420,9 +491,20 @@ class VerdictTests(unittest.TestCase):
             self.assertTrue(minute.isdigit() and hour.isdigit(), "at most one run a day")
         fast = "startsWith(github.ref, 'refs/heads/agent-checks-fast/')"
         jobs = workflow["jobs"]
-        self.assertEqual(jobs["pre-merge"]["if"],
+        self.assertEqual(jobs["pre-merge-part"]["if"],
                          "${{ " + fast + " || github.event_name == 'schedule' }}")
-        for name in ("linux", "windows-recovery"):
+        # A failed, lost or cancelled part must reach the required job, never skip it.
+        self.assertEqual(jobs["pre-merge"]["if"],
+                         "${{ always() && (" + fast + " || github.event_name == 'schedule') }}")
+        self.assertEqual(jobs["pre-merge"]["needs"], "pre-merge-part")
+        # After a red reporter the later ones still run.
+        reporters = [step for step in jobs["pre-merge"]["steps"] if "pool-phase.sh" in step.get("run", "")]
+        self.assertEqual({step["name"] for step in reporters}, helper.FAST_REQUIRED)
+        for step in reporters:
+            self.assertEqual(step["if"], "${{ always() && steps.pool.outputs.kind == 'verdict' }}")
+        self.assertEqual({f"pre-merge-part ({leg['part']})" for leg in
+                          jobs["pre-merge-part"]["strategy"]["matrix"]["include"]}, helper.FAST_PARTS)
+        for name in ("linux", "linux-workspace", "windows-recovery"):
             self.assertEqual(jobs[name]["if"], "${{ !" + fast + " }}")
         # The pool Linux gate never runs on a fast or push ref and never fails the run.
         self.assertEqual(jobs["linux-pool"]["if"],
@@ -430,7 +512,9 @@ class VerdictTests(unittest.TestCase):
         self.assertIs(jobs["linux-pool"]["continue-on-error"], True)
         steps = jobs["pre-merge"]["steps"]
         self.assertTrue(helper.FAST_REQUIRED <= {s.get("name") for s in steps})
-        self.assertEqual(jobs["pre-merge"]["runs-on"], "ubuntu-24.04")
+        for name in ("pre-merge", "pre-merge-part"):
+            self.assertEqual(jobs[name]["runs-on"], "ubuntu-24.04")
+            self.assertNotIn("continue-on-error", yaml.dump(jobs[name]))
         # Hosted Ubuntu decides the full verdict until a pool run is green in
         # <= 20 min (Oleg 21.11); the sharded pool gate runs as `linux-pool`.
         self.assertEqual(jobs["linux"]["runs-on"], "ubuntu-24.04")
@@ -438,8 +522,10 @@ class VerdictTests(unittest.TestCase):
         self.assertNotIn("pool-dispatch.sh", yaml.dump(jobs["linux"]))
         # The SAME commands run directly on the hosted runner through the
         # shared phase script. No build-slot dispatch is reachable here.
-        self.assertNotIn("pool-dispatch.sh", yaml.dump(jobs["pre-merge"]))
-        self.assertIn("hosted-pre-merge.py", yaml.dump(jobs["pre-merge"]))
+        for name in ("pre-merge", "pre-merge-part"):
+            self.assertNotIn("pool-dispatch.sh", yaml.dump(jobs[name]))
+            self.assertIn("hosted-pre-merge.py", yaml.dump(jobs[name]))
+        steps = steps + jobs["pre-merge-part"]["steps"]
         script = (ROOT / "scripts/ci/pool-pre-merge.sh").read_text()
         self.assertIn("cargo clippy --workspace --all-targets --locked -- -D warnings", script)
         check = next(line.strip() for line in script.splitlines()
@@ -447,7 +533,8 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(release_shape(check, "check"), appimage_release_shape())
         for blob in (script, *[step.get("run", "") for step in steps]):
             for heavy in ("cargo build", "cargo test", "cargo run", "nextest",
-                          "at-vault-regression-control", "linux-rust-tests"):
+                          "at-vault-regression-control", "sidebar-keyboard-check",
+                          "linux-rust-tests"):
                 self.assertNotIn(heavy, blob)
         for job_name in ("linux-pool",):
             dumped = yaml.dump(jobs[job_name])
@@ -557,7 +644,8 @@ class VerdictTests(unittest.TestCase):
 
     def test_windows_recovery_is_required_and_native_failures_are_not_infra(self):
         data = receipt()
-        data["jobs"].pop()
+        data["jobs"] = [job for job in data["jobs"] if job["name"] != "windows-recovery"]
+        self.assertEqual(len(data["jobs"]), 2)
         self.assertEqual(helper.verdict(data, SHA), 75)
         for conclusion in ("skipped", "failure"):
             data = receipt()
@@ -878,7 +966,7 @@ class HelperFlowTests(unittest.TestCase):
                         "bash scripts/ci/vendor-tests.sh",
                         "cargo test -p okilum-core --no-default-features --test portable_reader"):
             self.assertIn(command, suites)
-        self.assertIn("suite workspace-full 1320 python3 scripts/ci/workspace-rust-tests.py", suites)
+        self.assertIn(f"suite workspace-full {workspace.LIMIT} python3 scripts/ci/workspace-rust-tests.py", suites)
         self.assertEqual(workspace.COMMAND[:3], ["cargo", "test", "--locked"])
         self.assertEqual([workspace.COMMAND[i + 1] for i, arg in enumerate(workspace.COMMAND)
                           if arg == "-p"],
@@ -993,7 +1081,7 @@ class HelperFlowTests(unittest.TestCase):
                     calls = []
                     lock = threading.Lock()
 
-                    def execute(name, arguments, expected, *, command=None, limit=1320):
+                    def execute(name, arguments, expected, *, command=None, limit=workspace.LIMIT):
                         with lock:
                             calls.append((name, arguments, expected, command, limit))
                         if name != 'doctests':
@@ -1011,7 +1099,7 @@ class HelperFlowTests(unittest.TestCase):
                     self.assertNotIn('--exact', arguments)
                     self.assertEqual(arguments[:2], ['--nocapture', '--test-threads=1'])
                     self.assertEqual(command[-2:], ['--doc', '--'])
-                    self.assertEqual(limit, 3600 if shared else 1320)
+                    self.assertEqual(limit, 3600 if shared else workspace.LIMIT)
                     if shared:
                         self.assertEqual(arguments[2:], ['--skip', 'platform::', '--skip', 'reader_log'])
                         self.assertEqual(command[:-2], ['cargo', 'test', '--workspace', '--locked', '--no-fail-fast'])
@@ -1077,17 +1165,24 @@ class HelperFlowTests(unittest.TestCase):
                 self.assertEqual(result.returncode, int(fail), result.stdout + result.stderr)
                 calls = log.read_text().splitlines()
                 self.assertCountEqual(accounts.read_text().splitlines(),
-                                      ['reader-editor-live-preview', 'issue2486',
+                                      ['reader-editor-live-preview',
+                                       'reader-editor-live-preview-hebrew', 'issue2486',
                                        'file-editor-network-save-tests', 'issue1588'])
                 self.assertGreater(len(calls), 20)  # positive control: the full list fired
                 for selection in ('direct::existing::tests::', 'reader_settings_sync::',
                                   'reader_feedback::ui_tests::feedback2749_',
-                                  'reader_editor::live_preview::', 'issue2486_'):
+                                  'reader_editor::live_preview:: --',
+                                  'reader_editor::live_preview::hebrew_ --', 'issue2486_'):
                     selected = [call for call in calls if selection in call]
                     self.assertEqual(len(selected), 1, selection)
                     for package in ('okilum-write-authority', 'okilum-core',
                                     'okilum-shell', 'okilum-t3'):
                         self.assertIn('-p ' + package, selected[0])
+                # Short reader-test-support suites must scope to explicit --test targets
+                # so they do not compile every integration harness inside a 120-300s group (#4016).
+                for call in calls:
+                    if 'reader-test-support' in call and '-p okilum-pdf ' not in call:
+                        self.assertIn('--test ', call, call)
                 # Separate feature/no-default policies retain their own roots.
                 image = next(call for call in calls if '--all-features' in call)
                 portable = next(call for call in calls if '--test portable_reader' in call)

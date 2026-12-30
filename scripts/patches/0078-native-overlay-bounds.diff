@@ -1,15 +1,19 @@
+diff --git a/crates/base/src/global_state.rs b/crates/base/src/global_state.rs
+index fccb1901..bf4f0f29 100644
 --- a/crates/base/src/global_state.rs
 +++ b/crates/base/src/global_state.rs
-@@ -1,6 +1,7 @@
- use std::rc::{Rc, Weak};
+@@ -7,7 +7,9 @@ use std::{
+ #[cfg(target_family = "wasm")]
+ use web_time::Instant;
  
--use gpui::{App, Entity, Global, OwnedMenu};
-+use gpui::{App, Bounds, Entity, Global, OwnedMenu, Pixels, Window, WindowId};
+-use gpui::{App, Bounds, Entity, Global, OwnedMenu, Pixels, Point};
 +use std::collections::HashMap;
++
++use gpui::{App, Bounds, Entity, Global, OwnedMenu, Pixels, Point, Window, WindowId};
  
  use crate::text::TextViewState;
  
-@@ -13,6 +14,7 @@
+@@ -20,6 +22,7 @@ pub struct DeferredPopover(Rc<()>);
  
  /// Application-wide state shared by Base behaviors.
  pub struct GlobalState {
@@ -17,7 +21,7 @@
      app_menus: Vec<OwnedMenu>,
      deferred_popovers: Vec<Weak<()>>,
      suppress_text_selection: bool,
-@@ -25,12 +27,48 @@
+@@ -39,6 +42,7 @@ impl Global for GlobalState {}
  impl GlobalState {
      fn new() -> Self {
          Self {
@@ -25,11 +29,10 @@
              app_menus: Vec::new(),
              deferred_popovers: Vec::new(),
              suppress_text_selection: false,
-             text_view_state_stack: Vec::new(),
-             selection_document_order: 1,
-         }
-+    }
-+
+@@ -64,6 +68,41 @@ impl GlobalState {
+             .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1))
+     }
+ 
 +    /// Begin the current window's prepaint pass. Entries never survive a frame.
 +    /// Native children read the complete list during paint, after deferred prepaint.
 +    pub fn begin_native_overlays(window: &Window, cx: &mut App) {
@@ -63,18 +66,36 @@
 +            })
 +            .map(Vec::as_slice)
 +            .unwrap_or(&[])
-     }
- 
++    }
++
      /// Ensures that the Base global exists.
---- a/crates/component/src/root.rs
-+++ b/crates/component/src/root.rs
-@@ -592,6 +592,14 @@
-             .bg(cx.theme().tokens.background)
-             .text_color(cx.theme().foreground)
-             .refine_style(&self.style)
+     #[doc(hidden)]
+     pub fn init(cx: &mut App) {
+diff --git a/crates/base/src/positioner.rs b/crates/base/src/positioner.rs
+index 69f32539..d0674c9f 100644
+--- a/crates/base/src/positioner.rs
++++ b/crates/base/src/positioner.rs
+@@ -502,6 +502,7 @@ impl Element for Positioner {
+         if let Some(callback) = &self.on_position {
+             callback(position);
+         }
++        crate::GlobalState::record_native_overlay(position.bounds, window, cx);
+         // Ahead of the children so it blocks what is behind the popup without
+         // blocking the popup's own content.
+         if self.occlude {
+diff --git a/crates/base/src/root.rs b/crates/base/src/root.rs
+index ed993731..c1aca58b 100644
+--- a/crates/base/src/root.rs
++++ b/crates/base/src/root.rs
+@@ -307,6 +307,16 @@ impl Render for Root {
+             .on_action(cx.listener(Self::on_action_copy))
+             .relative()
+             .size_full()
++            // Starts each frame's native overlay list before any surface
++            // (popup, dialog, sheet, toast) records into it.
 +            .child(
 +                gpui::canvas(
-+                    |_, window, cx| gpui_base::GlobalState::begin_native_overlays(window, cx),
++                    |_, window, cx| crate::GlobalState::begin_native_overlays(window, cx),
 +                    |_, _, _, _| {},
 +                )
 +                .absolute()
@@ -82,40 +103,12 @@
 +            )
              .child(TextSelectionLayer)
              .child(self.view.clone())
-             .child(self.tooltip_overlay.clone())
---- a/crates/base/src/positioner.rs
-+++ b/crates/base/src/positioner.rs
-@@ -341,6 +341,7 @@
-             window.viewport_size(),
-             self.margin + client_inset,
-         );
-+        crate::GlobalState::record_native_overlay(position.bounds, window, cx);
-         // Ahead of the children so it blocks what is behind the popup without
-         // blocking the popup's own content.
-         if self.occlude {
---- a/crates/component/src/dialog/dialog.rs
-+++ b/crates/component/src/dialog/dialog.rs
-@@ -532,6 +532,7 @@
-             .child(
-                 div()
-                     .id("dialog")
-+                    .on_prepaint(gpui_base::GlobalState::record_native_overlay)
-                     .occlude()
-                     .w(view_size.width)
-                     .h(view_size.height)
---- a/crates/component/src/sheet.rs
-+++ b/crates/component/src/sheet.rs
-@@ -158,6 +158,7 @@
-         }
- 
-         let overlay = div()
-+            .on_prepaint(gpui_base::GlobalState::record_native_overlay)
-             .occlude()
-             .w(size.width)
-             .h(size.height)
+             .children(self.plugins.iter().map(|plugin| {
+diff --git a/crates/base/src/toast.rs b/crates/base/src/toast.rs
+index edb1e126..d7d323bb 100644
 --- a/crates/base/src/toast.rs
 +++ b/crates/base/src/toast.rs
-@@ -529,7 +529,10 @@
+@@ -536,7 +536,10 @@ impl RenderOnce for ToastStack {
                      .when(!expanded && rank >= collapsed_visible, |this| {
                          this.invisible()
                      })
@@ -127,13 +120,53 @@
                          let mut heights = measured.borrow_mut();
                          if heights.get(&measured_id).copied() != Some(bounds.size.height) {
                              heights.insert(measured_id.clone(), bounds.size.height);
+diff --git a/crates/component/src/dialog/dialog.rs b/crates/component/src/dialog/dialog.rs
+index 34445520..942e47c1 100644
+--- a/crates/component/src/dialog/dialog.rs
++++ b/crates/component/src/dialog/dialog.rs
+@@ -776,7 +776,10 @@ impl RenderOnce for Dialog {
+                     .test_support()
+                     // A closing dialog is leaving: it must not swallow input
+                     // aimed at what is already usable again beneath it.
+-                    .when(!closing, |this| this.occlude())
++                    .when(!closing, |this| {
++                        this.on_prepaint(gpui_base::GlobalState::record_native_overlay)
++                            .occlude()
++                    })
+                     .w(view_size.width)
+                     .h(view_size.height)
+                     .when(paint_overlay, |this| {
+diff --git a/crates/component/src/menu/popup_menu.rs b/crates/component/src/menu/popup_menu.rs
+index 235aa011..1343a708 100644
 --- a/crates/component/src/menu/popup_menu.rs
 +++ b/crates/component/src/menu/popup_menu.rs
-@@ -1427,6 +1427,7 @@
- 
+@@ -1766,6 +1766,7 @@ impl Render for PopupMenu {
          v_flex()
              .id("popup-menu")
+             .test_support()
 +            .on_prepaint(gpui_base::GlobalState::record_native_overlay)
              .role(Role::Menu)
-             .key_context(CONTEXT)
-             .track_focus(&self.focus_handle)
+             .when_some(self.accessibility_label.clone(), |this, label| {
+                 this.aria_label(label)
+diff --git a/crates/component/src/sheet.rs b/crates/component/src/sheet.rs
+index 839070bd..68a9babc 100644
+--- a/crates/component/src/sheet.rs
++++ b/crates/component/src/sheet.rs
+@@ -200,10 +200,16 @@ impl RenderOnce for Sheet {
+             .when(self.overlay, |this| {
+                 this.window_control_area(WindowControlArea::Drag)
+             })
+-            .when(self.overlay, |this| this.occlude());
++            .when(self.overlay, |this| {
++                this.on_prepaint(gpui_base::GlobalState::record_native_overlay)
++                    .occlude()
++            });
+ 
+         let surface = v_flex()
+             .id("sheet-content")
++            // Recorded on its own: without an overlay the sheet is the only
++            // surface covering native children.
++            .on_prepaint(gpui_base::GlobalState::record_native_overlay)
+             .test_support()
+             .absolute()
+             .occlude()

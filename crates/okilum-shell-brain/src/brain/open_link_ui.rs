@@ -1,7 +1,7 @@
 //! Explicit managed-source link action using accepted classifier and preview proof.
 use super::*;
-use gpui_component::input::projection::SourceStamp;
 use okilum_core::source_classifier::NoteLink;
+use okilum_shell_editor::projection::SourceStamp;
 use source_input::LinkSelection;
 
 #[derive(Clone, PartialEq)]

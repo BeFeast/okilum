@@ -1,40 +1,40 @@
 diff --git a/crates/base/src/text/format/markdown.rs b/crates/base/src/text/format/markdown.rs
-index 1bccbdff..8c7602e7 100644
+index fec0435b..c3eab2b0 100644
 --- a/crates/base/src/text/format/markdown.rs
 +++ b/crates/base/src/text/format/markdown.rs
-@@ -343,6 +343,7 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
+@@ -1830,6 +1830,7 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
      let parse_cx = MarkdownParseContext::new(source, cx.offset);
      if let Some(mut node) = cx.markdown_extensions.parse_block(&value, &parse_cx) {
          node.set_span(span);
 +        node.prepare_parts(cx);
-         return BlockNode::Custom(node);
-     }
- 
+         return BlockNode::Custom {
+             node,
+             state: Default::default(),
 diff --git a/crates/base/src/text/inline.rs b/crates/base/src/text/inline.rs
-index 7b579c19..83c5b146 100644
+index be4fe175..593b269d 100644
 --- a/crates/base/src/text/inline.rs
 +++ b/crates/base/src/text/inline.rs
-@@ -126,6 +126,9 @@ pub(super) fn text_runs(
+@@ -400,6 +400,9 @@ pub(super) fn text_size_ranges(
  ///
  /// All text in TextView (including the CodeBlock) used this for text rendering.
  pub(super) struct Inline {
 +    search_segment: usize,
 +    search_offset: usize,
 +    search_scroll: Option<gpui::Entity<gpui::ScrollHandle>>,
-     id: ElementId,
      text: SharedString,
      links: Rc<Vec<(Range<usize>, LinkMark)>>,
-@@ -167,6 +170,9 @@ impl Inline {
+     highlights: Vec<(Range<usize>, InlineHighlight)>,
+@@ -889,6 +892,9 @@ impl Inline {
+             .unwrap_or_default();
  
          Self {
-             id: id.into(),
 +            search_segment: Arc::as_ptr(&state) as usize,
 +            search_offset: 0,
 +            search_scroll: None,
              links: Rc::new(links),
              highlights,
              text: text.clone(),
-@@ -176,6 +182,20 @@ impl Inline {
+@@ -909,6 +915,20 @@ impl Inline {
          }
      }
  
@@ -52,15 +52,15 @@ index 7b579c19..83c5b146 100644
 +        self
 +    }
 +
-     /// Get link at given mouse position.
-     fn link_for_position(
-         layout: &TextLayout,
-@@ -478,10 +498,26 @@ impl Element for Inline {
-         self.styled_text
+     /// Use the resolved style captured by a deferred parent layout.
+     pub(super) fn text_style(mut self, text_style: TextStyle) -> Self {
+         self.text_style = Some(text_style);
+@@ -1374,6 +1394,23 @@ impl Element for Inline {
              .prepaint(id, inspector_id, bounds, &mut (), window, cx);
+         self.report_to_editor();
  
 +        let text_layout = self.styled_text.layout().clone();
-+        if let Some(view) = GlobalState::global(cx).text_view_state().cloned() {
++        if let Some(view) = GlobalState::global(cx).text_view_state() {
 +            let horizontal = self
 +                .search_scroll
 +                .as_ref()
@@ -78,25 +78,20 @@ index 7b579c19..83c5b146 100644
 +
          // Report this element's laid-out extent so an ancestor TextView with
          // `max_lines` can snap its clip to a whole-line boundary. The state
--        // stack only holds an entry during prepaint when that view set
--        // `max_lines`, so this is a no-op otherwise.
-+        // stack is also available before clipping for search target geometry.
-         if let Some(text_view_state) = GlobalState::global(cx).text_view_state().cloned() {
-             let state = text_view_state.read(cx);
-             if state.max_lines.is_some()
+         // stack only holds an entry during prepaint when that view set
 diff --git a/crates/base/src/text/inline_flow.rs b/crates/base/src/text/inline_flow.rs
-index 8558f7ac..0e956be4 100644
+index 55e195b8..5ab7f742 100644
 --- a/crates/base/src/text/inline_flow.rs
 +++ b/crates/base/src/text/inline_flow.rs
-@@ -22,6 +22,7 @@ use super::{
- const IMAGE_LEN: usize = 1;
+@@ -33,6 +33,7 @@ const IMAGE_LEN: usize = 1;
+ pub(super) const INLINE_CODE_PADDING: f32 = 4.;
  
  pub(super) struct InlineFlow {
 +    search_scroll: Option<gpui::Entity<gpui::ScrollHandle>>,
      id: ElementId,
      items: Vec<InlineFlowItem>,
      link_click_handler: Option<Arc<LinkClickHandlerFn>>,
-@@ -102,12 +103,21 @@ enum LineFragmentKind {
+@@ -340,12 +341,21 @@ pub(super) struct FlowPaintItem {
  }
  
  impl InlineFlow {
@@ -118,53 +113,43 @@ index 8558f7ac..0e956be4 100644
              id: id.into(),
              items,
              link_click_handler,
-@@ -279,6 +289,13 @@ impl Element for InlineFlow {
-                         state.set_text(text);
-                     }
- 
-+                    let InlineFlowItem::Text {
-+                        state: source_state,
-+                        ..
-+                    } = &self.items[item_ix]
-+                    else {
-+                        unreachable!()
-+                    };
-                     let mut element = Inline::new(
-                         elements.len(),
-                         state,
-@@ -286,6 +303,8 @@ impl Element for InlineFlow {
-                         highlights,
+@@ -737,6 +747,8 @@ impl Element for InlineFlow {
                          self.link_click_handler.clone(),
                      )
+                     .selection_source(source_state.clone(), source_range.clone())
 +                    .search_source(source_state, source_range.start)
 +                    .search_scroll(self.search_scroll.clone())
-                     .into_any_element();
-                     element.prepaint_as_root(
-                         bounds.origin + origin,
+                     .range_backgrounds(slice_ranges(
+                         backgrounds,
+                         source_range.start,
 diff --git a/crates/base/src/text/markdown_ext.rs b/crates/base/src/text/markdown_ext.rs
-index b2e8f9bb..c6a3c913 100644
+index ceee53f0..1a31305e 100644
 --- a/crates/base/src/text/markdown_ext.rs
 +++ b/crates/base/src/text/markdown_ext.rs
-@@ -8,7 +8,16 @@ use std::{
+@@ -9,11 +9,18 @@ use std::{
      },
  };
  
--use gpui::{AnyElement, App, IntoElement, SharedString, Window};
-+use super::{
-+    TextViewStyle,
-+    document::ParsedDocument,
-+    format,
-+    node::{BlockNode, NodeContext, Paragraph},
-+};
+-use gpui::{AnyElement, App, Div, IntoElement, SharedString, Window};
 +use gpui::{
-+    AnyElement, App, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
++    AnyElement, App, Div, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
 +    Window, div,
 +};
  use markdown::{ParseOptions, mdast};
  
- use crate::text::node::Span;
-@@ -87,6 +96,17 @@ pub struct MarkdownNode {
-     markdown: SharedString,
+-use super::{InlineElement, InlineRenderContext};
+-use crate::text::node::Span;
++use super::{
++    InlineElement, InlineRenderContext, TextViewStyle,
++    document::ParsedDocument,
++    format,
++    node::{BlockNode, NodeContext, Paragraph, Span},
++};
+ 
+ static MARKDOWN_EXTENSIONS_REVISION: AtomicU64 = AtomicU64::new(1);
+ 
+@@ -115,6 +122,17 @@ pub struct MarkdownNode {
+     accessibility_label: Option<SharedString>,
      data: Arc<dyn Any + Send + Sync>,
      pub(crate) span: Option<Span>,
 +    pub(crate) parts: Vec<MarkdownPart>,
@@ -181,8 +166,8 @@ index b2e8f9bb..c6a3c913 100644
  }
  
  impl MarkdownNode {
-@@ -101,9 +121,85 @@ impl MarkdownNode {
-             markdown: SharedString::default(),
+@@ -130,9 +148,87 @@ impl MarkdownNode {
+             accessibility_label: None,
              data: Arc::new(data),
              span: None,
 +            parts: Vec::new(),
@@ -232,6 +217,7 @@ index b2e8f9bb..c6a3c913 100644
 +                    blocks: Arc::new(vec![BlockNode::Paragraph(Paragraph::new(
 +                        part.source.to_string(),
 +                    ))]),
++                    footnotes: None,
 +                }),
 +            }
 +            .unwrap_or_else(|error| ParsedDocument {
@@ -239,6 +225,7 @@ index b2e8f9bb..c6a3c913 100644
 +                blocks: Arc::new(vec![BlockNode::Paragraph(Paragraph::new(
 +                    error.to_string(),
 +                ))]),
++                footnotes: None,
 +            });
 +        }
 +    }
@@ -256,7 +243,7 @@ index b2e8f9bb..c6a3c913 100644
 +            return div().into_any_element();
 +        };
 +        let mut context = self.render_context.as_deref().cloned().unwrap_or_default();
-+        context.style = style(context.style);
++        context.style = Arc::new(style((*context.style).clone()));
 +        context.link_refs.extend(part.context.link_refs.clone());
 +        div()
 +            .id(part.key.clone())
@@ -267,23 +254,23 @@ index b2e8f9bb..c6a3c913 100644
      /// Stable name for this custom node.
      pub fn name(&self) -> &str {
          &self.name
-@@ -169,6 +265,7 @@ impl PartialEq for MarkdownNode {
-             && self.text == other.text
+@@ -241,6 +337,7 @@ impl PartialEq for MarkdownNode {
              && self.markdown == other.markdown
+             && self.accessibility_label == other.accessibility_label
              && self.span == other.span
 +            && self.parts == other.parts
      }
  }
  
 diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
-index 30a19b55..791e400f 100644
+index 07c936e1..18f6a049 100644
 --- a/crates/base/src/text/node.rs
 +++ b/crates/base/src/text/node.rs
-@@ -266,7 +266,19 @@ impl BlockNode {
+@@ -737,7 +737,19 @@ impl BlockNode {
                  }
              }
-             BlockNode::Custom(node) => {
--                if let BlockTextKind::All = kind {
+             BlockNode::Custom { node, state } => {
+-                if matches!(kind, BlockTextKind::All) || state.is_selected() {
 +                if !node.parts.is_empty() {
 +                    for part in &node.parts {
 +                        match kind {
@@ -296,81 +283,52 @@ index 30a19b55..791e400f 100644
 +                            ),
 +                        }
 +                    }
-+                } else if let BlockTextKind::All = kind {
-                     let content = node.as_text();
-                     if !content.is_empty() {
-                         text.push_str(content);
-@@ -318,8 +330,11 @@ impl BlockNode {
++                } else if matches!(kind, BlockTextKind::All) || state.is_selected() {
+                     let content = match kind {
+                         BlockTextKind::SelectedSource => Cow::Owned(node.to_markdown()),
+                         _ => Cow::Borrowed(node.as_text()),
+@@ -793,9 +805,13 @@ impl BlockNode {
                      .any(|cell| cell.children.has_selection())
              }),
              BlockNode::CodeBlock(code_block) => code_block.has_selection(),
--            BlockNode::Custom { .. }
--            | BlockNode::Definition { .. }
-+            BlockNode::Custom(node) => node
-+                .parts
-+                .iter()
-+                .any(|part| part.document.blocks.iter().any(BlockNode::has_selection)),
-+            BlockNode::Definition { .. }
+-            BlockNode::Custom { state, .. } => {
++            BlockNode::Custom { node, state } => {
+                 // An observed empty endpoint must suppress virtualized copy fallback.
+                 state.has_selection_observation()
++                    || node
++                        .parts
++                        .iter()
++                        .any(|part| part.document.blocks.iter().any(BlockNode::has_selection))
+             }
+             BlockNode::Definition { .. }
              | BlockNode::Break { .. }
-             | BlockNode::HorizontalRule { .. }
-             | BlockNode::Unknown { .. } => false,
-@@ -346,8 +361,12 @@ impl BlockNode {
+@@ -825,8 +841,11 @@ impl BlockNode {
                  }
              }
              BlockNode::CodeBlock(code_block) => code_block.clear_selection(),
--            BlockNode::Custom { .. }
--            | BlockNode::Definition { .. }
-+            BlockNode::Custom(node) => {
+-            BlockNode::Custom { state, .. } => {
++            BlockNode::Custom { node, state } => {
+                 state.clear_selection();
 +                for part in &node.parts {
 +                    part.document.clear_selection();
 +                }
-+            }
-+            BlockNode::Definition { .. }
+             }
+             BlockNode::Definition { .. }
              | BlockNode::Break { .. }
-             | BlockNode::HorizontalRule { .. }
-             | BlockNode::Unknown { .. } => {}
-@@ -1297,20 +1316,26 @@ impl CodeBlock {
-                     .text_size(cx.theme().tokens.typography.mono_md.size)
-                     .relative()
-                     .refine_style(&style.code_block())
--                    .child(Inline::new(
--                        "code",
--                        self.state.clone(),
--                        vec![],
--                        node_cx
--                            .code_block_highlighter
--                            .as_ref()
--                            .map(|highlighter| self.highlighted_styles(highlighter))
--                            .unwrap_or_default()
--                            .into_iter()
--                            .map(|(range, style)| (range, InlineHighlight::from(style)))
--                            .collect(),
--                        node_cx.link_click_handler.clone(),
--                    ))
-+                    .child(
-+                        Inline::new(
-+                            "code",
-+                            self.state.clone(),
-+                            vec![],
-+                            node_cx.search_styles(
-+                                &self.state,
-+                                node_cx
-+                                    .code_block_highlighter
-+                                    .as_ref()
-+                                    .map(|highlighter| self.highlighted_styles(highlighter))
-+                                    .unwrap_or_default()
-+                                    .into_iter()
-+                                    .map(|(range, style)| (range, InlineHighlight::from(style)))
-+                                    .collect(),
-+                            ),
-+                            node_cx.link_click_handler.clone(),
-+                        )
-+                        .search_scroll(node_cx.search_scroll.clone()),
-+                    )
-                     .when_some(node_cx.code_block_actions.clone(), |this, actions| {
-                         this.child(
-                             div()
-@@ -1328,12 +1353,108 @@ impl CodeBlock {
+@@ -2907,7 +2926,11 @@ impl CodeBlock {
+                     ),
+                     node_cx.link_click_handler.clone(),
+                 )
+-                .range_backgrounds(node_cx.range_backgrounds(leaf_key).to_vec())
++                .range_backgrounds(node_cx.with_search_backgrounds(
++                    &self.state,
++                    node_cx.range_backgrounds(leaf_key).to_vec(),
++                ))
++                .search_scroll(node_cx.search_scroll.clone())
+                 .reveal(node_cx.reveal_at(leaf_key, 0, self.code().len())),
+             );
+         let actions = node_cx.code_block_actions.clone().map(|actions| {
+@@ -2973,12 +2996,116 @@ impl CodeBlock {
      }
  }
  
@@ -420,6 +378,13 @@ index 30a19b55..791e400f 100644
 +    fn paragraph(p: &Paragraph, query: &str, block: usize, out: &mut Vec<SearchMatch>) {
 +        let mut text = String::new();
 +        for child in &p.children {
++            if child.custom.is_some() {
++                if !text.is_empty() {
++                    segment(&text, &child.state, query, block, out);
++                    text.clear();
++                }
++                continue;
++            }
 +            text.push_str(&child.text);
 +            if child.image.is_some() {
 +                segment(&text, &child.state, query, block, out);
@@ -435,6 +400,7 @@ index 30a19b55..791e400f 100644
 +            }
 +            BlockNode::Root { children, .. }
 +            | BlockNode::Blockquote { children, .. }
++            | BlockNode::Surface { children, .. }
 +            | BlockNode::List { children, .. }
 +            | BlockNode::ListItem { children, .. } => {
 +                for child in children {
@@ -442,7 +408,7 @@ index 30a19b55..791e400f 100644
 +                }
 +            }
 +            BlockNode::CodeBlock(code) => segment(&code.code(), &code.state, query, block, out),
-+            BlockNode::Custom(node) => {
++            BlockNode::Custom { node, .. } => {
 +                for part in &node.parts {
 +                    for child in part.document.blocks.iter() {
 +                        visit(child, query, block, out);
@@ -477,131 +443,147 @@ index 30a19b55..791e400f 100644
 +    pub(super) search_current: usize,
 +    pub(super) search_scroll: Option<gpui::Entity<ScrollHandle>>,
      pub(crate) link_refs: HashMap<SharedString, LinkMark>,
-     pub(crate) style: TextViewStyle,
-     pub(crate) code_block_actions: Option<Arc<CodeBlockActionsFn>>,
-@@ -1344,6 +1465,43 @@ pub(crate) struct NodeContext {
+     /// The footnotes of the Markdown document being parsed; empty otherwise.
+     pub(crate) footnotes: super::format::markdown::Footnotes,
+@@ -3010,6 +3137,35 @@ pub(crate) struct NodeContext {
  }
  
  impl NodeContext {
-+    /// Layer only backgrounds over the existing glyph runs. Font family,
++    /// Layer only backgrounds behind the existing glyph runs. Font family,
 +    /// weight, syntax styles, links and copied source remain untouched.
-+    fn search_styles(
++    fn with_search_backgrounds(
 +        &self,
 +        state: &Arc<Mutex<InlineState>>,
-+        styles: Vec<(Range<usize>, InlineHighlight)>,
-+    ) -> Vec<(Range<usize>, InlineHighlight)> {
++        mut backgrounds: Vec<(Range<usize>, Hsla)>,
++    ) -> Vec<(Range<usize>, Hsla)> {
 +        let key = Arc::as_ptr(state) as usize;
-+        combine_highlights(
-+            styles,
-+            self.search_segments
-+                .get(&key)
-+                .into_iter()
-+                .flatten()
-+                .map(|&index| {
-+                    let hit = &self.search[index];
-+                    (
-+                        hit.range.clone(),
-+                        HighlightStyle {
-+                            background_color: Some(gpui::hsla(
-+                                0.13,
-+                                0.9,
-+                                0.5,
-+                                if index == self.search_current {
-+                                    0.65
-+                                } else {
-+                                    0.28
-+                                },
-+                            )),
-+                            ..Default::default()
-+                        }
-+                        .into(),
-+                    )
-+                }),
-+        )
++        if let Some(indices) = self.search_segments.get(&key) {
++            backgrounds.extend(indices.iter().map(|&index| {
++                let hit = &self.search[index];
++                (
++                    hit.range.clone(),
++                    gpui::hsla(
++                        0.13,
++                        0.9,
++                        0.5,
++                        if index == self.search_current {
++                            0.65
++                        } else {
++                            0.28
++                        },
++                    ),
++                )
++            }));
++        }
++        backgrounds
 +    }
 +
-     pub(super) fn add_ref(&mut self, identifier: SharedString, link: LinkMark) {
-         self.link_refs.insert(identifier, link);
-     }
-@@ -1427,6 +1585,7 @@ impl Paragraph {
-                 self.inline_flow_items(node_cx, cx),
+     /// The link drawn for `link` as written: the definition a reference link
+     /// names (or `link` itself), as the view's link hook replaces it. `None`
+     /// draws the link as plain text.
+@@ -3244,6 +3400,7 @@ impl Paragraph {
                  node_cx.link_click_handler.clone(),
              )
+             .editor_key(self.leaf_key())
 +            .search_scroll(node_cx.search_scroll.clone())
              .into_any_element();
          }
  
-@@ -1452,9 +1611,10 @@ impl Paragraph {
-                             ix,
-                             inline_node.state.clone(),
-                             links.clone(),
--                            highlights.clone(),
-+                            node_cx.search_styles(&inline_node.state, highlights.clone()),
+@@ -3269,7 +3426,8 @@ impl Paragraph {
+                 highlights,
+                 node_cx.link_click_handler.clone(),
+             )
+-            .range_backgrounds(backgrounds)
++            .range_backgrounds(node_cx.with_search_backgrounds(&self.state, backgrounds))
++            .search_scroll(node_cx.search_scroll.clone())
+             .reveal(reveal)
+             .into_any_element();
+         }
+@@ -3303,11 +3461,11 @@ impl Paragraph {
+                             ),
                              node_cx.link_click_handler.clone(),
                          )
+-                        .range_backgrounds(slice_backgrounds(
+-                            backgrounds,
+-                            consumed,
+-                            consumed + text.len(),
++                        .range_backgrounds(node_cx.with_search_backgrounds(
++                            &inline_node.state,
++                            slice_backgrounds(backgrounds, consumed, consumed + text.len()),
+                         ))
 +                        .search_scroll(node_cx.search_scroll.clone())
+                         .reveal(node_cx.reveal_at(fade_key, consumed, consumed + text.len()))
                          .into_any_element(),
                      );
-                 }
-@@ -1542,9 +1702,10 @@ impl Paragraph {
-                     ix,
-                     self.state.clone(),
-                     links,
--                    highlights,
-+                    node_cx.search_styles(&self.state, highlights),
+@@ -3374,7 +3532,11 @@ impl Paragraph {
+                     highlights,
                      node_cx.link_click_handler.clone(),
                  )
+-                .range_backgrounds(slice_backgrounds(backgrounds, consumed, text_end))
++                .range_backgrounds(node_cx.with_search_backgrounds(
++                    &self.state,
++                    slice_backgrounds(backgrounds, consumed, text_end),
++                ))
 +                .search_scroll(node_cx.search_scroll.clone())
+                 .reveal(node_cx.reveal_at(fade_key, consumed, text_end))
                  .into_any_element(),
              );
-         }
-@@ -1581,7 +1742,7 @@ impl Paragraph {
-                         state: inline_node.state.clone(),
-                         text: text.clone().into(),
-                         links: links.clone(),
--                        highlights: highlights.clone(),
-+                        highlights: node_cx.search_styles(&inline_node.state, highlights.clone()),
-                     });
-                 }
+@@ -3483,7 +3645,10 @@ impl Paragraph {
+                         flow_text.highlights.clone(),
+                         &slice_fades(fades, consumed, text_end),
+                     ),
+-                    backgrounds: slice_backgrounds(backgrounds, consumed, text_end),
++                    backgrounds: node_cx.with_search_backgrounds(
++                        state,
++                        slice_backgrounds(backgrounds, consumed, text_end),
++                    ),
+                     reveal: node_cx.reveal_at(leaf_key, consumed, text_end),
+                 });
+                 consumed = text_end;
+@@ -4488,7 +4653,20 @@ impl BlockNode {
+             })
+             .collect();
  
-@@ -1635,7 +1796,7 @@ impl Paragraph {
-                 state: self.state.clone(),
-                 text: text.into(),
-                 links,
--                highlights,
-+                highlights: node_cx.search_styles(&self.state, highlights),
-             });
-         }
- 
-@@ -2157,10 +2318,11 @@ impl BlockNode {
-                 options.ix
-             ))
-         };
--        let scroll_handle = window
--            .use_keyed_state(table_scroll_key, cx, |_, _| ScrollHandle::default())
--            .read(cx)
--            .clone();
-+        let scroll_entity =
-+            window.use_keyed_state(table_scroll_key, cx, |_, _| ScrollHandle::default());
-+        let scroll_handle = scroll_entity.read(cx).clone();
-+        let mut cell_context = node_cx.clone();
-+        cell_context.search_scroll = Some(scroll_entity);
-         let row_count = table.children.len();
-         let mut rows = Vec::with_capacity(row_count);
-         for (row_ix, row) in table.children.iter().enumerate() {
-@@ -2192,7 +2354,7 @@ impl BlockNode {
-                             this.border_r_1().border_color(style.border())
-                         })
-                         .refine_style(&style.table_cell())
--                        .child(cell.children.render(node_cx, window, cx)),
-+                        .child(cell.children.render(&cell_context, window, cx)),
-                 );
-             }
-             rows.push(
-@@ -2462,7 +2624,9 @@ impl BlockNode {
+-        let rows = Self::render_table_rows(table, &columns, node_cx, window, cx);
++        let scroll_entity = scroll.then(|| {
++            window.use_keyed_state(
++                block_element_id("table-scroll", table.span, options.ix),
++                cx,
++                |_, _| ScrollHandle::default(),
++            )
++        });
++        let rows = if let Some(scroll_entity) = &scroll_entity {
++            let mut cell_context = node_cx.clone();
++            cell_context.search_scroll = Some(scroll_entity.clone());
++            Self::render_table_rows(table, &columns, &cell_context, window, cx)
++        } else {
++            Self::render_table_rows(table, &columns, node_cx, window, cx)
++        };
+         let frame = StyleRefinement::default()
+             .text_size(text_size)
+             .bg(style
+@@ -4497,15 +4675,8 @@ impl BlockNode {
+             .border_1()
+             .border_color(style.border())
+             .refine_style(style.table());
+-        let body = if scroll {
+-            let scroll_handle = window
+-                .use_keyed_state(
+-                    block_element_id("table-scroll", table.span, options.ix),
+-                    cx,
+-                    |_, _| ScrollHandle::default(),
+-                )
+-                .read(cx)
+-                .clone();
++        let body = if let Some(scroll_entity) = scroll_entity {
++            let scroll_handle = scroll_entity.read(cx).clone();
+             let min_total_w = columns
+                 .iter()
+                 .map(|column| column.min + column.divider)
+@@ -4950,7 +5121,9 @@ impl BlockNode {
                  .into_any_element(),
              BlockNode::CodeBlock(code_block) => code_block.render(&options, node_cx, window, cx),
-             BlockNode::Custom(node) => {
+             BlockNode::Custom { node, state } => {
 -                let inner = match node_cx.markdown_extensions.render_block(node, window, cx) {
 +                let mut node = node.clone();
 +                node.render_context = Some(Box::new(node_cx.clone()));
@@ -610,10 +592,10 @@ index 30a19b55..791e400f 100644
                      None => div().child(node.as_text().to_string()).into_any_element(),
                  };
 diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
-index 7ad21f4a..8b6dcfa7 100644
+index 61f51927..c2e08787 100644
 --- a/crates/base/src/text/state.rs
 +++ b/crates/base/src/text/state.rs
-@@ -82,6 +82,13 @@ pub(super) struct LineSpan {
+@@ -110,6 +110,13 @@ pub(super) struct LineSpan {
      pub(super) line_height: Pixels,
  }
  
@@ -626,8 +608,8 @@ index 7ad21f4a..8b6dcfa7 100644
 +
  /// The state of a TextView.
  pub struct TextViewState {
-     pub(super) focus_handle: FocusHandle,
-@@ -113,6 +120,13 @@ pub struct TextViewState {
+     entity_id: EntityId,
+@@ -167,6 +174,13 @@ pub struct TextViewState {
      pub(super) auto_scroll: AutoScroll,
      pub(super) selection_adapter: TextViewSelectionAdapter,
  
@@ -639,18 +621,10 @@ index 7ad21f4a..8b6dcfa7 100644
 +    search_geometry_pending: bool,
 +    search_geometry: Option<SearchGeometry>,
      pub(super) parsed_content: ParsedContent,
-     /// Content format (markdown / html), used for bounded synchronous parsing
-     /// of small full-replace updates.
-@@ -160,6 +174,7 @@ impl TextViewState {
-                         match parsed_update.result {
-                             Ok(content) => {
-                                 state.parsed_content = content;
-+                                state.refresh_search();
-                                 state.parsed_error = None;
-                                 state.compatible_layout_update = parsed_update.selection_compatible;
-                                 if parsed_update.full_parse {
-@@ -210,6 +225,13 @@ impl TextViewState {
-             is_selecting: false,
+     pub(super) stream_fade: StreamFadeTracker,
+     fade_tick: Option<Task<()>>,
+@@ -278,6 +292,13 @@ impl TextViewState {
+             preserve_inline_selection: false,
              auto_scroll: AutoScroll::default(),
              selection_adapter,
 +            search_query: String::new(),
@@ -661,9 +635,9 @@ index 7ad21f4a..8b6dcfa7 100644
 +            search_geometry_pending: false,
 +            search_geometry: None,
              parsed_content: Default::default(),
-             format,
-             parsed_error: None,
-@@ -225,6 +247,144 @@ impl TextViewState {
+             stream_fade: StreamFadeTracker::default(),
+             fade_tick: None,
+@@ -302,6 +323,144 @@ impl TextViewState {
          this
      }
  
@@ -808,44 +782,55 @@ index 7ad21f4a..8b6dcfa7 100644
      /// Get the text content.
      pub(crate) fn source(&self) -> SharedString {
          self.parsed_content.document.source.clone()
-@@ -419,6 +579,7 @@ impl TextViewState {
-             match parse_content(self.format, ParsedContent::default(), &update_options) {
-                 Ok(content) => {
+@@ -615,6 +774,7 @@ impl TextViewState {
+                         Instant::now(),
+                     );
                      self.parsed_content = content;
 +                    self.refresh_search();
                      self.parsed_error = None;
                      self.invalidate_measured_heights();
                      if !self.is_selecting {
-@@ -641,6 +802,18 @@ impl Render for TextViewState {
-         node_cx.link_click_handler = self.link_click_handler.clone();
-         node_cx.markdown_extensions = self.markdown_extensions.clone();
-         node_cx.style = self.text_view_style.clone();
-+        node_cx.search = self.search_matches.clone();
-+        node_cx.search_segments = self.search_segments.clone();
-+        node_cx.search_current = self.search_current;
-+        // Align the containing block before its layout; glyph geometry from
-+        // this frame must describe the scroll position used in that frame.
-+        if self.search_reveal_pending {
-+            if self.list_state.item_count() != document.blocks.len() {
-+                self.list_state.reset(document.blocks.len());
-+            }
-+            self.reveal_search_match();
-+            self.search_reveal_pending = false;
-+        }
- 
-         v_flex()
-             .w_full()
-@@ -688,6 +861,7 @@ impl Render for TextViewState {
-                         .selection_adapter
-                         .update_layout_revision(state.selection_revision, state.is_selecting);
+@@ -684,6 +844,7 @@ impl TextViewState {
+                     self.stream_fade.note_extend(content.document.source.len());
+                 }
+                 self.parsed_content = content;
++                self.refresh_search();
+                 self.parsed_error = None;
+                 self.compatible_layout_update = parsed_update.selection_compatible;
+                 if parsed_update.full_parse {
+@@ -1410,6 +1571,10 @@ impl Render for TextViewState {
+         // Built every frame, so everything in it is shared, not copied.
+         let node_cx = NodeContext {
+             offset: self.parsed_content.node_cx.offset,
++            search: self.search_matches.clone(),
++            search_segments: self.search_segments.clone(),
++            search_current: self.search_current,
++            search_scroll: None,
+             link_refs: self.parsed_content.node_cx.link_refs.clone(),
+             footnotes: Default::default(),
+             style: self.text_view_style.clone(),
+@@ -1490,6 +1655,7 @@ impl Render for TextViewState {
+                         state.preserve_inline_selection = true;
+                     }
                      state.update_bounds(bounds, cx);
 +                    state.apply_search_geometry(cx);
                      state.compatible_layout_update = false;
                  });
                  if !is_selecting
-@@ -878,6 +1052,131 @@ mod tests {
-     use crate::text::MarkdownNode;
-     use gpui::TestAppContext;
+@@ -1504,6 +1670,10 @@ impl Render for TextViewState {
+         if let Some(block_ix) = reveal_block {
+             self.list_state.scroll_to_reveal_item(block_ix);
+         }
++        if self.search_reveal_pending {
++            self.reveal_search_match();
++            self.search_reveal_pending = false;
++        }
+         content
+     }
+ }
+@@ -2117,6 +2287,133 @@ mod tests {
+         }
+     }
  
 +    #[gpui::test]
 +    fn search_custom_parts_share_render_nodes_and_selection(cx: &mut TestAppContext) {
@@ -869,7 +854,9 @@ index 7ad21f4a..8b6dcfa7 100644
 +            state.set_markdown_extensions(Arc::new(extensions), cx);
 +            state.set_search_query("canary", cx);
 +            assert_eq!(state.search_status(), (0, 5));
-+            let node::BlockNode::Custom(custom) = &state.parsed_content.document.blocks[0] else {
++            let node::BlockNode::Custom { node: custom, .. } =
++                &state.parsed_content.document.blocks[0]
++            else {
 +                panic!("custom missing");
 +            };
 +            let node::BlockNode::Paragraph(title) = &custom.parts[0].document.blocks[0] else {
@@ -975,30 +962,3 @@ index 7ad21f4a..8b6dcfa7 100644
      #[gpui::test]
      fn small_full_replace_parses_before_background_executor_runs(cx: &mut TestAppContext) {
          cx.update(crate::init);
-diff --git a/crates/base/src/text/text_view.rs b/crates/base/src/text/text_view.rs
-index 496884c9..53908256 100644
---- a/crates/base/src/text/text_view.rs
-+++ b/crates/base/src/text/text_view.rs
-@@ -630,16 +630,14 @@ impl Element for TextView {
-             if let Ok(mut line_spans) = state.read(cx).line_spans.lock() {
-                 line_spans.clear();
-             }
--            // Descendant `Inline`s report their line spans through the state
--            // stack during prepaint (in addition to the paint-time push below).
--            GlobalState::global_mut(cx)
--                .text_view_state_stack
--                .push(state.clone());
-         }
-+        // Search needs geometry for clipped table cells too: all descendants
-+        // prepaint, while clipped descendants need not paint.
-+        GlobalState::global_mut(cx)
-+            .text_view_state_stack
-+            .push(state.clone());
-         request_layout.element.prepaint(window, cx);
--        if max_lines_active {
--            GlobalState::global_mut(cx).text_view_state_stack.pop();
--        }
-+        GlobalState::global_mut(cx).text_view_state_stack.pop();
- 
-         let mut clip_bottom = None;
-         if max_lines_active {

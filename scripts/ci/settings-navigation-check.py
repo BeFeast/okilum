@@ -4,15 +4,15 @@ from pathlib import Path
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE = ROOT / 'crates/okilum-shell/src/reader_settings.rs'
+SOURCE = ROOT / 'crates/okilum-shell-kit/src/reader_settings_ui.rs'
 TEST = ('reader_settings::tests::'
         'issue2798_settings_navigation_fits_every_label_at_default_and_minimum_width')
 
 
 def run(*args):
     result = subprocess.run(
-        ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib',
-         TEST, '--', '--exact', *args],
+        ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--features', 'reader-test-support',
+         '--test', 'reader', TEST, '--', '--exact', *args],
         cwd=ROOT, capture_output=True, text=True, encoding='utf-8', timeout=1200)
     print(result.stdout, end='', flush=True)
     print(result.stderr, end='', flush=True)

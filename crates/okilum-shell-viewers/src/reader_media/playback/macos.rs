@@ -650,10 +650,12 @@ pub fn check_macos_paused_video_start() -> anyhow::Result<()> {
             "Prism.mp4",
             SessionOptions {
                 frame_size: Some((64, 36)),
+                duration: None,
                 from: Duration::ZERO,
                 playing: false,
                 rate: 1.,
                 volume: 0.,
+                frame_in_flight: Arc::new(AtomicBool::new(false)),
             },
             cmd_rx,
             &ui_tx,

@@ -1,0 +1,76 @@
+# The tree, file-name search and the restored selection work during indexing.
+note: '# Workspace entry'
+appearance: light
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: now
+  now_enabled: true
+region: [280, 98, 800, 600]
+ready_text: Workspace entry
+rig:
+  persistent_pointer: true
+generate:
+  - path: Plans/daily-release.md
+    kind: text
+    text: |
+      # Release checklist
+
+      Review the release checklist before publishing.
+generate_numbered:
+  - path: 'Archive/Entry-{i:04}.md'
+    count: 8192
+    text: |
+      # Archive entry {i}
+
+      [[missing-00]] [[missing-01]] [[missing-02]] [[missing-03]] [[missing-04]]
+      [[missing-05]] [[missing-06]] [[missing-07]] [[missing-08]] [[missing-09]]
+      [[missing-10]] [[missing-11]] [[missing-12]] [[missing-13]] [[missing-14]]
+      [[missing-15]] [[missing-16]] [[missing-17]] [[missing-18]] [[missing-19]]
+      [[missing-20]] [[missing-21]] [[missing-22]] [[missing-23]] [[missing-24]]
+      [[missing-25]] [[missing-26]] [[missing-27]] [[missing-28]] [[missing-29]]
+      [[missing-30]] [[missing-31]] [[missing-32]] [[missing-33]] [[missing-34]]
+      [[missing-35]] [[missing-36]] [[missing-37]] [[missing-38]] [[missing-39]]
+      [[missing-40]] [[missing-41]] [[missing-42]] [[missing-43]] [[missing-44]]
+      [[missing-45]] [[missing-46]] [[missing-47]] [[missing-48]] [[missing-49]]
+      [[missing-50]] [[missing-51]] [[missing-52]] [[missing-53]] [[missing-54]]
+      [[missing-55]] [[missing-56]] [[missing-57]] [[missing-58]] [[missing-59]]
+      [[missing-60]] [[missing-61]] [[missing-62]] [[missing-63]] [[missing-64]]
+      [[missing-65]] [[missing-66]] [[missing-67]] [[missing-68]] [[missing-69]]
+      [[missing-70]] [[missing-71]] [[missing-72]] [[missing-73]] [[missing-74]]
+      [[missing-75]] [[missing-76]] [[missing-77]] [[missing-78]] [[missing-79]]
+steps:
+  - id: files-after-cold-start
+    click: [172, 68]
+    region: [0, 88, 275, 400]
+    text: Plans
+    wait: 1.2
+  - id: open-quick-switcher
+    keys: [k]
+    mods: [ctrl]
+  - id: find-note-by-filename
+    click: [480, 105]
+    type: daily-release
+    type_delay_ms: 60
+    region: [300, 65, 780, 470]
+    text: Release checklist
+    wait: 0.9
+  - id: open-found-note
+    keys: [Return]
+    text: Review the release checklist
+  - id: focus-note-in-tree
+    keys: [l]
+    mods: [ctrl, shift]
+    region: &release_row [36, 181, 170, 26]
+    text: daily-release
+    pixels: &tree_focus
+      region: [5, 177, 267, 34]
+      expression: 'r<0.35 && g<0.65 && b>0.75 ? 1 : 0'
+      min: 150
+      max: 900
+  - id: restore-tree-selection
+    restart: session
+    wait: 1.2
+    region: *release_row
+    text: daily-release
+    pixels: *tree_focus

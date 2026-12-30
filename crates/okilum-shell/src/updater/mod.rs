@@ -1,6 +1,7 @@
 #[cfg(target_os = "linux")]
 pub(crate) mod appimage;
 // Platform engines retain selection/validation; Okilum owns policy and UI.
+mod install_on_quit;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod linux_repo;
 #[cfg(target_os = "macos")]
@@ -84,31 +85,121 @@ fn now() -> Duration {
     START.get_or_init(Instant::now).elapsed()
 }
 
-fn run_check(trigger: Trigger) {
-    schedule().lock().unwrap().run(
-        now(),
-        trigger,
+/// Holds automatic (focus/interval) update checks while startup restart
+/// reconciliation runs or after it surfaced a `NotInstalled` failure (#3320).
+#[derive(Debug, Default)]
+struct AutoCheckHold {
+    reconciling: bool,
+    failure_held: bool,
+    user_actions: u64,
+}
+impl AutoCheckHold {
+    #[cfg(any(windows, test))]
+    fn begin_reconciliation(&mut self) -> u64 {
+        self.reconciling = true;
+        self.user_actions
+    }
+    #[cfg(any(windows, test))]
+    fn finish_reconciliation(&mut self, token: u64, failed: bool) -> bool {
+        self.reconciling = false;
+        if self.user_actions != token {
+            return false;
+        }
+        self.failure_held = failed;
+        true
+    }
+    fn on_user_action(&mut self) {
+        self.user_actions = self.user_actions.wrapping_add(1);
+        self.failure_held = false;
+    }
+    fn admit(
+        &mut self,
+        schedule: &mut Schedule,
+        trigger: Trigger,
+        (now, interval): (Duration, Duration),
+        (available, auto_policy): (bool, bool),
+        start: impl FnOnce() -> bool,
+    ) -> bool {
         if trigger.manual() {
-            available()
-        } else {
-            automatic_checks_enabled()
-        },
-        recheck_interval(),
+            self.on_user_action();
+        }
+        let enabled = available
+            && (trigger.manual() || (!(self.reconciling || self.failure_held) && auto_policy));
+        schedule.run(now, trigger, enabled, interval, start)
+    }
+}
+static AUTO_CHECK_HOLD: Mutex<AutoCheckHold> = Mutex::new(AutoCheckHold {
+    reconciling: false,
+    failure_held: false,
+    user_actions: 0,
+});
+
+#[cfg(windows)]
+pub(super) fn begin_restart_reconciliation() -> u64 {
+    AUTO_CHECK_HOLD.lock().unwrap().begin_reconciliation()
+}
+#[cfg(windows)]
+pub(super) fn finish_restart_reconciliation(
+    token: u64,
+    failed: bool,
+    publish: impl FnOnce(),
+) -> bool {
+    let mut hold = AUTO_CHECK_HOLD.lock().unwrap();
+    let ok = hold.finish_reconciliation(token, failed);
+    if ok {
+        publish();
+    }
+    ok
+}
+#[cfg(any(target_os = "linux", windows))]
+pub(super) fn note_explicit_update_action() {
+    AUTO_CHECK_HOLD.lock().unwrap().on_user_action();
+}
+
+/// Linux: a refused update is offered again only when the user asks, or at the
+/// next start (#4235).
+#[cfg(target_os = "linux")]
+fn hold_automatic_checks() {
+    AUTO_CHECK_HOLD.lock().unwrap().failure_held = true;
+}
+#[cfg(all(test, target_os = "linux", not(feature = "linux-sprint")))]
+fn automatic_checks_held() -> bool {
+    AUTO_CHECK_HOLD.lock().unwrap().failure_held
+}
+
+fn run_check(trigger: Trigger) {
+    let (mut sched, mut hold) = (schedule().lock().unwrap(), AUTO_CHECK_HOLD.lock().unwrap());
+    let policy = (available(), automatic_policy_enabled());
+    hold.admit(
+        &mut sched,
+        trigger,
+        (now(), recheck_interval()),
+        policy,
         || start_check(trigger),
     );
 }
 
-fn automatic_checks_enabled() -> bool {
+fn automatic_policy_enabled() -> bool {
     #[cfg(all(target_os = "linux", feature = "appimage-acceptance-harness"))]
     if crate::appimage_acceptance::active() {
         return false;
     }
-    available() && mode().automatic_checks()
+    mode().automatic_checks()
+}
+
+#[cfg(target_os = "macos")]
+fn automatic_checks_enabled() -> bool {
+    let hold = AUTO_CHECK_HOLD.lock().unwrap();
+    !(hold.reconciling || hold.failure_held) && available() && automatic_policy_enabled()
 }
 
 fn start_check(trigger: Trigger) -> bool {
     #[cfg(target_os = "linux")]
-    return appimage::check(mode().download(matches!(trigger, Trigger::Download)));
+    return appimage::check(
+        mode().download(matches!(trigger, Trigger::Download)),
+        trigger.manual(),
+        matches!(trigger, Trigger::Download),
+    );
     #[cfg(not(target_os = "linux"))]
     let _ = trigger;
     #[cfg(target_os = "macos")]
@@ -150,6 +241,16 @@ fn install_schedule(cx: &mut App) {
         loop {
             // Ticks only consult the policy; the network runs once per due interval.
             cx.background_executor().timer(Duration::from_secs(1)).await;
+            #[cfg(target_os = "macos")]
+            let install_authorized = macos::install_authorized();
+            #[cfg(not(target_os = "macos"))]
+            let install_authorized = false;
+            if !install_authorized && status::expire_preparing() {
+                #[cfg(target_os = "macos")]
+                macos::abandon_preparing();
+                #[cfg(windows)]
+                windows::abandon_preparing();
+            }
             run_check(Trigger::Interval);
             cx.update(|cx| {
                 #[cfg(target_os = "linux")]
@@ -190,8 +291,8 @@ fn with_startup_window(cx: &App, confirm: impl FnOnce()) {
     }
 }
 
-/// Start Sparkle before the menus are built, so they reflect its availability.
-pub(crate) fn install(_cx: &mut App) {
+/// Attach updater actions and observers before opening any windows.
+pub(crate) fn install(_cx: &mut App, _attempt: Option<String>) {
     restart_feedback::install(_cx);
     crate::reader_settings::install(_cx);
     install_schedule(_cx);
@@ -218,7 +319,7 @@ pub(crate) fn install(_cx: &mut App) {
     whats_new::install(_cx);
     #[cfg(windows)]
     {
-        windows::start();
+        windows::start(_cx, _attempt);
         #[cfg(not(test))]
         windows::refresh_sync_helper(crate::reader_features::access(
             crate::reader_features::Feature::Sync,
@@ -261,7 +362,19 @@ pub(crate) fn install(_cx: &mut App) {
     .detach();
     #[cfg(target_os = "macos")]
     {
-        macos::start();
+        start_macos_after_first_frame(_cx, |cx| {
+            let phase = crate::reader_diagnostics::trace(cx)
+                .map(|trace| trace.phase("macos_updater_start"));
+            macos::start();
+            drop(phase);
+            crate::set_startup_menus(cx);
+            // Activation may already have happened while Sparkle was unavailable.
+            // Keep the initial discovery on the same policy and throttle as focus.
+            if cx.active_window().is_some() {
+                run_check(Trigger::Focus);
+            }
+            cx.refresh_windows();
+        });
         #[cfg(not(test))]
         macos::refresh_sync_helper(crate::reader_features::access(
             crate::reader_features::Feature::Sync,
@@ -277,6 +390,28 @@ pub(crate) fn install(_cx: &mut App) {
             set_beta(!macos::beta(), cx);
         });
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn start_macos_after_first_frame(cx: &App, start: impl FnOnce(&mut App) + 'static) {
+    let (frame_ready, first_frame) = async_channel::bounded(1);
+    let windows = cx.observe_new::<gpui_component::Root>(move |_, window, _| {
+        if let Some(window) = window {
+            let frame_ready = frame_ready.clone();
+            window.on_next_frame(move |_, _| {
+                let _ = frame_ready.try_send(());
+            });
+        }
+    });
+    // GPUI runs on_next_frame callbacks before presenting the frame. Start on
+    // the main executor after the frame callback has returned to the run loop.
+    cx.spawn(async move |cx| {
+        if first_frame.recv().await.is_ok() {
+            drop(windows);
+            cx.update(start);
+        }
+    })
+    .detach();
 }
 
 /// Availability reflects the packaged updater, not merely the operating system.
@@ -539,6 +674,11 @@ fn announce_ready(
     restart: impl Fn(&mut App) + 'static,
 ) {
     use status::CheckStatus;
+    if matches!(status, CheckStatus::Ready | CheckStatus::RestartRetry(_))
+        && restart_feedback::ready_held(cx)
+    {
+        return;
+    }
     let live_windows: Vec<_> = cx
         .windows()
         .iter()
@@ -579,13 +719,70 @@ fn show_ready_notice(
     cx: &mut App,
     restart: impl Fn(&mut App) + 'static,
 ) {
-    restart_feedback::show_ready(window, cx, restart);
+    restart_feedback::show_ready(window, cx, status::failed_last_time(), restart);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn r2_announce_ready_respects_launch_refusal_dwell_and_draws_after_delay(
+        cx: &mut TestAppContext,
+    ) {
+        let _guard = restart_feedback::TEST_LOCK.lock().unwrap();
+        restart_feedback::clear_all_pending();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::test_init(cx);
+        });
+        let app = cx.clone();
+        let (_, w1) = cx.add_window_view(|w, cx| Root::new(cx.new(|_| Empty), w, cx));
+        restart_feedback::refused_at_launch("The update was not installed.", false);
+        app.update(restart_feedback::present);
+        w1.run_until_parked();
+        for (wait, expected) in [(1, false), (5, true)] {
+            w1.executor().advance_clock(Duration::from_secs(wait));
+            w1.update(|w, cx| {
+                announce_ready(
+                    &status::CheckStatus::Ready,
+                    Some("Beta:8800:dead"),
+                    w,
+                    cx,
+                    |_| {},
+                );
+            });
+            w1.run_until_parked();
+            assert_eq!(w1.debug_bounds("restart-update").is_some(), expected);
+        }
+        // Periodic tick alone (no redraw) presents Ready after a 5 s dwell.
+        restart_feedback::clear_all_pending();
+        restart_feedback::refused_at_launch("The update was not installed.", false);
+        app.update(restart_feedback::present);
+        w1.run_until_parked();
+        w1.executor().advance_clock(Duration::from_secs(1));
+        restart_feedback::ready_settled(false, false);
+        for (tick, expected) in [(0, false), (5, true)] {
+            w1.executor().advance_clock(Duration::from_secs(tick));
+            app.update(restart_feedback::present);
+            w1.run_until_parked();
+            assert_eq!(w1.debug_bounds("restart-update").is_some(), expected);
+        }
+        restart_feedback::clear_all_pending();
+    }
+
+    #[test]
+    fn macos_ready_copy_mentions_install_on_quit() {
+        #[cfg(target_os = "macos")]
+        assert!(
+            install_on_quit::READY_MESSAGE
+                .to_ascii_lowercase()
+                .contains("quit"),
+            "ready notice should say the update installs on quit"
+        );
+    }
     use gpui::{AppContext, TestAppContext};
     use gpui_component::{Root, WindowExt as _};
 
@@ -594,14 +791,51 @@ mod tests {
     impl gpui::Render for Empty {
         fn render(
             &mut self,
-            window: &mut gpui::Window,
-            cx: &mut gpui::Context<Self>,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
         ) -> impl gpui::IntoElement {
-            use gpui::{ParentElement, Styled};
-            gpui::div()
-                .size_full()
-                .children(Root::render_notification_layer(window, cx))
+            use gpui::Styled;
+            gpui::div().size_full()
         }
+    }
+
+    #[gpui::test]
+    fn macos_updater_waits_for_a_window_frame_and_starts_once(cx: &mut TestAppContext) {
+        let starts = std::rc::Rc::new(std::cell::Cell::new(0));
+        cx.update(|cx| {
+            crate::test_init(cx);
+            let starts = starts.clone();
+            start_macos_after_first_frame(cx, move |_| starts.set(starts.get() + 1));
+        });
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        assert_eq!(starts.get(), 0, "launch without a window started Sparkle");
+
+        let (_, first) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| Empty);
+            Root::new(view, window, cx)
+        });
+        let mut first = first.clone();
+        let (_, second) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| Empty);
+            Root::new(view, window, cx)
+        });
+        first.run_until_parked();
+        assert_eq!(starts.get(), 0, "window construction started Sparkle");
+
+        first.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            assert_eq!(starts.get(), 0, "Sparkle ran inside the frame callback");
+        });
+        second.update(|window, cx| {
+            window.simulate_next_frame(cx);
+        });
+        first.run_until_parked();
+        assert_eq!(
+            starts.get(),
+            1,
+            "first frame must start Sparkle exactly once"
+        );
     }
 
     #[gpui::test]
@@ -667,6 +901,78 @@ mod tests {
         second.update(|window, _| window.activate_window());
         second.run_until_parked();
         assert_eq!(starts.get(), 2);
+    }
+
+    #[gpui::test]
+    fn window_activation_is_held_while_pending_update_failure_is_active(cx: &mut TestAppContext) {
+        use std::{
+            cell::{Cell, RefCell},
+            rc::Rc,
+        };
+        let (elapsed, starts) = (Rc::new(Cell::new(Duration::ZERO)), Rc::new(Cell::new(0)));
+        let schedule = Rc::new(RefCell::new(Schedule::new(
+            Duration::ZERO,
+            scheduler::MAX_INTERVAL,
+        )));
+        let hold = Rc::new(RefCell::new(AutoCheckHold::default()));
+        let trigger = {
+            let (e, s, sc, h) = (
+                elapsed.clone(),
+                starts.clone(),
+                schedule.clone(),
+                hold.clone(),
+            );
+            move |kind| {
+                h.borrow_mut().admit(
+                    &mut sc.borrow_mut(),
+                    kind,
+                    (e.get(), scheduler::MAX_INTERVAL),
+                    (true, true),
+                    || {
+                        s.set(s.get() + 1);
+                        true
+                    },
+                )
+            }
+        };
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::test_init(cx);
+            let t = trigger.clone();
+            observe_window_focus(cx, move || {
+                t(Trigger::Focus);
+            });
+        });
+        let (_, first) = cx.add_window_view(|w, cx| Root::new(cx.new(|_| Empty), w, cx));
+        let mut activate = |mins: u64| {
+            elapsed.set(Duration::from_secs(mins * 60));
+            first.deactivate_window();
+            first.update(|w, _| w.activate_window());
+            first.run_until_parked();
+        };
+        activate(0);
+        assert_eq!(starts.get(), 1, "positive control: unheld activation fires");
+
+        // Reconciliation blocks focus; manual check runs without releasing
+        // reconciliation hold and prevents late reconciliation from clobbering.
+        let token = hold.borrow_mut().begin_reconciliation();
+        activate(6);
+        assert_eq!(starts.get(), 1);
+        assert!(trigger(Trigger::Manual));
+        assert_eq!(starts.get(), 2);
+        activate(12);
+        assert_eq!(starts.get(), 2);
+        assert!(!hold.borrow_mut().finish_reconciliation(token, true));
+
+        // Displayed failure holds focus until an explicit manual action clears it.
+        let token = hold.borrow_mut().begin_reconciliation();
+        assert!(hold.borrow_mut().finish_reconciliation(token, true));
+        activate(18);
+        assert_eq!(starts.get(), 2);
+        assert!(trigger(Trigger::Manual));
+        assert_eq!(starts.get(), 3);
+        activate(24);
+        assert_eq!(starts.get(), 4);
     }
 
     #[gpui::test]
@@ -760,6 +1066,7 @@ mod tests {
     /// package is announced even after the older notice was closed.
     #[gpui::test]
     fn consecutive_ready_updates_show_one_notice_for_the_newest(cx: &mut TestAppContext) {
+        let _guard = restart_feedback::TEST_LOCK.lock().unwrap();
         use std::{cell::RefCell, rc::Rc};
         let visual = notice_window(cx);
         let restarted = Rc::new(RefCell::new(Vec::<&str>::new()));
@@ -835,6 +1142,7 @@ mod tests {
     /// #2719: one restored window must not consume another window's Ready.
     #[gpui::test]
     fn ready_announcements_belong_to_each_window(cx: &mut TestAppContext) {
+        let _guard = restart_feedback::TEST_LOCK.lock().unwrap();
         use std::{cell::Cell, rc::Rc};
         let app = cx.clone();
         let mut first_app = cx.clone();

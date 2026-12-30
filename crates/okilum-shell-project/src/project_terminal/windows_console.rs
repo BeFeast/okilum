@@ -109,9 +109,15 @@ pub fn command_line(program: &Path, arguments: &[OsString]) -> Vec<u16> {
 }
 
 /// Starts `program` (absolute; no search) in a new console with no standard
-/// handles set and no handles inherited, in Okilum's own working directory.
+/// handles set and no handles inherited, in `directory` (absolute) or else
+/// Okilum's own working directory. Okilum passes a folder outside its install:
+/// a console started in `current` would keep it open and block updates (#3756).
 /// Returns the process id; the console lives on independently.
-pub fn spawn(program: &Path, arguments: &[OsString]) -> std::io::Result<u32> {
+pub fn spawn(
+    program: &Path,
+    arguments: &[OsString],
+    directory: Option<&Path>,
+) -> std::io::Result<u32> {
     if !program.is_absolute() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -120,6 +126,9 @@ pub fn spawn(program: &Path, arguments: &[OsString]) -> std::io::Result<u32> {
     }
     let application: Vec<u16> = program.as_os_str().encode_wide().chain([0]).collect();
     let mut line = command_line(program, arguments);
+    let directory: Option<Vec<u16>> = directory
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.as_os_str().encode_wide().chain([0]).collect());
     // SAFETY: all-zero is a valid STARTUPINFOW; flags stay 0, so no standard
     // handles are passed and the new console provides them.
     let mut startup: StartupInfoW = unsafe { std::mem::zeroed() };
@@ -127,7 +136,7 @@ pub fn spawn(program: &Path, arguments: &[OsString]) -> std::io::Result<u32> {
     // SAFETY: zeroed PROCESS_INFORMATION is filled by CreateProcessW.
     let mut process: ProcessInformation = unsafe { std::mem::zeroed() };
     // SAFETY: NUL-terminated buffers outlive the call; the command line is
-    // mutable as the API requires; null environment/directory inherit ours.
+    // mutable as the API requires; a null environment/directory inherits ours.
     let created = unsafe {
         CreateProcessW(
             application.as_ptr(),
@@ -137,7 +146,9 @@ pub fn spawn(program: &Path, arguments: &[OsString]) -> std::io::Result<u32> {
             0,
             CREATE_NEW_CONSOLE | CREATE_UNICODE_ENVIRONMENT,
             std::ptr::null(),
-            std::ptr::null(),
+            directory
+                .as_ref()
+                .map_or(std::ptr::null(), |directory| directory.as_ptr()),
             &startup,
             &mut process,
         )

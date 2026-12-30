@@ -10,6 +10,13 @@ encodings are refused, never decoded lossily. Native undo/redo and the existing
 exact clipboard adapter apply. Cmd+S/Ctrl+S saves; leaving the note, losing focus,
 closing the window and quitting also attempt a save.
 
+The Reader and text/code viewers also display UTF-16 LE and BE files marked with
+a BOM (#3755). They remain read-only in Okilum. Unmarked input is read as UTF-8
+when valid text. Damaged UTF-8 without NUL bytes opens read-only with a Repair
+option that keeps the original in Note history. Unsupported encodings and malformed
+UTF-16 show an error. Opening and indexing a file preserve its original bytes. Markdown search and titles use the
+decoded text, while revision checks still use the original bytes.
+
 Typing coalesces canonical saves after one second idle, with a two-second ceiling
 for continuous input. Recovery keeps its separate 300 ms pause. Focus loss
 immediately hands pending recovery to a worker and requests canonical publication;
@@ -183,12 +190,19 @@ only by the user's authored text. Headless fixtures cover rendered mappings and
 the shared mounted editor's Copy/save/history boundary. Native appearance and
 large-vault performance remain separate acceptance.
 
+Settings → Reading and editing → Line numbers in Edit (off by default, #4383) numbers
+the lines of the file beside a note, front matter included, in Live Preview and in Source.
+The numbers are drawn over the left margin; only a pane with a margin too narrow for five
+digits gives them room from the text. A wrapped line has one number, at its first row, and
+a rendered block (a table, an image, a fence) that of its first line. Code and text files
+keep their own gutter whatever the setting.
+
 Typing a third backtick or tilde at a Markdown line start adds its closing
 fence (#1893). The caret stays at the opener for the language; Enter enters the
 empty block. An adjacent empty closer grows with a longer opening fence.
 Existing code bodies/closers and nonempty line suffixes stay literal. One Undo
 removes the assistance while retaining the typed opening marks. The independent
-Settings → Editor → Close code fences switch defaults on, including in older
+Settings → Reading and editing → Close code fences switch defaults on, including in older
 profiles without that key. Quote markers and original indentation are retained;
 each opening-line list marker, including an ordered marker, becomes continuation
 spaces at its own nesting level. Fence marks on the same line after a task
@@ -235,7 +249,7 @@ nothing says why.
 Smart paste (#1611) decides by the clipboard and the caret, first match wins:
 inside a fenced code block the plain text (with the fence's quote or list
 prefix); files, copied into the attachment folder in the background and
-embedded (vault files are linked in place; above Settings > Editor's threshold a
+embedded (vault files are linked in place; above Settings > Files and images' threshold a
 Copy / Link to Original / Cancel prompt); image data, saved and embedded; IDE
 code (VS Code editor data, or all-monospace HTML/RTF over several lines) as a
 fence with its language; HTML or RTF converted to Markdown by `okilum-paste`,
@@ -286,9 +300,12 @@ paste or drop does not wait for filesystem notifications to display its image.
 
 A byte comparison with the opened base guards every changed save. An external
 change blocks navigation and app-owned Quit until Reload or Keep mine resolves
-it. Compare shows the current disk source above the editable draft. Keep mine is
-explicit and checks the reviewed disk version again; a subsequent change remains
-a conflict. No conflict markers or automatic merge are written into notes.
+it. Compare opens with the current disk source above the editable draft. A later
+outside change does not move the text being read: the line above it says that the
+file changed again, and Compare versions then shows the new one. Keep mine can
+replace only the version Compare shows. If that version is no longer on disk, or
+Compare was closed, it opens the current one and asks again (#4377). No conflict
+markers or automatic merge are written into notes.
 
 Every native mutation, including undo/redo, queues a background recovery write.
 Obsolete writes cannot replace newer drafts or a completed save. The editor shows
@@ -579,6 +596,17 @@ Keep a dirty affected editor open to confirm blocking. Change a referring file
 while preview is open to confirm no stale writes and a refreshed preview. Finally
 close affected editors and use Recover link moves to restore the original paths
 and bytes; a later external edit must cause recovery to stop without overwriting it.
+
+## Rename or move a linked note (#3733)
+
+Reader Rename, Move to…, and Inbox Move show a confirmation for a file symlink.
+The operation moves the link's vault identity and keeps its referent in place.
+Moving a relative link across folders rebases its target path when needed.
+The preview includes incoming Markdown and wiki link rewrites in ordinary
+notes. The journal records the symlink entry separately from those source
+preimages, and Undo verifies the entry before restoring it and the rewrites.
+Links that leave the vault, directory symlinks and Windows junctions are
+ineligible.
 
 ## Source history and recovery (#362)
 

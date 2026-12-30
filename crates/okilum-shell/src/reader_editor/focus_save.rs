@@ -27,21 +27,23 @@ impl Reader {
                 .spawn(async move { write.persist() })
                 .await;
             let _ = reader.update(cx, |reader, cx| {
-                let Some(editing) = reader
-                    .pane
-                    .editing
-                    .as_mut()
-                    .filter(|e| e.input.entity_id() == input && e.recovery_epoch == epoch)
-                else {
-                    return;
-                };
-                editing.protecting = false;
-                if let Err(error) = result {
-                    editing.save_failed = true;
-                    reader.link_notice = Some(DRAFT_WRITE_NOTICE.into());
-                    diagnostic_error!("Focus-loss recovery could not be saved: {error:#}");
-                    cx.notify();
-                }
+                reader.for_editor(input, cx, |reader, cx| {
+                    let Some(editing) = reader
+                        .pane
+                        .editing
+                        .as_mut()
+                        .filter(|e| e.recovery_epoch == epoch)
+                    else {
+                        return;
+                    };
+                    editing.protecting = false;
+                    if let Err(error) = result {
+                        editing.save_failed = true;
+                        reader.link_notice = Some(DRAFT_WRITE_NOTICE.into());
+                        diagnostic_error!("Focus-loss recovery could not be saved: {error:#}");
+                        cx.notify();
+                    }
+                });
             });
         })
         .detach();
@@ -54,8 +56,8 @@ impl Reader {
                 e.focus_save_pending
                     && e.autosaving.is_none()
                     && !e.conflict_detected
-                    && !e.input.read(cx).ime_composing()
-                    && (!window.is_window_active() || !e.input.focus_handle(cx).is_focused(window))
+                    && !e.composing(cx)
+                    && (!window.is_window_active() || !e.is_editor_focused(window, cx))
             })
     }
 
@@ -64,14 +66,9 @@ impl Reader {
         cx.spawn(async move |reader, cx| {
             let _ = handle.update(cx, |_, window, cx| {
                 let _ = reader.update(cx, |reader, cx| {
-                    if reader
-                        .pane
-                        .editing
-                        .as_ref()
-                        .is_some_and(|e| e.input.entity_id() == input)
-                    {
+                    reader.for_editor(input, cx, |reader, cx| {
                         reader.save_source_in_background(window, cx);
-                    }
+                    });
                 });
             });
         })

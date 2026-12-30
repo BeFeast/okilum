@@ -1,0 +1,73 @@
+# #4317: @views/out/now.json is not valid JSON. Click Now.
+# Ctrl+K opens Quick Open without another click, twice.
+# The first Escape clears the query, the second closes the panel.
+open: Harbor.md
+generate:
+  - path: Harbor.md
+    kind: text
+    text: |
+      # Harbor notes
+  - path: logbook/Quince.md
+    kind: text
+    text: |
+      # Quince ledger
+  - path: "@views/out/now.json"
+    kind: text
+    text: "{"
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+region: [280, 40, 806, 690]
+ready_text: Harbor notes
+wait_for_vault: 20
+steps:
+  - id: select-now
+    click: [180, 69]
+    wait: 1.5
+    region: [0, 46, 1086, 690]
+    text: Rescan
+  - id: now-quick-open
+    keys: [k]
+    mods: [ctrl]
+    wait: 0.6
+    text: Type to search
+  - id: now-quick-open-finds
+    type: Quince
+    wait: 0.8
+    text: Quince ledger
+  - id: now-escape-closes
+    keys: [Escape, Escape]
+    wait: 0.6
+    text_absent: [Type to search, Quince]
+  - id: now-again-quick-open
+    keys: [k]
+    mods: [ctrl]
+    wait: 0.6
+    text: Type to search
+  - id: now-again-quick-open-finds
+    type: Quince
+    wait: 0.8
+    text: Quince ledger
+  - id: now-again-escape-closes
+    keys: [Escape, Escape]
+    wait: 0.6
+    text_absent: [Type to search, Quince]
+  - id: select-tree
+    click: [245, 69]
+    wait: 1
+    text: Harbor notes
+  - id: tree-quick-open
+    keys: [k]
+    mods: [ctrl]
+    wait: 0.6
+    text: Type to search
+  - id: tree-quick-open-finds
+    type: Quince
+    wait: 0.8
+    text: Quince ledger
+  - id: tree-escape-closes
+    keys: [Escape, Escape]
+    wait: 0.6
+    text_absent: [Type to search, Quince]

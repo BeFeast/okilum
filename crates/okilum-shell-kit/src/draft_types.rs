@@ -4,8 +4,8 @@
 //! renaming drafts stays in the app crate (`reader_untitled::types`); the
 //! picker only reports the chosen type to its owner.
 use gpui::{
-    div, prelude::*, px, App, Context, Entity, IntoElement, KeyBinding, Render, ScrollHandle,
-    Subscription, Window,
+    div, prelude::*, px, App, Context, Entity, IntoElement, Render, ScrollHandle, Subscription,
+    Window,
 };
 use gpui_base::ElementExt as _;
 use gpui_component::{
@@ -32,6 +32,7 @@ gpui::actions!(
 
 /// Every draft document is named `Untitled.<extension>`.
 pub const STEM: &str = "Untitled";
+pub const DISCARD_LABEL: &str = "Discard draft…";
 pub const CHANGE_LABEL: &str = "Change type…";
 pub const NEW_LABEL: &str = "New draft of type…";
 #[cfg(any(windows, test))]
@@ -51,11 +52,11 @@ const RECENT_KEPT: usize = 5;
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new(NEW_OF_TYPE_KEY, NewDraftOfType, None),
-        KeyBinding::new("enter", TypeAccept, Some("DraftTypePicker > Input")),
-        KeyBinding::new("down", TypeNext, Some("DraftTypePicker > Input")),
-        KeyBinding::new("up", TypePrevious, Some("DraftTypePicker > Input")),
-        KeyBinding::new("escape", CloseTypePicker, Some("DraftTypePicker > Input")),
+        gpui::key_binding(NEW_OF_TYPE_KEY, NewDraftOfType, None),
+        gpui::key_binding("enter", TypeAccept, Some("DraftTypePicker > Input")),
+        gpui::key_binding("down", TypeNext, Some("DraftTypePicker > Input")),
+        gpui::key_binding("up", TypePrevious, Some("DraftTypePicker > Input")),
+        gpui::key_binding("escape", CloseTypePicker, Some("DraftTypePicker > Input")),
     ]);
 }
 

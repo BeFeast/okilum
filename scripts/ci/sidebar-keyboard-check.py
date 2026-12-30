@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 import subprocess
 
-BASE = ["cargo", "test", "--locked", "-p", "okilum-shell", "--lib"]
+BASE = ["cargo", "test", "--locked", "-p", "okilum-shell", "--features", "reader-test-support", "--test", "reader"]
 PREFIX = "reader_tree_preview::keyboard_tests::"
 RETURN = PREFIX + "issue2988_return_opens_focused_attachments_and_retains_note_folder_rename"
 PREVIEW = PREFIX + "issue2988_system_quick_look_refusal_falls_back_and_arrows_preview_without_navigation"
@@ -40,9 +40,9 @@ def negative(source, broken, case):
 
 def main():
     run(PREFIX, 2)
-    source = Path("crates/okilum-shell/src/reader_actions.rs")
+    source = Path("crates/okilum-shell-kit/src/reader_actions.rs")
     original = source.read_bytes()
-    binding = b'KeyBinding::new("enter", TreeReturn, Some("ReaderTree && !Input"))'
+    binding = b'gpui::key_binding("enter", TreeReturn, Some("ReaderTree && !Input"))'
     assert original.count(binding) == 1
     negative(source, original.replace(binding, binding.replace(b"TreeReturn", b"RenameTreeNote")), RETURN)
 

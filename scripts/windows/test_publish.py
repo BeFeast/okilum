@@ -156,6 +156,25 @@ class PublicationTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'Malformed signing record'):
                     p.publish(root, 7000, 'source', Store())
 
+    def test_signing_policy_is_recorded_for_the_next_builds_transition_guard(self):
+        policy = {'subject': 'CN=Example Publisher,C=IL', 'issuer_chain': '["CN=Example CA,C=PL"]',
+                  'transition_subject': 'CN=New Publisher,C=IL', 'transition_issuer_chain': '["CN=New CA,C=US"]'}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = Store()
+            fixture(root, 7000)  # before #3921: no record
+            p.publish(root, 7000, 'source', store)
+            self.assertNotIn('sign_policy', json.loads(store.data['okilum/windows/builds/7000/release.json']))
+            fixture(root, 7001)
+            (root / 'sign-policy.json').write_text(json.dumps({'schema': 1, **policy}))
+            p.publish(root, 7001, 'source', store)
+            meta = json.loads(store.data['okilum/windows/builds/7001/release.json'])
+            self.assertEqual(meta['sign_policy'], {'schema': 1, **policy})
+            for broken in ('', '{"schema": 1}', json.dumps({'schema': 1, **policy, 'transition_issuer_chain': ''})):
+                (root / 'sign-policy.json').write_text(broken)
+                with self.subTest(broken=broken), self.assertRaises(ValueError):
+                    p.publish(root, 7001, 'source', Store())
+
     def test_corrupt_installer_cannot_promote(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

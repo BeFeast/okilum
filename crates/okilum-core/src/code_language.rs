@@ -125,6 +125,34 @@ const EXTENSIONS: &[(&str, &str)] = &[
     ("zig", "zig"),
 ];
 
+/// A known extension for a canonical language name, if the inventory has one.
+fn known_file_extension(language: &str) -> Option<&'static str> {
+    EXTENSIONS
+        .iter()
+        .find_map(|&(name, extension)| (name == language).then_some(extension))
+}
+
+/// Name and extension shown on a fence glyph's card (#3690).
+///
+/// A known language, including one named by its extension (`md`, `py`), gets
+/// its display name and extension. An unknown label is shown as written and
+/// has no extension line. This is separate from [`file_extension`], which
+/// still invents a temporary-file suffix for the external editor.
+pub fn fence_display(language: &str) -> (&str, Option<&'static str>) {
+    let canonical = canonical(language);
+    EXTENSIONS
+        .iter()
+        .find(|(name, _)| *name == canonical)
+        .or_else(|| {
+            EXTENSIONS
+                .iter()
+                .find(|(_, extension)| *extension == canonical)
+        })
+        .map_or((language, None), |&(name, extension)| {
+            (display_name(name), Some(extension))
+        })
+}
+
 /// The file extension for a code block's language, for a temporary file an
 /// external editor opens (#1993). A known language (by any alias) gets its
 /// usual extension; an unknown one that is a short plain word is used as
@@ -133,14 +161,65 @@ pub fn file_extension(language: Option<&str>) -> String {
     let Some(language) = language.map(canonical).filter(|l| !l.is_empty()) else {
         return "txt".into();
     };
-    if let Some((_, extension)) = EXTENSIONS.iter().find(|(name, _)| *name == language) {
-        return (*extension).into();
+    if let Some(extension) = known_file_extension(&language) {
+        return extension.into();
     }
     if language.len() <= 16 && language.bytes().all(|b| b.is_ascii_alphanumeric()) {
         language
     } else {
         "txt".into()
     }
+}
+
+/// The tree-sitter grammar for a source file, from its name or extension.
+/// `text` means a known code file without a compiled grammar. Content is
+/// never sniffed: a wrong guess would colour prose as code.
+pub fn for_path(rel: &str) -> Option<&'static str> {
+    let path = std::path::Path::new(rel);
+    let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+    match name.as_str() {
+        "makefile" | "gnumakefile" => return Some("make"),
+        "cmakelists.txt" => return Some("cmake"),
+        "dockerfile" | "containerfile" | "justfile" | ".env" => return Some("text"),
+        _ => {}
+    }
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "py" | "pyw" | "pyi" => "python",
+        "rs" => "rust",
+        "js" | "mjs" | "cjs" | "jsx" => "javascript",
+        "ts" | "mts" | "cts" => "typescript",
+        "tsx" => "tsx",
+        "go" => "go",
+        "sh" | "bash" | "zsh" => "bash",
+        "json" | "jsonc" | "okilog" | "har" => "json",
+        "yaml" | "yml" => "yaml",
+        "toml" => "toml",
+        "xml" | "xsd" | "xsl" => "xml",
+        "txt" | "csv" | "tsv" => "text",
+        "sql" => "sql",
+        "c" | "h" => "c",
+        "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" => "cpp",
+        "cs" => "csharp",
+        "swift" => "swift",
+        "kt" | "kts" => "kotlin",
+        "java" => "java",
+        "rb" => "ruby",
+        "php" => "php",
+        "lua" => "lua",
+        "html" | "htm" => "html",
+        "css" | "scss" => "css",
+        "scala" => "scala",
+        "zig" => "zig",
+        "ex" | "exs" => "elixir",
+        "proto" => "proto",
+        "graphql" | "gql" => "graphql",
+        "diff" | "patch" => "diff",
+        "cmake" => "cmake",
+        "mk" => "make",
+        "ini" | "cfg" | "conf" | "env" | "fish" | "ps1" | "bat" | "dockerfile" => "text",
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -178,6 +257,24 @@ mod tests {
                 file_extension(Some(canonical_name)),
                 "{alias}"
             );
+        }
+    }
+
+    #[test]
+    fn fence_cards_name_known_languages_and_omit_unknown_extensions() {
+        for (language, expected) in [
+            ("cpp", ("C++", Some("cpp"))),
+            ("c++", ("C++", Some("cpp"))),
+            ("py", ("Python", Some("py"))),
+            ("python", ("Python", Some("py"))),
+            ("rs", ("Rust", Some("rs"))),
+            ("md", ("Markdown", Some("md"))),
+            ("sh", ("Shell (bash)", Some("sh"))),
+            ("quuxlang", ("quuxlang", None)),
+            ("Quuxlang", ("Quuxlang", None)),
+            ("custom-language", ("custom-language", None)),
+        ] {
+            assert_eq!(fence_display(language), expected, "{language}");
         }
     }
 

@@ -19,7 +19,7 @@ pub fn paths(home: &Path) -> Result<(PathBuf, PathBuf)> {
         home.is_absolute(),
         "Desktop integration needs an absolute home"
     );
-    let share = crate::xdg::data_home(home);
+    let share = crate::xdg::data_home_for_install(home);
     Ok((
         share.join("applications/okilum-appimage.desktop"),
         share.join("icons/hicolor/scalable/apps/okilum-appimage.svg"),
@@ -33,16 +33,16 @@ pub fn launcher(home: &Path) -> Result<PathBuf> {
         home.is_absolute(),
         "Desktop integration needs an absolute home"
     );
-    Ok(crate::xdg::data_home(home)
+    Ok(crate::xdg::data_home_for_install(home)
         .join("okilum")
         .join(LAUNCHER_NAME))
 }
 
-fn atomic_write(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
+fn atomic_write(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<bool> {
     if fs::read(path).is_ok_and(|current| current == bytes)
         && mode.is_none_or(|mode| fs::metadata(path).is_ok_and(|meta| meta.mode() & 0o7777 == mode))
     {
-        return Ok(());
+        return Ok(false);
     }
     let parent = path.parent().context("Missing desktop payload parent")?;
     fs::create_dir_all(parent)?;
@@ -55,16 +55,49 @@ fn atomic_write(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
     file.as_file().sync_all()?;
     file.persist(path)?;
     fs::File::open(parent)?.sync_all()?;
-    Ok(())
+    Ok(true)
 }
 
 // Exec quoting has two layers: desktop-entry string escaping and Exec quoting.
+// Leave paths without reserved characters unquoted: xdg-open's generic desktop
+// handler (used on Hyprland, Sway, etc.) runs `set -- $(... | last_word)`
+// without stripping double quotes, so quoting a normal path passes literal `"`
+// characters to `/usr/bin/env` and fails silently with ENOENT (#4134).
+fn needs_exec_quotes(value: &str) -> bool {
+    value.is_empty()
+        || value.chars().any(|ch| {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '"' | '\''
+                        | '\\'
+                        | '>'
+                        | '<'
+                        | '~'
+                        | '|'
+                        | '&'
+                        | ';'
+                        | '$'
+                        | '*'
+                        | '?'
+                        | '#'
+                        | '('
+                        | ')'
+                        | '`'
+                        | '%'
+                )
+        })
+}
+
 pub fn exec_path(image: &Path) -> Result<String> {
     let value = image.to_str().context("AppImage path is not UTF-8")?;
     ensure!(
         !value.chars().any(char::is_control),
         "AppImage path contains controls"
     );
+    if !needs_exec_quotes(value) {
+        return Ok(value.to_string());
+    }
     let mut escaped = String::from("\"");
     for ch in value.chars() {
         match ch {
@@ -253,10 +286,47 @@ pub fn refresh_caches(home: &Path) {
     }
 }
 
-/// Silent, idempotent refresh on every AppImage launch, including a moved image.
-/// Call off the UI thread; report errors without blocking ordinary startup.
-/// Passing an image does not grant update authority or change channel selection.
+/// `mimeinfo.cache` under the applications directory is missing or older than our
+/// `.desktop` file, so launchers may not see the current handler until refreshed.
+pub fn desktop_mime_cache_stale(home: &Path) -> bool {
+    let Ok((desktop, _)) = paths(home) else {
+        return false;
+    };
+    let Ok(desktop_meta) = fs::metadata(&desktop) else {
+        return false;
+    };
+    let Some(applications) = desktop.parent() else {
+        return false;
+    };
+    let cache = applications.join("mimeinfo.cache");
+    let Ok(cache_meta) = fs::metadata(&cache) else {
+        return true;
+    };
+    matches!(
+        (cache_meta.modified(), desktop_meta.modified()),
+        (Ok(cache_mtime), Ok(desktop_mtime)) if cache_mtime < desktop_mtime
+    )
+}
+
+/// Spawn [`refresh_caches`] on a background thread so startup never blocks on
+/// `update-desktop-database` or `gtk-update-icon-cache`.
+pub fn refresh_caches_async(home: &Path) {
+    let home = home.to_path_buf();
+    let _ = std::thread::Builder::new()
+        .name("appimage-cache-refresh".into())
+        .spawn(move || refresh_caches(&home));
+}
+
+/// Publish desktop integration when needed. Cache refresh after install/update
+/// is handled by [`enter_managed`] (async when unchanged, synchronous on the
+/// handoff path that re-execs the managed install).
 pub fn install(home: &Path, image: &Path) -> Result<()> {
+    install_if_changed(home, image).map(|_| ())
+}
+
+/// Like [`install`], returning `true` when the desktop entry, icon, or legacy
+/// desktop payload actually changed and desktop/icon caches should be refreshed.
+pub fn install_if_changed(home: &Path, image: &Path) -> Result<bool> {
     ensure!(image.is_absolute(), "AppImage path must be absolute");
     let metadata = fs::symlink_metadata(image)?;
     ensure!(
@@ -271,8 +341,9 @@ pub fn install(home: &Path, image: &Path) -> Result<()> {
         let (desktop, _) = paths(home)?;
         if read_regular(&desktop)?.is_some_and(|text| has_marker(&text)) {
             remove(home)?;
+            return Ok(true);
         }
-        return Ok(());
+        return Ok(false);
     }
     let (desktop, icon) = paths(home)?;
     let launch = launcher(home)?;
@@ -299,10 +370,11 @@ pub fn install(home: &Path, image: &Path) -> Result<()> {
     );
     let script = launcher_script(home, image)?;
     // Icon and launcher first, so a published entry can always exec its target.
-    atomic_write(&icon, ICON, None)?;
-    atomic_write(&launch, script.as_bytes(), Some(0o755))?;
-    atomic_write(&desktop, entry.as_bytes(), None)?;
-    retire_legacy(home)
+    let icon_changed = atomic_write(&icon, ICON, None)?;
+    let _launch_changed = atomic_write(&launch, script.as_bytes(), Some(0o755))?;
+    let desktop_changed = atomic_write(&desktop, entry.as_bytes(), None)?;
+    let legacy_changed = retire_legacy(home)?;
+    Ok(icon_changed || desktop_changed || legacy_changed)
 }
 
 /// Remove only this helper's payload, even when the original AppImage was moved.
@@ -312,7 +384,8 @@ pub fn remove(home: &Path) -> Result<()> {
     remove_owned(&desktop, has_marker)?;
     remove_owned(&icon, |bytes| bytes == ICON)?;
     remove_owned(&launcher(home)?, has_launcher_marker)?;
-    retire_legacy(home)
+    let _ = retire_legacy(home)?;
+    Ok(())
 }
 
 fn shell_quote(value: &str) -> String {
@@ -431,46 +504,48 @@ fn remove_owned(path: &Path, owned: impl Fn(&[u8]) -> bool) -> Result<()> {
 
 /// Drop a previous copy under `~/.local/share` only when it is still our
 /// regular file. Symlinks and foreign bytes stay where they are.
-fn retire_legacy(home: &Path) -> Result<()> {
+fn retire_legacy(home: &Path) -> Result<bool> {
     let active = crate::xdg::data_home(home);
     let legacy = crate::xdg::default_data_home(home);
     if active == legacy {
-        return Ok(());
+        return Ok(false);
     }
     let (desktop, icon) = paths(home)?;
-    remove_if_verified(
+    let desktop_removed = remove_if_verified(
         &legacy.join("applications/okilum-appimage.desktop"),
         &desktop,
         has_marker,
     )?;
-    remove_if_verified(
+    let icon_removed = remove_if_verified(
         &legacy.join("icons/hicolor/scalable/apps/okilum-appimage.svg"),
         &icon,
         |bytes| bytes == ICON,
     )?;
-    remove_if_verified(
+    let _launcher_removed = remove_if_verified(
         &legacy.join("okilum").join(LAUNCHER_NAME),
         &launcher(home)?,
         has_launcher_marker,
     )?;
-    Ok(())
+    Ok(desktop_removed || icon_removed)
 }
 
-fn remove_if_verified(path: &Path, active: &Path, owned: impl Fn(&[u8]) -> bool) -> Result<()> {
+fn remove_if_verified(path: &Path, active: &Path, owned: impl Fn(&[u8]) -> bool) -> Result<bool> {
     // Equal filenames in the same directory may have different paths through
     // symlinked roots (or through a shared applications or icon directory).
     let active_parent = active.parent().context("Missing active payload parent")?;
     let legacy_parent = path.parent().context("Missing legacy payload parent")?;
     if let (Ok(active), Ok(legacy)) = (fs::metadata(active_parent), fs::metadata(legacy_parent)) {
         if (active.dev(), active.ino()) == (legacy.dev(), legacy.ino()) {
-            return Ok(());
+            return Ok(false);
         }
     }
     match read_regular(path)? {
-        Some(bytes) if owned(&bytes) => fs::remove_file(path)?,
-        _ => {}
+        Some(bytes) if owned(&bytes) => {
+            fs::remove_file(path)?;
+            Ok(true)
+        }
+        _ => Ok(false),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -626,6 +701,11 @@ assert gio.g_file_get_path(gio.g_file_icon_get_file(icon)) == sys.argv[2].encode
     // the oracle. This runs only a disposable script in the hosted Linux gate.
     #[test]
     fn gio_launch_preserves_literal_executable_path() {
+        if crate::tests::run_in_child(
+            "desktop::tests::gio_launch_preserves_literal_executable_path",
+        ) {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let image = home.path().join("space \\\"`$HOME; & %.AppImage");
         let receipt = home.path().join("launched");
@@ -676,6 +756,11 @@ assert receipt.read_text().splitlines() == [sys.argv[3], '0'], 'Executable path 
     /// cannot masquerade as a successful open.
     #[test]
     fn gio_folder_open_and_action_preserve_selected_path() {
+        if crate::tests::run_in_child(
+            "desktop::tests::gio_folder_open_and_action_preserve_selected_path",
+        ) {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let image = home.path().join("Okilum $ percent%.AppImage");
         let folder = home.path().join("Vault space Заметки % #");
@@ -770,8 +855,85 @@ for section, target, expected in cases:
         assert!(exec_path(Path::new("/tmp/bad\nimage")).is_err());
         assert!(paths(Path::new("relative")).is_err());
         assert_eq!(
+            exec_path(Path::new(
+                "/home/user/.local/share/okilum/okilum-desktop-launch"
+            ))
+            .unwrap(),
+            "/home/user/.local/share/okilum/okilum-desktop-launch"
+        );
+        assert_eq!(
             exec_path(Path::new("/tmp/a\\b\"`$%.AppImage")).unwrap(),
             "\"/tmp/a\\\\\\\\b\\\\\"\\\\`\\\\$%%.AppImage\""
+        );
+    }
+
+    #[test]
+    fn xdg_open_generic_dispatches_okilum_scheme_url() {
+        if crate::tests::run_in_child(
+            "desktop::tests::xdg_open_generic_dispatches_okilum_scheme_url",
+        ) {
+            return;
+        }
+        // Reproduce #4134: on generic desktops (Hyprland/Sway/X-Generic),
+        // xdg-open splits Exec with shell word splitting without unquoting.
+        // A quoted launcher path fails with `env: '"..."': No such file`.
+        let home = tempfile::tempdir().unwrap();
+        let image = home.path().join("Okilum.AppImage");
+        let receipt = home.path().join("launched-url");
+        fs::write(
+            &image,
+            b"#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$OKILUM_DESKTOP_PROBE\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o755)).unwrap();
+        install(home.path(), &image).unwrap();
+        let (desktop, _) = paths(home.path()).unwrap();
+        let entry = fs::read_to_string(&desktop).unwrap();
+        let launch = launcher(home.path()).unwrap();
+        assert!(
+            entry.contains(&format!("Exec=/usr/bin/env -- {} %u\n", launch.display())),
+            "normal launcher path must be unquoted in Exec= for xdg-open generic: {entry}"
+        );
+        // Simulate xdg-open's search_desktop_file: `set -- $(... | last_word)`
+        // and `env "$command" "$@"`.
+        let url = "okilum://note/test-4134";
+        let status = std::process::Command::new("/bin/sh")
+            .args([
+                "-eu",
+                "-c",
+                r#"
+file="$1"
+url="$2"
+exec_line=$(sed -n '/^\[Desktop Entry\]/,/^\[/{s/^Exec=//p}' "$file" | head -n 1)
+read -r cmd rest <<EOF
+$exec_line
+EOF
+set -- $rest
+args=$#
+while [ "$args" -gt 0 ]; do
+    case "$1" in
+        %u|%U) shift; set -- "$@" "$url" ;;
+        *) arg="$1"; shift; set -- "$@" "$arg" ;;
+    esac
+    args=$((args - 1))
+done
+env "$cmd" "$@"
+"#,
+                "xdg-open-sim",
+            ])
+            .arg(&desktop)
+            .arg(url)
+            .env("OKILUM_DESKTOP_PROBE", &receipt)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "xdg-open generic Exec dispatch failed: {status}"
+        );
+        assert_eq!(
+            fs::read_to_string(&receipt).unwrap().trim(),
+            url,
+            "okilum:// URL must reach the launcher intact"
         );
     }
 
@@ -860,6 +1022,11 @@ for section, target, expected in cases:
 
     #[test]
     fn stable_launcher_survives_a_move_and_falls_back_to_the_managed_install() {
+        if crate::tests::run_in_child(
+            "desktop::tests::stable_launcher_survives_a_move_and_falls_back_to_the_managed_install",
+        ) {
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let chosen = home.path().join("download $image.AppImage");
         let receipt = home.path().join("launched");
@@ -893,5 +1060,57 @@ for section, target, expected in cases:
             fs::read_to_string(&receipt).unwrap(),
             format!("{}\n--vault\nVault space\n", managed.display())
         );
+    }
+
+    #[test]
+    fn install_if_changed_detects_initial_write_repeat_and_updates() {
+        let home = tempfile::tempdir().unwrap();
+        let image = home.path().join("Okilum.AppImage");
+        fs::write(&image, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            install_if_changed(home.path(), &image).unwrap(),
+            "first install must report changed"
+        );
+        assert!(
+            !install_if_changed(home.path(), &image).unwrap(),
+            "unchanged repeat must report false"
+        );
+
+        let (desktop, icon) = paths(home.path()).unwrap();
+        fs::remove_file(&icon).unwrap();
+        assert!(
+            install_if_changed(home.path(), &image).unwrap(),
+            "restoring missing icon must report changed"
+        );
+        assert!(!install_if_changed(home.path(), &image).unwrap());
+
+        let mut content = fs::read_to_string(&desktop).unwrap();
+        content.push_str("# outdated entry\n");
+        fs::write(&desktop, content).unwrap();
+        assert!(
+            install_if_changed(home.path(), &image).unwrap(),
+            "updating desktop entry must report changed"
+        );
+        assert!(!install_if_changed(home.path(), &image).unwrap());
+    }
+
+    #[test]
+    fn desktop_mime_cache_stale_detects_missing_and_older_cache() {
+        use std::time::Duration;
+        let home = tempfile::tempdir().unwrap();
+        let image = home.path().join("Okilum.AppImage");
+        fs::write(&image, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o755)).unwrap();
+        install(home.path(), &image).unwrap();
+        let (desktop, _) = paths(home.path()).unwrap();
+        let cache = desktop.parent().unwrap().join("mimeinfo.cache");
+        assert!(desktop_mime_cache_stale(home.path()));
+        fs::write(&cache, b"cache").unwrap();
+        assert!(!desktop_mime_cache_stale(home.path()));
+        std::thread::sleep(Duration::from_millis(1100));
+        fs::write(&desktop, fs::read(&desktop).unwrap()).unwrap();
+        assert!(desktop_mime_cache_stale(home.path()));
     }
 }

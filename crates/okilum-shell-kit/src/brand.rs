@@ -11,8 +11,8 @@ use gpui::ElementId;
 use gpui::{px, rgb, svg, App, AssetSource, Hsla, SharedString, Styled, Svg};
 #[cfg(all(unix, feature = "brain"))]
 use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
-use gpui_component::input::projection::TaskCheckAnimation;
 use gpui_component::{highlighter::HighlightTheme, Colorize as _, Theme};
+use okilum_shell_editor::projection::TaskCheckAnimation;
 
 pub const SANS_FONT: &str = "Noto Sans";
 pub const MONO_FONT: &str = "Cascadia Code";
@@ -39,6 +39,7 @@ pub const READER_LOCK_ICON: &str = "icons/lock.svg";
 pub const READER_DOWNLOAD_ICON: &str = "icons/download.svg";
 pub const READER_OPEN_ICON: &str = "icons/arrow-up-right.svg";
 pub const READER_PIN_ICON: &str = "icons/pin.svg";
+pub const READER_VAULT_ICON: &str = "icons/vault.svg";
 pub const READER_CLOCK_ICON: &str = "icons/clock.svg";
 pub const READER_COLLAPSE_ICON: &str = "icons/chevrons-down-up.svg";
 pub const READER_EXPAND_ICON: &str = "icons/chevrons-up-down.svg";
@@ -49,7 +50,7 @@ pub const NOTE_WIDTH_NORMAL_ICON: &str = "icons/fold-horizontal.svg";
 pub const NOTE_WIDTH_FULL_ICON: &str = "icons/unfold-horizontal.svg";
 pub const CODE_VIEW_TABLE_ICON: &str = "icons/view-table.svg";
 pub const CODE_VIEW_TREE_ICON: &str = "icons/view-tree.svg";
-const IMAGES: [(&str, &[u8]); 50] = [
+const IMAGES: &[(&str, &[u8])] = &[
     (
         CODE_VIEW_TABLE_ICON,
         include_bytes!("../../okilum-shell/assets/icons/view-table.svg"),
@@ -139,6 +140,10 @@ const IMAGES: [(&str, &[u8]); 50] = [
         include_bytes!("../../okilum-shell/assets/icons/arrow-down-circle.svg"),
     ),
     (
+        "icons/spell-check.svg",
+        include_bytes!("../../okilum-shell/assets/icons/spell-check.svg"),
+    ),
+    (
         "icons/trash.svg",
         include_bytes!("../../okilum-shell/assets/icons/trash.svg"),
     ),
@@ -193,6 +198,10 @@ const IMAGES: [(&str, &[u8]); 50] = [
     (
         READER_PIN_ICON,
         include_bytes!("../../okilum-shell/assets/icons/pin.svg"),
+    ),
+    (
+        READER_VAULT_ICON,
+        include_bytes!("../../okilum-shell/assets/icons/vault.svg"),
     ),
     (
         READER_CLOCK_ICON,
@@ -264,6 +273,9 @@ impl AssetSource for Assets {
         // The full Lucide set for project icons (#1627), unpacked on first use.
         if path.starts_with(crate::lucide::ASSET_PREFIX) {
             return Ok(crate::lucide::load(path).map(Cow::Owned));
+        }
+        if path.starts_with(crate::file_glyph::ASSET_PREFIX) {
+            return Ok(crate::file_glyph::load(path).map(Cow::Owned));
         }
         gpui_kit_assets::Assets.load(path)
     }
@@ -1093,6 +1105,16 @@ fn contrast_ratio(a: Hsla, b: Hsla) -> f32 {
 /// Light / dark tint strength, chosen by Oleg from Linux frames (#1050).
 const TITLE_TINT_STRENGTH: (f32, f32) = (0.12, 0.18);
 
+/// Names the brand families on the theme. Called right after
+/// `gpui_component::init` too, so the toolkit's deferred probes for its
+/// platform-default UI and monospace fonts see an explicit choice and skip
+/// their font lookups on the start-up path (#3797).
+pub fn name_fonts(cx: &mut App) {
+    let t = Theme::global_mut(cx);
+    t.font_family = SANS_FONT.into();
+    t.mono_font_family = MONO_FONT.into();
+}
+
 /// Reapply after `Theme::sync_system_appearance` or `Theme::change`, which resets
 /// component colors. Code syntax colours come from the theme (#3156), else
 /// the toolkit's palette for the mode.
@@ -1109,10 +1131,9 @@ pub fn apply_theme(cx: &mut App) {
         None => {}
     }
     let syntax = syntax_theme(theme_id(cx), dark);
+    name_fonts(cx);
     let t = Theme::global_mut(cx);
     t.highlight_theme = syntax;
-    t.font_family = SANS_FONT.into();
-    t.mono_font_family = MONO_FONT.into();
     t.font_size = px(CHROME_FONT_SIZE);
     t.mono_font_size = px(MONO_FONT_SIZE);
     t.radius = px(CONTROL_RADIUS);
@@ -1197,7 +1218,6 @@ pub fn apply_theme(cx: &mut App) {
     t.group_box = p.surface;
     t.group_box_foreground = p.text;
     t.accordion = p.surface;
-    t.tiles = p.tile;
     t.drag_border = p.focus;
     t.drop_target = p.selected;
     t.progress_bar = p.accent;

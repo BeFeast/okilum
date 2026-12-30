@@ -86,13 +86,19 @@ Record actual results before estimating daily viewer, native safe save or update
 On Linux use rustup with the compiler pinned in `rust-toolchain.toml` and the
 `x86_64-pc-windows-msvc` target, plus clang/lld/llvm,
 `cargo-xwin` 0.23.1 and CairoSVG 2.8.2. Prepare and verify the pinned vendor using
-`scripts/vendor-setup.sh`, then run `scripts/build-windows-ci.sh`.
+`scripts/vendor-setup.sh`. From the same source revision on Windows, run
+`python scripts/gpui-0.3.0-setup.py --crate gpui_renderer_d3d11` and
+`python scripts/ci/windows-shaders.py compile . <shader-output>` with a Windows SDK
+that includes x64 `fxc.exe`. Transfer that output directory to Linux, set
+`GPUI_SHADERS_DIR` to its absolute path and run `scripts/build-windows-ci.sh`.
+Hosted CI produces the shader artifact from the requested source revision.
 
 The optimized `windows-diagnostic` profile inherits release settings and enables
-GPUI's existing runtime HLSL compiler through debug assertions. Offline release
-shaders require a Windows-hosted `fxc.exe` build script in this GPUI version; no
-GPUI core patch is applied. The compiler wrapper supplies a relative shader
-source path, and the ZIP includes the original pinned HLSL and its license. The LLVM resource wrapper preserves crate-relative manifest lookup.
+debug assertions. GPUI 0.3.0 embeds sixteen compiled D3D11 shaders. The build
+checks the shader artifact against the pinned HLSL SHA-256, and CI verifies that
+the executable contains each compiled shader before it can be packaged. The ZIP
+also includes the original pinned HLSL and its license. The LLVM resource wrapper
+preserves crate-relative manifest lookup.
 Toolkit icons are explicitly embedded even when debug assertions are enabled.
 Normal Linux and macOS release profiles are unchanged.
 The CI job uploads a ZIP and checksum as artifacts, without feed publication.

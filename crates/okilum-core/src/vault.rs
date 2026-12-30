@@ -1,4 +1,5 @@
 use crate::prose::prose_spans;
+use crate::text_encoding::{self, TextEncoding};
 use crate::vault_descriptor::{self, NestedBoundaries};
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -416,18 +417,24 @@ pub(crate) fn cloud_read_error(error: &std::io::Error) -> bool {
         .is_some_and(|source| source.is::<CloudPlaceholder>())
 }
 
-/// What a failed read of a note is called. `read_to_string` reports bytes that are not UTF-8 as
-/// `InvalidData`: the same fact a byte read followed by a UTF-8 check reports as
-/// [`DECODE_NOTE`], so a cold scan and an incremental one describe the same file the same way
-/// (and the Reader can say "text encoding", not "could not be read").
+/// Classify rooted read errors consistently across cold and incremental scans.
 fn read_failure_operation(error: &std::io::Error) -> &'static str {
-    if error.kind() == std::io::ErrorKind::InvalidData {
+    if unavailable_link_read_error(error) {
+        UNAVAILABLE_NOTE_LINK
+    } else if error.kind() == std::io::ErrorKind::InvalidData {
         DECODE_NOTE
     } else {
         "read note"
     }
 }
 
+fn unavailable_link_read_error(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|source| source.is::<crate::note_symlink::UnavailableNoteLink>())
+}
+
+#[cfg(test)]
 pub(crate) fn read_source(path: &Path) -> std::io::Result<String> {
     if cloud_placeholder(path) {
         return Err(std::io::Error::new(
@@ -435,14 +442,15 @@ pub(crate) fn read_source(path: &Path) -> std::io::Result<String> {
             CloudPlaceholder,
         ));
     }
-    std::fs::read_to_string(path)
+    text_encoding::editable_utf8(std::fs::read(path)?)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))
 }
 
-/// A display projection only: replacement characters never authorize a write.
+/// A display projection only. Editing requires a separate, exact source read.
 #[derive(Debug, Clone)]
 pub struct DisplayNote {
     pub text: String,
-    pub encoding_damaged: bool,
+    pub encoding: TextEncoding,
 }
 
 /// Preserve raw source bytes for Reader snapshots, including malformed UTF-8.
@@ -457,12 +465,40 @@ pub(crate) fn read_source_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
     std::fs::read(path)
 }
 
+pub fn read_note_source_bytes(vault_root: &Path, path: &Path) -> std::io::Result<Vec<u8>> {
+    crate::note_symlink::read_note_bytes(vault_root, path)
+}
+
+/// Read a bounded prefix through the same vault-relative open as a full note.
+pub fn read_note_source_prefix(
+    vault_root: &Path,
+    path: &Path,
+    limit: usize,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    crate::note_symlink::open_note(vault_root, path)?
+        .take(limit as u64)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 pub fn read_display_source(path: &Path) -> std::io::Result<DisplayNote> {
-    let bytes = read_source_bytes(path)?;
-    Ok(DisplayNote {
-        encoding_damaged: std::str::from_utf8(&bytes).is_err(),
-        text: String::from_utf8_lossy(&bytes).into_owned(),
-    })
+    Ok(display_note_from_bytes(&read_source_bytes(path)?))
+}
+
+pub(crate) fn display_note_from_bytes(bytes: &[u8]) -> DisplayNote {
+    let (text, encoding) = text_encoding::display(bytes);
+    DisplayNote {
+        text: text.into_owned(),
+        encoding,
+    }
+}
+
+fn read_display_in_vault(root: &Path, path: &Path) -> std::io::Result<DisplayNote> {
+    Ok(display_note_from_bytes(
+        &crate::note_symlink::read_note_bytes(root, path)?,
+    ))
 }
 
 /// Scan-admitted browser metadata. Identity is the complete root-relative path.
@@ -492,6 +528,7 @@ impl VaultEntry {
 /// The `operation` of an [`UnreadableEntry`] for a note that exists under its real name
 /// but whose bytes are not valid UTF-8.
 pub const DECODE_NOTE: &str = "decode note";
+const UNAVAILABLE_NOTE_LINK: &str = "read unavailable linked note";
 
 /// Cache tag for an unavailable cloud source, not an I/O failure.
 pub const CLOUD_PLACEHOLDER: &str = "cloud placeholder";
@@ -680,10 +717,27 @@ pub struct Vault {
     occupied_paths: HashSet<String>,
     non_directory_paths: HashSet<String>,
     symlink_paths: HashSet<String>,
+    unavailable_links: std::collections::BTreeSet<String>,
+    utf16_notes: std::collections::BTreeSet<String>,
     pub(crate) graph_root: Option<PathBuf>,
     pub(crate) graph_os_paths: std::sync::Arc<std::sync::Mutex<HashMap<String, Option<String>>>>,
     /// Attachment suffix lookup for this exact inventory (#2803).
     attachment_index: attachment_index::Slot,
+    directory_index: attachment_index::DirectorySlot,
+}
+
+fn available_link_candidates(
+    mut candidates: Vec<String>,
+    admits: &impl Fn(&str) -> bool,
+) -> Resolution {
+    candidates.retain(|path| admits(path));
+    match candidates.len() {
+        0 => Resolution::Unresolved,
+        1 => Resolution::Resolved {
+            path: candidates.remove(0),
+        },
+        _ => Resolution::Ambiguous { candidates },
+    }
 }
 
 impl Vault {
@@ -714,6 +768,8 @@ impl Vault {
             && self.occupied_paths == other.occupied_paths
             && self.non_directory_paths == other.non_directory_paths
             && self.symlink_paths == other.symlink_paths
+            && self.unavailable_links == other.unavailable_links
+            && self.utf16_notes == other.utf16_notes
             && self.graph_root == other.graph_root
     }
 
@@ -729,18 +785,24 @@ impl Vault {
         let mut vault = Self::scan_metadata_with(root, checkpoint)?;
         let mut unreadable = Vec::new();
         let mut cloud_placeholders = Vec::new();
-        vault.build_backlinks_from(checkpoint, |path| {
-            let path = root.join(path);
-            match read_display_source(&path) {
-                Ok(source) => {
-                    if source.encoding_damaged {
+        let mut utf16_notes = std::collections::BTreeSet::new();
+        vault.build_backlinks_from(checkpoint, |rel| {
+            let path = root.join(rel);
+            match crate::note_symlink::read_note_bytes(root, &path).and_then(|bytes| {
+                let (text, encoding) = text_encoding::decode_note(&bytes)?;
+                Ok((text.into_owned(), encoding))
+            }) {
+                Ok((text, encoding)) => {
+                    if encoding == TextEncoding::Utf16 {
+                        utf16_notes.insert(rel.to_owned());
+                    } else if encoding == TextEncoding::DamagedUtf8 {
                         unreadable.push(UnreadableEntry {
                             path,
                             operation: DECODE_NOTE,
-                            error: "Invalid UTF-8; displayed with replacement characters".into(),
+                            error: text_encoding::DAMAGED_UTF8.into(),
                         });
                     }
-                    Some(source.text)
+                    Some(text)
                 }
                 Err(error) if cloud_read_error(&error) || cloud_placeholder(&path) => {
                     cloud_placeholders.push(path);
@@ -756,6 +818,7 @@ impl Vault {
                 }
             }
         })?;
+        vault.utf16_notes = utf16_notes;
         vault.unreadable.extend(unreadable);
         vault.cloud_placeholders.extend(cloud_placeholders);
         vault.finish_scan_report();
@@ -768,7 +831,25 @@ impl Vault {
         root: &Path,
         checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
     ) -> Result<(Vault, HashMap<String, Vec<u8>>)> {
-        Self::scan_snapshot_read_with(root, checkpoint, &mut read_source_bytes)
+        Self::scan_snapshot_read_with(root, checkpoint, &mut |path| {
+            read_note_source_bytes(root, path)
+        })
+    }
+
+    /// [`Self::scan_snapshot_with`] for a process that never writes, such as
+    /// the headless `okilum probe` checks (#3771): it does not register the
+    /// vault's local writer scope in account state, so the scan leaves no file
+    /// behind. Never mutate the vault on the strength of this scan.
+    pub fn scan_snapshot_read_only_with(
+        root: &Path,
+        checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
+    ) -> Result<(Vault, HashMap<String, Vec<u8>>)> {
+        Self::scan_snapshot_scoped(
+            root,
+            checkpoint,
+            &mut |path| read_note_source_bytes(root, path),
+            false,
+        )
     }
 
     fn scan_snapshot_read_with(
@@ -776,30 +857,31 @@ impl Vault {
         checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
         read: &mut impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
     ) -> Result<(Vault, HashMap<String, Vec<u8>>)> {
-        let mut vault = Self::scan_metadata_with(root, checkpoint)?;
+        Self::scan_snapshot_scoped(root, checkpoint, read, true)
+    }
+
+    fn scan_snapshot_scoped(
+        root: &Path,
+        checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
+        read: &mut impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
+        writer_scope: bool,
+    ) -> Result<(Vault, HashMap<String, Vec<u8>>)> {
+        let mut vault = Self::scan_metadata_scoped(root, checkpoint, None, writer_scope)?;
         let mut sources = HashMap::with_capacity(vault.notes.len());
-        for (count, note) in vault.notes.iter().enumerate() {
+        for count in 0..vault.notes.len() {
             checkpoint("Reading notes", count)?;
-            let path = root.join(&note.path);
+            let rel = vault.notes[count].path.clone();
+            let path = root.join(&rel);
             if cloud_placeholder(&path) {
                 vault.cloud_placeholders.push(path);
                 continue;
             }
             let result = read(&path);
             match result {
-                Ok(bytes) => match std::str::from_utf8(&bytes) {
-                    Ok(_) => {
-                        sources.insert(note.path.clone(), bytes);
-                    }
-                    Err(error) => {
-                        vault.unreadable.push(UnreadableEntry {
-                            path,
-                            operation: DECODE_NOTE,
-                            error: error.to_string(),
-                        });
-                        sources.insert(note.path.clone(), bytes);
-                    }
-                },
+                Ok(bytes) => {
+                    vault.add_note_encoding(&rel, &bytes);
+                    sources.insert(rel, bytes);
+                }
                 Err(error) if cloud_read_error(&error) => vault.cloud_placeholders.push(path),
                 Err(error) => vault.unreadable.push(UnreadableEntry {
                     error: read_error(&path, &error),
@@ -812,7 +894,8 @@ impl Vault {
         vault.build_backlinks_from(checkpoint, |path| {
             sources
                 .get(path)
-                .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                .and_then(|bytes| text_encoding::decode_note(bytes).ok())
+                .map(|(text, _)| text.into_owned())
         })?;
         Ok((vault, sources))
     }
@@ -827,6 +910,25 @@ impl Vault {
     pub(crate) fn scan_metadata_with(
         root: &Path,
         checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
+    ) -> Result<Vault> {
+        Self::scan_metadata_capturing(root, checkpoint, None)
+    }
+
+    pub(crate) fn scan_metadata_capturing(
+        root: &Path,
+        checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
+        outside: Option<&mut crate::note_symlink::OutsideNoteLinks>,
+    ) -> Result<Vault> {
+        Self::scan_metadata_scoped(root, checkpoint, outside, true)
+    }
+
+    /// `writer_scope: false` skips registering the local writer scope, the only
+    /// account-state write of a scan; see [`Self::scan_snapshot_read_only_with`].
+    fn scan_metadata_scoped(
+        root: &Path,
+        checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
+        outside: Option<&mut crate::note_symlink::OutsideNoteLinks>,
+        writer_scope: bool,
     ) -> Result<Vault> {
         checkpoint("Discovering notes", 0)?;
         // Register the vault scope before a nested editor/publisher resolves it.
@@ -852,7 +954,7 @@ impl Vault {
         };
         #[cfg(not(windows))]
         let register_writer = true;
-        if register_writer {
+        if writer_scope && register_writer {
             okilum_write_authority::Authority::for_root(root).with_context(|| {
                 format!("Cannot establish local writer scope for {}", root.display())
             })?;
@@ -867,10 +969,16 @@ impl Vault {
         let mut vault = Self::scan_metadata_entries(
             root,
             checkpoint,
+            outside,
             std::iter::from_fn(|| loop {
                 let item = walk.next()?;
                 let Ok(entry) = &item else { return Some(item) };
                 if entry.depth() > 0 {
+                    if entry.file_type().is_dir()
+                        && crate::note_symlink::unfollowed_directory(entry.path())
+                    {
+                        walk.skip_current_dir();
+                    }
                     let relative = entry.path().strip_prefix(root).unwrap_or(entry.path());
                     if service_path(relative) {
                         if entry.file_type().is_dir() {
@@ -908,6 +1016,7 @@ impl Vault {
     fn scan_metadata_entries(
         root: &Path,
         checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
+        mut outside: Option<&mut crate::note_symlink::OutsideNoteLinks>,
         walker: impl IntoIterator<Item = walkdir::Result<walkdir::DirEntry>>,
     ) -> Result<Vault> {
         let folders = crate::vault_conventions::Folders::load(root);
@@ -922,6 +1031,7 @@ impl Vault {
         let mut occupied_paths = HashSet::new();
         let mut non_directory_paths = HashSet::new();
         let mut symlink_paths = HashSet::new();
+        let mut unavailable_links = std::collections::BTreeSet::new();
 
         for entry in walker {
             checkpoint("Discovering notes", notes.len())?;
@@ -958,13 +1068,39 @@ impl Vault {
                 continue;
             }
             if entry.file_type().is_dir() && !rel.is_empty() {
+                if crate::note_symlink::unfollowed_directory(path) {
+                    symlink_paths.insert(rel.link_key());
+                    continue;
+                }
                 entries.push(VaultEntry {
                     path: rel,
                     kind: EntryKind::Directory,
                 });
                 continue;
             }
-            if !entry.file_type().is_file() {
+            if entry.file_type().is_symlink() {
+                use crate::note_symlink::LinkKind;
+                match crate::note_symlink::classify(root, path) {
+                    LinkKind::Outside => {
+                        if let Some(snapshot) = outside.as_deref_mut() {
+                            if path
+                                .extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                            {
+                                snapshot.record(&rel, path);
+                            }
+                        }
+                        unavailable_links.insert(rel.clone());
+                    }
+                    LinkKind::Unavailable => {
+                        unavailable_links.insert(rel.clone());
+                    }
+                    LinkKind::Inside(_) => {}
+                    LinkKind::Plain | LinkKind::Directory => continue,
+                }
+                // Keep file links under their own path, including unavailable rows.
+                symlink_paths.remove(&rel.link_key());
+            } else if !entry.file_type().is_file() {
                 continue;
             }
             let ext = path
@@ -1055,20 +1191,21 @@ impl Vault {
             occupied_paths,
             non_directory_paths,
             symlink_paths,
+            unavailable_links,
+            utf16_notes: Default::default(),
             graph_root: None,
             graph_os_paths: Default::default(),
             attachment_index: Default::default(),
+            directory_index: Default::default(),
         })
     }
 
     /// Every note path in the vault is known, so a link can be resolved, and a missing target
     /// reported as missing, even though the inventory is not [`complete`](Self::inventory_complete).
     ///
-    /// A note that exists but is not valid UTF-8 is listed under its real name; only its
-    /// content is unusable, and it takes part in resolution and ambiguity like any other. That
-    /// is the only skipped entry that leaves the paths intact: a failed directory listing, a
-    /// cloud placeholder or an inventory still being scanned may hide paths, and an
-    /// incomplete inventory with no recorded reason is never trusted.
+    /// A note with invalid UTF-8 or an unavailable symlink target still has a known
+    /// identity. A failed directory listing, a cloud placeholder or an inventory still
+    /// being scanned may hide paths.
     pub fn paths_complete(&self) -> bool {
         self.inventory_complete
             || (self.inventory_scanned
@@ -1077,12 +1214,19 @@ impl Vault {
                 && self
                     .unreadable
                     .iter()
-                    .all(|entry| entry.operation == DECODE_NOTE))
+                    .all(|entry| matches!(entry.operation, DECODE_NOTE | UNAVAILABLE_NOTE_LINK)))
     }
 
     fn finish_scan_report(&mut self) {
         self.unreadable.sort_by(|a, b| a.path.cmp(&b.path));
         self.unreadable.dedup_by(|a, b| a.path == b.path);
+        self.unavailable_links.extend(
+            self.unreadable
+                .iter()
+                .filter(|item| item.operation == UNAVAILABLE_NOTE_LINK)
+                .filter_map(|item| item.path.strip_prefix(&self.root).ok())
+                .map(note_path),
+        );
         self.cloud_placeholders.sort();
         self.cloud_placeholders.dedup();
         self.inventory_complete &= self.unreadable.is_empty() && self.cloud_placeholders.is_empty();
@@ -1101,6 +1245,7 @@ impl Vault {
         self.occupied_paths.remove(&path.link_key());
         self.non_directory_paths.remove(&path.link_key());
         self.symlink_paths.remove(&path.link_key());
+        self.unavailable_links.remove(path);
         if present {
             self.occupied_paths.insert(path.link_key());
             self.non_directory_paths.insert(path.link_key());
@@ -1151,6 +1296,7 @@ impl Vault {
         self.occupied_paths.remove(&lower);
         self.non_directory_paths.remove(&lower);
         self.symlink_paths.remove(&lower);
+        self.unavailable_links.remove(path);
         if present {
             self.occupied_paths.insert(lower);
             self.non_directory_paths.insert(path.link_key());
@@ -1226,7 +1372,21 @@ impl Vault {
 
     /// Build only note identity from an already accepted inventory; performs no I/O.
     pub fn from_note_paths(paths: impl IntoIterator<Item = String>) -> Self {
-        let folders = crate::vault_conventions::defaults().clone();
+        Self::from_paths_with(paths, crate::vault_conventions::defaults().clone())
+    }
+
+    /// The vault at `root` before its inventory: only the given notes, but with
+    /// the layout its descriptor declares. Reads that one file.
+    pub fn before_inventory(root: &Path, paths: impl IntoIterator<Item = String>) -> Self {
+        let mut vault = Self::from_paths_with(paths, crate::vault_conventions::Folders::load(root));
+        vault.root = root.to_owned();
+        vault
+    }
+
+    fn from_paths_with(
+        paths: impl IntoIterator<Item = String>,
+        folders: std::sync::Arc<crate::vault_conventions::Folders>,
+    ) -> Self {
         Self::from_markdown_entries(
             paths.into_iter().map(|path| {
                 let kind = if folders.asset_content(&path) {
@@ -1266,9 +1426,12 @@ impl Vault {
             occupied_paths: HashSet::new(),
             non_directory_paths: HashSet::new(),
             symlink_paths: HashSet::new(),
+            unavailable_links: Default::default(),
+            utf16_notes: Default::default(),
             graph_root: None,
             graph_os_paths: Default::default(),
             attachment_index: Default::default(),
+            directory_index: Default::default(),
         };
         for entry in entries {
             let path = &entry.path;
@@ -1356,6 +1519,12 @@ impl Vault {
         let mut cloud_pending = false;
         let boundaries = vault_descriptor::declared_boundaries(root);
         for entry in WalkDir::new(root).into_iter().filter_entry(|e| {
+            if e.depth() > 0
+                && e.file_type().is_dir()
+                && crate::note_symlink::unfollowed_directory(e.path())
+            {
+                return false;
+            }
             let relative = e.path().strip_prefix(root).unwrap_or(e.path());
             e.depth() == 0
                 || (!service_path(relative)
@@ -1377,13 +1546,16 @@ impl Vault {
                 cloud_pending = true;
                 continue;
             }
-            if entry.file_type().is_file()
+            let note_file = entry.file_type().is_file()
+                || (entry.file_type().is_symlink()
+                    && crate::note_symlink::lists_as_file(root, entry.path()));
+            if note_file
                 && entry
                     .path()
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("md"))
             {
-                if read_display_source(entry.path()).is_ok() {
+                if read_display_in_vault(root, entry.path()).is_ok() {
                     return Ok(Discovery::Found(note_path(
                         entry.path().strip_prefix(root)?,
                     )));
@@ -1467,21 +1639,60 @@ impl Vault {
 
     pub fn read_note(&self, rel: &str) -> Result<String> {
         anyhow::ensure!(!service_path(Path::new(rel)), "Service files are not notes");
-        Ok(self.read_note_display(rel)?.text)
+        crate::open_diagnostics::fs(|| {
+            let bytes = read_note_source_bytes(&self.root, &self.root.join(rel))?;
+            Ok::<_, std::io::Error>(text_encoding::decode_note(&bytes)?.0.into_owned())
+        })
+        .with_context(|| format!("read {rel}"))
     }
 
     pub fn read_note_display(&self, rel: &str) -> Result<DisplayNote> {
         anyhow::ensure!(!service_path(Path::new(rel)), "Service files are not notes");
-        crate::open_diagnostics::fs(|| read_display_source(&self.root.join(rel)))
+        let path = self.root.join(rel);
+        crate::open_diagnostics::fs(|| read_display_in_vault(&self.root, &path))
             .with_context(|| format!("read {rel}"))
     }
 
     /// Encoding information captured with a cached display source.
-    pub fn note_encoding_damaged(&self, rel: &str) -> bool {
+    pub fn note_encoding(&self, rel: &str) -> TextEncoding {
+        if self.utf16_notes.contains(rel) {
+            return TextEncoding::Utf16;
+        }
         let path = self.root.join(rel);
-        self.unreadable.iter().any(|item| {
+        if let Some(item) = self.unreadable.iter().find(|item| {
             item.path == path && is_note_encoding_diagnostic(item.operation, &item.error)
-        })
+        }) {
+            if item.error == text_encoding::DAMAGED_UTF8 {
+                TextEncoding::DamagedUtf8
+            } else {
+                TextEncoding::Unsupported
+            }
+        } else {
+            TextEncoding::Utf8
+        }
+    }
+
+    fn record_note_encoding(&mut self, rel: &str, bytes: &[u8]) {
+        let path = self.root.join(rel);
+        self.unreadable.retain(|item| {
+            item.path != path || !is_note_encoding_diagnostic(item.operation, &item.error)
+        });
+        self.utf16_notes.remove(rel);
+        self.add_note_encoding(rel, bytes);
+    }
+
+    fn add_note_encoding(&mut self, rel: &str, bytes: &[u8]) {
+        let decoded = text_encoding::decode_note(bytes);
+        if matches!(decoded, Ok((_, TextEncoding::Utf16))) {
+            self.utf16_notes.insert(rel.to_owned());
+        }
+        if let Some(error) = text_encoding::note_encoding_warning(&decoded) {
+            self.unreadable.push(UnreadableEntry {
+                path: self.root.join(rel),
+                operation: DECODE_NOTE,
+                error: error.into(),
+            });
+        }
     }
 
     /// Resolve a wikilink target ("Note", "Dir/Note", "Note#Heading", with any
@@ -1507,6 +1718,15 @@ impl Vault {
     /// by suffix instead would answer with whichever unrelated note happened to
     /// end in `ops/signoff`.
     pub fn resolve_from(&self, target: &str, from_note: &str) -> Resolution {
+        self.resolve_from_admitting(target, from_note, &|path| self.link_target_available(path))
+    }
+
+    pub(crate) fn resolve_from_admitting(
+        &self,
+        target: &str,
+        from_note: &str,
+        admits: &impl Fn(&str) -> bool,
+    ) -> Resolution {
         if self.nested_boundary(from_note).is_some() {
             return Resolution::Unresolved;
         }
@@ -1527,25 +1747,26 @@ impl Vault {
                 .cloned()
                 .collect();
             match candidates.as_slice() {
-                [path] => return Resolution::Resolved { path: path.clone() },
                 [] => {}
-                _ => return Resolution::Ambiguous { candidates },
+                _ => return available_link_candidates(candidates, admits),
             }
         }
         if let Some(graph) = self.published_graph() {
-            return self.distinct_identity(self.resolve_published(
-                target,
-                from_note,
-                &graph.alias_map,
-            ));
+            return self.distinct_identity(
+                self.resolve_published(target, from_note, &graph.alias_map),
+                admits,
+            );
         }
         match self.resolve_from_ref(target, from_note) {
-            ResolutionRef::Resolved(path) => self.distinct_identity(Resolution::Resolved {
-                path: path.to_owned(),
-            }),
-            ResolutionRef::Ambiguous(candidates) => Resolution::Ambiguous {
-                candidates: candidates.to_vec(),
-            },
+            ResolutionRef::Resolved(path) => self.distinct_identity(
+                Resolution::Resolved {
+                    path: path.to_owned(),
+                },
+                admits,
+            ),
+            ResolutionRef::Ambiguous(candidates) => {
+                available_link_candidates(candidates.to_vec(), admits)
+            }
             ResolutionRef::Unresolved => Resolution::Unresolved,
         }
     }
@@ -1553,9 +1774,17 @@ impl Vault {
     /// A resolved note whose key is shared by another file is ambiguous. On a
     /// filesystem that stores both an NFC and an NFD spelling (or two cases) of
     /// one name, the key cannot tell them apart and neither may win silently.
-    fn distinct_identity(&self, resolution: Resolution) -> Resolution {
-        let Resolution::Resolved { path } = &resolution else {
-            return resolution;
+    fn distinct_identity(
+        &self,
+        resolution: Resolution,
+        admits: &impl Fn(&str) -> bool,
+    ) -> Resolution {
+        let path = match resolution {
+            Resolution::Resolved { path } => path,
+            Resolution::Ambiguous { candidates } => {
+                return available_link_candidates(candidates, admits);
+            }
+            Resolution::Unresolved => return Resolution::Unresolved,
         };
         let key = path.link_key();
         let key = key.trim_end_matches(".md");
@@ -1567,11 +1796,21 @@ impl Vault {
             .filter(|candidate| candidate.link_key().trim_end_matches(".md") == key)
             .cloned()
             .collect();
-        if same.len() > 1 {
-            Resolution::Ambiguous { candidates: same }
+        if same.is_empty() {
+            available_link_candidates(vec![path], admits)
         } else {
-            resolution
+            available_link_candidates(same, admits)
         }
+    }
+
+    pub(crate) fn link_target_available(&self, path: &str) -> bool {
+        !self.note_link_is_unavailable(path)
+    }
+
+    /// Name-only navigation can list unavailable notes without resolving them
+    /// as document-link destinations or claiming that they have indexed text.
+    pub fn note_link_is_unavailable(&self, path: &str) -> bool {
+        self.unavailable_links.contains(path)
     }
 
     /// Same identity rules as `resolve_from`, with borrowed candidate storage.
@@ -1650,19 +1889,36 @@ impl Vault {
         let Some(path) = crate::document_links::markdown_path(self, path) else {
             return Resolution::Unresolved;
         };
-        self.resolve_markdown_path(path.as_ref(), from, false)
+        self.resolve_markdown_admitting(path.as_ref(), from, false, &|path| {
+            self.link_target_available(path)
+        })
     }
 
     /// Render-time identity lookup over the captured inventory. Never probes a
     /// filesystem path; local-file verification remains a separate operation.
     pub(crate) fn resolve_markdown_indexed(&self, path: &str, from: &str) -> Resolution {
         let _phase = crate::open_diagnostics::phase("markdown_index_lookup");
-        self.resolve_markdown_path(path, from, true)
+        self.resolve_markdown_admitting(path, from, true, &|path| self.link_target_available(path))
     }
 
-    fn resolve_markdown_path(&self, path: &str, from: &str, indexed: bool) -> Resolution {
-        if self.nested_boundary(from).is_some() {
-            return Resolution::Unresolved;
+    pub(crate) fn resolve_markdown_admitting(
+        &self,
+        path: &str,
+        from: &str,
+        indexed: bool,
+        admits: &impl Fn(&str) -> bool,
+    ) -> Resolution {
+        if let Some((nested_root, _)) = self.nested_boundary(from) {
+            // The outer inventory does not index a nested vault, but its notes
+            // open from the tree. Their relative links name files of that
+            // nested vault only (#3950); render-time lookups never probe.
+            if indexed {
+                return Resolution::Unresolved;
+            }
+            return self
+                .resolve_nested_markdown(path, from, nested_root)
+                .filter(|path| admits(path))
+                .map_or(Resolution::Unresolved, |path| Resolution::Resolved { path });
         }
         let key = path.link_key();
         let key = key.strip_suffix(".md").unwrap_or(&key);
@@ -1678,13 +1934,7 @@ impl Vault {
                 .cloned()
                 .collect();
             candidates.sort();
-            match candidates.len() {
-                0 => Resolution::Unresolved,
-                1 => Resolution::Resolved {
-                    path: candidates.remove(0),
-                },
-                _ => Resolution::Ambiguous { candidates },
-            }
+            available_link_candidates(candidates, admits)
         };
         if self.single_file && !indexed {
             let candidate = if path.starts_with('/') {
@@ -1775,13 +2025,7 @@ impl Vault {
             })
             .cloned()
             .collect();
-        match candidates.len() {
-            0 => Resolution::Unresolved,
-            1 => Resolution::Resolved {
-                path: candidates[0].clone(),
-            },
-            _ => Resolution::Ambiguous { candidates },
-        }
+        available_link_candidates(candidates, admits)
     }
 
     pub(crate) fn graph_alias_path(&self, path: &Path) -> bool {
@@ -1799,6 +2043,98 @@ impl Vault {
                 .ancestors()
                 .skip(1)
                 .any(|parent| self.non_directory_paths.contains(&note_path(parent)))
+    }
+
+    pub(crate) fn find_directory(&self, key: &str, exact_rel: &str, from: &str) -> Option<String> {
+        if self.paths_complete()
+            && !self.occupied_paths.is_empty()
+            && (!self.occupied_paths.contains(key) || self.non_directory_paths.contains(key))
+        {
+            return None;
+        }
+        let index = self.directory_index();
+        let matches: Vec<&String> = index
+            .paths(self, key)
+            .filter(|path| !self.crosses_nested_boundary(Path::new(path), from))
+            .collect();
+        match matches.as_slice() {
+            [only] => Some((*only).clone()),
+            many if many.len() > 1 => many
+                .iter()
+                .find(|path| path.as_str() == exact_rel)
+                .map(|path| (*path).clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether a note exists at the exact vault-relative key (no root or suffix
+    /// fallback). Used so `X` without a slash gives way only to its direct
+    /// neighbour `X.md` (#4534).
+    pub(crate) fn has_direct_note(&self, key_without_md: &str) -> bool {
+        let bucket = key_without_md
+            .rsplit('/')
+            .next()
+            .unwrap_or(key_without_md)
+            .trim_end_matches(".md");
+        self.suffix_map
+            .get(bucket)
+            .into_iter()
+            .flatten()
+            .any(|path| {
+                path.link_key().strip_suffix(".md") == Some(key_without_md)
+                    && self.link_target_available(path)
+            })
+    }
+
+    pub(crate) fn is_directory_symlink(&self, key: &str) -> bool {
+        !self.symlink_paths.is_empty()
+            && self.symlink_paths.contains(key)
+            && self.directory_index().is_directory_symlink(key)
+    }
+
+    /// A Markdown link written in a note of a nested vault names a file of that
+    /// same nested vault, verified on disk (#3950). The outer inventory has no
+    /// entries there, so there is no suffix or root-namesake fallback. A leading
+    /// `/` starts at the nested vault's own root. The result is the on-disk
+    /// spelling, so a case-insensitive file system opens the real note.
+    fn resolve_nested_markdown(&self, path: &str, from: &str, nested_root: &str) -> Option<String> {
+        if path.is_empty() || path.contains(['\0', '\\', ':']) {
+            return None;
+        }
+        let (mut parts, rest): (Vec<&str>, &str) = match path.strip_prefix('/') {
+            Some(rest) => (nested_root.split('/').collect(), rest),
+            None => {
+                let mut parts: Vec<&str> = from.split('/').collect();
+                parts.pop();
+                (parts, path)
+            }
+        };
+        for segment in rest.split('/') {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    parts.pop()?;
+                }
+                other => parts.push(other),
+            }
+        }
+        let relative = parts.join("/");
+        if !Path::new(&relative)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+        {
+            return None;
+        }
+        if self.crosses_nested_boundary(Path::new(&relative), from) {
+            return None;
+        }
+        let real = crate::open_diagnostics::fs(|| self.root.join(&relative).canonicalize()).ok()?;
+        if !crate::open_diagnostics::fs(|| real.is_file()) {
+            return None;
+        }
+        let root = crate::open_diagnostics::fs(|| self.root.canonicalize()).ok()?;
+        let real = real.strip_prefix(&root).ok()?;
+        (!self.crosses_nested_boundary(real, from)).then(|| note_path(real))
     }
 
     /// Apply a `./` `../` target to the directory of `from_note`, yielding a
@@ -1974,6 +2310,7 @@ impl Vault {
             sorted(&self.occupied_paths),
             sorted(&self.non_directory_paths),
             sorted(&self.symlink_paths),
+            &self.unavailable_links,
         ))
         .expect("serializable link inventory");
         format!("{:x}", Sha256::digest(bytes))
@@ -2493,7 +2830,7 @@ mod browser_inventory_tests {
             "The error-injection positive control must fire"
         );
         let entries = std::iter::once(failure).chain(WalkDir::new(&root));
-        let vault = Vault::scan_metadata_entries(&root, &mut |_, _| Ok(()), entries).unwrap();
+        let vault = Vault::scan_metadata_entries(&root, &mut |_, _| Ok(()), None, entries).unwrap();
         assert!(vault.inventory_scanned);
         assert!(!vault.inventory_complete);
         assert_eq!(vault.notes.len(), 1);
@@ -2705,7 +3042,7 @@ mod preimage_visibility_tests {
                 .all(|entry| entry.path != root.join("._Note.md")),
             "metadata is excluded before it can become an encoding diagnostic"
         );
-        assert!(!vault.note_encoding_damaged("._Note.md"));
+        assert!(!vault.note_encoding("._Note.md").read_only());
         assert!(
             vault.read_note_display("._Note.md").is_err(),
             "explicit display cannot offer Repair for a sidecar"
@@ -2714,7 +3051,8 @@ mod preimage_visibility_tests {
             vault
                 .read_note_display("Damaged.md")
                 .unwrap()
-                .encoding_damaged,
+                .encoding
+                .read_only(),
             "positive control: genuine invalid UTF-8 remains repairable"
         );
         let cached = Vault::from_note_paths(["._Note.md".into(), "Note.md".into()]);
@@ -2880,6 +3218,140 @@ mod quick_attachment_receipt_tests {
             vault.resolve_asset("Снимок экрана.PNG", "note.md"),
             Some(root.join(unicode)),
             "match the full-vault Unicode filename lookup while retaining exact path bytes"
+        );
+    }
+}
+
+impl Vault {
+    /// Returns true when scan diagnostics indicate the network vault root itself
+    /// is unavailable rather than a single denied child entry under an online share.
+    pub fn network_root_unavailable(&self) -> bool {
+        self.network_root_unavailable_with_probe(probe_root_readable)
+    }
+
+    fn network_root_unavailable_with_probe(
+        &self,
+        mut root_readable: impl FnMut(&Path) -> bool,
+    ) -> bool {
+        let mut probed: Option<bool> = None;
+        self.unreadable.iter().any(|item| {
+            if item.path != self.root {
+                return false;
+            }
+            // Linux CIFS/SMB can report EACCES on a denied child entry under `root`
+            // with `path == root` during `enumerate entry`. An SMB session revoked
+            // mid-readdir after some notes were collected produces the same shape,
+            // so probe `self.root` directly before concluding the share is online.
+            let child_denied_during_walk = !self.notes.is_empty()
+                && item.operation == "enumerate entry"
+                && is_permission_denied_error(&item.error)
+                && *probed.get_or_insert_with(|| root_readable(&self.root));
+            !child_denied_during_walk
+        })
+    }
+}
+
+fn probe_root_readable(root: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    entries.into_iter().any(|entry| entry.is_ok())
+}
+
+fn is_permission_denied_error(error: &str) -> bool {
+    error.contains("Permission denied")
+        || error.contains("Access is denied")
+        || has_exact_os_error(error, 13)
+}
+
+fn has_exact_os_error(error: &str, code: i32) -> bool {
+    let mut rest = error;
+    while let Some(index) = rest.find("os error ") {
+        rest = &rest[index + "os error ".len()..];
+        let digits_len = rest
+            .bytes()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if digits_len > 0 && rest[..digits_len].parse::<i32>().ok() == Some(code) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod network_root_unavailable_tests {
+    use super::*;
+
+    #[test]
+    fn network_root_unavailable_allows_denied_child_entry_when_notes_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("00-Index.md"), "# Index\n").unwrap();
+        let root = dir.path().to_path_buf();
+        let mut vault = Vault::from_note_paths(["00-Index.md".into()]);
+        vault.root = root.clone();
+        vault.unreadable.push(UnreadableEntry {
+            path: root,
+            operation: "enumerate entry",
+            error: "Permission denied (os error 13)".into(),
+        });
+        assert!(!vault.network_root_unavailable());
+
+        vault.unreadable[0].error = "Input/output error (os error 5)".into();
+        assert!(vault.network_root_unavailable());
+
+        vault.unreadable[0].error = "Permission denied (os error 13)".into();
+        vault.notes.clear();
+        assert!(vault.network_root_unavailable());
+    }
+
+    #[test]
+    fn network_root_unavailable_rejects_os_error_130_family() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("00-Index.md"), "# Index\n").unwrap();
+        let root = dir.path().to_path_buf();
+        for error in [
+            "Owner died (os error 130)",
+            "State not recoverable (os error 131)",
+            "Operation not possible due to RF-kill (os error 132)",
+            "Memory page has hardware error (os error 133)",
+        ] {
+            let mut vault = Vault::from_note_paths(["00-Index.md".into()]);
+            vault.root = root.clone();
+            vault.unreadable.push(UnreadableEntry {
+                path: root.clone(),
+                operation: "enumerate entry",
+                error: error.into(),
+            });
+            assert!(
+                vault.network_root_unavailable(),
+                "must treat {error} as root unavailable"
+            );
+        }
+    }
+
+    #[test]
+    fn network_root_unavailable_detects_revoked_root_after_partial_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_root = dir.path().join("revoked-smb-session");
+        let mut vault = Vault::from_note_paths(["00-Index.md".into()]);
+        vault.root = missing_root.clone();
+        vault.unreadable.push(UnreadableEntry {
+            path: missing_root,
+            operation: "enumerate entry",
+            error: "Permission denied (os error 13)".into(),
+        });
+        assert!(
+            vault.network_root_unavailable(),
+            "revoked/unreadable root must be treated as unavailable even with partial notes"
+        );
+        assert!(
+            vault.network_root_unavailable_with_probe(|_| false),
+            "failed root probe must mark vault unavailable"
+        );
+        assert!(
+            !vault.network_root_unavailable_with_probe(|_| true),
+            "readable root probe confirms denied child entry only"
         );
     }
 }

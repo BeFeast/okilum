@@ -319,6 +319,7 @@ fn t3_picker_groups_by_pin_and_root_and_searches_repository_and_vault_path() {
                 vault_name: resolved.as_ref().map(|v| v.name.clone()),
                 linked_vault_issue: None,
                 workspace_root: Some(row.workspace_root.clone()),
+                local_workspace: None,
                 sort_name: None,
                 cadence: None,
                 archived: false,
@@ -412,7 +413,7 @@ fn t3_picker_recognizes_known_and_marked_vaults() {
     let fixture = tempfile::tempdir().unwrap();
     let base = fixture.path().canonicalize().unwrap();
     let open_vault = base.join("Grove");
-    let sap_vault = base.join("SAP").join("vault");
+    let work_vault = base.join("Work").join("vault");
     let closed_vault = base.join("ArchiveBrain");
     let closed_sub = closed_vault.join("Dev");
     let obsidian_vault = base.join("ObsidianNotes");
@@ -421,7 +422,7 @@ fn t3_picker_recognizes_known_and_marked_vaults() {
     let plain_repo = base.join("code-repo");
     for dir in [
         &open_vault,
-        &sap_vault,
+        &work_vault,
         &closed_sub,
         &obsidian_sub,
         &okilum_marked,
@@ -439,10 +440,10 @@ fn t3_picker_recognizes_known_and_marked_vaults() {
     std::fs::create_dir(plain_repo.join(".git")).unwrap();
     std::fs::write(plain_repo.join("README.md"), "# Code repo\n").unwrap();
 
-    let known_vaults = vec![sap_vault.clone(), closed_vault.clone()];
+    let known_vaults = vec![work_vault.clone(), closed_vault.clone()];
 
     let raw: Vec<crate::Project> = serde_json::from_value(json!([
-        {"id":"sap", "title":"SAP Work", "workspaceRoot":&sap_vault},
+        {"id":"work", "title":"Office Work", "workspaceRoot":&work_vault},
         {"id":"dev", "title":"Dev", "workspaceRoot":&closed_sub},
         {"id":"obs", "title":"Obsidian Root", "workspaceRoot":&obsidian_vault},
         {"id":"music", "title":"Music", "workspaceRoot":&obsidian_sub},
@@ -468,6 +469,7 @@ fn t3_picker_recognizes_known_and_marked_vaults() {
                 vault_name: resolved.as_ref().map(|v| v.name.clone()),
                 linked_vault_issue: None,
                 workspace_root: Some(row.workspace_root.clone()),
+                local_workspace: None,
                 sort_name: None,
                 cadence: None,
                 archived: false,
@@ -491,8 +493,8 @@ fn t3_picker_recognizes_known_and_marked_vaults() {
         .collect::<Vec<_>>();
 
     let by_id: BTreeMap<String, &T3Entry> = entries.iter().map(|e| (e.id.clone(), e)).collect();
-    assert_eq!(by_id["sap"].vault_root.as_ref(), Some(&sap_vault));
-    assert_eq!(by_id["sap"].group, Group::Brain);
+    assert_eq!(by_id["work"].vault_root.as_ref(), Some(&work_vault));
+    assert_eq!(by_id["work"].group, Group::Brain);
     assert_eq!(by_id["dev"].vault_root.as_ref(), Some(&closed_vault));
     assert_eq!(by_id["dev"].vault_folder.as_ref(), Some(&closed_sub));
     assert_eq!(by_id["dev"].group, Group::Brain);
@@ -513,7 +515,7 @@ fn t3_picker_recognizes_known_and_marked_vaults() {
         .filter_map(|r| Some((r.key.t3_id?, r.location)))
         .collect();
 
-    assert_eq!(locations["sap"], "vault");
+    assert_eq!(locations["work"], "vault");
     assert_eq!(locations["dev"], "ArchiveBrain/Dev");
     assert_eq!(locations["obs"], "ObsidianNotes");
     assert_eq!(locations["music"], "ObsidianNotes/Music");
@@ -558,6 +560,7 @@ fn t3_search_matches_folder_vault_root_segments_diacritics_threads_and_linked_en
         vault_name: None,
         linked_vault_issue: None,
         workspace_root: Some(vault.to_string_lossy().into_owned()),
+        local_workspace: None,
         sort_name: None,
         cadence: None,
         archived: false,
@@ -583,6 +586,7 @@ fn t3_search_matches_folder_vault_root_segments_diacritics_threads_and_linked_en
         vault_name: None,
         linked_vault_issue: None,
         workspace_root: Some("/Users/oleg/work/Проекты/Ёлка".into()),
+        local_workspace: None,
         sort_name: None,
         cadence: None,
         archived: false,
@@ -608,6 +612,7 @@ fn t3_search_matches_folder_vault_root_segments_diacritics_threads_and_linked_en
         vault_name: None,
         linked_vault_issue: None,
         workspace_root: Some("/home/god/vaults/grove".into()),
+        local_workspace: None,
         sort_name: None,
         cadence: None,
         archived: false,
@@ -643,6 +648,7 @@ fn t3_search_matches_folder_vault_root_segments_diacritics_threads_and_linked_en
         vault_name: None,
         linked_vault_issue: None,
         workspace_root: Some("/home/god/Developer/src/karaoke".into()),
+        local_workspace: None,
         sort_name: None,
         cadence: None,
         archived: false,

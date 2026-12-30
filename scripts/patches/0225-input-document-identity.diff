@@ -1,0 +1,80 @@
+diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
+index f5483dd..36861de 100644
+--- a/crates/base/src/input/base/state.rs
++++ b/crates/base/src/input/base/state.rs
+@@ -209,6 +209,13 @@ pub fn take_materialized_value_bytes() -> usize {
+     MATERIALIZED_VALUE_BYTES.with(|count| count.replace(0))
+ }
+ 
++/// A document identity no other state of this process has had. Zero is never
++/// returned: attribution spans without a document use it.
++fn next_document_id() -> u64 {
++    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
++    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
++}
++
+ pub(super) const CONTEXT: &str = "Input";
+ 
+ pub(crate) fn init(cx: &mut App) {
+@@ -596,6 +603,8 @@ pub struct InputBaseState<M: InputModeKind> {
+     pub(super) pending_token: Option<super::InlineToken>,
+     pub(super) replaying_history: bool,
+     pub(super) validated_token_edit: bool,
++    /// See [`Self::document_id`].
++    document_id: u64,
+     pub(super) document_revision: u64,
+     /// The document and decorations revisions, and whether masked, that soft wrap's font
+     /// spans were last worked out from. See `sync_font_spans`.
+@@ -1403,6 +1412,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+             pending_token: None,
+             replaying_history: false,
+             validated_token_edit: false,
++            document_id: next_document_id(),
+             document_revision: 0,
+             font_spans_key: None,
+             token_presentation: Default::default(),
+@@ -12397,6 +12407,28 @@ mod tests {
+         }
+     }
+ 
++    /// A state built in the memory of a replaced one is a different document,
++    /// while edits and `set_value` keep the identity.
++    #[gpui::test]
++    fn test_document_id_is_not_reused_with_the_state_memory(cx: &mut TestAppContext) {
++        let input_view = InputView::build_editor(cx, |state| state);
++        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
++        let input = input_view.input;
++
++        cx.update(|window, cx| {
++            input.update(cx, |state, cx| {
++                let first = state.document_id();
++                assert_ne!(first, 0);
++                state.set_value("replaced", window, cx);
++                state.replace_text_in_ranges(&[(8..8, "?".to_string())], window, cx);
++                assert_eq!(state.document_id(), first);
++
++                *state = InputBaseState::<EditorMode>::new(window, cx);
++                assert_ne!(state.document_id(), first);
++            });
++        });
++    }
++
+     /// One keypress records a single edit with the text right after it.
+     #[gpui::test]
+     fn test_last_input_edits_single_insert(cx: &mut TestAppContext) {
+@@ -18601,6 +18633,15 @@ impl InputBaseState<crate::input::EditorMode> {
+         self.display_map.fold_candidates()
+     }
+ 
++    /// Identity of this state's document, fixed for the life of the state.
++    ///
++    /// Unique within the process and never reused, unlike the state's address:
++    /// a state created after another one is dropped can occupy the same
++    /// memory. Pair it with [`Self::document_revision`] to name one revision.
++    pub fn document_id(&self) -> u64 {
++        self.document_id
++    }
++
+     /// Monotonic document revision incremented on every text mutation.
+     pub fn document_revision(&self) -> u64 {
+         self.document_revision

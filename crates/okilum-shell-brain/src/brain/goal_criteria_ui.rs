@@ -1,6 +1,7 @@
 //! A bounded goal review; durable saves belong to the existing source editor.
 use super::*;
 use okilum_core::goal_criteria::{self, CriterionEdit};
+use okilum_shell_kit::wrapped_label::wrapped_label;
 
 struct Row {
     id: String,
@@ -372,10 +373,11 @@ impl BrainView {
                     ("Proposed source", "proposed"),
                 ] {
                     panel = panel.child(div().text_sm().child(label)).child(
-                        div().text_sm().whitespace_normal().child(
+                        div().text_sm().whitespace_normal().child(wrapped_label(
+                            side,
                             decode_source(&conflict[side])
                                 .unwrap_or_else(|_| "Source is unavailable".into()),
-                        ),
+                        )),
                     );
                 }
             }
@@ -466,7 +468,7 @@ mod tests {
             !initially_visible,
             "positive control: long conflict needs scrolling"
         );
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: panel.center(),
             delta: ScrollDelta::Pixels(point(px(0.), px(-100_000.))),
             ..Default::default()

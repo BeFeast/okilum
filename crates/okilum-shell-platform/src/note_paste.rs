@@ -119,6 +119,103 @@ impl Outbox {
 }
 pub type PasteOutbox = Arc<Mutex<Outbox>>;
 
+/// What a paste that inserted nothing tells the user (#1602, #4532); it is
+/// never silent — including a second paste while the first is still reading.
+pub fn paste_failure_text(error: &ClipboardReadError, image: bool) -> Option<&'static str> {
+    use ClipboardReadError as E;
+    Some(match error {
+        E::Unavailable if image => "Images can’t be pasted into a note yet, only text.",
+        E::Unavailable => "Nothing to paste: the clipboard has no text or image.",
+        E::Busy => "Previous paste is still running — paste again in a moment.",
+        E::Cancelled => "Paste was cancelled. Click in the note and paste again.",
+        E::Timeout => "The clipboard didn’t answer in time. Paste again.",
+        E::TooLarge => "The clipboard text is too large to paste.",
+        E::InvalidUtf8 => "The clipboard text isn’t valid UTF-8, so it wasn’t pasted.",
+        E::ChangedOffer => "The clipboard changed while pasting. Paste again.",
+        E::Unsupported | E::AmbiguousSeat => "Paste isn’t available here.",
+        E::Io => "The clipboard couldn’t be read.",
+    })
+}
+
+/// Show the paste failure notice (transient for `Busy`, error otherwise).
+pub fn show_paste_failure(
+    error: &ClipboardReadError,
+    image: bool,
+    window: &mut gpui::Window,
+    cx: &mut App,
+) {
+    if let Some(text) = paste_failure_text(error, image) {
+        if matches!(error, ClipboardReadError::Busy) {
+            crate::reader_toast::transient(text, window, cx);
+        } else {
+            crate::reader_toast::error(text, window, cx);
+        }
+    }
+}
+
+/// Drop guard paired with `EditorState::set_exact_clipboard_orphaned_cancel`
+/// so leaving the editor during an async clipboard read still shows the
+/// cancelled notice (#4532).
+pub struct EditingLiveGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for EditingLiveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub fn install_orphaned_cancel_guard(
+    input: &gpui::Entity<gpui_component::input::EditorState>,
+    cx: &mut App,
+) -> EditingLiveGuard {
+    let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let check = live.clone();
+    input.update(cx, |state, _| {
+        state.set_exact_clipboard_orphaned_cancel(Some(std::rc::Rc::new(move |window, cx| {
+            if !check.load(std::sync::atomic::Ordering::Acquire) {
+                diagnostic_error!("Paste: nothing inserted (Cancelled; editor closed)");
+                show_paste_failure(&ClipboardReadError::Cancelled, false, window, cx);
+            }
+        })));
+    });
+    EditingLiveGuard(live)
+}
+
+/// On the background read path, retake a follow-up's [`anchor::Anchor`] from
+/// the text at read completion and the active remembered place (including when
+/// no text was inserted). On the synchronous command path, keep the original
+/// anchor untouched (#4532).
+pub fn retarget_async_follow_up(
+    input: &gpui::Entity<gpui_component::input::EditorState>,
+    follow_up: &mut router::FollowUp,
+    cx: &App,
+) {
+    let state = input.read(cx);
+    if state.last_exact_paste_was_async() {
+        if let Some(active) = state.last_exact_paste_active_range() {
+            let current = state.value();
+            crate::reader_paste_jobs::retarget(
+                follow_up,
+                anchor::Anchor::at(current.as_ref(), active.start),
+            );
+        }
+    }
+}
+
+/// Exact byte span inserted by the most recent clipboard paste (or the
+/// fallback caret-ending span when unavailable).
+pub fn exact_paste_span(
+    input: &gpui::Entity<gpui_component::input::EditorState>,
+    bytes: usize,
+    cx: &App,
+) -> std::ops::Range<usize> {
+    let state = input.read(cx);
+    state.last_exact_paste_range().unwrap_or_else(|| {
+        let caret = state.cursor();
+        caret.saturating_sub(bytes)..caret
+    })
+}
+
 gpui::actions!(okilum_edit, [PasteFromMenu]);
 
 /// The Edit menu. Editing actions use the focused input or feed selection.
@@ -458,7 +555,27 @@ pub fn provider_for_note(
         note_rel,
         notice,
         outbox,
+        #[cfg(all(debug_assertions, target_os = "linux"))]
+        deferred: Mutex::new(None),
     }))
+}
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+type DeferredPaste = (
+    u64,
+    Result<Option<String>, ClipboardReadError>,
+    Option<Notice>,
+    Option<FollowUp>,
+    Vec<PathBuf>,
+    Option<String>,
+);
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+fn verify_async_paste_ms() -> Option<u64> {
+    std::env::var("OKILUM_VERIFY_ASYNC_PASTE_MS")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .filter(|ms| (1..=5000).contains(ms))
 }
 
 struct NotePaste {
@@ -468,6 +585,8 @@ struct NotePaste {
     note_rel: Option<String>,
     notice: PasteNotice,
     outbox: PasteOutbox,
+    #[cfg(all(debug_assertions, target_os = "linux"))]
+    deferred: Mutex<Option<DeferredPaste>>,
 }
 
 impl ExactClipboardProvider for NotePaste {
@@ -476,23 +595,56 @@ impl ExactClipboardProvider for NotePaste {
         request: ClipboardReadRequest,
         cx: &App,
     ) -> Task<Result<Option<String>, ClipboardReadError>> {
+        #[cfg(all(debug_assertions, target_os = "linux"))]
+        if let Some((delay_ms, result, notice, follow_up, saved_files, fail_notice)) =
+            self.deferred.lock().ok().and_then(|mut slot| slot.take())
+        {
+            let outbox = self.outbox.clone();
+            let notice_slot = self.notice.clone();
+            return cx.background_executor().spawn(async move {
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(delay_ms);
+                while std::time::Instant::now() < deadline {
+                    if request.is_cancelled() {
+                        return Err(ClipboardReadError::Cancelled);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                if request.is_cancelled() {
+                    return Err(ClipboardReadError::Cancelled);
+                }
+                if let (Ok(mut slot), Some(text)) = (notice_slot.lock(), fail_notice) {
+                    *slot = Some(text);
+                }
+                if let Ok(mut slot) = outbox.lock() {
+                    slot.request = Some(request);
+                    slot.notice = notice;
+                    slot.follow_up = follow_up;
+                    slot.saved_files = saved_files;
+                }
+                result
+            });
+        }
         match &self.text {
             Some(text) => text.read_text(request, cx),
             None => Task::ready(Err(ClipboardReadError::Unsupported)),
         }
     }
 
-    fn read_text_now(&self, _: &App) -> Option<Result<Option<String>, ClipboardReadError>> {
+    fn read_text_now(&self, cx: &App) -> Option<Result<Option<String>, ClipboardReadError>> {
         let started = std::time::Instant::now();
         let offer = self.clipboard.read_offer();
         let (path, bytes) = describe(&offer);
         let types = self.clipboard.types();
-        let result = paste_now(
+        let attachment_folder =
+            okilum_shell_kit::reader_ui_state::attachment_folder(&self.vault_root, cx);
+        let result = paste_now_with_folder(
             offer,
             &self.vault_root,
             self.note_rel.as_deref(),
             &self.notice,
             &attachments::stamp_now(),
+            attachment_folder.as_deref(),
         );
         // One line per paste: type names, the path taken, sizes, time. Never contents.
         let outcome = match &result {
@@ -523,6 +675,8 @@ impl ExactClipboardProvider for NotePaste {
             *outbox = Outbox::default();
         }
         let stamp = attachments::stamp_now();
+        let attachment_folder =
+            okilum_shell_kit::reader_ui_state::attachment_folder(&self.vault_root, cx);
         let route_context = RouteContext {
             mode: router_mode(context.mode),
             source: &context.source,
@@ -532,6 +686,7 @@ impl ExactClipboardProvider for NotePaste {
             stamp: &stamp,
             image_options: okilum_shell_kit::reader_ui_state::image_import_options(cx),
             ask_above: ask_above_bytes(cx),
+            attachment_folder: attachment_folder.as_deref(),
         };
         let routed = self.clipboard.route_in_command(&route_context, cx);
         let elapsed = started.elapsed();
@@ -554,6 +709,33 @@ impl ExactClipboardProvider for NotePaste {
                     .notice
                     .as_ref()
                     .is_some_and(|notice| notice.error && insert.is_none());
+                #[cfg(all(debug_assertions, target_os = "linux"))]
+                if let Some(delay_ms) = verify_async_paste_ms() {
+                    let result = if failed {
+                        Err(ClipboardReadError::Io)
+                    } else {
+                        Ok(insert)
+                    };
+                    let fail_notice = failed
+                        .then(|| routed.notice.as_ref().map(|n| n.text.clone()))
+                        .flatten();
+                    let (notice, follow_up, saved_files) = if failed {
+                        (None, None, Vec::new())
+                    } else {
+                        (routed.notice, routed.follow_up, routed.saved_files)
+                    };
+                    if let Ok(mut slot) = self.deferred.lock() {
+                        *slot = Some((
+                            delay_ms,
+                            result,
+                            notice,
+                            follow_up,
+                            saved_files,
+                            fail_notice,
+                        ));
+                    }
+                    return None;
+                }
                 if failed {
                     if let (Ok(mut slot), Some(notice)) = (self.notice.lock(), &routed.notice) {
                         *slot = Some(notice.text.clone());
@@ -602,12 +784,24 @@ fn describe(offer: &Result<PasteOffer, OfferError>) -> (&'static str, u64) {
 
 /// The text the editor inserts at the caret for one clipboard offer. An image
 /// is saved first; its embed is returned only once the file is on disk.
+#[cfg(test)]
 fn paste_now(
     offer: Result<PasteOffer, OfferError>,
     vault_root: &std::path::Path,
     note_rel: Option<&str>,
     notice: &PasteNotice,
     stamp: &str,
+) -> Result<Option<String>, ClipboardReadError> {
+    paste_now_with_folder(offer, vault_root, note_rel, notice, stamp, None)
+}
+
+fn paste_now_with_folder(
+    offer: Result<PasteOffer, OfferError>,
+    vault_root: &std::path::Path,
+    note_rel: Option<&str>,
+    notice: &PasteNotice,
+    stamp: &str,
+    attachment_folder: Option<&str>,
 ) -> Result<Option<String>, ClipboardReadError> {
     let tell = |text: String| {
         if let Ok(mut slot) = notice.lock() {
@@ -625,7 +819,14 @@ fn paste_now(
                 tell("Images can be pasted into notes, not into this file.".into());
                 return Ok(None);
             };
-            match attachments::save_pasted_image(vault_root, note_rel, &image, stamp) {
+            match attachments::save_pasted_image_with_folder(
+                vault_root,
+                note_rel,
+                &image,
+                stamp,
+                image_import::Options::disabled(),
+                attachment_folder,
+            ) {
                 Ok(saved) => {
                     diagnostic_error!(
                         "Paste: saved image {:?} ({:?}, {} bytes)",
@@ -651,7 +852,14 @@ fn paste_now(
                     .collect();
                 return Ok(Some(paths.join("\n")));
             };
-            match attachments::save_pasted_files(vault_root, note_rel, &files, stamp) {
+            match attachments::save_pasted_files_with_folder(
+                vault_root,
+                note_rel,
+                &files,
+                stamp,
+                &attachments::is_clipboard_cache,
+                attachment_folder,
+            ) {
                 Ok(saved) => {
                     diagnostic_error!(
                         "Paste: files={} copied={} ({} bytes) in_vault={} linked_outside={}",

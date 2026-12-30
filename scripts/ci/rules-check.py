@@ -12,7 +12,8 @@ SHELL = 'project::agent_rules::tests::rules_1590_mounted_layers_scroll_and_open_
 def run(package, name, *args):
     command = ['cargo', 'test', '--locked', '-p', package]
     if package == 'okilum-shell':
-        command += ['--lib']
+        # The mounted Rules tests are in the Reader harness (epic #3241).
+        command += ['--features', 'reader-test-support', '--test', 'reader']
     result = subprocess.run(command + [name, '--', *args], cwd=ROOT,
                             capture_output=True, text=True, timeout=1200)
     print(result.stdout, end='', flush=True)

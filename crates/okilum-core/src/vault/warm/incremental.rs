@@ -186,7 +186,14 @@ impl State {
                     .is_none_or(|kind| *kind != EntryKind::Directory)
             {
                 match std::fs::symlink_metadata(&absolute) {
-                    Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+                    Ok(meta)
+                        if (meta.is_file() && !meta.file_type().is_symlink())
+                            || (meta.file_type().is_symlink()
+                                && crate::note_symlink::lists_as_file(
+                                    &self.vault.root,
+                                    &absolute,
+                                )) =>
+                    {
                         if !known.contains_key(&path) {
                             pending.insert(note_path(
                                 Path::new(&path).parent().unwrap_or(Path::new("")),
@@ -206,7 +213,7 @@ impl State {
             while let Some(p) = ancestor.filter(|p| !p.as_os_str().is_empty()) {
                 match std::fs::symlink_metadata(self.vault.root.join(p)) {
                     Ok(meta) => ensure!(
-                        meta.is_dir() && !meta.file_type().is_symlink(),
+                        crate::note_symlink::is_real_dir(&self.vault.root.join(p), &meta),
                         "Unsafe directory hint requires reconciliation"
                     ),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing = true,
@@ -262,10 +269,26 @@ impl State {
                 }
                 found.insert(child.clone());
                 let kind = entry.file_type()?;
-                ensure!(
-                    !kind.is_symlink(),
-                    "Symlink topology requires reconciliation"
-                );
+                // A file symlink is the note. A directory symlink or junction
+                // is not walked. A dangling link is reconciled in full so the
+                // inventory can show it as unavailable.
+                let mut as_file = kind.is_file();
+                if kind.is_symlink() {
+                    match std::fs::metadata(entry.path()) {
+                        Ok(meta) if meta.is_file() => as_file = true,
+                        Ok(meta) if meta.is_dir() => {
+                            bail!("Directory symlink requires reconciliation");
+                        }
+                        Ok(_) => bail!("Symlink topology requires reconciliation"),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            bail!("Dangling symlink requires reconciliation");
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                } else if kind.is_dir() && crate::note_symlink::unfollowed_directory(&entry.path())
+                {
+                    bail!("Directory symlink requires reconciliation");
+                }
                 // Scanned placeholders have no inventory identity or cached bytes.
                 // Preserve their warning without turning every parent event into
                 // another full reconcile or admitting a dataless note.
@@ -296,7 +319,7 @@ impl State {
                     if !known.contains_key(&child) {
                         pending.insert(child);
                     }
-                } else if kind.is_file()
+                } else if as_file
                     && entry
                         .path()
                         .extension()
@@ -315,7 +338,7 @@ impl State {
                         );
                         changes.changed.insert(child);
                     }
-                } else if kind.is_file() {
+                } else if as_file {
                     match known.get(&child) {
                         Some(EntryKind::Attachment) => {}
                         None => {
@@ -413,6 +436,10 @@ impl State {
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("md")),
                 "Invalid incremental note identity"
+            );
+            ensure!(
+                self.vault.link_target_available(path),
+                "Previously unavailable link requires full reconciliation"
             );
             let absolute = self.vault.root.join(path);
             let mut parent = Path::new(path).parent();
@@ -548,6 +575,11 @@ impl State {
                 self.vault.set_note_identity(&path, present);
             }
             if present {
+                let aliases = crate::note_symlink::link_notes_for_target(
+                    &self.vault.root,
+                    self.vault.notes.iter().map(|note| note.path.as_str()),
+                    &self.vault.root.join(&path),
+                );
                 // An explicit filesystem/save event is stronger than equal stamps.
                 let checked = check_source(&self.vault.root, &path, None, true, read);
                 reads += checked.stats.read;
@@ -562,8 +594,13 @@ impl State {
                 // drops a source (#1933). A full reconcile reads the note
                 // again and leaves it out while it still cannot be read.
                 if let Some(source) = checked.source {
-                    let raw =
-                        String::from_utf8_lossy(&STANDARD.decode(&source.bytes)?).into_owned();
+                    let raw = source.bytes.decoded_text().unwrap_or_default();
+                    self.vault
+                        .record_note_encoding(&path, source.bytes.as_slice());
+                    for alias in &aliases {
+                        self.vault
+                            .record_note_encoding(alias, source.bytes.as_slice());
+                    }
                     let unchanged = self
                         .snapshot
                         .sources
@@ -575,6 +612,9 @@ impl State {
                         .get(&path)
                         .is_none_or(|previous| previous.stamp != source.stamp);
                     self.snapshot.sources.insert(path.clone(), source.clone());
+                    for alias in &aliases {
+                        self.snapshot.sources.insert(alias.clone(), source.clone());
+                    }
                     if unchanged && !topology_changed && available_before {
                         // Read and verify the bytes, never trust watcher timing or
                         // a timestamp. Own-save echoes need no search/graph work.
@@ -589,11 +629,23 @@ impl State {
                         &raw,
                         source.stamp.clone(),
                     );
+                    for alias in &aliases {
+                        std::sync::Arc::make_mut(&mut self.candidates).update(
+                            alias,
+                            &raw,
+                            source.stamp.clone(),
+                        );
+                    }
                 }
-                changed.insert(path);
+                changed.insert(path.clone());
+                for alias in aliases {
+                    affected.insert(alias.clone());
+                    changed.insert(alias);
+                }
             } else {
                 std::sync::Arc::make_mut(&mut self.candidates).remove(&path);
                 self.snapshot.sources.remove(&path);
+                self.vault.utf16_notes.remove(&path);
                 removed.insert(path);
             }
         }
@@ -610,7 +662,7 @@ impl State {
         // Reparse those sources from the source bank; never reread the vault.
         for path in &touched {
             let before = old_aliases.get(path).cloned().unwrap_or_default();
-            let raw = self.snapshot.source(path);
+            let raw = self.snapshot.source_cow(path);
             if self.vault.update_aliases(path, raw.as_deref()) {
                 for name in before
                     .iter()
@@ -635,7 +687,9 @@ impl State {
         );
         let snapshot = &self.snapshot;
         self.vault
-            .refresh_backlinks_from(&affected, checkpoint, |path| snapshot.source(path))?;
+            .refresh_backlinks_from(&affected, checkpoint, |path| {
+                snapshot.source_cow(path).map(Cow::into_owned)
+            })?;
         self.vault.inventory_complete =
             self.vault.unreadable.is_empty() && self.vault.cloud_placeholders.is_empty();
         self.snapshot.entries = self.vault.entries.clone();
@@ -649,10 +703,11 @@ impl State {
                 })
                 .map(|(target, _)| target.clone()),
         );
+        let links = Arc::make_mut(&mut self.snapshot.links);
         for target in &targets {
-            self.snapshot.links.remove(target);
+            links.remove(target);
             if let Some(incoming) = self.vault.backlink_map.get(target) {
-                self.snapshot.links.insert(target.clone(), incoming.clone());
+                links.insert(target.clone(), incoming.clone());
             }
         }
         self.snapshot.unreadable = cached_availability(&self.vault);
@@ -761,10 +816,20 @@ impl Delta {
             bytes.len() as u64 <= MAX_BYTES,
             "Incremental snapshot exceeds size limit"
         );
-        let delta: Self = serde_json::from_slice(&bytes)?;
-        if delta.schema != SCHEMA || delta.root != root || delta.source_id != id {
+        // Verify delta identity BEFORE deserializing `Source`/`SharedBytes` so an
+        // obsolete (e.g. v6) or foreign delta with damaged Base64 is rejected as
+        // a miss rather than failing cache load.
+        #[derive(Deserialize)]
+        struct DeltaIdentity {
+            schema: u32,
+            root: PathBuf,
+            source_id: String,
+        }
+        let identity: DeltaIdentity = serde_json::from_slice(&bytes)?;
+        if identity.schema != SCHEMA || identity.root != root || identity.source_id != id {
             return Ok(None);
         }
+        let delta: Self = serde_json::from_slice(&bytes)?;
         for (path, entry) in &delta.entries {
             ensure!(
                 relative(path)
@@ -776,11 +841,8 @@ impl Delta {
                 "Invalid incremental inventory identity"
             );
         }
-        for (path, source) in &delta.sources {
+        for path in delta.sources.keys() {
             ensure!(relative(path), "Invalid incremental source identity");
-            if let Some(source) = source {
-                STANDARD.decode(&source.bytes)?;
-            }
         }
         ensure!(
             delta.aliases.keys().all(|path| relative(path)),
@@ -843,7 +905,7 @@ impl Delta {
     pub(super) fn apply_snapshot(&self, snapshot: &mut Snapshot) {
         self.apply_inventory(
             &mut snapshot.entries,
-            &mut snapshot.links,
+            Arc::make_mut(&mut snapshot.links),
             &mut snapshot.unreadable,
         );
         for (path, source) in &self.sources {
@@ -917,7 +979,7 @@ mod tests {
         let (temp, mut state) = fixture();
         let cache = temp.path().join("cache");
         save_provisional(&state.snapshot, &state.vault, &cache, Some("A.md")).unwrap();
-        let bank = cache.join("reader-snapshot.json");
+        let bank = cache.join(SNAPSHOT_FILE);
         let original = std::fs::read(&bank).unwrap();
         let revision = SourceRevision::read(&bank).unwrap();
         let changes = crate::Changes {
@@ -1075,9 +1137,35 @@ mod tests {
         assert_eq!(loaded.entries, state.vault.entries);
         assert_eq!(loaded.sources().unwrap(), state.snapshot.sources().unwrap());
         assert_eq!(
-            serde_json::to_value(&loaded.links).unwrap(),
-            serde_json::to_value(&state.snapshot.links).unwrap()
+            serde_json::to_value(loaded.links.as_ref()).unwrap(),
+            serde_json::to_value(state.snapshot.links.as_ref()).unwrap()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn target_only_change_refreshes_symlink_alias_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        std::fs::create_dir(&root).unwrap();
+        let real = root.join("Real.md");
+        std::fs::write(&real, "version one\n").unwrap();
+        std::os::unix::fs::symlink(&real, root.join("Linked.md")).unwrap();
+        let (vault, snapshot, _) = reconcile(&root, None, true, &mut |_, _| Ok(())).unwrap();
+        let mut state = State::new(vault, snapshot);
+        assert_eq!(state.snapshot.source("Linked.md").unwrap(), "version one\n");
+        std::fs::write(&real, "version two\n").unwrap();
+        let batch = state
+            .apply(
+                &crate::Changes {
+                    changed: BTreeSet::from(["Real.md".into()]),
+                    ..Default::default()
+                },
+                &mut |_, _| Ok(()),
+            )
+            .unwrap();
+        assert!(batch.changed.contains("Linked.md"));
+        assert_eq!(state.snapshot.source("Linked.md").unwrap(), "version two\n");
     }
 
     #[cfg(unix)]
@@ -1607,7 +1695,7 @@ mod tests {
         save_provisional(&state.snapshot, &state.vault, &cache, Some("A.md")).unwrap();
         // Navigation's small primary cache is older than the latest source delta.
         remember_primary(&cache, &state.vault.root, "A.md").unwrap();
-        let original_bank = std::fs::read(cache.join("reader-snapshot.json")).unwrap();
+        let original_bank = std::fs::read(cache.join(SNAPSHOT_FILE)).unwrap();
         for source in ["# Changed\n[[Target]]", "# Changed again\n[[Missing]]"] {
             std::fs::write(state.vault.root.join("A.md"), source).unwrap();
             state
@@ -1623,7 +1711,7 @@ mod tests {
         }
         assert_eq!(
             original_bank,
-            std::fs::read(cache.join("reader-snapshot.json")).unwrap(),
+            std::fs::read(cache.join(SNAPSHOT_FILE)).unwrap(),
             "full source bank remains untouched"
         );
         let loaded = Snapshot::load_checked(&cache, &state.vault.root).unwrap();
@@ -1635,8 +1723,8 @@ mod tests {
             Some("# Changed again\n[[Missing]]")
         );
         assert_eq!(
-            serde_json::to_value(&loaded.links).unwrap(),
-            serde_json::to_value(&state.snapshot.links).unwrap()
+            serde_json::to_value(loaded.links.as_ref()).unwrap(),
+            serde_json::to_value(state.snapshot.links.as_ref()).unwrap()
         );
         let (vault, new_base, stats) =
             reconcile(&state.vault.root, Some(&loaded), false, &mut |_, _| Ok(())).unwrap();
@@ -1835,8 +1923,8 @@ mod tests {
             let loaded = Snapshot::load_checked(&cache, &state.vault.root).unwrap();
             assert_eq!(loaded.sources().unwrap(), state.snapshot.sources().unwrap());
             assert_eq!(
-                serde_json::to_value(loaded.links).unwrap(),
-                serde_json::to_value(&state.snapshot.links).unwrap()
+                serde_json::to_value(loaded.links.as_ref()).unwrap(),
+                serde_json::to_value(state.snapshot.links.as_ref()).unwrap()
             );
         }
         compare(&state);

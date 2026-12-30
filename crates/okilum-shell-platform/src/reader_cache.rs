@@ -1,7 +1,7 @@
 //! Vault-scoped derived caches. Leases keep live Readers and workers out of LRU
 //! eviction; the tiny registry contains no note contents or durable session state.
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -9,6 +9,32 @@ use std::{
 use anyhow::{bail, ensure, Context as _, Result};
 
 const RETAINED_VAULTS: usize = 3;
+
+/// Where derived caches live. An isolated instance (an absolute `OKILUM_STATE_DIR`: QA, a
+/// portable copy) owns them under `<state>/cache`, exactly as it owns its config under
+/// `<state>/config`, for every window and the first-run folder picker. Without that, a second
+/// vault opened in such an instance went to the user's shared cache, and its retention (the three
+/// most recently opened vaults) evicted caches that belong to the user's own Reader (#1129).
+pub fn cache_base() -> Result<PathBuf> {
+    cache_base_with(okilum_shell_kit::reader_history::isolated_state_directory())
+}
+
+pub fn cache_base_with(isolated_state: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(state) = isolated_state {
+        return Ok(state.join("cache"));
+    }
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Caches"));
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")));
+    #[cfg(windows)]
+    let base = dirs::cache_dir();
+    base.filter(|p| p.is_absolute())
+        .context("No absolute application cache directory is available; supply --index-dir")
+}
 
 pub fn validate_external_cache(base: &Path, root: &Path) -> Result<()> {
     if base
@@ -245,8 +271,9 @@ impl Lease {
 const PINS: &str = "generation-pins";
 const RETIRED: &str = "retired-generations";
 /// Persisted hints that can name a generation for the next Reader open.
-const REFERENCES: [&str; 3] = [
+const REFERENCES: [&str; 4] = [
     "reader-startup.json",
+    okilum_core::vault::warm::SNAPSHOT_FILE,
     "reader-snapshot.json",
     "reader-delta.json",
 ];
@@ -336,15 +363,18 @@ pub struct GenerationReport {
     pub cleanup_errors: Vec<String>,
 }
 
-/// Identity of one persisted hint file. Hints are replaced atomically, so an
-/// unchanged identity means unchanged contents.
-type HintRevision = Option<okilum_core::vault::warm::SourceRevision>;
+/// Identity of one persisted hint file. Hints are replaced atomically and keep
+/// their generation (or a checksum over it) at either end, so an unchanged
+/// identity means unchanged references without reading the whole bank (#3761).
+type HintRevision = Option<okilum_core::vault::warm::CacheFileRevision>;
 
 fn hint_revision(path: &Path) -> Result<HintRevision> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
-        Ok(_) => Ok(Some(okilum_core::vault::warm::SourceRevision::read(path)?)),
+        Ok(_) => Ok(Some(okilum_core::vault::warm::CacheFileRevision::read(
+            path,
+        )?)),
     }
 }
 
@@ -372,7 +402,7 @@ fn persisted_references(base: &Path) -> Result<Option<References>> {
             // the whole source bank after every small save.
             type Cached = std::collections::HashMap<
                 PathBuf,
-                (okilum_core::vault::warm::SourceRevision, Option<String>),
+                (okilum_core::vault::warm::CacheFileRevision, Option<String>),
             >;
             static HINT_CACHE: std::sync::OnceLock<std::sync::Mutex<Cached>> =
                 std::sync::OnceLock::new();
@@ -386,10 +416,15 @@ fn persisted_references(base: &Path) -> Result<Option<References>> {
             let generation = match cached {
                 Some(generation) => generation,
                 None => {
-                    let reader = std::io::BufReader::new(fs::File::open(&path)?);
-                    let hint: Hint = serde_json::from_reader(reader)
-                        .with_context(|| format!("Decode search generation hint {file}"))?;
-                    hint.search_generation
+                    if file == okilum_core::vault::warm::SNAPSHOT_FILE {
+                        okilum_core::vault::warm::Snapshot::read_search_generation_hint(&path)
+                            .with_context(|| format!("Decode search generation hint {file}"))?
+                    } else {
+                        let reader = std::io::BufReader::new(fs::File::open(&path)?);
+                        let hint: Hint = serde_json::from_reader(reader)
+                            .with_context(|| format!("Decode search generation hint {file}"))?;
+                        hint.search_generation
+                    }
                 }
             };
             if hint_revision(&path)? != before {
@@ -409,10 +444,103 @@ fn persisted_references(base: &Path) -> Result<Option<References>> {
     Ok(Some((names, revisions)))
 }
 
-fn generation_families(base: &Path) -> Result<std::collections::BTreeMap<String, Vec<PathBuf>>> {
+/// Resolve GC paths against the cache root captured before enumeration.
+struct CacheDirectory {
+    path: PathBuf,
+    device: u64,
+}
+
+impl CacheDirectory {
+    fn open(path: &Path) -> io::Result<Option<Self>> {
+        let Some(device) = directory_device(path)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            path: path.canonicalize()?,
+            device,
+        }))
+    }
+
+    fn directory(&self, path: &Path) -> io::Result<Option<PathBuf>> {
+        if directory_device(path)? != Some(self.device) {
+            return Ok(None);
+        }
+        let resolved = path.canonicalize()?;
+        Ok((resolved != self.path && resolved.starts_with(&self.path)).then_some(resolved))
+    }
+
+    fn require_directory(&self, path: &Path) -> io::Result<PathBuf> {
+        self.directory(path)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Expected a real directory inside the search cache on the same filesystem",
+            )
+        })
+    }
+
+    fn member(&self, path: &Path) -> io::Result<PathBuf> {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Missing cache member name",
+            ));
+        };
+        let parent = self.require_directory(parent)?;
+        self.require_directory(&parent.join(name))
+    }
+}
+
+fn directory_device(path: &Path) -> io::Result<Option<u64>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => metadata,
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Ok(Some(metadata.dev()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::{
+            fs::{MetadataExt as _, OpenOptionsExt as _},
+            io::AsRawHandle as _,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES,
+        };
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(None);
+        }
+        let directory = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // The directory owns the handle and info has the Win32 output layout.
+        if unsafe { GetFileInformationByHandle(directory.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let plain_directory = info.dwFileAttributes
+            & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+            == FILE_ATTRIBUTE_DIRECTORY;
+        Ok(plain_directory.then_some(u64::from(info.dwVolumeSerialNumber)))
+    }
+}
+
+fn generation_families(
+    base: &CacheDirectory,
+) -> Result<std::collections::BTreeMap<String, Vec<PathBuf>>> {
     let mut families = std::collections::BTreeMap::<String, Vec<PathBuf>>::new();
     for (directory, separator) in [("generations", ".repairs"), ("attempts", ".")] {
-        let entries = match fs::read_dir(base.join(directory)) {
+        let Some(namespace) = base.directory(&base.path.join(directory))? else {
+            continue;
+        };
+        let entries = match fs::read_dir(namespace) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
@@ -471,22 +599,19 @@ fn collect_generations_with(
     cleanup: &mut impl FnMut(&Path) -> std::io::Result<()>,
 ) -> Result<GenerationReport> {
     let mut report = GenerationReport::default();
-    if !fs::symlink_metadata(base).is_ok_and(|meta| meta.is_dir()) {
+    let Some(base) = CacheDirectory::open(base)? else {
         return Ok(report);
-    }
-    let pins = pin_directory(base)?;
+    };
+    let pins = pin_directory(&base.path)?;
     // One collector at a time; another run already covers this cache.
     let collector = lock_file(&pins.join("collector"))?;
     if collector.try_lock().is_err() {
         report.skipped = Some("another collection is running");
         return Ok(report);
     }
-    let retired = base.join(RETIRED);
+    let retired = base.path.join(RETIRED);
     fs::create_dir_all(&retired)?;
-    ensure!(
-        fs::symlink_metadata(&retired)?.is_dir(),
-        "Invalid retired search generation directory"
-    );
+    let retired = base.require_directory(&retired)?;
     // Finish cleanup interrupted after an atomic retirement. Retired names are
     // unreachable from any Reader, so this needs no pin or gate.
     let mut discarded = Vec::new();
@@ -502,7 +627,7 @@ fn collect_generations_with(
         }
     }
     let result = retire_unused(
-        base,
+        &base,
         &pins,
         &retired,
         &mut report,
@@ -511,7 +636,7 @@ fn collect_generations_with(
         retire,
     );
     match result {
-        // SourceRevision's fingerprint read can race an atomic checkpoint
+        // The bounded hint fingerprint read can race an atomic checkpoint
         // replacement too. As with the explicit before/after hint comparison,
         // defer collection; never infer that a raced hint references nothing.
         Err(error)
@@ -524,7 +649,7 @@ fn collect_generations_with(
         result => result?,
     }
     for path in discarded {
-        if let Err(error) = cleanup(&path) {
+        if let Err(error) = base.member(&path).and_then(|path| cleanup(&path)) {
             report.cleanup_errors.push(format!(
                 "Remove retired search generation {}: {error}",
                 okilum_core::vault::display_path(&path)
@@ -537,7 +662,7 @@ fn collect_generations_with(
 /// Atomically retire unreferenced, unpinned families into `retired`. Leaves
 /// `report.skipped` set when this run cannot prove a family unused.
 fn retire_unused(
-    base: &Path,
+    base: &CacheDirectory,
     pins: &Path,
     retired: &Path,
     report: &mut GenerationReport,
@@ -548,7 +673,7 @@ fn retire_unused(
     const HINTS_CHANGED: &str = "persisted search hints changed";
     let families = generation_families(base)?;
     report.retained = families.len();
-    let Some((referenced, revisions)) = persisted_references(base)? else {
+    let Some((referenced, revisions)) = persisted_references(&base.path)? else {
         report.skipped = Some(HINTS_CHANGED);
         return Ok(());
     };
@@ -569,7 +694,7 @@ fn retire_unused(
     let pinned = live_pins(pins)?;
     let current = REFERENCES
         .iter()
-        .map(|file| hint_revision(&base.join(file)))
+        .map(|file| hint_revision(&base.path.join(file)))
         .collect::<Result<Vec<_>>>()?;
     if current != revisions {
         // A checkpoint persisted after the scan; its hint may name a family
@@ -583,11 +708,18 @@ fn retire_unused(
         }
         let mut complete = true;
         for member in members {
-            let target = retired.join(uuid::Uuid::new_v4().to_string());
             // Each member is retired atomically. An open handle (e.g. Windows
             // antivirus or a Reader without pins) keeps it in place.
-            match retire(member, &target) {
-                Ok(()) => discarded.push(target),
+            let result = (|| {
+                let member = base.member(member)?;
+                let target = base
+                    .require_directory(retired)?
+                    .join(uuid::Uuid::new_v4().to_string());
+                retire(&member, &target)?;
+                Ok::<_, io::Error>(target)
+            })();
+            match result {
+                Ok(target) => discarded.push(target),
                 Err(error) => {
                     complete = false;
                     report.cleanup_errors.push(format!(
@@ -917,7 +1049,8 @@ mod tests {
     }
 
     fn families(base: &Path) -> std::collections::BTreeSet<String> {
-        generation_families(base).unwrap().into_keys().collect()
+        let base = CacheDirectory::open(base).unwrap().unwrap();
+        generation_families(&base).unwrap().into_keys().collect()
     }
 
     fn set(numbers: &[usize]) -> std::collections::BTreeSet<String> {
@@ -1230,5 +1363,232 @@ mod tests {
         #[cfg(unix)]
         assert!(temp.path().exists() && base.join("generations").join(name(8)).exists());
         assert!(base.join("reader-primary.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_generation_namespaces_leave_external_directories_untouched() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("cache");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&base).unwrap();
+        let generation = publish_renamed(&outside, 1);
+        let attempt =
+            outside
+                .join("attempts")
+                .join(format!("{}.{}", name(2), uuid::Uuid::new_v4()));
+        fs::create_dir_all(&attempt).unwrap();
+        fs::write(attempt.join("note.md"), b"external data").unwrap();
+        for namespace in ["generations", "attempts"] {
+            std::os::unix::fs::symlink(outside.join(namespace), base.join(namespace)).unwrap();
+        }
+
+        let report = collect_generations(&base).unwrap();
+        assert_eq!(
+            (
+                fs::read(generation.join("complete")).ok(),
+                fs::read(attempt.join("note.md")).ok(),
+            ),
+            (Some(b"1".to_vec()), Some(b"external data".to_vec())),
+            "{report:?}"
+        );
+        assert!(report.retired.is_empty(), "{report:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generation_collection_rechecks_namespaces_before_retirement_and_cleanup() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("cache");
+        let outside = temp.path().join("outside");
+        let generation = publish_renamed(&base, 1);
+        let attempt_name = format!("{}.{}", name(2), uuid::Uuid::new_v4());
+        let retired_name = uuid::Uuid::new_v4().to_string();
+        for (namespace, child) in [("attempts", &attempt_name), (RETIRED, &retired_name)] {
+            fs::create_dir_all(base.join(namespace).join(child)).unwrap();
+            fs::create_dir_all(outside.join(namespace).join(child)).unwrap();
+        }
+
+        let report = collect_generations_with(
+            &base,
+            &mut || {
+                for namespace in ["attempts", RETIRED] {
+                    let path = base.join(namespace);
+                    fs::rename(&path, path.with_extension("old")).unwrap();
+                    std::os::unix::fs::symlink(outside.join(namespace), path).unwrap();
+                }
+            },
+            &mut |from, to| fs::rename(from, to),
+            &mut |path| fs::remove_dir_all(path),
+        )
+        .unwrap();
+
+        assert!(generation.is_dir());
+        assert!(outside.join("attempts").join(&attempt_name).is_dir());
+        assert!(outside.join(RETIRED).join(&retired_name).is_dir());
+        assert_eq!(fs::read_dir(outside.join(RETIRED)).unwrap().count(), 1);
+        assert!(report.retired.is_empty(), "{report:?}");
+        assert_eq!(report.cleanup_errors.len(), 3, "{report:?}");
+    }
+
+    #[test]
+    fn large_hint_generation_at_its_end_is_read_and_its_replacement_defers_collection() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("cache");
+        // Larger than both fingerprinted edges: the generation is only at the end.
+        let large = |generation: usize| {
+            let mut temp = tempfile::NamedTempFile::new_in(&base).unwrap();
+            let entries: Vec<_> = (0..20_000).map(|n| format!("notes/{n:08}.md")).collect();
+            let hint =
+                serde_json::json!({"entries": entries, "search_generation": name(generation)});
+            std::io::Write::write_all(&mut temp, &serde_json::to_vec(&hint).unwrap()).unwrap();
+            temp.persist(base.join("reader-delta.json")).unwrap();
+        };
+        publish_marker(&base, 1);
+        large(1);
+        assert!(fs::metadata(base.join("reader-delta.json")).unwrap().len() > 256 * 1024);
+        publish_marker(&base, 2);
+        let report = collect_generations_with(
+            &base,
+            &mut || large(2),
+            &mut |from, to| fs::rename(from, to),
+            &mut |path| fs::remove_dir_all(path),
+        )
+        .unwrap();
+        assert_eq!(report.skipped, Some("persisted search hints changed"));
+        assert_eq!(families(&base), set(&[1, 2]));
+        assert_eq!(collect_generations(&base).unwrap().retired, [name(1)]);
+        assert_eq!(families(&base), set(&[2]));
+    }
+
+    /// #3761 paired A/B: retention right after a fresh checkpoint of an 8,000-note
+    /// (~128 MiB) source bank, as after every save. Run on baseline and fixed code
+    /// in one build-host session:
+    /// `cargo test -p okilum-shell-platform --lib retention_after_checkpoint_profile -- --ignored --nocapture`
+    #[test]
+    #[ignore = "profile"]
+    fn retention_after_checkpoint_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        let base = temp.path().join("cache");
+        fs::create_dir_all(&root).unwrap();
+        let body = "ordinary source text with [[links]] and words ".repeat(340);
+        for n in 0..8_000 {
+            let folder = root.join(format!("area-{}", n % 40));
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(
+                folder.join(format!("note-{n}.md")),
+                format!("# Note {n}\n{body}\n"),
+            )
+            .unwrap();
+        }
+        let (_, mut snapshot, _) =
+            okilum_core::vault::warm::reconcile_parallel(&root, None, false, &mut |_, _| Ok(()))
+                .unwrap();
+        snapshot.search_generation = Some(name(0));
+        publish_marker(&base, 0);
+        for sample in 0..7 {
+            // An unreferenced superseded family, then the checkpoint that replaced it.
+            publish_marker(&base, sample + 1);
+            snapshot.save(&base).unwrap();
+            let bytes = fs::metadata(base.join(okilum_core::vault::warm::SNAPSHOT_FILE))
+                .unwrap()
+                .len();
+            let started = std::time::Instant::now();
+            let report = collect_generations(&base).unwrap();
+            eprintln!(
+                "RETENTION_PROFILE sample={sample} notes=8000 bank_bytes={bytes} elapsed_ms={:.3} retired={}",
+                started.elapsed().as_secs_f64() * 1000.,
+                report.retired.len()
+            );
+            assert_eq!(report.retired, [name(sample + 1)]);
+        }
+        assert_eq!(families(&base), set(&[0]));
+    }
+
+    #[test]
+    fn binary_source_bank_retains_referenced_generation_and_corrupt_bank_retires_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        let base = temp.path().join("cache");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("note.md"), "# Note").unwrap();
+        let (vault, mut snapshot, _) =
+            okilum_core::vault::warm::reconcile(&root, None, false, &mut |_, _| Ok(())).unwrap();
+        publish_marker(&base, 1);
+        publish_marker(&base, 2);
+        snapshot.search_generation = Some(name(1));
+        okilum_core::vault::warm::save_complete(&snapshot, &vault, &base).unwrap();
+        assert!(base.join(okilum_core::vault::warm::SNAPSHOT_FILE).is_file());
+        assert!(!base.join("reader-startup.json").exists());
+
+        let report = collect_generations(&base).unwrap();
+        assert_eq!(report.retired, [name(2)]);
+        assert_eq!(families(&base), set(&[1]));
+
+        let bank_path = base.join(okilum_core::vault::warm::SNAPSHOT_FILE);
+        let good_bank = fs::read(&bank_path).unwrap();
+        let header_len = u32::from_le_bytes(good_bank[28..32].try_into().unwrap()) as usize;
+
+        // 1. Replacing one hex character in the header's generation with a non-hex character
+        // must fail (both by header checksum AND even if the header CRC is recomputed) and retire nothing.
+        publish_marker(&base, 3);
+        let gen_needle = name(1);
+        let gen_pos = good_bank
+            .windows(gen_needle.len())
+            .position(|w| w == gen_needle.as_bytes())
+            .expect("generation string in binary header");
+        let mut bad_hex = good_bank.clone();
+        bad_hex[gen_pos] = b'z';
+        fs::write(&bank_path, &bad_hex).unwrap();
+        assert!(
+            collect_generations(&base).is_err(),
+            "raw non-hex edit in header generation must be rejected"
+        );
+        assert_eq!(families(&base), set(&[1, 3]));
+
+        // Even with a recomputed header CRC32, a non-hex generation hint must be rejected.
+        fn ieee_crc32(chunks: &[&[u8]]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for chunk in chunks {
+                for &byte in *chunk {
+                    crc ^= u32::from(byte);
+                    for _ in 0..8 {
+                        crc = if crc & 1 != 0 {
+                            (crc >> 1) ^ 0xEDB8_8320
+                        } else {
+                            crc >> 1
+                        };
+                    }
+                }
+            }
+            !crc
+        }
+        let forged_crc = ieee_crc32(&[
+            &bad_hex[0..20],
+            &bad_hex[28..32],
+            &bad_hex[32..32 + header_len],
+        ]);
+        bad_hex[20..24].copy_from_slice(&forged_crc.to_le_bytes());
+        fs::write(&bank_path, &bad_hex).unwrap();
+        assert!(
+            collect_generations(&base).is_err(),
+            "non-hex generation must be rejected even with matching header CRC"
+        );
+        assert_eq!(families(&base), set(&[1, 3]));
+
+        // 2. Cutting the binary bank immediately after a valid header must be rejected
+        // (declared file size mismatch) and retire nothing.
+        fs::write(&bank_path, &good_bank[..32 + header_len]).unwrap();
+        assert!(
+            collect_generations(&base).is_err(),
+            "file truncated right after valid header must be rejected"
+        );
+        assert_eq!(families(&base), set(&[1, 3]));
+
+        // 3. Short/corrupt bank file also retires nothing.
+        fs::write(&bank_path, b"corrupt").unwrap();
+        assert!(collect_generations(&base).is_err());
+        assert_eq!(families(&base), set(&[1, 3]));
     }
 }

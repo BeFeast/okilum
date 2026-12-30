@@ -1,0 +1,77 @@
+# #4162: in Edit mode a double click selects the word under the pointer and a
+# triple click selects the line. Typing then replaces the whole selection.
+# Controls: the neighbouring word and the other line show no selection
+# background, and the saved file proves exactly which source bytes were
+# selected. Regions are fixed pixels of the 1366x768 rig (OCR misreads a
+# highlighted word, so the checks do not depend on it).
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+note: |-
+  # Clicks
+
+  Papa quebec romeo sierra tango
+
+  Second line here
+region: [300, 60, 900, 640]
+ready_text: Papa quebec romeo sierra tango
+steps:
+  - id: enter-edit
+    keys: [e]
+    mods: [ctrl, shift]
+    text: Clicks
+  - id: double-click-quebec
+    click_word: {word: quebec, count: 2}
+    # Park the pointer on empty paper, away from the checked regions.
+    hover: [700, 450]
+    wait: 0.5
+    pixels:
+      # Light theme selection background #C9DEFA over "quebec".
+      region: [402, 172, 52, 20]
+      expression: &selection 'abs(r-0.79)<0.04 && abs(g-0.87)<0.04 && abs(b-0.98)<0.04 ? 1 : 0'
+      min: 400
+      max: 1040
+  - id: sierra-not-selected
+    wait: 0.1
+    pixels:
+      region: [509, 172, 52, 20]
+      expression: *selection
+      max: 40
+      min: 0
+  - id: replace-word
+    type: X
+    text: Papa X romeo sierra tango
+    text_absent: quebec
+  - id: triple-click-line
+    click_word: {word: line, count: 3}
+    hover: [700, 450]
+    wait: 0.5
+    pixels:
+      # "Second line here", the whole visible line.
+      region: [361, 218, 120, 20]
+      expression: *selection
+      min: 1000
+      max: 2400
+  - id: first-line-not-selected
+    wait: 0.1
+    pixels:
+      region: [361, 172, 230, 20]
+      expression: *selection
+      min: 0
+      max: 60
+  - id: replace-line
+    type: Y
+    text_absent: Second
+  - id: save
+    keys: [s]
+    mods: [ctrl]
+    wait: 1.5
+    vault_text:
+      scenario.md: |-
+        # Clicks
+
+        Papa X romeo sierra tango
+
+        Y

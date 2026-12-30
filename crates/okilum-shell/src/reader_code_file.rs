@@ -1,6 +1,6 @@
 //! Reader glue, native harnesses, and Reader-integration tests for code files (#998, #3238).
 use super::*;
-#[cfg(test)]
+#[cfg(any(test, feature = "reader-test-support"))]
 use gpui_component::input::EditorState;
 #[cfg(test)]
 #[allow(unused_imports)]
@@ -10,31 +10,10 @@ pub(crate) use okilum_shell_viewers::reader_code_file::*;
 pub(crate) use okilum_shell_viewers::reader_code_file::{
     bind_keys, structure, Availability, TreeDown, TreeLeft, TreeRight, TreeUp, View,
 };
-#[cfg(any(test, feature = "data-view-native-harness"))]
-use std::time::Instant;
-
-#[cfg(test)]
-mod find_review_tests;
-#[cfg(test)]
-mod find_tests;
-#[cfg(test)]
-mod fold_all_scroll_tests;
-#[cfg(test)]
-mod loading_tests;
 #[cfg(feature = "data-view-native-harness")]
 pub(crate) mod native_harness;
-#[cfg(test)]
-mod native_tests;
-#[cfg(test)]
-mod review_tests;
-#[cfg(test)]
-mod schema_tests;
-#[cfg(test)]
-mod structure_tests;
 #[cfg(feature = "data-view-native-harness")]
 mod toolbar_native;
-#[cfg(test)]
-mod view_tests;
 
 impl Reader {
     #[inline(never)]
@@ -144,7 +123,7 @@ impl Reader {
         if self.pane.editing.is_some() {
             return None;
         }
-        self.pane.file_preview.as_ref()?.code.clone()
+        self.pane.file_preview.as_ref()?.visible_code().cloned()
     }
     fn change_code_view(&self, view: View, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(code) = self.read_code_view() {
@@ -160,7 +139,8 @@ impl Reader {
 
 impl Reader {
     /// Native regression tests inspect the loaded read-only editor directly.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
+    #[cfg_attr(test, allow(dead_code))]
     pub(crate) fn code_view_input(&self, cx: &App) -> Option<Entity<EditorState>> {
         self.pane
             .file_preview

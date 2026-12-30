@@ -1,7 +1,8 @@
 //! A local chooser; the existing backend preview proves the chosen destination.
 use super::source_input::LinkSelection;
 use super::*;
-use gpui_component::input::projection::SourceStamp;
+use okilum_shell_editor::projection::SourceStamp;
+use okilum_shell_kit::wrapped_label::wrapped_label;
 
 #[derive(Clone, PartialEq)]
 struct Owner {
@@ -229,8 +230,18 @@ impl BrainView {
                             .text_left()
                             .gap_1()
                             .min_w_0()
-                            .child(div().whitespace_normal().child(text(&source["title"])))
-                            .child(div().text_xs().whitespace_normal().child(path)),
+                            .child(
+                                div().whitespace_normal().child(wrapped_label(
+                                    "note-link-title",
+                                    text(&source["title"]),
+                                )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .whitespace_normal()
+                                    .child(wrapped_label("note-link-path", path)),
+                            ),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.choose_note_link(selected.clone(), window, cx)

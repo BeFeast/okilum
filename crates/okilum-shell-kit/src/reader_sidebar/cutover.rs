@@ -246,6 +246,10 @@ impl Cutover {
     /// Grove's existing entries take precedence. After the first import, only
     /// shortcuts still stored as unresolved can migrate into Grove.
     pub fn import_sidebar(&self, old: &State, grove: &mut State) -> bool {
+        // The import happens once, so it waits until both states are known.
+        if old.is_unread() || grove.is_unread() {
+            return false;
+        }
         if let Some(unresolved) = &mut grove.archive_shortcuts {
             if unresolved.vault_id != BRAIN_ID || unresolved.root != self.archive {
                 return false;

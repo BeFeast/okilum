@@ -5,25 +5,52 @@ use crate::appearance::AppearancePreference;
 use crate::prelude::*;
 use anyhow::Context as _;
 use gpui_component::ThemeMode;
+use okilum_core::records::origin::GeneratedBlock;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::reading_density::ReadingDensity;
+
+/// This writer's name in the shared unsaved-state notice.
+const UI_STATE: &str = "ui";
 const VERSION: u32 = 1;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// A reading place: a list item of the rendered note and the distance into it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Position {
     pub item: usize,
     pub offset: f32,
+    /// The place on a topic page, if a generated block was at the top (#4192).
+    /// `item` is then the nearest block of the note itself.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_place"
+    )]
+    pub generated: Option<GeneratedPlace>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GeneratedPlace {
+    #[serde(flatten)]
+    pub block: GeneratedBlock,
+    pub offset: f32,
+}
+/// A section this build does not know loses the place, not the whole layout.
+fn known_place<'de, D: serde::Deserializer<'de>>(
+    from: D,
+) -> Result<Option<GeneratedPlace>, D::Error> {
+    let value = serde_json::Value::deserialize(from)?;
+    Ok(serde_json::from_value(value).ok())
 }
 impl From<ListOffset> for Position {
     fn from(value: ListOffset) -> Self {
         Self {
             item: value.item_ix,
             offset: value.offset_in_item.into(),
+            generated: None,
         }
     }
 }
@@ -50,8 +77,10 @@ pub struct Visit {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Layout {
-    /// Vault-relative project identity; None is an explicit World choice.
+    /// Vault-relative identity of a project opened from a local manifest.
     pub project: Option<PathBuf>,
+    /// Workspace selection for notes, Now and T3 dashboards. Older state can lack it.
+    pub workspace_view: Option<WorkspaceView>,
     pub panels: reader_layout::Panels,
     pub widths: reader_layout::Widths,
     /// Legacy panels/widths stay the Tree layout; absent means first Project entry.
@@ -61,6 +90,8 @@ pub struct Layout {
     pub show_hidden: bool,
     pub folders: BTreeSet<String>,
     pub tree_cursor: Option<String>,
+    /// The tree owned keyboard focus when this layout was recorded.
+    pub tree_focused: bool,
     pub tree_scroll: f32,
     pub recent_expanded: bool,
     pub properties_open: bool,
@@ -75,6 +106,53 @@ pub struct Layout {
     /// The second Reader pane (#3522). Absent in state written before split
     /// view, which restores one pane.
     pub split: Option<SplitLayout>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceView {
+    Files {
+        sidebar_tab: Option<reader_sidebar::LeftMode>,
+    },
+    Now {
+        sidebar_tab: Option<reader_sidebar::LeftMode>,
+    },
+    VaultDashboard {
+        name: String,
+    },
+    T3Project {
+        id: String,
+        origin: Option<String>,
+    },
+}
+
+impl WorkspaceView {
+    pub fn reader(now: bool, sidebar_tab: Option<reader_sidebar::LeftMode>) -> Self {
+        if now {
+            Self::Now { sidebar_tab }
+        } else {
+            Self::Files { sidebar_tab }
+        }
+    }
+
+    pub fn sidebar_tab(&self) -> Option<reader_sidebar::LeftMode> {
+        match self {
+            Self::Files { sidebar_tab } | Self::Now { sidebar_tab } => {
+                sidebar_tab.and_then(reader_sidebar::LeftMode::sidebar_tab)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn shows_now(&self, legacy_now: bool) -> bool {
+        match self {
+            Self::Now { .. } => true,
+            Self::Files { sidebar_tab } => {
+                sidebar_tab.is_none_or(|tab| tab == reader_sidebar::LeftMode::Now) && legacy_now
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The current `SplitLayout::version`. A record with another version is
@@ -117,6 +195,7 @@ impl Default for Layout {
     fn default() -> Self {
         Self {
             project: None,
+            workspace_view: None,
             panels: reader_layout::Panels {
                 notes: true,
                 backlinks: true,
@@ -130,6 +209,7 @@ impl Default for Layout {
             show_hidden: false,
             folders: Default::default(),
             tree_cursor: None,
+            tree_focused: false,
             tree_scroll: 0.,
             recent_expanded: false,
             properties_open: false,
@@ -150,8 +230,10 @@ impl Layout {
     fn inherited(&self) -> Self {
         Self {
             project: None,
+            workspace_view: None,
             folders: Default::default(),
             tree_cursor: None,
+            tree_focused: false,
             tree_scroll: 0.,
             note: String::new(),
             history: vec![],
@@ -172,6 +254,19 @@ fn lenient_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<S
     })
 }
 
+/// Spellcheck settings of another shape (a newer provider, a wrong type)
+/// fall back to the defaults for this key only (#3926).
+fn lenient_spellcheck<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<okilum_core::spellcheck::Settings, D::Error> {
+    Ok(
+        okilum_core::spellcheck::Settings::deserialize(serde_json::Value::deserialize(
+            deserializer,
+        )?)
+        .unwrap_or_default(),
+    )
+}
+
 /// The UI zoom step; a value of another type or range keeps the default
 /// for this field only, never rejecting the whole state.
 fn lenient_zoom_step<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
@@ -188,6 +283,7 @@ struct Saved {
     appearance: String,
     theme: String,
     font_size: f32,
+    reading_density: ReadingDensity,
     note_font: String,
     code_font: String,
     text_zoom: f32,
@@ -209,8 +305,14 @@ struct Saved {
     /// (#1762); off by default, Reveal beside the breadcrumb does it on
     /// request.
     tree_auto_reveal: bool,
+    notes_auto_hide: bool,
+    /// Per-panel auto-hide preferences keyed by `DockPanelId::key()` (#3636).
+    /// Absent means pinned (`false`); legacy `notes_auto_hide` migrates to `"vault"`.
+    panel_auto_hide: BTreeMap<String, bool>,
     /// Show scaled-down file previews in the Recent overlay (#3434); off shows a compact list.
     recent_previews: bool,
+    /// Show a transient toast naming each executed keyboard shortcut (#3750); off by default.
+    shortcut_toast: bool,
     #[serde(deserialize_with = "lenient_draft_archive_days")]
     draft_archive_days: Option<u32>,
     /// How a note opens in a new window (#2817): "edit" opens notes in the
@@ -221,6 +323,8 @@ struct Saved {
     note_open_mode: String,
     /// Soft wrap in code files (#998); off means horizontal scroll.
     code_soft_wrap: bool,
+    /// Line numbers beside notes in Edit (#4383); off by default.
+    note_line_numbers: bool,
     /// The «Open in» default code editor (#1400): the id of the editor last
     /// used to open a note. Empty, or an editor that is no longer installed,
     /// falls back to the first installed one.
@@ -251,6 +355,9 @@ struct Saved {
     /// are saved, and link the uploaded copy (#1073). Off by default.
     upload_pasted_files: bool,
     image_import: crate::note_paste_settings::Options,
+    /// Spellcheck service and per-mode switches (#3926); off by default.
+    #[serde(deserialize_with = "lenient_spellcheck")]
+    spellcheck: okilum_core::spellcheck::Settings,
     /// Explicit read-mode choices, independently remembered for each file type.
     code_views: BTreeMap<String, crate::code_view::View>,
     #[serde(default, skip_serializing)]
@@ -281,6 +388,9 @@ struct Saved {
     /// a preset key, or a custom colour as lowercase `#rrggbb` (#1399).
     /// Unknown keys from a newer build are kept, not shown.
     vault_colors: BTreeMap<PathBuf, String>,
+    /// Per-vault attachment folder override (#3637), keyed by canonical root.
+    /// Absent means Default (follow `.obsidian/app.json`, vault layout, or legacy defaults).
+    attachment_folders: BTreeMap<PathBuf, String>,
     /// Vaults whose colour does not tint the title bar (#1050); tinting is
     /// on by default whenever a colour is set.
     untinted_vaults: BTreeSet<PathBuf>,
@@ -298,6 +408,7 @@ impl Default for Saved {
             appearance: "system".into(),
             theme: brand::ThemeId::default().key().into(),
             font_size: brand::READING_FONT_SIZE,
+            reading_density: ReadingDensity::default(),
             note_font: brand::SANS_FONT.into(),
             code_font: brand::MONO_FONT.into(),
             text_zoom: 1.,
@@ -310,10 +421,14 @@ impl Default for Saved {
             toolbar_labels: false,
             tree_note_titles: false,
             tree_auto_reveal: false,
+            notes_auto_hide: false,
+            panel_auto_hide: Default::default(),
             recent_previews: true,
+            shortcut_toast: false,
             draft_archive_days: Some(DEFAULT_DRAFT_ARCHIVE_DAYS),
             note_open_mode: String::new(),
             code_soft_wrap: false,
+            note_line_numbers: false,
             open_in_editor: String::new(),
             focus_mode: false,
             typewriter_mode: false,
@@ -326,6 +441,7 @@ impl Default for Saved {
             paste_ask_above_mb: crate::note_paste_settings::DEFAULT_ASK_ABOVE_MB,
             upload_pasted_files: false,
             image_import: Default::default(),
+            spellcheck: Default::default(),
             code_views: BTreeMap::new(),
             json_raw: None,
             log_editor: "vscode".into(),
@@ -341,6 +457,7 @@ impl Default for Saved {
             delimited_no_header: Default::default(),
             vaults: Default::default(),
             vault_colors: Default::default(),
+            attachment_folders: Default::default(),
             untinted_vaults: Default::default(),
             link_trusted_vaults: Default::default(),
             last_layout: None,
@@ -356,6 +473,7 @@ struct Store {
     appearance_changed: bool,
     theme_changed: bool,
     font_changed: bool,
+    reading_density_changed: bool,
     font_families_changed: [bool; 2],
     zoom_changed: bool,
     ui_zoom_changed: bool,
@@ -366,10 +484,14 @@ struct Store {
     toolbar_labels_changed: bool,
     tree_note_titles_changed: bool,
     tree_auto_reveal_changed: bool,
+    notes_auto_hide_changed: bool,
+    panel_auto_hide_changed: BTreeSet<String>,
     recent_previews_changed: bool,
+    shortcut_toast_changed: bool,
     draft_archive_days_changed: bool,
     note_open_mode_changed: bool,
     code_soft_wrap_changed: bool,
+    note_line_numbers_changed: bool,
     open_in_editor_changed: bool,
     writing_modes_changed: bool,
     vault_open_changed: bool,
@@ -380,6 +502,7 @@ struct Store {
     paste_ask_changed: bool,
     upload_pasted_changed: bool,
     image_import_changed: bool,
+    spellcheck_changed: bool,
     code_views_changed: BTreeSet<String>,
     log_editor_changed: bool,
     source_maps_changed: BTreeSet<PathBuf>,
@@ -389,6 +512,7 @@ struct Store {
     log_saved_changed: BTreeSet<String>,
     log_regex_changed: BTreeSet<String>,
     colors_changed: BTreeSet<PathBuf>,
+    attachment_folders_changed: BTreeSet<PathBuf>,
     trust_changed: BTreeSet<PathBuf>,
     delimited_changed: BTreeSet<PathBuf>,
     frames_changed: BTreeSet<String>,
@@ -396,6 +520,10 @@ struct Store {
     last_frame_changed: bool,
     blocked: bool,
     serial: Arc<AtomicU64>,
+    writer: Arc<std::sync::Mutex<()>>,
+    written: Arc<AtomicU64>,
+    #[cfg(any(test, feature = "test-support"))]
+    flush_gate: Arc<async_lock::Mutex<()>>,
     pending: Option<Task<()>>,
 }
 
@@ -424,7 +552,8 @@ pub fn state_directory(cx: &App) -> anyhow::Result<PathBuf> {
 impl Global for Store {}
 
 fn read(path: &Path) -> anyhow::Result<Saved> {
-    if !path.exists() {
+    // Only a missing file means defaults: one that cannot be examined is kept.
+    if !path.try_exists()? {
         return Ok(Saved::default());
     }
     anyhow::ensure!(
@@ -444,6 +573,13 @@ fn read(path: &Path) -> anyhow::Result<Saved> {
             crate::code_view::View::Formatted
         });
     }
+    // #3636: migrate legacy Notes-only auto-hide into the shared per-panel map.
+    if saved.notes_auto_hide {
+        saved
+            .panel_auto_hide
+            .entry(reader_layout::DockPanelId::Vault.key().into())
+            .or_insert(true);
+    }
     // #2572: both old panes now open the unified Vaults pane. Normalize on
     // every read so merging another process's state cannot resurrect the key.
     saved.settings_section = migrated_settings_section(&saved.settings_section).into();
@@ -459,7 +595,7 @@ pub struct Prepared {
 impl Prepared {
     pub fn load(directory: &Path) -> Self {
         let path = directory.join("reader-ui.json");
-        let exists = path.exists();
+        let exists = path.try_exists().unwrap_or(true);
         let saved = read(&path).map(|mut saved| {
             if !exists {
                 // Legacy appearance is migration input only.
@@ -505,6 +641,7 @@ pub fn install_prepared(prepared: Prepared, cx: &mut App) {
         appearance_changed: migrated,
         theme_changed: migrated,
         font_changed: migrated,
+        reading_density_changed: false,
         font_families_changed: [false; 2],
         zoom_changed: migrated,
         ui_zoom_changed: migrated,
@@ -517,10 +654,14 @@ pub fn install_prepared(prepared: Prepared, cx: &mut App) {
         toolbar_labels_changed: false,
         tree_note_titles_changed: false,
         tree_auto_reveal_changed: false,
+        notes_auto_hide_changed: false,
+        panel_auto_hide_changed: Default::default(),
         recent_previews_changed: false,
+        shortcut_toast_changed: false,
         draft_archive_days_changed: false,
         note_open_mode_changed: false,
         code_soft_wrap_changed: false,
+        note_line_numbers_changed: false,
         open_in_editor_changed: false,
         writing_modes_changed: false,
         vault_open_changed: false,
@@ -531,6 +672,7 @@ pub fn install_prepared(prepared: Prepared, cx: &mut App) {
         paste_ask_changed: false,
         upload_pasted_changed: false,
         image_import_changed: false,
+        spellcheck_changed: false,
         code_views_changed: BTreeSet::new(),
         log_editor_changed: false,
         source_maps_changed: Default::default(),
@@ -540,6 +682,7 @@ pub fn install_prepared(prepared: Prepared, cx: &mut App) {
         log_saved_changed: Default::default(),
         log_regex_changed: Default::default(),
         colors_changed: Default::default(),
+        attachment_folders_changed: Default::default(),
         trust_changed: Default::default(),
         delimited_changed: Default::default(),
         frames_changed: Default::default(),
@@ -547,9 +690,15 @@ pub fn install_prepared(prepared: Prepared, cx: &mut App) {
         last_frame_changed: false,
         blocked: false,
         serial: Arc::default(),
+        writer: Arc::new(std::sync::Mutex::new(())),
+        written: Arc::default(),
+        #[cfg(any(test, feature = "test-support"))]
+        flush_gate: Arc::new(async_lock::Mutex::new(())),
         pending: None,
     });
-    cx.on_app_quit(|cx| {
+    let mut saving = Some(crate::quit_watchdog::saving());
+    cx.on_app_quit(move |cx| {
+        let _saving = saving.take();
         record_open_windows(cx);
         flush(cx);
         async {}
@@ -577,16 +726,24 @@ pub fn layout(root: &Path, cx: &App) -> Option<(Layout, bool)> {
 /// selection. File existence is checked by the opening worker.
 pub fn notes(cx: &App) -> BTreeMap<PathBuf, String> {
     cx.try_global::<Store>()
-        .map(|store| {
-            store
-                .saved
-                .vaults
-                .iter()
-                .filter(|(_, layout)| valid_note(&layout.note))
-                .map(|(root, layout)| (root.clone(), layout.note.clone()))
-                .collect()
-        })
+        .map(|store| layout_notes(&store.saved))
         .unwrap_or_default()
+}
+
+/// Read the notes belonging to the saved vault layouts off the UI thread.
+pub fn persisted_notes(directory: &Path) -> BTreeMap<PathBuf, String> {
+    read(&directory.join("reader-ui.json"))
+        .map(|saved| layout_notes(&saved))
+        .unwrap_or_default()
+}
+
+fn layout_notes(saved: &Saved) -> BTreeMap<PathBuf, String> {
+    saved
+        .vaults
+        .iter()
+        .filter(|(_, layout)| valid_note(&layout.note))
+        .map(|(root, layout)| (root.clone(), layout.note.clone()))
+        .collect()
 }
 
 pub fn appearance(cx: &App) -> Option<AppearancePreference> {
@@ -687,6 +844,44 @@ pub fn trust_for_links(root: &Path, cx: &mut App) {
     schedule(cx);
 }
 
+/// Per-vault attachment folder override (#3637); `None` uses the vault's default.
+pub fn attachment_folder(root: &Path, cx: &App) -> Option<String> {
+    cx.try_global::<Store>()?
+        .saved
+        .attachment_folders
+        .get(root)
+        .cloned()
+}
+
+/// Persist a per-vault attachment folder override (#3637); `None` restores Default.
+pub fn set_attachment_folder(root: &Path, folder: Option<String>, cx: &mut App) {
+    let Some(state) = cx.try_global::<Store>() else {
+        return;
+    };
+    let normalized = folder.and_then(|value| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    });
+    if state.saved.attachment_folders.get(root) == normalized.as_ref() {
+        return;
+    }
+    let state = cx.global_mut::<Store>();
+    match normalized {
+        Some(folder) => {
+            state
+                .saved
+                .attachment_folders
+                .insert(root.to_owned(), folder);
+        }
+        None => {
+            state.saved.attachment_folders.remove(root);
+        }
+    }
+    state.attachment_folders_changed.insert(root.to_owned());
+    schedule(cx);
+    cx.refresh_windows();
+}
+
 /// Every window of this vault repaints with the new colour at once.
 pub fn set_vault_color(root: &Path, color: Option<brand::VaultColor>, cx: &mut App) {
     // Compare stored keys: «None» must also clear a preset this build
@@ -748,6 +943,7 @@ struct WriteJob {
     appearance_changed: bool,
     theme_changed: bool,
     font_changed: bool,
+    reading_density_changed: bool,
     font_families_changed: [bool; 2],
     zoom_changed: bool,
     ui_zoom_changed: bool,
@@ -758,10 +954,14 @@ struct WriteJob {
     toolbar_labels_changed: bool,
     tree_note_titles_changed: bool,
     tree_auto_reveal_changed: bool,
+    notes_auto_hide_changed: bool,
+    panel_auto_hide_changed: BTreeSet<String>,
     recent_previews_changed: bool,
+    shortcut_toast_changed: bool,
     draft_archive_days_changed: bool,
     note_open_mode_changed: bool,
     code_soft_wrap_changed: bool,
+    note_line_numbers_changed: bool,
     open_in_editor_changed: bool,
     writing_modes_changed: bool,
     vault_open_changed: bool,
@@ -772,6 +972,7 @@ struct WriteJob {
     paste_ask_changed: bool,
     upload_pasted_changed: bool,
     image_import_changed: bool,
+    spellcheck_changed: bool,
     code_views_changed: BTreeSet<String>,
     log_editor_changed: bool,
     source_maps_changed: BTreeSet<PathBuf>,
@@ -781,13 +982,36 @@ struct WriteJob {
     log_saved_changed: BTreeSet<String>,
     log_regex_changed: BTreeSet<String>,
     colors_changed: BTreeSet<PathBuf>,
+    attachment_folders_changed: BTreeSet<PathBuf>,
     trust_changed: BTreeSet<PathBuf>,
     delimited_changed: BTreeSet<PathBuf>,
     serial: Arc<AtomicU64>,
     generation: u64,
 }
 impl WriteJob {
+    #[cfg(test)]
     fn run(&self) -> anyhow::Result<()> {
+        self.run_with_stale_policy(false).map(|_| ())
+    }
+
+    fn run_serialized(
+        &self,
+        writer: &std::sync::Mutex<()>,
+        written: &AtomicU64,
+        allow_stale: bool,
+    ) -> anyhow::Result<bool> {
+        let _guard = writer.lock().unwrap_or_else(|poison| poison.into_inner());
+        if written.load(Ordering::SeqCst) >= self.generation {
+            return Ok(false);
+        }
+        let wrote = self.run_with_stale_policy(allow_stale)?;
+        if wrote {
+            written.store(self.generation, Ordering::SeqCst);
+        }
+        Ok(wrote)
+    }
+
+    fn run_with_stale_policy(&self, allow_stale: bool) -> anyhow::Result<bool> {
         let directory = self.path.parent().context("Missing UI state directory")?;
         // Match the existing outside-vault guard, including symlink ancestors.
         for root in self
@@ -795,6 +1019,7 @@ impl WriteJob {
             .vaults
             .keys()
             .chain(self.saved.vault_colors.keys())
+            .chain(self.saved.attachment_folders.keys())
             .chain(self.saved.untinted_vaults.iter())
             .chain(self.saved.link_trusted_vaults.iter())
             .chain(self.saved.source_maps.keys())
@@ -811,8 +1036,8 @@ impl WriteJob {
             .write(true)
             .open(directory.join("reader-ui.lock"))?;
         lock.lock()?;
-        if self.serial.load(Ordering::SeqCst) != self.generation {
-            return Ok(());
+        if !allow_stale && self.serial.load(Ordering::SeqCst) != self.generation {
+            return Ok(false);
         }
         // Merge only this process's changed vaults; another process may have
         // recorded a different vault since this window was opened.
@@ -839,6 +1064,9 @@ impl WriteJob {
         }
         if self.font_changed {
             latest.font_size = self.saved.font_size;
+        }
+        if self.reading_density_changed {
+            latest.reading_density = self.saved.reading_density;
         }
         if self.font_families_changed[0] {
             latest.note_font = self.saved.note_font.clone();
@@ -872,6 +1100,19 @@ impl WriteJob {
         if self.tree_auto_reveal_changed {
             latest.tree_auto_reveal = self.saved.tree_auto_reveal;
         }
+        if self.notes_auto_hide_changed {
+            latest.notes_auto_hide = self.saved.notes_auto_hide;
+        }
+        for key in &self.panel_auto_hide_changed {
+            if let Some(value) = self.saved.panel_auto_hide.get(key) {
+                latest.panel_auto_hide.insert(key.clone(), *value);
+            } else {
+                latest.panel_auto_hide.remove(key);
+            }
+        }
+        if self.shortcut_toast_changed {
+            latest.shortcut_toast = self.saved.shortcut_toast;
+        }
         if self.draft_archive_days_changed {
             latest.draft_archive_days = self.saved.draft_archive_days;
         }
@@ -890,6 +1131,9 @@ impl WriteJob {
         if self.code_soft_wrap_changed {
             latest.code_soft_wrap = self.saved.code_soft_wrap;
         }
+        if self.note_line_numbers_changed {
+            latest.note_line_numbers = self.saved.note_line_numbers;
+        }
         if self.open_in_editor_changed {
             latest.open_in_editor = self.saved.open_in_editor.clone();
         }
@@ -903,6 +1147,9 @@ impl WriteJob {
         }
         if self.image_import_changed {
             latest.image_import = self.saved.image_import;
+        }
+        if self.spellcheck_changed {
+            latest.spellcheck = self.saved.spellcheck.clone();
         }
         if self.close_code_fences_changed {
             latest.close_code_fences = self.saved.close_code_fences;
@@ -998,6 +1245,18 @@ impl WriteJob {
                 latest.untinted_vaults.remove(root);
             }
         }
+        for root in &self.attachment_folders_changed {
+            match self.saved.attachment_folders.get(root) {
+                Some(folder) => {
+                    latest
+                        .attachment_folders
+                        .insert(root.clone(), folder.clone());
+                }
+                None => {
+                    latest.attachment_folders.remove(root);
+                }
+            }
+        }
         for root in &self.trust_changed {
             if self.saved.link_trusted_vaults.contains(root) {
                 latest.link_trusted_vaults.insert(root.clone());
@@ -1027,7 +1286,7 @@ impl WriteJob {
         temporary.persist(&self.path)?;
         #[cfg(unix)]
         std::fs::File::open(directory)?.sync_all()?;
-        Ok(())
+        Ok(true)
     }
 }
 fn job(cx: &App) -> Option<WriteJob> {
@@ -1041,6 +1300,7 @@ fn job(cx: &App) -> Option<WriteJob> {
             && !state.ui_zoom_step_changed
             && !state.zoom_changed
             && !state.font_changed
+            && !state.reading_density_changed
             && !state.font_families_changed.iter().any(|changed| *changed)
             && !state.width_changed
             && !state.find_changed
@@ -1048,16 +1308,21 @@ fn job(cx: &App) -> Option<WriteJob> {
             && !state.toolbar_labels_changed
             && !state.tree_note_titles_changed
             && !state.tree_auto_reveal_changed
+            && !state.notes_auto_hide_changed
+            && state.panel_auto_hide_changed.is_empty()
             && !state.recent_previews_changed
+            && !state.shortcut_toast_changed
             && !state.draft_archive_days_changed
             && !state.note_open_mode_changed
             && !state.vault_open_changed
             && !state.settings_section_changed
             && !state.code_soft_wrap_changed
+            && !state.note_line_numbers_changed
             && !state.open_in_editor_changed
             && !state.writing_modes_changed
             && !state.auto_pair_changed
             && !state.image_import_changed
+            && !state.spellcheck_changed
             && !state.close_code_fences_changed
             && !state.emoji_completion_changed
             && !state.paste_ask_changed
@@ -1071,6 +1336,7 @@ fn job(cx: &App) -> Option<WriteJob> {
             && state.log_regex_changed.is_empty()
             && state.log_saved_changed.is_empty()
             && state.colors_changed.is_empty()
+            && state.attachment_folders_changed.is_empty()
             && state.trust_changed.is_empty()
             && state.delimited_changed.is_empty()
             && !state.last_changed
@@ -1088,6 +1354,7 @@ fn job(cx: &App) -> Option<WriteJob> {
         appearance_changed: state.appearance_changed,
         theme_changed: state.theme_changed,
         font_changed: state.font_changed,
+        reading_density_changed: state.reading_density_changed,
         font_families_changed: state.font_families_changed,
         zoom_changed: state.zoom_changed,
         ui_zoom_changed: state.ui_zoom_changed,
@@ -1098,10 +1365,14 @@ fn job(cx: &App) -> Option<WriteJob> {
         toolbar_labels_changed: state.toolbar_labels_changed,
         tree_note_titles_changed: state.tree_note_titles_changed,
         tree_auto_reveal_changed: state.tree_auto_reveal_changed,
+        notes_auto_hide_changed: state.notes_auto_hide_changed,
+        panel_auto_hide_changed: state.panel_auto_hide_changed.clone(),
         recent_previews_changed: state.recent_previews_changed,
+        shortcut_toast_changed: state.shortcut_toast_changed,
         draft_archive_days_changed: state.draft_archive_days_changed,
         note_open_mode_changed: state.note_open_mode_changed,
         code_soft_wrap_changed: state.code_soft_wrap_changed,
+        note_line_numbers_changed: state.note_line_numbers_changed,
         open_in_editor_changed: state.open_in_editor_changed,
         writing_modes_changed: state.writing_modes_changed,
         vault_open_changed: state.vault_open_changed,
@@ -1112,6 +1383,7 @@ fn job(cx: &App) -> Option<WriteJob> {
         paste_ask_changed: state.paste_ask_changed,
         upload_pasted_changed: state.upload_pasted_changed,
         image_import_changed: state.image_import_changed,
+        spellcheck_changed: state.spellcheck_changed,
         code_views_changed: state.code_views_changed.clone(),
         log_editor_changed: state.log_editor_changed,
         source_maps_changed: state.source_maps_changed.clone(),
@@ -1121,6 +1393,7 @@ fn job(cx: &App) -> Option<WriteJob> {
         log_saved_changed: state.log_saved_changed.clone(),
         log_regex_changed: state.log_regex_changed.clone(),
         colors_changed: state.colors_changed.clone(),
+        attachment_folders_changed: state.attachment_folders_changed.clone(),
         trust_changed: state.trust_changed.clone(),
         delimited_changed: state.delimited_changed.clone(),
         serial: state.serial.clone(),
@@ -1131,6 +1404,8 @@ fn schedule(cx: &mut App) {
     let state = cx.global_mut::<Store>();
     state.serial.fetch_add(1, Ordering::SeqCst);
     state.pending.take();
+    let writer = state.writer.clone();
+    let written = state.written.clone();
     let task = cx.spawn(async move |cx| {
         cx.background_executor()
             .timer(Duration::from_millis(250))
@@ -1140,16 +1415,84 @@ fn schedule(cx: &mut App) {
             let generation = job.generation;
             let result = cx
                 .background_executor()
-                .spawn(async move { job.run() })
+                .spawn(async move { job.run_serialized(&writer, &written, false) })
                 .await;
             match result {
-                Ok(()) => cx.update(|cx| mark_saved(generation, cx)),
-                Err(error) => diagnostic_error!("Cannot save UI state: {error:#}"),
+                Ok(true) => cx.update(|cx| mark_saved(generation, cx)),
+                Ok(false) => {}
+                Err(error) => {
+                    crate::storage_failure::report(UI_STATE, &error);
+                    diagnostic_error!("Cannot save UI state: {error:#}");
+                }
             }
         }
     });
     cx.global_mut::<Store>().pending = Some(task);
 }
+
+/// Whether the latest recorded state has been committed by a writer.
+pub fn flush_is_current(cx: &App) -> bool {
+    cx.try_global::<Store>().is_some_and(|store| {
+        !store.blocked
+            && store.written.load(Ordering::SeqCst) == store.serial.load(Ordering::SeqCst)
+    })
+}
+
+/// Immediately dispatch a durable background flush using the exact same atomic
+/// temp-write, `sync_all`, rename, and directory `sync_all` path without
+/// stalling the UI thread. Callers that must wait for durability before
+/// replacing state (e.g. vault switch) await the returned `Task`.
+pub fn flush_async(cx: &mut App) -> Task<anyhow::Result<()>> {
+    let Some(store) = cx.try_global::<Store>().filter(|store| !store.blocked) else {
+        return Task::ready(Err(anyhow::anyhow!("Reader state storage is unavailable")));
+    };
+    let writer = store.writer.clone();
+    let written = store.written.clone();
+    #[cfg(any(test, feature = "test-support"))]
+    let gate = store.flush_gate.clone();
+    cx.global_mut::<Store>().pending.take();
+    let Some(job) = job(cx).filter(|job| job.generation > 0) else {
+        return cx.spawn(async move |cx| {
+            #[cfg(any(test, feature = "test-support"))]
+            let _gate = gate.lock().await;
+            cx.background_executor()
+                .spawn(async move {
+                    drop(writer.lock());
+                })
+                .await;
+            Ok(())
+        });
+    };
+    let generation = job.generation;
+    cx.spawn(async move |cx| {
+        #[cfg(any(test, feature = "test-support"))]
+        let _gate = gate.lock().await;
+        let result = cx
+            .background_executor()
+            .spawn(async move { job.run_serialized(&writer, &written, true) })
+            .await;
+        match result {
+            Ok(_) => {
+                cx.update(|cx| mark_saved(generation, cx));
+                Ok(())
+            }
+            Err(error) => {
+                crate::storage_failure::report(UI_STATE, &error);
+                diagnostic_error!("Cannot flush UI state: {error:#}");
+                Err(error)
+            }
+        }
+    })
+}
+
+/// Hold the async flush gate in tests to simulate a slow background fsync
+/// without deadlocking GPUI's cooperative test executor.
+#[cfg(any(test, feature = "test-support"))]
+pub fn block_flush_async_for_test(cx: &App) -> Option<async_lock::MutexGuardArc<()>> {
+    cx.try_global::<Store>()
+        .map(|store| store.flush_gate.lock_arc_blocking())
+}
+
 #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 pub fn prepare_for_restart(cx: &mut App) -> anyhow::Result<()> {
     let Some(store) = cx.try_global::<Store>() else {
@@ -1157,23 +1500,38 @@ pub fn prepare_for_restart(cx: &mut App) -> anyhow::Result<()> {
     };
     anyhow::ensure!(!store.blocked, "Reader state storage is unavailable");
     record_open_windows(cx);
-    cx.global_mut::<Store>().pending.take();
+    let (writer, written) = {
+        let store = cx.global_mut::<Store>();
+        store.pending.take();
+        (store.writer.clone(), store.written.clone())
+    };
     if let Some(job) = job(cx).filter(|job| job.generation > 0) {
-        job.run()?;
+        job.run_serialized(&writer, &written, true)?;
         mark_saved(job.generation, cx);
+    } else {
+        drop(writer.lock());
     }
     Ok(())
 }
 
 pub fn flush(cx: &mut App) {
-    if cx.try_global::<Store>().is_some() {
-        cx.global_mut::<Store>().pending.take();
-    }
+    let Some((writer, written)) = cx
+        .try_global::<Store>()
+        .map(|store| (store.writer.clone(), store.written.clone()))
+    else {
+        return;
+    };
+    cx.global_mut::<Store>().pending.take();
     if let Some(job) = job(cx).filter(|job| job.generation > 0) {
-        match job.run() {
-            Ok(()) => mark_saved(job.generation, cx),
-            Err(error) => diagnostic_error!("Cannot flush UI state: {error:#}"),
+        match job.run_serialized(&writer, &written, true) {
+            Ok(_) => mark_saved(job.generation, cx),
+            Err(error) => {
+                crate::storage_failure::report(UI_STATE, &error);
+                diagnostic_error!("Cannot flush UI state: {error:#}");
+            }
         }
+    } else {
+        drop(writer.lock());
     }
 }
 
@@ -1307,6 +1665,22 @@ pub fn set_toolbar_labels(value: bool, cx: &mut App) {
     cx.refresh_windows();
 }
 
+pub fn shortcut_toast(cx: &App) -> bool {
+    cx.try_global::<Store>()
+        .is_some_and(|state| state.saved.shortcut_toast)
+}
+
+pub fn set_shortcut_toast(value: bool, cx: &mut App) {
+    if !installed(cx) || shortcut_toast(cx) == value {
+        return;
+    }
+    let state = cx.global_mut::<Store>();
+    state.saved.shortcut_toast = value;
+    state.shortcut_toast_changed = true;
+    schedule(cx);
+    cx.refresh_windows();
+}
+
 pub fn tree_note_titles(cx: &App) -> bool {
     cx.try_global::<Store>()
         .is_some_and(|state| state.saved.tree_note_titles)
@@ -1337,6 +1711,43 @@ pub fn set_tree_auto_reveal(value: bool, cx: &mut App) {
     state.tree_auto_reveal_changed = true;
     schedule(cx);
     cx.refresh_windows();
+}
+
+pub fn panel_auto_hide(panel: reader_layout::DockPanelId, cx: &App) -> bool {
+    cx.try_global::<Store>().is_some_and(|state| {
+        state
+            .saved
+            .panel_auto_hide
+            .get(panel.key())
+            .copied()
+            .unwrap_or_else(|| {
+                panel == reader_layout::DockPanelId::Vault && state.saved.notes_auto_hide
+            })
+    })
+}
+
+pub fn set_panel_auto_hide(panel: reader_layout::DockPanelId, value: bool, cx: &mut App) {
+    if !installed(cx) || panel_auto_hide(panel, cx) == value {
+        return;
+    }
+    let state = cx.global_mut::<Store>();
+    let key = panel.key().to_owned();
+    state.saved.panel_auto_hide.insert(key.clone(), value);
+    state.panel_auto_hide_changed.insert(key);
+    if panel == reader_layout::DockPanelId::Vault {
+        state.saved.notes_auto_hide = value;
+        state.notes_auto_hide_changed = true;
+    }
+    schedule(cx);
+    cx.refresh_windows();
+}
+
+pub fn notes_auto_hide(cx: &App) -> bool {
+    panel_auto_hide(reader_layout::DockPanelId::Vault, cx)
+}
+
+pub fn set_notes_auto_hide(value: bool, cx: &mut App) {
+    set_panel_auto_hide(reader_layout::DockPanelId::Vault, value, cx);
 }
 
 pub fn recent_previews(cx: &App) -> bool {
@@ -1461,6 +1872,24 @@ pub fn set_code_soft_wrap(value: bool, cx: &mut App) {
     let state = cx.global_mut::<Store>();
     state.saved.code_soft_wrap = value;
     state.code_soft_wrap_changed = true;
+    schedule(cx);
+    cx.refresh_windows();
+}
+
+/// Settings → Editor (#4383): line numbers beside notes in Edit; off by
+/// default. Code and text files always have theirs.
+pub fn note_line_numbers(cx: &App) -> bool {
+    cx.try_global::<Store>()
+        .is_some_and(|state| state.saved.note_line_numbers)
+}
+
+pub fn set_note_line_numbers(value: bool, cx: &mut App) {
+    if !installed(cx) || note_line_numbers(cx) == value {
+        return;
+    }
+    let state = cx.global_mut::<Store>();
+    state.saved.note_line_numbers = value;
+    state.note_line_numbers_changed = true;
     schedule(cx);
     cx.refresh_windows();
 }
@@ -1633,6 +2062,26 @@ pub fn set_upload_pasted_files(value: bool, cx: &mut App) {
 pub fn image_import_options(cx: &App) -> crate::note_paste_settings::Options {
     cx.try_global::<Store>()
         .map_or_else(Default::default, |s| s.saved.image_import.normalized())
+}
+
+/// Application-wide spellcheck configuration (#3926), validated on read.
+pub fn spellcheck(cx: &App) -> okilum_core::spellcheck::Settings {
+    cx.try_global::<Store>().map_or_else(Default::default, |s| {
+        s.saved.spellcheck.clone().normalized()
+    })
+}
+
+pub fn set_spellcheck(value: okilum_core::spellcheck::Settings, cx: &mut App) {
+    let value = value.normalized();
+    if !installed(cx) || spellcheck(cx) == value {
+        return;
+    }
+    let state = cx.global_mut::<Store>();
+    state.saved.spellcheck = value;
+    state.spellcheck_changed = true;
+    crate::spellcheck_service::settings_changed(cx);
+    schedule(cx);
+    cx.refresh_windows();
 }
 
 pub fn set_image_import_options(value: crate::note_paste_settings::Options, cx: &mut App) {
@@ -2130,6 +2579,22 @@ pub fn set_full_note_width(value: bool, cx: &mut App) {
     schedule(cx);
     cx.refresh_windows();
 }
+pub fn reading_density(cx: &App) -> ReadingDensity {
+    cx.try_global::<Store>()
+        .map_or_else(ReadingDensity::default, |state| state.saved.reading_density)
+}
+
+pub fn set_reading_density(density: ReadingDensity, cx: &mut App) {
+    if !installed(cx) || reading_density(cx) == density {
+        return;
+    }
+    let state = cx.global_mut::<Store>();
+    state.saved.reading_density = density;
+    state.reading_density_changed = true;
+    schedule(cx);
+    cx.refresh_windows();
+}
+
 pub fn set_reading_width(width: f32, cx: &mut App) {
     set_reading(base_font_size(cx), width, cx);
 }
@@ -2149,6 +2614,7 @@ pub fn set_reading(font: f32, width: f32, cx: &mut App) {
 }
 
 fn mark_saved(generation: u64, cx: &mut App) {
+    crate::storage_failure::saved(UI_STATE);
     if cx.try_global::<Store>().is_none() {
         return;
     }
@@ -2159,6 +2625,7 @@ fn mark_saved(generation: u64, cx: &mut App) {
         state.appearance_changed = false;
         state.theme_changed = false;
         state.font_changed = false;
+        state.reading_density_changed = false;
         state.font_families_changed = [false; 2];
         state.zoom_changed = false;
         state.ui_zoom_changed = false;
@@ -2169,10 +2636,14 @@ fn mark_saved(generation: u64, cx: &mut App) {
         state.toolbar_labels_changed = false;
         state.tree_note_titles_changed = false;
         state.tree_auto_reveal_changed = false;
+        state.notes_auto_hide_changed = false;
+        state.panel_auto_hide_changed.clear();
         state.recent_previews_changed = false;
+        state.shortcut_toast_changed = false;
         state.draft_archive_days_changed = false;
         state.note_open_mode_changed = false;
         state.code_soft_wrap_changed = false;
+        state.note_line_numbers_changed = false;
         state.open_in_editor_changed = false;
         state.writing_modes_changed = false;
         state.vault_open_changed = false;
@@ -2183,6 +2654,7 @@ fn mark_saved(generation: u64, cx: &mut App) {
         state.paste_ask_changed = false;
         state.upload_pasted_changed = false;
         state.image_import_changed = false;
+        state.spellcheck_changed = false;
         state.code_views_changed.clear();
         state.log_editor_changed = false;
         state.source_maps_changed.clear();
@@ -2192,6 +2664,7 @@ fn mark_saved(generation: u64, cx: &mut App) {
         state.log_saved_changed.clear();
         state.log_regex_changed.clear();
         state.colors_changed.clear();
+        state.attachment_folders_changed.clear();
         state.trust_changed.clear();
         state.delimited_changed.clear();
         state.last_changed = false;
@@ -2219,6 +2692,29 @@ mod tests {
             assert_eq!(code_view("json-array", cx), Some(View::Tree));
             assert_eq!(code_view("yaml", cx), None);
         });
+    }
+
+    /// #4240: a file that cannot even be examined is not a missing one.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_state_file_that_cannot_be_examined_is_not_replaced_by_defaults(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("reader-ui.json");
+        let change = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                install(directory.path(), cx);
+                set_shortcut_toast(true, cx);
+                flush(cx);
+            })
+        };
+        // A link to itself fails for every user, yet a rename replaces it.
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        change(cx);
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
+        // Positive control: a missing file is written.
+        std::fs::remove_file(&path).unwrap();
+        change(cx);
+        assert!(path.is_file());
     }
 
     #[gpui::test]
@@ -2336,6 +2832,7 @@ mod tests {
     fn workspace_identity_is_optional_and_never_inherited() {
         let legacy: Layout = serde_json::from_str(r#"{"note":"home.md"}"#).unwrap();
         assert!(legacy.project.is_none());
+        assert!(legacy.workspace_view.is_none());
         let missing: Saved = serde_json::from_str("{}").unwrap();
         assert!(missing.vaults.is_empty());
         for relative in ["Work/App", "Music/Studio", ""] {
@@ -2348,6 +2845,60 @@ mod tests {
             assert_eq!(restored.project, layout.project);
             assert!(restored.inherited().project.is_none());
         }
+        for view in [
+            WorkspaceView::Files {
+                sidebar_tab: Some(reader_sidebar::LeftMode::Tree),
+            },
+            WorkspaceView::Now {
+                sidebar_tab: Some(reader_sidebar::LeftMode::Tree),
+            },
+            WorkspaceView::VaultDashboard {
+                name: "Archive".into(),
+            },
+            WorkspaceView::T3Project {
+                id: "cedar".into(),
+                origin: Some("https://example.com".into()),
+            },
+        ] {
+            let layout = Layout {
+                workspace_view: Some(view),
+                ..Default::default()
+            };
+            let restored: Layout =
+                serde_json::from_slice(&serde_json::to_vec(&layout).unwrap()).unwrap();
+            assert_eq!(restored.workspace_view, layout.workspace_view);
+            assert!(restored.inherited().workspace_view.is_none());
+        }
+    }
+
+    #[test]
+    fn a_topic_page_place_survives_a_restart_and_never_breaks_a_layout() {
+        use okilum_core::records::origin::{Part, Section};
+        let position = Position {
+            item: 2,
+            offset: 0.,
+            generated: Some(GeneratedPlace {
+                block: GeneratedBlock {
+                    section: Section::AllNotes,
+                    part: Part::Block(1),
+                    nth: 3,
+                },
+                offset: 12.,
+            }),
+        };
+        let json = serde_json::to_string(&position).unwrap();
+        assert_eq!(serde_json::from_str::<Position>(&json).unwrap(), position);
+        // State written before the field, and by a build with another section.
+        let plain = Position {
+            generated: None,
+            ..position
+        };
+        let old = r#"{"item":2,"offset":0.0}"#;
+        assert_eq!(serde_json::to_string(&plain).unwrap(), old);
+        assert_eq!(serde_json::from_str::<Position>(old).unwrap(), plain);
+        let unknown = json.replace("all_notes", "a_later_section");
+        assert_ne!(unknown, json);
+        assert_eq!(serde_json::from_str::<Position>(&unknown).unwrap(), plain);
     }
 
     #[test]
@@ -2363,11 +2914,13 @@ mod tests {
                     position: Position {
                         item: 7,
                         offset: -3.,
+                        generated: None,
                     },
                 }],
                 position: Position {
                     item: 7,
                     offset: -3.,
+                    generated: None,
                 },
                 source: true,
                 active_left: false,
@@ -2394,6 +2947,49 @@ mod tests {
         let newer: Layout =
             serde_json::from_str(r#"{"note":"a.md","split":{"version":2,"note":"b.md"}}"#).unwrap();
         assert_eq!(newer.split.unwrap().version, 2);
+    }
+
+    #[gpui::test]
+    fn reading_density_persists_and_merges_independently(cx: &mut TestAppContext) {
+        use ReadingDensity::*;
+
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path();
+        let path = directory.join("reader-ui.json");
+        cx.update(|cx| {
+            for input in [
+                r#"{"version":1}"#,
+                r#"{"version":1,"reading_density":"future","font_size":19}"#,
+            ] {
+                std::fs::write(&path, input).unwrap();
+                install(directory, cx);
+                assert_eq!(reading_density(cx), Spacious);
+            }
+            assert_eq!(base_font_size(cx), 19.);
+            for (density, key) in [
+                (Compact, "compact"),
+                (Comfortable, "comfortable"),
+                (Spacious, "spacious"),
+            ] {
+                set_reading_density(density, cx);
+                flush(cx);
+                let persisted: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                assert_eq!(persisted["reading_density"], key);
+                install(directory, cx);
+                assert_eq!(reading_density(cx), density);
+            }
+
+            let mut sibling = read(&path).unwrap();
+            sibling.reading_density = Comfortable;
+            std::fs::write(&path, serde_json::to_vec(&sibling).unwrap()).unwrap();
+            set_reading_width(900., cx);
+            flush(cx);
+            let merged = read(&path).unwrap();
+            assert_eq!(merged.reading_density, Comfortable);
+            assert_eq!(merged.reading_width, 900.);
+            assert_eq!(merged.font_size, 19.);
+        });
     }
 
     #[gpui::test]
@@ -2429,6 +3025,50 @@ mod tests {
             flush(cx);
             assert_eq!(read(&path).unwrap().image_import.quality, 40);
         });
+    }
+
+    #[gpui::test]
+    fn spellcheck_settings_persist_merge_and_survive_bad_values(cx: &mut TestAppContext) {
+        use okilum_core::spellcheck::{Action, Mode, Settings};
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("state");
+        let path = directory.join("reader-ui.json");
+        cx.update(|cx| {
+            install(&directory, cx);
+            assert_eq!(spellcheck(cx), Settings::default());
+            let changed = Settings {
+                enabled: true,
+                endpoint: "http://localhost:8081/v2/check".into(),
+                language: "de-DE".into(),
+                ..Settings::default()
+            }
+            .with_switch(Mode::Read, Action::Show, false);
+            set_spellcheck(changed.clone(), cx);
+            flush(cx);
+            install(&directory, cx);
+            assert_eq!(spellcheck(cx), changed);
+            // Another process's layout write keeps this process's spellcheck.
+            let mut other = read(&path).unwrap();
+            other.spellcheck = Settings::default();
+            std::fs::write(&path, serde_json::to_vec(&other).unwrap()).unwrap();
+            record(
+                &temp.path().join("another-vault"),
+                Layout::default(),
+                true,
+                cx,
+            );
+            flush(cx);
+            assert_eq!(read(&path).unwrap().spellcheck, Settings::default());
+        });
+        // A provider from a newer build falls back for this key only.
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        value["spellcheck"] = serde_json::json!({"provider": "future", "enabled": true});
+        value["toolbar_labels"] = serde_json::json!(true);
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let saved = read(&path).unwrap();
+        assert_eq!(saved.spellcheck, Settings::default());
+        assert!(saved.toolbar_labels);
     }
     use super::*;
 
@@ -2539,10 +3179,16 @@ mod tests {
             flush(cx);
             install(directory.path(), cx);
             assert!(!close_code_fences(cx));
+            assert!(!note_line_numbers(cx), "line numbers start off (#4383)");
+            set_note_line_numbers(true, cx);
+            flush(cx);
+            install(directory.path(), cx);
+            assert!(note_line_numbers(cx));
             set_auto_pair(false, true, cx);
             flush(cx);
             install(directory.path(), cx);
             assert_eq!(auto_pair(cx), (false, true));
+            assert!(note_line_numbers(cx), "another setting keeps this one");
             assert!(
                 !close_code_fences(cx),
                 "inline pairing cannot reset the fence preference"
@@ -2887,6 +3533,48 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn attachment_folders_persist_per_root_and_merge_with_other_processes(cx: &mut TestAppContext) {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("vault");
+        let other = fixture.path().join("other");
+        for dir in [&root, &other] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let directory = fixture.path().join("state");
+        let path = directory.join("reader-ui.json");
+        cx.update(|cx| {
+            install(&directory, cx);
+            assert_eq!(attachment_folder(&root, cx), None);
+            set_attachment_folder(&root, Some("Media".into()), cx);
+            flush(cx);
+            let mut external = read(&path).unwrap();
+            external
+                .attachment_folders
+                .insert(other.clone(), "./assets".into());
+            std::fs::write(&path, serde_json::to_vec(&external).unwrap()).unwrap();
+            set_attachment_folder(&root, Some("./".into()), cx);
+            flush(cx);
+            let merged = read(&path).unwrap();
+            assert_eq!(
+                merged.attachment_folders.get(&root).map(String::as_str),
+                Some("./")
+            );
+            assert_eq!(
+                merged.attachment_folders.get(&other).map(String::as_str),
+                Some("./assets")
+            );
+            set_attachment_folder(&root, None, cx);
+            flush(cx);
+            let cleared = read(&path).unwrap();
+            assert!(!cleared.attachment_folders.contains_key(&root));
+            assert_eq!(
+                cleared.attachment_folders.get(&other).map(String::as_str),
+                Some("./assets")
+            );
+        });
+    }
+
     /// #774: colours are per canonical root, survive a restart, and merge
     /// per root so another process's colour for a different vault (and an
     /// unknown future preset) is neither lost nor overwritten.
@@ -3129,6 +3817,7 @@ mod tests {
             position: Position {
                 item: 5,
                 offset: 14.,
+                generated: None,
             },
         });
         cx.update(|cx| {
@@ -3253,6 +3942,7 @@ mod tests {
                 appearance_changed: false,
                 theme_changed: false,
                 font_changed: true,
+                reading_density_changed: false,
                 font_families_changed: [false; 2],
                 zoom_changed: false,
                 ui_zoom_changed: false,
@@ -3263,10 +3953,14 @@ mod tests {
                 toolbar_labels_changed: false,
                 tree_note_titles_changed: false,
                 tree_auto_reveal_changed: false,
+                notes_auto_hide_changed: false,
+                panel_auto_hide_changed: Default::default(),
                 recent_previews_changed: false,
+                shortcut_toast_changed: false,
                 draft_archive_days_changed: false,
                 note_open_mode_changed: false,
                 code_soft_wrap_changed: false,
+                note_line_numbers_changed: false,
                 open_in_editor_changed: false,
                 writing_modes_changed: false,
                 vault_open_changed: false,
@@ -3277,6 +3971,7 @@ mod tests {
                 paste_ask_changed: false,
                 upload_pasted_changed: false,
                 image_import_changed: false,
+                spellcheck_changed: false,
                 code_views_changed: BTreeSet::new(),
                 log_editor_changed: false,
                 source_maps_changed: Default::default(),
@@ -3286,6 +3981,7 @@ mod tests {
                 log_saved_changed: Default::default(),
                 log_regex_changed: Default::default(),
                 colors_changed: Default::default(),
+                attachment_folders_changed: Default::default(),
                 trust_changed: Default::default(),
                 delimited_changed: Default::default(),
                 frames_changed: Default::default(),
@@ -3426,6 +4122,145 @@ mod tests {
         });
         assert!(!directory.exists());
     }
+
+    #[gpui::test]
+    fn flush_async_persists_durably_off_ui_and_preserves_generation_order(cx: &mut TestAppContext) {
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        let root_a = fixture.path().join("vault-a");
+        let root_b = fixture.path().join("vault-b");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+
+        cx.update(|cx| {
+            install(&state, cx);
+            record(
+                &root_a,
+                Layout {
+                    note: "Alpha.md".into(),
+                    ..Default::default()
+                },
+                true,
+                cx,
+            );
+            flush_async(cx).detach();
+            // A follow-up mutation (like the newly switched vault recording state)
+            // must not cancel the already-dispatched vault-switch durable flush.
+            record(
+                &root_b,
+                Layout {
+                    note: "Beta.md".into(),
+                    ..Default::default()
+                },
+                true,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        // Without advancing the 250 ms debounce timer, the vault-a flush already landed on disk.
+        let saved = read(&state.join("reader-ui.json")).unwrap();
+        assert_eq!(
+            saved.vaults.get(&root_a).map(|l| l.note.as_str()),
+            Some("Alpha.md"),
+            "flush_async persisted prior vault state off the UI thread before debounce elapsed"
+        );
+        // Synchronous flush on shutdown/restart drains and commits the newer generation cleanly.
+        cx.update(flush);
+        let final_saved = read(&state.join("reader-ui.json")).unwrap();
+        assert_eq!(
+            final_saved.vaults.get(&root_a).map(|l| l.note.as_str()),
+            Some("Alpha.md")
+        );
+        assert_eq!(
+            final_saved.vaults.get(&root_b).map(|l| l.note.as_str()),
+            Some("Beta.md")
+        );
+        // An older stale job cannot overwrite a newer already-written generation.
+        cx.update(|cx| {
+            let store = cx.global::<Store>();
+            let stale = WriteJob {
+                generation: 1,
+                ..WriteJob {
+                    frames_changed: Default::default(),
+                    last_changed: false,
+                    last_frame_changed: false,
+                    path: store.path.clone(),
+                    saved: Saved {
+                        vaults: BTreeMap::from([(
+                            root_b.clone(),
+                            Layout {
+                                note: "Stale.md".into(),
+                                ..Default::default()
+                            },
+                        )]),
+                        ..Default::default()
+                    },
+                    changed: BTreeSet::from([root_b.clone()]),
+                    appearance_changed: false,
+                    theme_changed: false,
+                    font_changed: false,
+                    reading_density_changed: false,
+                    font_families_changed: [false; 2],
+                    zoom_changed: false,
+                    ui_zoom_changed: false,
+                    ui_zoom_step_changed: false,
+                    width_changed: false,
+                    find_changed: false,
+                    typed_views_changed: false,
+                    toolbar_labels_changed: false,
+                    tree_note_titles_changed: false,
+                    tree_auto_reveal_changed: false,
+                    notes_auto_hide_changed: false,
+                    panel_auto_hide_changed: Default::default(),
+                    recent_previews_changed: false,
+                    shortcut_toast_changed: false,
+                    draft_archive_days_changed: false,
+                    note_open_mode_changed: false,
+                    code_soft_wrap_changed: false,
+                    note_line_numbers_changed: false,
+                    open_in_editor_changed: false,
+                    writing_modes_changed: false,
+                    vault_open_changed: false,
+                    settings_section_changed: false,
+                    auto_pair_changed: false,
+                    close_code_fences_changed: false,
+                    emoji_completion_changed: false,
+                    paste_ask_changed: false,
+                    upload_pasted_changed: false,
+                    image_import_changed: false,
+                    spellcheck_changed: false,
+                    code_views_changed: Default::default(),
+                    log_editor_changed: false,
+                    source_maps_changed: Default::default(),
+                    splits_changed: Default::default(),
+                    log_queries_changed: Default::default(),
+                    log_columns_changed: Default::default(),
+                    log_saved_changed: Default::default(),
+                    log_regex_changed: Default::default(),
+                    colors_changed: Default::default(),
+                    attachment_folders_changed: Default::default(),
+                    trust_changed: Default::default(),
+                    delimited_changed: Default::default(),
+                    serial: store.serial.clone(),
+                    generation: 1,
+                }
+            };
+            assert!(
+                !stale
+                    .run_serialized(&store.writer, &store.written, true)
+                    .unwrap(),
+                "older generation must not overwrite a newer committed generation"
+            );
+        });
+        assert_eq!(
+            read(&state.join("reader-ui.json"))
+                .unwrap()
+                .vaults
+                .get(&root_b)
+                .map(|l| l.note.as_str()),
+            Some("Beta.md")
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3507,4 +4342,52 @@ pub fn set_settings_section(value: &str, cx: &mut App) {
     state.saved.settings_section = value.into();
     state.settings_section_changed = true;
     schedule(cx);
+}
+
+#[cfg(test)]
+mod dock_panel_auto_hide_tests {
+    use super::*;
+    use crate::reader_layout::DockPanelId;
+    use ::core::prelude::v1::test;
+
+    #[test]
+    fn legacy_notes_auto_hide_migrates_to_vault_panel_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reader-ui.json");
+        std::fs::write(&path, r#"{"version":1,"notes_auto_hide":true}"#).unwrap();
+        let saved = read(&path).unwrap();
+        assert_eq!(
+            saved.panel_auto_hide.get(DockPanelId::Vault.key()),
+            Some(&true)
+        );
+        assert_eq!(
+            saved.panel_auto_hide.get(DockPanelId::OnThisPage.key()),
+            None
+        );
+        assert_eq!(
+            saved.panel_auto_hide.get(DockPanelId::NoteHistory.key()),
+            None
+        );
+        assert_eq!(saved.panel_auto_hide.get(DockPanelId::Manager.key()), None);
+    }
+
+    #[gpui::test]
+    fn per_panel_auto_hide_preferences_persist_independently(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            install(dir.path(), cx);
+            set_panel_auto_hide(DockPanelId::Vault, true, cx);
+            set_panel_auto_hide(DockPanelId::NoteHistory, true, cx);
+            set_panel_auto_hide(DockPanelId::OnThisPage, true, cx);
+            set_panel_auto_hide(DockPanelId::OnThisPage, false, cx);
+            set_panel_auto_hide(DockPanelId::Manager, true, cx);
+            flush(cx);
+        });
+        let saved = read(&dir.path().join("reader-ui.json")).unwrap();
+        assert_eq!(saved.panel_auto_hide.get("vault"), Some(&true));
+        assert_eq!(saved.panel_auto_hide.get("note_history"), Some(&true));
+        assert_eq!(saved.panel_auto_hide.get("on_this_page"), Some(&false));
+        assert_eq!(saved.panel_auto_hide.get("manager"), Some(&true));
+        assert!(saved.notes_auto_hide);
+    }
 }

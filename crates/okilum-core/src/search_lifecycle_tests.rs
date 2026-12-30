@@ -85,13 +85,8 @@ fn short_lived_queries_never_leave_delayed_reload_writers() -> Result<()> {
     index
         .tokenizers()
         .register(analyzer::TOKENIZER, analyzer::analyzer());
-    let searcher = Searcher {
-        f: Fields::from_schema(&index.schema())?,
-        index,
-        writer: Mutex::new(None),
-        session: None,
-        pin: None,
-    };
+    let f = Fields::from_schema(&index.schema())?;
+    let searcher = Searcher::from_parts(index, f, None);
 
     // Positive control: default Tantivy readers register a callback that can
     // recreate a lock file AFTER their reader and the build writer have dropped.

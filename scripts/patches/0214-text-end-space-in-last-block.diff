@@ -1,0 +1,131 @@
+diff --git a/crates/base/src/text/document.rs b/crates/base/src/text/document.rs
+index 4822e3bb..8750a8c8 100644
+--- a/crates/base/src/text/document.rs
++++ b/crates/base/src/text/document.rs
+@@ -333,11 +333,22 @@ impl ParsedDocument {
+                 // Opening space belongs to the first measured list item. A
+                 // viewport inset would stay on screen; toggling it on scroll
+                 // would move every painted block without an input delta.
+-                if ix == 0 && node_cx.style.top_padding() > px(0.) {
+-                    div()
+-                        .pt(node_cx.style.top_padding())
+-                        .child(block)
+-                        .into_any_element()
++                let top = if ix == 0 {
++                    node_cx.style.top_padding()
++                } else {
++                    px(0.)
++                };
++                // End space belongs to the last item for the same reason, and
++                // because the list paints nothing at all once its own vertical
++                // padding reaches its height: a short viewport showed a blank
++                // note (okilum #4034).
++                let bottom = if ix + 1 == blocks.len() {
++                    node_cx.style.bottom_padding()
++                } else {
++                    px(0.)
++                };
++                if top > px(0.) || bottom > px(0.) {
++                    div().pt(top).pb(bottom).child(block).into_any_element()
+                 } else {
+                     block
+                 }
+@@ -351,8 +362,7 @@ impl ParsedDocument {
+                     let render_item = render_item.clone();
+                     move |ix, window, cx| render_item(ix, window, cx)
+                 })
+-                .size_full()
+-                .pb(node_cx.style.bottom_padding()),
++                .size_full(),
+             )
+             .child(ShapeAhead {
+                 list_state,
+diff --git a/crates/base/src/text/text_view.rs b/crates/base/src/text/text_view.rs
+index 2d0f67a7..4cae580e 100644
+--- a/crates/base/src/text/text_view.rs
++++ b/crates/base/src/text/text_view.rs
+@@ -2421,11 +2421,11 @@ mod tests {
+             cx.notify();
+         });
+         settle(cx);
+-        let (before_gap, before_rev) = root.read_with(cx, |r, cx| {
++        let (before_height, before_rev) = root.read_with(cx, |r, cx| {
+             let s = r.tv.read(cx);
+             let list = s.list_state();
+             let last = list.bounds_for_item(29).expect("last block visible at bottom");
+-            (list.viewport_bounds().bottom() - last.bottom(), s.selection_revision)
++            (last.size.height, s.selection_revision)
+         });
+         root.update(cx, |r, cx| {
+             r.bottom_padding = px(120.);
+@@ -2437,19 +2437,26 @@ mod tests {
+             cx.notify();
+         });
+         settle(cx);
+-        let (after_gap, after_rev, preserve) = root.read_with(cx, |r, cx| {
++        let (after_height, after_gap, after_rev, preserve) = root.read_with(cx, |r, cx| {
+             let s = r.tv.read(cx);
+             let list = s.list_state();
+             let last = list.bounds_for_item(29).expect("last block visible at bottom");
+             (
++                last.size.height,
+                 list.viewport_bounds().bottom() - last.bottom(),
+                 s.selection_revision,
+                 s.preserve_inline_selection,
+             )
+         });
++        // The end space is part of the final list item, so scrolled to the
++        // end that item reaches the viewport bottom with the space inside it.
+         assert!(
+-            after_gap >= before_gap + px(119.),
+-            "bottom_padding must leave scrollable space below final block: {before_gap:?} -> {after_gap:?}"
++            after_height >= before_height + px(119.),
++            "bottom_padding must leave scrollable space below final block: {before_height:?} -> {after_height:?}"
++        );
++        assert!(
++            after_gap.abs() < px(1.),
++            "final item must end at the viewport bottom: {after_gap:?}"
+         );
+         assert_eq!(after_rev, before_rev);
+         assert!(!preserve, "bottom_padding-only change must not trigger reflow");
+@@ -2699,6 +2706,40 @@ mod tests {
+         );
+     }
+ 
++    /// okilum #4034: end space taller than the viewport must not hide the
++    /// note. The list paints no items once its own vertical padding reaches
++    /// its height, so a short window showed only the chrome.
++    #[gpui::test]
++    fn end_space_taller_than_viewport_still_paints_the_note(cx: &mut TestAppContext) {
++        struct ShortRoot {
++            tv: Entity<TextViewState>,
++        }
++        impl Render for ShortRoot {
++            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++                div().w(px(320.)).h(px(110.)).overflow_hidden().child(
++                    TextView::new(&self.tv).scrollable(true).style(
++                        TextViewStyle::default()
++                            .with_top_padding(px(44.))
++                            .with_bottom_padding(px(120.)),
++                    ),
++                )
++            }
++        }
++        cx.update(crate::init);
++        let (root, cx) = cx.add_window_view(|_, cx| ShortRoot {
++            tv: cx.new(|cx| TextViewState::markdown(&document_of(2, 2), cx)),
++        });
++        for _ in 0..3 {
++            cx.run_until_parked();
++            cx.update(|w, cx| w.draw(cx).clear(cx));
++        }
++        let painted = root.read_with(cx, |r, cx| r.tv.read(cx).rendered_source_at(None));
++        assert!(
++            painted.is_some(),
++            "a viewport shorter than the end space must still paint the first block"
++        );
++    }
++
+     #[gpui::test]
+     fn top_padding_offsets_first_block_and_scrolls_with_it(cx: &mut TestAppContext) {
+         struct TopPadRoot {

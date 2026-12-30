@@ -2,9 +2,12 @@
 //!
 //! Ready tools run end to end on the background job queue.
 
+pub mod compress;
 pub mod create;
 pub mod forms;
+pub mod svg;
 
+mod export_png;
 mod page_ops;
 
 use okilum_pdf::pages::PageOpError;
@@ -17,7 +20,7 @@ pub use page_ops::{PageMode, PageOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// All v1 tools in the Okilum PDF tool panel.
+/// Operations available in the Okilum PDF tool panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolId {
     ExtractImages,
@@ -25,10 +28,14 @@ pub enum ToolId {
     RemovePassword,
     FillForms,
     CreateFromImages,
+    ExportPng,
+    SvgToPdf,
+    Compress,
+    CompressScan,
 }
 
 impl ToolId {
-    pub const ALL: &'static [ToolId] = &[
+    pub const TABS: &'static [ToolId] = &[
         ToolId::ExtractImages,
         ToolId::PageOps,
         ToolId::RemovePassword,
@@ -39,20 +46,25 @@ impl ToolId {
     pub fn title(self) -> &'static str {
         match self {
             Self::ExtractImages => "Extract Images",
+            Self::ExportPng => "Export pages as PNG",
             Self::PageOps => "Page Operations",
             Self::RemovePassword => "Remove Password",
             Self::FillForms => "Fill Forms",
             Self::CreateFromImages => "Create from Images",
+            Self::SvgToPdf => "SVG to PDF",
+            Self::Compress => "Compress PDF",
+            Self::CompressScan => "Compress scan (lossy)",
         }
     }
 
     pub fn short_label(self) -> &'static str {
         match self {
-            Self::ExtractImages => "Images",
+            Self::ExtractImages | Self::ExportPng => "Images",
             Self::PageOps => "Pages",
             Self::RemovePassword => "Unlock",
             Self::FillForms => "Forms",
-            Self::CreateFromImages => "Create",
+            Self::CreateFromImages | Self::SvgToPdf => "Create",
+            Self::Compress | Self::CompressScan => "Compress",
         }
     }
 
@@ -61,39 +73,57 @@ impl ToolId {
             Self::ExtractImages => {
                 "Extract embedded images to a new folder next to the PDF, or copy one to the clipboard."
             }
+            Self::ExportPng => "Save each page as a PNG at up to 144 pixels per inch.",
             Self::PageOps => "Merge open PDFs, split ranges, rotate, reorder, delete, or extract pages.",
             Self::RemovePassword => {
                 "Save an unencrypted copy of a password-protected PDF when you know the password."
             }
             Self::FillForms => "Fill AcroForm fields and optionally flatten them into the page.",
             Self::CreateFromImages => "Combine JPEG, PNG, or WebP images and blank pages.",
+            Self::SvgToPdf => {
+                "Turn one local SVG into a one-page vector PDF sized to its viewBox. Links to other files or URLs are not fetched."
+            }
+            Self::Compress => {
+                "Losslessly compress streams into a smaller sibling copy without altering structure."
+            }
+            Self::CompressScan => {
+                "Downsample opaque scan images to ~150 dpi and re-encode as JPEG (quality 75)."
+            }
         }
     }
 
     pub fn action_label(self) -> &'static str {
         match self {
             Self::ExtractImages => "Extract",
+            Self::ExportPng => "Export PNG",
             Self::PageOps => "Run Page Op",
             Self::RemovePassword => "Save Unlocked Copy",
             Self::FillForms => "Save Filled PDF",
             Self::CreateFromImages => "Create PDF",
+            Self::SvgToPdf => "Convert to PDF",
+            Self::Compress => "Compress Copy",
+            Self::CompressScan => "Compress Scan (Lossy)",
         }
     }
 
     /// Human-readable output preview line shown before running the tool.
     pub fn preview_output(self, source: &Path, flatten: bool) -> Result<String, String> {
         match self {
-            Self::ExtractImages => {
-                let folder = preview_image_folder(source)?;
-                let name = folder
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("images");
+            Self::ExtractImages | Self::ExportPng => {
+                let tag = if self == Self::ExtractImages {
+                    "images"
+                } else {
+                    "pages"
+                };
+                let folder = preview_image_folder(source, tag)?;
+                let name = folder.file_name().and_then(|s| s.to_str()).unwrap_or(tag);
                 Ok(format!("Output: {name}/ next to the original"))
             }
             Self::PageOps => preview_pdf_target(source, "merged"),
             Self::RemovePassword => preview_pdf_target(source, "unlocked"),
+            Self::Compress | Self::CompressScan => preview_pdf_target(source, "compressed"),
             Self::FillForms => preview_pdf_target(source, forms::output_tag(flatten)),
+            Self::SvgToPdf => svg::preview(source),
             Self::CreateFromImages => {
                 let target = create::output_target();
                 let path = target.preview_path(source).map_err(|e| e.to_string())?;
@@ -111,6 +141,7 @@ impl ToolId {
     pub fn preview_without_source(self) -> &'static str {
         match self {
             Self::CreateFromImages => "Add images, or choose an output folder for blank pages.",
+            Self::SvgToPdf => "Open an SVG file to convert it.",
             _ => "Open a PDF to preview the output path.",
         }
     }
@@ -135,6 +166,14 @@ pub enum ToolOutcome {
         folder: Option<PathBuf>,
         extracted: ExtractedImages,
         written: Vec<PathBuf>,
+    },
+    PagesExported {
+        folder: PathBuf,
+        pages: usize,
+    },
+    CompressNoSavings {
+        original_bytes: u64,
+        candidate_bytes: u64,
     },
     PdfWritten {
         published: PublishedOutput,
@@ -162,6 +201,9 @@ pub enum ToolError {
     Unlock(UnlockError),
     Form(okilum_pdf::FormWriteError),
     Create(okilum_pdf::ops::create::CreateError),
+    Svg(okilum_pdf::ops::svg::SvgError),
+    NoSvg,
+    Compress(okilum_pdf::ops::compress::CompressError),
     Output(OutputError),
     PageOp(PageOpError),
     Replace(okilum_pdf::replace::ReplaceError),
@@ -223,6 +265,41 @@ impl std::fmt::Display for ToolError {
             Self::Replace(error) => write!(f, "Could not replace original: {error}"),
             Self::PageSelection(message) => f.write_str(message),
             Self::Create(error) => write!(f, "{error}"),
+            Self::Svg(error) => write!(f, "{error} No PDF was written."),
+            Self::NoSvg => f.write_str("Open an SVG file first."),
+            Self::Compress(okilum_pdf::ops::compress::CompressError::Cancelled) => {
+                f.write_str("Operation cancelled.")
+            }
+            Self::Compress(okilum_pdf::ops::compress::CompressError::Encrypted) => f.write_str(
+                "Cannot compress an encrypted PDF. Run Unlock first and compress the unlocked copy.",
+            ),
+            Self::Compress(okilum_pdf::ops::compress::CompressError::Signed) => f.write_str(
+                "Cannot compress a signed PDF because rewriting it would invalidate its signature.",
+            ),
+            Self::Compress(okilum_pdf::ops::compress::CompressError::HasRevisionHistory) => {
+                f.write_str("This PDF has revision history; not compressed.")
+            }
+            Self::Compress(okilum_pdf::ops::compress::CompressError::UnsupportedXref) => {
+                f.write_str(
+                    "This PDF uses cross-reference streams or multiple xref sections; not compressed.",
+                )
+            }
+            Self::Compress(okilum_pdf::ops::compress::CompressError::DamagedStructure(reason)) => {
+                write!(
+                    f,
+                    "This PDF has damaged structure ({reason}); not compressed."
+                )
+            }
+            Self::Compress(okilum_pdf::ops::compress::CompressError::TooLarge {
+                bytes,
+                max_bytes,
+            }) => write!(
+                f,
+                "This PDF is too large to compress losslessly ({} > {} limit).",
+                compress::format_bytes(*bytes),
+                compress::format_bytes(*max_bytes),
+            ),
+            Self::Compress(error) => write!(f, "{error}"),
             Self::Output(error) => write!(f, "{error}"),
             Self::Io(message) => f.write_str(message),
         }
@@ -252,9 +329,13 @@ pub fn run_tool(
     match input.tool {
         ToolId::PageOps => page_ops::run_pages(input, progress, cancel),
         ToolId::ExtractImages => run_extract_images(input, progress, cancel),
+        ToolId::ExportPng => export_png::run(input, progress, cancel),
         ToolId::RemovePassword => run_remove_password(input, progress, cancel),
         ToolId::FillForms => forms::run(input, progress, cancel),
         ToolId::CreateFromImages => create::run(input, progress, cancel),
+        ToolId::SvgToPdf => svg::run(input, progress, cancel),
+        ToolId::Compress => compress::run(input, progress, cancel),
+        ToolId::CompressScan => compress::run_scan(input, progress, cancel),
     }
 }
 
@@ -318,10 +399,34 @@ fn run_extract_images(
             written: Vec::new(),
         });
     }
+    let (folder, written) = write_image_folder(&source, "images", cancel, |sink| {
+        for (index, image) in extracted.images.iter().enumerate() {
+            if cancel.load(Ordering::Acquire) {
+                return Err(ToolError::Cancelled);
+            }
+            progress(index, total, format!("Preparing {}…", image.name));
+            sink.write_image(image)?;
+            progress(index + 1, total, format!("Prepared {}", image.name));
+        }
+        Ok(())
+    })?;
+    Ok(ToolOutcome::ImagesExtracted {
+        folder: Some(folder),
+        extracted,
+        written,
+    })
+}
+
+fn write_image_folder(
+    source: &Path,
+    tag: &str,
+    cancel: &AtomicBool,
+    write: impl FnOnce(&mut ImageFolderSink) -> Result<(), ToolError>,
+) -> Result<(PathBuf, Vec<PathBuf>), ToolError> {
     if cancel.load(Ordering::Acquire) {
         return Err(ToolError::Cancelled);
     }
-    let (parent, base) = image_folder_base(&source).map_err(ToolError::Io)?;
+    let (parent, base) = image_folder_base(source, tag).map_err(ToolError::Io)?;
     let mut builder = tempfile::Builder::new();
     builder.prefix(".okilum-images-");
     #[cfg(unix)]
@@ -332,15 +437,8 @@ fn run_extract_images(
     let staging = builder.tempdir_in(&parent).map_err(image_folder_io)?;
     let prepared = staging.path().join("images");
     std::fs::create_dir(&prepared).map_err(image_folder_io)?;
-    let mut sink = ImageFolderSink::new(&prepared).map_err(ToolError::Output)?;
-    for (index, image) in extracted.images.iter().enumerate() {
-        if cancel.load(Ordering::Acquire) {
-            return Err(ToolError::Cancelled);
-        }
-        progress(index, total, format!("Preparing {}…", image.name));
-        sink.write_image(image).map_err(ToolError::Output)?;
-        progress(index + 1, total, format!("Prepared {}", image.name));
-    }
+    let mut sink = ImageFolderSink::new(&prepared)?;
+    write(&mut sink)?;
     // Release S2 directory handles before moving the folder on Windows.
     let staged_files = sink.into_written();
     let folder = publish_image_folder(&prepared, &parent, &base, cancel, rename_folder_exclusive)?;
@@ -348,11 +446,7 @@ fn run_extract_images(
         .iter()
         .map(|path| folder.join(path.file_name().expect("S2 wrote a named file")))
         .collect();
-    Ok(ToolOutcome::ImagesExtracted {
-        folder: Some(folder),
-        extracted,
-        written,
-    })
+    Ok((folder, written))
 }
 
 pub(super) fn preview_pdf_target(source: &Path, tag: &str) -> Result<String, String> {
@@ -365,7 +459,7 @@ pub(super) fn preview_pdf_target(source: &Path, tag: &str) -> Result<String, Str
     Ok(format!("Output: {name} next to the original"))
 }
 
-fn image_folder_base(source: &Path) -> Result<(PathBuf, String), String> {
+fn image_folder_base(source: &Path, tag: &str) -> Result<(PathBuf, String), String> {
     let parent = source
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -379,11 +473,11 @@ fn image_folder_base(source: &Path) -> Result<(PathBuf, String), String> {
         .or_else(|| raw_name.strip_suffix(".PDF"))
         .filter(|s| !s.is_empty())
         .unwrap_or(raw_name);
-    Ok((parent.to_path_buf(), format!("{stem} (images)")))
+    Ok((parent.to_path_buf(), format!("{stem} ({tag})")))
 }
 
-fn preview_image_folder(source: &Path) -> Result<PathBuf, String> {
-    let (parent, base) = image_folder_base(source)?;
+fn preview_image_folder(source: &Path, tag: &str) -> Result<PathBuf, String> {
+    let (parent, base) = image_folder_base(source, tag)?;
     for candidate in image_folder_candidates(&parent, &base) {
         match std::fs::symlink_metadata(&candidate) {
             Ok(_) => {}
@@ -395,7 +489,7 @@ fn preview_image_folder(source: &Path) -> Result<PathBuf, String> {
 }
 
 fn image_folder_io(error: std::io::Error) -> ToolError {
-    ToolError::Io(format!("Cannot save extracted images: {error}"))
+    ToolError::Io(format!("Cannot save images: {error}"))
 }
 
 fn image_folder_candidates<'a>(
@@ -430,7 +524,7 @@ fn publish_image_folder(
                 ) =>
             {
                 return Err(ToolError::Io(format!(
-                    "Cannot publish extracted images without overwriting on this filesystem ({error}). Copy the PDF to a local folder and try again."
+                    "Cannot publish images without overwriting on this filesystem ({error}). Copy the PDF to a local folder and try again."
                 )));
             }
             Err(error) => return Err(image_folder_io(error)),

@@ -69,6 +69,45 @@ impl Source {
     }
 }
 impl Controller {
+    /// Whether Share on `vault` must open the existing-vault review instead
+    /// (#3764): Syncthing already syncs it (`.stfolder`, or a folder of a
+    /// selected runtime) and this computer has not saved it as its own source.
+    /// Only reads the marker and the configured inventory; never starts a daemon.
+    /// An unreachable runtime proves nothing here: `share_vault` repeats this
+    /// check strictly once the runtime is ready.
+    pub fn is_existing_synced_vault(&self, vault: &Path) -> Result<bool> {
+        let path = vault
+            .canonicalize()
+            .with_context(|| format!("resolve vault to share {}", vault.display()))?;
+        let configs = self.configuration_paths()?;
+        Ok(self.existing_unshared(&path, &configs).unwrap_or(false))
+    }
+    fn existing_unshared(&self, path: &Path, configs: &[PathBuf]) -> Result<bool> {
+        let saved = self
+            .shared
+            .db
+            .lock()
+            .unwrap()
+            .sources
+            .iter()
+            .any(|s| s.path == path);
+        if saved {
+            return Ok(false);
+        }
+        let marker = path.join(".stfolder");
+        match fs::symlink_metadata(&marker) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("inspect Syncthing marker {}", marker.display()))
+            }
+        }
+        Ok(daemon::discover(configs)
+            .folders()?
+            .iter()
+            .any(|(_, folder)| folder == path))
+    }
     /// User consent to share this ordinary vault with this computer's approved
     /// peers, including computers paired before enrollment. `prepared` is the
     /// selected managed runtime's existing preparation directory, not a new home.
@@ -84,34 +123,10 @@ impl Controller {
         let configs = self.configuration_paths()?;
         // Existing external enrollment must be recognized before touching a
         // managed runtime that may never have been prepared on this computer.
-        let saved = self
-            .shared
-            .db
-            .lock()
-            .unwrap()
-            .sources
-            .iter()
-            .any(|s| s.path == path);
-        if !saved {
-            let marker = path.join(".stfolder");
-            match fs::symlink_metadata(&marker) {
-                Ok(_) => {
-                    anyhow::bail!("existing Syncthing vault requires Choose existing synced vault")
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("inspect Syncthing marker {}", marker.display()))
-                }
-            }
-            if daemon::discover(&configs)
-                .folders()?
-                .iter()
-                .any(|(_, folder)| folder == &path)
-            {
-                anyhow::bail!("existing Syncthing vault requires Choose existing synced vault");
-            }
-        }
+        ensure!(
+            !self.existing_unshared(&path, &configs)?,
+            "existing Syncthing vault requires Choose existing synced vault"
+        );
         #[cfg(any(target_os = "linux", windows))]
         let daemon = daemon::managed_identity(prepared);
         #[cfg(target_os = "macos")]
@@ -460,6 +475,8 @@ impl Controller {
             .create_ignores
             .prepare(&api.folder(&source.id)?, &bytes, &expected)?
         {
+            // #3764: only a writable lifecycle receives the staging rule.
+            crate::admission::ensure_writable_lifecycle(&source.path)?;
             self.save_source(source)?;
             source.create_ignores.apply(
                 &api,
@@ -475,7 +492,10 @@ impl Controller {
     }
     pub(super) fn reconcile_source_ignores(&self, warnings: &mut Vec<PolicyWarning>) {
         let sources = self.shared.db.lock().unwrap().sources.clone();
-        for mut source in sources.into_iter().filter(|s| s.active) {
+        for mut source in sources
+            .into_iter()
+            .filter(|s| s.active && !crate::admission::read_only_archive(&s.path))
+        {
             if let Err(error) = self.apply_source_ignores(&mut source) {
                 warnings.push(PolicyWarning {
                     path: source.path.clone(),
@@ -504,7 +524,12 @@ impl Controller {
     }
     pub(super) fn reconcile_source_shared_ignores(&self, warnings: &mut Vec<PolicyWarning>) {
         let sources = self.shared.db.lock().unwrap().sources.clone();
-        for source in sources.into_iter().filter(|s| s.active) {
+        // An interrupted staging-rule migration replays first (#3764).
+        for source in sources.into_iter().filter(|s| {
+            s.active
+                && !s.create_ignores.has_pending()
+                && !crate::admission::read_only_archive(&s.path)
+        }) {
             let result = self.source_history_binding(&source).and_then(|_| {
                 self.reconcile_shared_ignore(&source.path, source.root_identity, &source.ignores)
             });
@@ -528,6 +553,8 @@ impl Controller {
     fn apply_source_history(&self, source: &mut Source) -> Result<()> {
         let api = self.source_history_binding(source)?;
         if source.history.prepare(&api.folder(&source.id)?)? {
+            // #3764: versioning governs `.stversions` cleanup in the vault.
+            crate::admission::ensure_writable_lifecycle(&source.path)?;
             self.save_source(source)?;
             self.check()?;
             let after = source.history.apply(&api, &source.id)?;
@@ -558,7 +585,11 @@ impl Controller {
     }
     pub(super) fn reconcile_source_history(&self, warnings: &mut Vec<history::HistoryWarning>) {
         let sources = self.shared.db.lock().unwrap().sources.clone();
-        for mut source in sources.into_iter().filter(|s| s.active) {
+        // #3764: a read-only archive keeps its versioning, as in transfers.
+        for mut source in sources
+            .into_iter()
+            .filter(|s| s.active && !crate::admission::read_only_archive(&s.path))
+        {
             if let Err(error) = self.apply_source_history(&mut source) {
                 warnings.push(history::HistoryWarning { path: source.path.clone(), message: format!("Previous Sync versions could not be updated: {error:#}. Check this folder and its Sync connection.") });
             }
@@ -613,6 +644,40 @@ pub(super) fn record_removed_membership(db: &mut Database, vault: &ExistingVault
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    #[test]
+    fn issue3764_marked_vault_is_existing_until_saved_as_own_source() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let controller = Controller::open(root.path().join("direct"), vec![])?;
+        let vault = root.path().join("vault-a");
+        fs::create_dir(&vault)?;
+        assert!(!controller.is_existing_synced_vault(&vault)?);
+        fs::create_dir(vault.join(".stfolder"))?;
+        assert!(controller.is_existing_synced_vault(&vault)?);
+        let error = controller
+            .share_vault(&root.path().join("prepared"), &vault)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("Choose existing synced vault"));
+        // An interrupted share of this computer's own source resumes as Share.
+        let daemon = DaemonIdentity {
+            config_file: root.path().join("config.xml"),
+            device_id: "fixture".into(),
+            certificate_hash: "fixture".into(),
+        };
+        controller
+            .shared
+            .db
+            .lock()
+            .unwrap()
+            .sources
+            .push(Source::fixture(
+                "okilum-fixture",
+                vault.canonicalize()?,
+                daemon,
+                false,
+            ));
+        assert!(!controller.is_existing_synced_vault(&vault)?);
+        Ok(())
+    }
     #[test]
     fn source_policy_preserves_existing_bytes_and_refuses_unknown_precedence() -> Result<()> {
         let root = tempfile::tempdir()?;

@@ -1,8 +1,8 @@
 diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
-index ca78d5aa..1d9deba1 100644
+index 2e30e437..36c9e4bb 100644
 --- a/crates/base/src/input/base/state.rs
 +++ b/crates/base/src/input/base/state.rs
-@@ -2774,8 +2774,20 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -3710,8 +3710,20 @@ impl<M: InputModeKind> InputBaseState<M> {
      }
  
      pub(super) fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
@@ -18,14 +18,14 @@ index ca78d5aa..1d9deba1 100644
 +        window: &mut Window,
 +        cx: &mut Context<Self>,
 +    ) {
-         if self.exact_clipboard.enabled || self.projection.enabled {
+         if self.exact_clipboard.enabled {
 -            self.paste_exact(window, cx);
 +            self.paste_exact(mode, window, cx);
              return;
          }
-         if let Some(clipboard) = cx.read_from_clipboard() {
-@@ -2787,7 +2799,12 @@ impl<M: InputModeKind> InputBaseState<M> {
-         }
+         if !self.is_editable() {
+@@ -3761,7 +3773,12 @@ impl<M: InputModeKind> InputBaseState<M> {
+         )
      }
  
 -    fn paste_exact(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -38,7 +38,7 @@ index ca78d5aa..1d9deba1 100644
          // Key and menu commands only reach the key window, so window activity is
          // not checked here: GPUI records an activation one executor turn after
          // AppKit, and a paste posted right after another app hands focus back
-@@ -2808,7 +2825,12 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -3781,7 +3798,12 @@ impl<M: InputModeKind> InputBaseState<M> {
                  return;
              }
          };
@@ -52,22 +52,103 @@ index ca78d5aa..1d9deba1 100644
              // Read inside the paste command: the request completes before
              // anything else can run, so it applies to the state it was made in.
              if self.exact_clipboard.complete(nonce, revision) {
-@@ -3081,6 +3103,13 @@ impl<M: InputModeKind> InputBaseState<M> {
-         self.index_for_mouse_hit(position, false)
+@@ -4620,6 +4642,15 @@ impl<M: InputModeKind> InputBaseState<M> {
+         (offset, line_end_affinity)
      }
  
 +    /// The source byte offset under a window position, for a drop onto the
 +    /// editor; `None` before the first layout.
 +    pub fn source_offset_for_point(&self, position: Point<Pixels>) -> Option<usize> {
-+        self.index_for_mouse_position(position)
-+            .map(|(offset, _, _)| offset)
++        if self.last_bounds.is_none() || self.last_layout.is_none() {
++            return None;
++        }
++        Some(self.index_for_mouse_position(position).0)
 +    }
 +
-     /// Like [`Self::index_for_mouse_position`], for the moving end of a selection: at a
-     /// bidi run boundary it keeps the offset whose cell the selection covers (#879).
-     pub(crate) fn index_for_mouse_extension(
+     /// Resolve a mouse position to a text offset, the caret affinity to use for it, and
+     /// how many columns the pointer sits past the end of that row.
+     ///
+@@ -16267,6 +16298,78 @@ mod tests {
+             assert_eq!(view.input.read(cx).value().as_ref(), "apastedb");
+         });
+     }
++
++    #[gpui::test]
++    fn paste_with_mode_passes_context_and_source_offset_for_point_gates_on_layout(
++        cx: &mut TestAppContext,
++    ) {
++        use super::super::clipboard::{PasteContext, PasteMode};
++        struct ContextCapturingProvider {
++            captured: std::sync::Mutex<Vec<(PasteMode, String, Range<usize>)>>,
++        }
++        impl ExactClipboardProvider for ContextCapturingProvider {
++            fn read_text(
++                &self,
++                _: super::super::clipboard::ClipboardReadRequest,
++                _: &App,
++            ) -> gpui::Task<Result<Option<String>, ClipboardReadError>> {
++                panic!("in-command provider must not spawn async task")
++            }
++            fn read_paste_now(
++                &self,
++                context: &PasteContext,
++                _: &App,
++            ) -> Option<Result<Option<String>, ClipboardReadError>> {
++                self.captured.lock().unwrap().push((
++                    context.mode,
++                    context.source.to_string(),
++                    context.selection.clone(),
++                ));
++                let replacement = match context.mode {
++                    PasteMode::Smart => "SMART",
++                    PasteMode::Plain => "PLAIN",
++                    PasteMode::TitledLink => "[t](u)",
++                };
++                Some(Ok(Some(replacement.into())))
++            }
++        }
++
++        cx.update(crate::init);
++        let view = InputView::new(cx);
++        let mut v = VisualTestContext::from_window(view.window_handle.into(), cx);
++        let provider = std::sync::Arc::new(ContextCapturingProvider {
++            captured: std::sync::Mutex::new(Vec::new()),
++        });
++        v.update(|window, cx| {
++            view.input.update(cx, |state, cx| {
++                state.last_layout = None;
++                assert_eq!(state.source_offset_for_point(point(px(10.), px(10.))), None);
++                state.set_value("hello world", window, cx);
++                state.set_selected_range(6..11, cx);
++                state.set_exact_clipboard_provider(Some(provider.clone()), cx);
++                window.activate_window();
++                state.focus(window, cx);
++                state.paste_with_mode(PasteMode::Plain, window, cx);
++                assert_eq!(state.value().as_ref(), "hello PLAIN");
++                state.set_selected_range(6..11, cx);
++                state.paste_with_mode(PasteMode::TitledLink, window, cx);
++                assert_eq!(state.value().as_ref(), "hello [t](u)");
++            });
++        });
++        let seen = provider.captured.lock().unwrap().clone();
++        assert_eq!(
++            seen,
++            vec![
++                (PasteMode::Plain, "hello world".into(), 6..11),
++                (PasteMode::TitledLink, "hello PLAIN".into(), 6..11),
++            ]
++        );
++        v.update(|window, cx| {
++            window.draw(cx).clear(cx);
++            let origin = view.input.read(cx).input_bounds.origin;
++            assert!(view.input.read(cx).source_offset_for_point(origin).is_some());
++        });
++    }
+ }
+ 
+ /// Methods that only a single-line input offers.
 diff --git a/crates/base/src/input/clipboard.rs b/crates/base/src/input/clipboard.rs
-index fdb6d22e..2230b0d4 100644
+index 947d410d..8f61ffe7 100644
 --- a/crates/base/src/input/clipboard.rs
 +++ b/crates/base/src/input/clipboard.rs
 @@ -54,6 +54,41 @@ pub trait ExactClipboardProvider: Send + Sync {

@@ -231,13 +231,6 @@ impl NewProjectDialog {
         cx.notify();
     }
 
-    /// The host is writing the project, or failed to: the message shows
-    /// under the fields and Create is enabled again.
-    pub fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
-        self.busy = busy;
-        cx.notify();
-    }
-
     pub fn set_error(&mut self, error: Option<String>, cx: &mut Context<Self>) {
         self.error = error;
         self.busy = false;

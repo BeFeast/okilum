@@ -1,0 +1,46 @@
+# #3107: the ⋯ menu shows named groups, a group opens beside it, and typing
+# searches every command in all groups. Enter runs the selected command.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+note: |
+  # Garden ledger
+
+  Seed orders and planting dates.
+region: [700, 30, 666, 700]
+ready_text: Garden ledger
+steps:
+  - id: groups
+    click: [1312, 22]
+    hover: [600, 600]
+    wait: 0.8
+    text_order: [New, Open, View, Recover, Settings, Quit]
+    text_absent: Quick capture
+  - id: open-first-group
+    keys: [Down, Right]
+    wait: 0.6
+    text: [Quick capture, Untitled file]
+  - id: back-to-menu
+    keys: [Left]
+    wait: 0.4
+    text: Recover
+  - id: search-hidden
+    type: hidden
+    wait: 0.6
+    text: Show hidden files
+    text_absent: Recover
+  - id: clear-search
+    keys: [Escape]
+    wait: 0.4
+    text: Recover
+  - id: search-settings
+    type: prefer
+    wait: 0.6
+    text: Settings
+  - id: run-found-command
+    keys: [Return]
+    wait: 1.5
+    region: [282, 60, 800, 620]
+    text: Search settings

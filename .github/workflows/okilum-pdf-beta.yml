@@ -1,0 +1,17 @@
+# Unsigned okilum-pdf beta producer for one exact main source. Forgejo's
+# okilum-pdf-beta workflow creates the write-once okilum-pdf-beta/<source> ref
+# (`pdf-release.py dispatch-beta`); its push runs the packaging matrix here. The
+# run number is the beta build (package version 0.0.<build>).
+name: okilum-pdf-beta
+on:
+  push:
+    branches: ['okilum-pdf-beta/**']
+permissions:
+  contents: read
+concurrency:
+  # One group per write-once ref: a newer source never cancels an older producer.
+  group: okilum-pdf-beta-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  packages:
+    uses: ./.github/workflows/okilum-pdf.yml

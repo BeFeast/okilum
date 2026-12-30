@@ -1,0 +1,1 @@
+Error: org.languagetool.server.AuthException: No user found for given username 'nobody@example.invalid' and given api key

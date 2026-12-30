@@ -20,6 +20,7 @@ pub mod supervisor;
 pub mod update;
 pub mod windows;
 pub(crate) mod windows_preparation;
+pub(crate) mod windows_transition;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -124,10 +125,6 @@ impl<A: Authority, P: Platform> Controller<A, P> {
             platform,
             budget: DEFAULT_BUDGET,
         }
-    }
-    pub fn with_budget(mut self, budget: Duration) -> Self {
-        self.budget = budget;
-        self
     }
     /// Read-only: a legacy journal stays legacy and nothing is created.
     pub fn snapshot(&mut self) -> Result<Stored> {

@@ -1,5 +1,6 @@
 //! Installed Windows releases: policy-controlled download, explicit guarded restart.
 //! Installation ID BeFeast.Okilum deliberately differs from Reader state `okilum`.
+use okilum_shell_platform::windows_update_restart as restart_record;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex, OnceLock,
@@ -20,11 +21,14 @@ static INSTALL: Mutex<Option<(Install, std::time::Instant)>> = Mutex::new(None);
 static REPAIRING: AtomicBool = AtomicBool::new(false);
 const REPAIR_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 static BETA: AtomicBool = AtomicBool::new(false);
-static BUSY: AtomicBool = AtomicBool::new(false);
+static CHECK_GATE: Mutex<super::policy::CheckGate> = Mutex::new(super::policy::CheckGate::new());
 static READY: OnceLock<Mutex<super::ready::Ready>> = OnceLock::new();
 static RESTART: super::restart_intent::RestartIntent = super::restart_intent::RestartIntent::new();
 fn state() -> &'static Mutex<super::ready::Ready> {
     READY.get_or_init(|| Mutex::new(super::ready::Ready::default()))
+}
+fn check_busy() -> bool {
+    CHECK_GATE.lock().unwrap().is_busy()
 }
 fn identity(asset: &velopack::VelopackAsset) -> String {
     format!(
@@ -47,9 +51,10 @@ pub(super) fn restart(cx: &mut gpui::App) {
     if !RESTART.request() {
         return;
     }
+    super::note_explicit_update_action();
     super::restart_feedback::attempt();
     super::restart_feedback::notify("verifying", "Checking the latest update before restarting…");
-    if !check(true) && !BUSY.load(Ordering::Acquire) {
+    if !check(true) && !check_busy() {
         RESTART.cancel();
         super::restart_feedback::refused(
             "The update could not be checked. Choose Restart now to retry.",
@@ -61,7 +66,7 @@ pub(super) fn restart(cx: &mut gpui::App) {
 
 pub(super) fn finish_requested_restart(cx: &mut gpui::App) {
     use super::restart_intent::Next;
-    match RESTART.poll(BUSY.load(Ordering::Acquire), super::status::get()) {
+    match RESTART.poll(check_busy(), super::status::get()) {
         Next::Wait => {}
         Next::Download => {
             super::restart_feedback::notify("downloading", "Downloading the latest update…");
@@ -83,7 +88,7 @@ pub(super) fn cancel_requested_restart() {
 fn restart_verified(cx: &mut gpui::App) {
     // Serialize restart against background checks until Velopack is armed.
     // The refusal appears in the single update notice, never a second toast.
-    if BUSY.swap(true, Ordering::AcqRel) {
+    if !CHECK_GATE.lock().unwrap().claim() {
         super::restart_feedback::refused(
             "The updater is busy. Wait for it to finish, then choose Restart now again.",
         );
@@ -114,7 +119,9 @@ fn restart_verified(cx: &mut gpui::App) {
                 );
             }
             if !state.begin_restart(&id) {
-                super::restart_feedback::refused("The installer is already waiting for Okilum to close. Save or close any pending dialog, then quit Okilum to finish the update.");
+                super::restart_feedback::refused(
+                    "The installer is already waiting for Okilum to close. Save or close any pending dialog, then quit Okilum to finish the update.",
+                );
                 return Ok(());
             }
         }
@@ -131,16 +138,25 @@ fn restart_verified(cx: &mut gpui::App) {
                 }
                 RestartStep::ProtectEditors => crate::reader_update_restart::protect_editors(cx)?,
                 RestartStep::PersistState => crate::reader_ui_state::prepare_for_restart(cx)?,
-                RestartStep::ArmUpdater => arm_verified(&manager, asset, || {
-                    manager.wait_exit_then_apply_updates(
-                        asset,
-                        false,
-                        true,
-                        std::mem::take(&mut restart_args),
-                    )?;
-                    Ok(())
-                })?,
+                RestartStep::ArmUpdater => {
+                    let state = crate::reader_ui_state::state_directory(cx)?;
+                    arm_verified(&manager, asset, || {
+                        let from = manager.get_current_version_as_string();
+                        let id = manager.get_app_id();
+                        let install = current_install_root()
+                            .map(|root| restart_record::install_id(&root))
+                            .unwrap_or_default();
+                        let record =
+                            restart_record::prepare(&state, &from, &asset.Version, &id, &install)?;
+                        let mut args = record.arguments().to_vec();
+                        args.append(&mut restart_args);
+                        let applied =
+                            manager.wait_exit_then_apply_updates(asset, false, true, args);
+                        Ok(record.finish(applied)?)
+                    })?
+                }
                 RestartStep::Quit => {
+                    okilum_shell_platform::reader_instance::stay_closed();
                     super::restart_feedback::record(
                         "accepted",
                         "Velopack armed after editor protection and state persistence",
@@ -160,7 +176,7 @@ fn restart_verified(cx: &mut gpui::App) {
             super::status::CheckStatus::Failed(error.to_string())
         });
     }
-    BUSY.store(false, Ordering::Release);
+    CHECK_GATE.lock().unwrap().release();
 }
 
 const VERIFIED: &str = "windows-update-verified";
@@ -216,6 +232,15 @@ fn forget_verified() {
 fn discard(manager: &UpdateManager, asset: &velopack::VelopackAsset) {
     let _ = std::fs::remove_file(manager.get_packages_dir().join(&asset.FileName));
     forget_verified();
+}
+
+fn discard_pending() {
+    if let Ok(manager) = manager() {
+        if let Some(asset) = manager.get_update_pending_restart() {
+            discard(&manager, &asset);
+        }
+    }
+    state().lock().unwrap().observe(None);
 }
 
 /// Ordinary startup never authorizes an installation (#2467). Explicit
@@ -275,14 +300,17 @@ fn classify(portable: Option<bool>, helper: Option<&str>) -> Install {
     }
 }
 
+fn current_install_root() -> Option<std::path::PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.to_owned()))
+}
+
 /// Where Update.exe can live: the install root (per-user installs) and the
 /// per-user fallback Velopack uses when the root is not writable.
 fn helper_candidates() -> Vec<std::path::PathBuf> {
     let mut candidates = Vec::new();
-    if let Some(root) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.parent()?.to_owned()))
-    {
+    if let Some(root) = current_install_root() {
         candidates.push(root.join("Update.exe"));
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
@@ -429,8 +457,52 @@ fn settings() -> bool {
     install() == Install::Installed
 }
 
-pub(super) fn start() {
-    if settings() {
+pub(super) fn start(cx: &gpui::App, attempt: Option<String>) {
+    let mode = install();
+    // Portable ZIP copies share per-user state by default; they must never
+    // claim or delete an installed copy's pending restart record (#3320).
+    if mode == Install::Portable {
+        return;
+    }
+    let installed = mode == Install::Installed;
+    // Reconcile the last Restart now attempt even if Update.exe failed without
+    // relaunching Okilum or left the helper needing repair (#3756, #3320).
+    if let Ok(state) = crate::reader_ui_state::state_directory(cx) {
+        let running =
+            package_version().unwrap_or_else(|| env!("OKILUM_RELEASE_VERSION").to_owned());
+        let app_id = manager()
+            .ok()
+            .map_or_else(|| "BeFeast.Okilum".to_owned(), |m| m.get_app_id());
+        let launch = restart_record::Launch {
+            attempt,
+            running,
+            app_id,
+            install_root: current_install_root(),
+        };
+        let token = super::begin_restart_reconciliation();
+        if !restart_record::report_in_background_then(
+            state,
+            launch,
+            super::restart_feedback::record,
+            move |message| {
+                let failed = message.is_some();
+                let published = super::finish_restart_reconciliation(token, failed, || {
+                    if let Some(message) = message {
+                        super::status::set(super::status::CheckStatus::Note(message.clone()));
+                        super::restart_feedback::refused(message.clone());
+                        restart_record::show(message);
+                    }
+                });
+                if published && !failed && installed {
+                    super::startup_check();
+                }
+            },
+        ) && super::finish_restart_reconciliation(token, false, || {})
+            && installed
+        {
+            super::startup_check();
+        }
+    } else if installed {
         super::startup_check();
     }
 }
@@ -467,8 +539,15 @@ pub(super) fn set_beta(value: bool) {
                 state().lock().unwrap().observe(None);
             }
         }
-        Err(error) => message(&format!("Could not save update channel: {error}")),
+        Err(error) => restart_record::show(format!("Could not save update channel: {error}")),
     }
+}
+
+pub(super) fn abandon_preparing() {
+    // Velopack's preparation has no separate cancellation entry point. Cancel
+    // its transfer token; the attempt id suppresses any late result and the
+    // worker releases CHECK_GATE before a Retry can start another transaction.
+    super::policy::DOWNLOAD.cancel();
 }
 
 pub(super) fn check(download: bool) -> bool {
@@ -476,32 +555,39 @@ pub(super) fn check(download: bool) -> bool {
         return false;
     }
     use super::status::{self, CheckStatus};
-    if BUSY.swap(true, Ordering::AcqRel) {
+    if !CHECK_GATE
+        .lock()
+        .unwrap()
+        .start(download, status::preparing_timed_out())
+    {
         return false;
     }
     let download = download || RESTART.requested();
-    status::set(CheckStatus::Checking);
+    let attempt = status::begin_attempt();
     // HTTP and package IO never block the GPUI/UI thread or vault preparation.
     // A manual check reports inline, never in a message box (#995).
     std::thread::spawn(move || {
         let previous = ready_package();
-        let result = check_and_download(download);
+        let result = check_and_download(download, attempt);
         // Download/preparation failures stay visible even for background checks.
         super::policy::DOWNLOAD.finish(|cancelled| {
             if cancelled {
-                if let Ok(manager) = manager() {
-                    if let Some(asset) = manager.get_update_pending_restart() {
-                        discard(&manager, &asset);
-                    }
+                discard_pending();
+                if !status::is_current(attempt) {
+                    return;
                 }
-                state().lock().unwrap().observe(None);
-                status::set(CheckStatus::Note(
-                    "Update cancelled. Nothing was installed.".into(),
-                ));
+                status::set_for_attempt(
+                    attempt,
+                    CheckStatus::Note("Update cancelled. Nothing was installed.".into()),
+                );
                 super::restart_feedback::offer("Update cancelled. Nothing was installed.");
                 return;
             }
-            status::set(match result {
+            if !status::is_current(attempt) {
+                discard_pending();
+                return;
+            }
+            let next = match result {
                 Ok(status) => {
                     if status == CheckStatus::Ready {
                         if previous.is_some() && ready_package() != previous {
@@ -536,9 +622,16 @@ pub(super) fn check(download: bool) -> bool {
                     }
                     CheckStatus::Failed(reason)
                 }
-            });
+            };
+            super::policy::publish_or_cleanup(
+                || status::set_for_attempt(attempt, next),
+                discard_pending,
+            );
         });
-        BUSY.store(false, Ordering::Release);
+        let retry = CHECK_GATE.lock().unwrap().finish();
+        if let Some(download) = retry {
+            check(download);
+        }
     });
     true
 }
@@ -585,8 +678,11 @@ fn reverify(manager: &UpdateManager, asset: &velopack::VelopackAsset) -> anyhow:
     Ok(())
 }
 
-fn check_and_download(download: bool) -> anyhow::Result<super::status::CheckStatus> {
-    use super::status::CheckStatus;
+fn check_and_download(
+    download: bool,
+    attempt: super::status::Attempt,
+) -> anyhow::Result<super::status::CheckStatus> {
+    use super::status::{self, CheckStatus};
     let manager = manager()?;
     // Selection must precede Ready admission: the previous version can remain
     // listed after a newer beta is published (#2706).
@@ -622,7 +718,6 @@ fn check_and_download(download: bool) -> anyhow::Result<super::status::CheckStat
             // its restart admission before starting a replacement transfer.
             state().lock().unwrap().observe(None);
             forget_verified();
-            use super::status;
             if !download {
                 if let Some(asset) = pending.as_ref() {
                     discard(&manager, asset);
@@ -640,16 +735,17 @@ fn check_and_download(download: bool) -> anyhow::Result<super::status::CheckStat
             }
             let token = super::policy::DOWNLOAD.begin();
             let manager = manager_with_token(beta(), token.clone())?;
-            status::set(CheckStatus::Downloading(Some(0)));
+            status::set_for_attempt(attempt, CheckStatus::Downloading(Some(0)));
             let (send, receive) = std::sync::mpsc::channel::<i16>();
             // Join before Ready/Failed so a late progress event cannot replace it.
             std::thread::scope(|scope| {
                 let progress = scope.spawn(move || {
                     for percent in receive {
                         if !token.load(Ordering::Acquire) {
-                            status::set(CheckStatus::Downloading(
-                                Some(percent.clamp(0, 100) as u8),
-                            ));
+                            status::set_for_attempt(
+                                attempt,
+                                CheckStatus::Downloading(Some(percent.clamp(0, 100) as u8)),
+                            );
                         }
                     }
                 });
@@ -657,7 +753,7 @@ fn check_and_download(download: bool) -> anyhow::Result<super::status::CheckStat
                 let _ = progress.join();
                 result
             })?;
-            status::set(CheckStatus::Preparing);
+            status::set_for_attempt(attempt, CheckStatus::Preparing);
             let pending = manager.get_update_pending_restart();
             anyhow::ensure!(
                 pending.as_ref().is_some_and(|asset| {
@@ -671,6 +767,10 @@ fn check_and_download(download: bool) -> anyhow::Result<super::status::CheckStat
                 &manager,
                 pending.as_ref().expect("pending identity checked above"),
             )?;
+            anyhow::ensure!(
+                status::is_current(attempt),
+                "The update attempt expired. Nothing was installed."
+            );
             if let Some(sha256) = pending
                 .as_ref()
                 .and_then(|asset| package_sha256(&manager, asset))
@@ -709,20 +809,6 @@ fn check_and_download(download: bool) -> anyhow::Result<super::status::CheckStat
                 "No release has been published on the selected channel yet.".into(),
             ))
         }
-    }
-}
-
-fn message(text: &str) {
-    let text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    let title: Vec<u16> = "Okilum Updates".encode_utf16().chain(Some(0)).collect();
-    // The buffers remain alive throughout the synchronous Win32 call.
-    unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
-            std::ptr::null_mut(),
-            text.as_ptr(),
-            title.as_ptr(),
-            windows_sys::Win32::UI::WindowsAndMessaging::MB_OK,
-        );
     }
 }
 

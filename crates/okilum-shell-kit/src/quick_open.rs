@@ -16,7 +16,7 @@ use okilum_core::vault::Vault;
 use okilum_core::SearchHit;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Pins and projects past these counts stay in the title bar and the switcher.
 pub const PINNED_SHOWN: usize = 9;
@@ -25,16 +25,38 @@ pub const PROJECTS_SHOWN: usize = 5;
 pub const QUERY_LIMIT: usize = 100;
 
 /// One row of the Recent or Pinned menu, shared with Quick Open sections.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NavEntry {
     pub path: String,
+    /// Owning vault for entries that carry an absolute path.
+    pub vault_root: Option<PathBuf>,
     pub label: String,
     /// The parent folder's name; none at the scope's root.
     pub location: Option<String>,
     pub age: Option<String>,
+    /// Unix seconds behind `age`; orders Recent (all vaults) (#3752).
+    pub at: Option<u64>,
     pub folder: bool,
     /// An untitled draft that was never saved (#1528).
     pub unsaved: bool,
+}
+
+impl NavEntry {
+    pub fn file(path: &str, label: String) -> Self {
+        Self {
+            path: path.into(),
+            label,
+            ..Self::default()
+        }
+    }
+
+    pub fn external_vault_target(&self) -> Option<(&Path, &str)> {
+        let root = self.vault_root.as_deref()?;
+        Some((
+            root,
+            Path::new(&self.path).strip_prefix(root).ok()?.to_str()?,
+        ))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +101,10 @@ pub enum PaletteItem {
     CopyAsMarkdown,
     CopyWithFormatting,
     CopyAsJira,
+    CopyForAgent,
+    CopyLinkToBlock,
+    ShareNote,
+    AgentQueueEdit,
     PasteFromJira,
     OpenTerminal,
     /// «Open in terminal» for the open file's folder (#2837).
@@ -92,6 +118,8 @@ pub enum PaletteItem {
     Project(Box<ProjectRow>),
     /// Opens the full project switcher with the same query.
     AllProjects,
+    /// Opens the vault's Пульт (`start.dashboard`, #3582).
+    VaultDashboard,
     /// Index into `Palette::rows`.
     File(usize),
 }
@@ -127,11 +155,25 @@ pub struct PaletteCommandContext<'a> {
     pub window_mode_label: &'a str,
     pub has_active_project: bool,
     pub clear_recent_available: bool,
+    /// The vault opens a Пульт (`start.dashboard` in `.okilum/vault.json`).
+    pub vault_dashboard: bool,
+}
+
+/// The Quick Open row and the title-bar button of the vault's Пульт (#3582).
+pub const VAULT_DASHBOARD_LABEL: &str = "Dashboard";
+
+/// Words that find the Пульт row in Quick Open.
+fn vault_dashboard_matches(query: &str) -> bool {
+    query.is_empty()
+        || ["dashboard", "пульт", "pult", "control plane"]
+            .iter()
+            .any(|word| word.contains(query))
 }
 
 /// State needed to build section headers and hints around palette items.
 pub struct LineState<'a> {
     pub full_text: bool,
+    pub files_first: bool,
     pub scope: &'a str,
     pub filter: FileFilter,
     pub query: &'a str,
@@ -150,6 +192,10 @@ pub fn palette_key(
         PaletteItem::CopyAsMarkdown => "copy-as-markdown".into(),
         PaletteItem::CopyWithFormatting => "copy-with-formatting".into(),
         PaletteItem::CopyAsJira => "copy-as-jira".into(),
+        PaletteItem::CopyForAgent => "copy-for-agent".into(),
+        PaletteItem::CopyLinkToBlock => "copy-link-to-block".into(),
+        PaletteItem::ShareNote => "share-note".into(),
+        PaletteItem::AgentQueueEdit => "agent-queue-edit".into(),
         PaletteItem::PasteFromJira => "paste-from-jira".into(),
         PaletteItem::SwitchWindowMode => "switch-window-mode".into(),
         PaletteItem::OpenTerminal => "open-terminal".into(),
@@ -157,6 +203,7 @@ pub fn palette_key(
         PaletteItem::TerminalSettings => "terminal-settings".into(),
         PaletteItem::ClearRecent => "clear-recent".into(),
         PaletteItem::AllProjects => String::new(),
+        PaletteItem::VaultDashboard => "vault-dashboard".into(),
         PaletteItem::File(row) => rows
             .get(*row)
             .map(|hit| hit.path.clone())
@@ -165,21 +212,26 @@ pub fn palette_key(
     (*section, key)
 }
 
-/// Every selectable row in display order. Files leaves out what Pinned
-/// and Recent already show.
+/// Every selectable row in display order. The earlier section owns any
+/// duplicate between Files and Pinned or Recent.
 pub fn assemble_items(
     full_text: bool,
+    files_first: bool,
     raw_query: &str,
     sections: &Sections,
     rows: &[SearchHit],
     commands: &PaletteCommandContext<'_>,
 ) -> Vec<(PaletteSection, PaletteItem)> {
+    let file_items = || (0..rows.len()).map(|ix| (PaletteSection::Files, PaletteItem::File(ix)));
     if full_text {
-        return (0..rows.len())
-            .map(|ix| (PaletteSection::Files, PaletteItem::File(ix)))
-            .collect();
+        return file_items().collect();
     }
     let mut items = Vec::new();
+    let mut shown_files = HashSet::new();
+    if files_first {
+        items.extend(file_items());
+        shown_files.extend(rows.iter().map(|hit| hit.path.as_str()));
+    }
     let trimmed = raw_query.trim();
     let query = trimmed.to_lowercase();
     if commands.read_copy_available && !query.is_empty() {
@@ -199,6 +251,28 @@ pub fn assemble_items(
             && "copy as jira".contains(&query)
         {
             items.push((PaletteSection::Files, PaletteItem::CopyAsJira));
+        }
+        if (commands.read_copy_available || commands.markdown_editing)
+            && "copy for agent".contains(&query)
+        {
+            items.push((PaletteSection::Files, PaletteItem::CopyForAgent));
+        }
+        if (commands.read_copy_available || commands.markdown_editing)
+            && "copy link to block".contains(&query)
+        {
+            items.push((PaletteSection::Files, PaletteItem::CopyLinkToBlock));
+        }
+        // #3997: matches "share", "share note" and "pomoi".
+        if (commands.read_copy_available || commands.markdown_editing)
+            && !commands.single_file
+            && "share note pomoi".contains(&query)
+        {
+            items.push((PaletteSection::Files, PaletteItem::ShareNote));
+        }
+        if (commands.read_copy_available || commands.markdown_editing)
+            && "agent: queue edit".contains(&query)
+        {
+            items.push((PaletteSection::Files, PaletteItem::AgentQueueEdit));
         }
         if commands.markdown_editing && "paste as markdown from jira".contains(&query) {
             items.push((PaletteSection::Files, PaletteItem::PasteFromJira));
@@ -237,8 +311,12 @@ pub fn assemble_items(
         items.extend(
             entries
                 .iter()
+                .filter(|entry| !shown_files.contains(entry.path.as_str()))
                 .map(|entry| (section, PaletteItem::Note(entry.clone()))),
         );
+    }
+    if commands.vault_dashboard && vault_dashboard_matches(&query) {
+        items.push((PaletteSection::Projects, PaletteItem::VaultDashboard));
     }
     items.extend(sections.projects.iter().map(|row| {
         (
@@ -249,18 +327,20 @@ pub fn assemble_items(
     if sections.any_project {
         items.push((PaletteSection::Projects, PaletteItem::AllProjects));
     }
-    let shown: HashSet<&str> = sections
-        .pinned
-        .iter()
-        .chain(&sections.recent)
-        .map(|entry| entry.path.as_str())
-        .collect();
-    items.extend(
-        rows.iter()
-            .enumerate()
-            .filter(|(_, hit)| !shown.contains(hit.path.as_str()))
-            .map(|(ix, _)| (PaletteSection::Files, PaletteItem::File(ix))),
-    );
+    if !files_first {
+        let shown: HashSet<_> = sections
+            .pinned
+            .iter()
+            .chain(&sections.recent)
+            .map(|entry| entry.path.as_str())
+            .collect();
+        items.extend(
+            rows.iter()
+                .enumerate()
+                .filter(|(_, hit)| !shown.contains(hit.path.as_str()))
+                .map(|(ix, _)| (PaletteSection::Files, PaletteItem::File(ix))),
+        );
+    }
     items
 }
 
@@ -297,7 +377,11 @@ pub fn palette_lines(items: &[(PaletteSection, PaletteItem)], state: &LineState<
         return (0..items.len()).map(Line::Item).collect();
     }
     let mut lines = Vec::new();
-    for section in PaletteSection::ALL {
+    let mut sections = PaletteSection::ALL;
+    if state.files_first {
+        sections.rotate_right(1);
+    }
+    for section in sections {
         let first = lines.len();
         for (ix, _) in items.iter().enumerate().filter(|(_, (s, _))| *s == section) {
             lines.push(Line::Item(ix));
@@ -495,7 +579,7 @@ pub fn display_title(path: &Path) -> Option<String> {
         .take(16 * 1024)
         .read_to_end(&mut head)
         .ok()?;
-    okilum_core::note_title::from_bytes(&head)
+    okilum_core::note_title::from_prefix(&head)
 }
 
 /// Primary line (#645): the note title the backlinks panel uses (first H1,
@@ -520,7 +604,10 @@ pub fn result_title(root: &Path, titles: &HashMap<String, String>, hit: &SearchH
     titles
         .get(&hit.path)
         .cloned()
-        .or_else(|| display_title(&path))
+        .or_else(|| {
+            let head = okilum_core::vault::read_note_source_prefix(root, &path, 16 * 1024).ok()?;
+            okilum_core::note_title::from_prefix(&head)
+        })
         .unwrap_or_else(|| hit.title.clone())
 }
 
@@ -829,12 +916,12 @@ pub fn render_hint_line(text: String, muted: Hsla) -> AnyElement {
         .into_any_element()
 }
 
-pub fn render_note_row(row: Stateful<Div>, entry: &NavEntry, muted: Hsla) -> AnyElement {
+pub fn render_note_row(row: Stateful<Div>, entry: &NavEntry, muted: Hsla) -> Stateful<Div> {
     row.child(
-        Icon::new(if entry.folder {
-            IconName::Folder
+        (if entry.folder {
+            Icon::new(IconName::Folder)
         } else {
-            IconName::FileText
+            crate::file_glyph::for_path(&entry.path)
         })
         .small()
         .text_color(muted),
@@ -864,7 +951,6 @@ pub fn render_note_row(row: Stateful<Div>, entry: &NavEntry, muted: Hsla) -> Any
     .when_some(entry.age.clone(), |row, age| {
         row.child(quiet_label(age, muted))
     })
-    .into_any_element()
 }
 
 /// The Projects list's row (#1520): icon slot, name, muted domain; no kind text
@@ -937,9 +1023,208 @@ pub fn render_all_projects_row(row: Stateful<Div>, muted: Hsla) -> AnyElement {
         .into_any_element()
 }
 
+/// The folders between `folder` and a note, outermost first. Empty for a note
+/// at the root of what the list shows.
+fn parent_parts<'a>(path: &'a str, folder: &str) -> Vec<&'a str> {
+    let inside = if folder.is_empty() {
+        path
+    } else {
+        path.strip_prefix(folder)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .unwrap_or(path)
+    };
+    let mut parts: Vec<&str> = inside.split('/').collect();
+    parts.pop();
+    parts
+}
+
+/// The context label of every `(display name, path)` row of one list, in
+/// order. A name that is unique keeps what [`location`] gives: the parent
+/// folder's name. When rows share a display name, each of them gets the
+/// shortest folder-path suffix no other row of that name shares, like the
+/// tab titles of an editor: `assistant/state.md` in three projects reads
+/// «karaoke/assistant», «ok-player/assistant», «x/assistant». Two rows
+/// that no folder tells apart, the same name in one folder, end in their file
+/// names. Rows listing the same path are one note, never a collision.
+pub fn contexts(rows: &[(&str, &str)], folder: &str) -> Vec<Option<String>> {
+    let parts: Vec<Vec<&str>> = rows
+        .iter()
+        .map(|(_, path)| parent_parts(path, folder))
+        .collect();
+    let suffix = |row: usize, depth: usize| {
+        let parts = &parts[row];
+        parts[parts.len().saturating_sub(depth)..].join("/")
+    };
+    rows.iter()
+        .enumerate()
+        .map(|(row, (name, path))| {
+            let rivals: Vec<usize> = (0..rows.len())
+                .filter(|&other| rows[other].0 == *name && rows[other].1 != *path)
+                .collect();
+            let Some(nearest) = parts[row].last() else {
+                // At the scope's root: no label, unless another root note
+                // has the same name.
+                let twin = rivals.iter().any(|&other| parts[other].is_empty());
+                return twin.then(|| file_name(path).to_owned());
+            };
+            if rivals.is_empty() {
+                return Some((*nearest).to_owned());
+            }
+            let told_apart = (1..=parts[row].len()).find(|&depth| {
+                rivals
+                    .iter()
+                    .all(|&other| suffix(other, depth) != suffix(row, depth))
+            });
+            let whole = suffix(row, parts[row].len());
+            Some(match told_apart {
+                Some(depth) => suffix(row, depth),
+                // Every folder of this row is also the tail of a longer
+                // rival's: the shorter path reads as itself. Only a note in
+                // the very same folder needs its file name.
+                None if rivals.iter().any(|&other| parts[other] == parts[row]) => {
+                    format!("{whole}/{}", file_name(path))
+                }
+                None => whole,
+            })
+        })
+        .collect()
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// `path` is `folder` or lies inside it; an empty folder is the whole vault.
+pub fn in_folder(path: &str, folder: &str) -> bool {
+    folder.is_empty()
+        || path
+            .strip_prefix(folder)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The parent folder's name, shown under the title; nothing for a note at
+/// the root of what the menu lists.
+pub fn location(path: &str, folder: &str) -> Option<String> {
+    let (parent, _) = path.rsplit_once('/')?;
+    if parent == folder {
+        return None;
+    }
+    parent.rsplit('/').next().map(str::to_owned)
+}
+
+pub fn disambiguate(entries: &mut [NavEntry], folder: &str) {
+    let rows: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|entry| (entry.label.as_str(), entry.path.as_str()))
+        .collect();
+    let locations = contexts(&rows, folder);
+    for (entry, location) in entries.iter_mut().zip(locations) {
+        entry.location = location;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_search_lists_ranked_hits_before_recent_and_keeps_commands() {
+        let sections = Sections {
+            recent: vec![
+                NavEntry {
+                    path: "recent.md".into(),
+                    ..Default::default()
+                },
+                NavEntry {
+                    path: "other.md".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let rows = ["ranked.md", "recent.md"].map(|path| SearchHit {
+            path: path.into(),
+            title: path.into(),
+            score: 0.,
+            snippet_html: String::new(),
+            display_snippet: None,
+        });
+        let commands = PaletteCommandContext {
+            read_copy_available: false,
+            use_html: false,
+            markdown_editing: false,
+            read_only: true,
+            single_file: false,
+            has_selected_file: true,
+            window_mode_label: "",
+            has_active_project: false,
+            clear_recent_available: true,
+            vault_dashboard: false,
+        };
+        let items = assemble_items(false, true, "clear recent", &sections, &rows, &commands);
+        assert!(matches!(
+            items.as_slice(),
+            [
+                (PaletteSection::Files, PaletteItem::File(0)),
+                (PaletteSection::Files, PaletteItem::File(1)),
+                (PaletteSection::Files, PaletteItem::ClearRecent),
+                (PaletteSection::Recent, PaletteItem::Note(entry)),
+            ] if entry.path == "other.md"
+        ));
+        let lines = palette_lines(
+            &items,
+            &LineState {
+                full_text: false,
+                files_first: true,
+                scope: "vault",
+                filter: FileFilter::Default,
+                query: "clear recent",
+                idle: true,
+                rows_empty: false,
+            },
+        );
+        assert_eq!(
+            lines,
+            [
+                Line::Header(PaletteSection::Files),
+                Line::Item(0),
+                Line::Item(1),
+                Line::Item(2),
+                Line::Header(PaletteSection::Recent),
+                Line::Item(3),
+            ]
+        );
+    }
+
+    /// #3997: «Share note» shows for an open Markdown note, never for a
+    /// single file, and matches "share" and "pomoi".
+    #[test]
+    fn share_note_shows_for_a_vault_note() {
+        let sections = Sections::default();
+        let commands = |read_copy_available: bool, single_file: bool| PaletteCommandContext {
+            read_copy_available,
+            use_html: false,
+            markdown_editing: false,
+            read_only: false,
+            single_file,
+            has_selected_file: true,
+            window_mode_label: "",
+            has_active_project: false,
+            clear_recent_available: false,
+            vault_dashboard: false,
+        };
+        let shared = |query: &str, read: bool, single: bool| {
+            assemble_items(false, true, query, &sections, &[], &commands(read, single))
+                .iter()
+                .any(|(_, item)| matches!(item, PaletteItem::ShareNote))
+        };
+        assert!(shared("share", true, false));
+        assert!(shared("Share note", true, false));
+        assert!(shared("pomoi", true, false));
+        assert!(!shared("share", false, false), "no note open");
+        assert!(!shared("share", true, true), "single file");
+        assert!(!shared("rename", true, false));
+    }
 
     #[test]
     fn query_cap_survives_a_duplicate_in_recent() {
@@ -950,11 +1235,10 @@ mod tests {
             PaletteSection::Recent,
             PaletteItem::Note(NavEntry {
                 path: "recent.md".into(),
+                vault_root: None,
                 label: "Recent".into(),
                 location: None,
-                age: None,
-                folder: false,
-                unsaved: false,
+                ..NavEntry::default()
             }),
         ));
 
@@ -1224,11 +1508,11 @@ mod tests {
         // matches keep the list's own order (most recent first).
         let entry = |path: &str, label: &str| NavEntry {
             path: path.into(),
+            vault_root: None,
             label: label.into(),
             location: None,
-            age: None,
             folder: !path.ends_with(".md"),
-            unsaved: false,
+            ..NavEntry::default()
         };
         let entries = vec![
             entry("B/notes.md", "Notes"),
@@ -1272,5 +1556,21 @@ mod at_index_tests {
         for path in ["Area/@index.md", "Area/@INDEX.md", "Area/@Index.md"] {
             assert!(is_folder_note(path));
         }
+    }
+}
+
+#[cfg(test)]
+mod vault_dashboard_label_tests {
+    use super::*;
+
+    /// #3994: the row reads in the UI's English locale; the Russian and
+    /// transliterated names still find it.
+    #[test]
+    fn dashboard_row_is_english_and_still_found_by_pult() {
+        assert_eq!(VAULT_DASHBOARD_LABEL, "Dashboard");
+        for query in ["dash", "dashboard", "пульт", "пул", "pult", "control"] {
+            assert!(vault_dashboard_matches(query), "{query}");
+        }
+        assert!(!vault_dashboard_matches("terminal"));
     }
 }

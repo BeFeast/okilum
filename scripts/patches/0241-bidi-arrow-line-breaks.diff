@@ -1,0 +1,140 @@
+diff --git a/crates/base/src/input/bidi_geometry.rs b/crates/base/src/input/bidi_geometry.rs
+index 820e7f17..3384a209 100644
+--- a/crates/base/src/input/bidi_geometry.rs
++++ b/crates/base/src/input/bidi_geometry.rs
+@@ -57,6 +57,14 @@ pub(crate) struct Cell {
+ }
+
+ impl Cell {
++    fn edge(&self, right: bool) -> Caret {
++        if right == self.rtl {
++            Caret { index: self.source.start, affinity: Affinity::Before }
++        } else {
++            Caret { index: self.source.end, affinity: Affinity::After }
++        }
++    }
++
+     pub(crate) fn leading(&self) -> Pixels {
+         if self.rtl {
+             self.right
+@@ -352,36 +360,34 @@ impl Geometry {
+         .or(Some(hit))
+     }
+
++    /// The LF-based row split leaves the CR of a CRLF in the shaped
++    /// line. It travels with the hard break, never as a cell at the far
++    /// edge of a bidi run. Keep paint and source byte offsets intact.
++    pub(crate) fn arrow_cells(&self, text: &str) -> impl DoubleEndedIterator<Item = &Cell> {
++        let separator = text.strip_suffix('\r').map(str::len);
++        self.cells.iter().filter(move |cell| Some(cell.source.start) != separator)
++    }
++
++    pub(crate) fn arrow_edge(&self, text: &str, right: bool) -> Option<Caret> {
++        let mut cells = self.arrow_cells(text);
++        let cell = if right { cells.next_back()? } else { cells.next()? };
++        Some(cell.edge(right))
++    }
++
++    #[cfg(test)]
++    fn step(&self, caret: Caret, right: bool) -> Option<Caret> {
++        self.step_in_row("", caret, right)
++    }
++
+     /// Move in visual X order, retaining the selected edge's logical ownership.
+     /// At row limits the caller decides paragraph/wrap traversal.
+-    pub(crate) fn step(&self, caret: Caret, right: bool) -> Option<Caret> {
++    pub(crate) fn step_in_row(&self, text: &str, caret: Caret, right: bool) -> Option<Caret> {
+         let x = self.position(caret)?;
+-        // Choose the cell crossed by the arrow, not an arbitrary equal-X
+-        // neighbor. Shift+Left across the final Hebrew letter must select that
+-        // letter, not the LTR prefix that shares its trailing coordinate.
+-        let cell = self
+-            .cells
+-            .iter()
++        // Choose the crossed cell, not an equal-X neighbour of another run.
++        self.arrow_cells(text)
+             .filter(|cell| if right { cell.right > x } else { cell.left < x })
+-            .min_by_key(|cell| {
+-                if right {
+-                    (cell.right - x).abs()
+-                } else {
+-                    (cell.left - x).abs()
+-                }
+-            })?;
+-        let leading = right == cell.rtl;
+-        Some(if leading {
+-            Caret {
+-                index: cell.source.start,
+-                affinity: Affinity::Before,
+-            }
+-        } else {
+-            Caret {
+-                index: cell.source.end,
+-                affinity: Affinity::After,
+-            }
+-        })
++            .min_by_key(|cell| if right { (cell.right - x).abs() } else { (cell.left - x).abs() })
++            .map(|cell| cell.edge(right))
+     }
+
+     pub(crate) fn selection(&self, range: Range<usize>) -> Vec<Range<Pixels>> {
+diff --git a/crates/base/src/input/editor/display_map/text_wrapper.rs b/crates/base/src/input/editor/display_map/text_wrapper.rs
+index 5db49669..01137785 100644
+--- a/crates/base/src/input/editor/display_map/text_wrapper.rs
++++ b/crates/base/src/input/editor/display_map/text_wrapper.rs
+@@ -2245,7 +2245,7 @@ impl LineLayout {
+                         ..caret
+                     }
+                 };
+-                if let Some(next) = map.step(caret, right) {
++                if let Some(next) = map.step_in_row(&line.text, caret, right) {
+                     return Some(Some((
+                         start + next.index,
+                         !last && next.index == line.len,
+@@ -2267,12 +2267,11 @@ impl LineLayout {
+     fn visual_row_edge(&self, row: usize, right: bool) -> Option<(usize, bool, Affinity)> {
+         let line = self.wrapped_lines.get(row)?;
+         let offset: usize = self.wrapped_lines[..row].iter().map(|line| line.len).sum();
+-        let x = if right { line.width + px(1.) } else { px(-1.) };
+         let hit = self
+             .bidi
+             .get(row)
+             .and_then(|b| b.as_ref())
+-            .and_then(|map| map.hit(x))
++            .and_then(|map| map.arrow_edge(&line.text, right))
+             .unwrap_or(Caret {
+                 index: if right { line.len } else { 0 },
+                 affinity: Affinity::Before,
+diff --git a/crates/base/src/text/editor_host.rs b/crates/base/src/text/editor_host.rs
+index b7ec70ab..7e43f9f1 100644
+--- a/crates/base/src/text/editor_host.rs
++++ b/crates/base/src/text/editor_host.rs
+@@ -753,7 +753,18 @@ impl LeafGeometry {
+     fn row_edge(&self, y: Pixels, right: bool) -> Caret {
+         let bounds = self.bounds();
+         let x = if right { bounds.right() + px(1.) } else { bounds.left() - px(1.) };
+-        self.caret_for_position(point(x, y))
++        let at = point(x, y);
++        if let Some(Piece::Text { start, layout }) = self.hit_piece(at)
++            && let Some(map) = layout.cells()
++            && let Some(hit) = map.arrow_edge(&layout.text, right)
++        {
++            return if hit.affinity == Affinity::After {
++                Caret::upstream(start + hit.index)
++            } else {
++                Caret::new(start + hit.index)
++            };
++        }
++        self.caret_for_position(at)
+     }
+
+     /// The two edges of the crossed cell. A wrap crosses no glyph and
+@@ -786,7 +797,7 @@ impl LeafGeometry {
+             match piece {
+                 Piece::Text { start, layout } => {
+                     let Some(map) = layout.cells() else { continue };
+-                    for cell in &map.cells {
++                    for cell in map.arrow_cells(&layout.text) {
+                         consider(bounds.left() + cell.left, bounds.left() + cell.right,
+                             start + cell.source.start..start + cell.source.end, cell.rtl);
+                     }

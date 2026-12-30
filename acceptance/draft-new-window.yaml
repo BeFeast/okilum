@@ -1,0 +1,25 @@
+# #4302: a draft window is the only window. Ctrl+Shift+N opens no second window
+# of the draft; a message says that the draft must be saved first. Before the
+# fix nothing happened and nothing was said.
+appearance: light
+open_state: untitled/3f053a27-4166-4f7c-9f04-98b14e026b55/Untitled.md
+state_files:
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026b55/draft.json
+    text: '{"created": 1795000000}'
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026b55/Untitled.md
+    text: "Golden pears are ready"
+region: [0, 0, 1366, 768]
+ready_text: Golden pears are ready
+steps:
+  - id: message-says-save-first
+    keys: [n]
+    mods: [ctrl, shift]
+    wait: 3
+    region: [683, 0, 683, 768]
+    text: Save this draft as a file
+    text_absent: Golden pears
+    state_files:
+      'untitled/*/Untitled.md': 1
+  - id: draft-window-remains
+    region: [0, 0, 683, 768]
+    text: Golden pears are ready

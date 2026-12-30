@@ -36,7 +36,13 @@ pub(crate) fn entry() -> bool {
                     "note.md",
                 ] {
                     let root = directory.join("vault");
-                    let mut reader = None;
+                    // GPUI 0.3 opens windows asynchronously with a 'static builder.
+                    let built = std::rc::Rc::new(std::cell::RefCell::new(None));
+                    let (slot, index, session) = (
+                        built.clone(),
+                        directory.join("index"),
+                        directory.join("session"),
+                    );
                     let handle = cx
                         .update(|cx| {
                             cx.open_window(
@@ -47,31 +53,32 @@ pub(crate) fn entry() -> bool {
                                     })),
                                     ..Default::default()
                                 },
-                                |window, cx| {
+                                move |window, cx| {
                                     let view = cx.new(|cx| {
                                         Reader::new(
                                             Opts {
                                                 vault: Some(root),
                                                 note: Some(name.into()),
-                                                index_dir: Some(directory.join("index")),
-                                                session_directory: Some(directory.join("session")),
+                                                index_dir: Some(index),
+                                                session_directory: Some(session),
                                                 ..Default::default()
                                             },
                                             window,
                                             cx,
                                         )
                                     });
-                                    reader = Some(view.clone());
+                                    *slot.borrow_mut() = Some(view.clone());
                                     cx.new(|cx| Root::new(view, window, cx))
                                 },
                             )
                         })
+                        .await
                         .unwrap();
                     // Commands can publish notifications through Root. Do
                     // not lease Root itself across a Reader action: native
                     // event listeners run with an App context too.
                     let handle: AnyWindowHandle = handle.into();
-                    let reader = reader.unwrap();
+                    let reader = built.borrow_mut().take().unwrap();
                     let start = Instant::now();
                     let mut previous = start;
                     let mut ticks = 0;

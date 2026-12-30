@@ -20,6 +20,76 @@ fn trusted_owner(owner: u32, current: u32) -> bool {
     owner == 0 || owner == current
 }
 
+/// Sync refuses to trust an app bundle or any entry inside it owned by another
+/// non-root account even when its signature is valid and it is not
+/// group/world-writable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UntrustedBundleOwner {
+    pub bundle_path: PathBuf,
+    pub entry_path: PathBuf,
+    pub owner_uid: u32,
+    pub current_uid: u32,
+}
+
+impl UntrustedBundleOwner {
+    pub fn user_message(&self) -> String {
+        if self.entry_path == self.bundle_path {
+            format!(
+                "Sync cannot use {} because it is owned by another user. Make it root-owned for everyone, or install a copy owned by this account.",
+                self.bundle_path.display()
+            )
+        } else {
+            let entry = self
+                .entry_path
+                .strip_prefix(&self.bundle_path)
+                .unwrap_or(&self.entry_path);
+            format!(
+                "Sync cannot use {} because {} inside it is owned by another user. Make the app bundle and its contents root-owned for everyone, or install a copy owned by this account.",
+                self.bundle_path.display(),
+                entry.display()
+            )
+        }
+    }
+}
+
+impl std::fmt::Display for UntrustedBundleOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.entry_path == self.bundle_path {
+            write!(
+                f,
+                "bundle at {} is owned by another user (uid {}, current uid {}); Sync requires a root-owned install for everyone or a copy owned by this account",
+                self.bundle_path.display(),
+                self.owner_uid,
+                self.current_uid,
+            )
+        } else {
+            write!(
+                f,
+                "bundle entry {} inside {} is owned by another user (uid {}, current uid {}); Sync requires a root-owned install for everyone or a copy owned by this account",
+                self.entry_path.display(),
+                self.bundle_path.display(),
+                self.owner_uid,
+                self.current_uid,
+            )
+        }
+    }
+}
+
+impl std::error::Error for UntrustedBundleOwner {}
+
+fn check_entry_owner(root: &Path, entry: &Path, owner_uid: u32, current_uid: u32) -> Result<()> {
+    if trusted_owner(owner_uid, current_uid) {
+        return Ok(());
+    }
+    Err(UntrustedBundleOwner {
+        bundle_path: root.to_path_buf(),
+        entry_path: entry.to_path_buf(),
+        owner_uid,
+        current_uid,
+    }
+    .into())
+}
+
 /// No permissive default: production must evaluate the supplied requirement
 /// with Security.framework. Tests inject a recording/refusing verifier.
 pub trait SignatureVerifier {
@@ -186,17 +256,31 @@ impl SignatureVerifier for NativeSignature {
 mod tests;
 
 fn inspect_entry(root: &Path, relative: &Path, directory: bool) -> Result<()> {
+    inspect_entry_with_owner(
+        root,
+        relative,
+        directory,
+        rustix::process::geteuid().as_raw(),
+        |_path, metadata| metadata.uid(),
+    )
+}
+
+fn inspect_entry_with_owner(
+    root: &Path,
+    relative: &Path,
+    directory: bool,
+    current_uid: u32,
+    mut observed_owner: impl FnMut(&Path, &fs::Metadata) -> u32,
+) -> Result<()> {
     let mut path = root.to_path_buf();
-    let check = |path: &Path, directory: bool| -> Result<()> {
+    let mut check = |path: &Path, directory: bool| -> Result<()> {
         let m = fs::symlink_metadata(path)?;
         ensure!(
             !m.file_type().is_symlink() && if directory { m.is_dir() } else { m.is_file() },
             "bundle entry is missing, linked or has the wrong type"
         );
-        ensure!(
-            trusted_owner(m.uid(), rustix::process::geteuid().as_raw()),
-            "bundle entry belongs to another user"
-        );
+        let owner_uid = observed_owner(path, &m);
+        check_entry_owner(root, path, owner_uid, current_uid)?;
         ensure!(
             m.mode() & 0o022 == 0,
             "bundle entry is writable by other users"

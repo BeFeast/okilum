@@ -1,0 +1,415 @@
+diff --git a/crates/base/src/text/mod.rs b/crates/base/src/text/mod.rs
+index 60669ef6..d41ddec4 100644
+--- a/crates/base/src/text/mod.rs
++++ b/crates/base/src/text/mod.rs
+@@ -16,6 +16,8 @@ mod inline_virtual_tests;
+ #[cfg(all(test, target_os = "linux"))]
+ mod rtl_code_rows_tests;
+ #[cfg(all(test, target_os = "linux"))]
++mod rtl_color_tests;
++#[cfg(all(test, target_os = "linux"))]
+ mod rtl_paragraph_rows_tests;
+ #[cfg(all(test, target_os = "linux"))]
+ mod rtl_underline_tests;
+diff --git a/crates/base/src/text/rtl_color_tests.rs b/crates/base/src/text/rtl_color_tests.rs
+new file mode 100644
+index 00000000..3b63b2c0
+--- /dev/null
++++ b/crates/base/src/text/rtl_color_tests.rs
+@@ -0,0 +1,396 @@
++//! Every letter keeps the color of its own style, and a highlight is behind
++//! its own letters, also in lines with right-to-left text. Shaped with the
++//! platform's fonts: the test shaper has no visual order.
++use ::core::prelude::v1::test;
++use gpui::*;
++use std::{
++    borrow::Cow,
++    ops::Range,
++    sync::{Arc, OnceLock},
++};
++
++use super::{TagDecoration, TextDecorations, TextView, TextViewState, TextViewStyle};
++use crate::input::bidi_geometry::Geometry;
++
++/// "a small harbor" and "a tall lighthouse" in Hebrew.
++const HEBREW: [&str; 2] = [
++    "\u{5e0}\u{5de}\u{5dc} \u{5e7}\u{5d8}\u{5df}",
++    "\u{5de}\u{5d2}\u{5d3}\u{5dc} \u{5d2}\u{5d1}\u{5d5}\u{5d4}",
++];
++const LATIN: [&str; 2] = ["small harbor", "tall light"];
++const MARK: Hsla = Hsla { h: 0.15, s: 1., l: 0.5, a: 1. };
++
++struct Root(Entity<TextViewState>);
++
++impl Render for Root {
++    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++        let style = TextViewStyle::default()
++            .with_link(red())
++            .with_inline_code(HighlightStyle {
++                color: Some(blue()),
++                ..Default::default()
++            })
++            .with_decorations(TextDecorations {
++                tag: Some(TagDecoration {
++                    color: green(),
++                    background: None,
++                    radius: px(0.),
++                    italic: false,
++                }),
++                highlight: Some(MARK),
++                ..Default::default()
++            });
++        div()
++            .w(px(1200.))
++            .text_size(px(16.))
++            .child(TextView::new(&self.0).selectable(true).style(style))
++    }
++}
++
++/// A letter as it is drawn: its byte, the color of its glyph, whether it has
++/// the highlight behind it, and its font.
++struct Letter {
++    at: usize,
++    color: Hsla,
++    marked: bool,
++    font: FontId,
++}
++
++/// The platform's shaper, made once: a platform keeps its threads.
++fn shaper(from_left: bool) -> Arc<dyn PlatformTextSystem> {
++    static SHAPER: OnceLock<Arc<dyn PlatformTextSystem>> = OnceLock::new();
++    let shaper = SHAPER.get_or_init(|| gpui_platform::current_platform(true).text_system());
++    match from_left {
++        true => Arc::new(FromLeft(shaper.clone())),
++        false => shaper.clone(),
++    }
++}
++
++/// The letters of `note`, one paragraph shown as `shown`.
++fn letters(from_left: bool, note: &str, shown: &str) -> Vec<Letter> {
++    let text_system = shaper(from_left);
++    let mut cx = TestAppContext::build_with_text_system(TestDispatcher::new(0), None, text_system);
++    cx.update(crate::init);
++    let letters = {
++        let (root, cx) = cx.add_window_view(|_, cx| {
++            Root(cx.new(|cx| TextViewState::markdown(note, cx)))
++        });
++        cx.run_until_parked();
++        cx.update(|window, cx| window.draw(cx).clear(cx));
++        let state = root.read_with(cx, |root, _| root.0.clone());
++        let runs = state.read_with(cx, |state, _| state.selection_adapter.painted_runs());
++        cx.update(|window, _| {
++            let scale = window.scale_factor();
++            let logical = |bounds: &Bounds<ScaledPixels>| bounds.map(|v| px(v.0 / scale));
++            let scene = window.rendered_scene();
++            let mono = scene.monochrome_sprites.iter().map(|g| (g.color, logical(&g.bounds)));
++            let sub = scene.subpixel_sprites.iter().map(|g| (g.color, logical(&g.bounds)));
++            let glyphs: Vec<(Hsla, Bounds<Pixels>)> = mono.chain(sub).collect();
++            let marks: Vec<_> = scene
++                .quads
++                .iter()
++                .filter(|quad| quad.background == MARK.into())
++                .map(|quad| logical(&quad.bounds))
++                .collect();
++            let mut letters = Vec::new();
++            let mut start = 0;
++            for run in &runs {
++                let text = run.text().as_ref();
++                if shown[start..].starts_with('\n') {
++                    start += 1;
++                }
++                assert!(shown[start..].starts_with(text), "{text:?} in {shown:?}");
++                let lines = run.layout().line_layouts();
++                assert!(lines.len() == 1 && lines[0].wrap_boundaries.is_empty());
++                let line = &lines[0].unwrapped_layout;
++                let origin = run.layout().bounds().origin;
++                let height = run.layout().line_height();
++                for cell in Geometry::from_layout(text, line).cells {
++                    let cell_text = &text[cell.source.clone()];
++                    if cell_text.trim().is_empty() {
++                        continue;
++                    }
++                    let bounds = Bounds::from_corners(
++                        origin + point(cell.left, px(0.)),
++                        origin + point(cell.right, height),
++                    );
++                    // The glyph over the middle of the cell: neighbors can lean in.
++                    let middle = bounds.center().x;
++                    let glyph = glyphs
++                        .iter()
++                        .filter(|(_, glyph)| bounds.contains(&glyph.center()))
++                        .min_by_key(|(_, glyph)| (glyph.center().x - middle).abs())
++                        .unwrap_or_else(|| panic!("{cell_text:?} of {shown:?} is not drawn"));
++                    let font = line
++                        .runs
++                        .iter()
++                        .find(|run| run.glyphs.iter().any(|g| g.index == cell.source.start))
++                        .expect("the letter has a font")
++                        .font_id;
++                    letters.push(Letter {
++                        at: start + cell.source.start,
++                        color: glyph.0,
++                        marked: marks.iter().any(|mark| mark.contains(&bounds.center())),
++                        font,
++                    });
++                }
++                start += text.len();
++            }
++            assert_eq!(start, shown.len(), "all of {shown:?} is drawn");
++            letters
++        })
++    };
++    cx.executor().forbid_parking();
++    cx.quit();
++    letters
++}
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum Kind {
++    Link,
++    Tag,
++    Code,
++    Bold,
++    Mark,
++}
++const KINDS: [Kind; 5] = [Kind::Link, Kind::Tag, Kind::Code, Kind::Bold, Kind::Mark];
++
++impl Kind {
++    /// The Markdown and what it shows.
++    fn write(self, text: &str) -> (String, String) {
++        match self {
++            Kind::Link => (format!("[{text}](https://example.com)"), text.into()),
++            Kind::Tag => {
++                let tag = format!("#{}", text.replace(' ', "_"));
++                (tag.clone(), tag)
++            }
++            Kind::Code => (format!("`{text}`"), text.into()),
++            Kind::Bold => (format!("**{text}**"), text.into()),
++            Kind::Mark => (format!("<mark>{text}</mark>"), text.into()),
++        }
++    }
++
++    /// The letters of `shown` that are not drawn as they should be when
++    /// `styled` is of this kind and the rest is plain.
++    fn wrong(self, from_left: bool, shown: &str, letters: &[Letter], styled: Range<usize>, plain: Hsla) -> String {
++        // The fonts the same text has in a paragraph of its own.
++        let text = &shown[styled.clone()];
++        let alone = self.write(&text.trim_start_matches('#').replace('_', " ")).0;
++        let alone = super::rtl_color_tests::letters(from_left, &alone, text);
++        let fonts: std::collections::HashMap<char, FontId> = alone
++            .iter()
++            .map(|letter| (text[letter.at..].chars().next().unwrap(), letter.font))
++            .collect();
++        let inside = |at: usize| styled.contains(&at);
++        let mut wrong: Vec<_> = letters
++            .iter()
++            .filter(|letter| {
++                let inside = inside(letter.at);
++                let color = match self {
++                    Kind::Link => red(),
++                    Kind::Tag => green(),
++                    Kind::Code => blue(),
++                    // Dark text on the highlight, which is not under test.
++                    Kind::Mark | Kind::Bold => plain,
++                };
++                let color = if inside { color } else { plain };
++                (self != Kind::Mark && letter.color != color)
++                    || letter.marked != (inside && self == Kind::Mark)
++                    || (inside && letter.font != fonts[&shown[letter.at..].chars().next().unwrap()])
++            })
++            .map(|letter| letter.at)
++            .collect();
++        wrong.sort();
++        wrong.iter().map(|at| shown[*at..].chars().next().unwrap()).collect()
++    }
++}
++
++/// Every place of every kind; returns the ones drawn wrong.
++fn matrix(from_left: bool, only_base: &str, only_around: &str) -> Vec<String> {
++    let plain = letters(from_left, "harbor", "harbor")[0].color;
++    let mut failures = Vec::new();
++    let (mut count, scripts) = (0, [("hebrew", HEBREW), ("latin", LATIN)]);
++    for (base, first) in [("rtl", HEBREW[0]), ("ltr", LATIN[0])] {
++        // The last two: other Latin or Hebrew words beside the styled ones.
++        let latin = [format!("{} and", HEBREW[0]), format!("home {}", HEBREW[1])];
++        let hebrew = [format!("and {}", HEBREW[0]), format!("{} home", HEBREW[1])];
++        let arounds = [
++            ("hebrew", [HEBREW[0].to_string(), HEBREW[1].to_string()]),
++            ("latin", [LATIN[0].to_string(), LATIN[1].to_string()]),
++            ("hebrew-latin", latin),
++            ("latin-hebrew", hebrew),
++        ];
++        for (around, words) in &arounds {
++            if base != only_base || *around != only_around {
++                continue;
++            }
++            for (inner, styled) in scripts {
++                for place in ["start", "middle", "end"] {
++                    for kind in KINDS {
++                        let (source, text) = kind.write(styled[1]);
++                        let before = if place == "start" { String::new() } else { format!("{} ", words[0]) };
++                        let after = if place == "end" { String::new() } else { format!(" {}", words[1]) };
++                        // The first row makes the direction of the paragraph.
++                        let mut note = format!("{first}\\\n{before}{source}{after}\n");
++                        let mut shown = format!("{first}\n{before}{text}{after}");
++                        let mut start = first.len() + 1 + before.len();
++                        if shown.is_ascii() {
++                            // Text without Hebrew is one piece on all its rows.
++                            (note, shown) = (note[first.len() + 2..].into(), shown[first.len() + 1..].into());
++                            start = before.len();
++                        }
++                        let letters = letters(from_left, &note, &shown);
++                        let wrong = kind.wrong(from_left, &shown, &letters, start..start + text.len(), plain);
++                        let ok = if wrong.is_empty() { "ok" } else { "WRONG" };
++                        let case = format!("{ok}|{base}|{around}|{inner}|{place}|{kind:?}|{wrong}");
++                        count += 1;
++                        if !wrong.is_empty() {
++                            failures.push(case);
++                        }
++                    }
++                }
++            }
++        }
++    }
++    assert_eq!(count, 30);
++    failures
++}
++
++fn check(base: &str, around: &str) {
++    let mut failures = matrix(false, base, around);
++    failures.extend(matrix(true, base, around).iter().map(|case| format!("from the left|{case}")));
++    assert!(failures.is_empty(), "{}", failures.join("\n"));
++}
++
++#[test]
++fn rtl_paragraph_hebrew_around() {
++    check("rtl", "hebrew");
++}
++
++#[test]
++fn rtl_paragraph_latin_around() {
++    check("rtl", "latin");
++}
++
++#[test]
++fn rtl_paragraph_hebrew_latin_around() {
++    check("rtl", "hebrew-latin");
++}
++
++#[test]
++fn rtl_paragraph_latin_hebrew_around() {
++    check("rtl", "latin-hebrew");
++}
++
++#[test]
++fn ltr_paragraph_hebrew_around() {
++    check("ltr", "hebrew");
++}
++
++#[test]
++fn ltr_paragraph_latin_around() {
++    check("ltr", "latin");
++}
++
++#[test]
++fn ltr_paragraph_hebrew_latin_around() {
++    check("ltr", "hebrew-latin");
++}
++
++#[test]
++fn ltr_paragraph_latin_hebrew_around() {
++    check("ltr", "latin-hebrew");
++}
++
++/// Control: text without Hebrew, right without our patch of core GPUI too.
++#[test]
++fn text_without_hebrew_has_its_colors() {
++    let plain = letters(false, "harbor", "harbor")[0].color;
++    for words in [LATIN, ["\u{43c}\u{430}\u{43b}\u{44b}\u{439}", "\u{43c}\u{430}\u{44f}\u{43a}"]] {
++        for kind in KINDS {
++            for (before, after) in [("", " by the bay"), ("one ", " by the bay"), ("one ", "")] {
++                let (source, text) = kind.write(words[1]);
++                let shown = format!("{before}{text}{after}");
++                let letters = letters(false, &format!("{before}{source}{after}\n"), &shown);
++                let styled = before.len()..before.len() + text.len();
++                assert_eq!(kind.wrong(false, &shown, &letters, styled, plain), "", "{kind:?} in {shown:?}");
++            }
++        }
++    }
++}
++
++/// The paragraph of #4442.
++#[test]
++fn a_tag_after_code_and_a_link_has_its_color() {
++    let [one, two] = HEBREW;
++    let note = format!("`2034 {one}` and [2035 {one}](Tower.md) and #tag 2036 {two}\n");
++    let shown = format!("2034 {one} and 2035 {one} and #tag 2036 {two}");
++    let tag = shown.find("#tag").unwrap();
++    let green: String = letters(false, &note, &shown)
++        .iter()
++        .filter(|letter| (letter.color == green()) != (tag..tag + 4).contains(&letter.at))
++        .map(|letter| shown[letter.at..].chars().next().unwrap())
++        .collect();
++    assert_eq!(green, "", "letters with the wrong color");
++}
++
++/// Lists the glyphs of a line from left to right, as CoreText and DirectWrite do.
++struct FromLeft(Arc<dyn PlatformTextSystem>);
++
++impl PlatformTextSystem for FromLeft {
++    fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> anyhow::Result<()> {
++        self.0.add_fonts(fonts)
++    }
++    fn all_font_names(&self) -> Vec<String> {
++        self.0.all_font_names()
++    }
++    fn font_id(&self, font: &Font) -> anyhow::Result<FontId> {
++        self.0.font_id(font)
++    }
++    fn prewarm_fonts(&self, fonts: &[FontId]) {
++        self.0.prewarm_fonts(fonts)
++    }
++    fn font_metrics(&self, font: FontId) -> FontMetrics {
++        self.0.font_metrics(font)
++    }
++    fn typographic_bounds(&self, font: FontId, glyph: GlyphId) -> anyhow::Result<Bounds<f32>> {
++        self.0.typographic_bounds(font, glyph)
++    }
++    fn advance(&self, font: FontId, glyph: GlyphId) -> anyhow::Result<Size<f32>> {
++        self.0.advance(font, glyph)
++    }
++    fn glyph_for_char(&self, font: FontId, ch: char) -> Option<GlyphId> {
++        self.0.glyph_for_char(font, ch)
++    }
++    fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> anyhow::Result<Bounds<DevicePixels>> {
++        self.0.glyph_raster_bounds(params)
++    }
++    fn rasterize_glyph(
++        &self,
++        params: &RenderGlyphParams,
++        bounds: Bounds<DevicePixels>,
++    ) -> anyhow::Result<(Size<DevicePixels>, Vec<u8>)> {
++        self.0.rasterize_glyph(params, bounds)
++    }
++    fn recommended_rendering_mode(&self, font: FontId, size: Pixels) -> TextRenderingMode {
++        self.0.recommended_rendering_mode(font, size)
++    }
++    fn glyph_dilation_for_color(&self, color: Hsla) -> u8 {
++        self.0.glyph_dilation_for_color(color)
++    }
++    fn layout_line(&self, text: &str, size: Pixels, runs: &[FontRun]) -> LineLayout {
++        let mut line = self.0.layout_line(text, size, runs);
++        let mut glyphs: Vec<_> = std::mem::take(&mut line.runs)
++            .into_iter()
++            .flat_map(|run| run.glyphs.into_vec().into_iter().map(move |g| (run.font_id, g)))
++            .collect();
++        glyphs.sort_by_key(|(_, glyph)| glyph.position.x);
++        for (font_id, glyph) in glyphs {
++            match line.runs.last_mut() {
++                Some(run) if run.font_id == font_id => run.glyphs.push(glyph),
++                _ => line.runs.push(ShapedRun { font_id, glyphs: ShapedGlyphs::from_vec(vec![glyph]) }),
++            }
++        }
++        line
++    }
++}

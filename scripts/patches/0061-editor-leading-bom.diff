@@ -1,50 +1,40 @@
 diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
-index efdf8446..6f92d347 100644
+index 361d3eed..c0cb5b3f 100644
 --- a/crates/base/src/input/base/state.rs
 +++ b/crates/base/src/input/base/state.rs
-@@ -343,6 +343,12 @@ pub struct InputBaseState<M: InputModeKind> {
-     pub(super) pending_block_scroll: Pixels,
+@@ -464,6 +464,12 @@ pub struct InputBaseState<M: InputModeKind> {
+     pub(super) text: Rope,
      exact_clipboard: ClipboardSession,
      document_newlines: bool,
 +    /// A leading UTF-8 BOM is file metadata: edits never land before it or
 +    /// remove it (#1093).
 +    keep_leading_bom: bool,
-+    /// Set while an exact replacement (`set_value`, `replace_source_range`)
-+    /// runs: [`Self::keep_leading_bom`] does not move it.
++    /// Set while an exact replacement (`set_value`, `replace_all`,
++    /// `replace_source_edits`) runs: [`Self::keep_leading_bom`] does not move it.
 +    exact_replacement: bool,
-     projection_mouse_hold: bool,
-     projection_lease_release: Option<Task<()>>,
-     pub(super) projection_pending_click: Option<(MouseDownEvent, bool)>,
-@@ -707,6 +713,8 @@ impl<M: InputModeKind> InputBaseState<M> {
-             pending_block_scroll: px(0.),
+     pub(super) display_map: DisplayMap,
+     /// The display rows version the spacer provider was last asked at, `None`
+     /// when it must be asked again.
+@@ -1082,6 +1088,8 @@ impl<M: InputModeKind> InputBaseState<M> {
+             text: "".into(),
              exact_clipboard: ClipboardSession::default(),
              document_newlines: false,
 +            keep_leading_bom: false,
 +            exact_replacement: false,
-             projection_mouse_hold: false,
-             projection_lease_release: None,
-             projection_pending_click: None,
-@@ -1256,7 +1264,9 @@ impl<M: InputModeKind> InputBaseState<M> {
-         self.undo_manager.pending_intent = Some(EditIntent::Atomic);
-         self.pending_selection_after = Some(after);
-         let range_utf16 = self.range_to_utf16(&range);
-+        self.exact_replacement = true;
-         self.replace_text_in_range_silent(Some(range_utf16), text, window, cx);
-+        self.exact_replacement = false;
-         self.pending_selection_after = None;
-         self.selected_range = after;
-         self.sync_projection_active();
-@@ -1311,7 +1321,9 @@ impl<M: InputModeKind> InputBaseState<M> {
+             display_map: DisplayMap::new(text_style.font(), window.rem_size(), None),
+             spacers_asked: None,
+             search_session: super::SearchSession::default(),
+@@ -1525,7 +1533,9 @@ impl<M: InputModeKind> InputBaseState<M> {
          self.with_edits_allowed(|this| {
-             this.undo_manager.pending_intent = Some(EditIntent::Atomic);
-             let range = 0..this.text.chars().map(|c| c.len_utf16()).sum();
+             this.undo_manager.set_pending_intent(EditIntent::Atomic);
+             let range = 0..this.text.len_utf16();
 +            this.exact_replacement = true;
              this.replace_text_in_range_silent(Some(range), &text, window, cx);
 +            this.exact_replacement = false;
              this.reset_highlighter(cx);
          });
      }
-@@ -1426,6 +1438,30 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -1659,6 +1669,30 @@ impl<M: InputModeKind> InputBaseState<M> {
          self
      }
  
@@ -52,8 +42,8 @@ index efdf8446..6f92d347 100644
 +    /// deletion) that would start inside or before it starts after it, so
 +    /// typing at the very start of a BOM file writes after the BOM and
 +    /// select-all replaces only the text (#1093). Exact replacements
-+    /// (`set_value`, `replace_source_range`) are applied as given: a restored
-+    /// version or a reloaded file brings its own BOM, or none.
++    /// (`set_value`, `replace_all`, `replace_source_edits`) are applied as
++    /// given: a restored version or a reloaded file brings its own BOM, or none.
 +    pub fn keep_leading_bom(mut self, enabled: bool) -> Self {
 +        self.keep_leading_bom = enabled;
 +        self
@@ -75,10 +65,10 @@ index efdf8446..6f92d347 100644
      fn insertion_newline(&self) -> &'static str {
          if self.document_newlines {
              super::document_newlines::delimiter(self.text.bytes())
-@@ -3681,6 +3717,12 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
-                 self.range_from_utf16(&range)
+@@ -5808,6 +5842,12 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
              }))
-             .unwrap_or(self.selected_range.into());
+             .unwrap_or(self.selected_range());
+         let range = self.normalize_token_range(range);
 +        let kept = self.after_leading_bom(range.clone());
 +        // Deleting only the BOM (Backspace right after it): nothing to do.
 +        if kept != range && kept.is_empty() && new_text.is_empty() {
@@ -86,20 +76,21 @@ index efdf8446..6f92d347 100644
 +        }
 +        let range = kept;
  
-         self.reveal_replacement(&range);
-         let old_text = self.text.clone();
-@@ -3853,6 +3895,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
-                 self.range_from_utf16(&range)
+         // Skip-over as a pure cursor move: a typed closer that already follows
+         // the cursor moves past it without touching text or history, so Undo
+@@ -6073,6 +6113,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
              }))
-             .unwrap_or(self.selected_range.into());
+             .unwrap_or(self.selected_range());
+         let range = self.normalize_token_range(range);
 +        let range = self.after_leading_bom(range);
  
-         self.reveal_replacement(&range);
+         let auto_closed_pairs_before = self.mode.auto_closed_pairs().clone();
          let old_text = self.text.clone();
-@@ -4524,6 +4567,47 @@ mod tests {
+@@ -16139,6 +16180,47 @@ mod tests {
+             });
          }
      }
- 
++
 +    #[gpui::test]
 +    fn edits_never_land_before_a_leading_bom(cx: &mut TestAppContext) {
 +        cx.update(crate::init);
@@ -140,7 +131,6 @@ index efdf8446..6f92d347 100644
 +            });
 +        }
 +    }
-+
-     #[gpui::test]
-     fn scaled_lines_get_tall_rows_for_layout_caret_movement_and_scroll(cx: &mut TestAppContext) {
-         cx.update(crate::init);
+ }
+ 
+ /// Methods that only a single-line input offers.

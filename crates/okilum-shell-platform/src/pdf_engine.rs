@@ -22,6 +22,23 @@ mod tests {
 
     #[test]
     fn re_exports_core_engine_and_renders_fixture() {
+        // Without the library every PDF only reports `Unsupported` (#4336).
+        if let Err(error) = with_engine(|_| ()) {
+            let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+                ("macos", "aarch64") => "mac-arm64",
+                ("macos", _) => "mac-x64",
+                ("windows", _) => "win-x64",
+                (_, "aarch64") => "linux-arm64",
+                _ => "linux-x64",
+            };
+            panic!(
+                "PDFium is not available ({error:?}); searched {:?}. Stage it with \
+                 `python3 scripts/pdfium-setup.py {platform} <directory> \
+                 <directory>/licenses` and set OKILUM_PDFIUM_TEST_LIBRARY to the \
+                 absolute path of the library in that directory",
+                library_location().search_paths()
+            );
+        }
         let bytes = fixture::pdf(&[(200., 100., [0., 0., 1.])]);
         let doc = PdfDocument::open(bytes, None).unwrap();
         let id = doc.id();

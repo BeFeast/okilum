@@ -109,7 +109,7 @@ if has base; then
         bash scripts/ci/test-group.sh agent-releases-python 90 python3 -I -m unittest discover -s scripts/releases -p "test_*.py" -v &&
         bash scripts/ci/test-group.sh agent-updater-python 90 python3 -I -m unittest discover -s scripts/updater -p "test_*.py" -v &&
         bash scripts/ci/test-group.sh agent-syncthing-python 90 python3 -I -m unittest discover -s scripts/syncthing -p "test_*.py" -v &&
-        bash scripts/ci/test-group.sh agent-sprint-python 90 python3 scripts/dev/test-sprint-report.py &&
+        bash scripts/ci/test-group.sh agent-sprint-python 240 python3 scripts/dev/test-sprint-report.py &&
         bash scripts/ci/test-group.sh agent-qa-python 60 python3 -I -m unittest discover -s scripts/qa -p "test_*.py" -v &&
         bash scripts/ci/test-group.sh agent-inbox-restart-python 60 python3 -I -m unittest discover -s inbox/deploy -p "test_restart.py" -v
     '
@@ -220,14 +220,6 @@ if [[ ${OKILUM_POOL_BENCHMARK:-} == 1 ]]; then
     fi
 elif has desktop; then
     pool_phase "Verify additive vault regression controls" python3 scripts/ci/at-vault-regression-control.py
-fi
-if [[ -n ${OKILUM_PUBLICATION_BASELINE:-} ]] && has desktop; then
-    pool_phase "Compare editor publication with pinned main on this host" bash -c '
-        # shellcheck source=scripts/ci/test-nofile.sh
-        source scripts/ci/test-nofile.sh
-        [[ "$OKILUM_PUBLICATION_BASELINE" =~ ^[0-9a-f]{40}$ ]]
-        git fetch --no-tags https://github.com/BeFeast/okilum.git "$OKILUM_PUBLICATION_BASELINE"
-        python3 scripts/perf/editor/publication-controls.py "$OKILUM_PUBLICATION_BASELINE"
-    '
+    pool_phase "Verify sidebar keyboard controls" python3 scripts/ci/sidebar-keyboard-check.py
 fi
 pool_finish

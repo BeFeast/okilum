@@ -401,7 +401,9 @@ src=$root/src
 case "$script_dir/" in "$src"/*) die "Run this script from your checkout, not from the build worktree $src." ;; esac
 if git check-ref-format --branch "$ref" >/dev/null 2>&1 &&
     git -C "$checkout" ls-remote --exit-code --heads origin "refs/heads/$ref" >/dev/null 2>&1; then
-    git -C "$checkout" fetch --quiet origin "+refs/heads/$ref:refs/remotes/origin/$ref"
+    # main too: the "Test build" mark names the main commit this build is made of (#4182).
+    git -C "$checkout" fetch --quiet origin "+refs/heads/$ref:refs/remotes/origin/$ref" \
+        "+refs/heads/main:refs/remotes/origin/main"
     sha=$(git -C "$checkout" rev-parse "refs/remotes/origin/$ref^{commit}")
 elif [[ $ref =~ ^[0-9a-fA-F]{7,40}$ ]]; then
     git -C "$checkout" fetch --quiet origin '+refs/heads/*:refs/remotes/origin/*'
@@ -443,7 +445,7 @@ fi
 pick_target
 printf '\nBuilding %s %s (profile %s, target %s)\n' "$ref" "$short_sha" "${OKILUM_DEV_PROFILE:-release}" "$target"
 build_started=$SECONDS
-if ! CARGO_TARGET_DIR="$target" OKILUM_LOCAL_DEV=1 OKILUM_BUILD_VERSION="$build" \
+if ! CARGO_TARGET_DIR="$target" OKILUM_LOCAL_DEV=1 OKILUM_LOCAL_NOTES=1 OKILUM_BUILD_VERSION="$build" \
     OKILUM_CARGO_PROFILE="${OKILUM_DEV_PROFILE:-release}" bash scripts/appimage/build.sh; then
     echo "Build failed (full log: $log). First compiler error, or else the last lines:" >&2
     { awk '/^error/ {print; n=8} n>0 {if ($0 !~ /^error/) print; n--}' "$log" | head -25 | grep . ||

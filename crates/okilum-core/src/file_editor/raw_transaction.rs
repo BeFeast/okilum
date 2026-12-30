@@ -21,6 +21,14 @@ pub(super) struct ByteTransaction {
 impl FileEditor {
     pub fn repair_encoding(path: &Path, state: &Path) -> Result<Save> {
         let original = fs::read(path)?;
+        anyhow::ensure!(
+            !crate::text_encoding::has_utf16_bom(&original),
+            crate::text_encoding::UTF16_READ_ONLY
+        );
+        anyhow::ensure!(
+            memchr::memchr(0, &original).is_none(),
+            "Unsupported text encoding"
+        );
         if std::str::from_utf8(&original).is_ok() {
             return Ok(Save::Conflict);
         }
@@ -95,6 +103,7 @@ impl FileEditor {
                 base: String::from_utf8_lossy(&current).into_owned().into(),
                 text: String::from_utf8_lossy(proposed).into_owned().into(),
                 pending_input: false,
+                link: None,
             },
             directory,
             on_disk: None,
@@ -104,6 +113,9 @@ impl FileEditor {
             writes: Arc::default(),
             generation: 0,
             base_generation: 0,
+            vault_symlink_read_only: false,
+            publish_path: path.clone(),
+            link: None,
             raw_transaction: Some(transaction),
         };
         editor.persist()?;

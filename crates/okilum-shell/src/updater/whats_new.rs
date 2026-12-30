@@ -90,6 +90,7 @@ fn show(current: Build, since: Option<u64>, window: &mut Window, cx: &mut App) {
             current,
             since,
             notes: None,
+            history: model::CHANGE_HISTORY,
             _task: None,
         };
         view.reload(cx);
@@ -110,6 +111,7 @@ struct NotesView {
     current: Build,
     since: Option<u64>,
     notes: Option<Range>,
+    history: &'static str,
     _task: Option<Task<()>>,
 }
 impl NotesView {
@@ -142,7 +144,25 @@ impl Render for NotesView {
             .gap_3()
             .text_color(palette.text);
         if let Some(notes) = &self.notes {
+            let show_history = !self.history.is_empty()
+                && (notes.builds.is_empty()
+                    || (model::LOCAL_NOTES && notes.builds[0].items.is_empty()));
+            if show_history {
+                body = body.child(
+                    div()
+                        .debug_selector(|| "whats-new-history".into())
+                        .text_sm()
+                        .text_color(palette.text_muted)
+                        .child("From commit history"),
+                );
+                for title in self.history.lines() {
+                    body = body.child(div().text_sm().child(title.to_owned()));
+                }
+            }
             for build in &notes.builds {
+                if show_history && build.build == self.current.build {
+                    continue;
+                }
                 body = body.child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
@@ -172,10 +192,10 @@ impl Render for NotesView {
                 let partial = !notes.builds.is_empty();
                 let message = match (reason, partial) {
                     (model::Unavailable::NotPublished, false) => {
-                        "Release notes for this build haven't been published yet."
+                        "No change titles were recorded for this build."
                     }
                     (model::Unavailable::NotPublished, true) => {
-                        "Some release notes for earlier builds haven't been published yet."
+                        "Earlier release notes are unavailable."
                     }
                     (model::Unavailable::FetchFailed, false) => "Release notes couldn't be loaded.",
                     // After the automatic retry a mid-chain failure shows the
@@ -191,18 +211,20 @@ impl Render for NotesView {
                         "A secure HTTP client couldn't be created."
                     }
                 };
-                body = body.child(
-                    div()
-                        .debug_selector(move || match reason {
-                            model::Unavailable::NotPublished => "whats-new-unpublished".into(),
-                            model::Unavailable::FetchFailed => "whats-new-offline".into(),
-                            model::Unavailable::UnknownChannel => "whats-new-channel".into(),
-                            model::Unavailable::NoClient => "whats-new-no-client".into(),
-                        })
-                        .text_sm()
-                        .text_color(palette.text_muted)
-                        .child(message),
-                );
+                body = body.when(!show_history || partial, |body| {
+                    body.child(
+                        div()
+                            .debug_selector(move || match reason {
+                                model::Unavailable::NotPublished => "whats-new-unpublished".into(),
+                                model::Unavailable::FetchFailed => "whats-new-offline".into(),
+                                model::Unavailable::UnknownChannel => "whats-new-channel".into(),
+                                model::Unavailable::NoClient => "whats-new-no-client".into(),
+                            })
+                            .text_sm()
+                            .text_color(palette.text_muted)
+                            .child(message),
+                    )
+                });
                 let url = self.current.link();
                 body = body
                     .child(div().text_sm().child(format!(

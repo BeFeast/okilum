@@ -29,26 +29,30 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures = "0.3"
 gpui = { package = "okilum-gpui", path = "../okilum-gpui" }
 gpui-component = { workspace = true, features = ["tree-sitter-languages"] }
-gpui_platform.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "tiff", "webp"] }
 log = "0.4"
 okilum-core = { workspace = true, default-features = false }
 okilum-http = { path = "../okilum-http" }
 okilum-paste = { path = "../okilum-paste" }
 okilum-pdf = { path = "../okilum-pdf" }
+okilum-safe-write = { path = "../okilum-safe-write" }
+okilum-shell-editor = { path = "../okilum-shell-editor" }
+okilum-shell-feedback = { path = "../okilum-shell-feedback" }
 okilum-shell-kit = { path = "../okilum-shell-kit" }
+okilum-t3 = { path = "../okilum-t3" }
+okilum-text-platform = { path = "../okilum-text-platform" }
 okilum-write-authority = { path = "../okilum-write-authority" }
+oklabs-feedback-client = { path = "../oklabs-feedback-client" }
 percent-encoding = "2"
 raw-window-handle = { version = "0.6", features = ["std"] }
+regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "multipart", "stream"] }
 serde.workspace = true
 serde_json = "1"
 sha2 = "0.10"
-smallvec = "1"
 sysinfo = { version = "=0.31.4", default-features = false, features = ["system"] }
 tempfile = "3"
 time = { version = "0.3", features = ["formatting", "parsing", "local-offset"] }
-unicode-bidi = "0.3.18"
 unicode-linebreak = "0.1.5"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
@@ -60,19 +64,32 @@ okilum-write-authority = { path = "../okilum-write-authority", features = ["test
 okilum-core = { workspace = true, features = ["test-support"] }
 okilum-shell-kit = { path = "../okilum-shell-kit", features = ["test-support"] }
 gpui = { package = "okilum-gpui", path = "../okilum-gpui", features = ["test-support"] }
+gpui_platform.workspace = true
+unicode-bidi = "0.3.18"
 unicode-segmentation = "1.12.0"
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-gpui_wgpu = { package = "gpui-pre-wgpu", version = "0.3.3" }
 
 [target.'cfg(windows)'.dev-dependencies]
 # #1502: the own-window capture control renders through the same D3D11 +
 # DirectComposition path as GPUI; already in the graph through gpui-pre-windows.
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_DirectComposition", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
 
+[target.'cfg(unix)'.dependencies]
+signal-hook-registry = "1"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 async-io = "2"
+# Already in the graph through gpui-pre-linux; its `wgpu` builds GPUI's
+# pipelines into Mesa's shader cache before the first window (#3563).
+gpui_wgpu = { package = "gpui_renderer_wgpu", version = "=0.3.0" }
 libc = "0.2"
+# draft_shortcut_*: the AppImage launcher path and its quoted command (#3473).
+okilum-appimage = { path = "../okilum-appimage" }
+shell-words = "1.1"
+# draft_shortcut: the GlobalShortcuts portal, the uninstall deadline and window activation.
+ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "global_shortcuts"] }
+futures-util = "0.3"
+tokio = { version = "1", features = ["rt", "time"] }
+wayland-protocols = { version = "=0.32.13", features = ["client", "staging"] }
 rustix = { version = "=1.1.6", features = ["event", "net", "pipe", "fs", "process"] }
 wayland-client = "=0.31.15"
 wayland-protocols-wlr = { version = "=0.3.12", features = ["client"] }
@@ -80,7 +97,11 @@ x11rb = { version = "0.13.2", features = ["res"] }
 zbus = { version = "5.19", default-features = false, features = ["async-io"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# t3_sign_in_cli writes the T3 token as a login-keychain item (Security.framework).
+core-foundation-sys = "0.8"
 libc = "0.2"
+# draft_shortcut: the agent and the hot key it shares with the app.
+okilum-draft-shortcut = { path = "../okilum-draft-shortcut" }
 objc2 = "=0.6.4"
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem", "NSAttributedString", "NSFont", "NSFontDescriptor", "NSParagraphStyle", "NSTextList"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSAttributedString", "NSData", "NSDictionary", "NSString", "NSFileManager", "NSURL", "NSError", "NSProcessInfo", "NSBundle", "NSRange", "NSValue", "NSGeometry", "objc2-core-foundation"] }

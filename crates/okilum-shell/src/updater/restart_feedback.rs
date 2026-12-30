@@ -5,6 +5,9 @@
 //! failures — shares one notification id, so a window shows at most one
 //! update notice and a newer message replaces the older one in place.
 use gpui::App;
+#[cfg(any(target_os = "linux", windows, target_os = "macos", test))]
+pub(super) use okilum_shell_platform::update_notice::Announced;
+use okilum_shell_platform::update_notice::{NoticeMessage as Message, UpdateNoticeQueue};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex,
@@ -12,53 +15,19 @@ use std::sync::{
 
 static TRACE: Mutex<Option<crate::reader_diagnostics::Trace>> = Mutex::new(None);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-static MESSAGE: Mutex<Option<Message>> = Mutex::new(None);
+static QUEUE: UpdateNoticeQueue = UpdateNoticeQueue::new();
 
 /// The single update notice's id on every platform.
 pub(super) struct UpdateNotice;
-
-#[derive(Clone, Debug)]
-struct Message {
-    text: String,
-    /// A refusal or failure offers one action; progress offers none.
-    actionable: bool,
-    ready: bool,
-}
-
-/// Remembers which ready package was announced, so the same package is not
-/// announced twice but a newer one always is (#2679), even after the older
-/// notice was closed.
-#[cfg(any(target_os = "linux", windows, target_os = "macos", test))]
-#[derive(Debug, Default)]
-pub(super) struct Announced(Option<String>);
-
-#[cfg(any(target_os = "linux", windows, target_os = "macos", test))]
-impl Announced {
-    /// True once per distinct ready package.
-    pub(super) fn claim(&mut self, package: &str) -> bool {
-        if self.0.as_deref() == Some(package) {
-            return false;
-        }
-        self.0 = Some(package.to_owned());
-        true
-    }
-
-    /// Nothing is ready any more: the same package may be announced again.
-    pub(super) fn reset(&mut self) {
-        self.0 = None;
-    }
-}
+/// Separate id for the Linux rollback restored-version notice (#4314).
+pub(super) struct RestoredNotice;
 
 #[cfg(test)]
 pub(super) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(all(test, target_os = "linux", not(feature = "linux-sprint")))]
 pub(super) fn pending_message() -> Option<String> {
-    MESSAGE
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|message| message.text.clone())
+    QUEUE.pending_text()
 }
 
 pub(super) fn install(cx: &App) {
@@ -86,11 +55,7 @@ pub(super) fn attempt() {
 
 fn post(outcome: &str, reason: String, actionable: bool) {
     record(outcome, &reason);
-    *MESSAGE.lock().unwrap() = Some(Message {
-        text: reason,
-        actionable,
-        ready: false,
-    });
+    QUEUE.set_message(Message::plain(reason, actionable));
 }
 
 // Replacement downloads and the macOS bridge share the existing update notice.
@@ -101,18 +66,51 @@ pub(super) fn notify(outcome: &str, reason: impl Into<String>) {
 /// A completed replacement must not be overwritten by queued download progress.
 #[cfg(any(target_os = "linux", windows))]
 pub(super) fn clear_pending() {
-    *MESSAGE.lock().unwrap() = None;
+    QUEUE.clear_message();
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn clear_all_pending() {
+    QUEUE.clear_all();
 }
 
 /// Replace download progress in every window, including ones that lost focus.
 #[cfg(any(target_os = "linux", windows, test))]
 pub(super) fn latest_ready() {
     record("ready", "The latest update is ready");
-    *MESSAGE.lock().unwrap() = Some(Message {
-        text: "Update ready".into(),
-        actionable: true,
-        ready: true,
-    });
+    QUEUE.set_message(Message::ready(false));
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn ready_settled(replacing: bool, failed_last_time: bool) {
+    if failed_last_time {
+        record("ready", "The latest update is ready");
+        QUEUE.set_message(Message::ready(true));
+    } else if replacing || QUEUE.has_active_refusal() {
+        latest_ready();
+    } else {
+        clear_pending();
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn clear_update_windows() {
+    QUEUE.clear_update_windows();
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn restored_at_launch(reason: &str) {
+    record("rolled_back", reason);
+    QUEUE.set_restored(reason.into());
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn acknowledge_restored() {
+    QUEUE.acknowledge_restored();
+}
+
+pub(super) fn ready_held(cx: &App) -> bool {
+    QUEUE.ready_held(cx.background_executor().now())
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -125,8 +123,23 @@ pub(super) fn refused(reason: impl Into<String>) {
     post("refused", reason.into(), true);
 }
 
+/// A refusal reported by the update helper at launch (#4235, #4289).
+#[cfg(target_os = "linux")]
+pub(super) fn refused_at_launch(reason: &str, clear_other_windows: bool) {
+    record("refused", reason);
+    QUEUE.set_launch_refusal(reason.into(), clear_other_windows);
+}
+
 #[cfg(target_os = "macos")]
 pub(super) fn report(kind: i32, reason: &str) {
+    if matches!(kind, 0 | 1) {
+        if let Some(trace) = TRACE.lock().unwrap().as_ref() {
+            trace.event(
+                "macos_update_discovery",
+                serde_json::json!({ "available": kind == 1 }),
+            );
+        }
+    }
     if kind == 2 {
         record("Sparkle error", reason);
     }
@@ -135,7 +148,8 @@ pub(super) fn report(kind: i32, reason: &str) {
     }
     match kind {
         2 => refused(format!(
-            "{reason} Open Settings → Updates and check for updates again. Okilum is staying open."
+            "{reason} Open Settings → {} and check for updates again. Okilum is staying open.",
+            okilum_shell_kit::reader_settings::Section::About.label()
         )),
         // Sparkle can offer its retry continuation while GPUI's asynchronous
         // quit is already completing. An empty signal is waiting, not proof
@@ -171,89 +185,79 @@ pub(super) fn report(kind: i32, reason: &str) {
 pub(super) fn show_ready(
     window: &mut gpui::Window,
     cx: &mut App,
+    failed_last_time: bool,
     restart: impl Fn(&mut App) + 'static,
 ) {
-    use gpui::InteractiveElement as _;
-    use gpui_component::button::Button;
-    use gpui_component::{notification::Notification, Sizable, WindowExt};
-    use std::rc::Rc;
-    let restart = Rc::new(restart);
-    window.defer(cx, move |window, cx| {
-        window.push_notification(
-            Notification::new()
-                .id::<UpdateNotice>()
-                .message("Update ready")
-                .autohide(false)
-                .placement(gpui::Anchor::BottomRight)
-                .action(move |_, _, _| {
-                    let restart = restart.clone();
-                    Button::new("restart-update")
-                        .debug_selector(|| "restart-update".into())
-                        .small()
-                        .label("Restart now")
-                        .on_click(move |_, _, cx| restart(cx))
-                }),
-            cx,
-        );
-    });
+    let message = if failed_last_time {
+        Message::ready_label(true, false)
+    } else if cfg!(target_os = "macos") {
+        super::install_on_quit::READY_MESSAGE
+    } else {
+        "Update ready"
+    };
+    UpdateNoticeQueue::push_ready_notification::<UpdateNotice>(window, cx, message, restart);
+}
+
+fn is_available() -> bool {
+    matches!(
+        super::status::get(),
+        super::status::CheckStatus::Available(_)
+    )
 }
 
 fn show_message(window: &mut gpui::Window, cx: &mut App, message: Message) {
-    use gpui::InteractiveElement as _;
-    use gpui_component::button::Button;
-    use gpui_component::{notification::Notification, Sizable, WindowExt};
-    let mut notice = Notification::new()
-        .id::<UpdateNotice>()
-        .message(message.text)
-        .autohide(false)
-        .placement(gpui::Anchor::BottomRight);
-    if message.actionable {
-        // Restart now while an update is ready (always the newest one),
-        // otherwise a fresh check. Never a second notice.
-        notice = notice.action(|_, _, _| {
-            Button::new("update-notice-action")
-                .debug_selector(|| "update-notice-action".into())
-                .small()
-                .label(
-                    if matches!(
-                        super::status::get(),
-                        super::status::CheckStatus::Available(_)
-                    ) {
-                        "Download update"
-                    } else {
-                        super::action_label()
-                    },
-                )
-                .on_click(|_, _, cx| {
-                    if matches!(
-                        super::status::get(),
-                        super::status::CheckStatus::Available(_)
-                    ) {
-                        super::install_update();
-                    } else {
-                        super::activate(cx);
-                    }
-                })
-        });
-    }
-    window.push_notification(notice, cx);
+    UpdateNoticeQueue::push_message_notification::<UpdateNotice>(
+        window,
+        cx,
+        message,
+        || {
+            if is_available() {
+                "Download update"
+            } else {
+                super::action_label()
+            }
+        },
+        |cx| {
+            if is_available() {
+                super::install_update()
+            } else {
+                super::activate(cx)
+            }
+        },
+    );
+}
+
+fn show_restored(window: &mut gpui::Window, cx: &mut App, text: String) {
+    UpdateNoticeQueue::push_restored_notification::<RestoredNotice>(
+        window,
+        cx,
+        text,
+        |window, cx| {
+            #[cfg(target_os = "linux")]
+            super::appimage::acknowledge_restored_notice();
+            UpdateNoticeQueue::dismiss_other_windows::<RestoredNotice>(window, cx);
+        },
+        |cx| {
+            #[cfg(target_os = "linux")]
+            super::appimage::acknowledge_restored_notice();
+            UpdateNoticeQueue::dismiss_all_windows::<RestoredNotice>(cx);
+            super::check();
+        },
+    );
 }
 
 pub(super) fn present(cx: &mut App) {
-    let Some(message) = MESSAGE.lock().unwrap().take() else {
-        return;
-    };
-    // Includes Settings/About and windows that lost focus after the click.
-    for handle in cx.windows() {
-        let message = message.clone();
-        let _ = handle.update(cx, |_, window, cx| {
+    QUEUE.present_all::<UpdateNotice, RestoredNotice>(
+        cx,
+        |window, cx, message| {
             if message.ready {
-                show_ready(window, cx, super::restart_now);
+                show_ready(window, cx, message.failed_last_time, super::restart_now);
             } else {
                 show_message(window, cx, message);
             }
-        });
-    }
+        },
+        show_restored,
+    );
 }
 
 #[cfg(test)]
@@ -266,13 +270,11 @@ mod tests {
     impl Render for NoticeHost {
         fn render(
             &mut self,
-            window: &mut gpui::Window,
-            cx: &mut gpui::Context<Self>,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
         ) -> impl gpui::IntoElement {
-            use gpui::{ParentElement, Styled};
-            gpui::div()
-                .size_full()
-                .children(Root::render_notification_layer(window, cx))
+            use gpui::Styled;
+            gpui::div().size_full()
         }
     }
 
@@ -339,6 +341,119 @@ mod tests {
             .unwrap()
             .contains("latest edits could not be protected"));
         *TRACE.lock().unwrap() = None;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn a_notice_posted_before_the_first_window_is_kept_and_shown_once(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = TEST_LOCK.lock().unwrap();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::test_init(cx);
+        });
+        refused("The update was not installed.");
+        cx.update(present);
+        let app = cx.clone();
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| NoticeHost);
+            Root::new(host, window, cx)
+        });
+        app.update(present);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(window.notifications(cx).len(), 1);
+            window.remove_notification::<UpdateNotice>(cx);
+        });
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        visual.run_until_parked();
+        app.update(present);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(
+                window.notifications(cx).len(),
+                0,
+                "dismissed for this start"
+            );
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn a_launch_refusal_is_shown_in_one_of_several_windows(cx: &mut gpui::TestAppContext) {
+        let _guard = TEST_LOCK.lock().unwrap();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::test_init(cx);
+        });
+        for _ in 0..3 {
+            cx.add_window(|window, cx| {
+                let host = cx.new(|_| NoticeHost);
+                Root::new(host, window, cx)
+            });
+        }
+        let notices = |cx: &mut gpui::TestAppContext| -> usize {
+            cx.run_until_parked();
+            cx.windows()
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .update(cx, |_, window, cx| window.notifications(cx).len())
+                        .unwrap()
+                })
+                .sum()
+        };
+        refused_at_launch("The update was not installed.", false);
+        cx.update(present);
+        assert_eq!(notices(cx), 1);
+        // Control: an ordinary outcome still reaches every window.
+        refused("Restart failed.");
+        cx.update(present);
+        assert_eq!(notices(cx), 3);
+        clear_all_pending();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn r2_restored_toast_button_dismisses_both_windows_on_uptodate_and_error(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = TEST_LOCK.lock().unwrap();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::test_init(cx);
+        });
+        let app = cx.clone();
+        let (_, w1) = cx.add_window_view(|w, cx| Root::new(cx.new(|_| NoticeHost), w, cx));
+        let mut w1 = w1.clone();
+        let (_, w2) = cx.add_window_view(|w, cx| Root::new(cx.new(|_| NoticeHost), w, cx));
+        for outcome in [
+            super::super::status::CheckStatus::UpToDate(std::time::SystemTime::now()),
+            super::super::status::CheckStatus::Failed("offline".into()),
+        ] {
+            clear_all_pending();
+            restored_at_launch(okilum_appimage::RESTORED_MESSAGE);
+            app.update(present);
+            w1.run_until_parked();
+            w2.run_until_parked();
+            let pos = w1.debug_bounds("restored-notice-action").unwrap().center();
+            w1.simulate_click(pos, gpui::Modifiers::default());
+            super::super::status::set(outcome);
+            for _ in 0..2 {
+                w1.executor()
+                    .advance_clock(std::time::Duration::from_secs(1));
+                w1.run_until_parked();
+                w2.run_until_parked();
+                app.update(present);
+            }
+            w1.update(|w, cx| assert_eq!(w.notifications(cx).len(), 0));
+            w2.update(|w, cx| assert_eq!(w.notifications(cx).len(), 0));
+        }
+        clear_all_pending();
+        super::super::status::set(super::super::status::CheckStatus::Idle);
     }
 
     #[gpui::test]

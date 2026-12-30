@@ -1,0 +1,41 @@
+# Open a standalone HTML file and click its link label in the native preview.
+appearance: light
+preferences:
+  note_open_mode: read
+open: structure.html
+generate:
+  - path: structure.html
+    kind: text
+    text: |
+      <!doctype html>
+      <title>Harbor Report</title>
+      <h1>Almanac</h1><p>Forecast clear.</p><p>Lookout ready.</p>
+      <ul><li>Compass</li><li>Lantern</li></ul>
+      <ol><li>Launch</li><li>Return</li></ol>
+      <p><a href="destination.md">Navigation label</a></p>
+  - path: destination.md
+    kind: text
+    text: This is the destination marker.
+ready_text: Harbor Report
+region: [280, 50, 795, 620]
+rig:
+  floating: [1366, 768]
+  persistent_pointer: true
+steps:
+  - id: structure
+    text: [Almanac, Forecast clear, Lookout ready, Compass, Lantern, 1. Launch, 2. Return, Navigation label]
+    layout:
+      - {a: Almanac, b: Forecast, min: 16}
+      - {a: Forecast, b: Lookout, min: 16}
+      - {a: Lookout, b: Compass, min: 16}
+      - {a: Compass, b: Lantern, min: 12}
+      - a: Forecast
+        b: Compass
+        axis: x
+        more_than: {a: Forecast, b: Lookout, axis: x, by: 12}
+      - {a: Launch, b: Return, min: 12}
+  - id: inert-link
+    click_word: Navigation
+    wait: 1
+    text: [Harbor Report, Navigation label, Show source]
+    text_absent: [destination marker, destination.md]

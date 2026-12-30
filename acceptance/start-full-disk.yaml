@@ -1,0 +1,32 @@
+# #4232. State: a vault that opens normally and a state folder on its own small
+# disk. Action: fill that disk to the last byte and start Okilum again; then free
+# it and start once more. Visible: Okilum opens on the full disk, the note can be
+# read and a notice says that the disk is full; with space there is no notice.
+# Without the fix Okilum exits and shows no window.
+appearance: light
+state_disk_mib: 16
+preferences:
+  note_open_mode: read
+note: |
+  # Harbor ledger
+
+  Lanterns hang along the quay.
+region: [0, 0, 1366, 768]
+ready_text: Lanterns hang along
+wait_for_vault: 20
+steps:
+  - id: fill-the-disk
+    state_disk_full: true
+    wait: .5
+  - id: start-on-a-full-disk
+    restart: session
+    wait: 4
+    text: [Lanterns hang along, The disk is full]
+  - id: space-again
+    state_disk_full: false
+    wait: .5
+  - id: start-with-space
+    restart: session
+    wait: 4
+    text: Lanterns hang along
+    text_absent: disk is full

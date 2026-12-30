@@ -1,0 +1,59 @@
+# Files of different types have different glyphs in the tree, Open / Drafts and
+# Everywhere.
+appearance: light
+preferences: {note_open_mode: read, vault_open: current, recent_previews: false}
+rig: {persistent_pointer: true}
+open: harbor.md
+ready_text: Lantern light
+region: [0, 0, 1366, 768]
+generate:
+  - {path: anchor.png, kind: png, color: teal}
+  - {path: beacon.pdf, kind: pdf, variant: images}
+  - {path: cabin.rs, kind: text, text: "fn main() {}\n"}
+  - {path: dune.py, kind: text, text: "print(1)\n"}
+  - {path: ember.json, kind: text, text: "{\"ember\": 1}\n"}
+  - {path: harbor.md, kind: text, text: "# Harbor\n\nLantern light.\n"}
+state_files:
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026b51/draft.json
+    text: '{"created": 1795000000, "number": 1}'
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026b51/Untitled.md
+    text: "Lantern Report\n"
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026b52/draft.json
+    text: '{"created": 1795000001, "number": 2, "document": "Untitled.js"}'
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026b52/Untitled.js
+    text: "const amber = 1;\n"
+steps:
+  # anchor.png, beacon.pdf, cabin.rs, dune.py, ember.json, harbor.md
+  - id: tree
+    wait: 1
+    text: ember
+    distinct_pixels:
+      expression: 'r<0.75 ? 1 : 0'
+      min_difference: 12
+      regions:
+        - [29, 208, 16, 16]
+        - [29, 236, 16, 16]
+        - [29, 264, 16, 16]
+        - [29, 292, 16, 16]
+        - [29, 320, 16, 16]
+        - [29, 348, 16, 16]
+  # A Markdown and a JavaScript draft
+  - id: open-drafts
+    text: Lantern Report
+    distinct_pixels:
+      expression: 'r<0.75 ? 1 : 0'
+      min_difference: 12
+      regions:
+        - [15, 120, 14, 14]
+        - [15, 148, 14, 14]
+  - id: everywhere
+    click_word: Everywhere
+    click_region: [750, 0, 616, 45]
+    wait: 1.5
+    text: Recent (all vaults)
+    distinct_pixels:
+      expression: 'r<0.75 ? 1 : 0'
+      min_difference: 12
+      regions:
+        - [305, 196, 16, 16]
+        - [305, 229, 16, 16]

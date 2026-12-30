@@ -5,13 +5,11 @@ use super::*;
 #[path = "idle.rs"]
 mod idle;
 use crate::source_presentation::{CachedProvider, ProjectionColors};
-use gpui_component::input::projection::{
-    ConcealBias, LineIndent, LineScale, ProjectedByte, ProjectionBlock, ProjectionDecorations,
-    ProjectionMarker, ProjectionStyle, SourceByte, SourceStamp,
-};
-use gpui_component::input::RopeExt as _;
 use gpui_component::input::{InputEvent, Redo, Textarea, TextareaState, Undo};
 use gpui_component::Sizable as _;
+use okilum_shell_editor::live_preview_host::LivePreviewHost;
+use okilum_shell_editor::projection::SourceStamp;
+use okilum_shell_text::table_grid::{GridProvider, HistoryDirection, SourceHistory};
 
 struct Binding {
     stamp: SourceStamp,
@@ -20,95 +18,13 @@ struct Binding {
     cells: model::CellGrid,
 }
 
-#[derive(Clone, Copy)]
-enum HistoryDirection {
-    Undo,
-    Redo,
-}
-
-#[derive(Clone, Copy)]
-struct HistoryGroup {
-    cell: Option<(usize, usize)>,
-    steps: usize,
-}
-
-/// Only transaction counts: the canonical editor retains every preimage,
-/// redo record and source selection. A cell's Textarea owns no edit history.
-/// `replace_source_edits` creates one Atomic source transaction per update;
-/// consecutive committed updates of one cell form one user-facing cell edit.
-#[derive(Default)]
-struct SourceHistory {
-    revision: Option<SourceStamp>,
-    undo: Vec<HistoryGroup>,
-    redo: Vec<HistoryGroup>,
-    boundary: bool,
-}
-
-impl SourceHistory {
-    // Matches the vendored UndoManager bound. Never promise a group containing
-    // transactions the canonical editor may already have evicted.
-    const LIMIT: usize = 1000;
-
-    fn sync(&mut self, revision: SourceStamp) {
-        if self.revision != Some(revision) {
-            self.undo.clear();
-            self.redo.clear();
-            self.revision = Some(revision);
-            self.boundary = true;
-        }
-    }
-
-    fn record(&mut self, before: SourceStamp, after: SourceStamp, cell: Option<(usize, usize)>) {
-        self.sync(before);
-        self.redo.clear();
-        if !self.boundary
-            && cell.is_some()
-            && self
-                .undo
-                .last()
-                .is_some_and(|group| group.cell == cell && group.steps < Self::LIMIT)
-        {
-            self.undo.last_mut().unwrap().steps += 1;
-        } else {
-            self.undo.push(HistoryGroup { cell, steps: 1 });
-        }
-        while self.undo.iter().map(|group| group.steps).sum::<usize>() > Self::LIMIT {
-            self.undo.remove(0);
-        }
-        self.revision = Some(after);
-        self.boundary = cell.is_none();
-    }
-
-    fn steps(&mut self, direction: HistoryDirection, revision: SourceStamp) -> usize {
-        self.sync(revision);
-        let stack = match direction {
-            HistoryDirection::Undo => &self.undo,
-            HistoryDirection::Redo => &self.redo,
-        };
-        stack.last().map_or(1, |group| group.steps)
-    }
-
-    fn completed(&mut self, direction: HistoryDirection, revision: SourceStamp) {
-        let group = match direction {
-            HistoryDirection::Undo => self.undo.pop(),
-            HistoryDirection::Redo => self.redo.pop(),
-        }
-        .unwrap_or(HistoryGroup {
-            cell: None,
-            steps: 1,
-        });
-        match direction {
-            HistoryDirection::Undo => self.redo.push(group),
-            HistoryDirection::Redo => self.undo.push(group),
-        }
-        self.revision = Some(revision);
-        self.boundary = true;
-    }
-}
-
 pub(in crate::reader_editor) struct TableGrid {
     reader: WeakEntity<Reader>,
     input: Entity<EditorState>,
+    /// The owning Editing's Live Preview host, fixed for its lifetime. Kept
+    /// here so presentation sync, which runs inside `Reader::render`, never
+    /// reads the Reader entity that is being updated.
+    live_host: Entity<LivePreviewHost>,
     binding: Option<Binding>,
     cells: Vec<Vec<Entity<TextareaState>>>,
     subscriptions: Vec<Subscription>,
@@ -121,6 +37,11 @@ pub(in crate::reader_editor) struct TableGrid {
     pending_silent: Option<(SourceStamp, gpui_component::Rope)>,
     error: Option<&'static str>,
     provider: Option<Arc<CachedProvider>>,
+    /// The revision `provider` was classified from, advanced by every edit the
+    /// grid applies with its exact receipt. Kit 1.0 snapshots of the input
+    /// carry no edit ancestry, so only this lineage lets the classified
+    /// fallback remap a cell edit instead of dropping the grid's projection.
+    lineage: Option<SourceSnapshot>,
     base: Option<Arc<dyn ProjectionProvider>>,
     preparing: Option<Task<()>>,
     installed_epoch: Option<u64>,
@@ -130,6 +51,9 @@ pub(in crate::reader_editor) struct TableGrid {
     /// may reveal source instead of selecting a word in the new cell input.
     source_press: Option<(SourceStamp, Point<Pixels>, usize)>,
     source_history: SourceHistory,
+    /// Set while a source Undo/Redo runs and cleared by the next source
+    /// render: source `Change` events until then replay history (Silent).
+    history_replay: bool,
     #[cfg(test)]
     history_dispatches: usize,
 }
@@ -138,17 +62,37 @@ impl TableGrid {
     pub(in crate::reader_editor) fn new(
         reader: Entity<Reader>,
         input: Entity<EditorState>,
+        live_host: Entity<LivePreviewHost>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
             reader: reader.downgrade(),
-            _input_watch: cx.observe(&input, |_, _, cx| cx.notify()),
+            live_host,
+            _input_watch: cx.observe(&input, |this, _, cx| {
+                if this.binding.is_some() || this.error.is_some() {
+                    cx.notify();
+                }
+            }),
             _source: cx.subscribe_in(
                 &input,
                 window,
-                |this, _, event: &SourceMutation, window, cx| {
-                    this.source_changed(*event, window, cx);
+                |this, input, event: &gpui_component::input::InputEvent, window, cx| {
+                    if matches!(event, gpui_component::input::InputEvent::Change) {
+                        use okilum_shell_editor::projection::SourceMutationReason;
+                        // Several replayed steps may deliver their events in
+                        // one flush; the flag lasts until the next render.
+                        let reason = if this.history_replay {
+                            SourceMutationReason::Silent
+                        } else {
+                            SourceMutationReason::Edit
+                        };
+                        let mutation = SourceMutation {
+                            stamp: input.read(cx).source_stamp(),
+                            reason,
+                        };
+                        this.source_changed(mutation, window, cx);
+                    }
                 },
             ),
             idle: None,
@@ -162,6 +106,7 @@ impl TableGrid {
             subscriptions: Vec::new(),
             error: None,
             provider: None,
+            lineage: None,
             base: None,
             preparing: None,
             installed_epoch: None,
@@ -169,9 +114,14 @@ impl TableGrid {
             selected: (0, 0),
             source_press: None,
             source_history: SourceHistory::default(),
+            history_replay: false,
             #[cfg(test)]
             history_dispatches: 0,
         }
+    }
+
+    pub(in crate::reader_editor) fn expect_source_history(&mut self) {
+        self.history_replay = true;
     }
 
     /// Exact source APIs intentionally emit Silent mutations, just like Undo.
@@ -230,10 +180,8 @@ impl TableGrid {
         let Some(cells) = model::CellGrid::new(&document[range.clone()]) else {
             return false;
         };
-        self.input
-            .update(cx, |state, _| state.preserve_source_anchor(range.start));
         self.source_history.sync(stamp);
-        self.source_history.boundary = true;
+        self.source_history.end_group();
         self.binding = Some(Binding {
             stamp,
             document,
@@ -254,6 +202,7 @@ impl TableGrid {
         self.session = self.session.wrapping_add(1);
         let session = self.session;
         let source = self.input.read(cx).source_snapshot();
+        self.lineage = Some(source.clone());
         // Existing LivePreview publication remains untouched. The grid's lease
         // has its own immutable fallback, classified off the foreground thread.
         self.preparing = Some(cx.spawn(async move |this, cx| {
@@ -290,7 +239,7 @@ impl TableGrid {
         let Some(cell) = self.cells.get(row).and_then(|row| row.get(column)) else {
             return false;
         };
-        self.source_history.boundary = true;
+        self.source_history.end_group();
         self.selected = (row, column);
         cell.update(cx, |cell, cx| {
             cell.focus(window, cx);
@@ -357,13 +306,11 @@ impl TableGrid {
             return;
         }
         let anchor = self.binding.as_ref().unwrap().table.start;
-        self.input
-            .update(cx, |state, _| state.preserve_source_anchor(anchor));
         self.close(cx);
         self.input.update(cx, |state, cx| {
             state.set_selected_range_preserving_view(offset..offset, anchor, cx);
-            state.focus(window, cx);
         });
+        self.focus_source(window, cx);
         cx.stop_propagation();
     }
 
@@ -375,6 +322,8 @@ impl TableGrid {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Any replay that changed the source was consumed before this frame.
+        self.history_replay = false;
         if self.binding.is_none() {
             return;
         }
@@ -383,15 +332,18 @@ impl TableGrid {
             return;
         }
         // A source key/click releases the grid lease and restores the normal
-        // reveal policy, including F2/double-click source editing.
-        if self.input.read(cx).focus_handle(cx).is_focused(window) {
+        // reveal policy, including F2/double-click source editing. Live
+        // Preview's focused source editor is its host, not the native input.
+        if self.input.read(cx).focus_handle(cx).is_focused(window)
+            || self.live_host.focus_handle(cx).is_focused(window)
+        {
             self.close(cx);
             return;
         }
         let Some(provider) = self.provider.clone() else {
             return;
         };
-        if self.installed_epoch == Some(self.input.read(cx).presentation_epoch()) {
+        if self.installed_epoch == Some(self.live_host.read(cx).presentation_epoch()) {
             return;
         }
         let palette = brand::palette(cx);
@@ -414,20 +366,17 @@ impl TableGrid {
         );
         self.base = Some(base.clone());
         let binding = self.binding.as_ref().unwrap();
-        let provider = Arc::new(GridProvider {
-            base,
-            source: self.input.read(cx).source_snapshot(),
-            table: binding.table.clone(),
+        let current = self.input.read(cx).source_stamp();
+        let source = self
+            .lineage
+            .clone()
+            .filter(|lineage| lineage.stamp == current)
+            .unwrap_or_else(|| self.input.read(cx).source_snapshot());
+        let provider = Arc::new(GridProvider::new(base, source, binding.table.clone()));
+        self.live_host.update(cx, |host, cx| {
+            host.set_projection_provider(Some(provider), cx);
         });
-        let anchor = binding.table.start;
-        self.input.update(cx, |input, cx| {
-            // The asynchronously prepared grid changes the block's height.
-            // Keep the visible block in place instead of anchoring the blurred
-            // source editor's old caret below the table.
-            input.preserve_source_anchor(anchor);
-            input.set_projection_provider(Some(provider), cx)
-        });
-        self.installed_epoch = Some(self.input.read(cx).presentation_epoch());
+        self.installed_epoch = Some(self.live_host.read(cx).presentation_epoch());
     }
 
     pub(in crate::reader_editor) fn close(&mut self, cx: &mut Context<Self>) {
@@ -439,14 +388,15 @@ impl TableGrid {
         self.preparing = None;
         self.session = self.session.wrapping_add(1);
         let owns_presentation =
-            self.installed_epoch == Some(self.input.read(cx).presentation_epoch());
+            self.installed_epoch == Some(self.live_host.read(cx).presentation_epoch());
         self.installed_epoch = None;
         // Restore the standard reveal policy before dropping the lease. A
         // newer LivePreview worker may replace this cached provider normally.
         self.provider = None;
+        self.lineage = None;
         if let Some(provider) = self.base.take().filter(|_| owns_presentation) {
-            self.input.update(cx, |input, cx| {
-                input.set_projection_provider(Some(provider), cx)
+            self.live_host.update(cx, |host, cx| {
+                host.set_projection_provider(Some(provider), cx);
             });
         }
         self.subscriptions.clear();
@@ -606,10 +556,10 @@ impl TableGrid {
         // The only write path: the same atomic source edit transaction as
         // list commands. The existing editor owns save/conflict/recovery.
         let applied = reader.update(cx, |reader, cx| {
-            reader.apply_list_edit(
+            reader.apply_edit_out_of_view(
                 &input,
                 ListEdit {
-                    edits: vec![(range, change.source)],
+                    edits: vec![(range.clone(), change.source)],
                     selection,
                     revert: None,
                 },
@@ -618,6 +568,7 @@ impl TableGrid {
             )
         });
         if applied {
+            self.advance_lineage(before, range.clone(), replacement_len, cx);
             let state = self.input.read(cx);
             self.source_history
                 .record(before, state.source_stamp(), typing_cell);
@@ -638,12 +589,36 @@ impl TableGrid {
         applied
     }
 
+    /// Record one applied exact replacement of `range` (in the `before`
+    /// revision) by `inserted` bytes on the classified revision's lineage.
+    fn advance_lineage(
+        &mut self,
+        before: SourceStamp,
+        range: Range<usize>,
+        inserted: usize,
+        cx: &App,
+    ) {
+        let state = self.input.read(cx);
+        let rope = state.text().clone();
+        let stamp = state.source_stamp();
+        self.lineage = self.lineage.take().and_then(|lineage| {
+            (lineage.stamp == before
+                && range.start <= range.end
+                && range.end <= lineage.text.len()
+                && lineage.text.len() - range.len() + inserted == rope.len())
+            .then(|| SourceSnapshot {
+                stamp,
+                text: lineage.text.edited(rope, range, inserted),
+            })
+        });
+    }
+
     fn command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         if self.retain_pending_cells(cx) {
             cx.stop_propagation();
             return;
         }
-        self.source_history.boundary = true;
+        self.source_history.end_group();
         let focused = self.cells.iter().enumerate().find_map(|(r, row)| {
             row.iter()
                 .enumerate()
@@ -701,6 +676,12 @@ impl TableGrid {
         }
     }
 
+    /// The grid is only open in Live Preview, whose source editor is the
+    /// host; the native input is not painted there and cannot take keys.
+    fn focus_source(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.live_host.focus_handle(cx).focus(window, cx);
+    }
+
     fn source_mode(&mut self, select: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self
             .cells
@@ -731,8 +712,8 @@ impl TableGrid {
                 caret.map_or_else(|| range.clone(), |at| at..at)
             };
             state.set_selected_range_preserving_view(selection, range.start, cx);
-            state.focus(window, cx);
         });
+        self.focus_source(window, cx);
         cx.stop_propagation();
     }
 
@@ -758,18 +739,25 @@ impl TableGrid {
         let selected = self.selected;
         let before = self.input.read(cx).source_stamp();
         let steps = self.source_history.steps(direction, before);
-        let source_focus = self.input.focus_handle(cx);
         let mut applied = 0;
         for _ in 0..steps {
             let previous = self.input.read(cx).source_stamp();
-            match direction {
-                HistoryDirection::Undo => source_focus.dispatch_action(&Undo, window, cx),
-                HistoryDirection::Redo => source_focus.dispatch_action(&Redo, window, cx),
-            }
+            // Run the source editor's own history directly. Re-dispatching the
+            // action through the window would re-enter this grid from the
+            // Reader's source-history capture while it is being updated.
+            self.history_replay = true;
+            self.input.update(cx, |state, cx| match direction {
+                HistoryDirection::Undo => state.trigger_undo(window, cx),
+                HistoryDirection::Redo => state.trigger_redo(window, cx),
+            });
             if self.input.read(cx).source_stamp() == previous {
                 break;
             }
             applied += 1;
+        }
+        // Make sure a source render ends the replay window (see sync_presentation).
+        if let Some(reader) = self.reader.upgrade() {
+            reader.update(cx, |_, cx| cx.notify());
         }
         let stamp = self.input.read(cx).source_stamp();
         if applied == steps {
@@ -847,7 +835,7 @@ impl Render for TableGrid {
                     }) {
                         this.selected = selected;
                     }
-                    this.source_history.boundary = true;
+                    this.source_history.end_group();
                     cx.stop_propagation();
                 }),
             );
@@ -864,7 +852,7 @@ impl Render for TableGrid {
                     }) {
                         this.selected = selected;
                     }
-                    this.source_history.boundary = true;
+                    this.source_history.end_group();
                     cx.stop_propagation();
                 }),
             )
@@ -1024,416 +1012,6 @@ impl Render for TableGrid {
         .on_action(cx.listener(|this, _: &TableFormat, window, cx| {
             this.command(Command::Format, window, cx)
         }))
-    }
-}
-
-/// A presentation lease for exactly the grid-owned source revision. It only
-/// substitutes the active table block; all mappings, marker policies, fonts
-/// and other rendered blocks come from the regular cached provider.
-struct GridProvider {
-    base: Arc<dyn ProjectionProvider>,
-    source: SourceSnapshot,
-    table: Range<usize>,
-}
-
-impl ProjectionProvider for GridProvider {
-    fn compose(
-        &self,
-        source: &SourceSnapshot,
-        active: &ActiveSource,
-    ) -> Option<Arc<dyn SourceProjection>> {
-        let projection = self.base.compose(source, active)?;
-        if source.stamp != self.source.stamp
-            || source.text != self.source.text
-            || active.composition.is_some()
-            || active.replacement.is_some()
-        {
-            return Some(projection);
-        }
-        let from = projection
-            .to_projected(SourceByte(self.table.start), ConcealBias::Left)?
-            .0;
-        let to = projection
-            .to_projected(SourceByte(self.table.end), ConcealBias::Right)?
-            .0;
-        let (first, last) = if let Some(text) = projection.display_rope() {
-            if from > text.len() || to > text.len() {
-                return None;
-            }
-            (
-                text.offset_to_point(from).row,
-                text.offset_to_point(to).row + 1,
-            )
-        } else {
-            let text = projection.text();
-            (
-                text.get(..from)?.bytes().filter(|&b| b == b'\n').count(),
-                text.get(..to)?.bytes().filter(|&b| b == b'\n').count() + 1,
-            )
-        };
-        let mut blocks: Vec<_> = projection
-            .blocks()
-            .iter()
-            .filter(|block| {
-                block.source.end.0 <= self.table.start || self.table.end <= block.source.start.0
-            })
-            .cloned()
-            .collect();
-        use std::hash::{Hash, Hasher};
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        if self.table.start > self.table.end
-            || !self.source.text.is_char_boundary(self.table.start)
-            || !self.source.text.is_char_boundary(self.table.end)
-        {
-            return None;
-        }
-        self.source
-            .text
-            .rope()
-            .slice(self.table.clone())
-            .to_string()
-            .hash(&mut hash);
-        blocks.push(ProjectionBlock {
-            source: SourceByte(self.table.start)..SourceByte(self.table.end),
-            lines: first..last,
-            key: hash.finish(),
-        });
-        blocks.sort_by_key(|block| block.lines.start);
-        Some(Arc::new(GridProjection {
-            base: projection,
-            blocks,
-        }))
-    }
-}
-
-struct GridProjection {
-    base: Arc<dyn SourceProjection>,
-    blocks: Vec<ProjectionBlock>,
-}
-
-impl SourceProjection for GridProjection {
-    fn source(&self) -> &SourceSnapshot {
-        self.base.source()
-    }
-    fn text(&self) -> &str {
-        self.base.text()
-    }
-    fn display_rope(&self) -> Option<&gpui_component::Rope> {
-        self.base.display_rope()
-    }
-    fn display_revision(&self) -> Option<u64> {
-        self.base.display_revision()
-    }
-    fn display_edit(&self, previous: u64) -> Option<gpui_component::input::projection::EditDelta> {
-        self.base.display_edit(previous)
-    }
-    fn styles(&self) -> &[ProjectionStyle] {
-        self.base.styles()
-    }
-    fn decorations(&self) -> Option<&ProjectionDecorations> {
-        self.base.decorations()
-    }
-    fn markers(&self) -> &[ProjectionMarker] {
-        self.base.markers()
-    }
-    fn line_scales(&self) -> &[LineScale] {
-        self.base.line_scales()
-    }
-    fn line_indents(&self) -> &[LineIndent] {
-        self.base.line_indents()
-    }
-    fn blocks(&self) -> &[ProjectionBlock] {
-        &self.blocks
-    }
-    fn marker_scope_is_raw(&self, range: &Range<SourceByte>) -> bool {
-        self.base.marker_scope_is_raw(range)
-    }
-    fn source_boundary(&self, source: &SourceSnapshot, at: SourceByte) -> Option<bool> {
-        self.base.source_boundary(source, at)
-    }
-    fn to_projected(&self, source: SourceByte, bias: ConcealBias) -> Option<ProjectedByte> {
-        self.base.to_projected(source, bias)
-    }
-    fn to_source(&self, projected: ProjectedByte, bias: ConcealBias) -> Option<SourceByte> {
-        self.base.to_source(projected, bias)
-    }
-}
-
-#[cfg(test)]
-mod source_history_tests {
-    use super::*;
-    use ::core::prelude::v1::test;
-
-    fn stamp(generation: u64) -> SourceStamp {
-        SourceStamp {
-            document: 1,
-            generation,
-        }
-    }
-
-    #[test]
-    fn a_committed_cell_edit_routes_all_source_transactions_and_redoes_the_same_group() {
-        let mut history = SourceHistory::default();
-        for generation in 0..23 {
-            history.record(stamp(generation), stamp(generation + 1), Some((1, 0)));
-        }
-        assert_eq!(history.steps(HistoryDirection::Undo, stamp(23)), 23);
-        history.completed(HistoryDirection::Undo, stamp(46));
-        assert_eq!(history.steps(HistoryDirection::Redo, stamp(46)), 23);
-        history.completed(HistoryDirection::Redo, stamp(69));
-        assert_eq!(history.steps(HistoryDirection::Undo, stamp(69)), 23);
-    }
-
-    #[test]
-    fn navigation_cell_changes_and_structural_actions_are_distinct_source_boundaries() {
-        let mut history = SourceHistory::default();
-        history.record(stamp(0), stamp(1), Some((1, 0)));
-        history.record(stamp(1), stamp(2), Some((1, 0)));
-        history.boundary = true;
-        history.record(stamp(2), stamp(3), Some((1, 0)));
-        history.record(stamp(3), stamp(4), Some((1, 1)));
-        history.record(stamp(4), stamp(5), None);
-        assert_eq!(
-            history
-                .undo
-                .iter()
-                .map(|group| group.steps)
-                .collect::<Vec<_>>(),
-            [2, 1, 1, 1]
-        );
-    }
-
-    #[test]
-    fn an_external_source_revision_never_reuses_the_old_native_transaction_count() {
-        let mut history = SourceHistory::default();
-        for generation in 0..8 {
-            history.record(stamp(generation), stamp(generation + 1), Some((1, 0)));
-        }
-        assert_eq!(
-            history.steps(HistoryDirection::Undo, stamp(8)),
-            8,
-            "positive control: owned source revision"
-        );
-        assert_eq!(
-            history.steps(HistoryDirection::Undo, stamp(10)),
-            1,
-            "external edit+Undo ABA invalidates the ledger"
-        );
-        assert!(history.undo.is_empty());
-        assert!(history.redo.is_empty());
-    }
-
-    #[test]
-    fn editing_after_undo_discards_only_the_old_group_mapping_for_redo() {
-        let mut history = SourceHistory::default();
-        history.record(stamp(0), stamp(1), Some((1, 0)));
-        history.record(stamp(1), stamp(2), Some((1, 0)));
-        history.completed(HistoryDirection::Undo, stamp(4));
-        assert_eq!(history.redo[0].steps, 2);
-        history.record(stamp(4), stamp(5), Some((1, 0)));
-        assert!(history.redo.is_empty());
-        assert_eq!(history.steps(HistoryDirection::Undo, stamp(5)), 1);
-    }
-
-    #[test]
-    fn groups_never_include_transactions_evicted_by_the_native_history_bound() {
-        let mut history = SourceHistory::default();
-        for generation in 0..1100 {
-            history.record(stamp(generation), stamp(generation + 1), Some((1, 0)));
-        }
-        assert_eq!(history.steps(HistoryDirection::Undo, stamp(1100)), 100);
-        assert!(
-            history.undo.iter().map(|group| group.steps).sum::<usize>() <= SourceHistory::LIMIT
-        );
-    }
-}
-
-#[cfg(test)]
-mod projection_tests {
-    use super::*;
-    use ::core::prelude::v1::test;
-
-    #[test]
-    fn grid_wrapper_keeps_native_display_receipts_without_flattening_notes() {
-        use gpui_component::{
-            input::projection::{take_flattened_bytes, SourceText},
-            Rope,
-        };
-        use okilum_core::source_projection::revision::{reset_work, take_work};
-        let text = "Before **bold**\n\n| A |\n|---|\n| row |\n\nAfter\n";
-        let source = SourceSnapshot {
-            stamp: SourceStamp {
-                document: 2403,
-                generation: 1,
-            },
-            text: SourceText::from_rope(Rope::from_str(text)),
-        };
-        let table = text.find('|').unwrap()..text.find("\n\nAfter").unwrap();
-        let base: Arc<dyn ProjectionProvider> = Arc::new(CachedProvider::classify(source.clone()));
-        let active = ActiveSource::default();
-        let before = GridProvider {
-            base: base.clone(),
-            source: source.clone(),
-            table: table.clone(),
-        }
-        .compose(&source, &active)
-        .unwrap();
-        assert!(before.display_rope().is_some());
-        let revision = before.display_revision().unwrap();
-        let mut rope = source.text.rope().clone();
-        rope.remove(1..2);
-        rope.insert(1, "q");
-        let edited = SourceSnapshot {
-            stamp: SourceStamp {
-                generation: 2,
-                ..source.stamp
-            },
-            text: source.text.edited(rope, 1..2, 1),
-        };
-        let provider = GridProvider {
-            base,
-            source: edited.clone(),
-            table,
-        };
-        reset_work();
-        take_flattened_bytes();
-        let after = provider.compose(&edited, &active).unwrap();
-        let work = take_work();
-        assert_eq!(take_flattened_bytes(), 0);
-        assert_eq!(work.flattened_bytes, 0);
-        assert_eq!(work.display_builds, 0);
-        assert!(after.display_edit(revision).is_some());
-        assert_eq!(before.blocks()[0].lines, after.blocks()[0].lines);
-        assert_eq!(before.blocks()[0].key, after.blocks()[0].key);
-        // Fresh uncached native text proves this probe detects a full snapshot.
-        let control = SourceText::from_rope(edited.text.rope().clone());
-        let _ = control.as_ref();
-        assert!(take_flattened_bytes() >= text.len());
-    }
-
-    struct Linear(SourceSnapshot);
-    impl ProjectionProvider for Linear {
-        fn compose(
-            &self,
-            source: &SourceSnapshot,
-            _: &ActiveSource,
-        ) -> Option<Arc<dyn SourceProjection>> {
-            Some(Arc::new(Linear(source.clone())))
-        }
-    }
-    impl SourceProjection for Linear {
-        fn source(&self) -> &SourceSnapshot {
-            &self.0
-        }
-        fn text(&self) -> &str {
-            &self.0.text
-        }
-        fn styles(&self) -> &[ProjectionStyle] {
-            &[]
-        }
-        fn line_indents(&self) -> &[LineIndent] {
-            &[LineIndent { line: 0, prefix: 1 }]
-        }
-        fn marker_scope_is_raw(&self, _: &Range<SourceByte>) -> bool {
-            false
-        }
-        fn source_boundary(&self, source: &SourceSnapshot, at: SourceByte) -> Option<bool> {
-            (source.stamp == self.0.stamp).then(|| source.text.is_char_boundary(at.0))
-        }
-        fn to_projected(&self, at: SourceByte, _: ConcealBias) -> Option<ProjectedByte> {
-            self.0
-                .text
-                .is_char_boundary(at.0)
-                .then_some(ProjectedByte(at.0))
-        }
-        fn to_source(&self, at: ProjectedByte, _: ConcealBias) -> Option<SourceByte> {
-            self.0
-                .text
-                .is_char_boundary(at.0)
-                .then_some(SourceByte(at.0))
-        }
-    }
-
-    fn fixture() -> (GridProvider, SourceSnapshot, ActiveSource) {
-        let source = SourceSnapshot {
-            stamp: SourceStamp {
-                document: 4,
-                generation: 2,
-            },
-            text: gpui_component::input::projection::SourceText::from(
-                "Before\n\n| A | B |\n|---|---|\n| one | two |\n\nAfter",
-            ),
-        };
-        let table = source.text.find('|').unwrap()..source.text.find("\n\nAfter").unwrap();
-        let active = ActiveSource {
-            anchor: SourceByte(table.start + 2),
-            head: SourceByte(table.start + 2),
-            ..ActiveSource::default()
-        };
-        let provider = GridProvider {
-            base: Arc::new(Linear(source.clone())),
-            source: source.clone(),
-            table,
-        };
-        (provider, source, active)
-    }
-
-    #[test]
-    fn grid_projection_keeps_the_active_table_and_forwards_mapping_metadata() {
-        let (provider, source, active) = fixture();
-        let plain = provider.base.compose(&source, &active).unwrap();
-        assert!(
-            plain.blocks().is_empty(),
-            "positive control: source caret normally reveals this table"
-        );
-        let grid = provider.compose(&source, &active).unwrap();
-        assert_eq!(grid.blocks().len(), 1);
-        assert_eq!(grid.blocks()[0].lines, 2..5);
-        assert_eq!(
-            grid.blocks()[0].source,
-            SourceByte(provider.table.start)..SourceByte(provider.table.end)
-        );
-        assert_eq!(grid.text(), source.text.as_ref());
-        assert_eq!(grid.line_indents()[0].prefix, 1);
-        assert!(!grid.marker_scope_is_raw(&(SourceByte(0)..SourceByte(1))));
-        assert_eq!(grid.source_boundary(&source, SourceByte(1)), Some(true));
-        assert_eq!(
-            grid.to_source(ProjectedByte(1), ConcealBias::Left),
-            Some(SourceByte(1))
-        );
-    }
-
-    #[test]
-    fn grid_projection_never_substitutes_a_stale_revision_bytes_or_ime_range() {
-        let (provider, source, active) = fixture();
-        assert_eq!(
-            provider.compose(&source, &active).unwrap().blocks().len(),
-            1
-        );
-        let mut stale = source.clone();
-        stale.stamp.generation += 1;
-        assert!(provider
-            .compose(&stale, &active)
-            .unwrap()
-            .blocks()
-            .is_empty());
-        stale = source.clone();
-        stale.text =
-            gpui_component::input::projection::SourceText::from(source.text.replace("one", "new"));
-        assert!(provider
-            .compose(&stale, &active)
-            .unwrap()
-            .blocks()
-            .is_empty());
-        let composing = ActiveSource {
-            composition: Some(active.anchor..active.head),
-            ..active
-        };
-        assert!(provider
-            .compose(&source, &composing)
-            .unwrap()
-            .blocks()
-            .is_empty());
     }
 }
 

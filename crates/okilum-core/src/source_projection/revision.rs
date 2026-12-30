@@ -244,6 +244,10 @@ pub fn reset_work() {
 pub fn take_work() -> Work {
     WORK.with(|w| w.replace(None).unwrap_or_default())
 }
+/// Account for `bytes` of a rope read directly, past [`Text::slice`].
+pub fn charge_scanned(bytes: usize) {
+    charge(|w| w.scanned_bytes += bytes);
+}
 pub(crate) fn charge(update: impl FnOnce(&mut Work)) {
     WORK.with(|w| {
         if let Some(mut work) = w.get() {

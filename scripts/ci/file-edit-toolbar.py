@@ -15,18 +15,36 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / 'target/file-edit-toolbar-controls'
 OUT.mkdir(parents=True, exist_ok=True)
-BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib',
-        '--features', 'data-view-native-harness']
+# file2811_pending_read_restore_yields_to_a_new_view_choice runs from the
+# reader-test-support integration harness tests/reader.rs (#3987, #4016).
+BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell',
+        '--test', 'reader',
+        '--features', 'data-view-native-harness,reader-test-support']
+# file_chrome tests run from the same harness (#3982, #4016).
+FILE_CHROME = ['cargo', 'test', '--locked', '-p', 'okilum-shell',
+               '--test', 'reader',
+               '--features', 'data-view-native-harness,reader-test-support']
+# Both suites share the harness binary; this prefix keeps the file_chrome runs to
+# their own tests (#4016).
+FILE_CHROME_TESTS = 'reader_editor::code_operations::file_chrome::tests::file2811_'
 # brand moved into okilum-shell-kit (#3233): its icon control runs that crate's
 # own test binary.
 KIT = ['cargo', 'test', '--locked', '-p', 'okilum-shell-kit', '--lib']
+# shaped_line_cache moved into okilum-shell-platform (#3234): its geometry
+# control runs that crate's own test binary.
+PLATFORM = ['cargo', 'test', '--locked', '-p', 'okilum-shell-platform', '--lib']
 if '--release' in sys.argv:
     BASE.append('--release')
+    FILE_CHROME.append('--release')
     KIT.append('--release')
+    PLATFORM.append('--release')
 if '--linux-sprint' in sys.argv:
-    BASE[BASE.index('data-view-native-harness')] = 'linux-sprint,data-view-native-harness'
+    BASE[BASE.index('data-view-native-harness,reader-test-support')] = 'linux-sprint,data-view-native-harness,reader-test-support'
+    FILE_CHROME[FILE_CHROME.index('data-view-native-harness,reader-test-support')] = 'linux-sprint,data-view-native-harness,reader-test-support'
+    PLATFORM.extend(['--features', 'linux-sprint'])
 if '--shell-no-opt' in sys.argv:
     BASE.extend(['--config', 'profile.release.package.okilum-shell.opt-level=0'])
+    FILE_CHROME.extend(['--config', 'profile.release.package.okilum-shell.opt-level=0'])
 ENV = {k: v for k, v in os.environ.items() if k != 'OKILUM_FILE2811_CONTROL'}
 original = {}
 patch = []
@@ -115,7 +133,13 @@ pub mod hooks;''', crate='okilum-shell-viewers')
          crate='okilum-shell-viewers')
     edit('platform/shaped_line_cache.rs',
          '    fn same_native_geometry(a: &LineLayout, b: &LineLayout) -> bool {',
-         '    fn same_native_geometry(a: &LineLayout, b: &LineLayout) -> bool {\n        if crate::file2811_control("geometry-partition") { return native_ascii::exact_geometry(a, b); }')
+         '    fn same_native_geometry(a: &LineLayout, b: &LineLayout) -> bool {\n        if crate::file2811_control("geometry-partition") { return native_ascii::exact_geometry(a, b); }',
+         crate='okilum-shell-platform')
+    edit('lib.rs', 'pub mod hooks;', '''#[allow(dead_code)]
+fn file2811_control(name: &str) -> bool {
+    std::env::var("OKILUM_FILE2811_CONTROL").is_ok_and(|v|v==name)
+}
+pub mod hooks;''', crate='okilum-shell-platform')
     edit('brand.rs', '        if let Some((_, bytes)) = IMAGES.iter().find(|(name, _)| *name == path) {',
          '        if crate::file2811_control("missing-file-icons") && matches!(path, "icons/indent.svg" | "icons/wrench.svg") { return Ok(None); }\n        if let Some((_, bytes)) = IMAGES.iter().find(|(name, _)| *name == path) {',
          crate='okilum-shell-kit')
@@ -127,14 +151,16 @@ fn file2811_control(name: &str) -> bool {
 pub mod brand;''', crate='okilum-shell-kit')
     edit('reader_toast.rs', '.filter(|notice| !self.file_conflict_in_status(notice))',
          '.filter(|notice| !self.file_conflict_in_status(notice) || crate::file2811_control("conflict-toast"))')
-    edit('main.rs', 'fn main() {', '''#[cfg(test)]
+    # Not cfg(test): integration test harnesses compile okilum-shell as a library.
+    edit('lib.rs', 'mod diagnostic_io;', '''mod diagnostic_io;
+
+#[allow(dead_code)]
 fn file2811_control(name: &str) -> bool {
     std::env::var("OKILUM_FILE2811_CONTROL").is_ok_and(|v|v==name)
-}
-fn main() {''')
+}''')
     base = 'reader_editor/code_operations/file_chrome.rs'
-    edit(base, '                            e.operations.status = None;\n                            e.operations.preview = None;',
-         '                            if !crate::file2811_control("cancel-status") {e.operations.status = None;}\n                            e.operations.preview = None;')
+    edit(base, '                    e.operations.status = None;\n                    e.operations.preview = None;',
+         '                    if !crate::file2811_control("cancel-status") {e.operations.status = None;}\n                    e.operations.preview = None;')
     edit('reader_editor/code_operations.rs', '.is_some_and(|editing| !editing.markdown)',
          '.is_some_and(|editing| !editing.markdown) && !crate::file2811_control("legacy-host")')
     edit(base, 'struct Part {', 'struct Part {\n    _hold: Option<Entity<FileChrome>>,')
@@ -144,15 +170,18 @@ fn main() {''')
          'action.enabled = *view == View::Raw || crate::file2811_control("editing-view");')
     edit(base, 'fold.enabled = false;', 'fold.enabled = crate::file2811_control("editing-fold");')
     edit('reader_viewer_chrome.rs', 'reader.selected_title(),', '''reader.selected_title()+&if crate::file2811_control("query-header") || crate::file2811_control("source-header") {
-reader.editing.as_ref().map(|e| if crate::file2811_control("source-header") {format!("{:?}", e.input().read(cx).source_stamp())} else { reader.file_editor_find_target(cx).map(|f|f.input.read(cx).value().to_string()).unwrap_or_default() }).unwrap_or_default()
+reader.pane.editing.as_ref().map(|e| if crate::file2811_control("source-header") {format!("{:?}", e.input().read(cx).source_stamp())} else { reader.file_editor_find_target(cx).map(|f|f.input.read(cx).value().to_string()).unwrap_or_default() }).unwrap_or_default()
 } else {String::new()},''')
     edit('reader_editor.rs', 'if operation_changed && editing.markdown {',
          'if operation_changed && editing.markdown || crate::file2811_control("source-panels") {')
     edit(base, 'if file.json {\n                file.schedule(cx);', 'if file.json && !crate::file2811_control("live-json") {\n                file.schedule(cx);')
     edit(base, 'Duration::from_millis(120)', 'Duration::from_millis(if crate::file2811_control("json-debounce") {0} else {120})')
     edit(base, 'self.control.cancel();', 'if !crate::file2811_control("json-cancel") {self.control.cancel();}', 2)
-    edit(base, '    let Some(snapshot) = &state.current else {',
-         '    if crate::file2811_control("json-badge") {return div().into_any_element();}\n    let Some(snapshot) = &state.current else {')
+    # The file chrome widgets moved into okilum-shell-viewers (#3241).
+    ui = 'file_chrome_ui.rs'
+    edit(ui, '    let Some(snapshot) = current else {',
+         '    if crate::file2811_control("json-badge") {return div().into_any_element();}\n    let Some(snapshot) = current else {',
+         crate='okilum-shell-viewers')
     edit(base, 'Kind::Bottom => bottom(reader, state, cx),',
          'Kind::Bottom => if crate::file2811_control("bottom-line") {div().into_any_element()} else {bottom(&reader,state,cx)},')
     edit(base, 'if editing.conflict_detected {',
@@ -161,14 +190,18 @@ reader.editing.as_ref().map(|e| if crate::file2811_control("source-header") {for
          '} else if editing.save_failed && !crate::file2811_control("failed-save-enabled") {')
     edit(base, '} else if editing.operations.busy {',
          '} else if editing.operations.busy && !crate::file2811_control("busy-enabled") {')
-    edit(base, 'menu = menu.item(item);',
-         'if !(action==Action::Validate && crate::file2811_control("dead-validate-menu")) {menu=menu.item(item);}')
-    edit(base, '.debug_selector(|| "file-repair-sheet".into())\n        .absolute()',
-         '.debug_selector(|| "file-repair-sheet".into())\n        .map(|s| if crate::file2811_control("flowing-sheet") {s.relative()} else {s.absolute()})')
-    edit(base, 'e.operations.preview = None;\n                            e.operations.notice = None;',
+    edit(ui, 'menu = menu.item(item);',
+         'if !(action==Action::Validate && crate::file2811_control("dead-validate-menu")) {menu=menu.item(item);}',
+         crate='okilum-shell-viewers')
+    edit(ui, 'use gpui::{Action as _, *};', 'use gpui::{prelude::FluentBuilder as _, Action as _, *};',
+         crate='okilum-shell-viewers')
+    edit(ui, '.block_mouse_except_scroll()\n        .absolute()',
+         '.block_mouse_except_scroll()\n        .map(|s| if crate::file2811_control("flowing-sheet") {s.relative()} else {s.absolute()})',
+         crate='okilum-shell-viewers')
+    edit(base, 'e.operations.preview = None;\n                    e.operations.notice = None;',
          '''e.operations.preview = None;
-                            e.operations.notice = None;
-                            if crate::file2811_control("cancel-mutates") {e.input.update(cx,|i,cx|i.replace_source_range(0..0," ",w,cx));}''')
+                    e.operations.notice = None;
+                    if crate::file2811_control("cancel-mutates") {e.input.update(cx,|i,cx|i.replace_source_range(0..0," ",w,cx));}''')
     edit(base, 'r.apply_code_repair(w, cx)',
          '{r.apply_code_repair(w,cx); if crate::file2811_control("apply-saves") {r.save_source(cx);}}')
     edit(base, 'self.toggle_source(window, cx);',
@@ -178,12 +211,14 @@ reader.editing.as_ref().map(|e| if crate::file2811_control("source-header") {for
     edit('reader_code_file/presentation.rs', 'self.show_page(saved.page, window, cx);',
          'self.show_page(if crate::file2811_control("lost-page") {0} else {saved.page}, window, cx);',
          crate='okilum-shell-viewers')
-    edit('main.rs', 'for context in ["ReaderFileEdit", "ReaderFileEdit > Input"] {',
-         'for context in if crate::file2811_control("dead-shortcuts") {["Unused", "Unused > Input"]} else {["ReaderFileEdit", "ReaderFileEdit > Input"]} {')
+    edit('reader_actions.rs', 'for context in ["ReaderFileEdit", "ReaderFileEdit > Input"] {',
+         'for context in if crate::file2811_control("dead-shortcuts") {["Unused", "Unused > Input"]} else {["ReaderFileEdit", "ReaderFileEdit > Input"]} {',
+         crate='okilum-shell-kit')
     edit(base, 'reader_toast::transient(toast, window, cx);',
          'if !crate::file2811_control("lost-toast") {reader_toast::transient(toast,window,cx);}')
-    edit(base, '    if text == "Valid strict JSON" {',
-         '    if crate::file2811_control("bottom-wording") {return text.into();}\n    if text == "Valid strict JSON" {')
+    edit('code_operation_status.rs', '    if text == "Valid strict JSON" {',
+         '    if crate::file2811_control("bottom-wording") {return text.into();}\n    if text == "Valid strict JSON" {',
+         crate='okilum-shell-kit')
     edit(base, 'if language_bounds.get().is_none() && scope.as_ref().is_some_and(|s| !s.fixed) {',
          'if language_bounds.get().is_none() && !crate::file2811_control("language-fallback")'
          ' && (scope.as_ref().is_some_and(|s| !s.fixed) || crate::file2811_control("fixed-language-menu")) {')
@@ -201,17 +236,31 @@ reader.editing.as_ref().map(|e| if crate::file2811_control("source-header") {for
         assert build.returncode == 0, 'compiled controls must compile before any negative can count'
         artifacts = [json.loads(s) for s in build.stdout.splitlines() if s.startswith('{')]
         binary = next(x['executable'] for x in artifacts if x.get('reason') == 'compiler-artifact'
-                      and x.get('executable') and x.get('profile', {}).get('test') and x['target']['name'] == 'okilum_shell')
+                      and x.get('executable') and x.get('profile', {}).get('test') and x['target']['name'] == 'reader')
+        chrome_build = run('compile-file-chrome-controls', FILE_CHROME + ['--no-run', '--message-format=json-render-diagnostics'])
+        assert chrome_build.returncode == 0, 'compiled file_chrome controls must compile before any negative can count'
+        file_chrome_binary = next(x['executable'] for x in (json.loads(s) for s in chrome_build.stdout.splitlines() if s.startswith('{'))
+                                  if x.get('reason') == 'compiler-artifact' and x.get('executable')
+                                  and x.get('profile', {}).get('test') and x['target']['name'] == 'reader')
         kit_build = run('compile-kit-controls', KIT + ['--no-run', '--message-format=json-render-diagnostics'])
         assert kit_build.returncode == 0, 'compiled kit controls must compile before any negative can count'
         kit_binary = next(x['executable'] for x in (json.loads(s) for s in kit_build.stdout.splitlines() if s.startswith('{'))
                           if x.get('reason') == 'compiler-artifact' and x.get('executable')
                           and x.get('profile', {}).get('test') and x['target']['name'] == 'okilum_shell_kit')
-        positive(binary, 'platform::shaped_line_cache::tests::edit2803_native_geometry_', expected=3)
+        platform_build = run('compile-platform-controls', PLATFORM + ['--no-run', '--message-format=json-render-diagnostics'])
+        assert platform_build.returncode == 0, 'compiled platform controls must compile before any negative can count'
+        platform_binary = next(x['executable'] for x in (json.loads(s) for s in platform_build.stdout.splitlines() if s.startswith('{'))
+                               if x.get('reason') == 'compiler-artifact' and x.get('executable')
+                               and x.get('profile', {}).get('test') and x['target']['name'] == 'okilum_shell_platform')
+        positive(platform_binary, 'platform::shaped_line_cache::tests::edit2803_native_geometry_', expected=3)
         positive(kit_binary, 'brand::tests::every_local_functional_icon_is_embedded')
-        positive(binary, 'file2811_')
+        positive(binary, 'file2811_pending_read_restore_yields_to_a_new_view_choice')
+        positive(file_chrome_binary, FILE_CHROME_TESTS)
         for control, test in CONTROLS:
-            owner = kit_binary if test.startswith('brand::') else binary
+            owner = (kit_binary if test.startswith('brand::') else
+                     platform_binary if test.startswith('edit2803_') else
+                     binary if test == 'file2811_pending_read_restore_yields_to_a_new_view_choice' else
+                     file_chrome_binary)
             result = run('negative-' + control, [owner, test, '--nocapture', '--test-threads=1'], control)
             assert result.returncode != 0 and 'running 1 test' in result.stdout, (control, 'did not execute exactly one failing control')
             assert 'test result: FAILED' in result.stdout and 'panicked at' in result.stdout and test in result.stdout, control
@@ -229,9 +278,11 @@ finally:
         path.write_bytes(data)
 assert all(p.read_bytes() == data for p, data in original.items())
 if '--check-mutations' not in sys.argv:
-    restored = run('restored-production', BASE + ['file2811_', '--', '--nocapture', '--test-threads=1'])
+    restored = run('restored-production', BASE + ['reader_code_file::review_tests::file2811_', '--', '--nocapture', '--test-threads=1'])
     assert restored.returncode == 0 and re.search(r'test result: ok\. [1-9]\d* passed', restored.stdout)
-    restored_geometry = run('restored-native-geometry', BASE + [
+    restored_chrome = run('restored-file-chrome', FILE_CHROME + [FILE_CHROME_TESTS, '--', '--nocapture', '--test-threads=1'])
+    assert restored_chrome.returncode == 0 and re.search(r'test result: ok\. [1-9]\d* passed', restored_chrome.stdout)
+    restored_geometry = run('restored-native-geometry', PLATFORM + [
         'platform::shaped_line_cache::tests::edit2803_native_geometry_', '--', '--nocapture', '--test-threads=1'])
     assert restored_geometry.returncode == 0 and re.search(
         r'test result: ok\. 3 passed; 0 failed;', restored_geometry.stdout)

@@ -1,6 +1,6 @@
 # Manager onboarding (#2653, variant B)
 
-The Manager panel and Settings → T3 share one origin-bound connection flow.
+The Manager panel and Settings → Agents and T3 share one origin-bound connection flow.
 The normal path is Sign in to T3 → approve in the browser → Connect manager →
 Create link → Share → Copy link → return to Okilum. T3 itself is unchanged.
 

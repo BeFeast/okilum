@@ -5,15 +5,15 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use gpui_component::input::projection::{
-    ActiveSource, ConcealBias, LineIndent, LineScale, MarkerKind, ProjectedByte, ProjectionBlock,
-    ProjectionDecorations, ProjectionMarker, ProjectionProvider, ProjectionStyle, SourceByte,
-    SourceProjection, SourceSnapshot,
-};
 use okilum_core::{
     source_classifier::{self, Classification, RetainedPresentation, Style},
     source_projection::{Active, Bias, Projection, Snapshot},
     tex,
+};
+use okilum_shell_editor::projection::{
+    ActiveSource, ConcealBias, LineIndent, LineScale, MarkerKind, ProjectedByte, ProjectionBlock,
+    ProjectionDecorations, ProjectionMarker, ProjectionProvider, ProjectionStyle, SourceByte,
+    SourceProjection, SourceSnapshot,
 };
 
 #[path = "source_presentation/code_syntax.rs"]
@@ -29,16 +29,16 @@ mod display_metadata;
 #[path = "source_presentation/punctuation_editor_tests.rs"]
 mod punctuation_editor_tests;
 
+#[cfg(test)]
+#[path = "source_presentation/live_hanging_prefix_hit_tests.rs"]
+mod live_hanging_prefix_hit_tests;
+
 #[path = "source_presentation/code_languages.rs"]
 pub mod code_languages;
 
 #[allow(dead_code)] // Full authored metadata is separate from display backend selection.
 #[path = "source_presentation/navigation_inventory.rs"]
 pub mod navigation_inventory;
-
-#[allow(dead_code)] // Explicitly unselected until the consumer activation contract is proven.
-#[path = "source_presentation/publication_adapter.rs"]
-pub mod publication_adapter;
 
 pub const BODY_FONT: &str = "Noto Sans";
 pub const CODE_FONT: &str = "Cascadia Code";
@@ -298,7 +298,7 @@ impl CachedProvider {
     #[allow(dead_code)] // Standalone projection examples have no preview card.
     pub fn formula_at(
         &self,
-        stamp: gpui_component::input::projection::SourceStamp,
+        stamp: okilum_shell_editor::projection::SourceStamp,
         cursor: usize,
     ) -> Option<FormulaAt> {
         let retained = self.retained.lock().ok()?;
@@ -365,6 +365,62 @@ impl CachedProvider {
     }
     pub fn source(&self) -> &SourceSnapshot {
         &self.source
+    }
+    /// The text of `range` without Markdown markers, from the projection kept
+    /// for this revision: nothing is parsed (#4555).
+    #[allow(dead_code)] // The standalone examples include this file alone.
+    pub fn visible_text(&self, range: Range<usize>) -> Option<String> {
+        let retained = self.retained.lock().ok()?;
+        let projection = retained.base_projection()?;
+        let snapshot = projection.snapshot();
+        let markers = self.classified.decorations_for(snapshot).ok()?;
+        let d_start = projection.source_to_display(snapshot, range.start).ok()?;
+        let d_end = projection.source_to_display(snapshot, range.end).ok()?;
+        if d_start >= d_end {
+            return Some(String::new());
+        }
+        let display = projection.display();
+        let mut hidden: Vec<Range<usize>> = markers
+            .iter()
+            .filter(|marker| {
+                matches!(
+                    marker.kind,
+                    source_classifier::decorations::Kind::Unordered { .. }
+                        | source_classifier::decorations::Kind::Quote { .. }
+                        | source_classifier::decorations::Kind::Task { .. }
+                )
+            })
+            .filter_map(|marker| {
+                let s = projection
+                    .source_to_display(snapshot, marker.range.start)
+                    .ok()?;
+                let e = projection
+                    .source_to_display(snapshot, marker.range.end)
+                    .ok()?;
+                let clamped = s.max(d_start)..e.min(d_end);
+                (clamped.start < clamped.end).then_some(clamped)
+            })
+            .collect();
+        if hidden.is_empty() {
+            return display.get(d_start..d_end).map(str::to_owned);
+        }
+        hidden.sort_by_key(|r| (r.start, r.end));
+        let mut out = String::with_capacity(d_end - d_start);
+        let mut cursor = d_start;
+        for skip in hidden {
+            if skip.start > cursor {
+                if let Some(chunk) = display.get(cursor..skip.start) {
+                    out.push_str(chunk);
+                }
+            }
+            cursor = cursor.max(skip.end);
+        }
+        if cursor < d_end {
+            if let Some(chunk) = display.get(cursor..d_end) {
+                out.push_str(chunk);
+            }
+        }
+        Some(out)
     }
     // Used by the isolated native evidence fixture.
     #[allow(dead_code)]
@@ -611,10 +667,9 @@ struct MathOverlay {
 
 #[derive(Clone)]
 struct MathSegment {
-    rendered: String,
+    rendered: Arc<tex::Linear>,
     core: Range<usize>,
     shown: Range<usize>,
-    runs: Vec<tex::Run>,
 }
 
 impl MathOverlay {
@@ -642,8 +697,7 @@ impl MathOverlay {
             segments.push(MathSegment {
                 core,
                 shown,
-                rendered: rendered.text.clone(),
-                runs: rendered.runs.clone(),
+                rendered,
             });
         }
         let text = if let Some((old, edit)) =
@@ -661,39 +715,58 @@ impl MathOverlay {
                     None
                 }
             };
-            for item in &old.segments {
-                if !segments.iter().any(|next| {
-                    moved(&item.core).as_ref() == Some(&next.core) && item.rendered == next.rendered
-                }) {
-                    if dirty {
-                        start = start.min(item.core.start);
-                        end = end.max(item.core.end);
-                    } else {
-                        start = item.core.start;
-                        end = item.core.end;
-                        dirty = true;
+            let mut include = |range: Range<usize>| {
+                if dirty {
+                    start = start.min(range.start);
+                    end = end.max(range.end);
+                } else {
+                    start = range.start;
+                    end = range.end;
+                    dirty = true;
+                }
+            };
+            // Both segment slices are strictly sorted and disjoint by `core`,
+            // and `moved` preserves strict ordering on surviving segments.
+            let (mut old_ix, mut new_ix) = (0, 0);
+            while old_ix < old.segments.len() && new_ix < segments.len() {
+                let old_item = &old.segments[old_ix];
+                let Some(mapped) = moved(&old_item.core) else {
+                    include(old_item.core.clone());
+                    old_ix += 1;
+                    continue;
+                };
+                let new_item = &segments[new_ix];
+                if mapped == new_item.core {
+                    if old_item.rendered.text != new_item.rendered.text {
+                        include(old_item.core.clone());
+                        include(
+                            edit.backward(new_item.core.start)..edit.backward(new_item.core.end),
+                        );
                     }
+                    old_ix += 1;
+                    new_ix += 1;
+                } else if (mapped.start, mapped.end) < (new_item.core.start, new_item.core.end) {
+                    include(old_item.core.clone());
+                    old_ix += 1;
+                } else {
+                    include(edit.backward(new_item.core.start)..edit.backward(new_item.core.end));
+                    new_ix += 1;
                 }
             }
-            for item in &segments {
-                if !old.segments.iter().any(|old| {
-                    moved(&old.core).as_ref() == Some(&item.core) && old.rendered == item.rendered
-                }) {
-                    let range = edit.backward(item.core.start)..edit.backward(item.core.end);
-                    if dirty {
-                        start = start.min(range.start);
-                        end = end.max(range.end);
-                    } else {
-                        start = range.start;
-                        end = range.end;
-                        dirty = true;
-                    }
-                }
+            for old_item in &old.segments[old_ix..] {
+                include(old_item.core.clone());
             }
-            for item in &old.segments {
+            for new_item in &segments[new_ix..] {
+                include(edit.backward(new_item.core.start)..edit.backward(new_item.core.end));
+            }
+            let seam_start = old.segments.partition_point(|s| s.core.end <= start);
+            if let Some(item) = old.segments.get(seam_start) {
                 if item.core.start < start && start < item.core.end {
                     start = item.core.start;
                 }
+            }
+            let seam_end = old.segments.partition_point(|s| s.core.end <= end);
+            if let Some(item) = old.segments.get(seam_end) {
                 if item.core.start < end && end < item.core.end {
                     end = item.core.end;
                 }
@@ -701,13 +774,16 @@ impl MathOverlay {
             let new_end = edit.forward(end);
             let mut fragment = String::new();
             let mut at = start;
-            for item in segments
-                .iter()
-                .filter(|s| start <= s.core.start && s.core.end <= new_end)
-            {
-                fragment.push_str(&display.slice(at..item.core.start));
-                fragment.push_str(&item.rendered);
-                at = item.core.end;
+            let first = segments.partition_point(|s| s.core.start < start);
+            for item in &segments[first..] {
+                if item.core.start > new_end {
+                    break;
+                }
+                if item.core.end <= new_end {
+                    fragment.push_str(&display.slice(at..item.core.start));
+                    fragment.push_str(&item.rendered.text);
+                    at = item.core.end;
+                }
             }
             fragment.push_str(&display.slice(at..new_end));
             let range = old.forward(start, ConcealBias::Left)..old.forward(end, ConcealBias::Right);
@@ -716,18 +792,21 @@ impl MathOverlay {
             } else {
                 old.text.replace(range, &fragment)
             }
+        } else if segments.is_empty() {
+            display.clone()
         } else {
-            let mut text = display.clone();
+            let mut rope = display.rope().clone();
             for item in segments.iter().rev() {
-                text = text.replace(item.core.clone(), &item.rendered);
+                rope.remove(item.core.clone());
+                rope.insert(item.core.start, &item.rendered.text);
             }
-            text
+            okilum_core::source_projection::revision::Text::from_rope(rope)
         };
         let mut drawn = 0;
         let breaks = segments
             .iter()
             .filter_map(|segment| {
-                let count = segment.rendered.matches('\n').count();
+                let count = segment.rendered.text.matches('\n').count();
                 drawn += count;
                 (count > 0).then(|| (display.line_at(segment.core.start), drawn))
             })
@@ -777,6 +856,9 @@ impl MathOverlay {
     /// Move core-display style runs onto the drawn text and give each drawn
     /// formula its own runs: letters italic, the surrounding style kept.
     fn restyle(&self, runs: Vec<ProjectionStyle>) -> Vec<ProjectionStyle> {
+        if self.segments.is_empty() {
+            return runs;
+        }
         let mut out = Vec::with_capacity(runs.len() + self.segments.len());
         let mut covering: Vec<Option<ProjectionStyle>> = vec![None; self.segments.len()];
         for mut run in runs {
@@ -829,7 +911,7 @@ impl MathOverlay {
                     ..base.clone()
                 });
             };
-            for run in &segment.runs {
+            for run in &segment.rendered.runs {
                 piece(at..offset + run.range.start, false, false, &mut out);
                 piece(
                     offset + run.range.start..offset + run.range.end,
@@ -997,18 +1079,6 @@ impl CachedProvider {
 
 /// Rendered blocks: every table or image not touched by the caret, selection,
 /// composition or replacement (edges included), by whole projected lines.
-fn table_blocks(
-    text: &str,
-    tables: Vec<Range<usize>>,
-    active: impl Iterator<Item = Range<usize>> + Clone,
-) -> Vec<ProjectionBlock> {
-    table_blocks_indexed(text, tables, active, |at| {
-        text.as_bytes()[..at]
-            .iter()
-            .filter(|&&b| b == b'\n')
-            .count()
-    })
-}
 fn table_blocks_indexed(
     text: &str,
     tables: Vec<Range<usize>>,
@@ -1170,14 +1240,6 @@ impl<T: PresentationMap> PresentationMap for Arc<T> {
     }
     fn map_source(&self, offset: usize) -> Option<usize> {
         self.as_ref().map_source(offset)
-    }
-}
-impl PresentationMap for okilum_core::source_classifier::presentation::View<'_> {
-    fn display_text(&self) -> &str {
-        self.display()
-    }
-    fn map_source(&self, offset: usize) -> Option<usize> {
-        self.source_to_display(offset).ok()
     }
 }
 
@@ -1368,22 +1430,6 @@ fn projection_decorations(
     })
 }
 
-/// One entry per projected line that starts with container syntax or
-/// indentation: its soft-wrapped rows hang under the text after it, so the
-/// bullet, number, task box or `>` forms a gutter (#1641). Container syntax
-/// is never concealed, so caret reveal leaves the prefix and the rows alone.
-/// Only each line's first bytes are read; the newline scan is a byte search.
-pub fn container_line_indents(display: &str) -> Vec<LineIndent> {
-    display
-        .split('\n')
-        .enumerate()
-        .filter_map(|(line, text)| {
-            let prefix = container_prefix(text.strip_suffix('\r').unwrap_or(text));
-            (prefix > 0).then_some(LineIndent { line, prefix })
-        })
-        .collect()
-}
-
 /// Bytes of `line` before its text: indentation, `>` delimiters, list
 /// markers (`-`, `+`, `*`, `1.`, `1)`) and a task box after a list marker.
 /// 0 when nothing follows the prefix: such a line has no text to wrap.
@@ -1504,13 +1550,13 @@ impl SourceProjection for MappedProjection {
                 .id(),
         )
     }
-    fn display_edit(&self, previous: u64) -> Option<gpui_component::input::projection::EditDelta> {
+    fn display_edit(&self, previous: u64) -> Option<okilum_shell_editor::projection::EditDelta> {
         let edit = self
             .math
             .as_ref()
             .map_or(self.reveal.projection().persistent_display(), |m| &m.text)
             .edit_since(previous)?;
-        Some(gpui_component::input::projection::EditDelta {
+        Some(okilum_shell_editor::projection::EditDelta {
             previous: edit.previous,
             old: edit.old,
             inserted: edit.inserted,
@@ -1554,7 +1600,7 @@ fn projected_styles(
     colors: Option<ProjectionColors>,
     code_font: &str,
 ) -> Option<Vec<ProjectionStyle>> {
-    let mut events = Vec::new();
+    let mut events = Vec::with_capacity(styles.len() * 2);
     for style in styles {
         // Headings never nest, so the level of the open heading is enough.
         let mut level = 0;
@@ -1582,7 +1628,7 @@ fn projected_styles(
     events.sort_unstable();
     let mut counts = [0i32; 8];
     let mut heading_level = 1;
-    let mut runs = Vec::new();
+    let mut runs = Vec::with_capacity(styles.len());
     let mut index = 0;
     while index < events.len() {
         let start = events[index].0;
@@ -1653,14 +1699,14 @@ fn projected_styles(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_component::input::projection::SourceStamp;
+    use okilum_shell_editor::projection::SourceStamp;
     fn source(text: &str) -> SourceSnapshot {
         SourceSnapshot {
             stamp: SourceStamp {
                 document: 5,
                 generation: 9,
             },
-            text: gpui_component::input::projection::SourceText::from(text),
+            text: okilum_shell_editor::projection::SourceText::from(text),
         }
     }
     fn inactive(source: &SourceSnapshot) -> ActiveSource {
@@ -2075,7 +2121,7 @@ mod tests {
         // the previous revision's exact semantic ranges, never its boundary lease.
         for prefix in ["x", "xx"] {
             current.stamp.generation += 1;
-            current.text = gpui_component::input::projection::SourceText::from(format!(
+            current.text = okilum_shell_editor::projection::SourceText::from(format!(
                 "{prefix}{}",
                 original.text
             ));
@@ -2130,23 +2176,21 @@ mod tests {
                 }
                 for foreign in [
                     SourceSnapshot {
-                        stamp: gpui_component::input::projection::SourceStamp {
+                        stamp: okilum_shell_editor::projection::SourceStamp {
                             document: current.stamp.document + 1,
                             ..current.stamp
                         },
                         ..current.clone()
                     },
                     SourceSnapshot {
-                        stamp: gpui_component::input::projection::SourceStamp {
+                        stamp: okilum_shell_editor::projection::SourceStamp {
                             generation: current.stamp.generation + 1,
                             ..current.stamp
                         },
                         ..current.clone()
                     },
                     SourceSnapshot {
-                        text: gpui_component::input::projection::SourceText::from(
-                            "different bytes",
-                        ),
+                        text: okilum_shell_editor::projection::SourceText::from("different bytes"),
                         ..current.clone()
                     },
                 ] {
@@ -2189,7 +2233,7 @@ mod tests {
             // Each step is one edit on top of the previous revision.
             let mut current = source.clone();
             current.stamp.generation += 1 + step as u64;
-            current.text = gpui_component::input::projection::SourceText::from(text);
+            current.text = okilum_shell_editor::projection::SourceText::from(text);
             // An unclassified revision draws the markers a fresh parse would.
             let updated = provider.compose(&current, &inactive(&current)).unwrap();
             let fresh = CachedProvider::classify(current.clone());
@@ -2272,7 +2316,7 @@ mod tests {
                     generation: original.stamp.generation + step as u64,
                     ..original.stamp
                 },
-                text: gpui_component::input::projection::SourceText::from(text.as_str()),
+                text: okilum_shell_editor::projection::SourceText::from(text.as_str()),
             };
             let frame = provider.compose(&current, &inactive(&current)).unwrap();
             let fresh = CachedProvider::classify(current.clone());
@@ -2342,7 +2386,7 @@ mod tests {
                         generation: original.stamp.generation + step as u64,
                         ..original.stamp
                     },
-                    text: gpui_component::input::projection::SourceText::from(text.as_str()),
+                    text: okilum_shell_editor::projection::SourceText::from(text.as_str()),
                 };
                 let frame = provider
                     .compose(&current, &inactive(&current))
@@ -2381,7 +2425,7 @@ mod tests {
                         generation: original.stamp.generation + step as u64,
                         ..original.stamp
                     },
-                    text: gpui_component::input::projection::SourceText::from(text.as_str()),
+                    text: okilum_shell_editor::projection::SourceText::from(text.as_str()),
                 };
                 let frame = provider
                     .compose(&current, &inactive(&current))
@@ -2431,7 +2475,7 @@ mod tests {
                             generation: original.stamp.generation + step as u64,
                             ..original.stamp
                         },
-                        text: gpui_component::input::projection::SourceText::from(text.as_str()),
+                        text: okilum_shell_editor::projection::SourceText::from(text.as_str()),
                     };
                     let frame = provider
                         .compose(&current, &inactive(&current))
@@ -2488,7 +2532,7 @@ mod tests {
                     generation: original.stamp.generation + step as u64,
                     ..original.stamp
                 },
-                text: gpui_component::input::projection::SourceText::from(text.as_str()),
+                text: okilum_shell_editor::projection::SourceText::from(text.as_str()),
             };
             let frame = provider
                 .compose(&current, &inactive(&current))
@@ -2512,7 +2556,7 @@ mod tests {
 
     #[test]
     fn quote_markers_reveal_as_their_own_element_not_the_whole_quote() {
-        use gpui_component::input::projection::{LayoutStamp, MarkerKind, PinnedProjection};
+        use okilum_shell_editor::projection::{LayoutStamp, MarkerKind, PinnedProjection};
         let source = source("> first **line**\n> second line\n");
         let provider = CachedProvider::classify(source.clone());
         let stamp = LayoutStamp {
@@ -2547,7 +2591,7 @@ mod tests {
 
     #[test]
     fn pinned_marker_policy_uses_its_projection_and_only_allows_raw_safety_override() {
-        use gpui_component::input::projection::{LayoutStamp, PinnedProjection};
+        use okilum_shell_editor::projection::{LayoutStamp, PinnedProjection};
         let source = source("[label](destination) tail e\u{301}");
         let provider = CachedProvider::classify(source.clone());
         let idle = inactive(&source);
@@ -2600,7 +2644,7 @@ mod tests {
         ));
         let mut stale = source.clone();
         stale.text =
-            gpui_component::input::projection::SourceText::from("same stamp but wrong source");
+            okilum_shell_editor::projection::SourceText::from("same stamp but wrong source");
         assert!(pin.marker_scope_is_raw(stamp, &stale, &scope, &idle));
         stale = source.clone();
         stale.stamp.generation += 1;
@@ -3058,7 +3102,7 @@ This paragraph remains ordinary Markdown.
                 ..source.clone()
             },
             SourceSnapshot {
-                text: gpui_component::input::projection::SourceText::from("**other**\n\nend"),
+                text: okilum_shell_editor::projection::SourceText::from("**other**\n\nend"),
                 ..source.clone()
             },
         ] {
@@ -3075,7 +3119,7 @@ This paragraph remains ordinary Markdown.
                     generation: original.stamp.generation + step,
                     ..original.stamp
                 },
-                text: gpui_component::input::projection::SourceText::from(
+                text: okilum_shell_editor::projection::SourceText::from(
                     original
                         .text
                         .replace("TOP text", &format!("TOP текст{step}")),
@@ -3123,7 +3167,7 @@ This paragraph remains ordinary Markdown.
                     generation: original.stamp.generation + 1 + step as u64,
                     ..original.stamp
                 },
-                text: gpui_component::input::projection::SourceText::from(text.as_str()),
+                text: okilum_shell_editor::projection::SourceText::from(text.as_str()),
             };
             let caret = ActiveSource {
                 anchor: SourceByte(at + 1),
@@ -3622,10 +3666,13 @@ This paragraph remains ordinary Markdown.
         ] {
             assert_eq!(container_prefix(line), prefix, "{line:?}");
         }
-        let indents = container_line_indents("# Title\r\n- item\r\ntext\n> quote\n");
+        let source = source("# Title\r\n- item\r\ntext\n> quote\n");
+        let projection = CachedProvider::classify(source.clone())
+            .compose(&source, &inactive(&source))
+            .unwrap();
         assert_eq!(
-            indents,
-            vec![
+            projection.line_indents(),
+            [
                 LineIndent { line: 1, prefix: 2 },
                 LineIndent { line: 3, prefix: 2 }
             ]
@@ -3667,7 +3714,7 @@ This paragraph remains ordinary Markdown.
                     })
                     .map(|style| format!("{style:?}"))
                     .collect();
-                let indent = gpui_component::input::projection::line_indent(p.line_indents(), line);
+                let indent = okilum_shell_editor::projection::line_indent(p.line_indents(), line);
                 (display[..prefix].to_owned(), styles, indent)
             };
             let expected = shown(&idle);
@@ -3700,11 +3747,9 @@ This paragraph remains ordinary Markdown.
 #[cfg(test)]
 mod rope_revision_tests {
     use super::*;
-    use gpui_component::{
-        input::projection::{SourceStamp, SourceText},
-        Rope,
-    };
+    use gpui_component::Rope;
     use okilum_core::source_projection::revision::{reset_work, take_work};
+    use okilum_shell_editor::projection::{SourceStamp, SourceText};
     use std::io::Write as _;
 
     #[test]
@@ -3772,7 +3817,7 @@ mod rope_revision_tests {
                     text: source.text.edited(rope, at..at + 1, 1),
                 };
                 reset_work();
-                gpui_component::input::projection::take_flattened_bytes();
+                okilum_shell_editor::projection::take_flattened_bytes();
                 let frame = provider
                     .compose(&edited, &active)
                     .expect("retained receipt");
@@ -3787,7 +3832,7 @@ mod rope_revision_tests {
                         && work.display_bytes < line_bytes * 2 + 4096,
                     "{bytes}: {work:?}"
                 );
-                assert_eq!(gpui_component::input::projection::take_flattened_bytes(), 0);
+                assert_eq!(okilum_shell_editor::projection::take_flattened_bytes(), 0);
                 assert!(
                     frame
                         .display_edit(before.display_revision().unwrap())

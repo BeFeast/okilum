@@ -1,6 +1,6 @@
 //! App-registered callbacks for brain modules that need app-level services
 //! (menu bar contributions, quit/save guards, window-close diagnostics,
-//! Settings → Features navigation, editor text context menu, and SecondBrain
+//! Settings → Modules navigation, editor text context menu, and SecondBrain
 //! module gating) without depending on `Reader` (#3236, epic #3241).
 use gpui::{AnyWindowHandle, App, Global, Menu, MenuItem, Window};
 use gpui_component::native_menu::NativeMenu;
@@ -9,7 +9,8 @@ use okilum_t3::NetworkAccess;
 pub type BuildMenusFn = fn(&mut App) -> Vec<Menu>;
 pub type ConfirmDeletedForQuitFn = fn(fn(&mut App), &mut App) -> bool;
 pub type SaveAllForQuitFn = fn(&mut App) -> bool;
-pub type SaveWindowFn = fn(AnyWindowHandle, &mut App) -> bool;
+pub type WindowCloseRetry = Box<dyn FnOnce(&mut Window, &mut App)>;
+pub type SaveWindowFn = fn(AnyWindowHandle, WindowCloseRetry, &mut App) -> bool;
 pub type WindowCloseRequestedFn = fn(&Window, &mut App, &'static str);
 pub type ShowFeaturesFn = fn(&mut App);
 pub type TextMenuFn = fn(NativeMenu, bool) -> NativeMenu;
@@ -66,10 +67,14 @@ pub(crate) fn save_all_for_quit(cx: &mut App) -> bool {
     true
 }
 
-pub(crate) fn save_window(window: AnyWindowHandle, cx: &mut App) -> bool {
+pub(crate) fn save_window(
+    window: AnyWindowHandle,
+    retry: impl FnOnce(&mut Window, &mut App) + 'static,
+    cx: &mut App,
+) -> bool {
     if let Some(hooks) = cx.try_global::<BrainHooks>() {
         let f = hooks.save_window;
-        return f(window, cx);
+        return f(window, Box::new(retry), cx);
     }
     true
 }

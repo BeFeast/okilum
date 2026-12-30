@@ -1,0 +1,61 @@
+# #3946: the active file and an open file menu suppress tree hover previews.
+appearance: light
+preferences:
+  note_open_mode: read
+sidebar_state: {left_mode: tree, now_enabled: false}
+rig:
+  persistent_pointer: true
+region: [0, 105, 850, 460]
+ready_text: Active content stays in the reader
+wait_for_vault: 20
+open: Amber.md
+generate:
+  - path: Amber.md
+    kind: text
+    text: |
+      # Amber
+
+      Active content stays in the reader.
+  - path: Cedar.md
+    kind: text
+    text: |
+      # Cedar
+
+      Lanterns light the orchard.
+steps:
+  - id: hover-inactive-file
+    hover_word: Cedar
+    hover_region: [0, 75, 260, 255]
+    wait: 1.5
+    text: Lanterns light the orchard
+  - id: open-file-menu-over-preview
+    # The pointer from the hover step obscures the row label for OCR.
+    right_click: [100, 166]
+    wait: 1.5
+    text_order: [Rename, Move to, Trash]
+    text_absent: Lanterns light the orchard
+  - id: hover-file-with-menu-open
+    # Move back onto the part of the row left of the open menu.
+    hover: [62, 166]
+    wait: 1.5
+    text_order: [Rename, Move to, Trash]
+    text_absent: Lanterns light the orchard
+  - id: dismiss-menu
+    keys: [Escape]
+    hover: [920, 550]
+    wait: 0.5
+    text_absent: [Rename, Lanterns light the orchard]
+  - id: hover-active-file
+    hover_word: Amber
+    hover_region: [0, 75, 260, 255]
+    wait: 1.5
+    # The pointer stays in the tree. A preview would extend into the reader.
+    changed_from: dismiss-menu
+    diff_regions: [[285, 120, 120, 280]]
+    min_changed_pixels: 0
+    max_changed_pixels: 30
+  - id: hover-inactive-file-again
+    hover_word: Cedar
+    hover_region: [0, 75, 260, 255]
+    wait: 1.5
+    text: Lanterns light the orchard

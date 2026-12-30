@@ -4,15 +4,16 @@ Okilum updates itself with stock [Sparkle 2](https://sparkle-project.org) (2.10.
 pinned by `scripts/updater/sparkle-lock.json`). The app uses
 `SPUUpdater` with a public custom `SPUUserDriver`; About owns progress, errors,
 Cancel update and Restart now. The metadata/freshness driver is also custom
-and creates no windows. Settings → Updates offers three persisted modes:
+and creates no windows. Settings → Updates and About offers three persisted modes:
 background download (default), ask before downloading, and Off (manual only).
 The background mode drives the existing silent metadata probe into the custom
 download driver, which stops at Ready. Ask/Off show the available version and a
-Download update button. Sparkle's own automatic installer remains disabled;
-every prepared installation still passes [signed freshness and the final Rust
-editor guard](macos-update-freshness.md) after an explicit Restart now click.
-Ordinary Quit cancels the prepared installation through Sparkle's public Skip
-continuation; quitting during extraction waits for that cancellable boundary.
+Download update button. Sparkle's own automatic installer remains disabled.
+After [signed freshness](macos-update-freshness.md), Okilum keeps the Sparkle Ready
+session open. The prepared update installs when the user quits. Restart now
+remains available for an immediate relaunch. Both paths pass the final Rust
+editor guard. Keeping the session open lets Cancel update use Sparkle's `Skip`
+reply. Quit during extraction waits until the session can be cancelled.
 
 The application menu has **About Okilum**, **Check for Updates…** and
 **Receive Beta Builds**. Sparkle uses the public thirty-minute scheduled-check
@@ -23,6 +24,9 @@ immediately, with a shared five-minute automatic-check throttle. Off disables
 both native scheduling and the shared automatic gate; explicit checks still
 work. No checks create Sparkle windows. See [update modes](update-modes.md).
 
+At launch, Okilum starts Sparkle on the main queue after the first window
+frame. Focus and activation after that point obey the usual update mode and
+throttle. Explicit Restart still restores windows from the saved handoff.
 
 ## How a build is released
 
@@ -79,6 +83,49 @@ and reject the installed app's Restart with “multiple XPC connections”. Use 
 normal installed profile for production beta update acceptance. Native updater
 fixtures use their own bundle identities and local feeds. Isolated Reader tests
 must not acquire the production installation or change its update preferences.
+
+## Crash symbolication (`.dSYM`)
+
+macOS release builds (`scripts/build-macos-ci.sh`, issue #3332) override Cargo's
+release profile via `CARGO_PROFILE_RELEASE_DEBUG=line-tables-only`,
+`CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed`, and
+`CARGO_PROFILE_RELEASE_STRIP=symbols`. `rustc` runs `dsymutil` before stripping
+symbols, so the shipped `Okilum.app/Contents/MacOS/okilum` binary is stripped
+before code signing and notarization while keeping its Mach-O `LC_UUID` matching
+the standalone `okilum.dSYM` bundle. Linux and Windows `[profile.release]`
+settings are unchanged.
+
+`.dSYM` bundles are never placed inside `Okilum.app`. Instead, `build-macos-ci.sh`
+requires and UUID-checks a matching `.dSYM` for every Rust binary shipped in
+`Okilum.app` (`okilum`, `okilum-sync-supervisor`, and optional helpers such as
+`okilum-draft-shortcut`) before signing, packs them into
+`okilum-macos-arm64-<source>-dsym.zip`, and `forgejo-macos-shipping.yml` uploads
+it as a separate GitHub Actions artifact `macos-dsym-<source>-<build>` (30-day
+retention), with its SHA-256 recorded under `dsym` in `provenance.json`.
+
+Because shipped binaries are built with `strip=symbols` and no `.dSYM` sits next
+to them in `Okilum.app`, in-app `RUST_BACKTRACE` frames show `<unknown>` rather
+than function names; symbolicate raw addresses offline with the matching `.dSYM`
+(`atos`). The panic hook's `file:line` location is unaffected.
+
+To symbolicate a macOS crash report (`.ips` / `.crash`):
+
+1. Identify the crashed build's `OkilumSourceCommit` (or `CFBundleVersion`) and
+   binary UUID from the crash report's `usedImages` section (or from the binary
+   with `dwarfdump --uuid /Applications/Okilum.app/Contents/MacOS/okilum`).
+2. Download and unzip the matching `macos-dsym-<source>-<build>` artifact from
+   the `forgejo-macos-shipping` workflow run.
+3. Confirm the UUID matches:
+   ```bash
+   dwarfdump --uuid okilum.dSYM
+   ```
+4. Resolve crash frame addresses (using the image load address `-l` and the
+   frame PC addresses from the crash report):
+   ```bash
+   atos -arch arm64 -o okilum.dSYM/Contents/Resources/DWARF/okilum -l <load_addr> <pc_addr> ...
+   ```
+   Or load the symbols in `lldb` (`target create --no-dependents okilum.dSYM/Contents/Resources/DWARF/okilum`
+   and `image lookup --address <file_addr>`).
 
 ## Rolling back
 

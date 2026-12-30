@@ -720,9 +720,16 @@ impl Controller {
         Ok(fresh)
     }
     pub fn begin_pairing(&self, name: &str) -> Result<Snapshot> {
+        self.begin_pairing_with_lan_address(name, lan::address)
+    }
+    pub fn begin_pairing_with_lan_address(
+        &self,
+        name: &str,
+        lan_address: impl FnOnce() -> Result<IpAddr>,
+    ) -> Result<Snapshot> {
         self.check()?;
         validate_name(name)?;
-        let ip = lan::address().context("cannot select a LAN address for pairing")?;
+        let ip = lan_address().context("cannot select a LAN address for pairing")?;
         self.begin_pairing_at(name, "0.0.0.0:0".parse()?, ip)
     }
     pub fn begin_pairing_at(
@@ -997,10 +1004,15 @@ impl Controller {
             return self.snapshot();
         }
         self.retire_readmitted_copies()?;
-        self.reconcile_peer_addresses()?;
+        let address_warning = self.reconcile_peer_addresses()?;
         #[cfg(target_os = "macos")]
         self.reconcile_macos_transfer_identities(false)?;
         self.reconcile_create_ignores()?;
+        self.shared
+            .policy_warnings
+            .lock()
+            .unwrap()
+            .extend(address_warning);
         self.reconcile_history()?;
         self.reconcile_transfers()?;
         self.refresh_connection_status()?;
@@ -1867,15 +1879,31 @@ impl Controller {
         self.check()?;
         let _guard = self.shared.transfer_lock.lock().unwrap();
         let mut warnings = Vec::new();
-        self.reconcile_source_ignores(&mut warnings);
-        self.reconcile_transfer_ignores(&mut warnings);
+        // #3764: a synced shared policy already carries the staging rule. Its
+        // include supersedes the narrow migration below, which then finds the
+        // recorded policy current instead of reporting it for review. A read-only
+        // archive is never migrated: Okilum stages nothing there.
         self.reconcile_source_shared_ignores(&mut warnings);
         self.reconcile_transfer_shared_ignores(&mut warnings);
+        self.reconcile_source_ignores(&mut warnings);
+        self.reconcile_transfer_ignores(&mut warnings);
         *self.shared.policy_warnings.lock().unwrap() = warnings;
         Ok(())
     }
 }
 
+/// #3764: a vault whose lifecycle refuses a Sync change becomes that vault's
+/// warning, so Refresh still reconciles and reports every other vault. Any
+/// other error stays an error.
+fn lifecycle_warning(error: anyhow::Error, prefix: &str) -> Result<PolicyWarning> {
+    match error.downcast_ref::<crate::admission::LifecycleRefusal>() {
+        Some(refusal) => Ok(PolicyWarning {
+            path: refusal.vault.clone(),
+            message: format!("{prefix}{refusal}"),
+        }),
+        None => Err(error),
+    }
+}
 fn history_settings(db: &Database) -> Vec<RetentionSetting> {
     let mut settings = transfer::history_settings(db);
     settings.extend(source::history_settings(db));

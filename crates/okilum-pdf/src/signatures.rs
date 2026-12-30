@@ -72,10 +72,15 @@ pub fn scan_signatures(bytes: &[u8]) -> SignatureScan {
         Ok(document) => document,
         Err(error) => return SignatureScan::Uncertain(format!("lopdf cannot read it: {error}")),
     };
+    scan_document_signatures(&document)
+}
+
+/// Scan an already-loaded `lopdf::Document` for signatures and usage rights.
+pub(crate) fn scan_document_signatures(document: &Document) -> SignatureScan {
     if document.was_encrypted() || document.trailer.has(b"Encrypt") {
         return SignatureScan::Uncertain("the file is encrypted".into());
     }
-    match scan_document(&document) {
+    match scan_document(document) {
         Ok(scan) if scan.findings.is_empty() => SignatureScan::Clean,
         Ok(scan) => SignatureScan::Signed(scan.findings),
         Err(error) => SignatureScan::Uncertain(format!("cannot inspect signatures: {error}")),

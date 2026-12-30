@@ -1,0 +1,21 @@
+diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
+index 24c4fb0b..94864c80 100644
+--- a/crates/base/src/input/base/state.rs
++++ b/crates/base/src/input/base/state.rs
+@@ -7224,6 +7224,16 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
+         _window: &mut Window,
+         _cx: &mut Context<Self>,
+     ) -> Option<Bounds<Pixels>> {
++        // The platform asks in UTF-16. A reversed range, an offset past the
++        // end or one inside a surrogate pair names no caret position, so it
++        // has no bounds instead of the nearest clamped one.
++        if range_utf16.start > range_utf16.end
++            || [range_utf16.start, range_utf16.end]
++                .into_iter()
++                .any(|offset| self.offset_to_utf16(self.offset_from_utf16(offset)) != offset)
++        {
++            return None;
++        }
+         let last_layout = self.last_layout.as_ref()?;
+         let line_height = last_layout.line_height;
+         let range = self.range_from_utf16(&range_utf16);

@@ -1289,7 +1289,26 @@ fn threads_and_fds() -> (usize, usize) {
 #[cfg(target_os = "linux")]
 #[test]
 fn reads_leave_no_threads_or_pipes_behind_a_helper_holding_stderr() {
-    let _serial = serial();
+    // /proc/self counts every test in this process, including unrelated
+    // workers that do not take the Kubernetes fixture lock.
+    const CHILD: &str = "OKILUM_RESOURCE_CHILD";
+    const TEST: &str =
+        "kubernetes::tests::reads_leave_no_threads_or_pipes_behind_a_helper_holding_stderr";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{}\n{stdout}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     let script = r#"
         (exec sleep 4 >/dev/null) &
         printf '{"kind":"PodList","metadata":{"resourceVersion":"1"},"items":[]}'
@@ -1303,13 +1322,8 @@ fn reads_leave_no_threads_or_pipes_behind_a_helper_holding_stderr() {
         assert_eq!(raw.end, End::Exited { code: Some(0) });
     }
     let (threads_after, fds_after) = threads_and_fds();
-    // Each leaked reader would add one thread and one pipe fd per read (40);
-    // the margin absorbs other tests running in parallel.
-    assert!(
-        threads_after < threads + 20,
-        "{threads} -> {threads_after} threads"
-    );
-    assert!(fds_after < fds + 20, "{fds} -> {fds_after} fds");
+    assert_eq!(threads_after, threads, "leaked reader threads");
+    assert_eq!(fds_after, fds, "leaked pipe descriptors");
 }
 
 // ---------- Ported from #3015 (feat/kubernetes-discovery-3009, 1f2f6a5c2) ----------

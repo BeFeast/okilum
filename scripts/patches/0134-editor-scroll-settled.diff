@@ -1,41 +1,104 @@
 diff --git a/crates/base/src/input/base/element.rs b/crates/base/src/input/base/element.rs
-index ff394faf..6fe35ede 100644
+index 23a803e6..6a77b591 100644
 --- a/crates/base/src/input/base/element.rs
 +++ b/crates/base/src/input/base/element.rs
-@@ -3183,6 +3183,10 @@ impl<M: InputModeKind> Element for TextElement<M> {
-             state.set_input_bounds(input_bounds, cx);
+@@ -4921,6 +4921,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
              state.last_selected_range = Some(selected_range);
-             state.scroll_size = prepaint.scroll_size;
+             state.scroll_size = scroll_size;
+             state.scroll_height_f64 = scroll_height_f64;
 +            // The offset this layout drew (#2814): the caret-follow or clamp
 +            // below may move the handle, and the next layout draws that.
-+            state.layout_scroll_y =
-+                Some(state.deferred_scroll_offset.unwrap_or(state.scroll_handle.offset()).y);
-             state.update_scroll_offset(Some(prepaint.cursor_scroll_offset), cx);
++            state.layout_scroll_y_f64 = Some(resolved_scroll_y_f64);
+             state.update_scroll_offset_parts(cursor_scroll_offset.x, final_scroll_y_f64, cx);
              state.deferred_scroll_offset = None;
-             state.typewriter_last_scroll = Some(state.scroll_handle.offset().y);
+             state.deferred_scroll_y_f64 = None;
+@@ -11972,4 +11975,63 @@ mod tests {
+             assert_eq!(layout.lines[0].wrapped_lines[0].text.as_ref(), text);
+         });
+     }
++
++    #[gpui::test]
++    fn scroll_settled_is_false_while_pending_or_unpainted_and_true_after_paint(
++        cx: &mut TestAppContext,
++    ) {
++        cx.update(crate::init);
++        let text: String = (0..120).map(|i| format!("line {i}\n")).collect();
++        let mut editor = None;
++        let window = cx.open_window(size(px(400.), px(160.)), |window, cx| {
++            let state = cx.new(|cx| {
++                let mut state = EditorState::new(window, cx);
++                state.set_value(text, window, cx);
++                state
++            });
++            assert!(
++                !state.read(cx).scroll_settled(),
++                "before first paint scroll_settled must be false"
++            );
++            editor = Some(state.clone());
++            struct Harness(Entity<EditorState>);
++            impl Render for Harness {
++                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++                    div().size_full().child(Editor::new(&self.0))
++                }
++            }
++            Harness(state)
++        });
++        let editor = editor.unwrap();
++        let mut visual = VisualTestContext::from_window(window.into(), cx);
++        visual.run_until_parked();
++        assert!(
++            editor.read_with(&visual, |state, _| state.scroll_settled()),
++            "after initial paint scroll_settled must be true"
++        );
++
++        visual.update(|_, cx| {
++            editor.update(cx, |state, cx| {
++                state.scroll_line_to_top(40, cx);
++                assert!(
++                    !state.scroll_settled(),
++                    "pending_top_line must clear scroll_settled until painted"
++                );
++            });
++        });
++        visual.run_until_parked();
++        assert!(editor.read_with(&visual, |state, _| state.scroll_settled()));
++
++        visual.update(|_, cx| {
++            editor.update(cx, |state, cx| {
++                state.set_scroll_y_f64(-100.0, cx);
++                assert!(
++                    !state.scroll_settled(),
++                    "deferred scroll must clear scroll_settled until painted"
++                );
++            });
++        });
++        visual.run_until_parked();
++        assert!(editor.read_with(&visual, |state, _| state.scroll_settled()));
++    }
+ }
 diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
-index 41c399af..45de5e46 100644
+index de9d516e..14195296 100644
 --- a/crates/base/src/input/base/state.rs
 +++ b/crates/base/src/input/base/state.rs
-@@ -543,6 +543,8 @@ pub struct InputBaseState<M: InputModeKind> {
-     pub(crate) scroll_handle: ScrollHandle,
+@@ -627,6 +627,8 @@ pub struct InputBaseState<M: InputModeKind> {
+     pub(super) wheel_start: bool,
      /// The deferred scroll offset to apply on next layout.
      pub(crate) deferred_scroll_offset: Option<Point<Pixels>>,
-+    /// The vertical offset the last painted layout drew (#2814 Contents).
-+    pub(super) layout_scroll_y: Option<Pixels>,
++    /// The vertical offset (`f64`) the last painted layout drew (#2814 Contents).
++    pub(super) layout_scroll_y_f64: Option<f64>,
      /// A buffer line to scroll to the top of the viewport at the next layout.
      pub(super) pending_top_line: Option<usize>,
-     /// Typewriter mode: every caret move or edit scrolls the caret row to the
-@@ -972,6 +974,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+     /// Canonical source byte, its pre-zoom content y (`f64`), and wrap affinity
+@@ -1273,6 +1275,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+             long_lines: Default::default(),
              editor_paddings: Edges::default(),
-             text_gutter: px(0.),
              deferred_scroll_offset: None,
-+            layout_scroll_y: None,
++            layout_scroll_y_f64: None,
              pending_top_line: None,
-             typewriter: false,
-             typewriter_paused: false,
-@@ -3515,6 +3518,15 @@ impl<M: InputModeKind> InputBaseState<M> {
-         self.last_layout.as_ref().and_then(|l| l.visible_buffer_lines.first().copied())
+             zoom_anchor: None,
+             placeholder: SharedString::default(),
+@@ -4833,6 +4836,19 @@ impl<M: InputModeKind> InputBaseState<M> {
+             .and_then(|l| l.visible_buffer_lines.first().copied())
      }
  
 +    /// Whether the last painted layout drew the current scroll offset, with
@@ -44,7 +107,11 @@ index 41c399af..45de5e46 100644
 +    /// next one; until then `top_visible_line` is not where the view goes.
 +    pub fn scroll_settled(&self) -> bool {
 +        self.pending_top_line.is_none()
-+            && self.layout_scroll_y == Some(self.scroll_handle.offset().y)
++            && self.deferred_scroll_y_f64.is_none()
++            && self.deferred_scroll_offset.is_none()
++            && self
++                .layout_scroll_y_f64
++                .is_some_and(|y| (y - self.effective_scroll_y_f64()).abs() <= f64::EPSILON)
 +    }
 +
      /// Scroll so that buffer line `line` is at the top of the viewport, at the

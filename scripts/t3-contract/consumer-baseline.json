@@ -1,15 +1,16 @@
 {
-  "decoded_json_sha256": "d87fcc835420cb341ac4713e5af72f5998dc2b037637c1f276af3740d8d96212",
-  "effect": "4.0.5",
+  "decoded_json_sha256": "1dbb0872588adea7be989b698423cb60194f0812633250b8878e184e25b0bea6",
+  "effect": "4.2.2",
   "export": "Schema.toJsonSchemaDocument(Schema.toType(schema))",
-  "purpose": "Current decoded consumer baseline; historical snapshot3814 is unchanged. Native runtime proves wire encoding separately.",
+  "purpose": "Decoded consumer baseline for shell stream, thread stream, and bounded thread snapshot. Native runtime proves wire encoding separately.",
   "roots": [
+    "OrchestrationV2ShellStreamItem.decoded",
     "OrchestrationV2ThreadBoundedSnapshot.decoded",
     "OrchestrationV2ThreadStreamItem.decoded"
   ],
-  "sha256": "31526c42d861c81b6245f1b951941e84596fd592294e45ad15c22810bf3ce5a5",
+  "sha256": "bef0be24ad5b2e72b939ce8556637eebfa34c63e85572dfe51f7c50cad3d6d83",
   "snapshot": "consumer-snapshot.json.gz",
-  "source_commit": "15fe2832727893cbdd2214383f9f971474849695",
-  "tag": "v0.1.7-nightly.20261031.3991",
+  "source_commit": "f639fc460d0caf1ef154575f172d4320dced6e48",
+  "tag": "v0.1.19-nightly.20261228.6952",
   "upstream": "https://github.com/pingdotgg/t3code"
 }

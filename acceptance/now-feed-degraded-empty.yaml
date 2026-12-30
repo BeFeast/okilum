@@ -1,3 +1,4 @@
+open: null
 # An empty Feed qualifies its message until the snapshot is fresh and complete.
 note: |
   # Feed status fixture
@@ -24,12 +25,12 @@ generate:
 appearance: light
 preferences:
   note_open_mode: read
-region: [300, 90, 800, 540]
-ready_text: Feed status fixture
+region: [280, 40, 1060, 705]
+ready_text: Nothing needs you now
 steps:
   - id: fresh-empty
     wait: 2.5
-    region: [0, 45, 279, 700]
+    region: [280, 40, 1060, 705]
     text_order: [Nothing needs you now, Intention]
   - id: stale-empty
     vault_replace:
@@ -37,7 +38,7 @@ steps:
       before: '"generated_at": "'
       after: '"generated_at": "2020-01-01T00:00:00Z", "previous_generated_at": "'
     wait: 2.5
-    region: [0, 45, 279, 700]
+    region: [280, 40, 1060, 705]
     text: Feed snapshot is
     text_order: [Feed snapshot is, Feed may be incomplete, Intention]
     text_absent: Nothing needs you now
@@ -47,7 +48,7 @@ steps:
       before: '"generated_at": "2020-01-01T00:00:00Z", "previous_generated_at": "'
       after: '"warnings": [{"path": "notes/case.md", "message": "Missing status"}], "generated_at": "'
     wait: 2.5
-    region: [0, 45, 279, 700]
+    region: [280, 40, 1060, 705]
     text: Feed warnings
     text_order: [Feed warnings, Feed may be incomplete, Intention]
     text_absent: Nothing needs you now
@@ -57,7 +58,7 @@ steps:
       before: '"warnings": [{"path": "notes/case.md", "message": "Missing status"}], '
       after: ''
     wait: 2.5
-    region: [0, 45, 279, 700]
+    region: [280, 40, 1060, 705]
     text: Nothing needs you now
     text_order: [Nothing needs you now, Intention]
     text_absent: Feed may be incomplete
@@ -67,6 +68,6 @@ steps:
       before: '"generated_at": "'
       after: '"generated_at": "", "previous_generated_at": "'
     wait: 2.5
-    region: [0, 45, 279, 700]
+    region: [280, 40, 1060, 705]
     text: generated_at is not RFC 3339
     text_absent: Nothing needs you now

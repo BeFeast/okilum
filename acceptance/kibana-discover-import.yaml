@@ -57,7 +57,7 @@ steps:
     # The Discover URL field under Advanced.
     click: [600, 250]
     type: "{kibana_endpoint}/app/discover#/?_a=(columns:!(service,flow),filters:!((meta:(disabled:!t,negate:!f,key:service),query:(match_phrase:(service:Worker))),(meta:(disabled:!f,negate:!t,key:duration),range:(duration:(gte:500)))),index:'remote-*:events',query:(language:kuery,query:''),sort:!(!('@timestamp',desc)))&_g=(filters:!(('$state':(store:globalState),meta:(disabled:!f,negate:!f,key:service),query:(match_phrase:(service:Checkout)))),refreshInterval:(pause:!t,value:0),time:(from:'2026-11-01T00:00:00Z',to:'2026-11-04T00:00:00Z'))"
-    type_delay_ms: 15
+    type_delay_ms: 35
     # The debug build lays out the growing single-line field per key.
     wait: 15
   - id: imported-source-window
@@ -115,7 +115,7 @@ steps:
   - id: lucene-url-typed
     click_word: HTTPS
     type: "{kibana_endpoint}/app/discover#/?_a=(columns:!(service,flow),filters:!((meta:(disabled:!t,negate:!f,key:service),query:(match_phrase:(service:Worker))),(meta:(disabled:!f,negate:!t,key:duration),range:(duration:(gte:500)))),index:'remote-*:events',query:(language:lucene,query:'service:Checkout'),sort:!(!('@timestamp',desc)))&_g=(filters:!(('$state':(store:globalState),meta:(disabled:!f,negate:!f,key:service),query:(match_phrase:(service:Checkout)))),refreshInterval:(pause:!t,value:0),time:(from:'2026-11-01T00:00:00Z',to:'2026-11-04T00:00:00Z'))"
-    type_delay_ms: 15
+    type_delay_ms: 35
     wait: 15
   - id: lucene-rejected
     # Import Discover.

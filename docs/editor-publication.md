@@ -57,11 +57,8 @@ queue/worker latency; the old unshared duration included both. The legacy refres
 allocator positive control at every size. Native projection and part-2 persistence
 retain their own protected work probes.
 
-For a real before/after control on one hosted VM, manually dispatch
-`agent-checks.yml` on a public worker ref with `publication_baseline` set to a
-pinned public main SHA. `scripts/perf/editor/publication-controls.py` archives that
-SHA, overlays the identical probes and instrumentation, requires successful
-compilation and a failing main publication probe, then runs the final-head probes
-on the same host. It never mutates the worker checkout or treats a build failure
-as a test verdict. The measurements are deterministic foreground work, not native
-end-to-end latency or physical display timing.
+The measurements are deterministic foreground work, not native end-to-end latency
+or physical display timing. Both work probes (`issue2404_key_has_*` and
+`issue2405_autosave_*`) run from the Reader harness in the workspace suite, with
+fixed bounds and a legacy-operation positive control at every size, so they need
+no comparison with another commit.

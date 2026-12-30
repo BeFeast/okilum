@@ -1,225 +1,272 @@
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index 2ff3d000..0d9ae269 100644
 --- a/crates/base/src/text/node.rs
 +++ b/crates/base/src/text/node.rs
-@@ -9,7 +9,8 @@
-     Image, ImageFormat, InteractiveElement as _, IntoElement, Length, MouseButton, ObjectFit,
-     Overflow,
-     ParentElement, Pixels, Refineable as _, ScrollHandle, SharedString, SharedUri,
--    StatefulInteractiveElement, StyleRefinement, Styled, StyledImage as _, WhiteSpace, Window,
-+    StatefulInteractiveElement, StyleRefinement, Styled, StyledImage as _, TextStyle, WhiteSpace,
-+    Window,
-     canvas, div, img, prelude::FluentBuilder as _, px, relative, rems,
- };
- use markdown::mdast;
-@@ -976,6 +977,41 @@
-     pub(crate) children: Vec<TableRow>,
-     pub(crate) column_aligns: Vec<ColumnumnAlign>,
-     pub(crate) span: Option<Span>,
-+    /// What a table renders the same on every frame (shared across clones,
-+    /// like a code block's highlights): its measured column widths and its
-+    /// `table_actions` snapshot. Not part of the table's identity.
-+    pub(crate) frame_cache: TableFrameCache,
-+}
-+
-+#[derive(Clone, Default)]
-+pub(crate) struct TableFrameCache(Arc<Mutex<TableFrameCached>>);
-+
-+#[derive(Default)]
-+struct TableFrameCached {
-+    /// Max-content and minimum column widths, for the styles they were measured with.
-+    widths: Option<(TableWidthsKey, Vec<f32>, Vec<f32>)>,
-+    /// `table_data()` without and with `overflows` set.
-+    data: [Option<Arc<TableData>>; 2],
-+}
-+
-+#[derive(PartialEq)]
-+struct TableWidthsKey {
-+    text_style: TextStyle,
-+    rem_size: Pixels,
-+    style: TextViewStyle,
-+    col_count: usize,
-+}
-+
-+impl PartialEq for TableFrameCache {
-+    fn eq(&self, _: &Self) -> bool {
-+        true
-+    }
-+}
-+
-+impl std::fmt::Debug for TableFrameCache {
-+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-+        f.write_str("TableFrameCache")
-+    }
+@@ -2307,11 +2307,16 @@ pub struct Table {
+ /// reparses deep-clone the document on every append, and an empty clone made
+ /// every table rebuild.
+ #[derive(Default)]
+-pub(crate) struct TableDataCache(Mutex<Option<Arc<TableData>>>);
++pub(crate) struct TableDataCache(Mutex<[Option<Arc<TableData>>; 2]>);
+ 
+ impl Clone for TableDataCache {
+     fn clone(&self) -> Self {
+-        let cached = self.0.lock().ok().and_then(|cache| cache.clone());
++        let cached = self
++            .0
++            .lock()
++            .ok()
++            .map(|cache| cache.clone())
++            .unwrap_or_default();
+         Self(Mutex::new(cached))
+     }
+ }
+@@ -2368,6 +2373,8 @@ struct TableColumnWidths {
+     inline_code: HighlightStyle,
+     /// Maxima from ordinary text only. Custom cells may shrink after an update.
+     widths: Vec<f32>,
++    /// Min-content widths from ordinary text segments (0024).
++    min_widths: Vec<f32>,
+     custom_cells: Vec<(usize, usize)>,
  }
  
- /// Plain snapshot of a rendered Markdown table, passed to the
-@@ -1049,6 +1085,49 @@
-         lines.join("\n")
-     }
+@@ -2541,15 +2548,24 @@ impl Table {
+     /// every scroll or stream frame is wasted work, and a parsed table does
+     /// not change after parsing (a reparse builds a new one).
+     fn cached_table_data(&self) -> Arc<TableData> {
++        self.cached_table_data_with_overflow(false)
++    }
++
++    /// [`Self::table_data`] with `overflows` set, cached per overflow state
++    /// and shared across clones of the parsed table.
++    fn cached_table_data_with_overflow(&self, overflows: bool) -> Arc<TableData> {
++        let slot = usize::from(overflows);
+         if let Ok(cache) = self.table_data_cache.0.lock()
+-            && let Some(cached) = cache.as_ref()
++            && let Some(cached) = cache[slot].as_ref()
+         {
+             return cached.clone();
+         }
  
-+    /// [`Self::table_data`] with `overflows` set, made once per table.
-+    fn frame_data(&self, overflows: bool) -> Arc<TableData> {
-+        let mut cache = self.frame_cache.0.lock().unwrap_or_else(|e| e.into_inner());
-+        cache.data[usize::from(overflows)]
-+            .get_or_insert_with(|| {
-+                let mut data = self.table_data();
-+                data.overflows = overflows;
-+                Arc::new(data)
-+            })
-+            .clone()
-+    }
-+
-+    /// The max-content and minimum column widths (see [`measure_table_widths`]),
-+    /// measured once per table and text style instead of on every frame.
-+    fn frame_widths(
-+        &self,
-+        col_count: usize,
-+        node_cx: &NodeContext,
-+        window: &mut Window,
-+    ) -> (Vec<f32>, Vec<f32>) {
-+        let key = TableWidthsKey {
-+            text_style: window.text_style(),
-+            rem_size: window.rem_size(),
-+            style: node_cx.style.clone(),
-+            col_count,
-+        };
-+        let mut cache = self.frame_cache.0.lock().unwrap_or_else(|e| e.into_inner());
-+        if let Some((cached, full, min)) = &cache.widths
-+            && *cached == key
-+        {
-+            return (full.clone(), min.clone());
-+        }
-+        let full = measure_table_widths(self, col_count, node_cx, window, false);
-+        let nowrap = node_cx.style.table_cell().text.white_space == Some(WhiteSpace::Nowrap);
-+        let min = if nowrap {
-+            full.clone()
-+        } else {
-+            measure_table_widths(self, col_count, node_cx, window, true)
-+        };
-+        cache.widths = Some((key, full.clone(), min.clone()));
-+        (full, min)
-+    }
-+
-     /// Snapshot of this table for the [`crate::text::TextView::table_actions`]
-     /// hook.
-     pub(crate) fn table_data(&self) -> TableData {
-@@ -1966,6 +2045,9 @@
+-        let data = Arc::new(self.table_data());
++        let mut data = self.table_data();
++        data.overflows = overflows;
++        let data = Arc::new(data);
+         if let Ok(mut cache) = self.table_data_cache.0.lock() {
+-            *cache = Some(data.clone());
++            cache[slot] = Some(data.clone());
+         }
+         data
+     }
+@@ -4114,6 +4130,7 @@ const CELL_BORDER_PX: f32 = 1.0; // border_r_1 drawn by every column but the las
  /// shaped with the runs the cell renders with, plus the cell's padding and
  /// border. Never capped: a cap would clip overflowing text *and* leave it
  /// outside the scrollable width, making it unreachable.
-+// Only the tests measure the max-content widths alone; rendering goes through
-+// `Table::frame_widths`, which measures both once.
 +#[cfg(test)]
  fn measure_table_columns(
      table: &Table,
      col_count: usize,
-@@ -2460,14 +2542,8 @@
-         cx: &mut App,
-     ) -> AnyElement {
-         const TABLE_BORDER_PX: f32 = 2.0;
--        let col_w = measure_table_columns(table, col_count, node_cx, window);
-+        let (col_w, col_min_w) = table.frame_widths(col_count, node_cx, window);
-         let style = &node_cx.style;
--        let nowrap = style.table_cell().text.white_space == Some(WhiteSpace::Nowrap);
--        let col_min_w = if nowrap {
--            col_w.clone()
+@@ -4121,6 +4138,18 @@ fn measure_table_columns(
+     window: &mut Window,
+     cx: &mut App,
+ ) -> Vec<f32> {
++    measure_table_column_bounds(table, col_count, node_cx, window, cx).0
++}
++
++/// Both max-content and min-content column widths, cached together on the
++/// table so scrolling frames do not re-shape every cell segment.
++fn measure_table_column_bounds(
++    table: &Table,
++    col_count: usize,
++    node_cx: &NodeContext,
++    window: &mut Window,
++    cx: &mut App,
++) -> (Vec<f32>, Vec<f32>) {
+     let text_styles = TableTextStyles::new(&node_cx.style, window);
+     let rem_size = window.rem_size();
+     let mono_family = cx.theme().tokens.typography.mono;
+@@ -4141,6 +4170,15 @@ fn measure_table_columns(
+     let measured = cached.unwrap_or_else(|| {
+         let (widths, custom_cells) =
+             measure_table_text_columns(table, col_count, &text_styles, node_cx, window, cx);
++        let (min_widths, _) = measure_table_text_column_widths(
++            table,
++            col_count,
++            &text_styles,
++            node_cx,
++            window,
++            cx,
++            true,
++        );
+         let measured = Arc::new(TableColumnWidths {
+             text_system: text_system_id(window),
+             text_styles: text_styles.clone(),
+@@ -4148,6 +4186,7 @@ fn measure_table_columns(
+             mono_family,
+             inline_code,
+             widths,
++            min_widths,
+             custom_cells,
+         });
+         if let Ok(mut cache) = table.column_widths_cache.0.lock() {
+@@ -4160,6 +4199,7 @@ fn measure_table_columns(
+     // unchanged. Keep callbacks outside the cache lock and do not retain their
+     // widths: a loaded image or a plugin can get narrower as well as wider.
+     let mut col_w = measured.widths.clone();
++    let mut col_min_w = measured.min_widths.clone();
+     for &(row_ix, ix) in &measured.custom_cells {
+         let cell = &table.children[row_ix].children[ix];
+         let items = cell.children.inline_flow_items(None, &[], &[], node_cx, cx);
+@@ -4172,9 +4212,11 @@ fn measure_table_columns(
+         } else {
+             0.
+         };
+-        col_w[ix] = col_w[ix].max(f32::from(width) + CELL_PAD_PX + border);
++        let cell_w = f32::from(width) + CELL_PAD_PX + border;
++        col_w[ix] = col_w[ix].max(cell_w);
++        col_min_w[ix] = col_min_w[ix].max(cell_w);
+     }
+-    col_w
++    (col_w, col_min_w)
+ }
+ 
+ // The first measurement still visits all ordinary cells. This cache avoids
+@@ -4190,35 +4232,6 @@ fn measure_table_text_columns(
+     measure_table_text_column_widths(table, col_count, text_styles, node_cx, window, cx, false)
+ }
+ 
+-fn measure_table_min_columns(
+-    table: &Table,
+-    col_count: usize,
+-    node_cx: &NodeContext,
+-    window: &mut Window,
+-    cx: &mut App,
+-) -> Vec<f32> {
+-    let text_styles = TableTextStyles::new(&node_cx.style, window);
+-    let (mut col_w, custom_cells) =
+-        measure_table_text_column_widths(table, col_count, &text_styles, node_cx, window, cx, true);
+-    for (row_ix, ix) in custom_cells {
+-        let cell = &table.children[row_ix].children[ix];
+-        let items = cell.children.inline_flow_items(None, &[], &[], node_cx, cx);
+-        let style = text_styles
+-            .row_refinement(row_ix)
+-            .clone();
+-        let width = window.with_text_style(Some(style), |window| {
+-            super::inline_flow::intrinsic_width(&items, window, cx)
+-        });
+-        let border = if ix + 1 < col_count {
+-            CELL_BORDER_PX
 -        } else {
--            measure_table_widths(table, col_count, node_cx, window, true)
+-            0.
 -        };
-         let min_total_w: f32 = col_min_w.iter().sum::<f32>() + TABLE_BORDER_PX;
- 
-         let table_scroll_key = if let Some(span) = table.span {
-@@ -2610,8 +2686,7 @@
-                             }))
-                     };
- 
--                    let mut data = table.table_data();
--                    data.overflows = overflows;
-+                    let data = table.frame_data(overflows);
-                     let mut frame_style = StyleRefinement::default()
-                         .bg(cx.theme().tokens.colors.surface)
-                         .border_1()
-@@ -2984,6 +3059,7 @@
-             }],
-             column_aligns: vec![],
-             span: None,
-+            frame_cache: Default::default(),
-         };
-         let node_cx = NodeContext {
-             style: TextViewStyle::default().with_inline_code_font_family(Some(MONO.into())),
-@@ -3348,6 +3424,7 @@
-             ],
-             column_aligns: vec![ColumnumnAlign::Left, ColumnumnAlign::Right],
-             span: None,
-+            frame_cache: Default::default(),
-         };
-         let block = BlockNode::Table(table);
-         assert_eq!(
-@@ -3373,6 +3450,7 @@
-                 .collect(),
-             column_aligns,
-             span: None,
-+            frame_cache: Default::default(),
-         }
+-        col_w[ix] = col_w[ix].max(f32::from(width) + CELL_PAD_PX + border);
+-    }
+-    col_w
+-}
+-
+ fn measure_table_text_column_widths(
+     table: &Table,
+     col_count: usize,
+@@ -4825,16 +4838,10 @@ impl BlockNode {
+             .map(|row| row.children.len())
+             .max()
+             .unwrap_or(0);
+-        let col_w = measure_table_columns(table, col_count, node_cx, window, cx);
++        let (col_w, col_min_w) =
++            measure_table_column_bounds(table, col_count, node_cx, window, cx);
+         let scroll = matches!(style.table().overflow.x, Some(Overflow::Scroll));
+         let nowrap = style.table_cell().text.white_space == Some(WhiteSpace::Nowrap);
+-        let col_min_w = if scroll && !nowrap {
+-            Some(measure_table_min_columns(
+-                table, col_count, node_cx, window, cx,
+-            ))
+-        } else {
+-            None
+-        };
+         let rem_size = window.rem_size();
+         let wrap_min_px = f32::from(rems(4.).to_pixels(rem_size));
+         // Widths were measured with the default cell padding.
+@@ -4851,8 +4858,8 @@ impl BlockNode {
+                 let w = w + padding_delta;
+                 let floor = if scroll && nowrap {
+                     w
+-                } else if let Some(min_w) = &col_min_w {
+-                    (min_w[ix] + padding_delta).min(w)
++                } else if scroll {
++                    (col_min_w[ix] + padding_delta).min(w)
+                 } else {
+                     w.min(wrap_min_px)
+                 };
+@@ -4955,8 +4962,7 @@ impl BlockNode {
+                             .opacity(0.18 * ((step + 1) as f32 / STEPS as f32).powi(2)))
+                     }))
+             };
+-            let mut data = (*table.cached_table_data()).clone();
+-            data.overflows = overflows;
++            let data = table.cached_table_data_with_overflow(overflows);
+             let mut frame_style = frame;
+             if more_left {
+                 frame_style = frame_style.border_l_0().rounded_tl_none().rounded_bl_none();
+@@ -7673,6 +7679,64 @@ mod tests {
+         assert!(Arc::ptr_eq(&data, &cloned.cached_table_data()));
      }
  
-@@ -3451,6 +3529,62 @@
-         assert_eq!(data.span, Some(4..42));
-     }
- 
-+    /// A table's column widths and its `table_actions` snapshot are made once,
-+    /// not on every frame (#1290 in Okilum: every scroll frame measured each
-+    /// visible table twice and serialized it to Markdown).
 +    #[test]
-+    fn table_frame_cache_keeps_widths_and_data_until_the_style_changes() {
-+        use crate::text::inline::test_fonts::{MONO, WideMonoTextSystem};
-+        use gpui::{Empty, TestApp};
++    fn table_frame_cache_keeps_min_widths_and_overflow_data() {
++        use crate::text::inline::test_draw::in_prepaint;
++        use crate::text::inline::test_fonts::{BODY, WideMonoTextSystem, record_shaped_lines};
++        use gpui::{Refineable as _, TestApp, TextStyle};
 +
 +        let table = table_of(
 +            vec![
-+                vec![plain_cell("Name"), plain_cell("A longer cell")],
++                vec![plain_cell("Name"), plain_cell("A longer multi word cell")],
 +                vec![plain_cell("x"), plain_cell("y")],
 +            ],
 +            vec![ColumnumnAlign::Left, ColumnumnAlign::Left],
 +        );
 +        let node_cx = NodeContext::default();
 +        let mut app = TestApp::with_text_system(Arc::new(WideMonoTextSystem));
-+        let mut window = app.open_window(|_, _| Empty);
-+        window.update(|_, window, _| {
-+            let measured = (
-+                measure_table_widths(&table, 2, &node_cx, window, false),
-+                measure_table_widths(&table, 2, &node_cx, window, true),
-+            );
-+            assert!(
-+                measured.0[1] > measured.0[0],
-+                "positive control: real widths"
-+            );
-+            assert_eq!(table.frame_widths(2, &node_cx, window), measured);
-+            // The next frame reads the cache: a value planted there comes back.
-+            table
-+                .frame_cache
-+                .0
-+                .lock()
-+                .unwrap()
-+                .widths
-+                .as_mut()
-+                .unwrap()
-+                .1 = vec![1., 2.];
-+            assert_eq!(table.frame_widths(2, &node_cx, window).0, vec![1., 2.]);
-+            // Another style measures again.
-+            let other = NodeContext {
-+                style: TextViewStyle::default().with_inline_code_font_family(Some(MONO.into())),
++        in_prepaint(&mut app, move |window, cx| {
++            let style = TextStyle {
++                font_family: BODY.into(),
++                font_size: rems(1.).into(),
 +                ..Default::default()
 +            };
-+            assert_eq!(table.frame_widths(2, &other, window).0, measured.0);
++            window.with_text_style(Some(style.subtract(&Default::default())), |window| {
++                let ((full, min), first_shaped) = record_shaped_lines(|| {
++                    measure_table_column_bounds(&table, 2, &node_cx, window, cx)
++                });
++                assert!(!first_shaped.is_empty());
++                assert!(
++                    min[1] < full[1],
++                    "multi-word cell min width should be narrower than max width: min={min:?}, full={full:?}"
++                );
++                let cloned = table.clone();
++                for same in [&table, &cloned] {
++                    let (again, shaped) = record_shaped_lines(|| {
++                        measure_table_column_bounds(same, 2, &node_cx, window, cx)
++                    });
++                    assert_eq!(again, (full.clone(), min.clone()));
++                    assert!(
++                        shaped.is_empty(),
++                        "cached max and min widths should not reshape"
++                    );
++                }
++            });
 +        });
 +
-+        // The snapshot is made once and shared by clones of the parsed table.
-+        let data = table.frame_data(false);
-+        assert!(Arc::ptr_eq(&data, &table.clone().frame_data(false)));
-+        assert_eq!(*data, table.table_data());
-+        let overflowing = table.frame_data(true);
-+        assert!(overflowing.overflows && !data.overflows);
-+        assert_eq!(overflowing.markdown, data.markdown);
++        let table = table_of(
++            vec![vec![plain_cell("Name")], vec![plain_cell("Alice")]],
++            vec![ColumnumnAlign::Left],
++        );
++        let normal = table.cached_table_data_with_overflow(false);
++        let overflowing = table.cached_table_data_with_overflow(true);
++        assert!(!normal.overflows && overflowing.overflows);
++        assert_eq!(overflowing.markdown, normal.markdown);
++        assert!(Arc::ptr_eq(
++            &overflowing,
++            &table.clone().cached_table_data_with_overflow(true)
++        ));
 +    }
 +
      #[test]

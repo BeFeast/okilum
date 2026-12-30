@@ -96,7 +96,7 @@ impl Reader {
                     && this.incremental_epoch == epoch
                     && this.link_notice.is_none()
                 {
-                    this.link_notice = Some("Updating search data…".into());
+                    this.link_notice = Some(reader_toast::SEARCH_NOTICE.into());
                     cx.notify();
                 }
             });
@@ -113,7 +113,7 @@ impl Reader {
         let cache_lease = self.cache_lease.clone();
         let worker_cancel = cancel.clone();
         let worker_trace = trace.clone();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "reader-test-support"))]
         let hold = self.incremental_hold.take();
         let mut tasks = self.tasks_index.clone().unwrap_or_default();
         let projects = self.projects.clone();
@@ -122,7 +122,7 @@ impl Reader {
         let previous_vault = self.vault.clone();
         let previous_titles = self.backlink_titles.clone();
         let task = cx.background_executor().spawn(async move {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "reader-test-support"))]
             if let Some(hold) = hold { let _ = hold.recv().await; }
             worker_cancel.check()?;
             let start = std::time::Instant::now();
@@ -171,7 +171,7 @@ impl Reader {
             let mut removed: Vec<_> = batch.removed.iter().cloned().collect();
             for path in &batch.affected {
                 if let Some(raw) = state.snapshot.source(path) {
-                    documents.push(okilum_core::search::SearchDocument { path: path.clone(), title: state.vault.note_title(path), text: raw.clone() });
+                    if state.vault.note_encoding(path) == okilum_core::text_encoding::TextEncoding::Unsupported { removed.push(path.clone()); } else { documents.push(okilum_core::search::SearchDocument { path: path.clone(), title: state.vault.note_title(path), text: raw.clone() }); }
                     let title = display_title_source(&raw).unwrap_or_else(|| state.vault.note_title(path));
                     titles.insert(path.clone(), title);
                     sources.insert(path.clone(), raw);
@@ -194,7 +194,7 @@ impl Reader {
             published.warm_attachment_index();
             let sources: reader_publication::Sources = sources.into_iter()
                 .map(|(path, raw)| {
-                    let verified = !state.vault.unreadable.iter().any(|entry| entry.path == state.vault.root.join(&path))
+                    let verified = !state.vault.note_encoding(&path).read_only() && !state.vault.unreadable.iter().any(|entry| entry.path == state.vault.root.join(&path))
                         && !state.vault.cloud_placeholders.iter().any(|entry| *entry == state.vault.root.join(&path));
                     (path, reader_publication::Source::new(raw, verified, 0))
                 }).collect();
@@ -221,7 +221,7 @@ impl Reader {
                         return None;
                     }
                     let publish_started = std::time::Instant::now();
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "reader-test-support"))]
                     let _work = reader_editor::work::scope();
                     match result {
                         Ok((
@@ -282,6 +282,9 @@ impl Reader {
                                 this.sync_tree();
                             }
                             this.quick_open.inventory = Some(inventory);
+                            if !batch.affected.is_empty() || batch.topology_changed {
+                                this.sync_layout_search(window, cx);
+                            }
                             this.refresh_quick_open(cx);
                             let live_moved = this.apply_live_moves(&path_moves, window, cx);
                             if !live_moved
@@ -295,11 +298,7 @@ impl Reader {
                             // even when aliases/backlink contexts are unchanged.
                             this.refresh_link_preparation(cx);
                             if graph_changed { this.refresh_link_complete(window, cx); }
-                            let notice_cleared =
-                                this.link_notice.as_deref() == Some("Updating search data…");
-                            if notice_cleared {
-                                this.link_notice = None;
-                            }
+                            let notice_cleared = this.clear_window_notice(|n| n.text == reader_toast::SEARCH_NOTICE);
                             if let Some(trace) = &publish_trace {
                                 trace.event("incremental_ui_publish", serde_json::json!({"duration_ms":publish_started.elapsed().as_secs_f64()*1000.,"queued_duration_ms":requested.elapsed().as_secs_f64()*1000.,"epoch":epoch}));
                             }
@@ -338,9 +337,7 @@ impl Reader {
                             // search remain available during a fresh background reconcile.
                             this.incremental_active = false;
                             this.incremental_cancel = None;
-                            if this.link_notice.as_deref() == Some("Updating search data…") {
-                                this.link_notice = None;
-                            }
+                            this.clear_window_notice(|n| n.text == reader_toast::SEARCH_NOTICE);
                             this.refresh_inventory(changes.clone(), window, cx);
                             cx.notify();
                             None
@@ -442,481 +439,6 @@ impl Reader {
     }
 }
 
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use ::core::prelude::v1::test;
-
-    #[gpui::test]
-    fn issue2405_semantic_own_save_keeps_aliases_backlinks_and_titles_current(
-        cx: &mut TestAppContext,
-    ) {
-        for shared in [false, true] {
-            cx.update(|cx| {
-                crate::test_init(cx);
-                bind_keys(cx);
-            });
-            let temp = tempfile::tempdir().unwrap();
-            let root = temp.path().join("vault");
-            std::fs::create_dir(&root).unwrap();
-            std::fs::write(
-                root.join("note.md"),
-                "---\naliases: [Before]\n---\n# Old title\n\n[[Old]]\n",
-            )
-            .unwrap();
-            std::fs::write(root.join("ref.md"), "[[Before]] [[After]]").unwrap();
-            std::fs::write(root.join("Old.md"), "old target").unwrap();
-            std::fs::write(root.join("New.md"), "new target").unwrap();
-            let mut entity = None;
-            let (_, visual) = cx.add_window_view(|window, cx| {
-                let reader = cx.new(|cx| {
-                    Reader::new(
-                        Opts {
-                            vault: Some(root.clone()),
-                            note: Some("note.md".into()),
-                            index_dir: Some(temp.path().join("cache")),
-                            session_directory: Some(temp.path().join("state")),
-                            ..Default::default()
-                        },
-                        window,
-                        cx,
-                    )
-                });
-                entity = Some(reader.clone());
-                Root::new(reader, window, cx)
-            });
-            let reader = entity.unwrap();
-            visual.run_until_parked();
-            let original = reader.update_in(visual, |r, window, cx| {
-                if shared {
-                    assert!(r.share_session().is_some());
-                }
-                r.toggle_source(window, cx);
-                r.pane.editing.as_ref().unwrap().set_value(
-                    "---\naliases: [After]\n---\n# New title\n\n[[New]]\n",
-                    window,
-                    cx,
-                );
-                let original = r.vault.clone();
-                assert!(r.save_source(cx));
-                original
-            });
-            visual.run_until_parked();
-            if shared {
-                reader.update_in(visual, |r, window, cx| r.poll_shared_session(window, cx));
-                visual.run_until_parked();
-            }
-            reader.read_with(visual, |r, _| {
-                assert!(
-                    Arc::ptr_eq(&original, &r.vault),
-                    "semantic own saves keep the inventory Arc"
-                );
-                assert_eq!(r.vault.resolve("After").path(), Some("note.md"));
-                assert!(r.vault.resolve("Before").path().is_none());
-                assert!(r.vault.backlinks("Old.md").is_empty());
-                assert_eq!(r.vault.backlinks("New.md").len(), 1);
-                assert_eq!(
-                    r.vault.backlinks("note.md").len(),
-                    1,
-                    "alias referrer is reparsed"
-                );
-                assert_eq!(
-                    r.backlink_titles.get("note.md").map(String::as_str),
-                    Some("New title")
-                );
-            });
-            let (generation, stamp) = reader.update_in(visual, |r, window, cx| {
-                let generation = r.loading.as_ref().unwrap().generation;
-                let stamp = r
-                    .pane
-                    .editing
-                    .as_ref()
-                    .unwrap()
-                    .input()
-                    .read(cx)
-                    .source_stamp();
-                r.refresh_inventory(
-                    okilum_core::Changes {
-                        rescan: true,
-                        ..Default::default()
-                    },
-                    window,
-                    cx,
-                );
-                if shared {
-                    r.poll_shared_session(window, cx);
-                }
-                (generation, stamp)
-            });
-            visual.run_until_parked();
-            reader.read_with(visual, |r, cx| {
-                assert!(
-                    r.loading.as_ref().unwrap().generation > generation,
-                    "positive control: full reconciliation ran"
-                );
-                assert!(
-                    Arc::ptr_eq(&original, &r.vault),
-                    "full reconciliation also retains unchanged inventory ownership"
-                );
-                assert_eq!(
-                    r.pane
-                        .editing
-                        .as_ref()
-                        .unwrap()
-                        .input()
-                        .read(cx)
-                        .source_stamp(),
-                    stamp,
-                    "full own-save echoes never reset native input/Undo"
-                );
-            });
-        }
-    }
-
-    #[gpui::test]
-    fn explicit_save_updates_search_backlinks_without_loading_and_keeps_immutable_base(
-        cx: &mut TestAppContext,
-    ) {
-        cx.update(|cx| {
-            crate::test_init(cx);
-            bind_keys(cx);
-        });
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("vault");
-        let cache = temp.path().join("cache");
-        let state = temp.path().join("state");
-        std::fs::create_dir(&root).unwrap();
-        std::fs::write(root.join("note.md"), "# Note\n\noldword [[Old]]").unwrap();
-        std::fs::write(root.join("Old.md"), "old target").unwrap();
-        std::fs::write(root.join("New.md"), "new target").unwrap();
-        let mut entity = None;
-        let (_, visual) = cx.add_window_view(|window, cx| {
-            let reader = cx.new(|cx| {
-                Reader::new(
-                    Opts {
-                        vault: Some(root.clone()),
-                        note: Some("note.md".into()),
-                        index_dir: Some(cache.clone()),
-                        session_directory: Some(state.clone()),
-                        ..Default::default()
-                    },
-                    window,
-                    cx,
-                )
-            });
-            entity = Some(reader.clone());
-            Root::new(reader, window, cx)
-        });
-        let reader = entity.unwrap();
-        visual.run_until_parked();
-        let (original, generation) = reader.update_in(visual, |v, window, cx| {
-            assert!(v.incremental_state.is_some());
-            let baseline = v.searcher.clone().unwrap();
-            let generation = v.loading.as_ref().unwrap().generation;
-            v.toggle_source(window, cx);
-            v.pane
-                .editing
-                .as_ref()
-                .unwrap()
-                .set_value("# Note\n\nnewword [[New]]", window, cx);
-            assert!(v.save_source(cx));
-            (baseline, generation)
-        });
-        visual.run_until_parked();
-        reader.read_with(visual, |v, _| {
-            assert!(!v.incremental_active);
-            assert!(v.incremental_state.is_some());
-            assert_eq!(
-                v.loading.as_ref().unwrap().generation,
-                generation,
-                "no full preparation"
-            );
-            assert_eq!(
-                v.searcher
-                    .as_ref()
-                    .unwrap()
-                    .search("newword", 10)
-                    .unwrap()
-                    .len(),
-                1
-            );
-            assert!(v
-                .searcher
-                .as_ref()
-                .unwrap()
-                .search("oldword", 10)
-                .unwrap()
-                .is_empty());
-            assert!(
-                original.search("newword", 10).unwrap().is_empty(),
-                "immutable baseline remains unchanged"
-            );
-            assert_eq!(v.vault.backlinks("New.md").len(), 1);
-            assert!(v.vault.backlinks("Old.md").is_empty());
-            assert!(v.pane.editing.is_some());
-        });
-        let saved = okilum_core::vault::warm::Snapshot::load_checked(&cache, &root).unwrap();
-        assert!(saved.source("note.md").unwrap().contains("newword"));
-        assert!(
-            saved.search_generation.is_some(),
-            "incremental committed index survives relaunch"
-        );
-        let (_, _, stats) =
-            okilum_core::vault::warm::reconcile(&root, Some(&saved), false, &mut |_, _| Ok(()))
-                .unwrap();
-        assert_eq!((stats.read, stats.reused), (0, 3));
-        assert!(stats.graph_reused);
-        reader.update_in(visual, |v, window, cx| {
-            v.start_loading(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("note.md".into()),
-                    index_dir: Some(cache.clone()),
-                    session_directory: Some(state.clone()),
-                    index_build_hook: Some(Arc::new(|_| {
-                        panic!("committed incremental generation must be opened, never rebuilt")
-                    })),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            );
-        });
-        visual.run_until_parked();
-        reader.read_with(visual, |v, _| {
-            assert!(!v.loading.as_ref().unwrap().active);
-            assert!(v.incremental_state.is_some());
-            assert_eq!(
-                v.searcher
-                    .as_ref()
-                    .unwrap()
-                    .search("newword", 10)
-                    .unwrap()
-                    .len(),
-                1
-            );
-            assert_eq!(v.vault.backlinks("New.md").len(), 1);
-        });
-    }
-
-    #[gpui::test]
-    fn repeated_saves_retain_bounded_generations_and_reopen_warm(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            crate::test_init(cx);
-            bind_keys(cx);
-        });
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("vault");
-        let cache = temp.path().join("cache");
-        std::fs::create_dir(&root).unwrap();
-        std::fs::write(root.join("note.md"), "# Note\n\noriginalword").unwrap();
-        let opts = || Opts {
-            vault: Some(root.clone()),
-            note: Some("note.md".into()),
-            index_dir: Some(cache.clone()),
-            session_directory: Some(temp.path().join("state")),
-            ..Default::default()
-        };
-        let families = || {
-            std::fs::read_dir(cache.join("generations"))
-                .unwrap()
-                .map(|entry| {
-                    let name = entry.unwrap().file_name().to_string_lossy().into_owned();
-                    name.trim_end_matches(".repairs").to_owned()
-                })
-                .collect::<std::collections::BTreeSet<_>>()
-        };
-        let mut entity = None;
-        let (_, visual) = cx.add_window_view(|window, cx| {
-            let reader = cx.new(|cx| Reader::new(opts(), window, cx));
-            entity = Some(reader.clone());
-            Root::new(reader, window, cx)
-        });
-        let reader = entity.unwrap();
-        visual.run_until_parked();
-        let full = okilum_core::vault::warm::Snapshot::load_checked(&cache, &root)
-            .unwrap()
-            .search_generation
-            .unwrap();
-        let mut checkpoints = Vec::new();
-        for (n, word) in ["alphaword", "bravoword", "charlieword", "deltaword"]
-            .into_iter()
-            .enumerate()
-        {
-            reader.update_in(visual, |v, window, cx| {
-                if v.pane.editing.is_none() {
-                    v.toggle_source(window, cx);
-                }
-                v.pane.editing.as_ref().unwrap().set_value(
-                    &format!("# Note\n\n{word}"),
-                    window,
-                    cx,
-                );
-                assert!(v.save_source(cx));
-            });
-            visual.run_until_parked();
-            let saved = okilum_core::vault::warm::Snapshot::load_checked(&cache, &root).unwrap();
-            checkpoints.push(saved.search_generation.unwrap());
-            assert_eq!(
-                families(),
-                std::collections::BTreeSet::from([full.clone(), checkpoints[n].clone()]),
-                "only the source bank and current delta generations remain"
-            );
-        }
-        assert_eq!(
-            checkpoints
-                .iter()
-                .collect::<std::collections::BTreeSet<_>>()
-                .len(),
-            4,
-            "positive control: every save published a new generation"
-        );
-        reader.update_in(visual, |v, window, cx| {
-            v.start_loading(
-                Opts {
-                    index_build_hook: Some(Arc::new(|_| {
-                        panic!("persisted checkpoint generation must be opened, never rebuilt")
-                    })),
-                    ..opts()
-                },
-                window,
-                cx,
-            );
-        });
-        visual.run_until_parked();
-        reader.read_with(visual, |v, _| {
-            assert!(!v.loading.as_ref().unwrap().active);
-            let searcher = v.searcher.as_ref().unwrap();
-            assert_eq!(searcher.search("deltaword", 10).unwrap().len(), 1);
-            assert!(searcher.search("charlieword", 10).unwrap().is_empty());
-        });
-    }
-
-    #[gpui::test]
-    fn queued_second_change_is_not_lost_and_old_root_batch_cannot_publish(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            crate::test_init(cx);
-            bind_keys(cx);
-        });
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("a");
-        let other = temp.path().join("b");
-        for folder in [&root, &other] {
-            std::fs::create_dir(folder).unwrap();
-            std::fs::write(folder.join("note.md"), "initialword").unwrap();
-        }
-        let mut entity = None;
-        let (_, visual) = cx.add_window_view(|window, cx| {
-            let reader = cx.new(|cx| {
-                Reader::new(
-                    Opts {
-                        vault: Some(root.clone()),
-                        note: Some("note.md".into()),
-                        index_dir: Some(temp.path().join("cache-a")),
-                        ..Default::default()
-                    },
-                    window,
-                    cx,
-                )
-            });
-            entity = Some(reader.clone());
-            Root::new(reader, window, cx)
-        });
-        let reader = entity.unwrap();
-        visual.run_until_parked();
-        let (send, hold) = async_channel::bounded(1);
-        reader.update_in(visual, |v, window, cx| {
-            v.incremental_hold = Some(hold);
-            std::fs::write(root.join("note.md"), "firstword").unwrap();
-            v.apply_vault_changes(
-                okilum_core::Changes {
-                    changed: std::collections::BTreeSet::from(["note.md".into()]),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            );
-        });
-        visual.run_until_parked();
-        reader.update_in(visual, |v, window, cx| {
-            assert!(v.incremental_active);
-            std::fs::write(root.join("note.md"), "secondword").unwrap();
-            v.apply_vault_changes(
-                okilum_core::Changes {
-                    changed: std::collections::BTreeSet::from(["note.md".into()]),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            );
-            assert!(v.deferred_vault_changes.changed.contains("note.md"));
-        });
-        send.try_send(()).unwrap();
-        visual.run_until_parked();
-        reader.read_with(visual, |v, _| {
-            assert_eq!(
-                v.searcher
-                    .as_ref()
-                    .unwrap()
-                    .search("secondword", 10)
-                    .unwrap()
-                    .len(),
-                1
-            )
-        });
-        let (send, hold) = async_channel::bounded(1);
-        reader.update_in(visual, |v, window, cx| {
-            v.incremental_hold = Some(hold);
-            v.apply_vault_changes(
-                okilum_core::Changes {
-                    changed: std::collections::BTreeSet::from(["note.md".into()]),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            );
-            v.start_loading(
-                Opts {
-                    vault: Some(other.clone()),
-                    note: Some("note.md".into()),
-                    index_dir: Some(temp.path().join("cache-b")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            );
-        });
-        visual.run_until_parked();
-        send.try_send(()).unwrap();
-        visual.run_until_parked();
-        reader.read_with(visual, |v, _| {
-            assert_eq!(v.vault_root, other);
-            assert_eq!(
-                v.searcher
-                    .as_ref()
-                    .unwrap()
-                    .search("initialword", 10)
-                    .unwrap()
-                    .len(),
-                1
-            );
-            assert!(v
-                .searcher
-                .as_ref()
-                .unwrap()
-                .search("secondword", 10)
-                .unwrap()
-                .is_empty());
-            assert!(v.incremental_state.is_some());
-        });
-    }
-}
-
-#[cfg(all(test, unix))]
-mod reconcile_tests;
-
-#[cfg(all(test, unix))]
-mod save_work_tests;
-
-#[cfg(all(test, unix))]
-mod attachment_index_tests;
+/// Entry points for `tests/reader_incremental.rs` (#4001, #4000, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test), unix))]
+pub mod fixture;

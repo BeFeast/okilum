@@ -1,0 +1,91 @@
+# #3941, #4259: typing, typing over a selection, Undo twice and Redo twice in
+# Live Preview. Typing over a selection is one step. The text on screen is read
+# by OCR, which misses a single letter, so every Undo and Redo is also saved and
+# the file is compared exactly. The rig host's disk can hold one save for
+# seconds (#4430), hence `vault_text_within`; `vault_text_ms` says how long.
+appearance: light
+preferences:
+  note_open_mode: read
+note: |-
+  # Undo redo
+
+  Kilo **lima** mike
+region: [300, 60, 900, 640]
+ready_text: Kilo lima mike
+steps:
+  - id: enter-edit
+    keys: [e]
+    mods: [ctrl, shift]
+    text: Undo redo
+  - id: go-to-end
+    keys: [End]
+    mods: [ctrl]
+  - id: type
+    type: ' november'
+    text: Kilo lima mike november
+  - id: select-word
+    keys: [Left]
+    mods: [ctrl, shift]
+  - id: replace-selection
+    type: oscar
+    text: Kilo lima mike oscar
+    text_absent: november
+  - id: undo-replace
+    keys: [z]
+    mods: [ctrl]
+    text: [Kilo lima mike, ovember]
+    text_absent: oscar
+  - id: save-undo-replace
+    keys: [s]
+    mods: [ctrl]
+    wait: 1.5
+    vault_text_within: 20
+    vault_text:
+      scenario.md: |-
+        # Undo redo
+
+        Kilo **lima** mike november
+  - id: undo-type
+    keys: [z]
+    mods: [ctrl]
+    text: Kilo lima mike
+    text_absent: [ovember, oscar]
+  - id: save-undo-type
+    keys: [s]
+    mods: [ctrl]
+    wait: 1.5
+    vault_text_within: 20
+    vault_text:
+      scenario.md: |-
+        # Undo redo
+
+        Kilo **lima** mike
+  - id: redo-type
+    keys: [y]
+    mods: [ctrl]
+    text: ovember
+  - id: save-redo-type
+    keys: [s]
+    mods: [ctrl]
+    wait: 1.5
+    vault_text_within: 20
+    vault_text:
+      scenario.md: |-
+        # Undo redo
+
+        Kilo **lima** mike november
+  - id: redo-replace
+    keys: [y]
+    mods: [ctrl]
+    text: Kilo lima mike oscar
+    text_absent: ovember
+  - id: save-redo-replace
+    keys: [s]
+    mods: [ctrl]
+    wait: 1.5
+    vault_text_within: 20
+    vault_text:
+      scenario.md: |-
+        # Undo redo
+
+        Kilo **lima** mike oscar

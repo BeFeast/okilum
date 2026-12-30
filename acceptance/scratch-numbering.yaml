@@ -56,17 +56,15 @@ steps:
     region: [685, 92, 210, 230]
     text: Untitled 3
   - id: recent-distinguishes-drafts
-    click: [56, 22]
+    click: [569, 22]
     wait: 1.5
     text_order: [Meadow notebook, Untitled 2, Lantern rehearsal]
   - id: restart
     restart: true
     wait: 3
+  # The empty «Untitled 2» goes to Archived drafts at the start (draft-archive.yaml).
   - id: recent-keeps-draft-names
-    click: [56, 22]
+    click: [1200, 22]  # One full-width window after the restart.
     wait: 1.5
-    text_order: [Meadow notebook, Untitled 2, Lantern rehearsal]
-  - id: reopen-empty-second-draft
-    click_word: Untitled
-    wait: 2
-    window_title: Okilum — Untitled 2
+    text: Archived drafts
+    text_order: [Meadow notebook, Lantern rehearsal]

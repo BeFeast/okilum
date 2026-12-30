@@ -20,14 +20,64 @@ Before Stable promotion, require a successful `fast / shell-full` on the exact
 source being promoted, including its `(workflow_dispatch)` certification status.
 Never substitute a newer main result or a PR result for that source. If absent,
 dispatch `fast.yml` on main with `certification_source` set to the candidate SHA
-and wait for that source's full-suite result. Certification is on demand only:
-nothing certifies main automatically any more, and Beta never reads it.
+and wait for that source's full-suite result. Beta never reads it.
 
-Speed budget (#2094): dispatch `.github/workflows/stable-speed.yml` on the GitHub
-mirror with `source` set to the candidate SHA and include its job-summary table
-in the Stable report. It is **report-only**: its result does not gate promotion
-(the `enforce` input stays off until Oleg decides otherwise). What it measures:
-`scripts/perf/speed/README.md`.
+`stable-night-certification.yml` makes that dispatch once a night for each
+platform's current beta that is newer than Stable, unless its source was ever
+certified before, whatever the result. It never retries: after a red or unclear
+run, and for a beta published later, a person decides.
+`python3 scripts/releases/stable_candidates.py` (read-only, no token) lists each
+platform's newer betas down to the first certified one, with the result of each
+source's latest certification run. The list looks back through at most ten betas
+per platform; an older certified one is not shown. The night dispatch skips a
+source it does not find in main's first-parent history (at most 2,000 commits,
+60 seconds).
+
+Speed budget (#2094, #3561): dispatch `.github/workflows/stable-speed.yml` on the
+GitHub mirror with `source` set to the candidate SHA, collect the
+exact-source reference-machine reports (`linux-gpu`, real-GPU Linux:
+`docs/performance/stable-speed-2026-12-13-linux-gpu.md`; `m4`, Mac M4 Pro:
+`docs/performance/stable-speed-m4-2026-12-14.md`; Xvfb CT series:
+`docs/performance/stable-speed-2026-12-04.md`), and consume them together with
+`scripts/perf/speed/consume.py --candidate-sha <full SHA> --report <label>:<profile>=<path> ...`
+to include the verdict table in the Stable report. The hosted run already
+consumes its own summary (`github-hosted:hosted`) in a report-only step and
+uploads `stable-consume.json`; the Stable report re-runs the consumer with the
+reference reports added:
+
+- **Exact-source SHA matching:** every consumed report must carry a valid 40-char
+  `source_commit` equal to the candidate SHA. Reports from an older or newer
+  commit are rejected as `STALE` and never substituted; missing or malformed
+  provenance is `UNAVAILABLE`.
+- **Reference evidence is required:** each reference machine with a recorded
+  baseline (`linux-gpu`, `m4`; the Windows VM joins after #3559) must supply an
+  exact-source `reference` report. A missing one is its own `UNAVAILABLE` row,
+  and without a passing reference report the verdict is never `PASS`: hosted
+  and `xvfb-ct` reports cannot stand in for a reference machine.
+- **Unavailable evidence:** absent reports, unreadable/corrupt JSON, failed
+  positive controls, or missing/non-finite metrics are surfaced explicitly as
+  `UNAVAILABLE` and never treated as a silent pass.
+- **Reference machines vs. runner-specific ceilings:** reference-machine reports
+  (`reference` profile) are judged against the strict product budgets
+  (`< 300 ms` cold start, `< 16 ms` typing to `presented_ns`, `< 1000 ms`
+  10 MiB open over tiny control, `< 100 ms` 10k-note search). Any breach on a
+  reference machine flags `P1_REGRESSION` and requires a P1 regression follow-up.
+  The Stable report names that follow-up issue for each P1 metric (Linux: cold
+  start #3563, typing #3564). The 2026-12-14 M4 baseline is already over on cold
+  start (313.5 ms) and typing (50.2 ms, mostly synthetic HID delivery), so a
+  Stable candidate with an M4 report reads `P1_REGRESSION` until those metrics
+  pass; thresholds do not move, and the follow-up stays open until they do.
+  Software-rendered runners (`hosted` on GitHub `ubuntu-24.04` Xvfb, `xvfb-ct`
+  on the Linux reference CT) are judged only against their runner-specific
+  regression ceilings in `scripts/perf/speed/budgets.json` (`CEILING_FAIL`),
+  with strict product budgets shown as informational only.
+- **Report-only until authorized:** both `stable-speed.yml` (`enforce` off) and
+  `scripts/perf/speed/consume.py` (default exit `0` for every verdict) remain
+  **report-only** and do not block Stable promotion until Oleg explicitly
+  authorizes turning enforcement on here. Any future release or publishing
+  workflow change that wires `--enforce` must land as a PR with tests covering
+  exact-source SHA matching and missing/unavailable evidence. What it measures:
+  `scripts/perf/speed/README.md`.
 
 Since #2589 both certification jobs wait on a `bridge` runner while GitHub's
 dedicated `ubuntu-24.04` runners execute that source's own commands: `check`

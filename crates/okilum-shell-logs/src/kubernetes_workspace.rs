@@ -39,12 +39,12 @@ actions!(
 /// the LogView keep their own bindings.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("j", SelectNextResource, Some(CONTEXT)),
-        KeyBinding::new("down", SelectNextResource, Some(CONTEXT)),
-        KeyBinding::new("k", SelectPreviousResource, Some(CONTEXT)),
-        KeyBinding::new("up", SelectPreviousResource, Some(CONTEXT)),
-        KeyBinding::new("l", OpenSelectedLogs, Some(CONTEXT)),
-        KeyBinding::new("/", FocusResourceFilter, Some(CONTEXT)),
+        gpui::key_binding("j", SelectNextResource, Some(CONTEXT)),
+        gpui::key_binding("down", SelectNextResource, Some(CONTEXT)),
+        gpui::key_binding("k", SelectPreviousResource, Some(CONTEXT)),
+        gpui::key_binding("up", SelectPreviousResource, Some(CONTEXT)),
+        gpui::key_binding("l", OpenSelectedLogs, Some(CONTEXT)),
+        gpui::key_binding("/", FocusResourceFilter, Some(CONTEXT)),
     ]);
 }
 
@@ -75,17 +75,23 @@ pub fn show(vault: PathBuf, cx: &mut App) {
         ..TitleBar::window_options()
     };
     let key = scope.clone();
-    if let Ok(handle) = cx.open_window(options, move |window, cx| {
+    let open_task = cx.open_window(options, move |window, cx| {
         window.set_window_title("Kubernetes workspace");
         let reader = backend::production();
         let workspace = cx.new(|cx| Workspace::new(key, reader, window, cx));
         cx.new(|cx| Root::new(workspace, window, cx))
-    }) {
-        if cx.try_global::<Windows>().is_none() {
-            cx.set_global(Windows::default());
+    });
+    cx.spawn(async move |cx| {
+        if let Ok(handle) = open_task.await {
+            cx.update(|cx| {
+                if cx.try_global::<Windows>().is_none() {
+                    cx.set_global(Windows::default());
+                }
+                cx.global_mut::<Windows>().0.insert(scope, handle);
+            });
         }
-        cx.global_mut::<Windows>().0.insert(scope, handle);
-    }
+    })
+    .detach();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

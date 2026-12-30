@@ -2,6 +2,7 @@ use super::*;
 use crate::{brand, reader_settings_sync};
 use gpui::{prelude::*, *};
 use gpui_component::{button::Button, h_flex, v_flex, Disableable, Sizable, WindowExt};
+use okilum_shell_kit::wrapped_label::wrapped_label;
 
 pub type OwnerDirtyFn = Box<dyn Fn(&std::path::Path, &App) -> bool>;
 
@@ -354,12 +355,12 @@ fn pane(pane: &Pane, id: &'static str, cx: &App) -> AnyElement {
                 .overflow_scroll()
                 .text_sm()
                 .font_family(crate::reader_fonts::code(cx))
-                .children(pane.lines.iter().map(|line| {
+                .children(pane.lines.iter().enumerate().map(|(index, line)| {
                     div()
                         .w_full()
                         .whitespace_normal()
                         .when(line.changed, |row| row.bg(p.selected.opacity(0.24)))
-                        .child(line.text.clone())
+                        .child(wrapped_label(("conflict-line", index), line.text.clone()))
                 })),
         )
         .into_any_element()

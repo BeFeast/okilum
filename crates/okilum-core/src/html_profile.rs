@@ -24,11 +24,9 @@ pub const VERSION: u8 = 1;
 /// Render a vault-relative note as a complete HTML document. The vault is the
 /// corpus visible to this render, including any notes expanded as embeds.
 pub fn render_note(vault: &Vault, path: &str) -> anyhow::Result<String> {
-    let root = crate::vault::canonical_root(&vault.root)?;
-    let raw = read_note(vault, &root, path)?;
+    let raw = read_note(vault, path)?;
     let mut profile = Profile {
         vault,
-        root,
         resolver: IndexedResolver::new(vault),
         headings: HashMap::from([(
             path.to_owned(),
@@ -58,7 +56,7 @@ fn finish_document(mut out: String) -> String {
     out
 }
 
-fn read_note(vault: &Vault, root: &Path, path: &str) -> anyhow::Result<String> {
+fn read_note(vault: &Vault, path: &str) -> anyhow::Result<String> {
     anyhow::ensure!(
         !path.is_empty()
             && Path::new(path)
@@ -70,12 +68,7 @@ fn read_note(vault: &Vault, root: &Path, path: &str) -> anyhow::Result<String> {
         vault.notes.iter().any(|note| note.path == path),
         "Unknown note: {path}"
     );
-    let file = root.join(path).canonicalize()?;
-    anyhow::ensure!(
-        file.starts_with(root) && file.is_file(),
-        "Note is outside the vault or unavailable: {path}"
-    );
-    let text = crate::vault::read_display_source(&file)?.text;
+    let text = vault.read_note_display(path)?.text;
     Ok(if text.contains('\r') {
         text.replace("\r\n", "\n").replace('\r', "\n")
     } else {
@@ -85,7 +78,6 @@ fn read_note(vault: &Vault, root: &Path, path: &str) -> anyhow::Result<String> {
 
 struct Profile<'a> {
     vault: &'a Vault,
-    root: std::path::PathBuf,
     resolver: IndexedResolver<'a>,
     headings: HashMap<String, Option<HeadingInventory>>,
 }
@@ -383,7 +375,7 @@ impl Profile<'_> {
                 let mut url = note_url(path);
                 if let Some(heading) = resolved.heading {
                     let inventory = self.headings.entry(path.clone()).or_insert_with(|| {
-                        let raw = read_note(self.vault, &self.root, path).ok()?;
+                        let raw = read_note(self.vault, path).ok()?;
                         Some(HeadingInventory::new(&render::reader_heading_source(
                             self.vault, path, &raw,
                         )))
@@ -422,7 +414,7 @@ impl Profile<'_> {
         if path == from {
             return Ok(None);
         }
-        let Ok(raw) = read_note(self.vault, &self.root, &path) else {
+        let Ok(raw) = read_note(self.vault, &path) else {
             return Ok(None);
         };
         let (_, heading) = render::split_fragment(target);

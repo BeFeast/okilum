@@ -1,0 +1,119 @@
+# #3636 Manager panel in an active project (loopback T3 fixture, no sends).
+appearance: light
+note: '# Workspace entry'
+features: {agents: true}
+preferences: {note_open_mode: read}
+sidebar_state: {left_mode: tree, now_enabled: false}
+ready_text: Workspace entry
+region: [0, 38, 1366, 725]
+rig: {persistent_pointer: true}
+t3_projects:
+  linked_messages: true
+  projects: []
+  linked:
+    - id: workstation
+      label: Workstation
+      projects:
+        - {id: cedar, title: Cedar Studio, workspaceRoot: /example/cedar}
+steps:
+  - id: m01-picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 4
+    text: Cedar Studio
+  - id: m02-manager-open
+    keys: [Return]
+    wait: 4
+    region: [0, 0, 1366, 768]
+    text: [Manager, No manager thread]
+    t3_manager_creates: []
+    t3_sends: []
+  - id: close-pinned-manager
+    keys: [backslash]
+    mods: [ctrl, alt]
+    wait: 1
+    region: [806, 46, 560, 200]
+    text_absent: No manager thread
+  - id: reopen-without-dashboard-click
+    keys: [backslash]
+    mods: [ctrl, alt]
+    wait: 1
+    region: [806, 46, 560, 200]
+    text: No manager thread
+  - id: m03-manager-click-auto-hide
+    click_word: {word: Pinned, region: &mgr_dock [1180, 736, 186, 32]}
+    wait: 1
+    region: *mgr_dock
+    text: [Manager, Auto-hide]
+  - id: m04-leave-collapses-manager
+    hover_direct: [400, 650]
+    wait: 1
+    region: &mgr_panel [806, 46, 560, 200]
+    text_absent: No manager thread
+  - id: m05-hover-manager-tab-reveals
+    hover_direct: [1240, 751]
+    wait: 1
+    region: *mgr_panel
+    text: No manager thread
+  - id: m06-transition-into-manager-stays
+    hover_direct: [1100, 300]
+    wait: 1
+    region: *mgr_panel
+    text: No manager thread
+  - id: m07-leave-manager-collapses
+    hover_direct: [400, 650]
+    wait: 1
+    region: *mgr_panel
+    text_absent: No manager thread
+  - id: m08-click-manager-tab-reveals
+    click: [1240, 751]
+    wait: 1
+    region: *mgr_panel
+    text: No manager thread
+  - id: m09-leave-after-click-collapses
+    hover_direct: [400, 650]
+    wait: 1
+    region: *mgr_panel
+    text_absent: No manager thread
+  - id: m10-shortcut-reveals-manager
+    keys: [backslash]
+    mods: [ctrl, alt]
+    wait: 1
+    region: *mgr_panel
+    text: No manager thread
+  - id: m11-move-after-shortcut-collapses
+    hover_direct: [405, 655]
+    wait: 1
+    region: *mgr_panel
+    text_absent: No manager thread
+  # The project reopens automatically. Test its tab before any input.
+  - id: restart-restores-project-and-manager-mode
+    restart: true
+    wait: 4
+    region: *mgr_dock
+    text: [Manager, Auto-hide]
+  - id: m15-manager-still-collapsed
+    hover_direct: [400, 650]
+    wait: 1
+    region: *mgr_panel
+    text_absent: No manager thread
+  - id: m16-hover-reveals-after-restart
+    hover_direct: [1240, 751]
+    wait: 1
+    region: *mgr_panel
+    text: No manager thread
+  - id: m17-pin-manager-back
+    click_word: {word: Auto-hide, region: *mgr_dock}
+    wait: 1
+    region: *mgr_panel
+    text: No manager thread
+  - id: m18-pinned-manager-stays-on-leave
+    hover_direct: [400, 650]
+    wait: 1
+    region: *mgr_panel
+    text: No manager thread
+    t3_manager_creates: []
+    t3_sends: []
+  - id: manager-pinned-label-after-leave
+    region: *mgr_dock
+    text: [Manager, Pinned]

@@ -1,16 +1,44 @@
 {
-  "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
+  "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR. A split PR that moves tests out of the shell adds their modules to the Reader harness crates/okilum-shell/tests/reader.rs, keeping the module paths, and adds no new [[test]] target: every okilum-shell test binary links the whole shell (~1.2 GB with debug info), and ~115 separate targets filled the CI runner disk (#4016). Only a suite that needs its own global allocator or other process-wide setup gets its own binary (tests/reader_incremental.rs).",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 240900,
+      "max_lines": 107884,
       "measured": {
-        "lines": 240215,
-        "commit": "Pilot a separate Reader outline integration test harness (#3517)",
-        "date": "2026-12-04",
-        "lowered_from": 240580,
-        "reason": "Moved the crate root into src/lib.rs and 10 Reader outline GPUI tests outside src into tests/reader_outline.rs. Remeasured after integrating main (#3527, epic #3241)."
+        "lines": 107366,
+        "commit": "#3241 shell-room round C",
+        "date": "2026-12-30",
+        "lowered_from": 108089,
+        "reason": "Move startup vault preparation and its unit test to okilum-shell-platform. Move the native code viewer exercise, frame submission, and its unit test to okilum-shell-viewers."
       },
       "raised": [
+        {
+          "to": 108089,
+          "from": 108028,
+          "issue": "#4495",
+          "date": "2026-12-28",
+          "reason": "Remove Open / Drafts rows when leaving a retained copy with Don't Save (only if disk and recovery drafts hold nothing), when Trash succeeds without an Undo receipt, and on Windows creation undo (authorizing empty-vault close like Unix Trash), plus the mounted CreateReader listed_notes helper. The typed TrashedWithoutUndo error lives in okilum-core and okilum-shell-platform. The branch adds 61 lines to okilum-shell and retains the prior two lines of headroom."
+        },
+        {
+          "to": 108028,
+          "from": 107925,
+          "issue": "#4484",
+          "date": "2026-12-28",
+          "reason": "Open / Drafts follows the Trash and its Undo in every window: the list, the open windows, a retained deleted note and the Undo history are all state of the Reader. The branch adds 103 lines and retains the prior two lines of headroom. The list of trashed paths lives in okilum-shell-platform."
+        },
+        {
+          "to": 107925,
+          "from": 107870,
+          "issue": "#4447",
+          "date": "2026-12-28",
+          "reason": "Keep conflict resolution and its write ordering in the Reader, track folder listing notice occurrences across panes, and expose the mounted regression controls. The branch adds 55 lines, among them the recovery draft written when a conflict copy is refused, and retains the prior two lines of headroom."
+        },
+        {
+          "to": 243340,
+          "from": 243150,
+          "pr": "#3803",
+          "date": "2026-12-11",
+          "reason": "#3803 Feedback local report export: okilum-shell-feedback owns bundle I/O; reader_feedback.rs keeps the form actions and verify harness attach (+140 net, branch measures 243,290)."
+        },
         {
           "to": 240700,
           "from": 240550,
@@ -31,6 +59,13 @@
           "pr": "#3614",
           "date": "2026-12-05",
           "reason": "Red main after #3614 (video poster and metadata): its branch was checked against the pre-#3622 budget and added +26 lines to okilum-shell (reader_viewer_chrome.rs external-open header action +21, reader_files.rs video file card wiring), and #3616 added +1 (reader_actions.rs), putting main at 240,859 over 240,850. The Reader viewer chrome has no okilum-shell-<area> crate yet; moving it next to the media viewer crate is follow-up work for epic #3241."
+        },
+        {
+          "to": 241100,
+          "from": 240900,
+          "pr": "#3642",
+          "date": "2026-12-05",
+          "reason": "Headroom fell to 8 lines (main 5a09abb77 measures 240,892) after #3633/#3634 (Inbox note actions and the revision-checked Inbox move, data-write, cross-family reviewed), which together added +166 net lines to okilum-shell; #3634 alone added +80, 70 of them in reader_move.rs, reader_move_picker.rs and reader_sidebar_view.rs, because the move reuses Reader's journaled move and has no okilum-shell-<area> crate yet. Two reviewed PRs waiting to merge need room: #3572 (macOS New draft shortcut after Quit, REVIEW PASS 0c9b60faf) merges to 240,978 (+86) and #3643 (file tree scrollbar, #3638) adds +4, together 240,982 over 240,900. Moving the Reader move/Inbox action code into a split crate is follow-up work for epic #3241."
         },
         {
           "to": 241400,
@@ -66,6 +101,76 @@
           "pr": "#3476",
           "date": "2026-12-04",
           "reason": "data-write draft retype (#3474) tied to reader_untitled internals; draft storage core split tracked by epic #3241. The type table, recent types and type picker moved to okilum-shell-kit (-433 lines); the PR adds +1,587 lines to okilum-shell (retype, storage.rs, reader_untitled.rs and their tests need Reader), unchanged across the merge of main 542cdda2d (238,945 lines): the merge measures 240,532, with 48 lines headroom."
+        },
+        {
+          "to": 241200,
+          "from": 240700,
+          "pr": "#3726",
+          "date": "2026-12-09",
+          "reason": "Linux cold start (#3563): the GPU pipeline warm-up helper gpu_warmup.rs (+1,057 lines incl. tests) hooks into okilum-shell's run() before GPUI starts and uses Reader diagnostics and the Reader cache base. Main f51552e83 measures 239,992; with #3726 (+1,057) and #3728 (red-main fix, +79) it measures about 241,128. Moving gpu_warmup into okilum-shell-platform is follow-up work for epic #3241."
+        },
+        {
+          "to": 241250,
+          "from": 241200,
+          "pr": "#3732",
+          "date": "2026-12-09",
+          "reason": "Vault symlink notes (#3729) rebased on origin/main 1696c79c9 (okilum-shell measures 241,155; budget 241,200): symlink Reader paths, refusal before MovePlan, and tests add +85 net (rebased branch measures 241,240). Reader move has no okilum-shell-<area> crate yet; follow-up for epic #3241."
+        },
+        {
+          "to": 241270,
+          "from": 241250,
+          "pr": "#3732",
+          "date": "2026-12-09",
+          "reason": "Read-only symlink notes (#3732) on main 1696c79c9 (241,155): inside/outside read-only notices, trash refusal, and non-blocking reconcile hooks add +102 net (branch 241,257); write-through binding removed in core. Reader move has no okilum-shell-<area> crate yet; follow-up for epic #3241."
+        },
+        {
+          "to": 241420,
+          "from": 241270,
+          "pr": "#3736",
+          "date": "2026-12-10",
+          "reason": "Warm restart and vault-switch durability (#3736) rebased on origin/main a27ca4233 (okilum-shell measures 241,257; budget 241,270): binary source bank, CRC32 envelopes, persisted titles, flush_async, and resolve_known_vault_roots live in okilum-core, okilum-shell-platform, and okilum-shell-kit, while awaiting durable UI-state flush in replace_vault (with blocked-writer and failure tests) and deferring start-screen fallback in reader_startup.rs stay in okilum-shell (+145 net; rebased branch measures 241,402, headroom 18). Splitting startup/open orchestration into an okilum-shell-<area> crate is tracked by epic #3241."
+        },
+        {
+          "to": 241498,
+          "from": 241420,
+          "pr": "#3736",
+          "date": "2026-12-10",
+          "reason": "The vault-switch durability recheck and Reader regressions for an outgoing note change and an unavailable store live in reader_open.rs. After rebasing on main a3200ccf1 (#3742 and #3741), the shell measures 241,498 lines, 78 above the previous budget, with zero headroom."
+        },
+        {
+          "to": 241740,
+          "from": 241470,
+          "pr": "#3748",
+          "date": "2026-12-10",
+          "reason": "Main ed641ed04 measures 241,467 lines. PR #3748 adds 273 net lines for explicit outside-note navigation, session ownership, read-only pane state and the restore/refresh regression. Identity checks and document preparation live in okilum-core and okilum-shell-text."
+        },
+        {
+          "to": 243150,
+          "from": 241740,
+          "pr": "#3679",
+          "date": "2026-12-11",
+          "reason": "Red main (#3679): direct pushes after #3748 added +1,359 lines to okilum-shell without the pre-merge gate (1dfd788be headless vault and search probes +603, 7c4ad2e94 Turn on Logs from okilum://logs +410, 36327f0f3 GPU warm-up helper off the startup thread +223, 6484f15f9 layout-vault cold-start probe +73, 22326b0f5 unified search entry points +43, c6460d10d probe subcommands in the Windows console launcher +12, merges #3751-#3767 -5), putting main 36327f0f3 at 243,099 over 241,740; the #3679 test fixes add +4 (243,103). Moving the headless probes and the Logs entry into okilum-shell-* crates is follow-up work for epic #3241."
+        },
+        {
+          "to": 243390,
+          "from": 243340,
+          "pr": "#3799",
+          "date": "2026-12-11",
+          "reason": "Showstopper #3797: Sparkle start after first frame in okilum-shell updater (+91 net, branch measures 243,388)."
+        },
+        {
+          "to": 243450,
+          "from": 243390,
+          "pr": "#3806",
+          "date": "2026-12-11",
+          "reason": "Unblock main after the direct push of #3806 (+60 over budget); hover wiring to move into okilum-shell-text (epic #3241)."
+        },
+        {
+          "to": 108900,
+          "from": 108541,
+          "pr": "#4194",
+          "date": "2026-12-23",
+          "reason": "Red main after #4188: main 044e82d36 measures 108,791. Startup and update work (#4186) and grouped Settings (#3107) had already put main at 108,607, and #4188 adds +184 net lines, 155 of them reader_areas.rs, which reads Reader state. Its branch was checked against an older main, so the gate did not show it. The areas UI itself is in okilum-shell-kit. Leaves 109 lines of headroom; moving the Reader part of the areas out is follow-up work for epic #3241."
         }
       ]
     }

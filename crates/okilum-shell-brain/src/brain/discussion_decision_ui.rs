@@ -1,5 +1,6 @@
 //! Exact user-decision review. Durable recovery belongs to backend SourceStore.
 use super::*;
+use okilum_shell_kit::wrapped_label::wrapped_label;
 use sha2::{Digest, Sha256};
 
 #[derive(Default)]
@@ -431,7 +432,11 @@ impl BrainView {
         if state.view["state"] == "conflict" {
             panel = panel.child(div().text_sm().child("Current target source"));
             if let Ok(current) = decode_source(&state.view["current_source"]) {
-                panel = panel.child(div().whitespace_normal().child(current));
+                panel = panel.child(
+                    div()
+                        .whitespace_normal()
+                        .child(wrapped_label("current-target", current)),
+                );
             } else {
                 panel = panel
                     .child("The current target is missing or unavailable within the read limit.");
@@ -784,7 +789,7 @@ mod tests {
             assert!(p.presentation().is_readonly());
             (p.input_bounds(), p.scroll_offset())
         });
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: bounds.center(),
             delta: ScrollDelta::Pixels(point(px(0.), px(-100_000.))),
             ..Default::default()

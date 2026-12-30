@@ -1296,13 +1296,29 @@ impl Controller {
             if transfer.legacy_hold() || !transfer.active || transfer.phase == Phase::Preparing {
                 continue;
             }
+            // #3764: a received read-only archive has no Okilum writer, and its
+            // admission refuses configuration. Leave its folder as configured
+            // instead of failing every other vault's refresh.
+            if crate::admission::read_only_archive(&transfer.path) {
+                continue;
+            }
             match self
                 .reconcile_one(&mut transfer)
                 .and_then(|()| self.introduce_share_peer(&transfer))
             {
                 Ok(()) => {}
                 Err(error) if offline(&error) => {}
-                Err(error) => return Err(error),
+                Err(error) => {
+                    // #3764: an unverifiable lifecycle refuses this vault only.
+                    let warning = super::lifecycle_warning(error, "")?;
+                    let mut warnings = self.shared.policy_warnings.lock().unwrap();
+                    if !warnings
+                        .iter()
+                        .any(|w| w.path == warning.path && w.message.contains(&warning.message))
+                    {
+                        warnings.push(warning);
+                    }
+                }
             }
         }
         Ok(())
@@ -1638,6 +1654,8 @@ impl Controller {
             .create_ignores
             .prepare(&folder, &bytes, &connection.ignores)?
         {
+            // #3764: only a writable lifecycle receives the staging rule.
+            crate::admission::ensure_writable_lifecycle(&transfer.path)?;
             self.save_transfer(transfer)?;
             transfer.create_ignores.apply(
                 &api,
@@ -1653,10 +1671,12 @@ impl Controller {
     }
     pub(super) fn reconcile_transfer_ignores(&self, warnings: &mut Vec<PolicyWarning>) {
         let transfers = self.shared.db.lock().unwrap().transfers.clone();
-        for mut transfer in transfers
-            .into_iter()
-            .filter(|t| t.active && !t.legacy_hold() && t.phase != Phase::Preparing)
-        {
+        for mut transfer in transfers.into_iter().filter(|t| {
+            t.active
+                && !t.legacy_hold()
+                && t.phase != Phase::Preparing
+                && !crate::admission::read_only_archive(&t.path)
+        }) {
             if let Err(error) = self.apply_transfer_ignores(&mut transfer) {
                 warnings.push(PolicyWarning {
                     path: transfer.path.clone(),
@@ -1698,10 +1718,14 @@ impl Controller {
     }
     pub(super) fn reconcile_transfer_shared_ignores(&self, warnings: &mut Vec<PolicyWarning>) {
         let transfers = self.shared.db.lock().unwrap().transfers.clone();
-        for transfer in transfers
-            .into_iter()
-            .filter(|t| t.active && !t.legacy_hold() && t.phase == Phase::Bidirectional)
-        {
+        // An interrupted staging-rule migration replays first (#3764).
+        for transfer in transfers.into_iter().filter(|t| {
+            t.active
+                && !t.legacy_hold()
+                && t.phase == Phase::Bidirectional
+                && !t.create_ignores.has_pending()
+                && !crate::admission::read_only_archive(&t.path)
+        }) {
             let result = (|| -> Result<Option<Vec<u8>>> {
                 let api = self.history_daemon(&transfer.daemon)?;
                 validate_owned(
@@ -1748,6 +1772,8 @@ impl Controller {
         let folder = api.folder(&transfer.vault)?;
         validate_owned(transfer, &self.granted(transfer), &folder)?;
         if transfer.history.prepare(&folder)? {
+            // #3764: versioning governs `.stversions` cleanup in the vault.
+            crate::admission::ensure_writable_lifecycle(&transfer.path)?;
             self.save_transfer(transfer)?;
             self.check()?;
             let after = transfer.history.apply(&api, &transfer.vault)?;
@@ -1782,10 +1808,15 @@ impl Controller {
     ) -> Result<()> {
         let mut membership_error = None;
         let transfers = self.shared.db.lock().unwrap().transfers.clone();
-        for mut transfer in transfers
-            .into_iter()
-            .filter(|t| t.active && !t.legacy_hold() && t.phase != Phase::Preparing)
-        {
+        // #3764: versioning governs cleanup of a vault's `.stversions`. A
+        // read-only archive keeps its configured versioning, including a
+        // journaled change, until it becomes writable again.
+        for mut transfer in transfers.into_iter().filter(|t| {
+            t.active
+                && !t.legacy_hold()
+                && t.phase != Phase::Preparing
+                && !crate::admission::read_only_archive(&t.path)
+        }) {
             if let Err(error) = self.apply_transfer_history(&mut transfer) {
                 warnings.push(history::HistoryWarning { path: transfer.path.clone(), message: format!("Previous Sync versions could not be updated: {error:#}. Check this folder and its Sync connection.") });
                 if error.is::<MembershipChanged>() {
@@ -1921,6 +1952,8 @@ pub(super) fn record_removed_membership(
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod archive_tests;
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

@@ -27,7 +27,17 @@ use okilum_core::log::{
     ansi, block, filter, timestamp, FilterGenerations, Format, Level, LogFile, LogFilter, LogIndex,
     LogSnapshot, LogTail, Query, Record, Role, TimeWindow, ValueKind, WindowInfo,
 };
+use okilum_shell_kit::wrapped_label::wrapped_label;
 use std::ops::Range;
+#[path = "saved_https_sources.rs"]
+mod saved_https_sources;
+
+/// Read the vault's persisted source lists without opening a log session.
+pub fn has_saved_remote_sources(state: &Path, vault: &Path) -> bool {
+    okilum_core::remote_log::load_sources(state, vault).is_ok_and(|sources| !sources.is_empty())
+        || saved_https_sources::load(state, vault).is_ok_and(|sources| !sources.is_empty())
+}
+
 #[path = "reader_log_http.rs"]
 pub mod http;
 #[path = "reader_log_remote.rs"]
@@ -35,7 +45,7 @@ pub mod remote;
 #[path = "reader_log_virtual.rs"]
 pub mod virtual_sources;
 
-const CONTEXT: &str = "ReaderLog";
+const CONTEXT: &str = okilum_shell_kit::reader_actions::LOG_CONTEXT;
 pub const ROW_HEIGHT: f32 = 24.;
 /// Detail pane height until the user drags it (#1156).
 pub const DETAIL_HEIGHT: f32 = 240.;
@@ -125,23 +135,23 @@ const MARK_KEY: &str = "secondary-f2";
 
 pub fn bind_keys(cx: &mut App) {
     #[cfg(target_os = "macos")]
-    cx.bind_keys([KeyBinding::new("cmd-[", InvestigationBack, Some(CONTEXT))]);
+    cx.bind_keys([gpui::key_binding("cmd-[", InvestigationBack, Some(CONTEXT))]);
     #[cfg(not(target_os = "macos"))]
-    cx.bind_keys([KeyBinding::new(
+    cx.bind_keys([gpui::key_binding(
         "alt-left",
         InvestigationBack,
         Some(CONTEXT),
     )]);
     cx.bind_keys([
-        KeyBinding::new("up", SelectPreviousRecord, Some(CONTEXT)),
-        KeyBinding::new("down", SelectNextRecord, Some(CONTEXT)),
-        KeyBinding::new("shift-up", ExtendPreviousRecord, Some(CONTEXT)),
-        KeyBinding::new("shift-down", ExtendNextRecord, Some(CONTEXT)),
-        KeyBinding::new(COPY_KEY, CopyRawLine, Some(CONTEXT)),
-        KeyBinding::new(FILTER_KEY, FocusLogFilter, Some(CONTEXT)),
-        KeyBinding::new(MARK_KEY, ToggleMark, Some(CONTEXT)),
-        KeyBinding::new("f2", NextMark, Some(CONTEXT)),
-        KeyBinding::new("shift-f2", PreviousMark, Some(CONTEXT)),
+        gpui::key_binding("up", SelectPreviousRecord, Some(CONTEXT)),
+        gpui::key_binding("down", SelectNextRecord, Some(CONTEXT)),
+        gpui::key_binding("shift-up", ExtendPreviousRecord, Some(CONTEXT)),
+        gpui::key_binding("shift-down", ExtendNextRecord, Some(CONTEXT)),
+        gpui::key_binding(COPY_KEY, CopyRawLine, Some(CONTEXT)),
+        gpui::key_binding(FILTER_KEY, FocusLogFilter, Some(CONTEXT)),
+        gpui::key_binding(MARK_KEY, ToggleMark, Some(CONTEXT)),
+        gpui::key_binding("f2", NextMark, Some(CONTEXT)),
+        gpui::key_binding("shift-f2", PreviousMark, Some(CONTEXT)),
     ]);
 }
 
@@ -1251,7 +1261,9 @@ impl LogView {
             Open::Url(url) => cx.open_url(&url),
             Open::Command(words) => {
                 let (program, args) = words.split_first().expect("a non-empty command");
-                if let Err(error) = std::process::Command::new(program)
+                let mut command = std::process::Command::new(program);
+                // Not in Okilum's Windows install folder (#3756).
+                if let Err(error) = okilum_shell_platform::child_dir::apply(&mut command)
                     .args(args)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
@@ -1273,7 +1285,7 @@ impl LogView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if locations.is_empty() {
-            return text.into_any_element();
+            return wrapped_label(id, text).into_any_element();
         }
         let link = brand::palette(cx).link;
         let highlights = locations
@@ -1296,21 +1308,20 @@ impl LogView {
         let ranges = locations.iter().map(|l| l.span.clone()).collect();
         let view = cx.entity().downgrade();
         let tips = locations.clone();
-        InteractiveText::new(id, StyledText::new(text).with_highlights(highlights))
+        wrapped_label(id, text)
+            .highlights(highlights)
             .on_click(ranges, move |ix, window, cx| {
                 cx.stop_propagation();
                 let location = locations[ix].clone();
                 let _ = view.update(cx, |this, cx| this.open_location(&location, window, cx));
             })
             .tooltip(move |ix, window, cx| {
-                let location = tips.iter().find(|l| l.span.contains(&ix))?;
-                Some(
-                    gpui_component::tooltip::Tooltip::new(format!(
-                        "Open {}:{} in the editor",
-                        location.path, location.line
-                    ))
-                    .build(window, cx),
-                )
+                let location = &tips[ix];
+                gpui_component::tooltip::Tooltip::new(format!(
+                    "Open {}:{} in the editor",
+                    location.path, location.line
+                ))
+                .build(window, cx)
             })
             .into_any_element()
     }
@@ -3483,7 +3494,7 @@ impl LogView {
                         div()
                             .debug_selector(|| "log-full-message".into())
                             .whitespace_normal()
-                            .child(field.value.clone()),
+                            .child(wrapped_label("log-full-message-text", field.value.clone())),
                     ),
             )
         }));
@@ -4519,7 +4530,7 @@ impl Render for LogView {
                 .size_full(),
             )
             .vertical_scrollbar(&self.scroll)
-            .on_scroll_wheel(cx.listener(|this, _: &ScrollWheelEvent, _, cx| {
+            .on_scroll(cx.listener(|this, _: &ScrollEvent, _, cx| {
                 if this.follow.is_some() || this.stream_bottom.is_some() {
                     this.check_pin = true;
                     cx.notify();
@@ -4714,11 +4725,15 @@ impl Render for LogView {
             .on_action(
                 cx.listener(|this, _: &FocusLogFilter, window, cx| this.focus_filter(window, cx)),
             )
-            .on_action(
-                cx.listener(|this, _: &InvestigationBack, window, cx| {
+            .on_action(cx.listener(|this, _: &InvestigationBack, window, cx| {
+                if this.investigation.frames.is_empty() {
+                    // Nothing to step out of: go back in the Reader's history.
+                    let back = okilum_shell_kit::reader_actions::HistoryBack;
+                    window.dispatch_action(Box::new(back), cx);
+                } else {
                     this.request_back(window, cx)
-                }),
-            )
+                }
+            }))
             .on_action(
                 cx.listener(|this, _: &FindInNote, window, cx| this.focus_filter(window, cx)),
             )

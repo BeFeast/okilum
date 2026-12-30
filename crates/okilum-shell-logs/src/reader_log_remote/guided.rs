@@ -219,10 +219,20 @@ impl Panel {
         if let Ok(range) = range {
             for (at, text) in [range.from, range.to].iter().enumerate() {
                 if let Ok(date) = chrono::DateTime::parse_from_rfc3339(text) {
+                    use chrono::Datelike as _;
                     use chrono::Timelike as _;
                     let date = date.with_timezone(&chrono::Utc);
+                    let naive = date.date_naive();
                     self.guided.dates[at].update(cx, |state, cx| {
-                        state.set_date(date.date_naive(), window, cx)
+                        state.set_date(
+                            jiff::civil::date(
+                                naive.year() as i16,
+                                naive.month() as i8,
+                                naive.day() as i8,
+                            ),
+                            window,
+                            cx,
+                        )
                     });
                     self.guided.hours[at] = date.hour();
                     self.guided.minutes[at] = date.minute();
@@ -502,9 +512,10 @@ impl Panel {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(key) = &this.route {
                             if key.source != Some(source.id) {
+                                let access = crate::hooks::access(cx);
                                 this.open_source_window(
                                     source.id,
-                                    OpenSource::Select(source.id),
+                                    OpenSource::Select(source.id, access),
                                     cx,
                                 );
                             }

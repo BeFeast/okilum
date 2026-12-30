@@ -676,13 +676,22 @@ fn verify_staged_pdf(
         }
         page_ink.push(ink);
     }
-    if check.require_unencrypted
-        && (document.encryption().is_some()
-            || staged_bytes.windows(8).any(|window| window == b"/Encrypt"))
-    {
-        return Err(OutputError::VerificationFailed(
-            "output PDF still carries encryption metadata".into(),
-        ));
+    if check.require_unencrypted {
+        if document.encryption().is_some() {
+            return Err(OutputError::VerificationFailed(
+                "output PDF still carries encryption metadata".into(),
+            ));
+        }
+        let parsed = lopdf::Document::load_mem(&staged_bytes).map_err(|error| {
+            OutputError::VerificationFailed(format!(
+                "lopdf could not verify unencrypted trailer: {error}"
+            ))
+        })?;
+        if parsed.was_encrypted() || parsed.trailer.has(b"Encrypt") {
+            return Err(OutputError::VerificationFailed(
+                "output PDF still carries encryption metadata".into(),
+            ));
+        }
     }
     if let Some(post_condition) = check.post_condition {
         check_cancel(check.cancel)?;

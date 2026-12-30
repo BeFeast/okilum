@@ -14,6 +14,9 @@ use okilum_t3::projects::{
 
 pub mod t3_picker;
 
+#[cfg(test)]
+mod token_tests;
+
 pub type Gateways = std::collections::BTreeMap<String, Arc<dyn okilum_t3::ManagerGateway>>;
 
 /// Local metadata and logo paths are available before any network operation.
@@ -368,6 +371,12 @@ pub trait Host: Sized + 'static {
         window: &mut Window,
         cx: &mut Context<Self>,
     );
+    fn dashboard_note_preview(
+        &self,
+        row: gpui::Stateful<gpui::Div>,
+        path: &str,
+        label: String,
+    ) -> gpui::AnyElement;
     fn open_dashboard_note(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>);
     fn open_dashboard_note_at_top(
         &mut self,

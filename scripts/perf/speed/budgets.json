@@ -7,7 +7,8 @@
     },
     "typing_ms": {
       "product_budget_ms": 16,
-      "hosted_limit_ms": 75
+      "hosted_limit_ms": 75,
+      "xvfb_ct_limit_ms": 60
     },
     "open_10mib_ms": {
       "product_budget_ms": 1000,
@@ -63,7 +64,8 @@
     },
     "rule": "ceiling = max(slowest calibration median x 1.35, + 25 ms), rounded up, never below the product budget (the #1639 editor-budget margin)",
     "cold_start_ms": "slowest 786.6 (EPYC 7763) -> 1061.9 -> 1100; hosted CPU classes differ 1.8x on unchanged code (427 Xeon 6975P-C, 470-481 EPYC 9V74, 787 EPYC 7763), so this catches gross regressions only",
-    "typing_ms": "slowest 47.9 -> 72.9 -> 75; hosted input is bimodal (#1662), so the +25 ms term decides",
+    "typing_ms": "slowest 47.9 -> 72.9 -> 75 on hosted Xvfb; endpoint moved to presented_ns on 2026-12-13 (#3564/#2094), strict < 16 ms is gated on real-GPU Linux (#3562)",
+    "xvfb_ct_typing_ms": "Linux reference CT/Xvfb (Mesa lavapipe, 2026-12-13, a3c76e951) measured 31.1 ms at presented_ns (inject 1.24 + apply 1.34 + tick 0.03 + frame 28.46; total with 3.58 ms pacing 34.68 ms); rule max(31.1 x 1.35, + 25 ms) = 56.1 -> 60 ms regression ceiling",
     "search_10k_ms": "slowest 16.0 -> 41.0, below the product budget -> 100",
     "open_10mib_ms": "measured 34.5 s (EPYC 7763) to 57 s (Xeon 6975P-C), 35-57x over budget; the ceiling is NOT ratcheted to a broken value and stays at the product budget, so this metric reports FAIL until the open is fixed"
   }

@@ -2,15 +2,15 @@
 
 ## Current policy (#2467)
 
-[Update modes](update-modes.md) supersedes the download-consent and ordinary-Quit
-policy described in the historical lifecycle below. Background mode now downloads
-through the same custom silent driver and stops at Ready; Ask/Off require an
-explicit Download. An unconsumed Ready continuation is cancelled on ordinary Quit,
-including after extraction, rather than consumed for installation. Restart remains
-explicit and retains all signed freshness, replacement, editor/save and window
-restore guards. A refused termination after an already clicked Restart retains
-its existing guarded retry/Quit path (#1651); it already has installation consent.
-Sparkle's automatic installer remains disabled, because it bypasses Ready replies.
+[Update modes](update-modes.md) supersedes the download-consent policy described in
+the historical lifecycle below. Background mode downloads through the same custom
+silent driver and stops at Ready; Ask/Off require an explicit Download. After
+freshness, Okilum keeps Sparkle's Ready session open so the prepared installer
+can apply on ordinary Quit (#3805) and Cancel can still use `Skip`. Restart now remains
+optional and retains all signed freshness, replacement, editor/save and window
+restore guards for an immediate relaunch. A refused termination after an already
+clicked Restart retains its existing guarded retry/Quit path (#1651). Sparkle's
+automatic installer remains disabled, because it bypasses Ready replies.
 
 ## Historical behavior and approved lifecycle
 
@@ -29,10 +29,17 @@ The production `TSUserDriver` in `crates/okilum-shell/src/updater/bridge.m` now:
    Quit uses this same post-verification Rust protection/persistence boundary;
    only after it succeeds can AppKit accept termination without relaunching.
 3. Cancels ordinary AppKit termination during download/extraction/verification,
-   and rechecks a prepared update on ordinary Quit. This matters even with silent
-   automatic installation disabled: Sparkle installs prepared interactive updates
-   when the app exits. Other application delegate callbacks and existing
-   termination refusal are forwarded unchanged.
+   and rechecks a prepared update on ordinary Quit when install-on-quit is armed.
+   Other application delegate callbacks and existing termination refusal are
+   forwarded unchanged.
+   **Abnormal termination:** cooperative Quit runs the Rust editor guard before
+   Sparkle may replace the bundle. A crash, `kill`, force-quit, or logout that ends
+   the process without that guard can still let Sparkle install the prepared update
+   because the prepared installer observes process exit. Unsaved in-memory editor
+   buffers are not guaranteed to reach disk in that
+   case; recovery depends on the same draft/autosave paths Okilum already uses for
+   unexpected shutdown, not on the updater. Users who must not update until edits
+   are safe should keep the app open and resolve the Ready state explicitly.
 4. Cancels a superseded prepared installer using its public
    `SPUUserUpdateChoiceSkip` reply, waits for `didFinishUpdateCycleForUpdateCheck`,
    then starts a new Sparkle check synchronously inside that completion callback,
@@ -44,9 +51,9 @@ The production `TSUserDriver` in `crates/okilum-shell/src/updater/bridge.m` now:
 5. Cancels installation and reports an error if freshness cannot be established,
    the selected channel changes during verification, the eligible feed regresses,
    or the final editor guard refuses. It never deletes Sparkle caches or changes
-   source notes. A normal Quit that encounters a superseded update is refused
-   while Sparkle offers/downloads the replacement; it does not silently exit and
-   install the old archive.
+   source notes. Quit while install-on-quit is armed but the feed is superseded
+   cancels the staged build, downloads the newest eligible update in the
+   background, and re-arms install-on-quit for that build before Quit completes.
 
 The freshness probe is a controlled **metadata-only** `SPUUpdater`, not another
 installer. Its temporary bundle has a distinct installation identity but uses
@@ -272,3 +279,63 @@ running with About retry still enabled. The existing cancellation cases addition
 assert no retained retry, readiness, guard request or termination approval after
 Cancel. A GPUI regression draws and clicks the actual restored About action.
 These checks require normal hosted CI; they were not executed locally.
+
+
+## Older source behind a higher build number (#3769)
+
+A local Sprint build takes the next number above the published appcast. A
+hosted beta whose build number (`5000 + run number`) was reserved earlier, for
+an older main commit, can publish after that Sprint with a higher number, and
+Sparkle would then install older code over the newer Sprint build.
+
+The publisher cannot see what Sprint installed on a particular Mac, and
+refusing every superseded beta at publication would starve the beta channel
+while main keeps moving (`publication.snapshot_run`). So the installed build
+decides. Sprint writes `OkilumSourceAncestors` into `Info.plist`: the
+first-parent main commits its source contains, newest 256, excluding the
+source itself. The bridge refuses an appcast item whose `okilum:source` is in
+that list:
+
+- at discovery, through Sparkle's public `shouldProceedWithUpdate`
+  delegate method: the item is not offered or downloaded, and About reports
+  up to date (`OkilumUpdate/8` maps to the no-update path);
+- at Ready/Restart/Quit verification (`TSCheckFreshness`), because Sparkle
+  resumes an installer inherited from an earlier build without asking
+  `shouldProceedWithUpdate`. The prepared installer is cancelled with Skip.
+
+Builds without the key (hosted betas, whose feed order the publisher already
+keeps monotonic) and items without `okilum:source` behave as before. A beta
+of the same commit, or of a main commit newer than the Sprint's fork point,
+still installs. Sparkle owns all other selection.
+
+Hosted regressions: `older-source` installs version 1 with the fixture commit
+in its ancestry and offers version 2 built from it (uppercase, padded, to
+exercise normalization): no offer, no archive request, `report 0`, version 1
+still installed. `newer-source` is the positive control with a source outside
+the ancestry: the same lifecycle as `unchanged` installs version 2.
+
+## One run before install (#3797)
+
+macOS checks a published, notarized build before its first instruction. On an
+M4 this held the first launch after an update for 1.1–1.4 s. At verified Ready
+the bridge starts the unpacked update once with `--build-info`, so that wait
+passes while the person still works in the old version. The run needs the running
+app's designated requirement and the selected build's code hash and version, all
+checked on the suspended process. It gets its own
+state directory and none of the parent's `OKILUM_` variables. Two unpacked builds
+of the same version, or an entry that cannot be read, are ambiguous: nothing runs. The update shares a process
+group with a small guard that kills the group when Okilum closes its pipe or
+exits, so cancel, a new cycle, Quit and a crash all end the run without waiting.
+Its folder `okilum-update-warm-…` holds a lock for as long as Okilum looks after the
+run. If Okilum ended first, the next start or the next run removes the folder; it
+never follows links, crosses to another volume or touches a locked folder or one of
+any other name. A folder without a lock must be a day old (#4504).
+
+Hosted regressions: `warm-run` requires exactly one such run of version 2 before
+Restart, then installs it; its negative control removes the call. Every other
+scenario requires that no update ran: their ad-hoc signatures do not satisfy the
+requirement. `scripts/ci/sparkle-warm-run.py` holds the
+process at fixed points and checks each outcome by process id: a trusted run, a
+foreign signature, two matching builds, a build replaced after selection, cancel during the spawn and during the
+check, a stalled update, and Okilum exiting around a stalled or suspended one.
+The delay itself needs a notarized build and is not measured there.

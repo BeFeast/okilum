@@ -171,9 +171,6 @@ impl<D: StateDir, C: Connector> SupervisorLink<D, C> {
     pub fn scope(&self, binding: &Binding) -> Option<Scope> {
         discover(&self.store, binding, &self.connector, self.budget)
     }
-    pub fn detailed(&self, binding: &Binding) -> Discovered {
-        discover_detailed(&self.store, binding, &self.connector, self.budget)
-    }
     /// Share the caller's whole-operation deadline, without renewing its budget.
     pub fn detailed_until(&self, binding: &Binding, deadline: Instant) -> Discovered {
         discover_detailed_until(&self.store, binding, &self.connector, deadline)

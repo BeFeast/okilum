@@ -14,14 +14,18 @@ use std::{
 mod dashboard;
 mod linked;
 mod manager;
+mod reading;
 #[cfg(test)]
 mod snapshot_tests;
 pub use dashboard::{
-    close_t3_dashboard_chat, has_t3_dashboard_manager, inbox_manager_button,
-    note_t3_dashboard_rules_saved, open_t3_dashboard_topic, open_t3_project_in_desktop,
-    render_t3_dashboard, render_t3_dashboard_manager, reset_t3_dashboard,
-    sync_t3_dashboard_manager, sync_t3_dashboard_vault, viewing_t3_dashboard,
+    close_t3_dashboard_chat, has_t3_dashboard_manager, hides_t3_dashboard_manager,
+    inbox_manager_button, note_t3_dashboard_rules_saved, open_t3_dashboard_topic,
+    open_t3_project_in_desktop, render_t3_dashboard, render_t3_dashboard_manager,
+    reset_t3_dashboard, sync_t3_dashboard_manager, sync_t3_dashboard_vault, viewing_t3_dashboard,
 };
+
+/// Why [`picker_origin`] has no T3 to read, as opposed to a failed read.
+const NO_CONNECTION: &str = "Choose a T3 connection in Settings";
 
 #[derive(Default, PartialEq)]
 struct Snapshot {
@@ -37,8 +41,14 @@ pub struct Directory {
     pub entries: Vec<T3Entry>,
     pub error: Option<String>,
     pub active_id: Option<String>,
+    active_origin: Option<String>,
     // The root keeps its vault dashboard while the T3 directory is offline.
     vault_dashboard: Option<T3Entry>,
+    active_vault_dashboard: bool,
+    /// The name of the vault's Пульт when `.okilum/vault.json` sets
+    /// `start.dashboard` (#3582): the title bar, Projects and Quick Open
+    /// offer it only then.
+    pub start_dashboard: Option<String>,
     portfolio: Option<Portfolio>,
     portfolio_loaded: bool,
     portfolio_invalid: bool,
@@ -46,6 +56,8 @@ pub struct Directory {
     portfolio_load: Option<Task<()>>,
     portfolio_entries: Option<Vec<T3Entry>>,
     selected_portfolio_folder: Option<T3Entry>,
+    folder_manager_entry: Option<T3Entry>,
+    folder_manager_error: Option<&'static str>,
     projects: BTreeMap<String, okilum_t3::Project>,
     local_managers: BTreeSet<String>,
     manager_bindings: manager::Bindings,
@@ -60,6 +72,18 @@ pub struct Directory {
     rules_reread: dashboard::RulesReread,
     linked: BTreeMap<String, linked::Machine>,
     linked_discovery_error: Option<String>,
+    linked_loading: bool,
+    /// Linked computers whose first read on this connection still runs.
+    linked_pending: BTreeSet<String>,
+    shell_loaded: bool,
+    /// The current connection has read all threads once. `threads` itself also
+    /// holds the rows of the connection before it (#4266).
+    threads_read: bool,
+    /// The last attempt to read the primary T3's projects or threads failed.
+    threads_failed: bool,
+    /// Projects of the primary T3 whose thread list could not be read, by
+    /// T3's project id. The rows known from before stay in `threads`.
+    thread_errors: BTreeMap<String, String>,
     linked_retry: Option<futures::channel::mpsc::Sender<()>>,
     linked_worker: Option<Task<()>>,
     pub loading: bool,
@@ -75,6 +99,40 @@ pub struct Directory {
 }
 
 impl Directory {
+    /// The vault's Пульт is on screen.
+    pub fn viewing_vault_dashboard(&self) -> bool {
+        self.active_vault_dashboard && self.active_id.is_some()
+    }
+
+    pub fn active_workspace_view(
+        &self,
+        name: &str,
+    ) -> Option<okilum_shell_kit::reader_ui_state::WorkspaceView> {
+        use okilum_shell_kit::reader_ui_state::WorkspaceView;
+        self.active_id.as_ref().map(|id| {
+            if self.active_vault_dashboard {
+                WorkspaceView::VaultDashboard { name: name.into() }
+            } else {
+                WorkspaceView::T3Project {
+                    id: id.clone(),
+                    origin: self.active_origin.clone(),
+                }
+            }
+        })
+    }
+
+    pub fn workspace_project_available(
+        &self,
+        id: &str,
+        origin: Option<&str>,
+        vault: &Path,
+    ) -> bool {
+        self.origin.as_deref() == origin
+            && self
+                .entry(id)
+                .is_some_and(|entry| entry.vault_root.as_deref().is_none_or(|root| root == vault))
+    }
+
     pub fn uses_local_manager(&self) -> bool {
         self.active_id.as_ref().is_none_or(|id| {
             (self.portfolio_loaded || self.portfolio_load.is_none())
@@ -103,6 +161,11 @@ impl Directory {
         self.linked_retry.take();
         self.linked.clear();
         self.linked_discovery_error = None;
+        self.linked_loading = false;
+        self.linked_pending.clear();
+        self.shell_loaded = false;
+        self.folder_manager_entry = None;
+        self.folder_manager_error = None;
         self.gateway = None;
         self.client = None;
         self.identity = None;
@@ -112,6 +175,58 @@ impl Directory {
         self.topic_replies_observation = None;
         self.clear_activity();
         self.loading = false;
+    }
+
+    /// Stops the T3 connection but keeps what the dashboard read from the
+    /// vault and the rows of every computer: a reconnect must not blank its
+    /// cards (#4233, #4266). They count as unread until the new read is in.
+    fn stop_for_reconnect(&mut self) {
+        let vault = std::mem::take(&mut self.dashboard).vault_part();
+        let mut linked = std::mem::take(&mut self.linked);
+        for machine in linked.values_mut() {
+            machine.stop_loading();
+        }
+        self.stop();
+        self.dashboard = vault;
+        self.linked_pending = linked.keys().cloned().collect();
+        self.linked = linked;
+    }
+
+    /// Drops every row of the connected T3 and its linked computers, before
+    /// another server, or none, is read.
+    fn forget_server(&mut self) {
+        self.origin = None;
+        self.entries.clear();
+        self.projects.clear();
+        self.local_managers.clear();
+        self.manager_bindings.clear();
+        self.threads.clear();
+        self.thread_errors.clear();
+        self.threads_read = false;
+        self.threads_failed = false;
+        self.linked.clear();
+        self.linked_pending.clear();
+        self.linked_discovery_error = None;
+        // The vault's Пульт stays open without its T3 project.
+        if self.active_vault_dashboard && self.active_id.is_some() {
+            self.active_id = Some(VAULT_DASHBOARD_ID.to_owned());
+        }
+    }
+
+    /// The known threads of `projects`, to show until they are read again.
+    fn known_threads(
+        &self,
+        projects: &BTreeMap<String, okilum_t3::Project>,
+    ) -> BTreeMap<String, okilum_t3::stream::shell::Thread> {
+        self.threads
+            .iter()
+            .filter(|(_, thread)| {
+                projects
+                    .get(&thread.project_id)
+                    .is_some_and(catalog::visible)
+            })
+            .map(|(id, thread)| (id.clone(), thread.clone()))
+            .collect()
     }
 
     fn clear_activity(&mut self) {
@@ -137,13 +252,14 @@ pub fn resume_t3_picker_after_pairing<H: Host>(host: &mut H, cx: &mut Context<H>
 
 fn restart_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
     if host.navigation().t3.worker.is_some() {
-        host.navigation_mut().t3.stop();
+        host.navigation_mut().t3.stop_for_reconnect();
         ensure_t3_picker(host, cx);
     }
 }
 
 pub(super) fn retry_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
-    host.navigation_mut().t3.stop();
+    host.navigation_mut().t3.stop_for_reconnect();
+    dashboard::retry_vault(host, cx);
     ensure_t3_picker(host, cx);
 }
 
@@ -158,6 +274,11 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
     if host.navigation().t3.connection_changes.is_none() {
         host.navigation_mut().t3.connection_changes = Some(
             cx.observe_global::<reader_t3_settings::Connection>(|host: &mut H, cx| {
+                let chosen = &cx.global::<reader_t3_settings::Connection>().origin;
+                let directory = &mut host.navigation_mut().t3;
+                if chosen.is_some() && *chosen != directory.origin {
+                    directory.forget_server();
+                }
                 restart_t3_picker(host, cx);
             }),
         );
@@ -175,6 +296,11 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
     {
         let t3 = &mut host.navigation_mut().t3;
         t3.finished = false;
+        // A new worker reads everything again: until then nothing is known to
+        // be complete.
+        t3.threads_read = false;
+        t3.threads_failed = false;
+        t3.thread_errors.clear();
         t3.loading = t3.entries.is_empty();
     }
     sync_projects_picker(host, cx);
@@ -190,19 +316,27 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
             .spawn(async move { picker_origin(origin_state.as_deref()) })
             .await;
         let result: anyhow::Result<()> = async {
-            let environment = origin?;
+            let environment = match origin {
+                Ok(environment) => environment,
+                Err(error) => {
+                    this.update(cx, |host, _| {
+                        let directory = &mut host.navigation_mut().t3;
+                        if directory.epoch == epoch && error.to_string() == NO_CONNECTION {
+                            directory.forget_server();
+                        }
+                    })?;
+                    return Err(error);
+                }
+            };
             this.update(cx, |host, cx| {
                 let changed = {
                     let directory = &mut host.navigation_mut().t3;
                     if directory.epoch == epoch
                         && directory.origin.as_ref() != Some(&environment.origin())
                     {
+                        directory.forget_server();
                         directory.origin = Some(environment.origin());
-                        directory.entries.clear();
-                        directory.projects.clear();
-                        directory.local_managers.clear();
-                        directory.manager_bindings.clear();
-                        directory.threads.clear();
+                        directory.loading = true;
                         true
                     } else {
                         false
@@ -243,6 +377,9 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
             #[cfg(not(any(test, feature = "test-support")))]
             let fixture = None;
             let alias = environment.alias.clone();
+            let primary = RowOrigin::Primary {
+                this_machine: environment.is_loopback(),
+            };
             let gateway = this
                 .update(cx, |_, cx| {
                     picker_gateway(environment, fixture, access.clone(), cx)
@@ -280,6 +417,10 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
             let mut paths = PathCache::default();
             if let Ok(projects) = projects.as_ref() {
                 catalog.replace_projects(projects.clone());
+                // This list has no threads yet: keep the known ones (#4266).
+                catalog.threads = this.update(cx, |host, _| {
+                    host.navigation().t3.known_threads(&catalog.projects)
+                })?;
                 let rows = make_snapshot_cached(
                     cx.background_executor(),
                     Some(&alias),
@@ -287,7 +428,7 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                     state.clone(),
                     open_vaults.clone(),
                     &catalog,
-                    None,
+                    &primary,
                     &mut paths,
                 )
                 .await;
@@ -299,20 +440,36 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                 let projects = projects?;
                 // MCP-only connections have a one-time summary from t3_thread_list.
                 // A native connection gets the same directory in one shell snapshot.
-                catalog.threads = cx
+                let mut threads = std::mem::take(&mut catalog.threads);
+                let errors;
+                (catalog.threads, errors) = cx
                     .background_executor()
                     .spawn(async move {
-                        let mut threads = std::collections::BTreeMap::new();
+                        let mut errors = BTreeMap::new();
                         for project in projects.into_iter().filter(catalog::visible) {
-                            if !access.allowed() {
-                                break;
-                            }
-                            for row in gateway.picker_threads(&project.id).unwrap_or_default() {
-                                let thread = summary_thread(row, &project.id);
-                                threads.insert(thread.id.clone(), thread);
+                            let rows = if access.allowed() {
+                                gateway.picker_threads(&project.id)
+                            } else {
+                                Err(okilum_t3::GatewayError::NotConnected)
+                            };
+                            match rows {
+                                Ok(rows) => {
+                                    threads.retain(
+                                        |_, thread: &mut okilum_t3::stream::shell::Thread| {
+                                            thread.project_id != project.id
+                                        },
+                                    );
+                                    threads.extend(rows.into_iter().map(|row| {
+                                        let thread = summary_thread(row, &project.id);
+                                        (thread.id.clone(), thread)
+                                    }));
+                                }
+                                Err(error) => {
+                                    errors.insert(project.id, linked::one_line(&error));
+                                }
                             }
                         }
-                        threads
+                        (threads, errors)
                     })
                     .await;
                 let rows = make_snapshot_cached(
@@ -322,11 +479,16 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                     state.clone(),
                     open_vaults.clone(),
                     &catalog,
-                    None,
+                    &primary,
                     &mut paths,
                 )
                 .await;
                 this.update(cx, |host, cx| {
+                    let directory = &mut host.navigation_mut().t3;
+                    if directory.epoch == epoch {
+                        directory.threads_read = true;
+                        directory.thread_errors = errors;
+                    }
                     publish_t3_picker(
                         host,
                         epoch,
@@ -408,11 +570,16 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                                     state.clone(),
                                     open_vaults.clone(),
                                     &catalog,
-                                    None,
+                                    &primary,
                                     &mut paths,
                                 )
                                 .await;
                                 this.update(cx, |host, cx| {
+                                    let directory = &mut host.navigation_mut().t3;
+                                    if directory.epoch == epoch {
+                                        directory.shell_loaded = true;
+                                        directory.threads_read = true;
+                                    }
                                     publish_t3_picker(host, epoch, Some(rows), None, cx)
                                 })?;
                             }
@@ -533,6 +700,7 @@ pub fn fixture_t3_projects<H: Host>(host: &mut H, projects: &[(&str, &str)], cx:
                 vault_name: None,
                 linked_vault_issue: None,
                 workspace_root: Some(folder.to_string_lossy().into_owned()),
+                local_workspace: None,
                 sort_name: None,
                 cadence: None,
                 archived: false,
@@ -560,6 +728,75 @@ pub fn fixture_t3_projects<H: Host>(host: &mut H, projects: &[(&str, &str)], cx:
 
 const VAULT_DASHBOARD_ID: &str = "vault-dashboard/";
 
+/// Reads `start.dashboard` off the UI thread and keeps the Пульт's name, so
+/// the title bar, Projects and Quick Open can offer it (#3582).
+pub fn load_vault_dashboard_name<H: Host>(host: &mut H, cx: &mut Context<H>) {
+    if host.is_single_file() || !reader_features::enabled(reader_features::Feature::Agents, cx) {
+        return;
+    }
+    let root = host.vault_root().to_path_buf();
+    cx.spawn(async move |this, cx| {
+        let read_root = root.clone();
+        let name = cx
+            .background_executor()
+            .spawn(
+                async move { okilum_core::vault_descriptor::start_project_dashboard(&read_root) },
+            )
+            .await;
+        let _ = this.update(cx, |host: &mut H, cx| {
+            if host.vault_root() == root && host.navigation().t3.start_dashboard != name {
+                host.navigation_mut().t3.start_dashboard = name;
+                cx.notify();
+            }
+        });
+    })
+    .detach();
+}
+
+/// Opens the vault's Пульт from anywhere: the title-bar button, the
+/// OpenVaultDashboard shortcut, Projects, Quick Open and `okilum://dashboard`
+/// (#3582). The descriptor is read again, so a just-added `start.dashboard`
+/// works without a restart. The open note stays as it was: leaving the
+/// Пульт shows it again.
+pub fn open_vault_dashboard<H: Host>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
+    if host.is_single_file() {
+        return;
+    }
+    if !reader_features::enabled(reader_features::Feature::Agents, cx) {
+        host.set_link_notice("The Dashboard is part of Agents; turn on Agents in Settings.".into());
+        cx.notify();
+        return;
+    }
+    host.cancel_workspace_restore();
+    let root = host.vault_root().to_path_buf();
+    let generation = host.navigation().generation;
+    cx.spawn_in(window, async move |this, cx| {
+        let read_root = root.clone();
+        let name = cx
+            .background_executor()
+            .spawn(async move { okilum_core::vault_descriptor::start_project_dashboard(&read_root) })
+            .await;
+        let _ = this.update_in(cx, |host: &mut H, window, cx| {
+            if host.vault_root() != root || host.navigation().generation != generation {
+                return;
+            }
+            host.navigation_mut().t3.start_dashboard.clone_from(&name);
+            match name {
+                Some(name) => {
+                    host.close_project_switcher(window, cx);
+                    start_vault_dashboard(host, name, window, cx);
+                }
+                None => host.set_link_notice(
+                    "This vault has no Dashboard: set \"start\": {\"dashboard\": true} in .okilum/vault.json."
+                        .into(),
+                ),
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
 pub fn start_vault_dashboard<H: Host>(
     host: &mut H,
     name: String,
@@ -586,6 +823,7 @@ pub fn start_vault_dashboard<H: Host>(
         vault_name: None,
         linked_vault_issue: None,
         workspace_root: Some(root.to_string_lossy().into_owned()),
+        local_workspace: None,
         sort_name: None,
         cadence: None,
         archived: false,
@@ -603,6 +841,7 @@ pub fn start_vault_dashboard<H: Host>(
         },
     });
     enter_t3_project(host, &target, window, cx);
+    host.navigation_mut().t3.active_vault_dashboard = true;
     ensure_t3_picker(host, cx);
 }
 
@@ -634,8 +873,11 @@ pub fn enter_t3_project<H: Host>(host: &mut H, id: &str, window: &mut Window, cx
         };
         let project = entry.project.clone();
         nav.t3.selected_portfolio_folder = portfolio::is_folder_entry(id).then(|| entry.clone());
+        nav.t3.folder_manager_entry = None;
         nav.generation = nav.generation.wrapping_add(1);
         nav.t3.active_id = Some(id.to_owned());
+        nav.t3.active_origin.clone_from(&nav.t3.origin);
+        nav.t3.active_vault_dashboard = false;
         nav.t3.dashboard = Default::default();
         project
     };
@@ -667,6 +909,7 @@ fn publish_t3_picker<H: Host>(
             return;
         }
         directory.loading = false;
+        directory.threads_failed = snapshot.is_none() && error.is_some();
         if let Some(snapshot) = snapshot {
             directory.entries = snapshot.entries;
             directory.projects = snapshot.projects;
@@ -736,7 +979,7 @@ fn set_topic_reply_connection<H: Host>(
     }
 }
 
-fn picker_origin(state: Option<&Path>) -> anyhow::Result<okilum_t3::Environment> {
+pub(crate) fn picker_origin(state: Option<&Path>) -> anyhow::Result<okilum_t3::Environment> {
     if let Some(origin) = project::prefill_app_browser_origin(state)? {
         return okilum_t3::Environment::new("app", &origin);
     }
@@ -749,10 +992,10 @@ fn picker_origin(state: Option<&Path>) -> anyhow::Result<okilum_t3::Environment>
             return okilum_t3::Environment::new(alias, origin);
         }
     }
-    anyhow::bail!("Choose a T3 connection in Settings");
+    anyhow::bail!(NO_CONNECTION);
 }
 
-fn picker_gateway(
+pub(crate) fn picker_gateway(
     environment: okilum_t3::Environment,
     fixture: Option<Arc<dyn okilum_t3::ManagerGateway>>,
     access: okilum_t3::NetworkAccess,
@@ -823,6 +1066,27 @@ impl PathCache {
     }
 }
 
+/// Where the rows of one snapshot come from. Only rows from a T3 server on
+/// this machine carry workspace evidence for automatic portfolio matching
+/// (`docs/projects-picker-fallback.md`).
+#[derive(Clone, Debug)]
+enum RowOrigin {
+    /// The primary connection; `this_machine` when its host is loopback.
+    Primary {
+        this_machine: bool,
+    },
+    Linked(okilum_t3::ServerIdentity),
+}
+
+impl RowOrigin {
+    fn peer(&self) -> Option<&okilum_t3::ServerIdentity> {
+        match self {
+            Self::Primary { .. } => None,
+            Self::Linked(identity) => Some(identity),
+        }
+    }
+}
+
 async fn make_snapshot(
     executor: &gpui::BackgroundExecutor,
     alias: Option<&str>,
@@ -830,7 +1094,7 @@ async fn make_snapshot(
     state: Option<PathBuf>,
     open_vaults: Vec<PathBuf>,
     catalog: &catalog::Catalog,
-    peer: Option<okilum_t3::ServerIdentity>,
+    origin: &RowOrigin,
 ) -> Snapshot {
     make_snapshot_cached(
         executor,
@@ -839,7 +1103,7 @@ async fn make_snapshot(
         state,
         open_vaults,
         catalog,
-        peer,
+        origin,
         &mut PathCache::default(),
     )
     .await
@@ -853,7 +1117,7 @@ async fn make_snapshot_cached(
     state: Option<PathBuf>,
     open_vaults: Vec<PathBuf>,
     catalog: &catalog::Catalog,
-    peer: Option<okilum_t3::ServerIdentity>,
+    origin: &RowOrigin,
     paths: &mut PathCache,
 ) -> Snapshot {
     let threads = catalog.threads.clone();
@@ -897,6 +1161,7 @@ async fn make_snapshot_cached(
     }
     let vault = vault.to_owned();
     let alias = alias.map(str::to_owned);
+    let origin = origin.clone();
     let inputs = (open_vaults, state);
     let mut cache = std::mem::take(paths);
     if !cache.fresh(&inputs) {
@@ -926,16 +1191,14 @@ async fn make_snapshot_cached(
             let works = projects
                 .into_iter()
                 .map(|row| {
-                    let work = match cache.rows.remove(&row.id) {
-                        Some((cached, work)) if cached == row => work,
-                        _ => path_work(
-                            &vault,
-                            &cache.known_vaults,
-                            alias.as_deref(),
-                            peer.as_ref(),
-                            &row,
-                        ),
-                    };
+                    let work = reuse_or_redo(
+                        cache.rows.remove(&row.id),
+                        &vault,
+                        &cache.known_vaults,
+                        alias.as_deref(),
+                        &origin,
+                        &row,
+                    );
                     rows.insert(row.id.clone(), (row, work.clone()));
                     work
                 })
@@ -975,14 +1238,49 @@ async fn make_snapshot_cached(
     }
 }
 
+/// The path work for `row`: the cached work while the row is unchanged, with
+/// its rule A4 workspace evidence checked against the file system again, so
+/// a workspace removed or retargeted since stops matching at once.
+fn reuse_or_redo(
+    cached: Option<(okilum_t3::Project, PathWork)>,
+    vault: &Path,
+    known_vaults: &[PathBuf],
+    alias: Option<&str>,
+    origin: &RowOrigin,
+    row: &okilum_t3::Project,
+) -> PathWork {
+    match cached {
+        Some((cached, mut work)) if &cached == row => {
+            work.entry.local_workspace =
+                local_workspace(vault, origin, row, work.entry.local_workspace.take());
+            work
+        }
+        _ => path_work(vault, known_vaults, alias, origin, row),
+    }
+}
+
+/// Rule A4 evidence: only a workspace on this machine, canonical, so a
+/// symlink counts where its files live (`docs/projects-picker-fallback.md`).
+fn local_workspace(
+    vault: &Path,
+    origin: &RowOrigin,
+    row: &okilum_t3::Project,
+    previous: Option<portfolio::LocalWorkspace>,
+) -> Option<portfolio::LocalWorkspace> {
+    matches!(origin, RowOrigin::Primary { this_machine: true })
+        .then(|| portfolio::LocalWorkspace::read(&row.workspace_root, vault, previous))
+        .flatten()
+}
+
 /// The file-system work for one T3 project row; see [`PathCache`].
 fn path_work(
     vault: &Path,
     known_vaults: &[PathBuf],
     alias: Option<&str>,
-    peer: Option<&okilum_t3::ServerIdentity>,
+    origin: &RowOrigin,
     row: &okilum_t3::Project,
 ) -> PathWork {
+    let peer = origin.peer();
     let (resolved, linked_vault_issue) = if peer.is_none() {
         (catalog::resolve_vault(vault, known_vaults, row), None)
     } else {
@@ -992,6 +1290,8 @@ fn path_work(
         }
     };
     let archived = portfolio::archived_workspace(&row.workspace_root, resolved.as_ref());
+    // Display above and below stays the same for every origin.
+    let local_workspace = local_workspace(vault, origin, row, None);
     let folder = resolved.as_ref().map(|v| v.folder.clone());
     let vault_root = resolved.as_ref().map(|v| v.root.clone());
     let vault_name = resolved.as_ref().map(|v| v.name.clone());
@@ -1065,6 +1365,7 @@ fn path_work(
             vault_name,
             linked_vault_issue,
             workspace_root: Some(workspace_root.clone()),
+            local_workspace,
             cadence: None,
             archived,
             project: Project {

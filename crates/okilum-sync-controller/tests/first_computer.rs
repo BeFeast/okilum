@@ -46,11 +46,24 @@ fn issue2589_listener_failure_retains_os_cause_and_disabled_access_stays_revoked
         .unwrap_err();
     assert!(format!("{error:#}").contains("cannot start LAN pairing listener"));
     assert!(error.downcast_ref::<std::io::Error>().is_some());
+    let lan: std::net::IpAddr = "192.0.2.10".parse()?;
     assert!(
-        controller.begin_pairing("Mac")?.offer_url.is_some(),
-        "fresh enabled lease permits real-interface pairing"
+        controller
+            .begin_pairing_with_lan_address("Mac", || Ok(lan))?
+            .offer_url
+            .is_some(),
+        "fresh enabled lease permits pairing with an active LAN address"
     );
     access.revoke();
+    assert_eq!(
+        controller
+            .begin_pairing_with_lan_address("Mac", || unreachable!(
+                "revoked access must fail before LAN selection"
+            ))
+            .unwrap_err()
+            .to_string(),
+        "Sync is disabled"
+    );
     assert_eq!(
         controller.begin_pairing("Mac").unwrap_err().to_string(),
         "Sync is disabled"

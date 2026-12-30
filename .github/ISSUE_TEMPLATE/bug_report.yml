@@ -19,7 +19,7 @@ body:
     attributes:
       label: Version info
       description: >-
-        In Okilum open Settings → About and click **Copy** next to the version line
+        In Okilum open Settings → Updates and About and click **Copy** next to the version line
         (or ⋯ → Copy version info; on macOS Help → Copy Version Info), then paste it here.
         It names the version, build, update channel, OS and architecture.
       placeholder: "Okilum 0.1.10467 (build 10467, beta channel) — macOS 15.6 arm64 — app in /Applications — source beed5ef1"
@@ -46,7 +46,7 @@ body:
     id: channel
     attributes:
       label: Update channel
-      description: Settings → About shows it after the version (for example «Stable channel»).
+      description: Settings → Updates and About shows it after the version (for example «Stable channel»).
       options:
         - Stable
         - Beta

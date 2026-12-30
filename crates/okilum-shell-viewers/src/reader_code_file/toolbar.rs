@@ -273,6 +273,12 @@ impl CodePreview {
                 };
             }
         }
+        if let Some(reason) = &self.encoding_reason {
+            return StatusLine {
+                text: reason.clone().into(),
+                ..Default::default()
+            };
+        }
         let Some(raw) = &self.raw_document else {
             return StatusLine::default();
         };

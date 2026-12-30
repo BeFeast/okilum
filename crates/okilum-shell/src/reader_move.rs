@@ -1,5 +1,8 @@
 //! Explicit rename/move with lossless link previews and revision-bound application.
 use super::*;
+/// Entry points for the rename/move integration harness (#4047, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;
 use gpui_component::{notification::Notification, WindowExt};
 use okilum_core::{
     file_editor::{EditorLock, FileEditor},
@@ -7,133 +10,26 @@ use okilum_core::{
     note_move::MovePlan,
 };
 
-pub(super) fn display_name(path: &str) -> String {
-    let path = Path::new(path);
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    name.strip_suffix(".md").unwrap_or(&name).to_owned()
-}
-
-fn move_message(from: &str, to: &str, links: Option<&Preview>) -> String {
-    let mut message = if Path::new(from).parent() == Path::new(to).parent() {
-        format!(
-            "Renamed to {}",
-            if links.is_some_and(|p| p.directory.is_some()) {
-                Path::new(to)
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned()
-            } else {
-                display_name(to)
-            }
-        )
-    } else {
-        let parent = Path::new(to).parent().unwrap_or(Path::new(""));
-        let folder = if parent.as_os_str().is_empty() {
-            "Home".into()
-        } else {
-            parent
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned()
-        };
-        let notes = links
-            .filter(|preview| preview.directory.is_some())
-            .map(|preview| {
-                preview
-                    .editor_paths()
-                    .iter()
-                    .filter(|path| {
-                        Path::new(path).starts_with(from)
-                            && Path::new(path)
-                                .extension()
-                                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
-                    })
-                    .count()
-            })
-            .unwrap_or(0);
-        if notes > 0 {
-            format!(
-                "Moved {notes} {}",
-                if notes == 1 { "note" } else { "notes" }
-            )
-        } else {
-            format!("Moved to {folder}")
-        }
-    };
-    if let Some(links) = links.filter(|p| !p.changes.is_empty()) {
-        message.push_str(&format!(
-            " · updated {} {}",
-            links.changes.len(),
-            if links.changes.len() == 1 {
-                "link"
-            } else {
-                "links"
-            }
-        ));
-    }
-    message
-}
-
-/// Notes whose links stayed unchanged, listed once each with folder context.
-/// Repeated unresolved occurrences in one note collapse into one line.
-/// `moved` names notes at their post-move paths, for feedback shown after the
-/// move applied; the pre-move review keeps the source paths.
-fn link_review_names(preview: &Preview, moved: bool) -> Vec<String> {
-    let paths: std::collections::BTreeSet<_> = preview
-        .skipped
-        .iter()
-        .map(|s| &s.path)
-        .chain(preview.skipped_files.iter().map(|s| &s.path))
-        .map(|path| {
-            if moved {
-                okilum_core::link_rewrite::moved_path(path, &preview.from, &preview.to)
-            } else {
-                path.clone()
-            }
-        })
-        .collect();
-    paths
-        .iter()
-        .map(|path| {
-            Path::new(path)
-                .with_extension("")
-                .components()
-                .map(|part| part.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join(" › ")
-        })
-        .collect()
-}
-
-/// Result-toast disclosure, shown only after the move applied.
-fn move_link_review(preview: &Preview) -> Option<String> {
-    let names = link_review_names(preview, true);
-    (!names.is_empty()).then(|| {
-        format!(
-            "Some links could not be updated. Review these notes:\n{}",
-            names.join("\n")
-        )
-    })
-}
-
-fn undo_message(from: &str, to: &str) -> &'static str {
-    if Path::new(from).parent() == Path::new(to).parent() {
-        "Rename undone"
-    } else {
-        "Move undone"
-    }
-}
-
-fn needs_move_confirmation(preview: &Preview) -> bool {
-    // Unresolved links are information, not writes to approve (#722): note
-    // renames and folder moves apply at once with the journal and Undo. Only a
-    // large rewrite of other notes' links keeps its explicit review.
-    preview.directory.is_none() && preview.affected_paths().len() > 20
-}
+pub(super) use okilum_shell_text::reader_move::display_name;
+use okilum_shell_text::reader_move::{
+    move_link_review, move_message, needs_move_confirmation, refusal, rename_destination,
+    undo_message,
+};
+use okilum_shell_text::reader_move_preview_ui as move_preview_ui;
 
 struct MoveProgress;
+
+fn progress(message: &'static str) -> Notification {
+    Notification::new()
+        .id::<MoveProgress>()
+        .message(message)
+        .autohide(false)
+        .placement(Anchor::BottomRight)
+}
+
+/// A move waits 30 s at most for the notes it may touch to be saved.
+pub(super) const SAVE_POLL: Duration = Duration::from_millis(50);
+pub(super) const SAVE_POLLS: usize = 600;
 
 struct PendingMove {
     links: Preview,
@@ -160,63 +56,35 @@ pub(super) struct Renaming {
 }
 
 impl Reader {
-    fn enable_rename(&mut self, cx: &mut Context<Self>) {
+    fn set_rename_disabled(&self, disabled: bool, cx: &mut Context<Self>) {
         if let Some(rename) = &self.renaming {
             rename
                 .input
-                .update(cx, |input, cx| input.set_disabled(false, cx));
+                .update(cx, |input, cx| input.set_disabled(disabled, cx));
         }
     }
 
-    fn rename_error(&mut self, message: String, cx: &mut Context<Self>) {
-        self.complete_batch_item(Err(message.clone()));
-        let operation = if self.renaming.is_some() {
-            "rename"
-        } else {
-            "move"
-        };
-        let path = self
+    fn focus_after_header_rename(&self, window: &mut Window, cx: &mut App) {
+        if self
             .renaming
             .as_ref()
-            .map_or(self.pane.current_rel.as_str(), |r| r.path.as_str());
+            .is_some_and(|r| r.in_header && r.input.focus_handle(cx).is_focused(window))
+        {
+            self.focus_document(window, cx);
+        }
+    }
+
+    /// The name field keeps the focus: the next keys correct the name and must
+    /// not reach the note.
+    fn rename_error(&mut self, message: String, cx: &mut Context<Self>) {
+        self.complete_batch_item(Err(message.clone()));
+        let (operation, path) = match &self.renaming {
+            Some(r) => ("rename", r.path.as_str()),
+            None => ("move", self.pane.current_rel.as_str()),
+        };
         self.trace_file_operation(operation, "failed", path, Some(&message), cx);
-        let message =
-            if let Some(notice) = reader_diagnostics::cloud_file_operation_notice(&message) {
-                notice.to_owned()
-            } else if message.contains("exist") || message.contains("already occupied") {
-                "This name is already in use.".to_owned()
-            } else if message.contains("Restore and save") {
-                "Restore and save the draft first.".to_owned()
-            } else if message.contains("Open it from Inbox again") {
-                "The note changed. Open it from Inbox again.".to_owned()
-            } else if message.contains("stale") || message.contains("changed") {
-                if self.renaming.is_some() {
-                    "Files changed. Try renaming again."
-                } else {
-                    "Files changed. Try moving again."
-                }
-                .to_owned()
-            } else if message.contains("unsaved") {
-                "Save or discard unsaved edits first.".to_owned()
-            } else if message.contains("inside")
-                || message.contains("relative")
-                || message.contains("component")
-            {
-                if self.renaming.is_some() {
-                    "Choose a name inside this vault."
-                } else {
-                    "Choose a destination inside this vault."
-                }
-                .to_owned()
-            } else {
-                if self.renaming.is_some() {
-                    "Could not rename. Check recovery."
-                } else {
-                    "Could not move. Check recovery."
-                }
-                .to_owned()
-            };
-        self.enable_rename(cx);
+        let message = refusal(&message, self.renaming.is_some());
+        self.set_rename_disabled(false, cx);
         if let Some(rename) = self.renaming.as_mut() {
             rename.error_input = Some(rename.input.read(cx).value().to_string());
             rename.error = Some(message);
@@ -478,14 +346,12 @@ impl Reader {
             );
             return;
         }
-        let in_header = self.renaming.as_ref().is_some_and(|r| r.in_header);
-        self.renaming = None;
+        self.focus_after_header_rename(window, cx);
+        let tree = self.renaming.take().is_some_and(|r| !r.in_header);
         // Ending an inline rename is not document navigation. Keep the selected
         // folder's expansion instead of revealing its open descendant again.
         self.tree_revealed = self.selected_file().to_owned();
-        if in_header {
-            self.focus_handle.focus(window, cx);
-        } else {
+        if tree {
             self.tree_focus.focus(window, cx);
         }
         cx.notify();
@@ -514,25 +380,7 @@ impl Reader {
             cx.notify();
             return;
         }
-        let mut destination = if value.contains('/') {
-            PathBuf::from(&value)
-        } else {
-            Path::new(&from)
-                .parent()
-                .unwrap_or(Path::new(""))
-                .join(&value)
-        };
-        if !rename.directory
-            && !destination
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
-        {
-            let name = destination
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy();
-            destination.set_file_name(format!("{name}.md"));
-        }
+        let destination = rename_destination(&from, &value, rename.directory);
         if rename.root == self.vault_root && destination == Path::new(&from) {
             self.cancel_rename(window, cx);
             return;
@@ -543,27 +391,14 @@ impl Reader {
             self.start_move_preview(&self.vault_root.join(&destination), &from, None, window, cx)
         };
         match result {
-            Ok(()) => {
-                if let Some(rename) = &self.renaming {
-                    rename
-                        .input
-                        .update(cx, |input, cx| input.set_disabled(true, cx));
-                }
-            }
-            Err(error) => {
-                self.rename_error(format!("{error:#}"), cx);
-            }
+            Ok(()) => self.set_rename_disabled(true, cx),
+            Err(error) => self.rename_error(format!("{error:#}"), cx),
         }
         cx.notify();
     }
 
     pub(super) fn remap_move_sidebar(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
-        for path in &mut self.sidebar.pinned {
-            *path = okilum_core::link_rewrite::moved_path(path, from, to);
-        }
-        for (path, _) in &mut self.sidebar.recent {
-            *path = okilum_core::link_rewrite::moved_path(path, from, to);
-        }
+        self.sidebar.follow_move(from, to);
         self.tree_revealed = okilum_core::link_rewrite::moved_path(&self.tree_revealed, from, to);
         self.save_sidebar(cx);
     }
@@ -585,17 +420,60 @@ impl Reader {
             !self.loading.as_ref().is_some_and(|l| l.active),
             "Wait for loading to finish"
         );
+        self.check_active_editor(from, cx)?;
+        if !self.save_editors_for_move(true, cx) {
+            return self.prepare_move_preview(destination, from, expected, window, cx);
+        }
+        // Unsaved text of the other panes is written first, on its worker (#4440).
+        self.note_move_pending = true;
+        window.push_notification(progress("Saving unsaved edits first…"), cx);
+        let root = self.vault_root.clone();
+        let destination = destination.to_owned();
+        let from = from.to_owned();
+        cx.spawn_in(window, async move |this, cx| {
+            for _ in 0..SAVE_POLLS {
+                let saving = this.update(cx, |r, cx| r.save_editors_for_move(false, cx));
+                if !saving.unwrap_or(false) {
+                    break;
+                }
+                cx.background_executor().timer(SAVE_POLL).await;
+            }
+            let _ = this.update_in_own_window(cx, |this, window, cx| {
+                window.remove_notification::<MoveProgress>(cx);
+                this.note_move_pending = false;
+                let result = if this.vault_root == root {
+                    this.prepare_move_preview(&destination, &from, expected, window, cx)
+                } else {
+                    Err(anyhow::anyhow!("The open vault changed; start again"))
+                };
+                if let Err(error) = result {
+                    this.rename_error(format!("{error:#}"), cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        Ok(())
+    }
+
+    fn prepare_move_preview(
+        &mut self,
+        destination: &Path,
+        from: &str,
+        expected: Option<[u8; 32]>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
         self.check_move_editors(&[from.to_owned()], cx)?;
-        let directory = std::fs::symlink_metadata(self.vault_root.join(from))?.is_dir();
-        let other_source_editor = from == self.pane.current_rel && self.source_has_other_editor(cx);
+        let metadata = std::fs::symlink_metadata(self.vault_root.join(from))?;
+        let directory = metadata.is_dir();
+        let link = metadata.file_type().is_symlink();
+        let edited = self.edited_in_any_pane(from, cx);
         let state = self
             .session_directory
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("No recovery storage is available"))?;
-        let guard = if !directory
-            && (from != self.pane.current_rel || self.pane.editing.is_none())
-            && !other_source_editor
-        {
+        let guard = if !directory && !link && !edited {
             let editor =
                 FileEditor::open(&self.vault_root.join(from), &state.join("editor-drafts"))?;
             anyhow::ensure!(
@@ -617,7 +495,7 @@ impl Reader {
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("Use a UTF-8 filename"))?;
         let to = okilum_core::vault::note_path(relative);
-        if !directory {
+        if !directory && !link {
             MovePlan::prepare(&self.vault_root, Path::new(from), Path::new(&to))?;
         }
         let destination_guard =
@@ -634,20 +512,16 @@ impl Reader {
         self.move_notice_generation = self.move_notice_generation.wrapping_add(1);
         let button_cancel = cancel.clone();
         window.push_notification(
-            Notification::new()
-                .id::<MoveProgress>()
-                .message(if Path::new(&from).parent() == Path::new(&to).parent() {
-                    "Preparing rename…"
-                } else {
-                    "Preparing move…"
-                })
-                .autohide(false)
-                .placement(Anchor::BottomRight)
-                .action(move |_, _, cx| {
-                    let cancel = button_cancel.clone();
-                    reader_icon_button("cancel-move-scan", IconName::Close, "Cancel", cx)
-                        .on_click(move |_, _, _| cancel.cancel())
-                }),
+            progress(if Path::new(&from).parent() == Path::new(&to).parent() {
+                "Preparing rename…"
+            } else {
+                "Preparing move…"
+            })
+            .action(move |_, _, cx| {
+                let cancel = button_cancel.clone();
+                reader_icon_button("cancel-move-scan", IconName::Close, "Cancel", cx)
+                    .on_click(move |_, _, _| cancel.cancel())
+            }),
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
@@ -665,7 +539,7 @@ impl Reader {
                 )
                 .and_then(|preview| {
                     if let Some(hash) = expected {
-                        preview.check_source_hash(hash)?;
+                        preview.check_inbox_revision(hash)?;
                     }
                     Ok(preview)
                 });
@@ -685,7 +559,7 @@ impl Reader {
                     if cancel.check().is_err() {
                         this.complete_batch_item(Err("Move cancelled.".into()));
                         this.note_move_pending = false;
-                        this.enable_rename(cx);
+                        this.set_rename_disabled(false, cx);
                         cx.notify();
                         return None;
                     }
@@ -736,7 +610,7 @@ impl Reader {
                         this.finish_move(pending, update, window, cx);
                     } else {
                         this.complete_batch_item(Err("Move cancelled.".into()));
-                        this.enable_rename(cx);
+                        this.set_rename_disabled(false, cx);
                     }
                     cx.notify();
                 });
@@ -752,118 +626,7 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (PendingMove, async_channel::Receiver<Option<bool>>) {
-        let (send, receive) = async_channel::bounded(1);
-        let display = pending.links.clone();
-        let expanded = Rc::new(std::cell::Cell::new(false));
-        let unchanged_expanded = Rc::new(std::cell::Cell::new(false));
-        window.open_dialog(cx, move |dialog, _, _| {
-            let cancel = send.clone();
-            let update = send.clone();
-            let close = send.clone();
-            let enter = send.clone();
-            let paths: std::collections::BTreeSet<_> =
-                display.changes.iter().map(|c| c.path.clone()).collect();
-            let names: Vec<_> = paths.iter().map(|path| display_name(path)).collect();
-            let skipped = link_review_names(&display, false);
-            let show_unchanged = unchanged_expanded.get();
-            let toggle_unchanged = unchanged_expanded.clone();
-            let show_all = expanded.get();
-            let toggle = expanded.clone();
-            let moving = Path::new(&display.from).parent() != Path::new(&display.to).parent();
-            let action = if moving { "Move" } else { "Rename" };
-            dialog
-                .title(format!("{action} {}?", display_name(&display.to)))
-                .width(px(440.))
-                .overlay_closable(false)
-                .on_ok(move |_, _, _| {
-                    let _ = enter.try_send(Some(true));
-                    true
-                })
-                .on_close(move |_, _, _| {
-                    let _ = close.try_send(None);
-                })
-                .child(
-                    v_flex()
-                        .id("move-sheet-notes")
-                        .max_h(px(300.))
-                        .overflow_y_scroll()
-                        .gap_2()
-                        .when(!names.is_empty(), |d| {
-                            d.child(if paths.len() == 1 {
-                                "Links will be updated in 1 note".to_string()
-                            } else {
-                                format!("Links will be updated in {} notes", paths.len())
-                            })
-                        })
-                        .children(
-                            names
-                                .iter()
-                                .take(if show_all { usize::MAX } else { 5 })
-                                .map(|name| div().text_size(px(14.)).child(name.clone())),
-                        )
-                        .when(names.len() > 5, |d| {
-                            d.child(
-                                Button::new("move-more-notes")
-                                    .ghost()
-                                    .small()
-                                    .label(if show_all {
-                                        "Show less".into()
-                                    } else {
-                                        format!("+{} more", names.len() - 5)
-                                    })
-                                    .on_click(move |_, window, _| {
-                                        toggle.set(!toggle.get());
-                                        window.refresh();
-                                    }),
-                            )
-                        })
-                        .when(!skipped.is_empty(), |d| {
-                            d.child(
-                                Button::new("move-unchanged-details")
-                                    .ghost()
-                                    .small()
-                                    .icon(if show_unchanged {
-                                        IconName::ChevronDown
-                                    } else {
-                                        IconName::ChevronRight
-                                    })
-                                    .label("Links not updated")
-                                    .on_click(move |_, window, _| {
-                                        toggle_unchanged.set(!toggle_unchanged.get());
-                                        window.refresh();
-                                    }),
-                            )
-                        })
-                        .children(
-                            skipped
-                                .iter()
-                                .take(if show_unchanged { usize::MAX } else { 0 })
-                                .map(|name| div().text_size(px(14.)).child(name.clone())),
-                        ),
-                )
-                .footer(
-                    h_flex()
-                        .w_full()
-                        .justify_end()
-                        .gap_2()
-                        .child(Button::new("move-cancel").label("Cancel").on_click(
-                            move |_, window, cx| {
-                                let _ = cancel.try_send(None);
-                                window.close_dialog(cx);
-                            },
-                        ))
-                        .child(
-                            Button::new("move-update")
-                                .debug_selector(|| "move-update".into())
-                                .primary()
-                                .label(action)
-                                .on_click(move |_, window, cx| {
-                                    let _ = update.try_send(Some(true));
-                                    window.close_dialog(cx);
-                                }),
-                        ),
-                )
-        });
+        let receive = move_preview_ui::show(pending.links.clone(), window, cx);
         (pending, receive)
     }
 
@@ -908,14 +671,7 @@ impl Reader {
             }
         };
         self.note_move_pending = true;
-        window.push_notification(
-            Notification::new()
-                .id::<MoveProgress>()
-                .message("Renaming…")
-                .autohide(false)
-                .placement(Anchor::BottomRight),
-            cx,
-        );
+        window.push_notification(progress("Renaming…"), cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await.and_then(|applied| {
                 anyhow::ensure!(
@@ -953,7 +709,15 @@ impl Reader {
             Ok(moved) => {
                 self.complete_batch_item(Ok(()));
                 self.trace_file_operation("move", "finished", &pending.to, None, cx);
-                self.renaming = None;
+                // The replacement document inherits focus from the old one.
+                // Reopening an editor also focuses it, even if the user has
+                // moved on to another field while the worker was running.
+                self.focus_after_header_rename(window, cx);
+                let header = self.renaming.take().is_some_and(|r| r.in_header);
+                let editor = self.source_input().map(|input| input.focus_handle(cx));
+                let keep_focus = window
+                    .focused(cx)
+                    .filter(|f| header && Some(f) != editor.as_ref());
                 let journal = moved.journal.clone();
                 let mut changes = okilum_core::Changes {
                     changed: std::collections::BTreeSet::from([pending.to.clone()]),
@@ -1012,6 +776,7 @@ impl Reader {
                         &pending.to,
                     );
                     if next != file.rel {
+                        self.pane.editing = None;
                         self.preview_file(&next, window, cx);
                     }
                 }
@@ -1053,7 +818,6 @@ impl Reader {
                 self.pane.current_title = self.vault.note_title(&next_current);
                 self.accept_prepared_document(
                     prepared_links::DocumentRequest {
-                        view: None,
                         rel: next_current,
                         jump: None,
                         heading: None,
@@ -1066,6 +830,9 @@ impl Reader {
                 );
                 if pending.was_editing && moved.warning.is_none() {
                     self.toggle_source(window, cx);
+                    if let Some(focus) = keep_focus {
+                        focus.focus(window, cx);
+                    }
                 }
                 if let Some(warning) = moved.warning {
                     self.link_notice = Some(match self.link_notice.take() {
@@ -1185,1008 +952,5 @@ impl Reader {
             });
         })
         .detach();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ::core::prelude::v1::test;
-    #[test]
-    fn move_feedback_omits_empty_counts_and_keeps_real_updates() {
-        assert_eq!(undo_message("Source", "Target/Source"), "Move undone");
-        assert_eq!(
-            undo_message("Folder/Old.md", "Folder/New.md"),
-            "Rename undone"
-        );
-        let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir(root.path().join("Folder")).unwrap();
-        std::fs::write(root.path().join("Start.md"), "Body").unwrap();
-        let empty = Preview::prepare(root.path(), "Start.md", "Folder/Next.md").unwrap();
-        assert!(!needs_move_confirmation(&empty));
-        let rename = Preview::prepare(root.path(), "Start.md", "Next.md").unwrap();
-        assert!(!needs_move_confirmation(&rename));
-        assert_eq!(
-            move_message("Start.md", "Folder/Next.md", Some(&empty)),
-            "Moved to Folder"
-        );
-        assert_eq!(
-            move_message("Folder/Start.md", "Next.md", None),
-            "Moved to Home"
-        );
-        assert_eq!(move_message("Start.md", "Next.md", None), "Renamed to Next");
-        assert_eq!(
-            move_message("Nested/Start.md", "Nested/Next.md", None),
-            "Renamed to Next"
-        );
-        std::fs::write(root.path().join("Ref.md"), "[[Start]]").unwrap();
-        let linked = Preview::prepare(root.path(), "Start.md", "Folder/Next.md").unwrap();
-        assert!(!needs_move_confirmation(&linked));
-        assert_eq!(
-            move_message("Start.md", "Folder/Next.md", Some(&linked)),
-            "Moved to Folder · updated 1 link"
-        );
-    }
-
-    #[test]
-    fn confirmation_is_reserved_for_large_actual_changes() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join("Start.md"), "# Heading").unwrap();
-        for index in 0..19 {
-            std::fs::write(root.path().join(format!("Ref {index}.md")), "[[Start]]").unwrap();
-        }
-        let small = Preview::prepare(root.path(), "Start.md", "Next.md").unwrap();
-        assert_eq!(small.affected_paths().len(), 20);
-        assert!(!needs_move_confirmation(&small));
-        std::fs::write(root.path().join("Another.md"), "[[Start]]").unwrap();
-        let large = Preview::prepare(root.path(), "Start.md", "Next.md").unwrap();
-        assert_eq!(large.affected_paths().len(), 21);
-        assert!(needs_move_confirmation(&large));
-        for index in 0..19 {
-            std::fs::remove_file(root.path().join(format!("Ref {index}.md"))).unwrap();
-        }
-        std::fs::write(root.path().join("Another.md"), "[[No such note]]").unwrap();
-        let unresolved = Preview::prepare(root.path(), "Start.md", "Next.md").unwrap();
-        assert!(!unresolved.skipped.is_empty());
-        assert!(!needs_move_confirmation(&unresolved));
-        assert_eq!(
-            move_link_review(&unresolved).unwrap(),
-            "Some links could not be updated. Review these notes:\nAnother"
-        );
-        // Repeated unresolved occurrences are one human note name, not nine rows.
-        std::fs::write(root.path().join("Start.md"), "[[Missing]]\n".repeat(9)).unwrap();
-        let repeated = Preview::prepare(root.path(), "Start.md", "Next.md").unwrap();
-        assert_eq!(
-            repeated
-                .skipped
-                .iter()
-                .filter(|s| s.path == "Start.md")
-                .count(),
-            9
-        );
-        assert!(!needs_move_confirmation(&repeated));
-        let review = move_link_review(&repeated).unwrap();
-        // The toast follows the applied rename; the pre-move review names the source.
-        assert_eq!(review.lines().filter(|line| *line == "Next").count(), 1);
-        assert!(!review.lines().any(|line| line == "Start"), "{review}");
-        assert_eq!(
-            link_review_names(&repeated, false)
-                .iter()
-                .filter(|name| *name == "Start")
-                .count(),
-            1
-        );
-        assert!(!review.contains("link unchanged"));
-    }
-
-    #[test]
-    fn folder_move_with_unresolved_index_links_applies_with_one_review_line_per_note() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(root.path().join("Target")).unwrap();
-        for index in 0..23 {
-            let folder = root.path().join(format!("Folder/Section {index}"));
-            std::fs::create_dir_all(&folder).unwrap();
-            std::fs::write(
-                folder.join("_index.md"),
-                "[[Missing note]]\n[[Missing note]]",
-            )
-            .unwrap();
-        }
-        let preview = Preview::prepare(root.path(), "Folder", "Target/Folder").unwrap();
-        assert!(preview.directory.is_some());
-        assert!(!preview.skipped.is_empty());
-        assert!(!needs_move_confirmation(&preview));
-        assert_eq!(
-            move_message("Folder", "Target/Folder", Some(&preview)),
-            "Moved 23 notes"
-        );
-        let review = move_link_review(&preview).unwrap();
-        assert!(!review.contains("link unchanged"));
-        let lines: Vec<_> = review.lines().skip(1).collect();
-        assert_eq!(lines.len(), 23, "{review}");
-        assert!(
-            lines.contains(&"Target › Folder › Section 0 › _index"),
-            "toast names notes where they are now: {review}"
-        );
-        assert!(
-            !lines.iter().any(|line| line.starts_with("Folder ›")),
-            "{review}"
-        );
-        let source = link_review_names(&preview, false);
-        assert!(source.contains(&"Folder › Section 0 › _index".to_owned()));
-        let unique: std::collections::BTreeSet<_> = lines.iter().collect();
-        assert_eq!(unique.len(), lines.len());
-    }
-
-    #[gpui::test]
-    fn inline_names_receive_tree_keys_and_same_name_is_noop(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            cx.set_reduce_motion(true);
-            crate::test_init(cx);
-            bind_keys(cx);
-        });
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("notes")).unwrap();
-        let root = dir.path().join("notes").canonicalize().unwrap();
-        std::fs::write(root.join("start.md"), "Original bytes").unwrap();
-        std::fs::write(root.join("Release.v2.md"), "Dotted name").unwrap();
-        std::fs::create_dir(root.join("Archive.md")).unwrap();
-        let mut reader = None;
-        let (_, visual) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| {
-                Reader::new(
-                    Opts {
-                        vault: Some(root.clone()),
-                        open_path: Some(root.join("start.md")),
-                        index_dir: Some(dir.path().join("index")),
-                        session_directory: Some(dir.path().join("state")),
-                        ..Default::default()
-                    },
-                    window,
-                    cx,
-                )
-            });
-            reader = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let reader = reader.unwrap();
-        visual.run_until_parked();
-        // Exercise inline tree inputs. Note-header rename now intentionally
-        // returns focus to the document and is covered by the toolbar test.
-        for rename in [false, true] {
-            reader.update_in(visual, |r, window, cx| {
-                if rename {
-                    r.begin_rename(r.pane.current_rel.clone(), window, cx);
-                } else {
-                    r.new_note(Some(""), window, cx);
-                }
-            });
-            visual.run_until_parked();
-            visual.simulate_input("two words");
-            visual.simulate_keystrokes("left delete f2 down up");
-            reader.read_with(visual, |r, cx| {
-                let input = if rename {
-                    &r.renaming.as_ref().unwrap().input
-                } else {
-                    &r.creation.as_ref().unwrap().input
-                };
-                assert_eq!(input.read(cx).value().as_ref(), "two word");
-                assert!(!r.note_move_pending);
-                assert!(!r.trash_pending);
-                assert_eq!(r.pane.current_rel, "start.md");
-            });
-            visual.simulate_keystrokes("escape");
-        }
-        // Positive control: F2 still starts rename when the tree itself owns focus.
-        visual.simulate_keystrokes("f2");
-        reader.read_with(visual, |r, _| assert!(r.renaming.is_some()));
-        // The suggested full name is selected. Enter must not erase it or start a move.
-        visual.simulate_keystrokes("enter");
-        reader.update_in(visual, |r, window, cx| {
-            assert!(r.renaming.is_none());
-            assert!(!r.note_move_pending);
-            assert!(r.link_notice.is_none());
-            assert!(r.tree_focus.is_focused(window));
-            r.begin_rename(r.pane.current_rel.clone(), window, cx);
-        });
-        visual.run_until_parked();
-        visual.simulate_input("start");
-        visual.simulate_keystrokes("enter");
-        reader.read_with(visual, |r, _| {
-            assert!(r.renaming.is_none());
-            assert!(!r.note_move_pending);
-            assert!(r.link_notice.is_none());
-        });
-        assert_eq!(
-            std::fs::read_to_string(root.join("start.md")).unwrap(),
-            "Original bytes"
-        );
-        assert!(!root.join("two word.md").exists());
-        for path in ["Release.v2.md", "Archive.md"] {
-            reader.update_in(visual, |r, window, cx| {
-                r.begin_rename(path.into(), window, cx)
-            });
-            visual.run_until_parked();
-            visual.simulate_keystrokes("enter");
-            visual.run_until_parked();
-            reader.read_with(visual, |r, _| {
-                assert!(r.renaming.is_none());
-                assert!(!r.note_move_pending);
-            });
-            assert!(
-                root.join(path).exists(),
-                "dotted names must remain unchanged"
-            );
-        }
-        // A real click preserves docked tree focus, but dismisses a compact
-        // sidebar and focuses the document (#677), including after async load.
-        for width in [1400., 800.] {
-            visual.simulate_resize(size(px(width), px(860.)));
-            visual.run_until_parked();
-            reader.update_in(visual, |r, window, cx| {
-                r.reveal_in_tree("start.md", window, cx);
-                r.show_empty_vault(window, cx);
-            });
-            visual.run_until_parked();
-            for key in ["f2", "enter"] {
-                let row = visual.debug_bounds("tree-row-start.md").unwrap();
-                // Stay away from the pin affordance at the right of the row.
-                visual.simulate_click(
-                    point(row.left() + px(70.), row.center().y),
-                    Modifiers::default(),
-                );
-                visual.run_until_parked();
-                reader.update_in(visual, |r, window, cx| {
-                    assert_eq!(
-                        r.pane.current_rel, "start.md",
-                        "width={width}, key={key}, row={row:?}, cursor={:?}, notice={:?}",
-                        r.tree.cursor, r.link_notice
-                    );
-                    if crate::reader_layout::overlay(width) {
-                        assert!(!r.panels.visible(crate::reader_layout::Panel::Notes, width));
-                        assert!(!r.tree_focus.is_focused(window));
-                        assert!(r.pane.content.read(cx).focus_handle().is_focused(window));
-                        // Rename remains available after explicitly reopening the tree.
-                        r.reveal_in_tree("start.md", window, cx);
-                    } else {
-                        assert!(
-                            r.tree_focus.is_focused(window),
-                            "docked tree focus after load"
-                        );
-                        assert!(!r.pane.content.read(cx).focus_handle().is_focused(window));
-                    }
-                });
-                visual.run_until_parked();
-                visual.simulate_keystrokes(key);
-                reader.read_with(visual, |r, _| {
-                    assert!(r.renaming.is_some(), "{key} after click")
-                });
-                visual.simulate_keystrokes("escape");
-            }
-        }
-        // The toolbar rename lives in the document header, without opening
-        // the compact navigator or changing bytes for a same-name submit.
-        reader.update_in(visual, |r, window, cx| {
-            r.close_panel(crate::reader_layout::Panel::Notes, window, cx);
-            r.rename_note_title(window, cx);
-        });
-        visual.run_until_parked();
-        assert!(visual.debug_bounds("reader-notes-panel").is_none());
-        reader.read_with(visual, |r, _| {
-            assert!(r.renaming.as_ref().unwrap().in_header)
-        });
-        visual.simulate_keystrokes("enter");
-        visual.run_until_parked();
-        reader.read_with(visual, |r, _| {
-            assert!(r.renaming.is_none());
-            assert!(!r.note_move_pending);
-        });
-        assert_eq!(
-            std::fs::read_to_string(root.join("start.md")).unwrap(),
-            "Original bytes"
-        );
-    }
-
-    #[gpui::test]
-    fn native_preview_cancel_move_and_recovery_guard(cx: &mut TestAppContext) {
-        let directory = std::env::temp_dir().join(format!("okilum-move-{}", uuid::Uuid::new_v4()));
-        let mut fixture = cx.new_app();
-        let parent = cx;
-        let cx = &mut fixture;
-        cx.update(|cx| {
-            // Modal animations use wall time, not the test executor clock. Keep
-            // pointer hit targets stable while testing the move/recovery flow.
-            cx.set_reduce_motion(true);
-            crate::test_init(cx);
-            bind_keys(cx);
-        });
-        let dir = directory.clone();
-        std::fs::create_dir_all(dir.join("notes/Folder")).unwrap();
-        let root = dir.join("notes").canonicalize().unwrap();
-        std::fs::write(root.join("start.md"), "# Source\r\n[[target]]\r\n").unwrap();
-        std::fs::write(root.join("target.md"), "[[start]]").unwrap();
-        let mut reader = None;
-        let (_, visual) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| {
-                Reader::new(
-                    Opts {
-                        vault: Some(root.clone()),
-                        open_path: Some(root.join("start.md")),
-                        index_dir: Some(dir.join("index")),
-                        session_directory: Some(dir.join("state")),
-                        ..Default::default()
-                    },
-                    window,
-                    cx,
-                )
-            });
-            reader = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let reader = reader.unwrap();
-        visual.run_until_parked();
-        let generation = reader.read_with(visual, |v, _| v.loading.as_ref().unwrap().generation);
-        reader.update_in(visual, |reader, window, cx| {
-            reader.reveal_in_tree("start.md", window, cx);
-            reader.tree_focus.focus(window, cx);
-        });
-        visual.simulate_keystrokes("f2");
-        visual.run_until_parked();
-        assert!(visual.debug_bounds("inline-rename-row").is_some());
-        assert!(!visual.did_prompt_for_new_path());
-        visual.simulate_keystrokes("escape");
-        visual.run_until_parked();
-        reader.read_with(visual, |reader, _| assert!(reader.renaming.is_none()));
-        reader.update_in(visual, |reader, window, cx| reader.rename_note(window, cx));
-        reader.update_in(visual, |reader, window, cx| {
-            let input = reader.renaming.as_ref().unwrap().input.clone();
-            input.update(cx, |input, cx| {
-                input.set_value("Folder/Новое 🧠.md", window, cx)
-            });
-        });
-        visual.run_until_parked();
-        reader.update_in(visual, |reader, window, cx| {
-            if let Some(rename) = &reader.renaming {
-                assert!(
-                    rename.input.read(cx).focus_handle(cx).is_focused(window),
-                    "rename input must receive Enter"
-                );
-            }
-        });
-        // Cancel inline before submitting; Enter now commits immediately.
-        visual.simulate_keystrokes("escape");
-        visual.run_until_parked();
-        assert!(root.join("start.md").exists());
-        assert!(!root.join("Folder/Новое 🧠.md").exists());
-        reader.update_in(visual, |reader, window, cx| {
-            reader.rename_note(window, cx);
-            let input = reader.renaming.as_ref().unwrap().input.clone();
-            input.update(cx, |input, cx| input.set_value("target.md", window, cx));
-        });
-        visual.run_until_parked();
-        reader.update_in(visual, |reader, window, cx| {
-            if let Some(rename) = &reader.renaming {
-                assert!(
-                    rename.input.read(cx).focus_handle(cx).is_focused(window),
-                    "rename input must receive Enter"
-                );
-            }
-        });
-        visual.simulate_keystrokes("enter");
-        visual.run_until_parked();
-        reader.read_with(visual, |reader, _| {
-            assert!(reader.renaming.as_ref().unwrap().error.is_some())
-        });
-        assert_eq!(
-            std::fs::read_to_string(root.join("target.md")).unwrap(),
-            "[[start]]"
-        );
-        visual.simulate_keystrokes("escape");
-        visual.run_until_parked();
-        // Read-mode recovery must be resolved explicitly, never stranded by rename.
-        {
-            let mut draft =
-                FileEditor::open(&root.join("start.md"), &dir.join("state/editor-drafts")).unwrap();
-            draft.set_text("durable draft".into()).unwrap();
-        }
-        reader.update_in(visual, |reader, window, cx| reader.rename_note(window, cx));
-        reader.update_in(visual, |reader, window, cx| {
-            let input = reader.renaming.as_ref().unwrap().input.clone();
-            input.update(cx, |input, cx| {
-                input.set_value("Folder/Новое 🧠.md", window, cx)
-            });
-        });
-        visual.run_until_parked();
-        reader.update_in(visual, |reader, window, cx| {
-            if let Some(rename) = &reader.renaming {
-                assert!(
-                    rename.input.read(cx).focus_handle(cx).is_focused(window),
-                    "rename input must receive Enter"
-                );
-            }
-        });
-        visual.simulate_keystrokes("enter");
-        visual.run_until_parked();
-        reader.read_with(visual, |reader, _| {
-            assert!(reader
-                .renaming
-                .as_ref()
-                .unwrap()
-                .error
-                .as_ref()
-                .unwrap()
-                .contains("Restore and save"))
-        });
-        assert!(FileEditor::has_unsaved_draft(
-            &root.join("start.md"),
-            &dir.join("state/editor-drafts")
-        )
-        .unwrap());
-        reader.update_in(visual, |reader, window, cx| {
-            reader.toggle_source(window, cx);
-            reader.rename_note(window, cx);
-            assert!(
-                !reader.note_move_pending,
-                "Dirty editor must block before picker"
-            );
-            reader
-                .renaming
-                .as_ref()
-                .unwrap()
-                .input
-                .update(cx, |input, cx| input.set_value("Dirty rename", window, cx));
-            reader.commit_rename(window, cx);
-            assert!(reader
-                .renaming
-                .as_ref()
-                .unwrap()
-                .error
-                .as_ref()
-                .unwrap()
-                .contains("unsaved edits"));
-            assert!(reader.save_source(cx));
-            reader.rename_note(window, cx);
-        });
-        reader.update_in(visual, |reader, window, cx| {
-            let input = reader.renaming.as_ref().unwrap().input.clone();
-            input.update(cx, |input, cx| {
-                input.set_value("Folder/Новое 🧠.md", window, cx)
-            });
-        });
-        visual.run_until_parked();
-        reader.update_in(visual, |reader, window, cx| {
-            if let Some(rename) = &reader.renaming {
-                assert!(
-                    rename.input.read(cx).focus_handle(cx).is_focused(window),
-                    "rename input must receive Enter"
-                );
-            }
-        });
-        visual.simulate_keystrokes("enter");
-        visual.run_until_parked();
-        visual.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(
-            visual.debug_bounds("move-update").is_none(),
-            "ordinary move has no modal"
-        );
-        reader.read_with(visual, |reader, _| {
-            assert_eq!(
-                reader.loading.as_ref().unwrap().generation,
-                generation,
-                "move must not run full prepare"
-            );
-            assert!(reader
-                .vault
-                .notes
-                .iter()
-                .any(|note| note.path == "Folder/Новое 🧠.md"));
-            assert!(!reader
-                .vault
-                .notes
-                .iter()
-                .any(|note| note.path == "start.md"));
-
-            assert!(
-                !reader.note_move_pending,
-                "Move did not finish; notice={:?}",
-                reader.link_notice
-            );
-            assert!(
-                !root.join("start.md").exists(),
-                "Move was refused after confirmation: {:?}",
-                reader.link_notice
-            );
-        });
-        assert_eq!(
-            std::fs::read_to_string(root.join("Folder/Новое 🧠.md")).unwrap(),
-            "durable draft"
-        );
-        assert_eq!(
-            std::fs::read_to_string(root.join("target.md")).unwrap(),
-            "[[Новое 🧠]]"
-        );
-        reader.read_with(visual, |reader, _| {
-            assert_eq!(reader.pane.current_rel, "Folder/Новое 🧠.md");
-            assert_eq!(reader.pane.current_title, "Новое 🧠");
-            assert!(reader.pane.note_source.contains("durable draft"));
-            assert!(reader.pane.editing.is_some());
-        });
-        std::fs::write(root.join("target.md"), "[[Folder/Новое 🧠#Heading|alias]]").unwrap();
-        reader.update_in(visual, |reader, window, cx| reader.rename_note(window, cx));
-        reader.update_in(visual, |reader, window, cx| {
-            let input = reader.renaming.as_ref().unwrap().input.clone();
-            input.update(cx, |input, cx| input.set_value("Final.md", window, cx));
-        });
-        visual.run_until_parked();
-        reader.update_in(visual, |reader, window, cx| {
-            if let Some(rename) = &reader.renaming {
-                assert!(
-                    rename.input.read(cx).focus_handle(cx).is_focused(window),
-                    "rename input must receive Enter"
-                );
-            }
-        });
-        visual.simulate_keystrokes("enter");
-        visual.run_until_parked();
-        assert!(visual.debug_bounds("move-update").is_none());
-        reader.read_with(visual, |reader, _| {
-            assert!(
-                root.join("Folder/Final.md").exists(),
-                "pending={} renaming={} notice={:?}",
-                reader.note_move_pending,
-                reader.renaming.is_some(),
-                reader.link_notice
-            );
-        });
-        assert_eq!(
-            std::fs::read_to_string(root.join("target.md")).unwrap(),
-            "[[Folder/Final#Heading|alias]]"
-        );
-        reader.read_with(visual, |reader, _| {
-            assert_eq!(reader.pane.current_rel, "Folder/Final.md");
-            assert!(reader.pane.editing.is_some());
-        });
-        // Missing index uses cancellable background fallback, without another dialog.
-        reader.update_in(visual, |r, window, cx| {
-            r.move_index = None;
-            r.rename_note(window, cx);
-        });
-        visual.run_until_parked();
-        visual.simulate_input("Fallback");
-        visual.simulate_keystrokes("enter");
-        visual.run_until_parked();
-        assert!(visual.debug_bounds("scan-move-links").is_none());
-        assert!(visual.debug_bounds("move-update").is_none());
-        reader.read_with(visual, |r, cx| {
-            assert!(
-                root.join("Folder/Fallback.md").exists(),
-                "current={} pending={} rename={:?} notice={:?}",
-                r.pane.current_rel,
-                r.note_move_pending,
-                r.renaming
-                    .as_ref()
-                    .map(|n| (n.input.read(cx).value(), &n.error)),
-                r.link_notice
-            )
-        });
-        reader.update_in(visual, |r, window, cx| r.rename_note(window, cx));
-        visual.run_until_parked();
-        let undo = visual
-            .debug_bounds("undo-move")
-            .expect("previous move undo remains visible");
-        visual.simulate_click(undo.center(), Modifiers::default());
-        visual.run_until_parked();
-        assert!(
-            root.join("Folder/Fallback.md").exists(),
-            "Undo must not invalidate an open rename field"
-        );
-        reader.update_in(visual, |r, window, cx| r.cancel_rename(window, cx));
-        visual.run_until_parked();
-        let undo = visual.debug_bounds("undo-move").expect("move offers undo");
-        visual.simulate_click(undo.center(), Modifiers::default());
-        visual.run_until_parked();
-        assert!(root.join("Folder/Final.md").exists());
-        assert!(!root.join("Folder/Fallback.md").exists());
-        // Rename a selected row containing repeated unresolved links: no modal,
-        // one result disclosure, and exact Undo (manager reproduction #722).
-        let reference_before = format!(
-            "{}\r\n{}",
-            std::fs::read_to_string(root.join("target.md")).unwrap(),
-            "[[Missing target]]\r\n".repeat(9)
-        );
-        std::fs::write(root.join("target.md"), &reference_before).unwrap();
-        reader.update_in(visual, |reader, window, cx| {
-            reader.move_index = None;
-            reader.reveal_in_tree("target.md", window, cx);
-            reader.tree_focus.focus(window, cx);
-        });
-        visual.simulate_keystrokes("f2");
-        visual.run_until_parked();
-        assert!(visual.debug_bounds("inline-rename-row").is_some());
-        reader.update_in(visual, |reader, window, cx| {
-            let input = reader.renaming.as_ref().unwrap().input.clone();
-            input.update(cx, |input, cx| input.set_value("Reference.md", window, cx));
-        });
-        visual.run_until_parked();
-        visual.simulate_keystrokes("enter");
-        visual.run_until_parked();
-        assert!(root.join("Reference.md").exists());
-        assert!(!root.join("target.md").exists());
-        assert!(
-            visual.debug_bounds("move-update").is_none(),
-            "unresolved rename is immediate"
-        );
-        assert!(
-            visual.debug_bounds("move-link-review").is_some(),
-            "one result disclosure"
-        );
-        assert_eq!(
-            std::fs::read_to_string(root.join("Reference.md")).unwrap(),
-            reference_before
-        );
-        let undo = visual
-            .debug_bounds("undo-move")
-            .expect("rename offers Undo");
-        visual.simulate_click(undo.center(), Modifiers::default());
-        visual.run_until_parked();
-        assert!(!root.join("Reference.md").exists());
-        assert_eq!(
-            std::fs::read_to_string(root.join("target.md")).unwrap(),
-            reference_before
-        );
-        reader.read_with(visual, |reader, _| {
-            assert_eq!(reader.pane.current_rel, "Folder/Final.md");
-            assert!(reader.pane.editing.is_some());
-        });
-        // Large changes require the compact sheet; cancellation writes nothing.
-        for index in 0..21 {
-            std::fs::write(root.join(format!("Many {index}.md")), "[[Folder/Final]]").unwrap();
-        }
-        reader.update_in(visual, |r, window, cx| {
-            r.move_index = None;
-            r.rename_note(window, cx);
-            r.renaming
-                .as_ref()
-                .unwrap()
-                .input
-                .update(cx, |input, cx| input.set_value("Confirmed", window, cx));
-        });
-        visual.run_until_parked();
-        visual.simulate_keystrokes("enter");
-        visual.run_until_parked();
-        assert!(
-            visual.debug_bounds("move-update").is_some(),
-            "large preview positive control"
-        );
-        assert!(root.join("Folder/Final.md").exists());
-        assert!(!root.join("Folder/Confirmed.md").exists());
-        visual.simulate_keystrokes("escape");
-        visual.run_until_parked();
-        reader.read_with(visual, |r, _| assert!(!r.note_move_pending));
-        assert!(root.join("Folder/Final.md").exists());
-        visual.simulate_keystrokes("enter");
-        visual.run_until_parked();
-        let confirm = visual
-            .debug_bounds("move-update")
-            .expect("retry requires a new preview");
-        std::fs::write(root.join("Many 0.md"), "External edit").unwrap();
-        visual.simulate_click(confirm.center(), Modifiers::default());
-        visual.run_until_parked();
-        reader.read_with(visual, |r, _| {
-            assert!(!r.note_move_pending);
-            assert!(
-                r.renaming.as_ref().unwrap().error.is_some(),
-                "stale preview error stays under input"
-            );
-        });
-        assert!(root.join("Folder/Final.md").exists());
-        assert!(!root.join("Folder/Confirmed.md").exists());
-        assert_eq!(
-            std::fs::read_to_string(root.join("Many 0.md")).unwrap(),
-            "External edit"
-        );
-        // Windows keeps the editor's draft handle open for the Reader lifetime.
-        // Close the fixture window and release its entity before deleting files.
-        let released = reader.downgrade();
-        visual.update(|window, _| window.remove_window());
-        drop(reader);
-        cx.run_until_parked();
-        assert!(
-            released.upgrade().is_none(),
-            "fixture Reader must release its file handles"
-        );
-        // The fixture app can own resources beyond the last Reader window.
-        cx.quit();
-        drop(fixture);
-        parent.run_until_parked();
-        let cleanup = std::fs::remove_dir_all(&directory);
-        if let Err(error) = &cleanup {
-            diagnostic_error!(
-                "fixture app stopped but cleanup failed: {error}; root={directory:?}"
-            );
-            let mut pending = vec![directory.clone()];
-            for _ in 0..100 {
-                let Some(path) = pending.pop() else { break };
-                diagnostic_error!("remaining fixture path: {path:?}");
-                if let Ok(entries) = std::fs::read_dir(&path) {
-                    pending.extend(entries.filter_map(Result::ok).map(|entry| entry.path()));
-                }
-            }
-        }
-        cleanup.unwrap();
-        assert!(
-            !directory.exists(),
-            "fixture cleanup must actually complete"
-        );
-    }
-    #[gpui::test]
-    fn folder_keys_rename_without_toggling_and_move_updates_descendant_links(
-        cx: &mut TestAppContext,
-    ) {
-        cx.update(|cx| {
-            cx.set_reduce_motion(true);
-            crate::test_init(cx);
-            bind_keys(cx);
-        });
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("vault");
-        std::fs::create_dir_all(root.join("Folder/sub")).unwrap();
-        let root = root.canonicalize().unwrap();
-        std::fs::write(root.join("Folder/a.md"), "# A\r\nExact bytes\r\n").unwrap();
-        std::fs::write(root.join("Ref.md"), "[[Folder/a|alias]]").unwrap();
-        // 22 section indexes with unresolved links: the folder move used to ask
-        // for confirmation and list repeated "_index · link unchanged" rows.
-        for index in 0..22 {
-            let folder = root.join(format!("Folder/Section {index}"));
-            std::fs::create_dir_all(&folder).unwrap();
-            std::fs::write(folder.join("_index.md"), "[[Missing note]]").unwrap();
-        }
-        let mut reader = None;
-        let (_, visual) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| {
-                Reader::new(
-                    Opts {
-                        vault: Some(root.clone()),
-                        open_path: Some(root.join("Folder/a.md")),
-                        index_dir: Some(temp.path().join("index")),
-                        session_directory: Some(temp.path().join("state")),
-                        ..Default::default()
-                    },
-                    window,
-                    cx,
-                )
-            });
-            reader = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let reader = reader.unwrap();
-        visual.run_until_parked();
-        reader.update_in(visual, |r, window, cx| {
-            r.reveal_in_tree("Folder", window, cx);
-            r.tree.set_subtree("Folder", false);
-            cx.notify();
-        });
-        visual.run_until_parked();
-        for key in ["f2", "enter"] {
-            visual.simulate_keystrokes(key);
-            visual.run_until_parked();
-            reader.read_with(visual, |r, _| {
-                assert!(r.renaming.as_ref().unwrap().directory);
-                assert!(
-                    !r.tree
-                        .rows
-                        .iter()
-                        .find(|row| row.path == "Folder")
-                        .unwrap()
-                        .expanded
-                );
-            });
-            visual.simulate_keystrokes("enter");
-            visual.run_until_parked();
-            reader.read_with(visual, |r, _| {
-                assert!(r.renaming.is_none());
-                assert!(!r.note_move_pending);
-            });
-        }
-        assert!(!root.join("Folder.md").exists());
-        visual.simulate_keystrokes("right");
-        visual.run_until_parked();
-        reader.read_with(visual, |r, _| {
-            assert!(
-                r.tree
-                    .rows
-                    .iter()
-                    .find(|row| row.path == "Folder")
-                    .unwrap()
-                    .expanded
-            )
-        });
-        visual.simulate_keystrokes("right left");
-        visual.run_until_parked();
-        reader.read_with(visual, |r, _| {
-            assert_eq!(r.tree.cursor.as_deref(), Some("Folder"))
-        });
-        visual.simulate_keystrokes("left");
-        visual.run_until_parked();
-        #[cfg(target_os = "macos")]
-        visual.simulate_keystrokes("cmd-down");
-        #[cfg(not(target_os = "macos"))]
-        visual.simulate_keystrokes("ctrl-down");
-        visual.run_until_parked();
-        reader.read_with(visual, |r, _| {
-            assert!(
-                r.tree
-                    .rows
-                    .iter()
-                    .find(|row| row.path == "Folder")
-                    .unwrap()
-                    .expanded
-            )
-        });
-        let row = visual.debug_bounds("tree-row-Folder").unwrap();
-        let point = point(row.left() + px(65.), row.center().y);
-        visual.simulate_click(point, Modifiers::default());
-        visual.run_until_parked();
-        reader.read_with(visual, |r, _| {
-            assert!(
-                r.tree
-                    .rows
-                    .iter()
-                    .find(|row| row.path == "Folder")
-                    .unwrap()
-                    .expanded,
-                "a single folder click only selects (#1512)"
-            );
-            assert_eq!(r.tree.cursor.as_deref(), Some("Folder"));
-        });
-        visual.simulate_event(MouseDownEvent {
-            position: point,
-            modifiers: Modifiers::default(),
-            button: MouseButton::Left,
-            click_count: 2,
-            first_mouse: false,
-        });
-        visual.simulate_event(MouseUpEvent {
-            position: point,
-            modifiers: Modifiers::default(),
-            button: MouseButton::Left,
-            click_count: 2,
-        });
-        visual.run_until_parked();
-        reader.read_with(visual, |r, _| {
-            assert!(
-                !r.tree
-                    .rows
-                    .iter()
-                    .find(|row| row.path == "Folder")
-                    .unwrap()
-                    .expanded,
-                "a double click collapses an expanded folder (#1512)"
-            )
-        });
-        // The chevron expands and collapses it again (#1512).
-        let folder_expanded = |visual: &mut VisualTestContext| {
-            reader.read_with(visual, |r, _| {
-                r.tree
-                    .rows
-                    .iter()
-                    .find(|row| row.path == "Folder")
-                    .unwrap()
-                    .expanded
-            })
-        };
-        let chevron = visual.debug_bounds("folder-disclosure-Folder").unwrap();
-        visual.simulate_click(chevron.center(), Modifiers::default());
-        visual.run_until_parked();
-        assert!(folder_expanded(visual), "the chevron expands the folder");
-        visual.simulate_click(chevron.center(), Modifiers::default());
-        visual.run_until_parked();
-        assert!(!folder_expanded(visual), "the chevron collapses the folder");
-        reader.update_in(visual, |r, window, cx| r.toggle_source(window, cx));
-        visual.run_until_parked();
-        visual.simulate_input("Unsaved descendant");
-        visual.run_until_parked();
-        reader.update_in(visual, |r, window, cx| {
-            r.begin_rename("Folder".into(), window, cx);
-            r.renaming
-                .as_ref()
-                .unwrap()
-                .input
-                .update(cx, |input, cx| input.set_value("Dirty folder", window, cx));
-            r.commit_rename(window, cx);
-            assert!(r
-                .renaming
-                .as_ref()
-                .unwrap()
-                .error
-                .as_ref()
-                .unwrap()
-                .contains("unsaved edits"));
-            assert!(root.join("Folder/a.md").exists());
-        });
-        reader.update_in(visual, |r, window, cx| {
-            r.cancel_rename(window, cx);
-            r.pane
-                .editing
-                .as_ref()
-                .unwrap()
-                .test_input()
-                .update(cx, |input, cx| input.focus(window, cx));
-        });
-        #[cfg(target_os = "macos")]
-        visual.simulate_keystrokes("cmd-z");
-        #[cfg(not(target_os = "macos"))]
-        visual.simulate_keystrokes("ctrl-z");
-        visual.run_until_parked();
-        reader.update_in(visual, |r, window, cx| {
-            assert!(r.save_source(cx));
-            r.toggle_source(window, cx);
-            r.link_notice = None;
-            r.reveal_in_tree("Folder", window, cx);
-        });
-        visual.run_until_parked();
-        visual.simulate_keystrokes("f2");
-        visual.run_until_parked();
-        visual.simulate_input("Новое 🧠//");
-        visual.simulate_keystrokes("enter");
-        visual.run_until_parked();
-        if let Some(scan) = visual.debug_bounds("scan-move-links") {
-            visual.simulate_click(scan.center(), Modifiers::default());
-            visual.run_until_parked();
-        }
-        assert!(
-            visual.debug_bounds("move-update").is_none(),
-            "folder move with unresolved links applies at once"
-        );
-        assert!(
-            visual.debug_bounds("move-link-review").is_some(),
-            "skipped links are one disclosure in the result toast"
-        );
-        reader.read_with(visual, |r, _| {
-            assert!(!r.note_move_pending, "{:?}", r.link_notice);
-            assert_eq!(r.pane.current_rel, "Новое 🧠/a.md", "{:?}", r.link_notice);
-        });
-        assert!(!root.join("Folder").exists());
-        assert!(root.join("Новое 🧠/sub").is_dir());
-        assert_eq!(
-            std::fs::read(root.join("Новое 🧠/a.md")).unwrap(),
-            b"# A\r\nExact bytes\r\n"
-        );
-        assert_eq!(
-            std::fs::read_to_string(root.join("Ref.md")).unwrap(),
-            "[[Новое 🧠/a|alias]]"
-        );
-        std::fs::write(root.join("Новое 🧠/asset.bin"), [0, 255, 128]).unwrap();
-        reader.update_in(visual, |r, window, cx| {
-            r.preview_file("Новое 🧠/asset.bin", window, cx);
-            r.begin_rename("Новое 🧠".into(), window, cx);
-        });
-        visual.run_until_parked();
-        visual.simulate_input("Again");
-        visual.simulate_keystrokes("enter");
-        visual.run_until_parked();
-        assert!(visual.debug_bounds("move-update").is_none());
-        reader.read_with(visual, |r, _| {
-            assert_eq!(r.selected_file(), "Again/asset.bin", "{:?}", r.link_notice);
-            assert!(r.pane.file_preview.is_some());
-        });
-        assert_eq!(
-            std::fs::read(root.join("Again/asset.bin")).unwrap(),
-            [0, 255, 128]
-        );
-        let undo = visual
-            .debug_bounds("undo-move")
-            .expect("folder move offers Undo");
-        visual.simulate_click(undo.center(), Modifiers::default());
-        visual.run_until_parked();
-        assert!(!root.join("Again").exists());
-        assert!(root.join("Новое 🧠/asset.bin").exists());
-        for index in 0..22 {
-            assert_eq!(
-                std::fs::read_to_string(root.join(format!("Новое 🧠/Section {index}/_index.md")))
-                    .unwrap(),
-                "[[Missing note]]"
-            );
-        }
     }
 }

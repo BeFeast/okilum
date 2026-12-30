@@ -106,6 +106,17 @@ pub fn plan(
     stamp: &str,
     ask_above: Option<u64>,
 ) -> FilePlan {
+    plan_with_folder(paths, vault_root, note_rel, stamp, ask_above, None)
+}
+
+pub fn plan_with_folder(
+    paths: &[PathBuf],
+    vault_root: &Path,
+    note_rel: &str,
+    stamp: &str,
+    ask_above: Option<u64>,
+    attachment_setting: Option<&str>,
+) -> FilePlan {
     let vault = std::fs::canonicalize(vault_root).unwrap_or_else(|_| vault_root.to_path_buf());
     let mut plan = FilePlan {
         image_options: super::image_import::Options::disabled(),
@@ -139,10 +150,11 @@ pub fn plan(
                 continue;
             }
         }
-        let folder = match attachments::attachment_folder(
+        let folder = match attachments::attachment_folder_with_setting(
             vault_root,
             note_rel,
             attachments::AttachmentKind::of_path(path),
+            attachment_setting,
         ) {
             Ok(folder) => folder,
             Err(error) => {

@@ -50,11 +50,6 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
         1,
         "Linux AppImage updater, not in the Windows package",
     ),
-    (
-        "crates/okilum-shell/src/reader_project_navigation.rs",
-        1,
-        "cfg(test) loopback WebSocket probe",
-    ),
     // okilum-brain links into okilum-cored, not into the Windows package.
     (
         "crates/okilum-brain/src/t3.rs",
@@ -204,7 +199,7 @@ const MIGRATED: &[(&str, &str, Option<&str>)] = &[
         None,
     ),
     (
-        "crates/okilum-shell/src/reader_feedback/model.rs",
+        "crates/okilum-shell-feedback/src/model.rs",
         "okilum_http::async_client(",
         None,
     ),
@@ -271,7 +266,7 @@ const MIGRATED: &[(&str, &str, Option<&str>)] = &[
         Some(".connect_timeout(TIMEOUT)"),
     ),
     (
-        "crates/okilum-shell/src/reader_url.rs",
+        "crates/okilum-shell-viewers/src/reader_url.rs",
         "okilum_http::per_request_builder(",
         Some(".connect_timeout(CONNECT_TIMEOUT)"),
     ),

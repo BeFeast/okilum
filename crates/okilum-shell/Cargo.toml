@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 publish = false
+# Test targets are listed below; files under `tests/` are modules of them.
+autotests = false
 default-run = "okilum"
 
 # The application crate root (#3517, epic #3241): owns the shell unit tests
@@ -23,11 +25,27 @@ name = "okilum-cli"
 path = "src/windows_cli.rs"
 test = false
 
-# Separate Reader outline integration harness (#3517, epic #3241).
+# The Reader integration harness (#4016, epic #3241): one binary for every
+# suite moved out of the shell unit tests. Each test binary links the whole
+# shell (~1.2 GB with debug info); ~115 separate targets filled the CI disk.
+# A new moved suite joins `tests/reader.rs` instead of adding a `[[test]]`.
 [[test]]
-name = "reader_outline"
-path = "tests/reader_outline.rs"
+name = "reader"
+path = "tests/reader.rs"
 required-features = ["reader-test-support"]
+
+# Its own binary only because it installs a different global allocator
+# (`tests/reader_incremental/work.rs`, #4001).
+[[test]]
+name = "reader_incremental"
+path = "tests/reader_incremental.rs"
+required-features = ["reader-test-support"]
+
+# Runs the built `okilum` executable and links nothing of the shell (#4282),
+# so unlike a suite of `reader` it costs no second 1.2 GB binary.
+[[test]]
+name = "cored_command"
+path = "tests/cored_command.rs"
 
 [features]
 # Dedicated Linux development distribution; guarded by build.rs, never a release feature.
@@ -56,14 +74,23 @@ welcome-ui-harness = []
 # Non-publishing Reader integration test support (#3517): exposes fixture entry
 # points on okilum_shell for tests/*.rs harnesses. Never a release feature;
 # normal app builds exclude test support.
-reader-test-support = ["gpui/test-support", "okilum-write-authority/test-isolation"]
+reader-test-support = [
+  "gpui/test-support",
+  "okilum-write-authority/test-isolation",
+  "okilum-shell-platform/test-support",
+  "okilum-shell-kit/test-support",
+  "okilum-shell-project/test-support",
+  "okilum-shell-viewers/test-support",
+]
 
 [dependencies]
+oklabs-feedback-client = { path = "../oklabs-feedback-client" }
 okilum-safe-write = { path = "../okilum-safe-write" }
 okilum-write-authority = { path = "../okilum-write-authority" }
 # Shared components below the app (epic #3241).
 okilum-shell-kit = { path = "../okilum-shell-kit" }
 okilum-shell-platform = { path = "../okilum-shell-platform" }
+okilum-shell-feedback = { path = "../okilum-shell-feedback" }
 okilum-shell-editor = { path = "../okilum-shell-editor" }
 okilum-shell-text = { path = "../okilum-shell-text" }
 okilum-shell-viewers = { path = "../okilum-shell-viewers" }
@@ -76,6 +103,8 @@ tokio-util = { version = "0.7", features = ["io"] }
 futures-util = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 okilum-core = { workspace = true, default-features = false }
+# `okilum cored …` (#4282), without the AI Brain service.
+okilum-cored = { path = "../okilum-cored", default-features = false }
 okilum-t3 = { path = "../okilum-t3" }
 okilum-http = { path = "../okilum-http" }
 # Smart paste converters (#1611): HTML/RTF to Markdown, TSV, code fences, titles.
@@ -97,12 +126,11 @@ log = "0.4"
 arboard = { version = "=3.7.0", default-features = false, features = ["wayland-data-control"] }
 # Already locked through GPUI; process names only, no network discovery (#2093).
 sysinfo = { version = "=0.31.4", default-features = false, features = ["system"] }
-raw-window-handle = { version = "0.6", features = ["std"] }
 # Named in GPUI's Platform trait signatures, wrapped for #1121 and #1312; already locked through gpui.
 futures = "0.3"
 smallvec = "1"
 async-channel = "2"
-notify = "7"
+notify = "8.2"
 url = "2"
 # Names of downloaded pasted images (#1611); already locked through url.
 percent-encoding = "2"
@@ -125,32 +153,32 @@ serde_json = "1"
 serde_yaml = "0.9"
 # Mermaid source and rendering failures retain highlighted code (option C).
 # Same ABI as the highlighter's tree-sitter.
-tree-sitter = "0.26"
-tree-sitter-mermaid = "=0.2.0"
+tree-sitter = "0.27"
+tree-sitter-mermaid = "=0.3.1"
 tree-sitter-xml = "=0.7.0"
 serde.workspace = true
 sha2 = "0.10"
 similar = { version = "=2.7.0", default-features = false }
 uuid = { version = "1", features = ["v4", "serde"] }
 base64 = "0.22"
-shell-words = "1.1"
 tempfile = "3"
 time = { version = "0.3", features = ["formatting", "parsing", "local-offset"] }
 # Search labels reuse the editor's grapheme and bidi geometry in production.
 unicode-segmentation = "1.12.0"
-unicode-width = "=0.2.2"
 unicode-bidi = "0.3.18"
 unicode-linebreak = "0.1.5"
 # Unpacks the bundled Lucide icon set (#1627); already in Cargo.lock via zip.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 
 [dev-dependencies]
+jiff = "1.0"
 # Private writer state and temp directory per test process (#3271).
 okilum-write-authority = { path = "../okilum-write-authority", features = ["test-isolation"] }
 # cfg(test) is not propagated to dependencies, especially under --release.
 okilum-core = { workspace = true, features = ["test-support"] }
 okilum-shell-kit = { path = "../okilum-shell-kit", features = ["test-support"] }
 okilum-shell-platform = { path = "../okilum-shell-platform", features = ["test-support"] }
+okilum-text-platform = { path = "../okilum-text-platform" }
 okilum-shell-text = { path = "../okilum-shell-text", features = ["test-support"] }
 okilum-shell-viewers = { path = "../okilum-shell-viewers", features = ["test-support"] }
 okilum-shell-logs = { path = "../okilum-shell-logs", features = ["test-support"] }
@@ -173,20 +201,12 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Di
 [target.'cfg(unix)'.dev-dependencies]
 okilum-shell-brain = { path = "../okilum-shell-brain", features = ["test-support"] }
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-gpui_wgpu = { package = "gpui-pre-wgpu", version = "0.3.3" }
-
-[target.'cfg(unix)'.dependencies]
-signal-hook-registry = "1"
-
 [target.'cfg(target_os = "linux")'.dependencies]
 # Frame construction creates many short-lived layout and interaction nodes.
 mimalloc = { version = "=0.1.52", features = ["override"] }
 okilum-appimage = { path = "../okilum-appimage" }
 okilum-sync-controller = { path = "../okilum-sync-controller" }
 wayland-client = "=0.31.15"
-wayland-protocols = { version = "=0.32.13", features = ["client", "staging"] }
-ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "global_shortcuts"] }
 wayland-protocols-wlr = { version = "=0.3.12", features = ["client"] }
 # Smart paste on X11 reads CLIPBOARD targets GPUI 0.3.3 does not (#2006); already
 # locked through GPUI. `res` names the selection owner's process.
@@ -200,6 +220,7 @@ async-io = "2"
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+okilum-draft-shortcut = { path = "../okilum-draft-shortcut" }
 block2 = "=0.6.2"
 okilum-sync-controller = { path = "../okilum-sync-controller" }
 libc = "0.2"

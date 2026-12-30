@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -114,12 +115,62 @@ def choose_beta(store):
     return {'build': heads['macos'][0], 'source': heads['macos'][1], 'platforms': platforms}
 
 
-def beta_notes(release):
+PDF_BETA = 'okilum-pdf/beta/beta.json'
+PDF_BUILDS = 'https://updates.befeast.com/okilum-pdf/beta/builds'
+PDF_INSTALL = 'https://github.com/BeFeast/okilum/blob/main/docs/pdf-tool.md#install-the-unsigned-beta'
+
+
+def pdf_beta_section(store):
+    """Markdown for the newest unsigned okilum-pdf beta, or '' when absent or not trustworthy.
+
+    The PDF beta is optional here: a missing, unreadable or malformed manifest never
+    blocks the Okilum Beta refresh, it only leaves the section out.
+    """
+    try:
+        raw = store.call('GET', PDF_BETA)
+    except (Exception, SystemExit) as error:  # the R2 client exits on HTTP errors
+        print(f'PDF beta manifest unreadable ({error}); Beta notes omit it', file=sys.stderr)
+        return ''
+    if raw is None:
+        return ''
+    try:
+        beta = json.loads(raw)
+        build = beta['build']
+        base = f'{PDF_BUILDS}/{build}/'
+        assets = beta['assets']
+        if (beta['channel'] != 'beta' or beta['signed'] is not False
+                or type(build) is not int or build < 1 or beta['version'] != f'0.0.{build}'
+                or not re.fullmatch('[0-9a-f]{40}', beta['source'])
+                or beta['notes'] != base + 'NOTES.md' or beta['sha256sums'] != base + 'SHA256SUMS'
+                or not isinstance(assets, list) or not assets):
+            raise ValueError('unexpected PDF beta manifest')
+        for asset in assets:
+            if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', asset['name'])
+                    or asset['url'] != base + asset['name']
+                    or not re.fullmatch('[0-9a-f]{64}', asset['sha256'])
+                    or type(asset['size']) is not int or asset['size'] < 1):
+                raise ValueError('unexpected PDF beta asset')
+    except (ValueError, KeyError, TypeError) as error:
+        print(f'PDF beta manifest rejected ({error}); Beta notes omit it', file=sys.stderr)
+        return ''
+    lines = ['## Okilum PDF (unsigned beta)', '',
+             f'Standalone PDF tool, build {build} (`{beta["version"]}`) from source `{beta["source"]}`. '
+             'These packages are unsigned test builds, separate from Okilum, with no in-app updates. '
+             f'[Install steps]({PDF_INSTALL}).', '',
+             '| Download | Bytes | SHA-256 |', '|---|---|---|']
+    lines += [f'| [{a["name"]}]({a["url"]}) | {a["size"]} | `{a["sha256"]}` |' for a in assets]
+    lines += ['', f'[SHA256SUMS]({beta["sha256sums"]}) · [Release notes]({beta["notes"]})']
+    return '\n'.join(lines)
+
+
+def beta_notes(release, pdf=''):
     lines = ['Experimental Beta. Latest published build for each platform.',
              'These builds may use different main commits; stable promotion requires one accepted source.', '']
     for platform, item in release['platforms'].items():
         lines.append(f'- {platform}: 0.1.{item["build"]}, source `{item["source"]}`')
     lines += ['', 'The beta tag anchors the macOS source; use the platform SHA above for exact provenance.']
+    if pdf:
+        lines += ['', pdf]
     return '\n'.join(lines)
 
 
@@ -414,13 +465,26 @@ def execute(store, github, forgejo, build=None, supersede_pending=False, skip_wi
         for platform, item in release['platforms'].items():
             if previous['platforms'][platform]['build'] > item['build']:
                 raise ValueError(f'Refusing {platform} beta rollback')
-    if previous == release and (stable or github.call('GET', '/releases/tags/beta') is not None):
-        print(f'{channel} already published')
-        return
+    pdf = '' if stable else pdf_beta_section(store)
+    if previous == release:
+        if stable:
+            print(f'{channel} already published')
+            return
+        current = github.call('GET', '/releases/tags/beta')
+        if current is not None:
+            # Same Okilum heads: only the PDF beta section can have changed. Update the
+            # body in place; assets, tag and feeds stay as published.
+            body = beta_notes(release, pdf)
+            if (current.get('body') or '') != body:
+                github.call('PATCH', f'/releases/{current["id"]}', {'body': body})
+                print('beta notes refreshed')
+            else:
+                print(f'{channel} already published')
+            return
     files = catalog.download(store, release)
     prior_stable = store.call('GET', f'{catalog.PREFIX}/stable.json')
     body = (notes(forgejo, release, json.loads(prior_stable) if prior_stable else None)
-            if stable else beta_notes(release))
+            if stable else beta_notes(release, pdf))
     if stable:
         if skip_windows:
             preflight_linux_macos(store, release)

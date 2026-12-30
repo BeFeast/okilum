@@ -1,0 +1,28 @@
+# A build carries its own title. Open What's new with no usable public
+# release notes and read that title plus its origin hint in the sheet.
+appearance: light
+note: |
+  # Reader after update
+
+  The document remains readable after startup.
+region: [300, 90, 800, 540]
+ready_text: document remains readable
+build_version: 8172
+state_files:
+  - path: whats-new.json
+    text: '{"build":8171,"source":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}'
+build_change_history: Fix keyboard navigation in code blocks
+rig:
+  persistent_pointer: true
+steps:
+  - id: open-whats-new
+    click: [1287, 705]
+    region: [0, 0, 1366, 768]
+    text: Release notes
+    wait: 1
+  - id: show-build-history
+    region: [0, 0, 1366, 768]
+    text: Fix keyboard navigation in code blocks
+  - id: show-history-origin
+    region: [0, 0, 1366, 768]
+    text: From commit history

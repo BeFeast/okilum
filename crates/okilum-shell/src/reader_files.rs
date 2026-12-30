@@ -3,35 +3,20 @@ use super::*;
 use crate::platform::labels::Os;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-mod heic;
+use okilum_shell_platform::heic;
 mod json_associations;
 mod live;
 #[path = "reader_single_folder_watch.rs"]
 mod single_folder_watch;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use single_folder_watch::{read_selected_source, Selection};
 #[cfg(all(test, target_os = "macos"))]
 mod sips_reference;
 
-#[derive(Clone, Copy)]
-pub(crate) enum FileAction {
-    Reveal,
-    Absolute,
-    Relative,
-    Wiki,
-    Open,
-    QuickLook,
-    /// The system terminal in the item's folder, or its file's folder (#2837).
-    Terminal,
-}
-
-/// The menu and catalog label of [`FileAction::Terminal`].
-pub(crate) const TERMINAL_LABEL: &str = "Open in terminal";
-
-pub(crate) fn checked_path(root: &Path, rel: &str) -> anyhow::Result<PathBuf> {
-    let root = root.canonicalize()?;
-    let path = root.join(rel).canonicalize()?;
-    anyhow::ensure!(path.starts_with(&root), "The file is outside this vault");
-    Ok(path)
-}
+pub(crate) use okilum_shell_viewers::reader_files::{
+    checked_path, copied_text, copy_link, direct_image_source as image_source, image_error_message,
+    preview_error_text, FileAction, LinkScope, TERMINAL_LABEL, UNREADABLE_IMAGE,
+};
 
 pub(crate) fn run(action: FileAction, root: &Path, rel: &str, window: &mut Window, cx: &mut App) {
     let result = (|| -> anyhow::Result<()> {
@@ -46,6 +31,12 @@ pub(crate) fn run(action: FileAction, root: &Path, rel: &str, window: &mut Windo
                 None
             }
             FileAction::Open => {
+                // A shortcut can name a program: never hand it to the shell (#4164).
+                anyhow::ensure!(
+                    !okilum_core::shell_link::is_shell_link(&path),
+                    "Okilum doesn\u{2019}t launch Windows shortcuts. Use {} to see the target.",
+                    crate::platform::labels::Os::CURRENT.reveal()
+                );
                 cx.open_url(
                     url::Url::from_file_path(&path)
                         .map_err(|_| anyhow::anyhow!("Invalid file path"))?
@@ -89,68 +80,6 @@ pub(crate) fn run(action: FileAction, root: &Path, rel: &str, window: &mut Windo
     })();
     if let Err(error) = result {
         reader_toast::error(format!("File action failed: {error}"), window, cx);
-    }
-}
-
-/// What a «Copy …» action puts on the clipboard; `path` is the checked, canonical
-/// file. The absolute path is the plain one the user knows, not `\\?\C:\…` (#1391).
-fn copied_text(action: FileAction, rel: &str, path: &Path) -> Option<String> {
-    match action {
-        FileAction::Absolute => Some(okilum_core::vault::display_path(path)),
-        FileAction::Relative => Some(rel.to_owned()),
-        FileAction::Wiki => Some(format!("[[{rel}|{}]]", Vault::title_of(rel))),
-        FileAction::Reveal | FileAction::Open | FileAction::QuickLook | FileAction::Terminal => {
-            None
-        }
-    }
-}
-
-/// How a copied `okilum:` link names its document (#1414, #1439). Every
-/// «Copy … link» passes the scope of the window it was pressed in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LinkScope {
-    /// A vault window: `okilum://v/<folder>/<path>?vault_id=…`.
-    Vault,
-    /// A single-file view: `okilum://file/<absolute path>`. Its folder is
-    /// not a vault, so the link never names it as one.
-    SingleFile,
-}
-
-impl LinkScope {
-    pub(crate) fn of(single_file: bool) -> Self {
-        if single_file {
-            Self::SingleFile
-        } else {
-            Self::Vault
-        }
-    }
-}
-
-/// The copied link to `rel` (in the window's `root`) at `position`: the one
-/// builder behind every «Copy … link» (docs/deep-links.md). Call it from the
-/// Copy action itself, never while building a menu: in a vault, the first
-/// Copy creates the vault's link identity (`.okilum/link-identity.json`).
-/// A path that cannot be written losslessly is refused before anything is
-/// written; on any error the clipboard and the vault stay as they were.
-pub(crate) fn copy_link(
-    root: &Path,
-    rel: &str,
-    scope: LinkScope,
-    position: &okilum_core::deep_link::Position,
-) -> anyhow::Result<String> {
-    use okilum_core::deep_link::{build_file_copy, build_vault_copy, NotEncodable};
-    match scope {
-        LinkScope::SingleFile => Ok(build_file_copy(&checked_path(root, rel)?, position)?),
-        LinkScope::Vault => {
-            let vault = root
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or(NotEncodable::Path)?;
-            // Refuse an unencodable link before the identity is written.
-            build_vault_copy(vault, &uuid::Uuid::nil().to_string(), rel, position)?;
-            let id = okilum_core::vault_link_identity::for_copy(root)?;
-            Ok(build_vault_copy(vault, &id, rel, position)?)
-        }
     }
 }
 
@@ -222,7 +151,7 @@ pub(crate) fn menu(
 
 /// The file actions of the menu for `rel`; every click acts on `rel`, the item
 /// the menu was opened on, not on the open note.
-fn row_items(root: &Path, rel: &str, scope: LinkScope) -> Vec<PopupMenuItem> {
+pub(crate) fn row_items(root: &Path, rel: &str, scope: LinkScope) -> Vec<PopupMenuItem> {
     let actions = [
         (Os::CURRENT.reveal(), FileAction::Reveal),
         (TERMINAL_LABEL, FileAction::Terminal),
@@ -268,6 +197,8 @@ pub(crate) struct FilePreview {
     pub text: Option<Entity<reader_plain_text::PlainTextPreview>>,
     /// Source code with syntax highlighting (#998).
     pub code: Option<Entity<reader_code_file::CodePreview>>,
+    html: Option<Entity<reader_html::HtmlPreview>>,
+    html_source: bool,
     /// A ZIP archive's entries, previews and extraction (#996).
     pub archive: Option<Entity<reader_archive::ArchivePreview>>,
     /// A HAR capture's requests (#2836). Its Source view is `code`.
@@ -275,7 +206,10 @@ pub(crate) struct FilePreview {
     pub audio: Option<Entity<reader_audio::AudioView>>,
     pub canvas: Option<Entity<reader_canvas::CanvasView>>,
     pub drawing: Option<Entity<reader_drawing::FileHandle>>,
-    #[cfg(any(target_os = "macos", all(test, unix)))]
+    #[cfg(any(
+        target_os = "macos",
+        all(any(test, feature = "reader-test-support"), unix)
+    ))]
     pub thumbnail: Option<Entity<reader_thumbnail::Thumbnail>>,
     /// The log view, for a log opened in the quick viewer (#602).
     pub log: Option<Entity<reader_log::LogView>>,
@@ -283,6 +217,8 @@ pub(crate) struct FilePreview {
     pub virtual_log: Option<Entity<reader_log::virtual_sources::Panel>>,
     /// Rich preview card for `.url` Internet Shortcut files (#3288).
     pub url: Option<Entity<reader_url::UrlPreview>>,
+    /// Windows `.lnk` shortcut: target card, Markdown target read-only (#4164).
+    pub shortcut: Option<Entity<reader_shortcut::ShortcutPreview>>,
 }
 impl FilePreview {
     pub fn load(root: &Path, rel: &str) -> anyhow::Result<Self> {
@@ -295,12 +231,16 @@ impl FilePreview {
             .unwrap_or("")
             .to_ascii_lowercase();
         Ok(Self {
-            #[cfg(any(target_os = "macos", all(test, unix)))]
+            #[cfg(any(
+                target_os = "macos",
+                all(any(test, feature = "reader-test-support"), unix)
+            ))]
             thumbnail: None,
             pdf: None,
             log: None,
             virtual_log: None,
             url: None,
+            shortcut: None,
             text: None,
             unavailable: None,
             image_cache: None,
@@ -312,6 +252,8 @@ impl FilePreview {
             canvas: None,
             drawing: None,
             code: None,
+            html: None,
+            html_source: false,
             rel: rel.into(),
             path,
             details: live::metadata_label(&ext, &meta),
@@ -323,6 +265,12 @@ impl FilePreview {
 }
 
 impl FilePreview {
+    pub(super) fn visible_code(&self) -> Option<&Entity<reader_code_file::CodePreview>> {
+        self.code
+            .as_ref()
+            .filter(|_| self.html.is_none() || self.html_source)
+    }
+
     /// Moves keyboard focus to the shown viewer (#2957): a log takes it in its
     /// own view, as on opening; every other viewer gives it to `reader`, the
     /// Reader's own handle, which the viewer's element tracks and which
@@ -373,11 +321,7 @@ impl Reader {
             let copy = copy.clone();
             menu.item(PopupMenuItem::new("Open with default app").on_click({
                 let path = path.clone();
-                move |_, _, cx| {
-                    if let Ok(url) = url::Url::from_file_path(&path) {
-                        cx.open_url(url.as_str());
-                    }
-                }
+                move |_, _, cx| okilum_shell_platform::child_dir::open_with_default_app(&path, cx)
             }))
             .item(
                 PopupMenuItem::new(label.clone())
@@ -390,12 +334,25 @@ impl Reader {
                 }),
             )
         });
-        cx.subscribe(&popup, |this, _, _: &DismissEvent, cx| {
-            this.file_menu = None;
-            cx.notify();
-        })
+        cx.subscribe_in(
+            &popup,
+            window,
+            |this, popup, _: &DismissEvent, window, cx| {
+                this.file_menu = None;
+                // The closed menu must not keep the focus: Find and Search would
+                // stop answering their keys (#4296).
+                if popup.focus_handle(cx).contains_focused(window, cx)
+                    || window.focused(cx).is_none()
+                {
+                    this.restore_document_focus(window, cx);
+                }
+                cx.notify();
+            },
+        )
         .detach();
         popup.focus_handle(cx).focus(window, cx);
+        // Also stops a card still waiting for its hover delay (#4296).
+        self.clear_hover(cx);
         self.file_menu = Some((popup, window.mouse_position()));
         cx.notify();
     }
@@ -445,7 +402,13 @@ impl Reader {
                     .disabled(address.is_none())
                     .on_click(move |_, window, cx| {
                         if let Some(address) = &address {
-                            address.copy(&address_root, scope, window, cx);
+                            reader_context_menu::copy_link_target(
+                                address,
+                                &address_root,
+                                scope,
+                                window,
+                                cx,
+                            );
                         }
                     }),
             );
@@ -478,12 +441,25 @@ impl Reader {
                 None => m,
             }
         });
-        cx.subscribe(&popup, |this, _, _: &DismissEvent, cx| {
-            this.file_menu = None;
-            cx.notify();
-        })
+        cx.subscribe_in(
+            &popup,
+            window,
+            |this, popup, _: &DismissEvent, window, cx| {
+                this.file_menu = None;
+                // The closed menu must not keep the focus: Find and Search would
+                // stop answering their keys (#4296).
+                if popup.focus_handle(cx).contains_focused(window, cx)
+                    || window.focused(cx).is_none()
+                {
+                    this.restore_document_focus(window, cx);
+                }
+                cx.notify();
+            },
+        )
         .detach();
         popup.focus_handle(cx).focus(window, cx);
+        // Also stops a card still waiting for its hover delay (#4296).
+        self.clear_hover(cx);
         self.file_menu = Some((popup, position));
         cx.notify();
     }
@@ -530,7 +506,8 @@ impl Reader {
         if self.leaving_deleted_note(Some(rel), cx) {
             let retry = rel.to_owned();
             let history = self.pane.navigation.history_nav;
-            self.ask_leaving_deleted_note(
+            self.ask_leaving_deleted_note_for(
+                rel,
                 Box::new(move |this, window, cx| {
                     let outer = std::mem::replace(&mut this.pane.navigation.history_nav, history);
                     this.preview_file(&retry, window, cx);
@@ -546,6 +523,7 @@ impl Reader {
         }
         match FilePreview::load(&self.vault_root, rel) {
             Ok(preview) => {
+                self.ui_state.now_page = false;
                 // Read before this choice moves focus to the document.
                 let tree_had_focus = self.tree_focus.contains_focused(window, cx);
                 self.cancel_pending_landing();
@@ -562,7 +540,7 @@ impl Reader {
                     .map(String::as_str)
                     != Some(rel)
                 {
-                    self.pane.navigation.push_history(rel.into(), None);
+                    self.pane.navigation.push_history(rel.into());
                 }
                 let mut preview = preview;
                 if okilum_core::excalidraw::is_drawing(rel) {
@@ -669,8 +647,30 @@ impl Reader {
                     let path = preview.path.clone();
                     let details = preview.details.clone();
                     preview.url = Some(cx.new(|cx| reader_url::UrlPreview::new(path, details, cx)));
+                } else if reader_shortcut::eligible(rel) {
+                    let path = preview.path.clone();
+                    let details = preview.details.clone();
+                    let reveal: reader_shortcut::RevealFn = Rc::new(reveal);
+                    preview.shortcut = Some(cx.new(|cx| {
+                        reader_shortcut::ShortcutPreview::new(path, details, reveal, cx)
+                    }));
                 } else if reader_code_file::eligible(rel) {
                     let (root, path) = (self.vault_root.clone(), preview.path.clone());
+                    if !self.single_file && reader_html::eligible(rel) {
+                        preview.html = Some(cx.new(|cx| {
+                            reader_html::HtmlPreview::new(
+                                path.clone(),
+                                |source| {
+                                    let text = okilum_paste::html_to_text(source);
+                                    let lines = text.body.into_iter().map(|line| {
+                                        (line.heading_level, line.list_depth, line.text)
+                                    });
+                                    (text.title, lines.collect())
+                                },
+                                cx,
+                            )
+                        }));
+                    }
                     preview.code = Some(cx.new(|cx| {
                         reader_code_file::CodePreview::new(root, rel.into(), path, window, cx)
                             .without_header()
@@ -692,6 +692,7 @@ impl Reader {
                     && preview.code.is_none()
                     && preview.archive.is_none()
                     && preview.url.is_none()
+                    && preview.shortcut.is_none()
                     && preview.har.is_none()
                     && !reader_media::is_video(&preview.path)
                     && preview.audio.is_none()
@@ -707,6 +708,9 @@ impl Reader {
                     .audio
                     .as_ref()
                     .map(|audio| audio.read(cx).focus_handle().clone());
+                // The link under the pointer goes away with the note, so its
+                // hover card gets no leave event (#4171).
+                self.clear_hover(cx);
                 self.pane.file_preview = Some(preview);
                 self.resolve_json_viewer(tree_had_focus, window, cx);
                 // The notes linking here are this file's, never the last note's (#2885).
@@ -720,6 +724,9 @@ impl Reader {
                 }
                 self.show_window_title(Some(self.selected_title()), window, cx);
                 self.record_usable_document(cx);
+                if self.shared_session.is_some() {
+                    self.window_opened(Some(rel), cx);
+                }
                 reader_open_windows::record_soon(cx);
                 if let Some(focus) = audio_focus {
                     focus.focus(window, cx);
@@ -734,7 +741,10 @@ impl Reader {
             }
             Err(error) => {
                 diagnostic_error!("Cannot preview file {rel}: {error:#}");
-                reader_toast::error(preview_error_text(&error), window, cx)
+                self.window_opened(None, cx);
+                // A window that opens on this file has no root for a toast yet.
+                let text = preview_error_text(&error);
+                window.defer(cx, move |window, cx| reader_toast::error(text, window, cx));
             }
         }
         cx.notify();
@@ -750,7 +760,11 @@ impl Reader {
         if self.pane.editing.is_some() {
             let header = self.render_file_header_viewport(window, cx);
             let source = self.render_source(window, cx);
-            return file_edit_column(preview.code.is_some(), header, source);
+            return okilum_shell_viewers::file_preview_ui::file_edit_column(
+                preview.code.is_some(),
+                header,
+                source,
+            );
         }
         self.render_file_viewer(preview, window, cx)
     }
@@ -762,292 +776,170 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if let Some(virtual_log) = &preview.virtual_log {
-            return v_flex()
-                .size_full()
-                .min_h_0()
-                .child(self.render_file_header_viewport(window, cx))
-                .child(div().flex_1().min_h_0().child(virtual_log.clone()))
-                .into_any_element();
-        }
-        if let Some(audio) = &preview.audio {
-            return v_flex()
-                .id("reader-audio-preview")
-                .key_context("ReaderFile")
-                .size_full()
-                .child(self.render_file_header_viewport(window, cx))
-                .child(div().p_6().child(audio.clone()))
-                .into_any_element();
-        }
-        if let Some(message) = &preview.unavailable {
-            return v_flex()
-                .id("reader-file-unavailable")
-                .debug_selector(|| "reader-file-unavailable".into())
-                .key_context("ReaderFile")
-                .track_focus(&self.focus_handle)
-                .size_full()
-                .child(self.render_file_header_viewport(window, cx))
-                .child(
-                    div()
-                        .px_6()
-                        .py_4()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(message.clone()),
-                )
-                .into_any_element();
-        }
-        // In Source mode `code` holds the JSON viewer and renders below.
-        if let Some(har) = preview.har.as_ref().filter(|_| preview.code.is_none()) {
-            return v_flex()
-                .id("reader-har-preview")
-                .key_context("ReaderFile")
-                .track_focus(&self.focus_handle)
-                .size_full()
-                .min_h_0()
-                .child(self.render_file_header_viewport(window, cx))
-                .child(har.clone())
-                .into_any_element();
-        }
-        if let Some(archive) = &preview.archive {
-            return v_flex()
-                .id("reader-archive-preview")
-                .key_context("ReaderFile")
-                .track_focus(&self.focus_handle)
-                .size_full()
-                .min_h_0()
-                .child(self.render_file_header_viewport(window, cx))
-                .child(archive.clone())
-                .into_any_element();
-        }
-        if let Some(url) = &preview.url {
-            return v_flex()
-                .id("reader-url-preview")
-                .key_context("ReaderFile")
-                .track_focus(&self.focus_handle)
-                .size_full()
-                .min_h_0()
-                .child(self.render_file_header_viewport(window, cx))
-                .child(url.clone())
-                .into_any_element();
-        }
-        if let Some(canvas) = &preview.canvas {
-            return v_flex()
-                .size_full()
-                .min_h_0()
-                .child(self.render_file_header_viewport(window, cx))
-                .child(div().flex_1().min_h_0().child(canvas.clone()))
-                .into_any_element();
-        }
+        use okilum_shell_viewers::file_preview_ui::{
+            FilePreviewFallback, FilePreviewProps, PdfZoomHandlers,
+        };
         if let Some(log) = &preview.log {
             return self.render_log_preview(log, window, cx);
         }
-        if let Some(text) = &preview.text {
-            return v_flex()
-                .id("reader-file-preview")
-                .key_context("ReaderFile")
-                .track_focus(&self.focus_handle)
-                .size_full()
-                .child(self.render_file_header_viewport(window, cx))
-                .child(text.clone())
-                .into_any_element();
-        }
-        if let Some(code) = &preview.code {
-            return v_flex()
-                .id("reader-file-preview")
-                .key_context("ReaderFile")
-                .track_focus(&self.focus_handle)
-                .size_full()
-                .child(self.render_file_header_viewport(window, cx))
-                .child(code.clone())
-                .into_any_element();
-        }
-        if reader_media::is_video(&preview.path) {
-            return v_flex()
-                .size_full()
-                .child(self.render_file_header_viewport(window, cx))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .px_6()
-                        .pt_4()
-                        .child(reader_media::video_file_card(
-                            &self.vault_root,
-                            &preview.path,
-                            window,
-                            cx,
-                        )),
-                )
-                .into_any_element();
-        }
-        if okilum_core::excalidraw::is_drawing(&preview.rel) {
-            return v_flex()
-                .id("reader-drawing-preview")
-                .size_full()
-                .min_h_0()
-                .key_context("ReaderFile")
-                .track_focus(&self.focus_handle)
-                .child(self.render_file_header_viewport(window, cx))
-                .child(
-                    div()
-                        .id("reader-drawing-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .child(reader_drawing::render_file(
-                            &self.vault_root,
-                            &preview.path,
-                            preview.drawing.as_ref().unwrap(),
-                            window,
-                            cx,
-                        )),
-                )
-                .into_any_element();
-        }
-        if let Some(pdf) = &preview.pdf {
-            return v_flex()
-                .id("reader-pdf-preview")
-                .key_context("ReaderFile ReaderPdf")
-                .track_focus(&self.focus_handle)
-                .on_action(
-                    cx.listener(|this, _: &PdfZoomIn, _, cx| {
-                        this.pdf_zoom(reader_pdf::Zoom::In, cx)
+        let header = self.render_file_header_viewport(window, cx);
+        let code = preview.code.as_ref().map(|code| {
+            if let Some(html) = &preview.html {
+                reader_html::with_source_toggle(
+                    html,
+                    preview.visible_code(),
+                    cx.listener(|reader, _, window, cx| {
+                        if let Some(preview) = reader.pane.file_preview.as_mut() {
+                            preview.html_source = !preview.html_source;
+                            reader.pane.find_open = false;
+                            reader.focus_handle.focus(window, cx);
+                            cx.notify();
+                        }
                     }),
                 )
-                .on_action(cx.listener(|this, _: &PdfZoomOut, _, cx| {
-                    this.pdf_zoom(reader_pdf::Zoom::Out, cx)
-                }))
-                .on_action(cx.listener(|this, _: &PdfZoomFit, _, cx| {
-                    this.pdf_zoom(reader_pdf::Zoom::Fit, cx)
-                }))
-                .size_full()
-                .child(self.render_file_header_viewport(window, cx))
-                .child(div().flex_1().min_h_0().w_full().child(pdf.clone()))
-                .into_any_element();
-        }
-        #[cfg(any(target_os = "macos", all(test, unix)))]
-        if let Some(thumbnail) = &preview.thumbnail {
-            return v_flex()
-                .id("reader-file-preview")
-                .key_context("ReaderFile")
-                .track_focus(&self.focus_handle)
-                .size_full()
-                .min_h_0()
-                .child(self.render_file_header_viewport(window, cx))
-                .child(
-                    div()
-                        .id("reader-thumbnail-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .pt_3()
-                        .overflow_y_scroll()
-                        .child(
-                            v_flex()
-                                .flex_none()
-                                .px_6()
-                                .pb_6()
-                                .gap_3()
-                                .child(thumbnail.clone())
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(preview.details.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("Quick Look preview · Space to open"),
-                                ),
-                        ),
-                )
-                .into_any_element();
-        }
-        let mut view = v_flex()
-            .debug_selector(|| "reader-file-content".into())
-            .flex_none()
-            .px_6()
-            .pb_6()
-            .gap_3()
-            .when(!preview.image, |view| {
-                view.child(
-                    v_flex()
-                        .gap_1()
-                        .child(Icon::new(IconName::File).size(px(48.)))
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(
-                                    preview
-                                        .path
-                                        .extension()
-                                        .and_then(|s| s.to_str())
-                                        .unwrap_or("FILE")
-                                        .to_uppercase(),
-                                ),
-                        ),
-                )
-            })
-            .child(
-                div()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(preview.details.clone()),
-            );
-        if preview.image {
-            view = view.children(file_image(preview, window, cx));
-        }
-        v_flex()
-            .id("reader-file-preview")
-            .key_context("ReaderFile")
-            .track_focus(&self.focus_handle)
-            .size_full()
-            .min_h_0()
-            .child(self.render_file_header_viewport(window, cx))
-            .child(
-                div()
-                    .id("reader-file-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .pt_3()
-                    .overflow_y_scroll()
-                    .child(view),
+                .into_any_element()
+            } else {
+                code.clone().into_any_element()
+            }
+        });
+        let video = reader_media::is_video(&preview.path).then(|| {
+            reader_media::video_file_card(&self.vault_root, &preview.path, window, cx)
+                .into_any_element()
+        });
+        let drawing_scroll = okilum_core::excalidraw::is_drawing(&preview.rel).then(|| {
+            reader_drawing::render_file(
+                &self.vault_root,
+                &preview.path,
+                preview.drawing.as_ref().unwrap(),
+                window,
+                cx,
             )
             .into_any_element()
+        });
+        let pdf = preview.pdf.clone().map(|pdf| {
+            let weak = cx.weak_entity();
+            (
+                pdf.into_any_element(),
+                PdfZoomHandlers {
+                    zoom_in: std::rc::Rc::new(move |_, cx| {
+                        let _ = weak.update(cx, |this, cx| this.pdf_zoom(reader_pdf::Zoom::In, cx));
+                    }),
+                    zoom_out: std::rc::Rc::new({
+                        let weak = cx.weak_entity();
+                        move |_, cx| {
+                            let _ = weak
+                                .update(cx, |this, cx| this.pdf_zoom(reader_pdf::Zoom::Out, cx));
+                        }
+                    }),
+                    zoom_fit: std::rc::Rc::new({
+                        let weak = cx.weak_entity();
+                        move |_, cx| {
+                            let _ = weak
+                                .update(cx, |this, cx| this.pdf_zoom(reader_pdf::Zoom::Fit, cx));
+                        }
+                    }),
+                },
+            )
+        });
+        #[cfg(any(
+            target_os = "macos",
+            all(any(test, feature = "reader-test-support"), unix)
+        ))]
+        let thumbnail_scroll = preview.thumbnail.clone().map(|thumbnail| {
+            (
+                thumbnail.into_any_element(),
+                SharedString::from(preview.details.clone()),
+            )
+        });
+        #[cfg(not(any(
+            target_os = "macos",
+            all(any(test, feature = "reader-test-support"), unix)
+        )))]
+        let thumbnail_scroll = None;
+        let typed = preview.virtual_log.is_some()
+            || preview.audio.is_some()
+            || preview.unavailable.is_some()
+            || preview.har.as_ref().is_some_and(|_| preview.code.is_none())
+            || preview.archive.is_some()
+            || preview.url.is_some()
+            || preview.shortcut.is_some()
+            || preview.canvas.is_some()
+            || preview.text.is_some()
+            || code.is_some()
+            || video.is_some()
+            || drawing_scroll.is_some()
+            || pdf.is_some()
+            || thumbnail_scroll.is_some();
+        let fallback = (!typed).then(|| FilePreviewFallback {
+            image: preview.image,
+            details: SharedString::from(preview.details.clone()),
+            extension_label: preview
+                .path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("FILE")
+                .to_uppercase()
+                .into(),
+            image_content: preview
+                .image
+                .then(|| file_image(preview, window, cx))
+                .flatten(),
+        });
+        okilum_shell_viewers::file_preview_ui::render_file_preview(
+            FilePreviewProps {
+                header,
+                virtual_log: preview
+                    .virtual_log
+                    .as_ref()
+                    .map(|view| view.clone().into_any_element()),
+                audio: preview
+                    .audio
+                    .as_ref()
+                    .map(|view| view.clone().into_any_element()),
+                unavailable: preview
+                    .unavailable
+                    .as_ref()
+                    .map(|message| SharedString::from(message.clone())),
+                har: preview
+                    .har
+                    .as_ref()
+                    .filter(|_| preview.code.is_none())
+                    .map(|view| view.clone().into_any_element()),
+                archive: preview
+                    .archive
+                    .as_ref()
+                    .map(|view| view.clone().into_any_element()),
+                // A shortcut card uses the same scrolling card layout as `.url`.
+                url: preview
+                    .url
+                    .as_ref()
+                    .map(|view| view.clone().into_any_element())
+                    .or_else(|| {
+                        preview
+                            .shortcut
+                            .as_ref()
+                            .map(|view| view.clone().into_any_element())
+                    }),
+                canvas: preview
+                    .canvas
+                    .as_ref()
+                    .map(|view| view.clone().into_any_element()),
+                text: preview
+                    .text
+                    .as_ref()
+                    .map(|view| view.clone().into_any_element()),
+                code,
+                video,
+                drawing_scroll,
+                pdf,
+                thumbnail_scroll,
+                fallback,
+            },
+            &self.focus_handle,
+            cx,
+        )
     }
 }
-
-#[inline(never)]
-fn file_edit_column(code: bool, header: AnyElement, source: AnyElement) -> AnyElement {
-    v_flex()
-        .size_full()
-        .min_h_0()
-        .when(code, |view| view.key_context(reader_code_file::KEY_CONTEXT))
-        .child(header)
-        .child(source)
-        .into_any_element()
-}
-
-/// HEIC uses a platform decoder off the UI thread; the temporary PNG is
-/// derived data and never lives beside the user's files.
-pub(crate) fn image_source(path: PathBuf) -> ImageSource {
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    if is_heic(&path) {
-        return ImageSource::Custom(Arc::new(move |window, cx| {
-            window.use_asset::<heic::HeicImage>(&path, cx)
-        }));
-    }
-    ImageSource::from(path)
-}
-
-fn is_heic(path: &Path) -> bool {
-    path.extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("heic") || ext.eq_ignore_ascii_case("heif"))
-}
-
-const UNREADABLE_IMAGE: &str = "This image couldn’t be read.";
 
 fn file_image(preview: &FilePreview, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
     // The file viewer can explain the decoder error stored with this asset.
@@ -1073,837 +965,12 @@ fn file_image(preview: &FilePreview, window: &mut Window, cx: &mut App) -> Optio
     })
 }
 
-fn image_error_message(error: &ImageCacheError) -> &'static str {
-    match error {
-        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-        ImageCacheError::Other(error) => {
-            heic::preview_error_message(error).unwrap_or(UNREADABLE_IMAGE)
-        }
-        _ => UNREADABLE_IMAGE,
+#[cfg(all(feature = "reader-test-support", not(test)))]
+impl FilePreview {
+    pub(crate) fn has_subscription(&self) -> bool {
+        self._live.is_some()
     }
-}
-
-/// What a failed preview tells the reader: the authored reason, or plain
-/// words for an OS error with no authored context. The chain goes to stderr.
-pub(crate) fn preview_error_text(error: &anyhow::Error) -> String {
-    use std::io::ErrorKind;
-    // `downcast_ref` looks through context, so inspect only the outermost layer.
-    let outermost = error.chain().next();
-    let Some(io) = outermost.and_then(|e| e.downcast_ref::<std::io::Error>()) else {
-        return format!("Cannot preview file: {error}");
-    };
-    match io.kind() {
-        ErrorKind::NotFound => "This file no longer exists. It may have been moved or deleted.",
-        ErrorKind::PermissionDenied => "Okilum doesn’t have permission to read this file.",
-        _ => "This file couldn’t be opened.",
-    }
-    .into()
-}
-
-#[cfg(test)]
-mod preview_error_tests {
-    use super::*;
-    use ::core::prelude::v1::test;
-
-    #[test]
-    fn preview_failures_show_plain_words_without_os_errors() {
-        use std::io::{Error as Io, ErrorKind};
-        for (kind, expected) in [
-            (ErrorKind::NotFound, "This file no longer exists"),
-            (
-                ErrorKind::PermissionDenied,
-                "Okilum doesn’t have permission",
-            ),
-            (ErrorKind::Other, "This file couldn’t be opened."),
-        ] {
-            let raw = anyhow::Error::from(Io::new(kind, "No such file or directory (os error 2)"));
-            let text = preview_error_text(&raw);
-            assert!(text.starts_with(expected), "{text}");
-            assert!(!text.contains("os error"), "{text}");
-            // Positive control: stderr keeps the OS detail.
-            assert!(format!("{raw:#}").contains("os error 2"));
-        }
-        let authored = anyhow::anyhow!("Choose a file to preview");
-        assert_eq!(
-            preview_error_text(&authored),
-            "Cannot preview file: Choose a file to preview"
-        );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ::core::prelude::v1::test;
-
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    #[test]
-    fn issue2984_heic_and_heif_open_the_image_viewer_and_embed_decoder() {
-        let directory = tempfile::tempdir().unwrap();
-        for name in ["photo.heic", "photo.HEIF"] {
-            let path = directory.path().join(name);
-            std::fs::write(&path, b"dispatch checks only; not decoded here").unwrap();
-            let preview = FilePreview::load(directory.path(), name).unwrap();
-            assert!(preview.image, "HEIC must open the existing image viewer");
-            assert!(matches!(image_source(path), ImageSource::Custom(_)));
-        }
-        let unknown = anyhow::anyhow!("decoder failed").into();
-        assert_eq!(
-            image_error_message(&unknown),
-            "This image couldn’t be read."
-        );
-        assert!(matches!(
-            image_source(directory.path().join("ordinary.png")),
-            ImageSource::Resource(_)
-        ));
-    }
-
-    /// #1391: on Windows the checked path is verbatim (`\\?\C:\…`); «Copy absolute
-    /// path» must copy the plain form, which still names the same file.
-    #[test]
-    fn copy_absolute_path_is_the_plain_path_of_the_file() {
-        let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().join("Notes");
-        std::fs::create_dir_all(root.join("sub")).unwrap();
-        std::fs::write(root.join("sub").join("a.md"), "# A\n").unwrap();
-        let path = checked_path(&root, "sub/a.md").unwrap();
-        let copied = copied_text(FileAction::Absolute, "sub/a.md", &path).unwrap();
-        assert!(!copied.starts_with(r"\\?\"), "{copied}");
-        let pasted = Path::new(&copied);
-        assert!(pasted.is_absolute() && pasted.is_file(), "{copied}");
-        assert_eq!(pasted.canonicalize().unwrap(), path);
-        #[cfg(windows)]
-        {
-            // Positive control: the canonical path this used to copy is verbatim.
-            assert!(
-                path.to_str().unwrap().starts_with(r"\\?\"),
-                "{}",
-                path.display()
-            );
-            assert!(copied.as_bytes()[1] == b':', "{copied}");
-        }
-        #[cfg(not(windows))]
-        assert_eq!(copied, path.to_string_lossy());
-    }
-
-    #[gpui::test]
-    fn json_files_show_pretty_or_raw_without_touching_the_file(cx: &mut TestAppContext) {
-        let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().join("vault");
-        std::fs::create_dir(&root).unwrap();
-        std::fs::write(root.join("note.md"), "# Note\n").unwrap();
-        let raw = r#"{"key":"ABC-1","fields":{"labels":["a","b"],"empty":{}}}"#;
-        std::fs::write(root.join("ticket.json"), raw).unwrap();
-        std::fs::write(root.join("broken.json"), "{\n  \"a\": 1,\n}").unwrap();
-        std::fs::write(root.join("tool.py"), "print(1)\n").unwrap();
-        cx.update(|cx| {
-            crate::test_init(cx);
-            bind_keys(cx);
-        });
-        let mut reader = None;
-        let (_, visual) = cx.add_window_view(|window, cx| {
-            let entity = cx.new(|cx| {
-                Reader::new(
-                    Opts {
-                        vault: Some(root.clone()),
-                        note: Some("note.md".into()),
-                        index_dir: Some(fixture.path().join("index")),
-                        session_directory: Some(fixture.path().join("state")),
-                        ..Default::default()
-                    },
-                    window,
-                    cx,
-                )
-            });
-            reader = Some(entity.clone());
-            Root::new(entity, window, cx)
-        });
-        let reader = reader.unwrap();
-        visual.run_until_parked();
-        let shown = |visual: &mut VisualTestContext| {
-            reader.update_in(visual, |r, _, cx| {
-                r.code_view_input(cx)
-                    .expect("code view loaded")
-                    .read(cx)
-                    .value()
-                    .to_string()
-            })
-        };
-        let open = |visual: &mut VisualTestContext, rel: &'static str| {
-            reader.update_in(visual, |r, window, cx| r.preview_file(rel, window, cx));
-            visual.run_until_parked();
-            visual.update(|window, cx| window.draw(cx).clear(cx));
-        };
-
-        // Pretty by default: indented, keys in file order.
-        open(visual, "ticket.json");
-        let pretty = okilum_core::json_view::pretty(raw).unwrap();
-        assert_eq!(shown(visual), pretty);
-        assert!(shown(visual).starts_with("{\n  \"key\": \"ABC-1\",\n  \"fields\": {"));
-        // Raw shows the original line.
-        let raw_button = reader_viewer_chrome::tests::measured_bounds(visual, "code-view-raw")
-            .expect("Raw button");
-        visual.simulate_click(raw_button.center(), Modifiers::default());
-        visual.run_until_parked();
-        assert_eq!(shown(visual), raw);
-        let pretty_button =
-            reader_viewer_chrome::tests::measured_bounds(visual, "code-view-formatted")
-                .expect("Pretty button");
-        visual.simulate_click(pretty_button.center(), Modifiers::default());
-        visual.run_until_parked();
-        assert_eq!(shown(visual), pretty);
-        // Viewing never writes.
-        assert_eq!(
-            std::fs::read_to_string(root.join("ticket.json")).unwrap(),
-            raw
-        );
-
-        // Invalid JSON stays raw and says where.
-        open(visual, "broken.json");
-        assert_eq!(shown(visual), "{\n  \"a\": 1,\n}");
-        assert!(visual.debug_bounds("code-status").is_some());
-
-        // Positive control: other code files get no Pretty/Raw switch.
-        open(visual, "tool.py");
-        assert_eq!(shown(visual), "print(1)\n");
-        assert!(visual.debug_bounds("code-view-raw").is_none());
-    }
-
-    #[gpui::test]
-    fn code_file_view_is_read_only_finds_and_edits_within_the_cap(cx: &mut TestAppContext) {
-        let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().join("vault");
-        std::fs::create_dir(&root).unwrap();
-        std::fs::write(root.join("note.md"), "# Note\n").unwrap();
-        let code = "import os\n\ndef main() -> None:\n    print(os.getcwd())\n";
-        std::fs::write(root.join("tool.py"), code).unwrap();
-        let big = vec![b' '; reader_code_file::MAX_BYTES as usize + 1];
-        std::fs::write(root.join("big.json"), big).unwrap();
-        cx.update(|cx| {
-            crate::test_init(cx);
-            bind_keys(cx);
-        });
-        let mut reader = None;
-        let (_, visual) = cx.add_window_view(|window, cx| {
-            let entity = cx.new(|cx| {
-                Reader::new(
-                    Opts {
-                        vault: Some(root.clone()),
-                        note: Some("note.md".into()),
-                        index_dir: Some(fixture.path().join("index")),
-                        session_directory: Some(fixture.path().join("state")),
-                        ..Default::default()
-                    },
-                    window,
-                    cx,
-                )
-            });
-            reader = Some(entity.clone());
-            Root::new(entity, window, cx)
-        });
-        let reader = reader.unwrap();
-        visual.run_until_parked();
-        reader.update_in(visual, |r, window, cx| {
-            r.preview_file("tool.py", window, cx)
-        });
-        visual.run_until_parked();
-        reader.update_in(visual, |r, window, cx| {
-            let input = r.code_view_input(cx).expect("code view loaded");
-            assert_eq!(input.read(cx).value().as_ref(), code);
-            assert!(!input.read(cx).is_editable(), "the code view is read-only");
-            assert!(!input.read(cx).search_session().open);
-            // The read-only file uses the shared header field, never a toolkit strip.
-            r.open_find(window, cx);
-            let find = r.viewer_chrome(cx).find.unwrap();
-            assert!(find.input.focus_handle(cx).is_focused(window));
-            assert!(!input.read(cx).search_session().open);
-            assert!(r.code_file_editable(cx));
-            r.toggle_source(window, cx);
-            let editor = r
-                .pane
-                .editing
-                .as_ref()
-                .expect("Edit opens the file")
-                .test_input();
-            assert_eq!(editor.read(cx).value().as_ref(), code);
-            assert!(editor.read(cx).is_editable());
-        });
-        reader.update_in(visual, |r, window, cx| {
-            r.toggle_source(window, cx);
-            r.preview_file("big.json", window, cx);
-        });
-        visual.run_until_parked();
-        reader.update_in(visual, |r, window, cx| {
-            assert!(
-                r.code_view_input(cx).is_none(),
-                "over the cap: a note, no editor"
-            );
-            assert!(!r.code_file_editable(cx));
-            r.toggle_source(window, cx);
-            assert!(r.pane.editing.is_none(), "Edit stays off over the cap");
-        });
-    }
-
-    #[gpui::test]
-    fn delimited_attachment_edit_saves_only_changed_bytes_and_conflicts_keep_drafts(
-        cx: &mut TestAppContext,
-    ) {
-        let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().join("vault");
-        let state = fixture.path().join("state");
-        std::fs::create_dir(&root).unwrap();
-        let note = "# Unrelated Markdown\n";
-        std::fs::write(root.join("note.md"), note).unwrap();
-        let source =
-            "\u{feff}name,value\r\n\"שלום, world\",\"original\"\r\n\"line\r\nnext\",123\r\n";
-        for name in ["sheet.csv", "sheet.tsv", "sheet.txt"] {
-            std::fs::write(root.join(name), source).unwrap();
-        }
-        cx.update(|cx| {
-            crate::test_init(cx);
-            bind_keys(cx);
-        });
-        let mut reader = None;
-        let (_, visual) = cx.add_window_view(|window, cx| {
-            let entity = cx.new(|cx| {
-                Reader::new(
-                    Opts {
-                        vault: Some(root.clone()),
-                        note: Some("note.md".into()),
-                        index_dir: Some(fixture.path().join("index")),
-                        session_directory: Some(state.clone()),
-                        ..Default::default()
-                    },
-                    window,
-                    cx,
-                )
-            });
-            reader = Some(entity.clone());
-            Root::new(entity, window, cx)
-        });
-        let reader = reader.unwrap();
-        visual.run_until_parked();
-        for name in ["sheet.csv", "sheet.tsv", "sheet.txt"] {
-            reader.update_in(visual, |r, window, cx| r.preview_file(name, window, cx));
-            // TXT now uses CodePreview's bounded asynchronous read. Chosen Edit
-            // must resume once those bytes load, independently of AST indexing.
-            visual.run_until_parked();
-            reader.update_in(visual, |r, window, cx| {
-                // The previous file was left in Edit; that chosen mode carries
-                // to the next editable file (GitHub #6).
-                assert_eq!(r.pane.editing.is_some(), name != "sheet.csv");
-                if r.pane.editing.is_none() {
-                    r.toggle_source(window, cx);
-                }
-                let input = r.pane.editing.as_ref().unwrap().test_input();
-                assert_eq!(input.read(cx).value().as_ref(), source);
-                let start = source.find("original").unwrap();
-                input.update(cx, |s, cx| s.set_selected_range(start..start + 8, cx));
-            });
-            visual.simulate_input("changed");
-            visual.run_until_parked();
-            let changed = source.replacen("original", "changed", 1);
-            reader.update_in(visual, |r, window, cx| {
-                assert!(r.save_source(cx));
-                r.toggle_source(window, cx);
-                assert!(r.pane.editing.is_none());
-            });
-            visual.run_until_parked();
-            assert_eq!(std::fs::read(root.join(name)).unwrap(), changed.as_bytes());
-            assert_eq!(
-                std::fs::read(root.join("note.md")).unwrap(),
-                note.as_bytes()
-            );
-            reader.update_in(visual, |r, window, cx| {
-                if reader_delimited::eligible(name) {
-                    assert!(r
-                        .pane
-                        .file_preview
-                        .as_ref()
-                        .unwrap()
-                        .code
-                        .as_ref()
-                        .unwrap()
-                        .read(cx)
-                        .table_view()
-                        .is_some());
-                }
-                r.toggle_source(window, cx);
-                r.toggle_live_preview(window, cx);
-                assert!(!r.source_live_preview());
-                r.open_find(window, cx);
-                let field = r
-                    .file_editor_find_target(cx)
-                    .expect("file Edit header Find");
-                assert!(field.input.focus_handle(cx).is_focused(window));
-                let source = r.pane.editing.as_ref().unwrap().test_input().read(cx);
-                assert!(
-                    !source.search_session().open,
-                    "the old toolkit strip stays closed"
-                );
-            });
-            visual.simulate_input("changed");
-            visual.run_until_parked();
-            visual
-                .executor()
-                .advance_clock(std::time::Duration::from_millis(70));
-            visual.run_until_parked();
-            reader.update_in(visual, |r, window, cx| {
-                assert_eq!(
-                    r.file_editor_find_target(cx).unwrap().count.as_deref(),
-                    Some("1 of 1")
-                );
-                let source = r.pane.editing.as_ref().unwrap().test_input().read(cx);
-                assert!(
-                    source.search_session().external_presentation && !source.search_session().open
-                );
-                assert_eq!(
-                    r.pane
-                        .editing
-                        .as_ref()
-                        .unwrap()
-                        .test_input()
-                        .read(cx)
-                        .value()
-                        .as_ref(),
-                    changed,
-                    "typing the Find query never edits the file buffer"
-                );
-                r.pane
-                    .editing
-                    .as_ref()
-                    .unwrap()
-                    .set_value("recoverable local draft", window, cx);
-            });
-            visual.run_until_parked();
-            std::fs::write(root.join(name), "external change").unwrap();
-            reader.update_in(visual, |r, window, cx| {
-                assert!(!r.save_source(cx));
-                r.preview_file("note.md", window, cx);
-                assert_eq!(
-                    r.selected_file(),
-                    name,
-                    "navigation cannot discard a conflicted draft"
-                );
-                assert_eq!(
-                    r.pane
-                        .editing
-                        .as_ref()
-                        .unwrap()
-                        .test_input()
-                        .read(cx)
-                        .value()
-                        .as_ref(),
-                    "recoverable local draft"
-                );
-            });
-            assert_eq!(
-                std::fs::read_to_string(root.join(name)).unwrap(),
-                "external change"
-            );
-            // Release the editor's real writer lock before simulating restart.
-            reader.update(visual, |r, _| r.pane.editing = None);
-            let store = okilum_core::file_editor::FileEditor::open(
-                &root.join(name),
-                &state.join("editor-drafts"),
-            )
-            .unwrap();
-            assert_eq!(store.text(), "recoverable local draft");
-            assert!(store.dirty());
-            drop(store);
-            reader.update_in(visual, |r, window, cx| {
-                r.preview_file("note.md", window, cx);
-            });
-        }
-        assert_eq!(std::fs::read_to_string(root.join("note.md")).unwrap(), note);
-    }
-
-    fn clipboard_text(visual: &mut VisualTestContext) -> Option<String> {
-        visual.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
-    }
-
-    fn set_clipboard(visual: &mut VisualTestContext, text: &str) {
-        let item = ClipboardItem::new_string(text.to_owned());
-        visual.update(|_, cx| cx.write_to_clipboard(item));
-    }
-
-    /// #1733: «Copy vault path» in a sidebar row menu copies that row, so it must
-    /// not show the global shortcut, which copies the open note instead.
-    #[gpui::test]
-    fn row_copy_vault_path_copies_the_row_and_shows_no_open_note_shortcut(cx: &mut TestAppContext) {
-        let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().join("vault");
-        let open = "Открытая заметка A.md";
-        let row = "Папка с пробелами/Заметка B ✓.md";
-        let (open_text, row_text) = ("# A\n", "# B — строка\n");
-        std::fs::create_dir_all(root.join("Папка с пробелами")).unwrap();
-        std::fs::write(root.join(open), open_text).unwrap();
-        std::fs::write(root.join(row), row_text).unwrap();
-        cx.update(|cx| {
-            gpui_component::init(cx);
-            bind_keys(cx);
-        });
-        let mut reader = None;
-        let (_, visual) = cx.add_window_view(|window, cx| {
-            let entity = cx.new(|cx| {
-                Reader::new(
-                    Opts {
-                        vault: Some(root.clone()),
-                        note: Some(open.into()),
-                        index_dir: Some(fixture.path().join("index")),
-                        session_directory: Some(fixture.path().join("state")),
-                        ..Default::default()
-                    },
-                    window,
-                    cx,
-                )
-            });
-            reader = Some(entity.clone());
-            Root::new(entity, window, cx)
-        });
-        let reader = reader.unwrap();
-        visual.run_until_parked();
-        reader.read_with(visual, |r, _| assert_eq!(r.selected_file(), open));
-
-        // The global shortcut exists, so a bound item would advertise it.
-        visual.update(|_, cx| {
-            let keymap = cx.key_bindings();
-            assert!(
-                keymap
-                    .borrow()
-                    .bindings_for_action(&CopyVaultPath)
-                    .next()
-                    .is_some(),
-                "Copy vault path keeps its global shortcut"
-            );
-        });
-        let items = row_items(&root, row, LinkScope::Vault);
-        let bound = |label: &str| {
-            items.iter().find_map(|item| match item {
-                PopupMenuItem::Item {
-                    label: shown,
-                    action,
-                    handler,
-                    ..
-                } if shown.as_ref() == label => {
-                    assert!(handler.is_some(), "{label} acts on the row");
-                    Some(action.as_ref().map(|a| a.name()))
-                }
-                _ => None,
-            })
-        };
-        assert_eq!(
-            bound("Copy vault path"),
-            Some(None),
-            "the row item shows no shortcut"
-        );
-        // Positive control: the inspection sees an item's bound action.
-        assert_eq!(bound(Os::CURRENT.reveal()), Some(Some(RevealFile.name())));
-        assert_eq!(
-            bound(TERMINAL_LABEL),
-            Some(Some(project_terminal::OpenInTerminal.name())),
-            "#2837: the row offers its folder in the terminal with the shortcut hint"
-        );
-
-        // Choose «Copy vault path» in the production sidebar row menu for B.
-        set_clipboard(visual, "clipboard sentinel");
-        assert_eq!(
-            clipboard_text(visual).as_deref(),
-            Some("clipboard sentinel")
-        );
-        let popup = visual.update(|window, cx| {
-            let reader = reader.clone();
-            PopupMenu::build(window, cx, move |menu, window, cx| {
-                super::super::reader_item_menu(menu, &reader, row.into(), window, cx)
-            })
-        });
-        reader.update_in(visual, |r, window, cx| {
-            popup.focus_handle(cx).focus(window, cx);
-            r.file_menu = Some((popup.clone(), point(px(40.), px(40.))));
-            cx.notify();
-        });
-        visual.run_until_parked();
-        // «Open in ▸» comes first when an editor is installed; then Reveal,
-        // Open in terminal, Copy absolute path and Copy vault path.
-        let before = usize::from(!super::super::open_in::editors().is_empty());
-        let downs = vec!["down"; before + 4].join(" ");
-        visual.simulate_keystrokes(&format!("{downs} enter"));
-        visual.run_until_parked();
-        assert_eq!(clipboard_text(visual).as_deref(), Some(row));
-        reader.read_with(visual, |r, _| assert_eq!(r.selected_file(), open));
-
-        // #1414: «Copy Okilum link» in the same production row menu. Building
-        // and showing the menu writes nothing; the Copy creates the identity.
-        let metadata = root.join(".okilum");
-        let popup = visual.update(|window, cx| {
-            let reader = reader.clone();
-            PopupMenu::build(window, cx, move |menu, window, cx| {
-                super::super::reader_item_menu(menu, &reader, row.into(), window, cx)
-            })
-        });
-        reader.update_in(visual, |r, window, cx| {
-            popup.focus_handle(cx).focus(window, cx);
-            r.file_menu = Some((popup.clone(), point(px(40.), px(40.))));
-            cx.notify();
-        });
-        visual.run_until_parked();
-        assert!(!metadata.exists(), "an open menu writes nothing");
-        // Then Copy wikilink and Copy Okilum link.
-        let downs = vec!["down"; before + 6].join(" ");
-        visual.simulate_keystrokes(&format!("{downs} enter"));
-        visual.run_until_parked();
-        let link = clipboard_text(visual).unwrap();
-        let id = okilum_core::vault_link_identity::read(&root)
-            .unwrap()
-            .expect("the Copy created the identity");
-        assert_eq!(
-            okilum_core::deep_link::parse(&link).unwrap().address,
-            okilum_core::deep_link::Address::VaultId {
-                id,
-                vault: "vault".into(),
-                path: row.into(),
-            },
-            "{link}"
-        );
-
-        // The global shortcut still copies the open note.
-        reader.update_in(visual, |r, window, cx| {
-            r.file_menu = None;
-            window.focus(&r.focus_handle, cx);
-        });
-        set_clipboard(visual, "clipboard sentinel");
-        visual.simulate_keystrokes("alt-cmd-c");
-        visual.run_until_parked();
-        assert_eq!(clipboard_text(visual).as_deref(), Some(open));
-
-        assert_eq!(std::fs::read_to_string(root.join(open)).unwrap(), open_text);
-        assert_eq!(std::fs::read_to_string(root.join(row)).unwrap(), row_text);
-    }
-
-    #[path = "terminal_tests.rs"]
-    mod terminal_tests;
-
-    struct Fixture(PathBuf);
-    impl Fixture {
-        fn new() -> Self {
-            let path = std::env::temp_dir().join(format!("okilum-files-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(path.join("vault")).unwrap();
-            std::fs::write(path.join("vault/start.md"), "# Original note").unwrap();
-            std::fs::write(path.join("vault/diagram.svg"), r#"<svg xmlns="http://www.w3.org/2000/svg" width="2600" height="862"><rect width="2600" height="862" fill="red"/></svg>"#).unwrap();
-            std::fs::write(path.join("vault/report.pdf"), b"%PDF-fixture").unwrap();
-            Self(path)
-        }
-    }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn metadata_and_paths_do_not_modify_files() {
-        let fixture = Fixture::new();
-        let root = fixture.0.join("vault");
-        let svg = FilePreview::load(&root, "diagram.svg").unwrap();
-        assert!(svg.image);
-        assert!(svg.details.contains("SVG"));
-        let pdf = FilePreview::load(&root, "report.pdf").unwrap();
-        assert!(!pdf.image);
-        assert!(pdf.details.contains("12 bytes"));
-        assert!(FilePreview::load(&root, "missing.svg").is_err());
-        assert!(checked_path(&root, "../").is_err());
-        assert_eq!(
-            std::fs::read(root.join("report.pdf")).unwrap(),
-            b"%PDF-fixture"
-        );
-    }
-
-    #[gpui::test]
-    fn file_selection_stays_in_reader_and_copy_targets_the_file(cx: &mut TestAppContext) {
-        let fixture = Fixture::new();
-        let root = fixture.0.join("vault");
-        // A PDF selection starts the viewer's real worker thread.
-        cx.executor().allow_parking();
-        cx.update(|cx| {
-            crate::test_init(cx);
-            bind_keys(cx);
-            cx.set_global(reader_history::TestSessionDirectory(
-                fixture.0.join("state"),
-            ));
-        });
-        let mut entity = None;
-        let (_, visual) = cx.add_window_view(|window, cx| {
-            let reader = cx.new(|cx| {
-                Reader::new(
-                    Opts {
-                        vault: Some(root.clone()),
-                        index_dir: Some(fixture.0.join("index")),
-                        panel_settings_override: Some(fixture.0.join("panels.json")),
-                        ..Default::default()
-                    },
-                    window,
-                    cx,
-                )
-            });
-            entity = Some(reader.clone());
-            Root::new(reader, window, cx)
-        });
-        let reader = entity.unwrap();
-        let drawing_source =
-            include_str!("../../okilum-core/tests/fixtures/excalidraw/elements.excalidraw.md");
-        let literal = "# This is plain text\n[[No automatic navigation]]\n";
-        for path in ["plain.txt", "plain.log", "plain.csv"] {
-            std::fs::write(root.join(path), literal).unwrap();
-        }
-        for path in [
-            "Схема.excalidraw.md",
-            "Board.excalidraw",
-            "Board.EXCALIDRAW.MD",
-        ] {
-            std::fs::write(root.join(path), drawing_source).unwrap();
-        }
-        visual.run_until_parked();
-        reader.update_in(visual, |reader, window, cx| {
-            reader.preview_file("diagram.svg", window, cx);
-            assert_eq!(reader.selected_file(), "diagram.svg");
-            assert!(reader.pane.file_preview.as_ref().unwrap().image);
-            reader.toggle_source(window, cx);
-            assert!(reader.pane.editing.is_none());
-            reader.file_action(FileAction::Relative, window, cx);
-            assert_eq!(
-                cx.read_from_clipboard().unwrap().text().unwrap(),
-                "diagram.svg"
-            );
-            reader.file_action(FileAction::Wiki, window, cx);
-            assert_eq!(
-                cx.read_from_clipboard().unwrap().text().unwrap(),
-                "[[diagram.svg|diagram]]"
-            );
-            // #1049, #1414: the external link names the vault by its folder
-            // and by the identity the Copy created.
-            reader.copy_document_link(window, cx);
-            let link = cx.read_from_clipboard().unwrap().text().unwrap();
-            assert!(
-                link.starts_with("okilum://v/vault/diagram.svg?vault_id="),
-                "{link}"
-            );
-            let parsed = okilum_core::deep_link::parse(&link).unwrap();
-            assert_eq!(
-                okilum_core::deep_link::resolve(
-                    &parsed,
-                    std::slice::from_ref(&reader.vault_root),
-                    &|path| { path.is_file() }
-                ),
-                okilum_core::deep_link::Resolution::Open {
-                    root: reader.vault_root.clone(),
-                    rel: "diagram.svg".into(),
-                    position: Default::default(),
-                },
-                "the copied link opens this file"
-            );
-            reader.preview_file("report.pdf", window, cx);
-            assert!(!reader.pane.file_preview.as_ref().unwrap().image);
-            assert!(reader.pdf_viewer().is_some(), "a PDF opens inline");
-            assert_eq!(reader.pane.navigation.history.last().unwrap(), "report.pdf");
-            reader.preview_file("plain.txt", window, cx);
-            assert_eq!(reader.selected_file(), "plain.txt");
-            assert!(reader.pane.file_preview.as_ref().unwrap().code.is_some());
-            reader.file_action(FileAction::Relative, window, cx);
-            assert_eq!(
-                cx.read_from_clipboard().unwrap().text().unwrap(),
-                "plain.txt"
-            );
-            assert!(!reader.single_file, "vault-mode positive control");
-            reader.preview_file("plain.csv", window, cx);
-            let preview = reader.pane.file_preview.as_ref().unwrap();
-            assert!(preview
-                .code
-                .as_ref()
-                .unwrap()
-                .read(cx)
-                .table_view()
-                .is_some());
-            assert!(preview.text.is_none());
-            assert!(
-                preview.log.is_none(),
-                "CSV attachments use the read-only table preview"
-            );
-            assert_eq!(reader.selected_file(), "plain.csv");
-            assert_eq!(
-                std::fs::read_to_string(root.join("plain.csv")).unwrap(),
-                literal
-            );
-            reader.preview_file("plain.log", window, cx);
-            let preview = reader.pane.file_preview.as_ref().unwrap();
-            assert!(
-                preview.log.is_some(),
-                "vault logs use the structured viewer"
-            );
-            assert!(preview.text.is_none());
-            for (path, name) in [
-                ("Схема.excalidraw.md", "Схема"),
-                ("Board.excalidraw", "Board"),
-                ("Board.EXCALIDRAW.MD", "Board"),
-            ] {
-                reader.preview_file(path, window, cx);
-                assert_eq!(reader.selected_title(), name);
-                assert_eq!(reader.note_label(path), name);
-                assert_eq!(reader.selected_file(), path);
-                assert_eq!(reader.pane.navigation.history.last().unwrap(), path);
-                reader.file_action(FileAction::Relative, window, cx);
-                assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), path);
-                assert_eq!(
-                    std::fs::read_to_string(root.join(path)).unwrap(),
-                    drawing_source
-                );
-            }
-        });
-        // The title assertions above deliberately select drawings. Restore the
-        // PDF before testing its real keyboard focus and zoom handlers.
-        reader.update_in(visual, |reader, window, cx| {
-            reader.preview_file("report.pdf", window, cx);
-            assert!(reader.pdf_viewer().is_some(), "restore PDF for zoom checks");
-        });
-        // Zoom keys reach the viewer through the Reader's PDF key context.
-        visual.run_until_parked();
-        let zoom = |visual: &mut VisualTestContext| {
-            reader.read_with(visual, |reader, cx| {
-                reader.pdf_viewer().unwrap().read(cx).zoom_step()
-            })
-        };
-        let fit = zoom(visual);
-        let note_zoom = visual.update(|_, cx| reader_ui_state::text_zoom(cx));
-        visual.simulate_keystrokes(if cfg!(target_os = "macos") {
-            "cmd-="
-        } else {
-            "ctrl-="
-        });
-        assert_eq!(zoom(visual), fit + 1);
-        visual.update(|_, cx| {
-            assert_eq!(
-                reader_ui_state::text_zoom(cx),
-                note_zoom,
-                "PDF zoom never changes note text zoom"
-            )
-        });
-        visual.simulate_keystrokes(if cfg!(target_os = "macos") {
-            "cmd-0"
-        } else {
-            "ctrl-0"
-        });
-        assert_eq!(zoom(visual), fit);
-        reader.update_in(visual, |reader, window, cx| {
-            reader.preview_file("diagram.svg", window, cx);
-            assert!(reader.pdf_viewer().is_none());
-        });
-        assert_eq!(visual.opened_url(), None);
-        assert_eq!(
-            std::fs::read_to_string(root.join("plain.txt")).unwrap(),
-            literal
-        );
-        assert_eq!(
-            std::fs::read_to_string(root.join("start.md")).unwrap(),
-            "# Original note"
-        );
+    pub(crate) fn live_identity(&self) -> std::sync::Weak<()> {
+        Arc::downgrade(&self.live_identity)
     }
 }

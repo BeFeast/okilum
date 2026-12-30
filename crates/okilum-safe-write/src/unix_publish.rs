@@ -198,6 +198,26 @@ pub fn unsupported(error: Errno) -> bool {
         || error == Errno::NOSYS
 }
 
+fn any_errno(error: &anyhow::Error, matches: impl Fn(Errno) -> bool) -> bool {
+    error.chain().any(|cause| {
+        let raw = cause.downcast_ref::<std::io::Error>();
+        cause.downcast_ref::<Errno>().is_some_and(|e| matches(*e))
+            || raw
+                .and_then(|e| e.raw_os_error())
+                .is_some_and(|e| matches(Errno::from_raw_os_error(e)))
+    })
+}
+
+/// Whether the drive refused a safe file operation, anywhere in the chain.
+pub fn is_unsupported(error: &anyhow::Error) -> bool {
+    any_errno(error, unsupported)
+}
+
+/// Whether the file was not found, anywhere in the chain.
+pub fn is_missing(error: &anyhow::Error) -> bool {
+    any_errno(error, |e| e == Errno::NOENT)
+}
+
 pub fn no_replace(
     source_dir: impl AsFd,
     source: &OsStr,

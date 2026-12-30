@@ -3,7 +3,7 @@ use super::view::Panel;
 use super::*;
 use crate::prelude::*;
 use base64::Engine as _;
-use gpui_component::input::{projection::SourceMutation, Editor, EditorState};
+use gpui_component::input::{Editor, EditorState, InputEvent};
 use okilum_core::remote_markdown::{
     draft::{Record, Recovery},
     save::{self, Attempt, Outcome, Snapshot},
@@ -74,7 +74,8 @@ impl Panel {
                             let mut state=EditorState::new(window,cx).document_newlines(true).keep_leading_bom(true).folding(false).searchable(true).replaceable(false).soft_wrap(true);
                             state.set_value(record.text.clone(),window,cx);state
                         });
-                        let changed=cx.subscribe(&input,|this,input,_:&SourceMutation,cx| {
+                        let changed=cx.subscribe(&input,|this,input,event:&InputEvent,cx| {
+                            if !matches!(event, InputEvent::Change) { return; }
                             let text=input.read(cx).value().to_string();
                             let Some(edit)=&mut this.edit else { return; };
                             if edit.input != input { return; }

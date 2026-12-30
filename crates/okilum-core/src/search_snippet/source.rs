@@ -17,7 +17,9 @@ pub(crate) fn source_snippet(html: &str, source: &str, start: Option<usize>) -> 
     // Markdown delimiter outside its fragment. Recover a short punctuation-only
     // tail from the confirmed source instead of claiming a complete sentence is cut.
     let tail = &source[start + raw.len()..];
-    if tail.trim_end().chars().count() <= 16
+    let trimmed_tail = tail.trim_end();
+    if trimmed_tail.len() <= 64
+        && trimmed_tail.chars().count() <= 16
         && tail
             .chars()
             .all(|c| c.is_whitespace() || c.is_ascii_punctuation())

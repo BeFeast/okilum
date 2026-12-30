@@ -72,7 +72,7 @@ pub fn render_footnote(
         )
         .child(div().flex_1().min_w_0().child(node.render_part(
             "body",
-            |style| style.with_heading_base_font_size(px(font_size)),
+            |style| crate::markdown_style::with_heading_base_font_size(style, px(font_size)),
             window,
             cx,
         )))

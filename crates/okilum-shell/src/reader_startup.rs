@@ -1,22 +1,59 @@
 //! Local Reader startup. Saved managed identities are never read on this path.
 use super::{
-    reader_history,
-    reader_loading::now_start_note,
-    reader_open, reader_path_moves,
+    reader_history, reader_open,
     reader_recent_vaults::{self, Status, Unavailable},
     Opts,
 };
 use gpui::*;
 use gpui_component::Root;
+use okilum_shell_platform::first_window;
+pub(crate) use okilum_shell_viewers::reader_startup_data::{
+    entry_min_size, recorded_slots, restore_order, EntryState, Notice, Preloaded,
+};
+/// Entry points for the startup integration harness (#4047, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;
+pub(crate) mod unopened;
+use okilum_shell_kit::reader_open_windows::as_saved;
+use okilum_shell_viewers::reader_startup_data::FallbackData;
 use std::path::{Path, PathBuf};
+
+fn load_fallback_data(directory: anyhow::Result<PathBuf>) -> FallbackData {
+    okilum_shell_viewers::reader_startup_data::load_fallback_data(
+        directory,
+        super::vault_name::read_sync_names,
+    )
+}
+
+fn load_startup_data(
+    directory: Option<PathBuf>,
+    diagnostics: Option<super::reader_diagnostics::Trace>,
+) -> Preloaded {
+    okilum_shell_viewers::reader_startup_data::load_startup_data(
+        directory,
+        diagnostics,
+        super::vault_name::read_sync_names,
+    )
+}
 
 #[derive(Default)]
 pub(crate) struct Startup {
     superseded: bool,
+    /// By a request of the user, whose window may not be up yet.
+    requested: bool,
     entry: Option<AnyWindowHandle>,
+    /// A launch is reading history and opening its windows (#4148).
+    launching: bool,
+    /// The default or last vault, or the start screen, was asked for.
+    fell_back: bool,
 }
 impl Global for Startup {}
 impl Startup {
+    /// Startup has not yet opened its windows or the start screen.
+    pub(crate) fn launching(&self) -> bool {
+        self.launching
+    }
+
     /// The start window, while it is up.
     pub(crate) fn entry_window(&self) -> Option<AnyWindowHandle> {
         self.entry
@@ -29,7 +66,21 @@ impl Startup {
 /// is created after a background step, and closing the last window ends the
 /// app on Linux and Windows (#1110); callers run this again once their window
 /// is up, which retires the start window then.
+///
+/// An explicit open also drops a cold `okilum://dashboard` link still waiting
+/// for a vault window (#4148): what the user asked for last wins.
 pub(crate) fn supersede(cx: &mut App) {
+    reader_open::clear_pending_dashboard_link(cx);
+    if cx.has_global::<Startup>() {
+        cx.global_mut::<Startup>().requested = true;
+    }
+    retire(cx);
+}
+
+/// [`supersede`] for a window that has just come up, whatever opened it.
+/// A launch's own vault window still takes a pending dashboard link.
+pub(crate) fn retire(cx: &mut App) {
+    unopened::replace(cx);
     if cx.try_global::<Startup>().is_none() {
         return;
     }
@@ -83,139 +134,37 @@ pub(crate) fn reopen(cx: &mut App) {
     let Some(base) = cx.try_global::<ReopenBase>().map(|base| base.0.clone()) else {
         return;
     };
+    launch_again(base, cx);
+}
+
+/// Start again with no window up. Nothing asked before it counts.
+pub(crate) fn launch_again(base: Opts, cx: &mut App) {
     cx.set_global(Startup::default());
+    unopened::reset(cx);
     launch(base, cx);
-}
-
-/// Startup history, restorable windows, and pre-resolved first window loaded
-/// off the main thread so disk I/O overlaps with platform initialization.
-pub(crate) struct Preloaded {
-    restorable: Vec<(super::reader_open_windows::Window, bool)>,
-    first_resolved: Option<anyhow::Result<Opts>>,
-    history: anyhow::Result<(PathBuf, Vec<PathBuf>, Option<Restore>)>,
-    names: Vec<(PathBuf, String)>,
-    status: Vec<(PathBuf, Status)>,
-    sync_names: Vec<(PathBuf, String)>,
-    listing: Listing,
-}
-
-fn load_startup_data(
-    directory: Option<PathBuf>,
-    diagnostics: Option<super::reader_diagnostics::Trace>,
-    resolve_base: Option<Opts>,
-) -> Preloaded {
-    let _phase = diagnostics
-        .as_ref()
-        .map(|trace| trace.phase("startup_history_and_root_validation"));
-    let directory = directory
-        .map(Ok)
-        .unwrap_or_else(reader_history::state_directory);
-    // #3208: the user's own history drops folders nobody chose
-    // as a vault (fixtures, temp and app-support folders).
-    if let Ok(directory) = &directory {
-        if reader_recent_vaults::users_history(directory) {
-            if let Err(error) =
-                reader_recent_vaults::prune(directory, reader_recent_vaults::Places::current())
-            {
-                diagnostic_error!("Cannot tidy the recent vaults: {error:#}");
-            }
-        }
-    }
-    // The window set does not depend on the reading history: a
-    // damaged history still reopens every recorded window.
-    let restorable = directory
-        .as_deref()
-        .map(|directory| {
-            restorable_windows(
-                directory,
-                super::reader_open_windows::load_session_windows(directory),
-            )
-        })
-        .unwrap_or_default();
-    let first_resolved = resolve_base.and_then(|mut base| {
-        // The front window (recorded last) reopens first: see `restore_order`.
-        let ((root, note), single_file) = restorable.last()?.clone();
-        if let Ok(dir) = &directory {
-            base.session_directory = Some(dir.clone());
-        }
-        let state = base.session_directory.clone();
-        let opts = Opts {
-            vault: Some(root),
-            note,
-            single_file,
-            restore_workspace: true,
-            ..base
-        };
-        Some(reader_open::resolve_sync(opts, state))
-    });
-    let history = history(directory);
-    let listing = history
-        .as_ref()
-        .map(|(directory, _, _)| Listing::read(directory))
-        .unwrap_or_default();
-    // Why a listed vault cannot be opened (#1368, #3208), each
-    // folder on its own thread with a deadline: a dead network
-    // share must not hold up the start screen.
-    let status: Vec<(PathBuf, Status)> = history
-        .as_ref()
-        .map(|(_, roots, restore)| {
-            let mut checked: Vec<PathBuf> = roots
-                .iter()
-                .take(2 * reader_recent_vaults::LIMIT)
-                .cloned()
-                .collect();
-            // The window that did not reopen is named by its reason
-            // too, even a quick viewer's folder off the list.
-            if let Some((last, Err(_))) = restore {
-                if !checked.contains(last) {
-                    checked.push(last.clone());
-                }
-            }
-            reader_recent_vaults::check_all(
-                &checked,
-                &listing.network,
-                reader_recent_vaults::CHECK_PATIENCE,
-            )
-        })
-        .unwrap_or_default();
-    let unavailable = |root: &PathBuf| {
-        status
-            .iter()
-            .any(|(checked, status)| checked == root && status.unavailable().is_some())
-    };
-    // The start screen lists vaults by their names too (#1364).
-    let names: Vec<(PathBuf, String)> = history
-        .as_ref()
-        .map(|(_, roots, _)| {
-            roots
-                .iter()
-                .filter(|root| !unavailable(root))
-                .filter_map(|root| super::vault_name::read(root).map(|name| (root.clone(), name)))
-                .collect()
-        })
-        .unwrap_or_default();
-    let sync_names = history
-        .as_ref()
-        .map(|(profile, _, _)| super::vault_name::read_sync_names(profile))
-        .unwrap_or_default();
-    Preloaded {
-        restorable,
-        first_resolved,
-        history,
-        names,
-        status,
-        sync_names,
-        listing,
-    }
 }
 
 /// Preload startup history and resolve the first restorable window off the
 /// main thread while platform initialization runs.
-pub(crate) fn preload(mut opts: Opts) -> Preloaded {
-    opts.restore_workspace = true;
+pub(crate) fn preload(opts: Opts) -> Preloaded {
     let directory = opts.session_directory.clone();
     let diagnostics = opts.diagnostics.clone();
-    load_startup_data(directory, diagnostics, Some(opts))
+    let data = load_startup_data(directory, diagnostics);
+    // The window recorded last was in front and opens first (`restore_order`);
+    // a link that starts the app usually opens a note of the same vault.
+    let last = match data.restorable.last() {
+        Some(((root, _), single_file)) => (!single_file).then(|| root.clone()),
+        None => data.fallback.as_ref().and_then(|fallback| {
+            let (_, _, restore) = fallback.history.as_ref().ok()?;
+            let (_, intent) = restore.as_ref()?;
+            let intent = intent.as_ref().ok()?;
+            (!intent.single_file).then(|| intent.root.clone())
+        }),
+    };
+    if let Some(root) = last {
+        super::reader_loading::preload::start(&root, &opts);
+    }
+    data
 }
 
 pub(crate) fn launch(opts: Opts, cx: &mut App) {
@@ -230,7 +179,34 @@ pub(crate) fn launch_with_preloaded(
     opts.restore_workspace = true;
     let directory = opts.session_directory.clone();
     let diagnostics = opts.diagnostics.clone();
+    if cx.has_global::<Startup>() {
+        cx.global_mut::<Startup>().launching = true;
+        cx.global_mut::<Startup>().fell_back = false;
+    }
+    let attempt = first_window::attempt();
     cx.spawn(async move |cx| {
+        let _attempt = attempt;
+        launch_task(opts, preloaded, directory, diagnostics, cx).await;
+        cx.update(|cx| {
+            if cx.has_global::<Startup>() {
+                cx.global_mut::<Startup>().launching = false;
+            }
+            // Startup ended on the start screen or without a vault window:
+            // the dashboard link has no window left to open in (#4148).
+            reader_open::drop_unclaimed_dashboard_link(cx);
+        });
+    })
+    .detach();
+}
+
+async fn launch_task(
+    mut opts: Opts,
+    preloaded: Option<std::thread::JoinHandle<Preloaded>>,
+    directory: Option<PathBuf>,
+    diagnostics: Option<super::reader_diagnostics::Trace>,
+    cx: &mut AsyncApp,
+) {
+    {
         if let Some(trace) = &diagnostics {
             trace.event("startup_launch_task_start", serde_json::json!({}));
         }
@@ -239,7 +215,7 @@ pub(crate) fn launch_with_preloaded(
                 Ok(data) => data,
                 Err(_) => {
                     cx.background_executor()
-                        .spawn(async move { load_startup_data(directory, diagnostics, None) })
+                        .spawn(async move { load_startup_data(directory, diagnostics) })
                         .await
                 }
             },
@@ -248,259 +224,195 @@ pub(crate) fn launch_with_preloaded(
                     .spawn(async move {
                         handle
                             .join()
-                            .unwrap_or_else(|_| load_startup_data(directory, diagnostics, None))
+                            .unwrap_or_else(|_| load_startup_data(directory, diagnostics))
                     })
                     .await
             }
             None => {
                 cx.background_executor()
-                    .spawn(async move { load_startup_data(directory, diagnostics, None) })
+                    .spawn(async move { load_startup_data(directory, diagnostics) })
                     .await
             }
         };
-        let Preloaded {
-            restorable,
-            first_resolved,
-            history,
-            names,
-            status,
-            sync_names,
-            listing,
-        } = preloaded;
-        cx.update(|cx| {
-            super::vault_name::remember(names, cx);
-            super::vault_name::remember_sync(sync_names, cx);
-        });
-        if !restorable.is_empty() {
+        if let Some(unknown) = &preloaded.unknown {
+            cx.update(|cx| super::reader_open_windows::not_restored(unknown, cx));
+        }
+        if !preloaded.restorable.is_empty() {
+            let sync_names = preloaded.sync_names;
+            let restorable = preloaded.restorable;
+            let names_roots: Vec<PathBuf> = restorable
+                .iter()
+                .map(|((root, _), _)| root.clone())
+                .collect();
             let restored = cx.update(|cx| {
+                super::vault_name::remember_sync(sync_names, cx);
                 if cx.global::<Startup>().superseded {
                     return None;
                 }
-                if let Ok((directory, ..)) = &history {
-                    opts.session_directory = Some(directory.clone());
+                if let Some(dir) = &preloaded.directory {
+                    opts.session_directory = Some(dir.clone());
                 }
-                Some(restore_session_windows_with_first(
-                    restorable,
-                    first_resolved,
-                    opts.clone(),
-                    cx,
-                ))
+                super::reader_open_windows::restoring(&restorable, cx);
+                Some(restore_session_windows(restorable, opts.clone(), cx))
             });
             let Some(restoring) = restored else {
                 return;
             };
             if restoring.await {
+                let names = cx.background_executor().spawn(async move {
+                    names_roots
+                        .into_iter()
+                        .filter_map(|root| super::vault_name::read(&root).map(|name| (root, name)))
+                        .collect::<Vec<_>>()
+                });
+                let names = names.await;
+                cx.update(|cx| super::vault_name::remember(names, cx));
+                if let Some(directory) = preloaded.directory {
+                    cx.background_executor()
+                        .spawn(async move { reader_recent_vaults::prune_user_history(&directory) })
+                        .detach();
+                }
                 return;
             }
             // No saved window could be opened: try the default, then the
             // existing last-used fallback when no default is configured.
         }
-        cx.update(|cx| {
-            if cx.global::<Startup>().superseded {
-                return;
+        let fallback = match preloaded.fallback {
+            Some(data) => data,
+            None => {
+                let dir = preloaded
+                    .directory
+                    .or_else(|| opts.session_directory.clone());
+                read_fallback(dir, cx).await
             }
-            // The details go to the log; the start screen says it in plain words (#1368).
-            let (roots, restore, notice) = match history {
-                Ok((directory, roots, restore)) => {
-                    opts.session_directory = Some(directory);
-                    match restore {
-                        Some((_, Ok(intent))) => (roots, Some(intent), None),
-                        Some((last, Err(error))) => {
-                            diagnostic_error!("Cannot restore {}: {error:#}", last.display());
-                            // A listed vault shows why on its own row (#3208);
-                            // a window off the list is named above it.
-                            let notice = (!roots.contains(&last)).then(|| {
-                                let reason = status
-                                    .iter()
-                                    .find(|(root, _)| root == &last)
-                                    .and_then(|(_, status)| status.reason());
-                                Notice::unopened(&last, reason, cx)
-                            });
-                            (roots, None, notice)
-                        }
-                        None => (roots, None, None),
-                    }
-                }
-                Err(error) => {
-                    diagnostic_error!("Cannot read the Reader session: {error:#}");
-                    let notice = Notice {
-                        text:
-                            "Your last session couldn’t be restored. Choose a folder to continue."
-                                .into(),
-                        root: None,
-                    };
-                    (Vec::new(), None, Some(notice))
-                }
-            };
-            let entry = EntryState {
-                directory: opts.session_directory.clone(),
-                status: status.into_iter().collect(),
-                notice,
-                listing,
-            };
-            if let Some(intent) = restore {
-                let last = intent.root.clone();
-                // Folder intent revalidates the last document and falls back if it disappeared.
-                if intent.single_file {
-                    // A folder view comes back as a folder view (#3098), and a
-                    // quick viewer on the folder it was opened with, not on the
-                    // folder of its last document (#3124).
-                    opts.vault = Some(intent.root);
-                    opts.note = intent.note;
-                    opts.single_file = true;
-                } else {
-                    opts.vault = Some(intent.root);
-                    opts.note = intent.note;
-                }
-                if let Err(error) = reader_open::open_window(opts, cx) {
-                    diagnostic_error!("Cannot open {}: {error:#}", last.display());
-                    let notice = Notice::unopened(&last, None, cx);
-                    show_entry(
-                        roots,
-                        EntryState {
-                            notice: Some(notice),
-                            ..entry
-                        },
-                        cx,
-                    );
-                }
-            } else {
-                show_entry(roots, entry, cx);
-            }
-        });
-    })
-    .detach();
-}
-
-/// The last vault, and whether it can be reopened.
-type Restore = (PathBuf, anyhow::Result<reader_open::OpenIntent>);
-
-/// The last vault or quick viewer to reopen, and the vaults the start screen lists.
-fn history(
-    directory: anyhow::Result<PathBuf>,
-) -> anyhow::Result<(PathBuf, Vec<PathBuf>, Option<Restore>)> {
-    let directory = directory?;
-    let (last, _) = reader_history::ReadingHistory::startup_roots(&directory)?;
-    // Folders opened as vaults, newest first (#3208). A folder that only held
-    // a file opened on its own, or a folder view, was never chosen as a vault.
-    let roots = reader_history::ReadingHistory::known_vault_roots(&directory)?;
-    // The caller tries the saved window set first. An explicit file/folder
-    // delivery supersedes this entire path; a default never redirects it.
-    let last = reader_history::ReadingHistory::default_vault(&directory)?.or(last);
-    let restore = last.map(|root| {
-        let intent = match reader_history::ReadingHistory::quick_document(&directory, &root) {
-            // A folder view (#3098): the folder again, still not a vault.
-            Ok(Some(note)) if note.is_empty() && root.is_dir() => Ok(reader_open::OpenIntent {
-                root: root.clone(),
-                single_file: true,
-                note: None,
-                created_note: false,
-            }),
-            Ok(Some(note)) if note.is_empty() => Err(anyhow::anyhow!(
-                "The last folder view is missing or inaccessible"
-            )),
-            // The recorded root is the folder the window was opened with; a
-            // document in a subfolder keeps it (#3124). Not a vault either way.
-            Ok(Some(note))
-                if matches!(root.join(&note).try_exists(), Ok(false)) && root.is_dir() =>
-            {
-                Ok(reader_open::OpenIntent {
-                    root: root.clone(),
-                    single_file: true,
-                    note: None,
-                    created_note: false,
-                })
-            }
-            Ok(Some(note)) => {
-                reader_open::OpenIntent::validate(&root.join(note), Some(&root), None).map(
-                    |intent| reader_open::OpenIntent {
-                        single_file: true,
-                        ..intent
-                    },
-                )
-            }
-            Ok(None) => {
-                let mapped =
-                    reader_path_moves::Cutover::from_archive(&root, &roots).and_then(|cutover| {
-                        let old = reader_history::ReadingHistory::last_document(&directory, &root)
-                            .ok()??;
-                        let target = cutover.target(&old)?;
-                        Some((cutover.grove, target))
-                    });
-                match mapped {
-                    Some((grove, target)) => {
-                        let note = now_start_note(&directory, &grove).unwrap_or(target);
-                        reader_open::OpenIntent::validate(&grove.join(note), Some(&grove), None)
-                    }
-                    None => reader_open::OpenIntent::validate(&root, Some(&root), None),
-                }
-            }
-            Err(error) => Err(error),
         };
-        (root, intent)
-    });
-    Ok((directory, roots, restore))
+        open_fallback(opts, fallback, cx).await;
+    }
 }
 
-/// Reconcile all saved windows of one vault against the same move evidence.
-fn restorable_windows(
-    directory: &Path,
-    windows: Vec<(super::reader_open_windows::Window, bool)>,
-) -> Vec<(super::reader_open_windows::Window, bool)> {
-    let mut paths = std::collections::BTreeMap::<PathBuf, Vec<String>>::new();
-    for ((root, note), single_file) in &windows {
-        if let Some(note) = note.as_ref().filter(|_| !single_file) {
-            paths.entry(root.clone()).or_default().push(note.clone());
+async fn read_fallback(directory: Option<PathBuf>, cx: &mut AsyncApp) -> FallbackData {
+    let directory = directory
+        .map(Ok)
+        .unwrap_or_else(reader_history::state_directory);
+    cx.background_executor()
+        .spawn(async move { load_fallback_data(directory) })
+        .await
+}
+
+/// Startup without the saved windows: the default or last vault, or the start
+/// screen.
+pub(crate) async fn fall_back(opts: Opts, cx: &mut AsyncApp) {
+    let fallback = read_fallback(opts.session_directory.clone(), cx).await;
+    open_fallback(opts, fallback, cx).await;
+}
+
+async fn open_fallback(mut opts: Opts, fb: FallbackData, cx: &mut AsyncApp) {
+    let (history, status, listing) = (fb.history, fb.status, fb.listing);
+    // Its folder is back, so this opens a window that was kept (#4384): on its
+    // note, or on the last document if that note is gone.
+    let kept = match &history {
+        Ok((_, _, Some((_, Ok(intent))))) => cx
+            .update(|cx| super::reader_open_windows::kept(&intent.root, intent.single_file, cx))
+            .map(|saved| {
+                cx.background_executor().spawn(async move {
+                    let ((root, note), _) = &saved;
+                    let note = note.clone().filter(|note| root.join(note).is_file());
+                    (saved, note)
+                })
+            }),
+        _ => None,
+    };
+    let kept = match kept {
+        Some(kept) => Some(kept.await),
+        None => None,
+    };
+    cx.update(|cx| {
+        super::vault_name::remember(fb.names, cx);
+        super::vault_name::remember_sync(fb.sync_names, cx);
+        // A saved window that did not open supersedes nothing (#4346).
+        let &mut Startup {
+            requested,
+            superseded,
+            fell_back,
+            ..
+        } = cx.default_global::<Startup>();
+        let done = requested || fell_back || unopened::all_closed(cx);
+        if done || (superseded && !unopened::nothing_else(cx)) {
+            return;
         }
-    }
-    let roots = reader_path_moves::known_roots(Some(directory));
-    let cutovers: std::collections::BTreeMap<_, _> = paths
-        .keys()
-        .filter_map(|root| {
-            Some((
-                root.clone(),
-                reader_path_moves::Cutover::from_archive(root, &roots)?,
-            ))
-        })
-        .collect();
-    let plans: std::collections::BTreeMap<_, _> = paths
-        .into_iter()
-        .map(|(root, saved)| {
-            let plan = reader_path_moves::resolve(&root, Some(directory), saved, None);
-            (root, plan)
-        })
-        .collect();
-    windows
-        .into_iter()
-        .map(|((root, note), single_file)| {
-            if !single_file {
-                if let Some((cutover, target)) = cutovers
-                    .get(&root)
-                    .and_then(|cutover| Some((cutover, cutover.target(note.as_deref()?)?)))
-                {
-                    let note = now_start_note(directory, &cutover.grove).unwrap_or(target);
-                    return ((cutover.grove.clone(), Some(note)), false);
+        cx.global_mut::<Startup>().fell_back = true;
+        // The details go to the log; the start screen says it in plain words (#1368).
+        let (roots, restore, notice) = match history {
+            Ok((directory, roots, restore)) => {
+                opts.session_directory = Some(directory);
+                match restore {
+                    Some((_, Ok(intent))) => (roots, Some(intent), None),
+                    Some((last, Err(error))) => {
+                        diagnostic_error!("Cannot restore {}: {error:#}", last.display());
+                        // A listed vault shows why on its own row (#3208);
+                        // a window off the list is named above it.
+                        let notice = (!roots.contains(&last)).then(|| {
+                            let reason = status
+                                .iter()
+                                .find(|(root, _)| root == &last)
+                                .and_then(|(_, status)| status.reason());
+                            Notice::unopened(&last, reason, cx)
+                        });
+                        (roots, None, notice)
+                    }
+                    None => (roots, None, None),
                 }
             }
-            let start = (!single_file)
-                .then(|| now_start_note(directory, &root))
-                .flatten();
-            let note = start.or_else(|| {
-                note.and_then(|note| {
-                    if let Some(target) = plans.get(&root).and_then(|plan| plan.target(&note)) {
-                        return Some(target.to_owned());
-                    }
-                    if root.join(&note).is_file() {
-                        Some(note)
-                    } else {
-                        // Keep the window in its original mode with no selected file.
-                        (!single_file).then(String::new)
-                    }
-                })
-            });
-            ((root, note), single_file)
-        })
-        .collect()
+            Err(error) => {
+                diagnostic_error!("Cannot read the Reader session: {error:#}");
+                let notice = Notice {
+                    text: "Your last session couldn’t be restored. Choose a folder to continue."
+                        .into(),
+                    root: None,
+                };
+                (Vec::new(), None, Some(notice))
+            }
+        };
+        let untold = unopened::untold(cx)
+            .iter()
+            .find(|root| !roots.contains(root));
+        let notice = notice.or_else(|| {
+            let reason = "the folder is missing or can’t be read";
+            Some(Notice::unopened(untold?, Some(reason.into()), cx))
+        });
+        let entry = EntryState {
+            directory: opts.session_directory.clone(),
+            status: status.into_iter().collect(),
+            notice,
+            listing,
+        };
+        if let Some(intent) = restore {
+            let last = intent.root.clone();
+            // Folder intent revalidates the last document and falls back if it disappeared.
+            // A folder view comes back as a folder view (#3098), and a
+            // quick viewer on the folder it was opened with, not on the
+            // folder of its last document (#3124).
+            opts.single_file |= intent.single_file;
+            let (saved, note) = kept.unzip();
+            opts.saved = saved;
+            opts.note = note.flatten().or(intent.note);
+            opts.vault = Some(intent.root);
+            if let Err(error) = reader_open::open_window(opts, cx) {
+                diagnostic_error!("Cannot open {}: {error:#}", last.display());
+                let notice = Notice::unopened(&last, None, cx);
+                show_entry(
+                    roots,
+                    EntryState {
+                        notice: Some(notice),
+                        ..entry
+                    },
+                    cx,
+                );
+            }
+        } else {
+            show_entry(roots, entry, cx);
+        }
+    });
 }
 
 /// Reopen every recorded vault window, each on the note it showed (#1375),
@@ -520,47 +432,16 @@ pub(crate) fn restore_windows(
     )
 }
 
-/// The order windows reopen in: the front one (recorded last) first, then the
-/// others in their recorded order.
-fn restore_order<T>(mut windows: Vec<T>) -> Vec<T> {
-    if let Some(front) = windows.pop() {
-        windows.insert(0, front);
-    }
-    windows
-}
-
-/// Each recorded window's frame slot: windows of one folder share a frame key
-/// and are numbered in recorded order, the order they opened in before.
-fn recorded_slots(windows: &[(super::reader_open_windows::Window, bool)]) -> Vec<usize> {
-    windows
-        .iter()
-        .enumerate()
-        .map(|(index, ((root, _), _))| {
-            windows[..index]
-                .iter()
-                .filter(|((other, _), _)| other == root)
-                .count()
-        })
-        .collect()
-}
-
 fn restore_session_windows(
     windows: Vec<(super::reader_open_windows::Window, bool)>,
-    base: Opts,
-    cx: &mut App,
-) -> Task<bool> {
-    restore_session_windows_with_first(windows, None, base, cx)
-}
-
-fn restore_session_windows_with_first(
-    windows: Vec<(super::reader_open_windows::Window, bool)>,
-    mut first_resolved: Option<anyhow::Result<Opts>>,
     base: Opts,
     cx: &mut App,
 ) -> Task<bool> {
     cx.spawn(async move |cx| {
         let mut opened = 0;
         let mut skipped = Vec::new();
+        // Vaults whose first window did not open.
+        let mut away: Vec<PathBuf> = Vec::new();
         // The front window opens first and alone: its note is on screen as
         // early as a lone window's, and nothing opened later takes the front
         // or the keyboard from it. The others open behind it once its note
@@ -576,6 +457,11 @@ fn restore_session_windows_with_first(
         for (((root, note), single_file), slot) in
             restore_order(windows).into_iter().zip(restore_order(slots))
         {
+            // It stays saved, also when the folder is back by now.
+            if !single_file && away.contains(&root) {
+                continue;
+            }
+            let saved = as_saved(&((root.clone(), note.clone()), single_file));
             // A single-file window without a file is a folder view (#3098);
             // `resolve` refuses a folder that is gone, and it is skipped below.
             // A second window of a vault already back: New Window's path,
@@ -585,13 +471,12 @@ fn restore_session_windows_with_first(
                     .then(|| reader_open::reader_of(&root, cx))
                     .flatten()
             }) {
-                let _ = first_resolved.take();
                 let duplicating = cx.update(|cx| {
                     reader_open::duplicate_window_behind(
                         source,
                         note.clone(),
                         front,
-                        Some(slot),
+                        Some((slot, saved)),
                         cx,
                     )
                 });
@@ -612,41 +497,73 @@ fn restore_session_windows_with_first(
                 }
                 continue;
             }
-            let resolved = match first_resolved.take() {
-                Some(resolved) => resolved,
-                None => {
-                    let opts = Opts {
-                        vault: Some(root.clone()),
-                        note,
-                        single_file,
-                        restore_workspace: true,
-                        ..base.clone()
-                    };
-                    let resolving = cx.update(|cx| reader_open::resolve(opts, cx));
+            let open_opts = Opts {
+                vault: Some(root.clone()),
+                note: note.clone(),
+                single_file,
+                restore_workspace: true,
+                frame_slot: Some(slot),
+                saved: Some(saved),
+                ..base.clone()
+            };
+            let is_front = front.is_none();
+            let handle = if is_front {
+                let open_task = cx.update(|cx| {
+                    reader_open::open_reader_window(open_opts.clone(), None, None, front, cx)
+                });
+                match open_task.await {
+                    Ok(handle) => {
+                        #[cfg(any(test, debug_assertions))]
+                        okilum_shell_kit::reader_startup_saved_target::test_record_front_window_opened();
+                        handle
+                    }
+                    Err(error) => {
+                        diagnostic_error!("Cannot reopen {}: {error:#}", root.display());
+                        skipped.push(root);
+                        continue;
+                    }
+                }
+            } else {
+                let resolved = {
+                    let resolving = cx.update(|cx| reader_open::resolve(open_opts.clone(), cx));
                     resolving.await
+                };
+                let opts = match resolved {
+                    Ok(opts) => Opts {
+                        frame_slot: Some(slot),
+                        ..opts
+                    },
+                    Err(error) => {
+                        diagnostic_error!("Cannot reopen {}: {error:#}", root.display());
+                        skipped.push(root);
+                        unopened::check(open_opts, cx).await;
+                        continue;
+                    }
+                };
+                let open_task =
+                    cx.update(|cx| reader_open::open_reader_window(opts, None, None, front, cx));
+                match open_task.await {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        diagnostic_error!("Cannot reopen {}: {error:#}", root.display());
+                        skipped.push(root);
+                        continue;
+                    }
                 }
             };
-            let opts = match resolved {
-                Ok(opts) => Opts {
-                    frame_slot: Some(slot),
-                    ..opts
-                },
-                Err(error) => {
-                    diagnostic_error!("Cannot reopen {}: {error:#}", root.display());
-                    skipped.push(root);
-                    continue;
-                }
-            };
-            let handle = match cx
-                .update(|cx| reader_open::open_reader_window(opts, None, None, front, cx))
-            {
-                Ok(handle) => handle,
-                Err(error) => {
-                    diagnostic_error!("Cannot reopen {}: {error:#}", root.display());
-                    skipped.push(root);
-                    continue;
-                }
-            };
+            let validating = is_front.then(|| {
+                let checking = cx.update(|cx| {
+                    reader_open::resolve_saved_startup_target(open_opts.clone(), cx)
+                });
+                let root = root.clone();
+                cx.background_executor().spawn(async move {
+                    let failed = checking.await.err();
+                    if let Some(error) = &failed {
+                        diagnostic_error!("Cannot reopen {}: {error:#}", root.display());
+                    }
+                    failed.is_some()
+                })
+            });
             opened += 1;
             // One window at a time: the next opens once this one has its
             // note, so restored windows never prepare at once. The front
@@ -663,6 +580,44 @@ fn restore_session_windows_with_first(
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(50))
                     .await;
+            }
+            let Some(validating) = validating else {
+                continue;
+            };
+            let ended = cx.update(|cx| unopened::ended_empty(handle, cx));
+            // A check held up by a dead disk does not hold up the other windows.
+            let checked = if ended {
+                let patience = cx.background_executor().timer(RESTORE_PATIENCE);
+                match futures::future::select(validating, patience).await {
+                    futures::future::Either::Left((failed, _)) => Ok(failed),
+                    futures::future::Either::Right((_, validating)) => Err(validating),
+                }
+            } else {
+                Err(validating)
+            };
+            let failed = match checked {
+                Ok(failed) => failed && !cx.update(|cx| unopened::moved_on(handle, cx)),
+                Err(validating) => {
+                    let base = base.clone();
+                    cx.spawn(async move |cx| {
+                        if validating.await {
+                            unopened::failed_late(handle, open_opts, base, cx).await;
+                        }
+                    })
+                    .detach();
+                    continue;
+                }
+            };
+            if failed {
+                // The next saved window opens in front instead.
+                let folder_away = unopened::check(open_opts, cx).await;
+                cx.update(|cx| unopened::add(handle, cx));
+                if !single_file && folder_away {
+                    away.push(root.clone());
+                }
+                skipped.push(root);
+                front = None;
+                opened -= 1;
             }
         }
         // Wayland and X11 compositors focus each new window: hand the
@@ -683,13 +638,15 @@ fn restore_session_windows_with_first(
         for duplicating in sharing {
             let patience = cx.background_executor().timer(RESTORE_PATIENCE);
             match futures::future::select(duplicating, patience).await {
-                futures::future::Either::Left((true, _)) => opened += 1,
-                futures::future::Either::Left((false, _)) => {}
+                futures::future::Either::Left((up, _)) => opened += usize::from(up),
                 futures::future::Either::Right((_, duplicating)) => duplicating.detach(),
             }
         }
-        if opened > 0 && !skipped.is_empty() {
-            cx.update(|cx| skipped_notice(&skipped, cx));
+        if !skipped.is_empty() {
+            cx.update(|cx| {
+                unopened::tell(skipped, cx);
+                unopened::replace(cx);
+            });
         }
         opened > 0
     })
@@ -699,7 +656,7 @@ fn restore_session_windows_with_first(
 const RESTORE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The Reader shown in this window.
-fn reader_in(handle: AnyWindowHandle, cx: &App) -> Option<Entity<super::Reader>> {
+pub(crate) fn reader_in(handle: AnyWindowHandle, cx: &App) -> Option<Entity<super::Reader>> {
     let root = handle.downcast::<Root>()?;
     root.read(cx)
         .ok()?
@@ -725,110 +682,11 @@ fn settled(handle: AnyWindowHandle, painted: bool, cx: &App) -> bool {
     }
 }
 
-/// A quiet notice in the front window naming the vaults that did not reopen.
-fn skipped_notice(skipped: &[PathBuf], cx: &mut App) {
-    let names = skipped
-        .iter()
-        .map(|root| super::vault_name::shown(root, cx))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let message = format!("Couldn’t reopen {names}: the folder is missing or can’t be read.");
-    let Some(window) = cx.active_window().or_else(|| cx.windows().last().copied()) else {
-        return;
-    };
-    let _ = window.update(cx, |_, window, cx| {
-        super::reader_toast::transient(message, window, cx)
-    });
-}
-
-/// A vault on the start screen: its name (display name, else folder) and
-/// where it is, as every other place names a vault (#1364).
-#[cfg_attr(not(test), allow(dead_code))] // The row draws name and path apart (#3208).
-pub(crate) fn recent_label(root: &std::path::Path, cx: &App) -> String {
-    format!(
-        "{} — {}",
-        super::vault_name::shown(root, cx),
-        okilum_core::vault::display_path(root)
-    )
-}
-
-/// A notice the start screen shows above its list: the history could not be
-/// read, a window that is not on the list did not reopen, or the list could
-/// not be updated. A listed vault's problem is shown on its own row (#3208).
-#[derive(Clone, Debug)]
-pub(crate) struct Notice {
-    pub(crate) text: String,
-    pub(crate) root: Option<PathBuf>,
-}
-impl Notice {
-    fn unopened(root: &Path, reason: Option<String>, cx: &App) -> Self {
-        let name = super::vault_name::shown(root, cx);
-        let reason = reason.unwrap_or_else(|| "it can’t be opened right now".into());
-        Self {
-            text: format!("Couldn’t reopen “{name}”: {reason}."),
-            root: Some(root.to_path_buf()),
-        }
-    }
-}
-
-/// What the start screen lists besides the vault roots, read off the UI
-/// thread with the history (#3208).
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Listing {
-    /// Unsaved untitled drafts, newest first (#1528).
-    pub(crate) drafts: Vec<super::reader_untitled::Listed>,
-    pub(crate) archived_drafts: Vec<super::reader_untitled::Listed>,
-    /// When each vault was last opened (seconds since the epoch).
-    pub(crate) last_opened: std::collections::HashMap<PathBuf, u64>,
-    pub(crate) default_root: Option<PathBuf>,
-    /// Vaults last seen on a network volume.
-    pub(crate) network: std::collections::BTreeSet<PathBuf>,
-}
-impl Listing {
-    fn read(directory: &Path) -> Self {
-        let vaults = reader_history::ReadingHistory::known_vaults(directory).unwrap_or_default();
-        Self {
-            drafts: super::reader_untitled::list(directory),
-            archived_drafts: super::reader_untitled::archive::list_archived(directory),
-            last_opened: vaults
-                .iter()
-                .filter_map(|vault| vault.last_opened.map(|at| (vault.root.clone(), at)))
-                .collect(),
-            default_root: vaults
-                .iter()
-                .find(|vault| vault.is_default)
-                .map(|vault| vault.root.clone()),
-            network: reader_history::ReadingHistory::network_roots(directory).unwrap_or_default(),
-        }
-    }
-}
-
-/// Start screen state besides the vault list.
-#[derive(Default)]
-pub(crate) struct EntryState {
-    /// The Reader state the list comes from; removing a vault writes there.
-    pub(crate) directory: Option<PathBuf>,
-    /// Whether each checked vault opens, and why not (#3208).
-    pub(crate) status: std::collections::HashMap<PathBuf, Status>,
-    pub(crate) notice: Option<Notice>,
-    pub(crate) listing: Listing,
-}
-impl EntryState {
-    pub(crate) fn unavailable(&self, root: &Path) -> Option<&Unavailable> {
-        self.status.get(root).and_then(Status::unavailable)
-    }
-}
-
-/// The start window's smallest size: the narrow layout goes down to here.
-fn entry_min_size() -> Size<Pixels> {
-    size(px(400.), px(420.))
-}
-
 fn show_entry(roots: Vec<PathBuf>, state: EntryState, cx: &mut App) {
     let (mut options, frame_key) =
         super::window_state::prepare(reader_open::window_options(cx), "entry", cx);
     options.window_min_size = Some(entry_min_size());
-    match cx.open_window(options, |window, cx| {
+    let open_task = cx.open_window(options, move |window, cx| {
         super::sync_appearance(window, cx);
         window.set_window_title("Okilum");
         window
@@ -841,25 +699,32 @@ fn show_entry(roots: Vec<PathBuf>, state: EntryState, cx: &mut App) {
         let root = cx.new(|cx| Root::new(entry, window, cx));
         super::window_state::track(&root, frame_key, window, cx);
         root
-    }) {
-        Ok(window) => {
-            // Updating a typed WindowHandle<Root> also borrows Root. Notifications
-            // update Root themselves, so use the window-only handle here.
-            let window = AnyWindowHandle::from(window);
-            super::window_state::reveal(window, cx);
-            cx.global_mut::<Startup>().entry = Some(window);
-            if super::reader_untitled::archive::changed(cx) {
-                if let Some(entry) = entry_entity(cx) {
-                    entry.update(cx, |entry, cx| entry.refresh_drafts(None, cx));
-                }
+    });
+    let attempt = first_window::attempt();
+    cx.spawn(async move |cx| {
+        let _attempt = attempt;
+        match open_task.await {
+            Ok(window) => {
+                cx.update(|cx| {
+                    let window = AnyWindowHandle::from(window);
+                    super::window_state::reveal(window, cx);
+                    cx.global_mut::<Startup>().entry = Some(window);
+                    unopened::replace(cx);
+                    if super::reader_untitled::archive::changed(cx) {
+                        if let Some(entry) = entry_entity(cx) {
+                            entry.update(cx, |entry, cx| entry.refresh_drafts(None, cx));
+                        }
+                    }
+                    #[cfg(target_os = "linux")]
+                    let _ = window.update(cx, |_, window, cx| {
+                        super::reader_sync_conflicts::show_startup_notice(window, cx);
+                    });
+                });
             }
-            #[cfg(target_os = "linux")]
-            let _ = window.update(cx, |_, window, cx| {
-                super::reader_sync_conflicts::show_startup_notice(window, cx);
-            });
+            Err(error) => diagnostic_error!("Cannot open Reader entry: {error:#}"),
         }
-        Err(error) => diagnostic_error!("Cannot open Reader entry: {error:#}"),
-    }
+    })
+    .detach();
 }
 
 /// The open start screen entity, when the start screen is showing.
@@ -883,12 +748,12 @@ pub(crate) fn entry_entity(cx: &App) -> Option<Entity<Entry>> {
 /// window is up, as for any other open.
 pub(crate) fn new_file(cx: &mut App) {
     let directory = entry_entity(cx).and_then(|entry| entry.read(cx).state.directory.clone());
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     let directory = directory.or_else(|| {
         cx.try_global::<reader_history::TestSessionDirectory>()
             .map(|directory| directory.0.clone())
     });
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "reader-test-support")))]
     let directory = directory.or_else(|| reader_history::state_directory().ok());
     open_new_draft(
         Opts {
@@ -913,7 +778,10 @@ pub(crate) fn open_new_draft(mut opts: Opts, cx: &mut App) {
         let session = session.clone();
         async move { super::reader_untitled::create(&session, None) }
     });
+    let flight = crate::reader_instance::take_in_flight(cx);
+    let attempt = first_window::attempt();
     cx.spawn(async move |cx| {
+        let _attempt = attempt;
         let created = creating.await;
         cx.update(|cx| match created {
             Ok(file) => {
@@ -925,8 +793,10 @@ pub(crate) fn open_new_draft(mut opts: Opts, cx: &mut App) {
                 opts.single_file = true;
                 opts.created_note = true;
                 opts.session_directory = Some(session);
-                if let Err(error) = reader_open::open_window(opts, cx) {
-                    reader_open::show_error(error, cx);
+                use crate::reader_instance::with_in_flight;
+                if let Err(e) = with_in_flight(flight, cx, |cx| reader_open::open_window(opts, cx))
+                {
+                    reader_open::show_error(e, cx);
                 }
             }
             Err(error) => {
@@ -941,13 +811,7 @@ pub(crate) fn open_new_draft(mut opts: Opts, cx: &mut App) {
     .detach();
 }
 
-/// One row of the recents list.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Row {
-    /// An unsaved untitled draft: its file.
-    Draft(PathBuf),
-    Vault(PathBuf),
-}
+pub(crate) use okilum_shell_platform::reader_welcome::Row;
 
 pub(crate) struct Entry {
     /// Every vault in the history, newest first.
@@ -994,7 +858,7 @@ impl Entry {
 
     /// The vaults listed without Show all: the newest
     /// [`reader_recent_vaults::LIMIT`], less the drafts listed above them.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     pub(crate) fn shown(&self) -> &[PathBuf] {
         let (_, vaults, _) = super::reader_welcome::compose(
             self.state.listing.drafts.len(),
@@ -1029,6 +893,7 @@ impl Entry {
                     Opts {
                         open_path: Some(file),
                         single_file: true,
+                        existing_path_only: true,
                         session_directory: self.state.directory.clone(),
                         ..Default::default()
                     },
@@ -1184,6 +1049,7 @@ impl Entry {
                         entry.roots[index] = chosen.clone();
                     }
                     entry.state.status.remove(&old);
+                    super::reader_open_windows::forget(&old, cx);
                     entry.forget_in_history(old.clone(), cx);
                 }
                 entry.open(chosen, cx);
@@ -1231,6 +1097,7 @@ impl Entry {
                             entry.view.removed(root.clone(), index, cx);
                         }
                         entry.state.status.remove(&root);
+                        super::reader_open_windows::forget(&root, cx);
                         if entry
                             .state
                             .notice
@@ -1348,7 +1215,9 @@ impl Entry {
             let _ = entry.update(cx, |entry, cx| {
                 match result {
                     Ok(()) => {
-                        entry.roots.clear();
+                        for root in std::mem::take(&mut entry.roots) {
+                            super::reader_open_windows::forget(&root, cx);
+                        }
                         entry.state.status.clear();
                         entry.state.notice = None;
                         entry.view.cleared();
@@ -1365,998 +1234,5 @@ impl Entry {
             });
         })
         .detach();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    // `gpui::*` brings its own `test`, which `#[gpui::test]` expands into.
-    use ::core::prelude::v1::test;
-
-    /// Restore opens the front window first, but each window keeps the frame
-    /// slot it had in recorded order (`window-frames.json` keys frames by it).
-    #[test]
-    fn restored_windows_keep_their_recorded_frame_slots() {
-        let vault = PathBuf::from("/v");
-        let other = PathBuf::from("/o");
-        let windows = vec![
-            ((vault.clone(), Some("A.md".to_owned())), false),
-            ((other.clone(), None), false),
-            ((vault.clone(), Some("B.md".to_owned())), true),
-            ((vault.clone(), Some("C.md".to_owned())), true),
-        ];
-        let slots = recorded_slots(&windows);
-        assert_eq!(slots, [0, 0, 1, 2]);
-        let order: Vec<_> = restore_order(windows)
-            .into_iter()
-            .map(|((_, note), _)| note)
-            .zip(restore_order(slots))
-            .collect();
-        assert_eq!(
-            order,
-            [
-                (Some("C.md".to_owned()), 2),
-                (Some("A.md".to_owned()), 0),
-                (None, 0),
-                (Some("B.md".to_owned()), 1),
-            ],
-            "the front window opens first and still takes its own slot"
-        );
-    }
-
-    #[test]
-    fn session_restore_uses_the_start_note_only_for_vault_windows_in_saved_now_mode() {
-        use crate::reader_sidebar::{LeftMode, State};
-
-        let fixture = tempfile::tempdir().unwrap();
-        let state = fixture.path().join("state");
-        let root = fixture.path().join("vault");
-        std::fs::create_dir_all(root.join(".okilum")).unwrap();
-        let root = root.canonicalize().unwrap();
-        std::fs::write(
-            okilum_core::vault_descriptor::path(&root),
-            r#"{"start":{"note":"Feed.md"}}"#,
-        )
-        .unwrap();
-        for note in ["Feed.md", "Other.md"] {
-            std::fs::write(root.join(note), "# Note").unwrap();
-        }
-        let window = (root.clone(), Some("Other.md".to_owned()));
-        let windows = vec![(window.clone(), false), (window, true)];
-        let sidebar_path = State::path(&state, &root);
-        let mut sidebar = State::default();
-        sidebar.choose_now(true);
-        sidebar.select_left_mode(LeftMode::Tree);
-        sidebar.save(&sidebar_path).unwrap();
-        assert_eq!(restorable_windows(&state, windows.clone()), windows);
-
-        sidebar.select_left_mode(LeftMode::Now);
-        sidebar.save(&sidebar_path).unwrap();
-        let restored = restorable_windows(&state, windows.clone());
-        assert_eq!(restored[0], ((root.clone(), Some("Feed.md".into())), false));
-        assert_eq!(restored[1], windows[1]);
-
-        std::fs::remove_file(root.join("Feed.md")).unwrap();
-        assert_eq!(restorable_windows(&state, windows.clone()), windows);
-    }
-
-    #[gpui::test]
-    fn restore_keeps_vault_and_quick_windows_of_the_same_file(cx: &mut TestAppContext) {
-        let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().join("notes");
-        let state = fixture.path().join("state");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&state).unwrap();
-        std::fs::write(root.join("note.md"), "# Note\n").unwrap();
-        std::fs::write(
-            state.join("open-windows.json"),
-            serde_json::to_vec(&serde_json::json!({"version": 1, "roots": [&root, &root],
-                "notes": ["note.md", "note.md"], "single_file": [false, true]}))
-            .unwrap(),
-        )
-        .unwrap();
-        cx.update(|cx| {
-            crate::test_init(cx);
-            reader_open::install(cx);
-            super::super::reader_open_windows::install(state.clone(), cx);
-            launch(
-                Opts {
-                    session_directory: Some(state.clone()),
-                    cache_base_override: Some(state.join("cache")),
-                    ..Default::default()
-                },
-                cx,
-            );
-        });
-        // Restoration waits between publications on the foreground timer.
-        for _ in 0..60 {
-            cx.run_until_parked();
-            if cx.update(|cx| {
-                let readers = reader_open::readers(cx);
-                readers.len() == 2
-                    && readers
-                        .iter()
-                        .all(|reader| reader.read(cx).document_ready())
-            }) {
-                break;
-            }
-            cx.executor()
-                .advance_clock(std::time::Duration::from_millis(100));
-        }
-        cx.update(|cx| {
-            let readers = reader_open::readers(cx);
-            assert_eq!(readers.len(), 2);
-            let mut modes: Vec<_> = readers
-                .iter()
-                .map(|reader| {
-                    let reader = reader.read(cx);
-                    assert_eq!(reader.pane.current_rel, "note.md");
-                    reader.single_file
-                })
-                .collect();
-            // The quick viewer was in front: it opens first.
-            assert_eq!(modes, vec![true, false]);
-            modes.sort();
-            assert_eq!(modes, vec![false, true], "one window in each mode");
-        });
-    }
-
-    fn default_priority(cx: &mut TestAppContext, explicit: bool) {
-        use reader_history::ReadingHistory;
-        let fixture = tempfile::tempdir().unwrap();
-        let state = fixture.path().join("state");
-        let roots: Vec<_> = ["default", "restored", "explicit"]
-            .into_iter()
-            .map(|name| {
-                let root = fixture.path().join(name);
-                std::fs::create_dir(&root).unwrap();
-                std::fs::write(root.join("note.md"), format!("# {name}\r\n")).unwrap();
-                root.canonicalize().unwrap()
-            })
-            .collect();
-        for root in &roots[..2] {
-            ReadingHistory::record_usable_document(&state, root, "note.md").unwrap();
-        }
-        ReadingHistory::set_default_vault(&state, Some(&roots[0])).unwrap();
-        std::fs::write(
-            state.join("open-windows.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "version": 1, "roots": [&roots[1]], "notes": ["note.md"]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let base = Opts {
-            session_directory: Some(state.clone()),
-            cache_base_override: Some(state.join("cache")),
-            ..Default::default()
-        };
-        cx.update(|cx| {
-            gpui_component::init(cx);
-            reader_open::install(cx);
-            crate::reader_ui_state::install(&state, cx);
-            launch(base.clone(), cx);
-            if explicit {
-                // Deliver the explicit intent before startup's worker returns.
-                reader_open::finish_open(
-                    Ok(Opts {
-                        vault: Some(roots[2].clone()),
-                        note: Some("note.md".into()),
-                        ..base
-                    }),
-                    cx,
-                );
-            }
-        });
-        cx.run_until_parked();
-        cx.update(|cx| {
-            let readers = reader_open::readers(cx);
-            assert_eq!(readers.len(), 1, "no extra default or restored window");
-            let reader = readers[0].read(cx);
-            assert_eq!(reader.vault_root, roots[if explicit { 2 } else { 1 }]);
-            assert!(
-                reader.document_ready(),
-                "positive control: usable note opened"
-            );
-            assert_eq!(reader.pane.current_rel, "note.md");
-        });
-        assert_eq!(
-            ReadingHistory::default_vault(&state).unwrap(),
-            Some(roots[0].clone())
-        );
-        for (root, name) in roots.iter().zip(["default", "restored", "explicit"]) {
-            assert_eq!(
-                std::fs::read(root.join("note.md")).unwrap(),
-                format!("# {name}\r\n").as_bytes()
-            );
-        }
-    }
-
-    #[gpui::test]
-    fn saved_windows_restore_before_the_default_vault(cx: &mut TestAppContext) {
-        default_priority(cx, false);
-    }
-
-    #[gpui::test]
-    fn explicit_open_supersedes_saved_windows_and_default_vault(cx: &mut TestAppContext) {
-        default_priority(cx, true);
-    }
-
-    /// #3098: the last window was a folder view (a quick viewer with no
-    /// file). Startup reopens that folder view instead of refusing it, and
-    /// never as a vault.
-    #[test]
-    fn the_last_folder_view_reopens_as_a_folder_view() {
-        use reader_history::ReadingHistory;
-        let fixture = tempfile::tempdir().unwrap();
-        let state = fixture.path().join("state");
-        let folder = fixture.path().join("folder");
-        std::fs::create_dir(&folder).unwrap();
-        ReadingHistory::record_document_mode(&state, &folder, "", true).unwrap();
-        let (_, _, selected) = history(Ok(state.clone())).unwrap();
-        let (root, intent) = selected.unwrap();
-        assert_eq!(root, folder);
-        let intent = intent.unwrap();
-        assert!(intent.single_file && intent.note.is_none());
-        assert_eq!(intent.root, folder);
-        // Gone: a visible failure, not a silent vault or another folder.
-        std::fs::remove_dir(&folder).unwrap();
-        let (_, _, selected) = history(Ok(state)).unwrap();
-        assert!(selected.unwrap().1.is_err());
-    }
-
-    /// #3124: the last window was a quick viewer or folder view on `A`
-    /// showing `B/C.md`. The startup fallback keeps `A` as the root instead
-    /// of narrowing it to `B`, and the file is listed in Recent.
-    #[test]
-    fn the_last_quick_viewer_keeps_the_folder_it_was_opened_with() {
-        use reader_history::ReadingHistory;
-        let fixture = tempfile::tempdir().unwrap();
-        let state = fixture.path().join("state");
-        let folder = fixture.path().join("A");
-        std::fs::create_dir_all(folder.join("B")).unwrap();
-        let folder = folder.canonicalize().unwrap();
-        std::fs::write(folder.join("B").join("C.md"), "# C").unwrap();
-        ReadingHistory::record_document_mode(&state, &folder, "B/C.md", true).unwrap();
-        let (_, roots, selected) = history(Ok(state.clone())).unwrap();
-        let (root, intent) = selected.unwrap();
-        assert_eq!(root, folder);
-        assert_eq!(
-            intent.unwrap(),
-            reader_open::OpenIntent {
-                root: folder.clone(),
-                single_file: true,
-                note: Some("B/C.md".into()),
-                created_note: false,
-            }
-        );
-        assert!(
-            !roots.contains(&folder),
-            "#3208: a quick viewer's folder is not a recent vault"
-        );
-        assert!(
-            ReadingHistory::known_vault_roots(&state)
-                .unwrap()
-                .is_empty(),
-            "still not a vault"
-        );
-        assert_eq!(
-            ReadingHistory::quick_files(&state).unwrap()[0].0,
-            folder.join("B/C.md"),
-            "the document is in Recent"
-        );
-        // A document that is gone reopens its window in the original mode
-        // with no file selected (#3267): still the folder `A`, never `B`,
-        // and never a vault.
-        std::fs::remove_file(folder.join("B").join("C.md")).unwrap();
-        let (_, _, selected) = history(Ok(state)).unwrap();
-        let (root, intent) = selected.unwrap();
-        assert_eq!(root, folder);
-        assert_eq!(
-            intent.unwrap(),
-            reader_open::OpenIntent {
-                root: folder.clone(),
-                single_file: true,
-                note: None,
-                created_note: false,
-            }
-        );
-    }
-
-    /// #3124, end to end: whether the window set was saved (Quit, macOS
-    /// close) or is empty (the last window closed on Linux/Windows), the
-    /// window comes back rooted at `A` on `B/C.md`, as a quick viewer.
-    fn nested_quick_viewer_restores_on_its_folder(cx: &mut TestAppContext, saved_set: bool) {
-        use reader_history::ReadingHistory;
-        let fixture = tempfile::tempdir().unwrap();
-        let state = fixture.path().join("state");
-        let folder = fixture.path().join("A");
-        std::fs::create_dir_all(folder.join("B")).unwrap();
-        let folder = folder.canonicalize().unwrap();
-        std::fs::write(folder.join("top.md"), "# Top").unwrap();
-        std::fs::write(folder.join("B").join("C.md"), "# C").unwrap();
-        ReadingHistory::record_document_mode(&state, &folder, "B/C.md", true).unwrap();
-        let (roots, notes, modes) = if saved_set {
-            (vec![&folder], vec!["B/C.md"], vec![true])
-        } else {
-            (vec![], vec![], vec![])
-        };
-        std::fs::write(
-            state.join("open-windows.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "version": 1, "roots": roots, "notes": notes, "single_file": modes
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        cx.update(|cx| {
-            crate::test_init(cx);
-            reader_open::install(cx);
-            launch(
-                Opts {
-                    session_directory: Some(state.clone()),
-                    cache_base_override: Some(state.join("cache")),
-                    ..Default::default()
-                },
-                cx,
-            );
-        });
-        for _ in 0..60 {
-            cx.run_until_parked();
-            if cx.update(|cx| {
-                reader_open::readers(cx)
-                    .iter()
-                    .any(|reader| reader.read(cx).document_ready())
-            }) {
-                break;
-            }
-            cx.executor()
-                .advance_clock(std::time::Duration::from_millis(100));
-        }
-        cx.update(|cx| {
-            let readers = reader_open::readers(cx);
-            assert_eq!(readers.len(), 1);
-            let reader = readers[0].read(cx);
-            assert!(reader.document_ready(), "positive control: document opened");
-            assert_eq!(reader.vault_root, folder, "rooted at A, not at B");
-            assert_eq!(reader.pane.current_rel, "B/C.md");
-            assert!(reader.single_file, "still not a vault");
-        });
-    }
-
-    #[gpui::test]
-    fn issue3124_last_window_closed_reopens_on_the_opened_folder(cx: &mut TestAppContext) {
-        nested_quick_viewer_restores_on_its_folder(cx, false);
-    }
-
-    #[gpui::test]
-    fn issue3124_saved_window_set_reopens_on_the_opened_folder(cx: &mut TestAppContext) {
-        nested_quick_viewer_restores_on_its_folder(cx, true);
-    }
-
-    #[test]
-    fn default_vault_precedes_last_used_only_in_the_startup_fallback() {
-        use reader_history::ReadingHistory;
-        let fixture = tempfile::tempdir().unwrap();
-        let state = fixture.path().join("state");
-        let default = fixture.path().join("default");
-        let recent = fixture.path().join("recent");
-        for root in [&default, &recent] {
-            std::fs::create_dir(root).unwrap();
-            std::fs::write(root.join("note.md"), "# Synthetic note").unwrap();
-            ReadingHistory::record_usable_document(&state, root, "note.md").unwrap();
-        }
-        ReadingHistory::set_default_vault(&state, Some(&default)).unwrap();
-        let (_, _, selected) = history(Ok(state.clone())).unwrap();
-        let (root, intent) = selected.unwrap();
-        assert_eq!(root, default);
-        assert_eq!(intent.unwrap().root, default.canonicalize().unwrap());
-        std::fs::remove_dir_all(&default).unwrap();
-        let (_, roots, selected) = history(Ok(state.clone())).unwrap();
-        let (root, intent) = selected.unwrap();
-        assert_eq!(
-            root, default,
-            "a missing default must not silently select another vault"
-        );
-        assert!(intent.is_err());
-        assert!(roots.contains(&default), "unmounted defaults remain known");
-        ReadingHistory::set_default_vault(&state, None).unwrap();
-        let (_, _, selected) = history(Ok(state)).unwrap();
-        assert_eq!(
-            selected.unwrap().0,
-            recent,
-            "clearing the preference restores the existing last-used fallback"
-        );
-    }
-
-    /// The start screen's state, read through its window.
-    fn entry(cx: &mut TestAppContext) -> Entity<Entry> {
-        cx.update(|cx| {
-            let window = cx
-                .global::<Startup>()
-                .entry
-                .expect("the start screen is up");
-            window
-                .downcast::<Root>()
-                .unwrap()
-                .read(cx)
-                .unwrap()
-                .view()
-                .clone()
-                .downcast::<Entry>()
-                .unwrap()
-        })
-    }
-
-    #[gpui::test]
-    fn issue2805_replaced_start_window_names_its_close(cx: &mut TestAppContext) {
-        struct VaultSurface;
-        impl Render for VaultSurface {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                gpui::div()
-            }
-        }
-        let state = tempfile::tempdir().unwrap();
-        let trace =
-            super::super::reader_diagnostics::Trace::new(Some(state.path().to_owned()), None);
-        cx.update(|cx| {
-            crate::test_init(cx);
-            cx.set_global(super::super::reader_diagnostics::LaunchTrace(trace.clone()));
-            trace.record_window_closes(cx);
-            cx.set_global(Startup::default());
-            show_entry(
-                Vec::new(),
-                EntryState {
-                    directory: None,
-                    ..Default::default()
-                },
-                cx,
-            );
-        });
-        cx.run_until_parked();
-        cx.add_window(|_, _| VaultSurface);
-        cx.update(supersede);
-        cx.run_until_parked();
-        let log = std::fs::read_to_string(
-            state
-                .path()
-                .join(super::super::reader_diagnostics::LOG_FILE),
-        )
-        .unwrap();
-        let closed: Vec<serde_json::Value> = log
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter(|event| event["phase"] == "window_closed")
-            .collect();
-        assert_eq!(closed.len(), 1, "{log}");
-        assert_eq!(
-            closed[0]["details"]["origin"],
-            "start window replaced by a vault window"
-        );
-        assert_eq!(closed[0]["details"]["remaining_windows"], 1);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[gpui::test]
-    fn issue2044_startup_recovery_notice_is_visible_without_a_vault(cx: &mut TestAppContext) {
-        use gpui_component::WindowExt;
-        cx.update(|cx| {
-            crate::test_init(cx);
-            cx.set_global(Startup::default());
-            cx.set_global(super::super::reader_sync_conflicts::StartupNotice(vec![
-                "Recovery needs attention; use Recover notes.".into(),
-            ]));
-            show_entry(
-                Vec::new(),
-                EntryState {
-                    directory: None,
-                    ..Default::default()
-                },
-                cx,
-            );
-        });
-        cx.run_until_parked();
-        cx.update(|cx| {
-            let window = cx.global::<Startup>().entry.unwrap();
-            window
-                .update(cx, |_, window, cx| {
-                    assert_eq!(
-                        window.notifications(cx).len(),
-                        1,
-                        "global notice on the start screen"
-                    );
-                })
-                .unwrap();
-            assert!(cx
-                .global::<super::super::reader_sync_conflicts::StartupNotice>()
-                .0
-                .is_empty());
-        });
-    }
-
-    #[gpui::test]
-    fn a_missing_last_vault_is_named_plainly_and_can_be_removed(cx: &mut TestAppContext) {
-        // #1368, #3208: the folder of the last vault is gone. Its own row
-        // says so in plain words (no detached notice), and Remove takes it
-        // off the list.
-        use reader_history::ReadingHistory;
-        let fixture =
-            std::env::temp_dir().join(format!("okilum-missing1368-{}", uuid::Uuid::new_v4()));
-        let state = fixture.join("state");
-        let kept = fixture.join("Kept");
-        let gone_root = fixture.join("Work Notes");
-        for root in [&kept, &gone_root] {
-            std::fs::create_dir_all(root).unwrap();
-            std::fs::write(root.join("a.md"), "# A").unwrap();
-        }
-        let kept = kept.canonicalize().unwrap();
-        let gone_root = gone_root.canonicalize().unwrap();
-        ReadingHistory::record_usable_document(&state, &kept, "a.md").unwrap();
-        ReadingHistory::record_usable_document(&state, &gone_root, "a.md").unwrap();
-        std::fs::remove_dir_all(&gone_root).unwrap();
-        cx.update(|cx| {
-            crate::test_init(cx);
-            reader_open::install(cx);
-            launch(
-                Opts {
-                    session_directory: Some(state.clone()),
-                    ..Default::default()
-                },
-                cx,
-            );
-        });
-        cx.run_until_parked();
-        assert_eq!(cx.windows().len(), 1, "the start screen, no vault window");
-        let entry = entry(cx);
-        entry.read_with(cx, |entry, _| {
-            assert!(
-                entry.state.notice.is_none(),
-                "the row says why, not a notice"
-            );
-            assert_eq!(
-                entry
-                    .state
-                    .status
-                    .get(&gone_root)
-                    .and_then(Status::reason)
-                    .as_deref(),
-                Some("Folder was moved or deleted")
-            );
-            assert_eq!(entry.roots, vec![gone_root.clone(), kept.clone()]);
-            assert_eq!(
-                entry.view.selected, 1,
-                "the first available vault is selected, so Enter reopens it"
-            );
-            assert_eq!(
-                entry.state.unavailable(&gone_root),
-                Some(&Unavailable::Missing)
-            );
-            assert_eq!(
-                entry.state.unavailable(&kept),
-                None,
-                "a vault that is there is not marked"
-            );
-        });
-
-        // Choosing the missing vault in the list does not try to open it.
-        entry.update(cx, |entry, cx| entry.open(gone_root.clone(), cx));
-        cx.run_until_parked();
-        assert_eq!(cx.windows().len(), 1);
-        entry.read_with(cx, |entry, _| {
-            assert_eq!(
-                entry.state.unavailable(&gone_root),
-                Some(&Unavailable::Missing)
-            );
-            assert!(entry.view.opening.is_none(), "nothing is left opening");
-        });
-
-        // Removing it takes it off the list and out of the saved history; the
-        // other vault stays.
-        entry.update(cx, |entry, cx| entry.remove(gone_root.clone(), cx));
-        cx.run_until_parked();
-        entry.read_with(cx, |entry, _| {
-            assert_eq!(entry.roots, vec![kept.clone()]);
-            assert!(entry.state.notice.is_none(), "its notice goes with it");
-            assert_eq!(entry.state.unavailable(&gone_root), None);
-        });
-        let (last, roots) = ReadingHistory::startup_roots(&state).unwrap();
-        assert_eq!(last, Some(kept.clone()));
-        assert_eq!(roots, vec![kept.clone()]);
-        std::fs::remove_dir_all(fixture).unwrap();
-    }
-
-    /// #3208: the start screen lists folders opened as vaults, newest first,
-    /// at most `LIMIT`; a folder that only held a file opened on its own is
-    /// not one. Clear list empties it for good.
-    #[gpui::test]
-    fn issue3208_recent_vaults_are_chosen_vaults_newest_first_capped(cx: &mut TestAppContext) {
-        use reader_history::ReadingHistory;
-        use reader_recent_vaults::LIMIT;
-        let fixture = tempfile::tempdir().unwrap();
-        let base = fixture.path().canonicalize().unwrap();
-        let state = base.join("state");
-        let mut vaults = Vec::new();
-        let quick = base.join("Downloads");
-        for index in 0..LIMIT + 2 {
-            let root = base.join(format!("Vault {index:02}"));
-            std::fs::create_dir(&root).unwrap();
-            std::fs::write(root.join("a.md"), "# A").unwrap();
-            if index == LIMIT {
-                // A file opened on its own from a folder: never a vault.
-                std::fs::create_dir(&quick).unwrap();
-                std::fs::write(quick.join("readme.md"), "# Readme").unwrap();
-                ReadingHistory::record_document_mode(&state, &quick, "readme.md", true).unwrap();
-            }
-            ReadingHistory::record_usable_document(&state, &root, "a.md").unwrap();
-            vaults.push(root);
-        }
-        // The newest vault is gone, so startup shows the start screen.
-        let newest = vaults.last().unwrap().clone();
-        std::fs::remove_dir_all(&newest).unwrap();
-        cx.update(|cx| {
-            crate::test_init(cx);
-            reader_open::install(cx);
-            launch(
-                Opts {
-                    session_directory: Some(state.clone()),
-                    ..Default::default()
-                },
-                cx,
-            );
-        });
-        cx.run_until_parked();
-        assert_eq!(cx.windows().len(), 1, "the start screen, no vault window");
-        let entry = entry(cx);
-        let newest_first: Vec<PathBuf> = vaults.iter().rev().cloned().collect();
-        entry.read_with(cx, |entry, _| {
-            assert_eq!(
-                entry.roots, newest_first,
-                "chosen vaults only, newest first"
-            );
-            assert_eq!(entry.shown(), &newest_first[..LIMIT]);
-            assert_eq!(
-                entry.state.unavailable(&newest),
-                Some(&Unavailable::Missing)
-            );
-            assert_eq!(
-                entry
-                    .state
-                    .status
-                    .get(&newest)
-                    .and_then(Status::reason)
-                    .as_deref(),
-                Some("Folder was moved or deleted")
-            );
-            assert_eq!(entry.state.unavailable(&vaults[0]), None);
-        });
-
-        entry.update(cx, |entry, cx| entry.clear(cx));
-        cx.run_until_parked();
-        entry.read_with(cx, |entry, _| {
-            assert!(entry.roots.is_empty());
-            assert!(entry.shown().is_empty());
-            assert!(entry.state.notice.is_none());
-        });
-        assert!(ReadingHistory::known_vault_roots(&state)
-            .unwrap()
-            .is_empty());
-        // Only the quick viewer's folder is still remembered, as before.
-        assert_eq!(
-            ReadingHistory::startup_roots(&state).unwrap().1,
-            vec![quick]
-        );
-    }
-
-    /// #3208: type-to-filter narrows the list by name or path, ⌘n opens the
-    /// nth visible row, and New file creates an untitled draft that the
-    /// start screen then lists at the top once it holds text.
-    #[gpui::test]
-    fn issue3208_filter_number_keys_and_new_file(cx: &mut TestAppContext) {
-        use reader_history::ReadingHistory;
-        let fixture = tempfile::tempdir().unwrap();
-        let base = fixture.path().canonicalize().unwrap();
-        let state = base.join("state");
-        let mut vaults = Vec::new();
-        for name in [
-            "Gone",
-            "Personal",
-            "Zettel notes",
-            "Quokka",
-            "zettel-archive",
-        ] {
-            let root = base.join(name);
-            std::fs::create_dir(&root).unwrap();
-            vaults.push(root);
-        }
-        // Recorded oldest first: zettel-archive ends up newest, Gone (deleted
-        // below) last of all, so startup shows the start screen.
-        for root in vaults[1..].iter().chain(std::iter::once(&vaults[0])) {
-            ReadingHistory::record_usable_document(&state, root, "a.md").unwrap();
-        }
-        std::fs::remove_dir_all(&vaults[0]).unwrap();
-        cx.update(|cx| {
-            crate::test_init(cx);
-            reader_open::install(cx);
-            cx.set_global(reader_history::TestSessionDirectory(state.clone()));
-            launch(
-                Opts {
-                    session_directory: Some(state.clone()),
-                    ..Default::default()
-                },
-                cx,
-            );
-        });
-        cx.run_until_parked();
-        let entry = entry(cx);
-        let window = cx.update(|cx| cx.global::<Startup>().entry.unwrap());
-        entry.update(cx, |entry, cx| entry.set_query("zettel".into(), cx));
-        entry.read_with(cx, |entry, cx| {
-            assert_eq!(
-                entry.rows(cx),
-                vec![Row::Vault(vaults[4].clone()), Row::Vault(vaults[2].clone()),],
-                "names holding «zettel», newest first"
-            );
-        });
-        // ⌘2 opens the second visible row of the filtered list.
-        window
-            .update(cx, |_, window, cx| {
-                entry.update(cx, |entry, cx| entry.open_nth(2, window, cx))
-            })
-            .unwrap();
-        entry.read_with(cx, |entry, _| {
-            assert_eq!(entry.view.opening, Some(Row::Vault(vaults[2].clone())));
-            assert_eq!(entry.view.selected, 1);
-        });
-        // A path match counts too.
-        let parent = base.file_name().unwrap().to_string_lossy().into_owned();
-        entry.update(cx, |entry, cx| entry.set_query("quokka".into(), cx));
-        entry.read_with(cx, |entry, cx| {
-            assert_eq!(entry.rows(cx), vec![Row::Vault(vaults[3].clone())]);
-        });
-        entry.update(cx, |entry, cx| entry.set_query(parent, cx));
-        entry.read_with(cx, |entry, cx| {
-            assert_eq!(
-                entry.rows(cx).len(),
-                5,
-                "every vault sits in the fixture folder"
-            );
-        });
-
-        // New file: a draft in the state directory, opened on its own.
-        cx.update(new_file);
-        cx.run_until_parked();
-        let created: Vec<_> = std::fs::read_dir(state.join("untitled"))
-            .unwrap()
-            .flatten()
-            .filter(|entry| entry.path().is_dir())
-            .collect();
-        assert_eq!(created.len(), 1, "one untitled draft folder");
-        let file = created[0].path().join("Untitled.md");
-        assert!(file.is_file());
-        std::fs::write(&file, "# Plan\n").unwrap();
-        let listing = Listing::read(&state);
-        assert_eq!(listing.drafts.len(), 1);
-        assert_eq!(listing.drafts[0].label, "Plan");
-    }
-
-    #[gpui::test]
-    fn preloaded_startup_restores_saved_session_window(cx: &mut TestAppContext) {
-        let fixture = tempfile::tempdir().unwrap();
-        let base = fixture.path().canonicalize().unwrap();
-        let state = base.join("state");
-        let vault = base.join("vault");
-        std::fs::create_dir_all(&state).unwrap();
-        std::fs::create_dir(&vault).unwrap();
-        std::fs::write(vault.join("a.md"), "# Hello\n").unwrap();
-        std::fs::write(
-            state.join("open-windows.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "version": 1,
-                "roots": [&vault],
-                "notes": ["a.md"],
-                "single_file": [false]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let opts = Opts {
-            session_directory: Some(state.clone()),
-            cache_base_override: Some(base.join("cache")),
-            ..Default::default()
-        };
-        let preloaded = std::thread::spawn({
-            let opts = opts.clone();
-            move || preload(opts)
-        });
-        cx.update(|cx| {
-            crate::test_init(cx);
-            reader_open::install(cx);
-            cx.set_global(reader_history::TestSessionDirectory(state.clone()));
-            launch_with_preloaded(opts, Some(preloaded), cx);
-        });
-        cx.run_until_parked();
-        let opened: Vec<_> = cx.update(|cx| {
-            reader_open::readers(cx)
-                .into_iter()
-                .map(|r| r.read(cx).vault_root.clone())
-                .collect()
-        });
-        assert_eq!(opened, vec![vault]);
-    }
-
-    #[gpui::test]
-    fn start_screen_discard_refuses_outside_and_symlinked_drafts(cx: &mut TestAppContext) {
-        use gpui_component::WindowExt as _;
-
-        let fixture = tempfile::tempdir().unwrap();
-        let base = fixture.path().canonicalize().unwrap();
-        let state = base.join("state");
-        std::fs::create_dir_all(&state).unwrap();
-        let valid = super::super::reader_untitled::create(&state, None).unwrap();
-        std::fs::write(&valid, "# Valid Draft\n").unwrap();
-
-        let outside_dir = base.join("outside-folder");
-        std::fs::create_dir_all(&outside_dir).unwrap();
-        let outside_file = outside_dir.join("Untitled.md");
-        let outside_keep = outside_dir.join("keep.txt");
-        std::fs::write(&outside_file, "# Outside\n").unwrap();
-        std::fs::write(&outside_keep, "do not delete").unwrap();
-
-        #[cfg(unix)]
-        let (symlink_target, symlink_keep, symlink_file) = {
-            let target = base.join("symlink-target");
-            std::fs::create_dir_all(&target).unwrap();
-            let keep = target.join("precious.txt");
-            std::fs::write(&keep, "keep me").unwrap();
-            std::fs::write(target.join("Untitled.md"), "# Linked\n").unwrap();
-            std::fs::write(target.join("draft.json"), r#"{"created": 1795000000}"#).unwrap();
-            let link = state
-                .join("untitled")
-                .join(uuid::Uuid::new_v4().to_string());
-            std::os::unix::fs::symlink(&target, &link).unwrap();
-            (target, keep, link.join("Untitled.md"))
-        };
-
-        cx.update(|cx| {
-            crate::test_init(cx);
-            reader_open::install(cx);
-            cx.set_global(reader_history::TestSessionDirectory(state.clone()));
-            launch(
-                Opts {
-                    session_directory: Some(state.clone()),
-                    ..Default::default()
-                },
-                cx,
-            );
-        });
-        cx.run_until_parked();
-        let entry = entry(cx);
-        let window = cx.update(|cx| cx.global::<Startup>().entry.unwrap());
-
-        window
-            .update(cx, |_, window, cx| {
-                entry.update(cx, |entry, cx| {
-                    entry.confirm_discard(outside_file.clone(), window, cx)
-                });
-            })
-            .unwrap();
-        cx.run_until_parked();
-        assert!(
-            !window
-                .update(cx, |_, window, cx| window.has_active_dialog(cx))
-                .unwrap(),
-            "outside path must be rejected before confirmation"
-        );
-        assert!(outside_file.is_file());
-        assert_eq!(
-            std::fs::read_to_string(&outside_keep).unwrap(),
-            "do not delete"
-        );
-
-        #[cfg(unix)]
-        {
-            window
-                .update(cx, |_, window, cx| {
-                    entry.update(cx, |entry, cx| {
-                        entry.confirm_discard(symlink_file.clone(), window, cx)
-                    });
-                })
-                .unwrap();
-            cx.run_until_parked();
-            assert!(
-                !window
-                    .update(cx, |_, window, cx| window.has_active_dialog(cx))
-                    .unwrap(),
-                "symlinked draft folder must be rejected before confirmation"
-            );
-            assert!(symlink_target.is_dir());
-            assert_eq!(std::fs::read_to_string(&symlink_keep).unwrap(), "keep me");
-        }
-    }
-
-    #[cfg(unix)]
-    #[gpui::test]
-    fn start_screen_discard_moves_to_trash_and_undo_restores_draft(cx: &mut TestAppContext) {
-        use gpui_component::WindowExt as _;
-
-        let fixture = tempfile::tempdir().unwrap();
-        let base = fixture.path().canonicalize().unwrap();
-        let state = base.join("state");
-        let trash = base.join("isolated-trash");
-        std::fs::create_dir_all(&state).unwrap();
-        let draft = super::super::reader_untitled::create(&state, None).unwrap();
-        std::fs::write(&draft, "# Important Draft\n").unwrap();
-        let attachment = draft.parent().unwrap().join("pasted.txt");
-        std::fs::write(&attachment, "attachment bytes").unwrap();
-
-        cx.update(|cx| {
-            cx.set_reduce_motion(true);
-            crate::test_init(cx);
-            super::super::bind_keys(cx);
-            reader_open::install(cx);
-            cx.set_global(reader_history::TestSessionDirectory(state.clone()));
-            cx.set_global(super::super::reader_untitled::discard::TestTrashDir(
-                trash.clone(),
-            ));
-            launch(
-                Opts {
-                    session_directory: Some(state.clone()),
-                    ..Default::default()
-                },
-                cx,
-            );
-        });
-        cx.run_until_parked();
-        let entry = entry(cx);
-        let window = cx.update(|cx| cx.global::<Startup>().entry.unwrap());
-        let mut visual = VisualTestContext::from_window(window, cx);
-        visual.run_until_parked();
-        assert_eq!(
-            entry.read_with(&visual, |entry, _| entry.state.listing.drafts.len()),
-            1
-        );
-
-        entry.update_in(&mut visual, |entry, window, cx| {
-            entry.confirm_discard(draft.clone(), window, cx);
-        });
-        visual.run_until_parked();
-        visual.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(visual.update(|window, cx| window.has_active_dialog(cx)));
-
-        let confirm_button = visual
-            .debug_bounds("confirm-action")
-            .expect("Discard button in confirmation dialog");
-        visual.simulate_click(confirm_button.center(), Modifiers::default());
-        visual.run_until_parked();
-        visual.update(|window, cx| window.draw(cx).clear(cx));
-
-        assert!(
-            !draft.parent().unwrap().exists(),
-            "draft folder moved to Trash"
-        );
-        assert!(
-            entry.read_with(&visual, |entry, _| entry.state.listing.drafts.is_empty()),
-            "discarded draft removed from start screen"
-        );
-
-        let undo_button = visual
-            .debug_bounds("undo-discard-draft")
-            .expect("Undo button in toast");
-        visual.simulate_click(undo_button.center(), Modifiers::default());
-        visual.run_until_parked();
-
-        assert_eq!(
-            std::fs::read_to_string(&draft).unwrap(),
-            "# Important Draft\n"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&attachment).unwrap(),
-            "attachment bytes"
-        );
-        entry.read_with(&visual, |entry, _| {
-            assert_eq!(entry.state.listing.drafts.len(), 1);
-            assert_eq!(entry.state.listing.drafts[0].label, "Important Draft");
-        });
     }
 }

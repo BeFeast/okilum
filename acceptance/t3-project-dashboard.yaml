@@ -66,7 +66,9 @@ steps:
     keys: [Up, Return]
     wait: 1
     text_order: [Cedar Studio, studio/cedar, RUNNING NOW, Cedar Studio Manager, waiting, Build Worker, PR 42, Codex Sol]
-    text_absent: Done today
+  - id: nothing-done-yet
+    region: &column [0, 38, 402, 710]
+    text_order: [DONE TODAY, Nothing finished today yet]
   - id: checks-fail-live
     t3_events:
       - kind: thread.updated
@@ -95,16 +97,30 @@ steps:
           pullRequests:
             - {number: 42, url: 'https://example.com/studio/cedar/pulls/42', snapshot: {state: merged}}
     wait: 1
-    text_order: [RUNNING NOW, Cedar Studio Manager, DONE TODAY, Build Worker, merged]
+    region: &cards [0, 38, 795, 710]
+    text_order: [RUNNING NOW, Cedar Studio Manager, DONE TODAY, 1 session finished today]
+    text_absent: Build Worker
+  # Finished sessions start collapsed behind one toggle (#3993); the opened
+  # list has the worker with its merged PR and nothing from earlier days.
+  - id: show-finished-worker
+    # Beside the label: the pointer would cover it for OCR.
+    click_word: {word: session, region: *column, offset: [150, 0]}
+    wait: 1
+    region: *column
+    text_order: [DONE TODAY, Hide 1 session, Build Worker, merged]
     text_absent: Older work
   - id: open-thread
-    click_word: Worker
+    click_word: {word: Worker, region: *column}
     wait: 1
-    region: [0, 38, 785, 710]
+    region: *cards
     text_order: [Dashboard, Build Worker, Assistant, Cedar build complete.]
-    text_absent: Message your manager
+    # The Manager's composer stays in its own pane.
+    text_absent: Write to manager
+  - id: manager-composer-in-its-pane
+    region: [806, 38, 560, 710]
+    text: Write to manager
   - id: back-to-dashboard
-    click: [55, 65]
+    click_word: {word: Dashboard, region: *cards}
     wait: 1
     text: DONE TODAY
   - id: settled-preview
@@ -126,14 +142,20 @@ steps:
         location: active
         thread: {<<: *finished, id: delta, title: Delta work}
     wait: 1
-    region: [0, 38, 785, 710]
-    text_order: [DONE TODAY, Alpha work, Delta work, 1 more]
-    text_absent: Build Worker
-  - id: expand-settled
-    click_word: more
+    region: *column
+    text_order: [DONE TODAY, Hide 5 sessions, Alpha work, Delta work, Build Worker]
+  # The toggle replaced the «1 more» preview: it hides and shows the whole list.
+  - id: collapse-settled
+    click_word: {word: sessions, region: *column, offset: [150, 0]}
     wait: 1
-    region: [0, 38, 785, 710]
-    text_order: [DONE TODAY, Delta work, Worker, Show less]
+    region: *column
+    text_order: [DONE TODAY, 5 sessions finished today]
+    text_absent: [Build Worker, Alpha work]
+  - id: expand-settled
+    click_word: {word: sessions, region: *column, offset: [150, 0]}
+    wait: 1
+    region: *column
+    text_order: [DONE TODAY, Hide 5 sessions, Delta work, Build Worker]
   - id: leave-project
     keys: [p]
     mods: [ctrl, alt]
@@ -150,6 +172,8 @@ steps:
     text_order: [Research Desk, Research]
     text_absent: Cedar Studio Manager
   - id: empty-omits-done
+    region: *column
+    text_order: [DONE TODAY, Nothing finished today yet]
     text_absent: Alpha work
   - id: reveal-project-folder
     click_word: Research

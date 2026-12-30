@@ -19,7 +19,7 @@ pub(super) fn fold<H: Host>(host: &H) -> Option<&Fold> {
         .filter(|fold| !fold.projects.is_empty())
 }
 
-fn when(at: &str) -> String {
+pub(super) fn when(at: &str) -> String {
     view::parse_at(at)
         .map(|at| {
             at.with_timezone(&chrono::Local)
@@ -59,6 +59,10 @@ pub(super) fn topic_row<H: Host>(
     let topic = topic.to_owned();
     let palette = okilum_shell_kit::brand::palette(cx);
     div()
+        .debug_selector({
+            let id = id.clone();
+            move || id
+        })
         .id(SharedString::from(id))
         .w_full()
         .cursor_pointer()
@@ -70,10 +74,35 @@ pub(super) fn topic_row<H: Host>(
         }))
 }
 
-/// «Waiting for you» rows: one per topic with open questions, decisions,
-/// incidents or blocking items; blocking topics first.
+/// «Waiting for you» rows: one per topic with an item that needs Oleg (the
+/// same rule as Grove's «Нужно от меня», [`view::is_actionable_for_user`]);
+/// blocking topics first.
 pub(super) fn waiting_rows<H: Host>(fold: &Fold, cx: &mut Context<H>) -> Vec<AnyElement> {
-    view::waiting_topics(fold)
+    unreadable_row::<H>(fold, cx)
+        .map(IntoElement::into_any_element)
+        .into_iter()
+        .chain(waiting_topic_rows::<H>(fold, cx))
+        .collect()
+}
+
+/// The visible «unreadable item» line (#4146): log lines the reader could
+/// not use are counted and the first is named, never dropped silently.
+pub(super) fn unreadable_row<H: Host>(fold: &Fold, cx: &mut Context<H>) -> Option<gpui::Div> {
+    let summary = view::unreadable_summary(fold)?;
+    let palette = okilum_shell_kit::brand::palette(cx);
+    Some(
+        div()
+            .w_full()
+            .min_w_0()
+            .py(px(2.))
+            .text_size(px(12.))
+            .text_color(palette.warning)
+            .child(summary),
+    )
+}
+
+fn waiting_topic_rows<H: Host>(fold: &Fold, cx: &mut Context<H>) -> Vec<AnyElement> {
+    view::actionable_waiting_topics(fold)
         .into_iter()
         .enumerate()
         .map(|(index, row)| {
@@ -109,22 +138,40 @@ pub(super) fn done_rows<H: Host>(fold: &Fold, cx: &mut Context<H>) -> Vec<AnyEle
         .into_iter()
         .enumerate()
         .map(|(index, row)| {
-            let meta = format!(
-                "{} · {} {} · {}",
-                view::topic_title(row.topic),
-                row.results,
-                if row.results == 1 {
-                    "result"
-                } else {
-                    "results"
-                },
-                when(&row.latest.item.at)
-            );
+            // A question closed without an answer is flagged, not counted as
+            // a result (#4147).
+            let unanswered = row.unanswered.last().copied();
+            let mut meta = vec![view::topic_title(row.topic).to_owned()];
+            if row.results > 0 {
+                meta.push(format!(
+                    "{} {}",
+                    row.results,
+                    if row.results == 1 {
+                        "result"
+                    } else {
+                        "results"
+                    }
+                ));
+            }
+            if !row.unanswered.is_empty() {
+                meta.push(format!("{} closed without an answer", row.unanswered.len()));
+            }
+            meta.push(when(&row.latest.item.at));
+            let (tag, title) = match unanswered {
+                Some(item) => (
+                    pill::<H>("closed unanswered", Tone::Warning, cx),
+                    item.item.title.clone(),
+                ),
+                None => (
+                    pill::<H>("result", Tone::Success, cx),
+                    row.latest.item.title.clone(),
+                ),
+            };
             topic_row::<H>(
                 format!("t3-topic-done-{index}"),
-                pill::<H>("result", Tone::Success, cx),
-                row.latest.item.title.clone(),
-                meta,
+                tag,
+                title,
+                meta.join(" · "),
                 &row.topic.id,
                 cx,
             )
@@ -133,34 +180,113 @@ pub(super) fn done_rows<H: Host>(fold: &Fold, cx: &mut Context<H>) -> Vec<AnyEle
         .collect()
 }
 
-/// The «Topics» card that replaces Notes for a project with item logs.
-pub(super) fn topics_card<H: Host>(fold: &Fold, cx: &mut Context<H>) -> gpui::Div {
-    let topics = view::recent_topics(fold);
-    card::<H>("Topics", format!("{} · ops/items", topics.len()), cx).children(
-        topics.into_iter().enumerate().map(|(index, topic)| {
-            let tag = if topic.blocking_open > 0 {
-                pill::<H>("blocking", Tone::Danger, cx)
-            } else if topic.open > 0 {
-                pill::<H>(format!("{} open", topic.open), Tone::Warning, cx)
-            } else {
-                pill::<H>("closed", Tone::Neutral, cx)
-            };
-            let meta = format!(
-                "{} · {} items · {}",
-                topic.id,
-                topic.items.len(),
-                when(&topic.last_at)
-            );
-            topic_row::<H>(
-                format!("t3-topic-row-{index}"),
-                tag,
-                view::topic_title(topic).to_owned(),
-                meta,
-                &topic.id,
-                cx,
-            )
-        }),
+/// The counted «Earlier · N ▸» line of a project Пульт (#3582): history
+/// folded under the current rows, one click to expand. `key` is kept in the
+/// dashboard's expanded set.
+pub(super) fn earlier_toggle<H: Host>(
+    key: String,
+    count: usize,
+    noun: (&str, &str),
+    expanded: bool,
+    cx: &mut Context<H>,
+) -> impl IntoElement {
+    let palette = okilum_shell_kit::brand::palette(cx);
+    let noun = if count == 1 { noun.0 } else { noun.1 };
+    div()
+        .id(SharedString::from(key.clone()))
+        .mt_1()
+        .pt_1()
+        .border_t_1()
+        .border_color(palette.border_subtle)
+        .text_sm()
+        .text_color(palette.text_muted)
+        .cursor_pointer()
+        .hover(move |row| row.text_color(palette.link))
+        .child(format!(
+            "Earlier · {count} {noun} {}",
+            if expanded { "▾" } else { "▸" }
+        ))
+        .on_click(cx.listener(move |this: &mut H, _, _, cx| {
+            this.navigation_mut().t3.dashboard.toggle_details(&key);
+            cx.notify();
+        }))
+}
+
+pub(super) const TOPICS_EARLIER_KEY: &str = "t3-topics-earlier";
+
+fn topic_list_row<H: Host>(index: usize, topic: &TopicFold, cx: &mut Context<H>) -> AnyElement {
+    let tag = if topic.blocking_open > 0 {
+        pill::<H>("blocking", Tone::Danger, cx)
+    } else if topic.open > 0 {
+        pill::<H>(format!("{} open", topic.open), Tone::Warning, cx)
+    } else {
+        pill::<H>("closed", Tone::Neutral, cx)
+    };
+    let meta = format!(
+        "{} · {} items · {}",
+        topic.id,
+        topic.items.len(),
+        when(&topic.last_at)
+    );
+    topic_row::<H>(
+        format!("t3-topic-row-{index}"),
+        tag,
+        view::topic_title(topic).to_owned(),
+        meta,
+        &topic.id,
+        cx,
     )
+    .into_any_element()
+}
+
+/// The «Topics» card that replaces Notes for a project with item logs:
+/// topics with an open item or activity today, then every other topic
+/// behind «Earlier» (#3582).
+pub(super) fn topics_card<H: Host>(
+    fold: &Fold,
+    expanded: &BTreeSet<String>,
+    cx: &mut Context<H>,
+) -> gpui::Div {
+    let palette = okilum_shell_kit::brand::palette(cx);
+    let split = view::split_topics(fold, chrono::Local::now().date_naive(), &chrono::Local);
+    let total = split.current.len() + split.earlier.len();
+    let earlier_open = expanded.contains(TOPICS_EARLIER_KEY);
+    let earlier = split.earlier.len();
+    let current = split.current.len();
+    card::<H>("Topics", format!("{total} · ops/items"), cx)
+        .children(
+            split
+                .current
+                .into_iter()
+                .enumerate()
+                .map(|(index, topic)| topic_list_row::<H>(index, topic, cx)),
+        )
+        .when(current == 0, |card| {
+            card.child(
+                div()
+                    .text_sm()
+                    .text_color(palette.text_muted)
+                    .child("No open topics and nothing new today."),
+            )
+        })
+        .when(earlier > 0, |card| {
+            card.child(earlier_toggle::<H>(
+                TOPICS_EARLIER_KEY.to_owned(),
+                earlier,
+                ("topic", "topics"),
+                earlier_open,
+                cx,
+            ))
+            .when(earlier_open, |card| {
+                card.children(
+                    split
+                        .earlier
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, topic)| topic_list_row::<H>(current + index, topic, cx)),
+                )
+            })
+        })
 }
 
 /// The topic column: every item of the topic in order, corrections under the
@@ -223,10 +349,36 @@ pub(super) fn render_topic<H: Host>(
         .when_some(notice, |column, notice| {
             column.child(div().text_sm().text_color(palette.text_muted).child(notice))
         });
+    let is_grove = host
+        .navigation()
+        .t3
+        .active_entry()
+        .is_some_and(|entry| entry.vault_folder.as_deref() == Some(host.vault_root()));
     let column = match (fold, topic) {
         (Some(fold), Some(topic)) => {
-            let entries = view::topic_entries(fold, topic_id);
+            let split = view::split_entries(
+                view::topic_entries(fold, topic_id),
+                chrono::Local::now().date_naive(),
+                &chrono::Local,
+            );
+            let earlier_key = format!("t3-topic-earlier-{topic_id}");
             let outbox = host.navigation().t3.topic_replies.as_ref();
+            let expanded = &host.navigation().t3.dashboard.expanded_details;
+            let subtitle = if is_grove {
+                if topic.blocking_open > 0 {
+                    format!("{} срочно · {} открыто", topic.blocking_open, topic.open)
+                } else {
+                    format!("{} открыто", topic.open)
+                }
+            } else {
+                format!(
+                    "{} · {} open · {} blocking · {} items",
+                    topic.id,
+                    topic.open,
+                    topic.blocking_open,
+                    topic.items.len()
+                )
+            };
             column
                 .child(
                     div()
@@ -238,19 +390,31 @@ pub(super) fn render_topic<H: Host>(
                     div()
                         .text_size(px(12.))
                         .text_color(palette.text_muted)
-                        .child(format!(
-                            "{} · {} open · {} blocking · {} items",
-                            topic.id,
-                            topic.open,
-                            topic.blocking_open,
-                            topic.items.len()
-                        )),
+                        .child(subtitle),
                 )
-                .children(
-                    entries
-                        .iter()
-                        .map(|entry| entry_block::<H>(topic, entry, outbox, window, cx).into_any_element()),
-                )
+                .children(split.current.iter().map(|entry| {
+                    entry_block::<H>(topic, entry, outbox, expanded, is_grove, window, cx)
+                        .into_any_element()
+                }))
+                .when(!split.earlier.is_empty(), |column| {
+                    let open = expanded.contains(&earlier_key);
+                    column
+                        .child(earlier_toggle::<H>(
+                            earlier_key.clone(),
+                            split.earlier.len(),
+                            ("item", "items"),
+                            open,
+                            cx,
+                        ))
+                        .when(open, |column| {
+                            column.children(split.earlier.iter().map(|entry| {
+                                entry_block::<H>(
+                                    topic, entry, outbox, expanded, is_grove, window, cx,
+                                )
+                                .into_any_element()
+                            }))
+                        })
+                })
         }
         (None, _) => column.child(div().text_sm().child("Loading topic…")),
         (Some(_), None) => column.child(empty::<H>(
@@ -271,6 +435,8 @@ fn entry_block<H: Host>(
     topic: &TopicFold,
     entry: &Entry<'_>,
     outbox: Option<&Entity<TopicReplies>>,
+    expanded: &BTreeSet<String>,
+    is_grove: bool,
     window: &mut Window,
     cx: &mut Context<H>,
 ) -> gpui::Div {
@@ -316,7 +482,9 @@ fn entry_block<H: Host>(
                     .child(format!("Corrects «{}»", target.item.title)),
             )
         })
-        .child(item_block::<H>(entry.item, outbox, window, cx))
+        .child(item_block::<H>(
+            entry.item, outbox, expanded, is_grove, window, cx,
+        ))
         .children(entry.corrections.iter().map(|correction| {
             v_flex()
                 .ml(px(24.))
@@ -335,13 +503,71 @@ fn entry_block<H: Host>(
                             _ => "Correction".to_string(),
                         }),
                 )
-                .child(item_block::<H>(correction.item, outbox, window, cx))
+                .child(item_block::<H>(
+                    correction.item,
+                    outbox,
+                    expanded,
+                    is_grove,
+                    window,
+                    cx,
+                ))
         }))
+}
+
+fn render_link_row<H: Host>(
+    item_id: &str,
+    index: usize,
+    link: &okilum_core::control_plane::Link,
+    cx: &mut Context<H>,
+) -> gpui::Div {
+    let palette = okilum_shell_kit::brand::palette(cx);
+    let url = link.url.clone();
+    h_flex()
+        .gap_2()
+        .min_w_0()
+        .child(
+            div()
+                .id(SharedString::from(format!(
+                    "t3-topic-link-{item_id}-{index}"
+                )))
+                .flex_none()
+                .text_sm()
+                .text_color(palette.link)
+                .cursor_pointer()
+                .child(link.label.clone())
+                .on_click(cx.listener(move |this: &mut H, _, window, cx| {
+                    open_item_link(this, &url, window, cx);
+                })),
+        )
+        .child(pill::<H>(
+            if link.verified {
+                "opened by agent"
+            } else {
+                "not opened"
+            },
+            if link.verified {
+                Tone::Success
+            } else {
+                Tone::Neutral
+            },
+            cx,
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_ellipsis()
+                .text_size(px(12.))
+                .text_color(palette.text_muted)
+                .child(link.url.clone()),
+        )
 }
 
 fn item_block<H: Host>(
     folded: &FoldedItem,
     outbox: Option<&Entity<TopicReplies>>,
+    expanded: &BTreeSet<String>,
+    is_grove: bool,
     window: &mut Window,
     cx: &mut Context<H>,
 ) -> gpui::Div {
@@ -357,6 +583,28 @@ fn item_block<H: Host>(
     // revised, so a superseded or conflicting answer can be read and discarded.
     let can_answer = answers::can_answer(folded)
         || outbox.is_some_and(|outbox| answers::has_record(outbox.read(cx), item));
+    let detail_key = format!("topic-item-{}", item.id);
+    let details_open = expanded.contains(&detail_key);
+    let has_body = !item.body_md.trim().is_empty();
+    let (bounce_links, external_links): (Vec<_>, Vec<_>) = item
+        .links
+        .iter()
+        .enumerate()
+        .partition(|(_, link)| view::is_bounce_link(&link.url));
+    // On Grove Пульт, body, raw URLs, bounce links, and item IDs stay behind «Подробности».
+    // On individual project topics, bounce links stay behind «Подробности» while external links stay visible.
+    let visible_links = if is_grove { Vec::new() } else { external_links };
+    let hidden_links: Vec<_> = if is_grove {
+        item.links.iter().enumerate().collect()
+    } else {
+        bounce_links
+    };
+    let has_hidden_details = is_grove || !hidden_links.is_empty();
+    let title = if is_grove {
+        view::clean_display_title(&item.title).to_owned()
+    } else {
+        item.title.clone()
+    };
     v_flex()
         .gap_1()
         .px(px(14.))
@@ -403,9 +651,9 @@ fn item_block<H: Host>(
                 .when(struck, |title| {
                     title.line_through().text_color(palette.text_muted)
                 })
-                .child(item.title.clone()),
+                .child(title),
         )
-        .when(!item.body_md.trim().is_empty(), |block| {
+        .when(!is_grove && has_body, |block| {
             block.child(
                 div()
                     .text_sm()
@@ -443,6 +691,14 @@ fn item_block<H: Host>(
                 )
             },
         )
+        .when_some(item.options_problem.as_ref(), |block, reason| {
+            block.child(
+                div()
+                    .text_sm()
+                    .text_color(palette.warning)
+                    .child(format!("Read-only: {reason}. Answer it in T3.")),
+            )
+        })
         .when_some(item.answer.as_ref(), |block, answer| {
             block.child(div().text_sm().text_color(palette.success).child(format!(
                     "Answer{}: {}",
@@ -454,7 +710,7 @@ fn item_block<H: Host>(
                     answer.text.clone().unwrap_or_default()
                 )))
         })
-        .when(!item.links.is_empty(), |block| {
+        .when(!visible_links.is_empty(), |block| {
             block
                 .child(
                     div()
@@ -464,49 +720,77 @@ fn item_block<H: Host>(
                         .text_color(palette.text_muted)
                         .child("Где посмотреть"),
                 )
-                .children(item.links.iter().enumerate().map(|(index, link)| {
-                    let url = link.url.clone();
-                    h_flex()
-                        .gap_2()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "t3-topic-link-{}-{index}",
-                                    item.id
-                                )))
-                                .flex_none()
-                                .text_sm()
-                                .text_color(palette.link)
-                                .cursor_pointer()
-                                .child(link.label.clone())
-                                .on_click(cx.listener(move |this: &mut H, _, window, cx| {
-                                    open_item_link(this, &url, window, cx);
-                                })),
-                        )
-                        .child(pill::<H>(
-                            if link.verified {
-                                "opened by agent"
+                .children(
+                    visible_links
+                        .into_iter()
+                        .map(|(index, link)| render_link_row::<H>(&item.id, index, link, cx)),
+                )
+        })
+        .when(has_hidden_details, |block| {
+            let toggle_key = detail_key.clone();
+            block
+                .child(
+                    h_flex().pt_1().child(
+                        Button::new(SharedString::from(format!("t3-topic-details-{}", item.id)))
+                            .ghost()
+                            .small()
+                            .label(if details_open {
+                                "Скрыть подробности"
                             } else {
-                                "not opened"
-                            },
-                            if link.verified {
-                                Tone::Success
-                            } else {
-                                Tone::Neutral
-                            },
-                            cx,
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_ellipsis()
-                                .text_size(px(12.))
-                                .text_color(palette.text_muted)
-                                .child(link.url.clone()),
-                        )
-                }))
+                                "Подробности"
+                            })
+                            .on_click(cx.listener(move |this: &mut H, _, _, cx| {
+                                this.navigation_mut()
+                                    .t3
+                                    .dashboard
+                                    .toggle_details(&toggle_key);
+                                cx.notify();
+                            })),
+                    ),
+                )
+                .when(details_open, |block| {
+                    block.child(
+                        v_flex()
+                            .gap_1()
+                            .pt_1()
+                            .pl_3()
+                            .border_l_2()
+                            .border_color(palette.border_subtle)
+                            .when(is_grove && has_body, |details| {
+                                details.child(
+                                    div()
+                                        .text_sm()
+                                        .when(struck, |body| body.text_color(palette.text_muted))
+                                        .child(item.body_md.trim().to_owned()),
+                                )
+                            })
+                            .when(is_grove, |details| {
+                                details.child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(palette.text_muted)
+                                        .child(format!(
+                                            "Тема: {} · ID: {}",
+                                            item.topic.id, item.id
+                                        )),
+                                )
+                            })
+                            .when(!hidden_links.is_empty(), |details| {
+                                details
+                                    .child(
+                                        div()
+                                            .pt_1()
+                                            .text_size(px(12.))
+                                            .font_semibold()
+                                            .text_color(palette.text_muted)
+                                            .child("Ссылки"),
+                                    )
+                                    .children(hidden_links.into_iter().map(|(index, link)| {
+                                        render_link_row::<H>(&item.id, index, link, cx)
+                                    }))
+                            }),
+                    )
+                })
         })
 }
 
@@ -533,9 +817,14 @@ fn ask_in_topic<H: Host>(host: &mut H, topic_id: &str, window: &mut Window, cx: 
 }
 
 /// A «Где посмотреть» link: a topic link opens the topic here, a vault link
-/// opens in Okilum, a T3 thread of this project opens in the reading column,
-/// anything else in the browser.
-fn open_item_link<H: Host>(host: &mut H, url: &str, window: &mut Window, cx: &mut Context<H>) {
+/// opens in Okilum, a T3 thread opens in the reading column (switching to its
+/// project when needed), anything else in the browser.
+pub(super) fn open_item_link<H: Host>(
+    host: &mut H,
+    url: &str,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) {
     match view::parse_topic_link(url) {
         Some(Ok(topic)) => return open_t3_dashboard_topic(host, topic, window, cx),
         Some(Err(message)) => {
@@ -545,23 +834,18 @@ fn open_item_link<H: Host>(host: &mut H, url: &str, window: &mut Window, cx: &mu
         }
         None => {}
     }
-    if let Some(thread) = url
-        .strip_prefix("t3-thread://v2/")
-        .and_then(|rest| rest.split('/').nth(1))
-    {
-        let known = {
-            let directory = &host.navigation().t3;
-            directory.active_entry().is_some_and(|entry| {
-                directory
-                    .threads_for(entry)
-                    .any(|candidate| candidate.id == thread)
-            })
-        };
-        if known {
-            open_dashboard_thread(host, thread, cx);
-        } else {
-            host.set_link_notice("This T3 thread is not in this project's thread list.".into());
-            cx.notify();
+    if let Some((env, thread)) = parse_t3_thread_v2_link(url) {
+        match resolve_t3_thread_link(&host.navigation().t3, env, thread) {
+            Some(ThreadLinkTarget::Active) => open_dashboard_thread(host, thread, cx),
+            Some(ThreadLinkTarget::Project(entry_id)) => {
+                super::super::enter_t3_project_thread(host, &entry_id, thread, window, cx);
+            }
+            None => {
+                host.set_link_notice(
+                    "This T3 thread is not in any loaded project's thread list.".into(),
+                );
+                cx.notify();
+            }
         }
         return;
     }
@@ -569,5 +853,214 @@ fn open_item_link<H: Host>(host: &mut H, url: &str, window: &mut Window, cx: &mu
         host.open_okilum_link(&link, window, cx);
     } else {
         cx.open_url(url);
+    }
+}
+
+fn parse_t3_thread_v2_link(url: &str) -> Option<(Option<&str>, &str)> {
+    let rest = url.strip_prefix("t3-thread://v2/")?;
+    let mut parts = rest.split('/');
+    let env = parts.next().filter(|env| !env.is_empty());
+    let thread = parts.next()?;
+    Some((env, thread))
+}
+
+enum ThreadLinkTarget {
+    Active,
+    Project(String),
+}
+
+fn resolve_t3_thread_link(
+    directory: &Directory,
+    env: Option<&str>,
+    thread: &str,
+) -> Option<ThreadLinkTarget> {
+    if directory.active_entry().is_some_and(|entry| {
+        directory
+            .threads_for(entry)
+            .any(|candidate| candidate.id == thread)
+    }) {
+        return Some(ThreadLinkTarget::Active);
+    }
+    directory
+        .all_entries()
+        .filter(|entry| {
+            directory
+                .threads_for(entry)
+                .any(|candidate| candidate.id == thread)
+        })
+        .min_by_key(|entry| {
+            let env_matches = env.is_some_and(|env| {
+                entry
+                    .peer
+                    .as_ref()
+                    .or(directory.identity.as_ref())
+                    .is_some_and(|id| id.environment_id == env)
+            });
+            (!env_matches, entry.peer.is_some())
+        })
+        .map(|entry| ThreadLinkTarget::Project(entry.id.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+    use okilum_t3::ServerIdentity;
+
+    use super::super::test_host::{make_entry, make_thread, TestHost};
+
+    #[gpui::test]
+    async fn open_item_link_resolves_cross_project_t3_thread(cx: &mut gpui::TestAppContext) {
+        cx.update(reader_features::enable_test_modules);
+        let dir = tempfile::tempdir().unwrap();
+        let vault_root = dir.path().to_path_buf();
+        let (view, cx) = cx.add_window_view(|window, _cx| {
+            TestHost::new(vault_root.clone(), window.window_handle())
+        });
+
+        let local_env = ServerIdentity {
+            environment_id: "env-local".into(),
+            label: "Local".into(),
+        };
+        let peer_env = ServerIdentity {
+            environment_id: "env-peer".into(),
+            label: "Peer".into(),
+        };
+
+        view.update_in(cx, |host, window, cx| {
+            let dir = &mut host.navigation.t3;
+            dir.identity = Some(local_env.clone());
+            dir.entries = vec![
+                make_entry(&vault_root, "proj-grove", "proj-grove", "Grove", None),
+                make_entry(&vault_root, "proj-okilum", "proj-okilum", "Okilum", None),
+            ];
+            dir.threads.insert(
+                "mcp:grove:1".into(),
+                make_thread("mcp:grove:1", "proj-grove"),
+            );
+            dir.threads.insert(
+                "mcp:okilum:2".into(),
+                make_thread("mcp:okilum:2", "proj-okilum"),
+            );
+            dir.threads.insert(
+                "mcp:shared:3".into(),
+                make_thread("mcp:shared:3", "proj-okilum"),
+            );
+            let linked_id = linked::project_key(&peer_env.environment_id, "proj-okilum");
+            let linked_entry = make_entry(
+                &vault_root,
+                &linked_id,
+                "proj-okilum",
+                "Okilum (peer)",
+                Some(peer_env.clone()),
+            );
+            let mut peer_threads = BTreeMap::new();
+            peer_threads.insert(
+                "mcp:shared:3".into(),
+                make_thread("mcp:shared:3", "proj-okilum"),
+            );
+            peer_threads.insert(
+                "mcp:peer-only:4".into(),
+                make_thread("mcp:peer-only:4", "proj-okilum"),
+            );
+            dir.insert_linked_for_test(peer_env.clone(), vec![linked_entry], peer_threads);
+            dir.active_id = Some("proj-grove".into());
+            dir.dashboard.topic = Some("okilum/issue-3984".into());
+
+            // 1. Cross-project link from another local project switches project and opens thread.
+            open_item_link(host, "t3-thread://v2/env-local/mcp:okilum:2", window, cx);
+            assert_eq!(host.link_notice, None);
+            assert_eq!(host.navigation.t3.active_id.as_deref(), Some("proj-okilum"));
+            let opened = host
+                .navigation
+                .t3
+                .dashboard
+                .chat
+                .as_ref()
+                .map(|chat| chat.read(cx).thread_id.clone());
+            assert_eq!(opened.as_deref(), Some("mcp:okilum:2"));
+
+            // 2. When linked twice, matching <env> selects the linked peer entry.
+            host.navigation.t3.active_id = Some("proj-grove".into());
+            host.navigation.t3.dashboard.chat = None;
+            open_item_link(host, "t3-thread://v2/env-peer/mcp:shared:3", window, cx);
+            assert_eq!(host.link_notice, None);
+            assert_eq!(
+                host.navigation.t3.active_id.as_deref(),
+                Some(linked_id.as_str())
+            );
+            let opened = host
+                .navigation
+                .t3
+                .dashboard
+                .chat
+                .as_ref()
+                .map(|chat| chat.read(cx).thread_id.clone());
+            assert_eq!(opened.as_deref(), Some("mcp:shared:3"));
+
+            // 3. When linked twice and <env> does not match either, prefer local entry.
+            host.navigation.t3.active_id = Some("proj-grove".into());
+            host.navigation.t3.dashboard.chat = None;
+            open_item_link(host, "t3-thread://v2/other-env/mcp:shared:3", window, cx);
+            assert_eq!(host.link_notice, None);
+            assert_eq!(host.navigation.t3.active_id.as_deref(), Some("proj-okilum"));
+            let opened = host
+                .navigation
+                .t3
+                .dashboard
+                .chat
+                .as_ref()
+                .map(|chat| chat.read(cx).thread_id.clone());
+            assert_eq!(opened.as_deref(), Some("mcp:shared:3"));
+
+            // 4. Thread in active entry opens directly without resetting the open topic.
+            host.navigation.t3.active_id = Some("proj-grove".into());
+            host.navigation.t3.dashboard.chat = None;
+            host.navigation.t3.dashboard.topic = Some("grove/topic-1".into());
+            open_item_link(host, "t3-thread://v2/env-local/mcp:grove:1", window, cx);
+            assert_eq!(host.link_notice, None);
+            assert_eq!(host.navigation.t3.active_id.as_deref(), Some("proj-grove"));
+            assert_eq!(
+                host.navigation.t3.dashboard.topic.as_deref(),
+                Some("grove/topic-1")
+            );
+            let opened = host
+                .navigation
+                .t3
+                .dashboard
+                .chat
+                .as_ref()
+                .map(|chat| chat.read(cx).thread_id.clone());
+            assert_eq!(opened.as_deref(), Some("mcp:grove:1"));
+
+            // 5. No active entry (e.g. vault-root without active T3 project) still resolves.
+            host.navigation.t3.active_id = None;
+            host.navigation.t3.dashboard.chat = None;
+            open_item_link(host, "t3-thread://v2/env-peer/mcp:peer-only:4", window, cx);
+            assert_eq!(host.link_notice, None);
+            assert_eq!(
+                host.navigation.t3.active_id.as_deref(),
+                Some(linked_id.as_str())
+            );
+            let opened = host
+                .navigation
+                .t3
+                .dashboard
+                .chat
+                .as_ref()
+                .map(|chat| chat.read(cx).thread_id.clone());
+            assert_eq!(opened.as_deref(), Some("mcp:peer-only:4"));
+
+            // 6. Negative control: unknown thread ID sets explicit notice and leaves state alone.
+            host.navigation.t3.active_id = Some("proj-grove".into());
+            host.navigation.t3.dashboard.chat = None;
+            open_item_link(host, "t3-thread://v2/env-local/mcp:missing:999", window, cx);
+            assert!(
+                host.link_notice.is_some(),
+                "unknown thread should show an explicit link notice"
+            );
+            assert_eq!(host.navigation.t3.active_id.as_deref(), Some("proj-grove"));
+            assert!(host.navigation.t3.dashboard.chat.is_none());
+        });
     }
 }

@@ -1,0 +1,251 @@
+diff --git a/crates/base/src/font_presentation.rs b/crates/base/src/font_presentation.rs
+index 6910c602..fbda858b 100644
+--- a/crates/base/src/font_presentation.rs
++++ b/crates/base/src/font_presentation.rs
+@@ -125,22 +125,61 @@ pub(crate) fn font_runs<'a>(text: &str, runs: &'a [TextRun]) -> Cow<'a, [TextRun
+ /// features at its start, and its words can hold spaces, as in `a !=`. A row
+ /// without two marks side by side keeps `calt`, which an Arabic font may need.
+ pub(crate) fn row_font_runs<'a>(text: &str, runs: &'a [TextRun]) -> Cow<'a, [TextRun]> {
+-    let marks = |pair: &[u8]| pair.iter().all(u8::is_ascii_punctuation);
+-    if !crate::input::bidi_geometry::has_rtl_script(text)
+-        || !text.as_bytes().windows(2).any(marks)
+-    {
++    if !ligatures_cover_letters(text) {
+         return font_runs(text, runs);
+     }
+     let mut runs = runs.to_vec();
+     for run in &mut runs {
+-        let mut features = run.font.features.tag_value_list().to_vec();
+-        features.retain(|(tag, _)| tag != "calt");
+-        features.push(("calt".into(), 0));
+-        run.font.features = FontFeatures(features.into());
++        run.font.features = without_ligatures(&run.font.features);
+     }
+     Cow::Owned(font_runs(text, &runs).into_owned())
+ }
+ 
++/// Whether a code font may draw a ligature of `text` over one of its letters,
++/// see [`row_font_runs`].
++pub(crate) fn ligatures_cover_letters(text: &str) -> bool {
++    let marks = |pair: &[u8]| pair.iter().all(u8::is_ascii_punctuation);
++    crate::input::bidi_geometry::has_rtl_script(text) && text.as_bytes().windows(2).any(marks)
++}
++
++pub(crate) fn without_ligatures(features: &FontFeatures) -> FontFeatures {
++    let mut features = features.tag_value_list().to_vec();
++    features.retain(|(tag, _)| tag != "calt");
++    features.push(("calt".into(), 0));
++    FontFeatures(features.into())
++}
++
++/// The runs of a code block, with emoji presentation applied: each of its lines
++/// is a row in the sense of [`row_font_runs`]. A line keeps one choice when it
++/// wraps, as GPUI shapes it once and cuts the shaped line.
++pub(crate) fn code_block_runs(text: &str, runs: Vec<TextRun>) -> Vec<TextRun> {
++    if !ligatures_cover_letters(text) {
++        return runs;
++    }
++    let mut result = Vec::with_capacity(runs.len() + 2);
++    let mut lines = text
++        .split_inclusive('\n')
++        .map(|line| (line.len(), ligatures_cover_letters(line)));
++    let (mut line_left, mut off) = lines.next().unwrap_or_default();
++    for run in runs {
++        let mut run_left = run.len;
++        while run_left > 0 {
++            if line_left == 0 {
++                (line_left, off) = lines.next().unwrap_or((run_left, false));
++            }
++            let len = run_left.min(line_left);
++            let mut piece = TextRun { len, ..run.clone() };
++            if off && piece.font.family != family() {
++                piece.font.features = without_ligatures(&piece.font.features);
++            }
++            result.push(piece);
++            run_left -= len;
++            line_left -= len;
++        }
++    }
++    result
++}
++
+ /// Measure each emoji as the same shaped cluster that will be painted. Feed it
+ /// to GPUI's upstream wrapper as one atomic element, preserving UTF-8 lengths.
+ pub(crate) fn line_fragments<'a>(
+@@ -253,4 +292,37 @@ mod tests {
+             );
+         }
+     }
++
++    #[test]
++    fn only_lines_of_code_with_right_to_left_letters_lose_ligatures() {
++        let text = "a // b\nאב ** גד 👍🏽 //\n\nc != d\nאב\n";
++        let mut first = TextStyle::default().to_run(4);
++        first.color = gpui::rgb(0xff0000).into();
++        let runs = [first.clone(), TextStyle::default().to_run(text.len() - 4)];
++        let runs = code_block_runs(text, font_runs(text, &runs).into_owned());
++        let mut offset = 0;
++        let mut off = String::new();
++        for run in &runs {
++            let piece = &text[offset..offset + run.len];
++            offset += run.len;
++            if run.font.features.is_calt_enabled() == Some(false) {
++                off.push_str(piece);
++            }
++            assert_eq!(run.font.family == family(), piece == "👍🏽");
++        }
++        assert_eq!(offset, text.len());
++        assert_eq!(off, "אב ** גד  //\n");
++        assert_eq!(runs[0], first);
++
++        let latin = "a // b\nпривет -> c\n";
++        let runs = vec![TextStyle::default().to_run(latin.len())];
++        assert_eq!(code_block_runs(latin, runs.clone()), runs);
++        // Letters and marks on lines of their own.
++        let apart = "אב\na // b";
++        let runs = code_block_runs(apart, vec![TextStyle::default().to_run(apart.len())]);
++        assert!(
++            runs.iter()
++                .all(|run| run.font.features.is_calt_enabled().is_none())
++        );
++    }
+ }
+diff --git a/crates/base/src/text/inline.rs b/crates/base/src/text/inline.rs
+index 7495ca59..3b8b6f1b 100644
+--- a/crates/base/src/text/inline.rs
++++ b/crates/base/src/text/inline.rs
+@@ -750,6 +750,8 @@ pub(super) struct Inline {
+     links: Rc<Vec<(Range<usize>, LinkMark)>>,
+     tags: Vec<Range<usize>>,
+     highlights: Vec<(Range<usize>, InlineHighlight)>,
++    /// The text is a code block.
++    code_block: bool,
+     styled_text: StyledText,
+     /// The resolved style from a parent deferred layout, when there is one.
+     text_style: Option<TextStyle>,
+@@ -1263,6 +1265,7 @@ impl Inline {
+             links: Rc::new(links),
+             tags: Vec::new(),
+             highlights,
++            code_block: false,
+             text: text.clone(),
+             styled_text: StyledText::new(text),
+             text_style: None,
+@@ -1283,6 +1286,12 @@ impl Inline {
+         }
+     }
+ 
++    /// The text is a code block, whose lines decide on code ligatures.
++    pub(super) fn code_block(mut self) -> Self {
++        self.code_block = true;
++        self
++    }
++
+     pub(super) fn search_source(mut self, state: &Arc<Mutex<InlineState>>, offset: usize) -> Self {
+         self.search_segment = Arc::as_ptr(state) as usize;
+         self.search_offset = offset;
+@@ -1762,6 +1771,11 @@ impl Element for Inline {
+             ),
+             None => text_runs(&self.text, &text_style, &self.highlights),
+         };
++        let runs = if self.code_block {
++            crate::font_presentation::code_block_runs(&self.text, runs)
++        } else {
++            runs
++        };
+         let runs = match self.decorations.bold {
+             Some(_) => {
+                 let text_system = window.text_system().clone();
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index f75fa159..83e35199 100644
+--- a/crates/base/src/text/node.rs
++++ b/crates/base/src/text/node.rs
+@@ -3152,6 +3152,7 @@ impl CodeBlock {
+             ),
+             node_cx.link_click_handler.clone(),
+         )
++        .code_block()
+         .range_backgrounds(node_cx.with_search_backgrounds(
+             &self.state,
+             node_cx.range_backgrounds(leaf_key).to_vec(),
+@@ -4091,6 +4092,33 @@ pub(crate) fn mark_highlight(mark: &TextMark, node_cx: &NodeContext, cx: &App) -
+     }
+ }
+ 
++/// Turns off the code font's ligatures in each stretch of code of `text` where
++/// one may cover a letter. A stretch decides as a whole: an editor cuts it at
++/// its syntax colors, and measuring and drawing take parts of it.
++fn without_covering_ligatures(
++    text: &str,
++    mut highlights: Vec<(Range<usize>, InlineHighlight)>,
++) -> Vec<(Range<usize>, InlineHighlight)> {
++    use crate::font_presentation::{ligatures_cover_letters, without_ligatures};
++    if !ligatures_cover_letters(text) {
++        return highlights;
++    }
++    let stretches = highlights.chunk_by_mut(|(a, before), (b, after)| {
++        a.end == b.start && before.code_style.is_some() && after.code_style.is_some()
++    });
++    for stretch in stretches {
++        let range = stretch[0].0.start..stretch[stretch.len() - 1].0.end;
++        if !text.get(range).is_some_and(ligatures_cover_letters) {
++            continue;
++        }
++        for code in stretch.iter_mut().filter_map(|(_, h)| h.code_style.as_mut()) {
++            let features = code.text.font_features.take().unwrap_or_default();
++            code.text.font_features = Some(without_ligatures(&features));
++        }
++    }
++    highlights
++}
++
+ fn append_node_highlights(
+     highlights: &mut Vec<(Range<usize>, InlineHighlight)>,
+     node_highlights: Vec<(Range<usize>, InlineHighlight)>,
+@@ -4133,7 +4161,7 @@ impl Paragraph {
+             append_node_highlights(&mut highlights, node_highlights);
+             offset += inline_node.text.len();
+         }
+-        highlights
++        without_covering_ligatures(&self.text(), highlights)
+     }
+ 
+     /// `fade_key` names this paragraph's text for the streamed fade-in and
+@@ -4572,8 +4600,12 @@ impl Paragraph {
+                 } else {
+                     FlowText {
+                         end: Some(ix),
++                        highlights: without_covering_ligatures(
++                            &text,
++                            std::mem::take(&mut highlights),
++                        )
++                        .into(),
+                         text: std::mem::take(&mut text).into(),
+-                        highlights: std::mem::take(&mut highlights).into(),
+                         links: std::mem::take(&mut links).into(),
+                         tags: std::mem::take(&mut tags).into(),
+                     }
+@@ -4585,8 +4617,12 @@ impl Paragraph {
+             if inline_node.image.is_some() {
+                 texts.push(FlowText {
+                     end: Some(ix),
++                    highlights: without_covering_ligatures(
++                        &text,
++                        std::mem::take(&mut highlights),
++                    )
++                    .into(),
+                     text: std::mem::take(&mut text).into(),
+-                    highlights: std::mem::take(&mut highlights).into(),
+                     links: std::mem::take(&mut links).into(),
+                     tags: std::mem::take(&mut tags).into(),
+                 });
+@@ -4617,8 +4653,8 @@ impl Paragraph {
+         }
+         texts.push(FlowText {
+             end: None,
++            highlights: without_covering_ligatures(&text, highlights).into(),
+             text: text.into(),
+-            highlights: highlights.into(),
+             links: links.into(),
+             tags: tags.into(),
+         });

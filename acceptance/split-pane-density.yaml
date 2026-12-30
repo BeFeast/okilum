@@ -1,0 +1,666 @@
+# #4350: moving the focus between the panes of a split moves no text.
+# State: two notes side by side in Spacious. Actions: move the focus, choose Compact and
+# Comfortable in Settings, then show a topic page and a query view on the right, each at
+# the top and scrolled. Visible: the words of both panes stay where they are when the
+# focus moves; a density reaches both panes; the topic page keeps its lists and the
+# view its rows without the focus. Before the fix the other pane had other spacing, a
+# lower header and the note as written, with the code of the view.
+vault: tests/fixtures/lifecycle-vault
+open: state/health/Left.md
+appearance: light
+preferences:
+  note_open_mode: read
+  settings_section: editor
+  font_size: 15.5
+  reading_width: 740
+rig:
+  persistent_pointer: true
+region: [280, 40, 1086, 700]
+ready_text: Left notebook
+wait_for_vault: 60
+generate:
+  - path: state/health/Left.md
+    kind: text
+    text: |
+      # Left notebook
+
+      Anchor paragraph of this note, which is long enough to wrap onto more lines.
+
+      ## Basket heading
+
+      Candle paragraph of this note, which is long enough to wrap onto more lines.
+
+      Dolphin paragraph of this note, which is long enough to wrap onto more lines.
+
+      ## Engine heading
+
+      Feather paragraph of this note, which is long enough to wrap onto more lines.
+
+      Garden paragraph of this note, which is long enough to wrap onto more lines.
+
+      ## Hammer heading
+
+      Island paragraph of this note, which is long enough to wrap onto more lines.
+
+      Jacket paragraph of this note, which is long enough to wrap onto more lines.
+
+      ## Anchor heading
+
+      Basket paragraph of this note, which is long enough to wrap onto more lines.
+
+      Candle paragraph of this note, which is long enough to wrap onto more lines.
+
+      ## Dolphin heading
+
+      Engine paragraph of this note, which is long enough to wrap onto more lines.
+
+      Feather paragraph of this note, which is long enough to wrap onto more lines.
+
+      ## Garden heading
+
+      Hammer paragraph of this note, which is long enough to wrap onto more lines.
+
+      Island paragraph of this note, which is long enough to wrap onto more lines.
+
+      ## Jacket heading
+  - path: state/health/Right.md
+    kind: text
+    text: |
+      # Right notebook
+
+      Kettle paragraph of this note, which is long enough to wrap onto more lines.
+
+      ## Ladder heading
+
+      Marble paragraph of this note, which is long enough to wrap onto more lines.
+
+      Needle paragraph of this note, which is long enough to wrap onto more lines.
+
+      ## Orange heading
+
+      Pepper paragraph of this note, which is long enough to wrap onto more lines.
+
+      Quartz paragraph of this note, which is long enough to wrap onto more lines.
+
+      ## Ribbon heading
+
+      Saddle paragraph of this note, which is long enough to wrap onto more lines.
+
+      Timber paragraph of this note, which is long enough to wrap onto more lines.
+
+      ## Kettle heading
+
+      Ladder paragraph of this note, which is long enough to wrap onto more lines.
+
+      Marble paragraph of this note, which is long enough to wrap onto more lines.
+
+      ## Needle heading
+
+      Orange paragraph of this note, which is long enough to wrap onto more lines.
+
+      Pepper paragraph of this note, which is long enough to wrap onto more lines.
+
+      ## Quartz heading
+
+      Ribbon paragraph of this note, which is long enough to wrap onto more lines.
+
+      Saddle paragraph of this note, which is long enough to wrap onto more lines.
+
+      ## Timber heading
+  - path: state/health/sleep/@index.md
+    kind: text
+    text: |
+      # Sleep routine
+
+      Kettle paragraph of this note, which is long enough to wrap onto more lines.
+
+      ## Ladder heading
+
+      Marble paragraph of this note, which is long enough to wrap onto more lines.
+
+      Needle paragraph of this note, which is long enough to wrap onto more lines.
+
+      ## Orange heading
+
+      Pepper paragraph of this note, which is long enough to wrap onto more lines.
+
+      Quartz paragraph of this note, which is long enough to wrap onto more lines.
+
+      ## Ribbon heading
+
+      Saddle paragraph of this note, which is long enough to wrap onto more lines.
+
+      Timber paragraph of this note, which is long enough to wrap onto more lines.
+
+      ## Kettle heading
+
+      Ladder paragraph of this note, which is long enough to wrap onto more lines.
+
+      Marble paragraph of this note, which is long enough to wrap onto more lines.
+
+      ## Needle heading
+
+      Orange paragraph of this note, which is long enough to wrap onto more lines.
+
+      Pepper paragraph of this note, which is long enough to wrap onto more lines.
+
+      ## Quartz heading
+
+      Ribbon paragraph of this note, which is long enough to wrap onto more lines.
+
+      Saddle paragraph of this note, which is long enough to wrap onto more lines.
+
+      ## Timber heading
+  - path: '@views/spacing.md'
+    kind: text
+    text: |
+      ---
+      type: view
+      view: query
+      title: Field results
+      ---
+      # Field results
+
+      Kettle paragraph of this note, which is long enough to wrap onto more lines.
+
+      ## Ladder heading
+
+      Marble paragraph of this note, which is long enough to wrap onto more lines.
+
+      ```view
+      from: notes
+      where: area = Health
+      cols: [title]
+      show: table
+      ```
+
+      # Second part
+
+      Kettle paragraph of this note, which is long enough to wrap onto more lines.
+
+      ## Ladder heading
+
+      Marble paragraph of this note, which is long enough to wrap onto more lines.
+
+      Needle paragraph of this note, which is long enough to wrap onto more lines.
+
+      ## Orange heading
+
+      Pepper paragraph of this note, which is long enough to wrap onto more lines.
+
+      Quartz paragraph of this note, which is long enough to wrap onto more lines.
+
+      ## Ribbon heading
+
+      Saddle paragraph of this note, which is long enough to wrap onto more lines.
+
+      Timber paragraph of this note, which is long enough to wrap onto more lines.
+
+      ## Kettle heading
+
+      Ladder paragraph of this note, which is long enough to wrap onto more lines.
+
+      Marble paragraph of this note, which is long enough to wrap onto more lines.
+
+      ## Needle heading
+
+      Orange paragraph of this note, which is long enough to wrap onto more lines.
+
+      Pepper paragraph of this note, which is long enough to wrap onto more lines.
+
+      ## Quartz heading
+
+      Ribbon paragraph of this note, which is long enough to wrap onto more lines.
+
+      Saddle paragraph of this note, which is long enough to wrap onto more lines.
+
+      ## Timber heading
+steps:
+  - id: split
+    keys: [backslash]
+    mods: [ctrl]
+    wait: 1.5
+  - id: note-search
+    keys: [k]
+    mods: [ctrl]
+    wait: 0.8
+  - id: note-type
+    type: Right notebook
+    type_delay_ms: 50
+    wait: 1.2
+  - id: note-open
+    keys: [Return]
+    wait: 2
+    text: Kettle paragraph
+  - id: spacious-left-pane
+    wait: 1
+    region: [282, 45, 398, 690]
+    layout:
+      - {a: '@origin', b: Anchor}
+      - {a: '@origin', b: Basket}
+      - {a: '@origin', b: Candle}
+      - {a: '@origin', b: Engine}
+  - id: spacious-right-pane
+    wait: 0
+    region: [690, 45, 395, 690]
+    layout:
+      - {a: '@origin', b: Kettle}
+      - {a: '@origin', b: Ladder}
+      - {a: '@origin', b: Marble}
+      - {a: '@origin', b: Orange}
+  - id: spacious-left-focus-left-pane
+    gate: note
+    keys: [Left]
+    mods: [ctrl, alt]
+    wait: 1.5
+    region: [282, 45, 398, 690]
+    layout:
+      - {a: '@origin', b: Anchor, more_than: {step: spacious-left-pane, a: '@origin', b: Anchor, by: -3}, less_than: {step: spacious-left-pane, a: '@origin', b: Anchor, by: 3}}
+      - {a: '@origin', b: Basket, more_than: {step: spacious-left-pane, a: '@origin', b: Basket, by: -3}, less_than: {step: spacious-left-pane, a: '@origin', b: Basket, by: 3}}
+      - {a: '@origin', b: Candle, more_than: {step: spacious-left-pane, a: '@origin', b: Candle, by: -3}, less_than: {step: spacious-left-pane, a: '@origin', b: Candle, by: 3}}
+      - {a: '@origin', b: Engine, more_than: {step: spacious-left-pane, a: '@origin', b: Engine, by: -3}, less_than: {step: spacious-left-pane, a: '@origin', b: Engine, by: 3}}
+  - id: spacious-left-focus-right-pane
+    gate: note
+    wait: 0
+    region: [690, 45, 395, 690]
+    layout:
+      - {a: '@origin', b: Kettle, more_than: {step: spacious-right-pane, a: '@origin', b: Kettle, by: -3}, less_than: {step: spacious-right-pane, a: '@origin', b: Kettle, by: 3}}
+      - {a: '@origin', b: Ladder, more_than: {step: spacious-right-pane, a: '@origin', b: Ladder, by: -3}, less_than: {step: spacious-right-pane, a: '@origin', b: Ladder, by: 3}}
+      - {a: '@origin', b: Marble, more_than: {step: spacious-right-pane, a: '@origin', b: Marble, by: -3}, less_than: {step: spacious-right-pane, a: '@origin', b: Marble, by: 3}}
+      - {a: '@origin', b: Orange, more_than: {step: spacious-right-pane, a: '@origin', b: Orange, by: -3}, less_than: {step: spacious-right-pane, a: '@origin', b: Orange, by: 3}}
+  - id: spacious-right-focus-left-pane
+    gate: note
+    keys: [Right]
+    mods: [ctrl, alt]
+    wait: 1.5
+    region: [282, 45, 398, 690]
+    layout:
+      - {a: '@origin', b: Anchor, more_than: {step: spacious-left-pane, a: '@origin', b: Anchor, by: -3}, less_than: {step: spacious-left-pane, a: '@origin', b: Anchor, by: 3}}
+      - {a: '@origin', b: Basket, more_than: {step: spacious-left-pane, a: '@origin', b: Basket, by: -3}, less_than: {step: spacious-left-pane, a: '@origin', b: Basket, by: 3}}
+      - {a: '@origin', b: Candle, more_than: {step: spacious-left-pane, a: '@origin', b: Candle, by: -3}, less_than: {step: spacious-left-pane, a: '@origin', b: Candle, by: 3}}
+      - {a: '@origin', b: Engine, more_than: {step: spacious-left-pane, a: '@origin', b: Engine, by: -3}, less_than: {step: spacious-left-pane, a: '@origin', b: Engine, by: 3}}
+  - id: spacious-right-focus-right-pane
+    gate: note
+    wait: 0
+    region: [690, 45, 395, 690]
+    layout:
+      - {a: '@origin', b: Kettle, more_than: {step: spacious-right-pane, a: '@origin', b: Kettle, by: -3}, less_than: {step: spacious-right-pane, a: '@origin', b: Kettle, by: 3}}
+      - {a: '@origin', b: Ladder, more_than: {step: spacious-right-pane, a: '@origin', b: Ladder, by: -3}, less_than: {step: spacious-right-pane, a: '@origin', b: Ladder, by: 3}}
+      - {a: '@origin', b: Marble, more_than: {step: spacious-right-pane, a: '@origin', b: Marble, by: -3}, less_than: {step: spacious-right-pane, a: '@origin', b: Marble, by: 3}}
+      - {a: '@origin', b: Orange, more_than: {step: spacious-right-pane, a: '@origin', b: Orange, by: -3}, less_than: {step: spacious-right-pane, a: '@origin', b: Orange, by: 3}}
+  - id: compact-settings
+    keys: [comma]
+    mods: [ctrl]
+    wait: 1
+    region: [480, 295, 310, 60]
+    text: Reading density
+  - id: compact-choose
+    click: [855, 325]
+  - id: compact-left-pane
+    gate: density
+    keys: [Escape]
+    wait: 1
+    region: [282, 45, 398, 690]
+    layout:
+      - {a: '@origin', b: Anchor}
+      - {a: '@origin', b: Basket}
+      - {a: '@origin', b: Candle}
+      - {a: '@origin', b: Engine}
+      - {a: Anchor, b: Engine, less_than: {step: spacious-left-pane, a: Anchor, b: Engine, by: -20}}
+  - id: compact-right-pane
+    gate: density
+    wait: 0
+    region: [690, 45, 395, 690]
+    layout:
+      - {a: '@origin', b: Kettle}
+      - {a: '@origin', b: Ladder}
+      - {a: '@origin', b: Marble}
+      - {a: '@origin', b: Orange}
+      - {a: Kettle, b: Orange, less_than: {step: spacious-right-pane, a: Kettle, b: Orange, by: -20}}
+  - id: compact-left-focus-left-pane
+    gate: note
+    keys: [Left]
+    mods: [ctrl, alt]
+    wait: 1.5
+    region: [282, 45, 398, 690]
+    layout:
+      - {a: '@origin', b: Anchor, more_than: {step: compact-left-pane, a: '@origin', b: Anchor, by: -3}, less_than: {step: compact-left-pane, a: '@origin', b: Anchor, by: 3}}
+      - {a: '@origin', b: Basket, more_than: {step: compact-left-pane, a: '@origin', b: Basket, by: -3}, less_than: {step: compact-left-pane, a: '@origin', b: Basket, by: 3}}
+      - {a: '@origin', b: Candle, more_than: {step: compact-left-pane, a: '@origin', b: Candle, by: -3}, less_than: {step: compact-left-pane, a: '@origin', b: Candle, by: 3}}
+      - {a: '@origin', b: Engine, more_than: {step: compact-left-pane, a: '@origin', b: Engine, by: -3}, less_than: {step: compact-left-pane, a: '@origin', b: Engine, by: 3}}
+  - id: compact-left-focus-right-pane
+    gate: note
+    wait: 0
+    region: [690, 45, 395, 690]
+    layout:
+      - {a: '@origin', b: Kettle, more_than: {step: compact-right-pane, a: '@origin', b: Kettle, by: -3}, less_than: {step: compact-right-pane, a: '@origin', b: Kettle, by: 3}}
+      - {a: '@origin', b: Ladder, more_than: {step: compact-right-pane, a: '@origin', b: Ladder, by: -3}, less_than: {step: compact-right-pane, a: '@origin', b: Ladder, by: 3}}
+      - {a: '@origin', b: Marble, more_than: {step: compact-right-pane, a: '@origin', b: Marble, by: -3}, less_than: {step: compact-right-pane, a: '@origin', b: Marble, by: 3}}
+      - {a: '@origin', b: Orange, more_than: {step: compact-right-pane, a: '@origin', b: Orange, by: -3}, less_than: {step: compact-right-pane, a: '@origin', b: Orange, by: 3}}
+  - id: compact-right-focus-left-pane
+    gate: note
+    keys: [Right]
+    mods: [ctrl, alt]
+    wait: 1.5
+    region: [282, 45, 398, 690]
+    layout:
+      - {a: '@origin', b: Anchor, more_than: {step: compact-left-pane, a: '@origin', b: Anchor, by: -3}, less_than: {step: compact-left-pane, a: '@origin', b: Anchor, by: 3}}
+      - {a: '@origin', b: Basket, more_than: {step: compact-left-pane, a: '@origin', b: Basket, by: -3}, less_than: {step: compact-left-pane, a: '@origin', b: Basket, by: 3}}
+      - {a: '@origin', b: Candle, more_than: {step: compact-left-pane, a: '@origin', b: Candle, by: -3}, less_than: {step: compact-left-pane, a: '@origin', b: Candle, by: 3}}
+      - {a: '@origin', b: Engine, more_than: {step: compact-left-pane, a: '@origin', b: Engine, by: -3}, less_than: {step: compact-left-pane, a: '@origin', b: Engine, by: 3}}
+  - id: compact-right-focus-right-pane
+    gate: note
+    wait: 0
+    region: [690, 45, 395, 690]
+    layout:
+      - {a: '@origin', b: Kettle, more_than: {step: compact-right-pane, a: '@origin', b: Kettle, by: -3}, less_than: {step: compact-right-pane, a: '@origin', b: Kettle, by: 3}}
+      - {a: '@origin', b: Ladder, more_than: {step: compact-right-pane, a: '@origin', b: Ladder, by: -3}, less_than: {step: compact-right-pane, a: '@origin', b: Ladder, by: 3}}
+      - {a: '@origin', b: Marble, more_than: {step: compact-right-pane, a: '@origin', b: Marble, by: -3}, less_than: {step: compact-right-pane, a: '@origin', b: Marble, by: 3}}
+      - {a: '@origin', b: Orange, more_than: {step: compact-right-pane, a: '@origin', b: Orange, by: -3}, less_than: {step: compact-right-pane, a: '@origin', b: Orange, by: 3}}
+  - id: comfortable-settings
+    keys: [comma]
+    mods: [ctrl]
+    wait: 1
+    region: [480, 295, 310, 60]
+    text: Reading density
+  - id: comfortable-choose
+    click: [935, 325]
+  - id: comfortable-left-pane
+    gate: density
+    keys: [Escape]
+    wait: 1
+    region: [282, 45, 398, 690]
+    layout:
+      - {a: '@origin', b: Anchor}
+      - {a: '@origin', b: Basket}
+      - {a: '@origin', b: Candle}
+      - {a: '@origin', b: Engine}
+      - {a: Anchor, b: Engine, more_than: {step: compact-left-pane, a: Anchor, b: Engine, by: 20}}
+  - id: comfortable-right-pane
+    gate: density
+    wait: 0
+    region: [690, 45, 395, 690]
+    layout:
+      - {a: '@origin', b: Kettle}
+      - {a: '@origin', b: Ladder}
+      - {a: '@origin', b: Marble}
+      - {a: '@origin', b: Orange}
+      - {a: Kettle, b: Orange, more_than: {step: compact-right-pane, a: Kettle, b: Orange, by: 20}}
+  - id: comfortable-left-focus-left-pane
+    gate: note
+    keys: [Left]
+    mods: [ctrl, alt]
+    wait: 1.5
+    region: [282, 45, 398, 690]
+    layout:
+      - {a: '@origin', b: Anchor, more_than: {step: comfortable-left-pane, a: '@origin', b: Anchor, by: -3}, less_than: {step: comfortable-left-pane, a: '@origin', b: Anchor, by: 3}}
+      - {a: '@origin', b: Basket, more_than: {step: comfortable-left-pane, a: '@origin', b: Basket, by: -3}, less_than: {step: comfortable-left-pane, a: '@origin', b: Basket, by: 3}}
+      - {a: '@origin', b: Candle, more_than: {step: comfortable-left-pane, a: '@origin', b: Candle, by: -3}, less_than: {step: comfortable-left-pane, a: '@origin', b: Candle, by: 3}}
+      - {a: '@origin', b: Engine, more_than: {step: comfortable-left-pane, a: '@origin', b: Engine, by: -3}, less_than: {step: comfortable-left-pane, a: '@origin', b: Engine, by: 3}}
+  - id: comfortable-left-focus-right-pane
+    gate: note
+    wait: 0
+    region: [690, 45, 395, 690]
+    layout:
+      - {a: '@origin', b: Kettle, more_than: {step: comfortable-right-pane, a: '@origin', b: Kettle, by: -3}, less_than: {step: comfortable-right-pane, a: '@origin', b: Kettle, by: 3}}
+      - {a: '@origin', b: Ladder, more_than: {step: comfortable-right-pane, a: '@origin', b: Ladder, by: -3}, less_than: {step: comfortable-right-pane, a: '@origin', b: Ladder, by: 3}}
+      - {a: '@origin', b: Marble, more_than: {step: comfortable-right-pane, a: '@origin', b: Marble, by: -3}, less_than: {step: comfortable-right-pane, a: '@origin', b: Marble, by: 3}}
+      - {a: '@origin', b: Orange, more_than: {step: comfortable-right-pane, a: '@origin', b: Orange, by: -3}, less_than: {step: comfortable-right-pane, a: '@origin', b: Orange, by: 3}}
+  - id: comfortable-right-focus-left-pane
+    gate: note
+    keys: [Right]
+    mods: [ctrl, alt]
+    wait: 1.5
+    region: [282, 45, 398, 690]
+    layout:
+      - {a: '@origin', b: Anchor, more_than: {step: comfortable-left-pane, a: '@origin', b: Anchor, by: -3}, less_than: {step: comfortable-left-pane, a: '@origin', b: Anchor, by: 3}}
+      - {a: '@origin', b: Basket, more_than: {step: comfortable-left-pane, a: '@origin', b: Basket, by: -3}, less_than: {step: comfortable-left-pane, a: '@origin', b: Basket, by: 3}}
+      - {a: '@origin', b: Candle, more_than: {step: comfortable-left-pane, a: '@origin', b: Candle, by: -3}, less_than: {step: comfortable-left-pane, a: '@origin', b: Candle, by: 3}}
+      - {a: '@origin', b: Engine, more_than: {step: comfortable-left-pane, a: '@origin', b: Engine, by: -3}, less_than: {step: comfortable-left-pane, a: '@origin', b: Engine, by: 3}}
+  - id: comfortable-right-focus-right-pane
+    gate: note
+    wait: 0
+    region: [690, 45, 395, 690]
+    layout:
+      - {a: '@origin', b: Kettle, more_than: {step: comfortable-right-pane, a: '@origin', b: Kettle, by: -3}, less_than: {step: comfortable-right-pane, a: '@origin', b: Kettle, by: 3}}
+      - {a: '@origin', b: Ladder, more_than: {step: comfortable-right-pane, a: '@origin', b: Ladder, by: -3}, less_than: {step: comfortable-right-pane, a: '@origin', b: Ladder, by: 3}}
+      - {a: '@origin', b: Marble, more_than: {step: comfortable-right-pane, a: '@origin', b: Marble, by: -3}, less_than: {step: comfortable-right-pane, a: '@origin', b: Marble, by: 3}}
+      - {a: '@origin', b: Orange, more_than: {step: comfortable-right-pane, a: '@origin', b: Orange, by: -3}, less_than: {step: comfortable-right-pane, a: '@origin', b: Orange, by: 3}}
+  - id: topic-search
+    keys: [k]
+    mods: [ctrl]
+    wait: 0.8
+  - id: topic-type
+    type: Sleep routine
+    type_delay_ms: 50
+    wait: 1.2
+  - id: topic-open
+    keys: [Return]
+    wait: 3
+    wait_for_text: 60
+    region: [690, 45, 395, 690]
+    text: [Changed in 7 days, Kettle]
+  - id: topic-left-pane
+    wait: 1
+    region: [282, 45, 398, 690]
+    layout:
+      - {a: '@origin', b: Anchor}
+      - {a: '@origin', b: Basket}
+      - {a: '@origin', b: Candle}
+      - {a: '@origin', b: Engine}
+  - id: topic-right-pane
+    wait: 0
+    region: [690, 45, 395, 690]
+    layout:
+      - {a: '@origin', b: Changed}
+      - {a: '@origin', b: Retired}
+      - {a: '@origin', b: Kettle}
+  - id: topic-left-focus-left-pane
+    gate: topic
+    keys: [Left]
+    mods: [ctrl, alt]
+    wait: 1.5
+    region: [282, 45, 398, 690]
+    layout:
+      - {a: '@origin', b: Anchor, more_than: {step: topic-left-pane, a: '@origin', b: Anchor, by: -3}, less_than: {step: topic-left-pane, a: '@origin', b: Anchor, by: 3}}
+      - {a: '@origin', b: Basket, more_than: {step: topic-left-pane, a: '@origin', b: Basket, by: -3}, less_than: {step: topic-left-pane, a: '@origin', b: Basket, by: 3}}
+      - {a: '@origin', b: Candle, more_than: {step: topic-left-pane, a: '@origin', b: Candle, by: -3}, less_than: {step: topic-left-pane, a: '@origin', b: Candle, by: 3}}
+      - {a: '@origin', b: Engine, more_than: {step: topic-left-pane, a: '@origin', b: Engine, by: -3}, less_than: {step: topic-left-pane, a: '@origin', b: Engine, by: 3}}
+  - id: topic-left-focus-right-pane
+    gate: topic
+    wait: 0
+    region: [690, 45, 395, 690]
+    layout:
+      - {a: '@origin', b: Changed, more_than: {step: topic-right-pane, a: '@origin', b: Changed, by: -3}, less_than: {step: topic-right-pane, a: '@origin', b: Changed, by: 3}}
+      - {a: '@origin', b: Retired, more_than: {step: topic-right-pane, a: '@origin', b: Retired, by: -3}, less_than: {step: topic-right-pane, a: '@origin', b: Retired, by: 3}}
+      - {a: '@origin', b: Kettle, more_than: {step: topic-right-pane, a: '@origin', b: Kettle, by: -3}, less_than: {step: topic-right-pane, a: '@origin', b: Kettle, by: 3}}
+  - id: topic-right-focus-left-pane
+    gate: topic
+    keys: [Right]
+    mods: [ctrl, alt]
+    wait: 1.5
+    region: [282, 45, 398, 690]
+    layout:
+      - {a: '@origin', b: Anchor, more_than: {step: topic-left-pane, a: '@origin', b: Anchor, by: -3}, less_than: {step: topic-left-pane, a: '@origin', b: Anchor, by: 3}}
+      - {a: '@origin', b: Basket, more_than: {step: topic-left-pane, a: '@origin', b: Basket, by: -3}, less_than: {step: topic-left-pane, a: '@origin', b: Basket, by: 3}}
+      - {a: '@origin', b: Candle, more_than: {step: topic-left-pane, a: '@origin', b: Candle, by: -3}, less_than: {step: topic-left-pane, a: '@origin', b: Candle, by: 3}}
+      - {a: '@origin', b: Engine, more_than: {step: topic-left-pane, a: '@origin', b: Engine, by: -3}, less_than: {step: topic-left-pane, a: '@origin', b: Engine, by: 3}}
+  - id: topic-right-focus-right-pane
+    gate: topic
+    wait: 0
+    region: [690, 45, 395, 690]
+    layout:
+      - {a: '@origin', b: Changed, more_than: {step: topic-right-pane, a: '@origin', b: Changed, by: -3}, less_than: {step: topic-right-pane, a: '@origin', b: Changed, by: 3}}
+      - {a: '@origin', b: Retired, more_than: {step: topic-right-pane, a: '@origin', b: Retired, by: -3}, less_than: {step: topic-right-pane, a: '@origin', b: Retired, by: 3}}
+      - {a: '@origin', b: Kettle, more_than: {step: topic-right-pane, a: '@origin', b: Kettle, by: -3}, less_than: {step: topic-right-pane, a: '@origin', b: Kettle, by: 3}}
+  - id: topic-scrolled-right-pane
+    scroll: [880, 500, 150]
+    hover: [600, 25]
+    wait: 1.5
+    region: [690, 45, 395, 690]
+    layout:
+      - {a: '@origin', b: Orange}
+      - {a: '@origin', b: Quartz}
+      - {a: '@origin', b: Ribbon}
+  - id: topic-scrolled-left-focus-left-pane
+    gate: topic
+    keys: [Left]
+    mods: [ctrl, alt]
+    wait: 1.5
+    region: [282, 45, 398, 690]
+    layout:
+      - {a: '@origin', b: Anchor, more_than: {step: topic-left-pane, a: '@origin', b: Anchor, by: -3}, less_than: {step: topic-left-pane, a: '@origin', b: Anchor, by: 3}}
+      - {a: '@origin', b: Basket, more_than: {step: topic-left-pane, a: '@origin', b: Basket, by: -3}, less_than: {step: topic-left-pane, a: '@origin', b: Basket, by: 3}}
+      - {a: '@origin', b: Candle, more_than: {step: topic-left-pane, a: '@origin', b: Candle, by: -3}, less_than: {step: topic-left-pane, a: '@origin', b: Candle, by: 3}}
+      - {a: '@origin', b: Engine, more_than: {step: topic-left-pane, a: '@origin', b: Engine, by: -3}, less_than: {step: topic-left-pane, a: '@origin', b: Engine, by: 3}}
+  - id: topic-scrolled-left-focus-right-pane
+    gate: topic
+    wait: 0
+    region: [690, 45, 395, 690]
+    layout:
+      - {a: '@origin', b: Orange, more_than: {step: topic-scrolled-right-pane, a: '@origin', b: Orange, by: -3}, less_than: {step: topic-scrolled-right-pane, a: '@origin', b: Orange, by: 3}}
+      - {a: '@origin', b: Quartz, more_than: {step: topic-scrolled-right-pane, a: '@origin', b: Quartz, by: -3}, less_than: {step: topic-scrolled-right-pane, a: '@origin', b: Quartz, by: 3}}
+      - {a: '@origin', b: Ribbon, more_than: {step: topic-scrolled-right-pane, a: '@origin', b: Ribbon, by: -3}, less_than: {step: topic-scrolled-right-pane, a: '@origin', b: Ribbon, by: 3}}
+  - id: topic-scrolled-right-focus-left-pane
+    gate: topic
+    keys: [Right]
+    mods: [ctrl, alt]
+    wait: 1.5
+    region: [282, 45, 398, 690]
+    layout:
+      - {a: '@origin', b: Anchor, more_than: {step: topic-left-pane, a: '@origin', b: Anchor, by: -3}, less_than: {step: topic-left-pane, a: '@origin', b: Anchor, by: 3}}
+      - {a: '@origin', b: Basket, more_than: {step: topic-left-pane, a: '@origin', b: Basket, by: -3}, less_than: {step: topic-left-pane, a: '@origin', b: Basket, by: 3}}
+      - {a: '@origin', b: Candle, more_than: {step: topic-left-pane, a: '@origin', b: Candle, by: -3}, less_than: {step: topic-left-pane, a: '@origin', b: Candle, by: 3}}
+      - {a: '@origin', b: Engine, more_than: {step: topic-left-pane, a: '@origin', b: Engine, by: -3}, less_than: {step: topic-left-pane, a: '@origin', b: Engine, by: 3}}
+  - id: topic-scrolled-right-focus-right-pane
+    gate: topic
+    wait: 0
+    region: [690, 45, 395, 690]
+    layout:
+      - {a: '@origin', b: Orange, more_than: {step: topic-scrolled-right-pane, a: '@origin', b: Orange, by: -3}, less_than: {step: topic-scrolled-right-pane, a: '@origin', b: Orange, by: 3}}
+      - {a: '@origin', b: Quartz, more_than: {step: topic-scrolled-right-pane, a: '@origin', b: Quartz, by: -3}, less_than: {step: topic-scrolled-right-pane, a: '@origin', b: Quartz, by: 3}}
+      - {a: '@origin', b: Ribbon, more_than: {step: topic-scrolled-right-pane, a: '@origin', b: Ribbon, by: -3}, less_than: {step: topic-scrolled-right-pane, a: '@origin', b: Ribbon, by: 3}}
+  - id: view-search
+    keys: [k]
+    mods: [ctrl]
+    wait: 0.8
+  - id: view-type
+    type: Field results
+    type_delay_ms: 50
+    wait: 1.2
+  - id: view-open
+    keys: [Return]
+    wait: 3
+    wait_for_text: 60
+    region: [690, 45, 395, 690]
+    text: [Evening, Source]
+  - id: view-left-pane
+    wait: 1
+    region: [282, 45, 398, 690]
+    layout:
+      - {a: '@origin', b: Anchor}
+      - {a: '@origin', b: Basket}
+      - {a: '@origin', b: Candle}
+      - {a: '@origin', b: Engine}
+  - id: view-right-pane
+    wait: 0
+    region: [690, 45, 395, 690]
+    layout:
+      - {a: '@origin', b: Kettle}
+      - {a: '@origin', b: Marble}
+      - {a: '@origin', b: Evening}
+  - id: view-left-focus-left-pane
+    gate: view
+    keys: [Left]
+    mods: [ctrl, alt]
+    wait: 1.5
+    region: [282, 45, 398, 690]
+    layout:
+      - {a: '@origin', b: Anchor, more_than: {step: view-left-pane, a: '@origin', b: Anchor, by: -3}, less_than: {step: view-left-pane, a: '@origin', b: Anchor, by: 3}}
+      - {a: '@origin', b: Basket, more_than: {step: view-left-pane, a: '@origin', b: Basket, by: -3}, less_than: {step: view-left-pane, a: '@origin', b: Basket, by: 3}}
+      - {a: '@origin', b: Candle, more_than: {step: view-left-pane, a: '@origin', b: Candle, by: -3}, less_than: {step: view-left-pane, a: '@origin', b: Candle, by: 3}}
+      - {a: '@origin', b: Engine, more_than: {step: view-left-pane, a: '@origin', b: Engine, by: -3}, less_than: {step: view-left-pane, a: '@origin', b: Engine, by: 3}}
+  - id: view-left-focus-right-pane
+    gate: view
+    wait: 0
+    region: [690, 45, 395, 690]
+    layout:
+      - {a: '@origin', b: Kettle, more_than: {step: view-right-pane, a: '@origin', b: Kettle, by: -3}, less_than: {step: view-right-pane, a: '@origin', b: Kettle, by: 3}}
+      - {a: '@origin', b: Marble, more_than: {step: view-right-pane, a: '@origin', b: Marble, by: -3}, less_than: {step: view-right-pane, a: '@origin', b: Marble, by: 3}}
+      - {a: '@origin', b: Evening, more_than: {step: view-right-pane, a: '@origin', b: Evening, by: -3}, less_than: {step: view-right-pane, a: '@origin', b: Evening, by: 3}}
+  - id: view-right-focus-left-pane
+    gate: view
+    keys: [Right]
+    mods: [ctrl, alt]
+    wait: 1.5
+    region: [282, 45, 398, 690]
+    layout:
+      - {a: '@origin', b: Anchor, more_than: {step: view-left-pane, a: '@origin', b: Anchor, by: -3}, less_than: {step: view-left-pane, a: '@origin', b: Anchor, by: 3}}
+      - {a: '@origin', b: Basket, more_than: {step: view-left-pane, a: '@origin', b: Basket, by: -3}, less_than: {step: view-left-pane, a: '@origin', b: Basket, by: 3}}
+      - {a: '@origin', b: Candle, more_than: {step: view-left-pane, a: '@origin', b: Candle, by: -3}, less_than: {step: view-left-pane, a: '@origin', b: Candle, by: 3}}
+      - {a: '@origin', b: Engine, more_than: {step: view-left-pane, a: '@origin', b: Engine, by: -3}, less_than: {step: view-left-pane, a: '@origin', b: Engine, by: 3}}
+  - id: view-right-focus-right-pane
+    gate: view
+    wait: 0
+    region: [690, 45, 395, 690]
+    layout:
+      - {a: '@origin', b: Kettle, more_than: {step: view-right-pane, a: '@origin', b: Kettle, by: -3}, less_than: {step: view-right-pane, a: '@origin', b: Kettle, by: 3}}
+      - {a: '@origin', b: Marble, more_than: {step: view-right-pane, a: '@origin', b: Marble, by: -3}, less_than: {step: view-right-pane, a: '@origin', b: Marble, by: 3}}
+      - {a: '@origin', b: Evening, more_than: {step: view-right-pane, a: '@origin', b: Evening, by: -3}, less_than: {step: view-right-pane, a: '@origin', b: Evening, by: 3}}
+  - id: view-scrolled-right-pane
+    scroll: [880, 500, 150]
+    hover: [600, 25]
+    wait: 1.5
+    region: [690, 45, 395, 690]
+    layout:
+      - {a: '@origin', b: Fitness}
+      - {a: '@origin', b: Bedside}
+  - id: view-scrolled-left-focus-left-pane
+    gate: view
+    keys: [Left]
+    mods: [ctrl, alt]
+    wait: 1.5
+    region: [282, 45, 398, 690]
+    layout:
+      - {a: '@origin', b: Anchor, more_than: {step: view-left-pane, a: '@origin', b: Anchor, by: -3}, less_than: {step: view-left-pane, a: '@origin', b: Anchor, by: 3}}
+      - {a: '@origin', b: Basket, more_than: {step: view-left-pane, a: '@origin', b: Basket, by: -3}, less_than: {step: view-left-pane, a: '@origin', b: Basket, by: 3}}
+      - {a: '@origin', b: Candle, more_than: {step: view-left-pane, a: '@origin', b: Candle, by: -3}, less_than: {step: view-left-pane, a: '@origin', b: Candle, by: 3}}
+      - {a: '@origin', b: Engine, more_than: {step: view-left-pane, a: '@origin', b: Engine, by: -3}, less_than: {step: view-left-pane, a: '@origin', b: Engine, by: 3}}
+  - id: view-scrolled-left-focus-right-pane
+    gate: view
+    wait: 0
+    region: [690, 45, 395, 690]
+    layout:
+      - {a: '@origin', b: Fitness, more_than: {step: view-scrolled-right-pane, a: '@origin', b: Fitness, by: -3}, less_than: {step: view-scrolled-right-pane, a: '@origin', b: Fitness, by: 3}}
+      - {a: '@origin', b: Bedside, more_than: {step: view-scrolled-right-pane, a: '@origin', b: Bedside, by: -3}, less_than: {step: view-scrolled-right-pane, a: '@origin', b: Bedside, by: 3}}
+  - id: view-scrolled-right-focus-left-pane
+    gate: view
+    keys: [Right]
+    mods: [ctrl, alt]
+    wait: 1.5
+    region: [282, 45, 398, 690]
+    layout:
+      - {a: '@origin', b: Anchor, more_than: {step: view-left-pane, a: '@origin', b: Anchor, by: -3}, less_than: {step: view-left-pane, a: '@origin', b: Anchor, by: 3}}
+      - {a: '@origin', b: Basket, more_than: {step: view-left-pane, a: '@origin', b: Basket, by: -3}, less_than: {step: view-left-pane, a: '@origin', b: Basket, by: 3}}
+      - {a: '@origin', b: Candle, more_than: {step: view-left-pane, a: '@origin', b: Candle, by: -3}, less_than: {step: view-left-pane, a: '@origin', b: Candle, by: 3}}
+      - {a: '@origin', b: Engine, more_than: {step: view-left-pane, a: '@origin', b: Engine, by: -3}, less_than: {step: view-left-pane, a: '@origin', b: Engine, by: 3}}
+  - id: view-scrolled-right-focus-right-pane
+    gate: view
+    wait: 0
+    region: [690, 45, 395, 690]
+    layout:
+      - {a: '@origin', b: Fitness, more_than: {step: view-scrolled-right-pane, a: '@origin', b: Fitness, by: -3}, less_than: {step: view-scrolled-right-pane, a: '@origin', b: Fitness, by: 3}}
+      - {a: '@origin', b: Bedside, more_than: {step: view-scrolled-right-pane, a: '@origin', b: Bedside, by: -3}, less_than: {step: view-scrolled-right-pane, a: '@origin', b: Bedside, by: 3}}
+  # The view of a restored split has its rows too. Its place is not saved.
+  - id: focus-left-before-relaunch
+    keys: [Left]
+    mods: [ctrl, alt]
+    wait: 1.5
+  - id: relaunch
+    gate: relaunch
+    restart: true
+    wait: 5
+    wait_for_text: 60
+    region: [690, 45, 395, 690]
+    text: [Evening, Source]
+    text_absent: 'from: notes'

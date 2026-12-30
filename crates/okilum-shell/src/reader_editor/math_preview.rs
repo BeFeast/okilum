@@ -32,8 +32,16 @@ impl MathPreview {
     ) -> Self {
         Self {
             _subscriptions: [
-                cx.observe(&input, |_, _, cx| cx.notify()),
-                cx.observe(&reader, |_, _, cx| cx.notify()),
+                cx.observe(&input, |this, _, cx| {
+                    if this.should_notify(cx) {
+                        cx.notify();
+                    }
+                }),
+                cx.observe(&reader, |this, _, cx| {
+                    if this.should_notify(cx) {
+                        cx.notify();
+                    }
+                }),
             ],
             reader: reader.downgrade(),
             input,
@@ -42,12 +50,30 @@ impl MathPreview {
         }
     }
 
+    fn should_notify(&self, cx: &App) -> bool {
+        if self.shown_at.is_some() {
+            return true;
+        }
+        let Some(reader) = self.reader.upgrade() else {
+            return false;
+        };
+        let input = self.input.read(cx);
+        reader
+            .read(cx)
+            .pane
+            .editing
+            .as_ref()
+            .filter(|editing| editing.input == self.input)
+            .is_some_and(|editing| editing.live_preview.formula_at(input).is_some())
+    }
+
     /// The formula under the caret and where its card goes, in window
     /// coordinates: below the formula's last row, at its first glyph.
     fn target(&self, window: &Window, cx: &App) -> Option<(FormulaAt, Point<Pixels>)> {
         let reader = self.reader.upgrade()?;
         let input = self.input.read(cx);
-        if !input.focus_handle(cx).is_focused(window) {
+        let editing = reader.read(cx).pane.editing.as_ref()?;
+        if !editing.is_editor_focused(window, cx) {
             return None;
         }
         let formula = reader
@@ -58,8 +84,8 @@ impl MathPreview {
             .filter(|editing| editing.input == self.input)?
             .live_preview
             .formula_at(input)?;
-        let start = input.range_to_bounds(&(formula.range.start..formula.range.start))?;
-        let end = input.range_to_bounds(&(formula.range.end..formula.range.end))?;
+        let start = editing.range_to_bounds(&(formula.range.start..formula.range.start), cx)?;
+        let end = editing.range_to_bounds(&(formula.range.end..formula.range.end), cx)?;
         let position = point(start.left(), start.bottom().max(end.bottom()) + px(GAP));
         Some((formula, position))
     }
@@ -112,6 +138,8 @@ impl Render for MathPreview {
                         div()
                             .id("math-preview-card")
                             .debug_selector(|| "math-preview-card".into())
+                            // No press may reach the text beneath (#4260).
+                            .block_mouse_except_scroll()
                             .max_w(px(640.))
                             .overflow_hidden()
                             .px_3()

@@ -128,7 +128,7 @@ beta delivery are recorded in [#2043](https://git.oklabs.uk/BeFeast/okilum/issue
 
 **Scratch draft archive (#3462).** At startup and daily thereafter Okilum
 moves closed empty scratch drafts and drafts inactive for 30 days into
-`drafts-archive` in app state. Settings → Editor accepts 1–365 days or
+`drafts-archive` in app state. Settings → Reading and editing accepts 1–365 days or
 **Never**. Drafts with open windows, editor locks, or pending recovery stay in
 place. Recent and the start screen show **Archived drafts (N)**. One Restore
 action brings back the original draft and its attachments, with a day's grace
@@ -137,9 +137,12 @@ rename and does not modify the vault.
 
 **System shortcut for scratch drafts (#3473).** `okilum --new-draft` opens a
 focused Markdown draft window and starts Okilum if needed. The running app
-reuses its existing process. Settings → Keyboard Shortcuts can enable, change
-and disable the system shortcut. On macOS the default is Ctrl+Option+Command+N
-while Okilum is running, and its Dock menu includes **New draft**. Linux uses
+reuses its existing process. Settings → Shortcuts can enable, change
+and disable the system shortcut. On macOS the default is Ctrl+Option+Command+N.
+The signed app's background agent also handles the shortcut after Quit once
+macOS approves the agent. Until approval, the shortcut works while Okilum is
+open. Turning it off unregisters the agent. The Dock menu includes
+**New draft**. Linux uses
 Ctrl+Alt+N as its requested default. The GlobalShortcuts portal binds a running
 session and may assign a different key. If the portal is unavailable, GNOME and
 KDE custom bindings can launch Okilum from a stopped state. On Hyprland, Okilum
@@ -197,16 +200,17 @@ key recording, conflict/reassignment choices and reset. Displayed shortcut hints
 follow the active keymap; OS-reserved combinations may remain unavailable.
 
 **Core-first optional modules (#2091/#2092, 2026-10-31):**
-[Settings → Features](optional-features.md) makes Agents, Second brain, Sync and Logs
+[Settings → Modules](optional-features.md) makes Agents, Second brain, Sync and Logs
 opt-in, off by default, with immediate UI/lifecycle changes and no disabled-module
 requests. The existing managed Workspace is the Second brain surface; Now remains
 separate work in #1927.
 
-**Second brain module (#1927 / #2091, Oleg 2026-10-31):** [Now and Tree](now-sidebar.md)
-keeps Tree as the initial sidebar in every vault, with Now visible alongside it.
-Now is explicitly enabled by the user; link-rich or daily-note vaults receive
-one remembered inline offer. Saved manual choices and the existing Tree state
-survive switching. No note metadata changes are required.
+**Second brain vault navigation (#3662):** The [Now feed](now-sidebar.md)
+opens in the main pane on a fresh vault open. A restart restores the feed or
+note. The sidebar is the file tree with Tree and Now controls; a vault with a
+lifecycle layout shows its areas and their topics instead, with the tree under
+All files. The note location/purpose line was removed in #3723. Temporary navigation leaves the saved tab
+choice in place. No note metadata changes are required.
 
 **Image import (#1743, 2026-10-29):** [WebP image paste and import](image-import.md)
 defines app-wide conversion, quality and optional original retention, with
@@ -349,6 +353,23 @@ client over the frozen protocol.
 legacy `_`, including index precedence, typed defaults and Markdown asset content.
 
 **Decision (2026-09-02): identity is the path from the vault root.**
+
+A file symlink keeps its vault-relative link path in the file tree.
+An inside-vault target is readable and read-only. An outside-vault target
+can be read only by explicitly selecting its link in the tree or Quick Open,
+or following a document link to it. The opening metadata scan must have
+recorded the link's target spelling and the target's file identity, change time
+and size for the current vault session. Okilum checks the opened handle against
+that record and revalidates it after reading. A same-vault refresh keeps
+unchanged entries and revokes changed ones. A new link, redirected link, or
+changed target is unavailable until the vault is reopened. The Reader displays
+an admitted note read-only with the reason “Linked from outside this vault”.
+Quick Open lists unavailable note links by name. A user can copy visible
+selected text or use “Remind me” on a selection. Search, graph, backlinks,
+previews, exports, agent APIs and MCP continue to treat those links as
+unavailable and the warm cache carries no outside source or permissions. Ordinary notes open
+without following redirects below the vault root, and inside-vault symlink
+reads continue to verify the opened handle against their classified target.
 
 Resolution follows Obsidian's shortest-unique-path rule so existing vaults keep
 working. Where Okilum departs from Obsidian: **an ambiguous link is surfaced as

@@ -32,6 +32,9 @@ mod backend;
 #[cfg(windows)]
 #[path = "playback/windows.rs"]
 mod backend;
+#[cfg(any(target_os = "linux", windows))]
+#[path = "playback/mp4_audio.rs"]
+mod mp4_audio;
 
 actions!(reader_media, [ExitVideoFullscreen]);
 
@@ -48,7 +51,7 @@ fn overlay_button(id: &'static str, cx: &App) -> Button {
 }
 
 pub(super) fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new(
+    cx.bind_keys([gpui::key_binding(
         "escape",
         ExitVideoFullscreen,
         Some(FULLSCREEN_CONTEXT),
@@ -66,16 +69,42 @@ pub(super) fn supports_path(path: &Path) -> bool {
     backend::supports_path(path)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+enum FrameSend {
+    Sent,
+    Full,
+    Closed,
+}
+
 /// Hands one BGRA frame (GPUI's `RenderImage` byte order) to the UI thread.
-/// Returns false once the UI side has gone away.
-fn send_frame_to_ui(ui_tx: &Sender<UiEvent>, width: u32, height: u32, pixels: Vec<u8>) -> bool {
+fn send_frame_to_ui_checked(
+    ui_tx: &Sender<UiEvent>,
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+) -> FrameSend {
     let buffer =
         image::RgbaImage::from_raw(width, height, pixels).expect("raw BGRA frame has exact length");
     let frame = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
+    match ui_tx.try_send(UiEvent::Frame(frame)) {
+        Ok(()) => FrameSend::Sent,
+        Err(TrySendError::Full(_)) => FrameSend::Full,
+        Err(TrySendError::Closed(_)) => FrameSend::Closed,
+    }
+}
+
+/// Hands one BGRA frame (GPUI's `RenderImage` byte order) to the UI thread.
+/// Returns false once the UI side has gone away.
+#[cfg_attr(windows, allow(dead_code))]
+fn send_frame_to_ui(ui_tx: &Sender<UiEvent>, width: u32, height: u32, pixels: Vec<u8>) -> bool {
     !matches!(
-        ui_tx.try_send(UiEvent::Frame(frame)),
-        Err(TrySendError::Closed(_))
+        send_frame_to_ui_checked(ui_tx, width, height, pixels),
+        FrameSend::Closed
     )
+}
+
+fn clamp_position(position: Duration, duration: Option<Duration>) -> Duration {
+    duration.map_or(position, |limit| position.min(limit))
 }
 
 pub(super) fn player(
@@ -154,6 +183,7 @@ pub(super) fn player(
                 session: None,
                 task: None,
                 state: PlaybackState::Idle,
+                start_playing: false,
                 audio_state: None,
                 frame: None,
                 error: None,
@@ -164,6 +194,64 @@ pub(super) fn player(
 
 const POSTER_LIMIT: u32 = 960;
 
+/// Longest edge for decoded playback frames. The poster stays capped at
+/// `POSTER_LIMIT` for a cheap preview, but playback must not reuse that cap:
+/// a 1080p/4K source decoded at 960px is visibly upscaled in the file pane
+/// and in fullscreen (#3717). Native up to 4K keeps fullscreen sharp while
+/// bounding one BGRA frame to about 33 MiB.
+const PLAYBACK_FRAME_LIMIT: u32 = 3840;
+
+fn bounded_native_frame_size((width, height): (u32, u32)) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (width, height);
+    }
+    let scale = (f64::from(PLAYBACK_FRAME_LIMIT) / f64::from(width.max(height))).min(1.);
+    let even = |value: u32| {
+        let scaled = ((f64::from(value) * scale).floor() as u32).max(2);
+        scaled - scaled % 2
+    };
+    (even(width), even(height))
+}
+
+/// The window's display in device pixels, for the size fullscreen can reach.
+#[cfg(target_os = "linux")]
+fn display_pixels(window: &Window, cx: &App) -> Option<(u32, u32)> {
+    let size = window.display(cx)?.bounds().size;
+    let scale = display_scale(
+        cx.compositor_name(),
+        window.scale_factor() / window.ui_scale(),
+    );
+    let pixels = |length: Pixels| (f32::from(length) * scale).round() as u32;
+    Some((pixels(size.width), pixels(size.height)))
+}
+
+/// The scale the platform divided the display bounds by. Wayland uses the
+/// output's integer scale, the window's fractional scale rounded up; X11 uses
+/// the window's scale itself.
+#[cfg(target_os = "linux")]
+fn display_scale(compositor: &str, window_scale: f32) -> f32 {
+    if compositor == "Wayland" {
+        window_scale.ceil()
+    } else {
+        window_scale
+    }
+}
+
+/// `size` scaled down to fit the display, never up.
+#[cfg(target_os = "linux")]
+fn fit_display((width, height): (u32, u32), display: Option<(u32, u32)>) -> (u32, u32) {
+    let Some((display_width, display_height)) = display.filter(|(w, h)| *w > 0 && *h > 0) else {
+        return (width, height);
+    };
+    let scale = (f64::from(display_width) / f64::from(width))
+        .min(f64::from(display_height) / f64::from(height));
+    if scale >= 1. {
+        return (width, height);
+    }
+    let even = |value: u32| ((f64::from(value) * scale / 2.).round() as u32 * 2).max(2);
+    (even(width), even(height))
+}
+
 fn codec_label(name: &str) -> String {
     match name {
         "h264" | "avc1" => "H.264".into(),
@@ -173,7 +261,16 @@ fn codec_label(name: &str) -> String {
     }
 }
 
+pub(super) fn preview_frame(root: &Path, relative: &str) -> anyhow::Result<Arc<RenderImage>> {
+    backend::poster(root, relative).map(|poster| poster.image)
+}
+
 struct Poster {
+    #[cfg(target_os = "linux")]
+    frame_rate: backend::FrameRate,
+    /// Set when the clip is too heavy for the CPU; the turn it needs.
+    #[cfg(target_os = "linux")]
+    gpu_turn: Option<backend::Turn>,
     image: Arc<RenderImage>,
     display_size: Option<(u32, u32)>,
     codec: Option<String>,
@@ -186,6 +283,10 @@ impl Poster {
         codec: Option<String>,
     ) -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            frame_rate: backend::FrameRate::default(),
+            #[cfg(target_os = "linux")]
+            gpu_turn: None,
             image: Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])),
             display_size,
             codec,
@@ -195,6 +296,11 @@ impl Poster {
     fn frame_size(&self) -> (u32, u32) {
         let size = self.image.size(0);
         (size.width.0 as u32, size.height.0 as u32)
+    }
+
+    fn playback_frame_size(&self) -> (u32, u32) {
+        self.display_size
+            .map_or_else(|| self.frame_size(), bounded_native_frame_size)
     }
 
     fn backdrop(&self) -> Option<Arc<RenderImage>> {
@@ -221,6 +327,7 @@ enum PlaybackState {
     Starting,
     Playing,
     Paused,
+    Ended,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,13 +352,21 @@ struct SessionHandle {
     worker: thread::JoinHandle<()>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct SessionOptions {
+    #[cfg(target_os = "linux")]
+    frame_rate: Option<backend::FrameRate>,
+    #[cfg(target_os = "linux")]
+    gpu_turn: Option<backend::Turn>,
     frame_size: Option<(u32, u32)>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    duration: Option<Duration>,
     from: Duration,
     playing: bool,
     rate: f32,
     volume: f32,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    frame_in_flight: Arc<AtomicBool>,
 }
 
 struct VideoControls {
@@ -362,6 +477,9 @@ pub(super) struct VideoPlayer {
     session: Option<SessionHandle>,
     task: Option<Task<()>>,
     state: PlaybackState,
+    /// While `state` is `Starting`: whether that session was asked to play.
+    /// A seek while paused restarts the session too, and must stay paused.
+    start_playing: bool,
     audio_state: Option<AudioState>,
     frame: Option<Arc<RenderImage>>,
     error: Option<String>,
@@ -398,6 +516,15 @@ impl VideoPlayer {
         }
     }
 
+    /// Playing, or starting a session that will play (not a paused seek).
+    fn wants_playing(&self) -> bool {
+        match self.state {
+            PlaybackState::Playing => true,
+            PlaybackState::Starting => self.start_playing,
+            PlaybackState::Idle | PlaybackState::Paused | PlaybackState::Ended => false,
+        }
+    }
+
     fn toggle_play_pause(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.controls.is_some() && self.poster.is_none() {
             return;
@@ -410,6 +537,7 @@ impl VideoPlayer {
                     .map_or(Duration::ZERO, |controls| controls.position);
                 self.start_at(from, true, window, cx);
             }
+            PlaybackState::Ended => self.start_at(Duration::ZERO, true, window, cx),
             PlaybackState::Starting | PlaybackState::Playing => {
                 if let Some(session) = &self.session {
                     let _ = session.cmd_tx.send(PlayerCommand::Pause);
@@ -441,18 +569,42 @@ impl VideoPlayer {
         }
         self.error = None;
         self.state = PlaybackState::Starting;
+        self.start_playing = playing;
 
         let root = self.root.clone();
         let relative = self.relative.clone();
+        let duration = self.file_details.and_then(|(_, duration)| duration);
+        let frame_in_flight = Arc::new(AtomicBool::new(false));
+        let frame_in_flight_ui = frame_in_flight.clone();
         let mut options = SessionOptions {
-            frame_size: self.poster.as_ref().map(Poster::frame_size),
+            #[cfg(target_os = "linux")]
+            frame_rate: self.poster.as_ref().map(|poster| poster.frame_rate),
+            #[cfg(target_os = "linux")]
+            gpu_turn: self.poster.as_ref().and_then(|poster| poster.gpu_turn),
+            // File playback fills the pane/fullscreen, so decode at native
+            // (bounded) size; inline embeds stay at the poster size they
+            // are displayed at.
+            frame_size: self.poster.as_ref().map(|poster| {
+                if self.controls.is_some() {
+                    let size = poster.playback_frame_size();
+                    // Every frame is copied to the window on the CPU: send no
+                    // more pixels than the screen can show (#4128).
+                    #[cfg(target_os = "linux")]
+                    let size = fit_display(size, display_pixels(window, cx));
+                    size
+                } else {
+                    poster.frame_size()
+                }
+            }),
+            duration,
             from,
             playing,
             rate: 1.,
             volume: 1.,
+            frame_in_flight,
         };
         if let Some(controls) = &mut self.controls {
-            controls.position = from;
+            controls.position = clamp_position(from, duration);
             controls.seen_playback |= playing;
             options.rate = controls.rate;
             options.volume = if controls.muted { 0. } else { controls.volume };
@@ -513,27 +665,21 @@ impl VideoPlayer {
                                     }
                                     UiEvent::Position(position) => {
                                         if let Some(controls) = &mut this.controls {
-                                            controls.position = position;
+                                            let duration = this
+                                                .file_details
+                                                .and_then(|(_, duration)| duration);
+                                            controls.position = clamp_position(position, duration);
                                         }
                                     }
                                     UiEvent::Frame(frame) => {
                                         this.replace_frame(Some(frame), window);
+                                        let in_flight = frame_in_flight_ui.clone();
+                                        window.on_next_frame(move |_, _| {
+                                            in_flight.store(false, Ordering::Release);
+                                        });
                                     }
                                     UiEvent::Finished(result) => {
-                                        if result.is_ok()
-                                            && this
-                                                .controls
-                                                .as_ref()
-                                                .is_some_and(|controls| controls.looping)
-                                        {
-                                            this.start_at(Duration::ZERO, true, window, cx);
-                                        } else {
-                                            this.stop(window);
-                                            if let Some(controls) = &mut this.controls {
-                                                controls.position = Duration::ZERO;
-                                            }
-                                            this.error = result.err().map(|err| err.to_string());
-                                        }
+                                        this.finish_session(result, window, cx);
                                     }
                                 }
                                 cx.notify();
@@ -550,6 +696,33 @@ impl VideoPlayer {
                 self.error = Some("Could not start video playback.".into());
             }
         }
+    }
+
+    fn finish_session(
+        &mut self,
+        result: anyhow::Result<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let (Ok(()), Some(controls), Some(_)) = (&result, &self.controls, &self.frame) {
+            if controls.looping {
+                self.start_at(Duration::ZERO, self.wants_playing(), window, cx);
+            } else {
+                // EOF has no live session to resume. Keep its last frame and
+                // place the playhead at the duration, past the last frame's PTS.
+                let _ = self.stop_session();
+                self.state = PlaybackState::Ended;
+                if let Some(duration) = self.file_details.and_then(|(_, duration)| duration) {
+                    self.controls.as_mut().unwrap().position = duration;
+                }
+            }
+            return;
+        }
+        self.stop(window);
+        if let Some(controls) = &mut self.controls {
+            controls.position = Duration::ZERO;
+        }
+        self.error = result.err().map(|err| err.to_string());
     }
 
     fn claim_embed(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -579,7 +752,7 @@ impl VideoPlayer {
 
     fn status_label(&self) -> Option<&'static str> {
         match (self.state, self.audio_state) {
-            (PlaybackState::Idle, _) => None,
+            (PlaybackState::Idle | PlaybackState::Ended, _) => None,
             (PlaybackState::Starting, _) => Some("Starting…"),
             (PlaybackState::Playing, Some(AudioState::NoAudioTrack)) => {
                 Some("Playing · No audio track")
@@ -605,11 +778,11 @@ impl Render for VideoPlayer {
             return self.render_file(bytes, duration, window, cx);
         }
         let primary_label = match self.state {
-            PlaybackState::Idle => "Play",
+            PlaybackState::Idle | PlaybackState::Ended => "Play",
             PlaybackState::Starting | PlaybackState::Playing => "Pause",
             PlaybackState::Paused => "Resume",
         };
-        let active = self.state != PlaybackState::Idle;
+        let active = !matches!(self.state, PlaybackState::Idle | PlaybackState::Ended);
         let player = cx.weak_entity();
 
         v_flex()
@@ -696,8 +869,7 @@ impl VideoPlayer {
                 loop {
                     cx.background_executor().timer(wait).await;
                     let next = this.update_in(cx, |this, window, cx| {
-                        let playing =
-                            matches!(this.state, PlaybackState::Starting | PlaybackState::Playing);
+                        let playing = this.wants_playing();
                         let controls = this.controls.as_mut()?;
                         let remaining =
                             Duration::from_secs(2).saturating_sub(controls.last_input.elapsed());
@@ -765,7 +937,7 @@ impl VideoPlayer {
             .saturating_sub(Duration::from_millis(90))
             .as_secs_f64();
         let position = Duration::from_secs_f64(seconds.clamp(0., end));
-        let playing = matches!(self.state, PlaybackState::Playing | PlaybackState::Starting);
+        let playing = self.wants_playing();
         self.start_at(position, playing, window, cx);
         self.reveal(window, cx);
     }
@@ -880,7 +1052,7 @@ impl VideoPlayer {
     }
 
     fn video_toggle(&self, central: bool, cx: &mut Context<Self>) -> Button {
-        let playing = matches!(self.state, PlaybackState::Starting | PlaybackState::Playing);
+        let playing = self.wants_playing();
         let label = if playing { "Pause" } else { "Play" };
         let button = if central {
             Button::new("video-playback-toggle")
@@ -927,12 +1099,10 @@ impl VideoPlayer {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let enabled = duration.is_some();
-        let position = controls
-            .scrubbing
-            .zip(duration)
-            .map_or(controls.position, |(fraction, duration)| {
-                duration.mul_f32(fraction)
-            });
+        let position = controls.scrubbing.zip(duration).map_or_else(
+            || clamp_position(controls.position, duration),
+            |(fraction, duration)| duration.mul_f32(fraction),
+        );
         let fraction = duration
             .filter(|duration| !duration.is_zero())
             .map_or(0., |duration| {
@@ -1081,12 +1251,8 @@ impl VideoPlayer {
                     player.reveal(window, cx);
                 });
             });
-        let mute_label = if controls.muted { "Unmute" } else { "Mute" };
-        let speaker = Icon::empty().path(lucide::asset_path(if controls.muted {
-            "volume-x"
-        } else {
-            "volume-2"
-        }));
+        let (mute_label, mute_tooltip, mute_icon) = mute_control_meta(controls.muted);
+        let speaker = Icon::empty().path(lucide::asset_path(mute_icon));
         let audio_disabled = matches!(
             self.audio_state,
             Some(AudioState::NoAudioTrack | AudioState::OutputUnavailable)
@@ -1121,7 +1287,7 @@ impl VideoPlayer {
                         overlay_button("video-mute", cx)
                             .icon(speaker)
                             .accessibility_label(mute_label)
-                            .tooltip(mute_label)
+                            .tooltip(mute_tooltip)
                             .disabled(audio_disabled)
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx))),
                     )
@@ -1193,10 +1359,9 @@ impl VideoPlayer {
         let controls = self.controls.as_mut().unwrap();
         if controls.rate != rate {
             controls.rate = rate;
-            if self.state != PlaybackState::Idle {
+            if self.session.is_some() {
                 let from = controls.position;
-                let playing =
-                    matches!(self.state, PlaybackState::Starting | PlaybackState::Playing);
+                let playing = self.wants_playing();
                 self.start_at(from, playing, window, cx);
             }
             cx.notify();
@@ -1227,8 +1392,9 @@ impl VideoPlayer {
             .frame
             .as_ref()
             .or_else(|| self.poster.as_ref().map(|poster| &poster.image));
-        let visible =
-            controls.visible || (controls.seen_playback && self.state == PlaybackState::Paused);
+        let visible = controls.visible
+            || (controls.seen_playback
+                && matches!(self.state, PlaybackState::Paused | PlaybackState::Ended));
         let stage = div()
             .id("video-stage")
             .track_focus(&controls.focus)
@@ -1296,7 +1462,10 @@ impl VideoPlayer {
         if controls.fullscreen {
             return deferred(
                 anchored().position(point(px(0.), px(0.))).child(
+                    // The anchored overlay has no remaining pane space to
+                    // distribute. Keep the explicit viewport dimensions.
                     stage
+                        .flex_none()
                         .w(window.viewport_size().width)
                         .h(window.viewport_size().height)
                         .rounded(px(0.))
@@ -1305,21 +1474,33 @@ impl VideoPlayer {
             )
             .into_any_element();
         }
+        let palette = brand::palette(cx);
         v_flex()
             .size_full()
             .child(stage)
             .child(
-                div()
+                v_flex()
                     .py_2()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(metadata.join(" · "))
+                    .gap_1()
+                    .child(media_facts_row(Some(metadata.join(" · ")), true, palette))
                     .when(
                         self.audio_state == Some(AudioState::OutputUnavailable),
-                        |footer| footer.child(div().child("Audio output unavailable")),
+                        |footer| {
+                            footer.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(palette.text_muted)
+                                    .child("Audio output unavailable"),
+                            )
+                        },
                     )
                     .when_some(self.error.as_ref(), |footer, error| {
-                        footer.child(div().text_color(cx.theme().danger).child(error.clone()))
+                        footer.child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().danger)
+                                .child(error.clone()),
+                        )
                     }),
             )
             .into_any_element()
@@ -1332,9 +1513,30 @@ enum UiEvent {
         playing: bool,
     },
     StateChanged(PlaybackState),
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     AudioStateChanged(AudioState),
     Position(Duration),
     Frame(Arc<RenderImage>),
     Finished(anyhow::Result<()>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+
+    #[test]
+    fn clamp_position_caps_playhead_at_known_duration() {
+        let ten = Duration::from_secs(10);
+        assert_eq!(
+            clamp_position(Duration::from_secs(4), Some(ten)),
+            Duration::from_secs(4)
+        );
+        assert_eq!(clamp_position(ten, Some(ten)), ten);
+        assert_eq!(clamp_position(Duration::from_secs(20), Some(ten)), ten);
+        assert_eq!(
+            clamp_position(Duration::from_secs(20), None),
+            Duration::from_secs(20)
+        );
+    }
 }

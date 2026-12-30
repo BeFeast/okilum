@@ -171,6 +171,7 @@ steps:
     type: befeast/okilum
     wait: 3
     keys_after_type: [Return]
+    region: [0, 46, 800, 200]
     text_order: [Okilum, BeFeast/okilum, state/dev/okilum, Open in T3, Stage goal (from @index.md), Projects and Sync in daily use]
   - id: builds
     wait: 0.2
@@ -187,11 +188,18 @@ steps:
   - id: running-card
     wait: 0.2
     region: [402, 180, 390, 290]
-    text_order: [Okilum manager, '3385', waiting for 1 child, PR 3392, checks failed, Codex, 3 threads finished today]
+    text_order: [Okilum manager, waiting for 1 child, '3385', PR 3392, checks failed, Codex, 3 threads finished today]
+  # Settled sessions start collapsed behind one toggle (#3993).
   - id: done-card
     wait: 0.2
     region: [15, 470, 390, 190]
-    text_order: [first-Sync collisions, merged, '3387', conflict copies, merged, '3384']
+    text: 3 sessions finished today
+    text_absent: [first-Sync collisions, conflict copies]
+  - id: done-card-expanded
+    click_word: {word: sessions, region: [15, 470, 390, 190]}
+    wait: 0.5
+    region: [15, 470, 390, 190]
+    text_order: [Hide, first-Sync collisions, merged, '3387', conflict copies, merged, '3384']
   - id: notes-card
     wait: 0.2
     region: [402, 470, 390, 190]
@@ -202,7 +210,7 @@ steps:
     text_order: [Manager, Okilum manager, 'Landing #3392', Write to manager]
   - id: picker-again
     # The project chip in the title bar opens the picker popover.
-    click: [306, 22]
+    click: [150, 22]
     wait: 2
     text: Scribe
   - id: no-vault-empty-states

@@ -1,0 +1,81 @@
+# #4282: `okilum cored …`, the commands an agent answers an edit batch with.
+# State: an isolated synthetic vault and an empty profile, no app running.
+# Action: read a note, store a proposal, then a stale revision and a wrong vault.
+# Visible result: stable exit code and JSON, no window, no file created or
+# changed in the isolated home or in the vault (the proposal goes to a separate
+# state folder). Only the account's writer registry, which every Okilum process
+# joins when it opens a vault, may change. Then an ordinary start opens the Reader as before.
+# The revision is the SHA-256 of tests/fixtures/headless-probe-vault/Lantern.md.
+appearance: light
+vault: tests/fixtures/headless-probe-vault
+note: |
+  # Agent command
+
+  The reader opened after the agent commands.
+region: [0, 0, 1366, 768]
+ready_text: after the agent commands
+cli_before_launch:
+  - id: read
+    args: [cored, read, Lantern.md, --vault, '{vault}']
+    exit: 0
+    json:
+      ok: true
+      path: Lantern.md
+      revision: sha256:c250241d87857fa438968c09d5122924b37603af2c09cf659861bedee4b957d8
+    max_seconds: 30
+    may_change: home/state/okilum/local-writers-v1
+  - id: propose
+    args:
+      - cored
+      - propose
+      - --vault
+      - '{vault}'
+      - --state-dir
+      - '{scratch}/agent-state'
+      - --path
+      - Lantern.md
+      - --expected-revision
+      - sha256:c250241d87857fa438968c09d5122924b37603af2c09cf659861bedee4b957d8
+      - --edits
+      - '[{"byte_range": [2, 9], "replacement": "Lamp"}]'
+      - --operation-id
+      - anchor-1
+    exit: 0
+    json: {ok: true, status: pending}
+    max_seconds: 30
+    may_change: home/state/okilum/local-writers-v1
+  - id: stale-revision
+    args:
+      - cored
+      - propose
+      - --vault
+      - '{vault}'
+      - --state-dir
+      - '{scratch}/agent-state'
+      - --path
+      - Lantern.md
+      - --expected-revision
+      - sha256:0000000000000000000000000000000000000000000000000000000000000000
+      - --edits
+      - '[{"byte_range": [2, 9], "replacement": "Lamp"}]'
+      - --operation-id
+      - anchor-2
+    exit: 12
+    json: {ok: false, error: conflict}
+    max_seconds: 30
+    may_change: home/state/okilum/local-writers-v1
+  - id: missing-note
+    args: [cored, read, Nothing.md, --vault, '{vault}']
+    exit: 10
+    json: {ok: false, error: not_found}
+    max_seconds: 30
+    may_change: home/state/okilum/local-writers-v1
+  - id: missing-vault
+    args: [cored, read, Lantern.md, --vault, '{scratch}/no-such-vault']
+    exit: 1
+    max_seconds: 30
+    may_change: home/state/okilum/local-writers-v1
+steps:
+  - id: ordinary-start
+    wait: .5
+    text: after the agent commands

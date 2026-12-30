@@ -228,6 +228,17 @@ original combined titlebar and document controls:
   (`reader-layout.json`). Until R2/R3 ship useful panel content, R1 keeps the
   current defaults (both closed). From R2 the sidebar defaults to open on docked
   widths; from R3 the right panel does too.
+- **Dockable panel edge tabs and Pin / Auto-hide (#3636, #3789).** Every
+  dockable workspace panel (**Vault**, **On this page**, **Note history**,
+  **Manager** when available, and future panels registered in `DOCK_PANELS`)
+  gets its own labeled edge tab along the bottom edge dock strip, visible even
+  when collapsed. Each tab carries an independent visible **Pinned / Auto-hide**
+  control and context menu (the Notes header button keeps **Auto-hide Notes**
+  and migrates existing Notes preferences to **Vault**). Hovering or clicking a
+  tab (or hovering the window edge, or pressing the panel shortcut) reveals an
+  unpinned panel as a floating overlay; moving from the tab into the panel keeps
+  it open, and leaving collapses only unpinned panels while preserving pinned
+  siblings, resizing, focus, and independent preferences across restarts.
 
 ### Compact window (< 1000 px document area, reference 900 px)
 
@@ -465,7 +476,7 @@ exactly what Okilum drew before; today only Obsidianite fills them.
 | `italic` | `color` | plain italic text in one colour (#3151, vendor patch 0161); bold italic, italic code and italic links keep theirs. An italic span is its own font run, so the colour adds no font-run split |
 | `listMarker` | `color` | list bullets and numbers in the Reader and the painted bullets in Live Preview (#3482, vendor patch 0173); task boxes keep theirs. The marker is its own text element or painted shape, so the colour adds no font-run split |
 | `formattingMark` | `color` | revealed heading hashes in Live Preview. With this slot set, ordered markers (`1.`, `1)`) take `listMarker.color` when present and `formattingMark.color` otherwise (#3484, vendor patch 0175). Both use the existing shaped glyphs |
-| `codeLanguage` | `color`, `background` | paints a rounded chip on the existing language label in the Reader and in unfocused Live Preview code blocks. The label retains its original text, font and layout box (#3555). The copy button and the Live Preview language picker use their usual controls |
+| `codeLanguage` | `color`, `background` | colors the language glyph and its rounded chip in the Reader and in unfocused Live Preview code blocks. The copy button and the Live Preview language picker use their usual controls |
 | `taskBox` | `size`, `radius`, `border`, `borderWidth`, `checkedFill`, `checkedText` | Markdown task boxes in the Reader and Live Preview (#3485). The box is painted within the line height using the established marker centre. Checked paragraphs are coloured and struck through without changing the text geometry or Live Preview hit bounds |
 | `tag` | `color`, `background`, `radius` | inline Obsidian `#tag` pills in the Reader and Live Preview (#3487, vendor patch 0177). The decoration preserves the note's font style and ignores the legacy `italic` key (#3554). Themes without the slot use plain accent text |
 
@@ -934,27 +945,30 @@ Copy action. This does not change the document's selection-copy format.
 
 ## Code block language (#430)
 
-A code block with a language label gets a 24 px header above the code; the quiet
-label sits next to Copy. A block without a label has no header row (an empty
-row read as a stray leading newline, #3119): its code starts at the top and Copy
-sits in the top-right corner, with a right gutter that keeps the first line from
-running under it. An explicit fence language reserves the header from the first
-frame; an inferred label adds it once inference finds one. Explicit fence languages win, with aliases normalised (cs/c# →
-csharp, sh/shell →
-bash, yml → yaml, js → javascript, ts → typescript, py → python, rs → rust).
-Unknown explicit languages retain their label and the highlighter's plain fallback.
+Fenced code has equal top and bottom padding. The language glyph and Copy sit
+beside the first line, and long lines wrap within the width left by the controls
+(#3657). Hovering the language glyph opens a card at once, with no system
+tooltip delay, and the card hides as soon as the pointer leaves. The card
+shows that language's glyph larger, the language name, and its usual file
+extension on the next line (C++ and .cpp). It uses the reader palette in
+light and dark, sits above the glyph and Copy control, and moves below them
+— clear of the code — when the top of the window is too close. Explicit fence
+languages win, with aliases normalised (cs/c# → csharp, sh/shell → bash,
+yml → yaml, js → javascript, ts → typescript, py → python, rs → rust).
+An unknown explicit language keeps the generic glyph and the fence's own
+text, with no extension line, and the highlighter's plain fallback.
 
 Unlabelled fences use conservative signatures: supported shebangs, nonempty valid
 JSON objects/arrays, typed multi-key YAML mappings, a narrow TOML table shape,
 distinctive Rust/Python/JavaScript combinations, or multiple known shell prompts.
 Rule confidence must reach 95/100 and have a unique winner; these scores describe
-signature strength, not calibrated probabilities. Ambiguous text has no label and
+signature strength, not calibrated probabilities. Ambiguous text has no language glyph and
 no syntax highlighting. Indented blocks are never inferred. Detection skips blocks
 larger than 8 KiB or 128 lines and caches both matches and abstentions per
 block/resolver. Ordinary views resolve on entering the viewport. The staged
 startup document resolves its fences in the background before publication, so
-labels and syntax colours accompany the first text frame, including a restored
-mid-note position. Label and highlighting share the result.
+language glyphs and syntax colours accompany the first text frame, including a restored
+mid-note position. The glyph tooltip and highlighting share the result.
 No source bytes, explicit fence language, selection export or Copy payload change.
 
 Existing highlighter assessment: keep the vendored tree-sitter adapter and its
@@ -1018,7 +1032,7 @@ Copy path, Open in new window, Move to Trash and Close note.
 Open in terminal (#2837) follows Reveal in sidebar row menus, breadcrumb and
 title menus, the file header's Open with and note Document actions, and is in
 the palette and shortcut catalog (Option+Command+T / Alt+Super+T, and
-Ctrl+Shift+A on Windows, #3134). It opens the system terminal in the item's
+Alt+C on Windows, #3134, #4333). It opens the system terminal in the item's
 folder; a file opens its containing folder.
 Entries inside a ZIP are not files on disk and have no file menu, so the
 action is absent there; the archive file itself opens its own folder.

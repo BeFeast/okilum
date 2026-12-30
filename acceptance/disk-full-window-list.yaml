@@ -1,0 +1,75 @@
+# #4397: a vault is opened in the current window while the disk is full, so the
+# list of open windows is refused. It is saved by itself once space is free, and
+# the notice about the disk closes then, not five minutes later.
+appearance: light
+state_disk_mib: 16
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+  vault_open: current
+note: |
+  # Harbor ledger
+
+  Lanterns hang along the quay.
+companion_vault:
+  generate:
+    - path: meadow.md
+      kind: text
+      text: |
+        # Meadow gate
+
+        The meadow gate closes at dusk.
+    - path: brook.md
+      kind: text
+      text: |
+        # Brook path
+
+        The brook runs under the bridge.
+region: &all [0, 0, 1366, 768]
+ready_text: Lanterns hang along
+wait_for_vault: 20
+steps:
+  - id: first-vault-is-in-the-list
+    wait: 1
+    text: Lanterns hang along
+    text_absent: disk is full
+    state_json: &first {open-windows.json: {notes: [scenario.md]}}
+  - id: second-vault-refused
+    state_disk_full: true
+    open_args: ["--index-dir", "{scratch}/index", "--vault", "{companion}", "--note", "meadow.md"]
+    wait: 3
+    text: [prepare, The disk is full]
+    state_json: *first
+  - id: still-refused-later
+    # Longer than the pause between two attempts to save the list.
+    wait: 8
+    text: The disk is full
+    state_json: *first
+  - id: vault-opens-with-space
+    state_disk_full: false
+    click_word: {word: Retry, region: [0, 0, 1366, 60]}
+    wait: 3
+    text: The meadow gate closes at dusk
+    text_absent: prepare
+    # Nothing else happens in the window until the list is saved.
+    state_json_timeout: 10
+    state_json: {open-windows.json: {notes: [meadow.md]}}
+  - id: note-opened-and-setting-saved
+    # These save the other refused files: the sidebar, the history, the settings.
+    click_word: {word: brook, region: [0, 90, 280, 600]}
+    wait: 2
+    text: The brook runs under the bridge
+  - id: notice-closed
+    # Note width: a setting that is saved at once.
+    keys: [w]
+    mods: [ctrl, alt]
+    wait: 2
+    text: The brook runs under the bridge
+    text_absent: disk is full
+  - id: later-save
+    keys: [w]
+    mods: [ctrl, alt]
+    wait: 6
+    text: The brook runs under the bridge
+    text_absent: disk is full

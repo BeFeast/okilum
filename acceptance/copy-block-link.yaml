@@ -1,0 +1,64 @@
+# Issue #3971: «Copy link to block» appends ^id when missing, copies [[Note#^id]], and reuses it.
+generate:
+  - path: Notes/target.md
+    kind: text
+    text: |
+      # Target
+
+      First block paragraph for linking.
+
+      Second paragraph already tagged. ^keep42
+open: Notes/target.md
+appearance: light
+preferences:
+  note_open_mode: read
+region: [0, 0, 1366, 768]
+ready_text: First block paragraph for linking
+steps:
+  - id: palette-copy-block-link
+    keys: [k]
+    mods: [ctrl]
+    wait: 0.6
+  - id: type-copy-block-link
+    type: Copy link to block
+    wait: 0.6
+    region: [300, 80, 760, 500]
+    text: Copy link to block
+    absent: No matching files
+  - id: run-copy-block-link-first
+    keys: [Return]
+    wait: 0.8
+    text: Copied block link
+  - id: palette-copy-block-link-second
+    keys: [k]
+    mods: [ctrl]
+    wait: 0.6
+  - id: type-copy-block-link-second
+    type: Copy link to block
+    wait: 0.6
+    region: [300, 80, 760, 500]
+    text: Copy link to block
+    absent: No matching files
+  - id: run-copy-block-link-second
+    keys: [Return]
+    wait: 0.6
+    text: Copied block link
+  - id: enter-editor
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 1.0
+    text:
+      - First block paragraph for linking
+      - keep42
+  - id: select-all
+    keys: [a]
+    mods: [ctrl]
+    wait: 0.3
+  - id: clear
+    keys: [BackSpace]
+    wait: 0.3
+  - id: paste-block-link
+    keys: [v]
+    mods: [ctrl, shift]
+    wait: 0.8
+    text: Notes/target#

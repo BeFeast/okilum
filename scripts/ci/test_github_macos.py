@@ -409,6 +409,42 @@ class PushRetryTests(unittest.TestCase):
         self.assertIn('failed to push some refs', error)
         self.assertNotIn('token', error)
 
+    def test_has_commit_checks_exact_sha_and_fails_closed(self):
+        sha = 'a' * 40
+        class FakeAPI:
+            def __init__(self, result):
+                self.result = result
+            def request(self, path, method='GET', data=None):
+                if isinstance(self.result, Exception):
+                    raise self.result
+                return self.result
+        self.assertTrue(bridge.has_commit(FakeAPI({'sha': sha}), sha))
+        self.assertFalse(bridge.has_commit(FakeAPI({'sha': 'b' * 40}), sha))
+        self.assertFalse(bridge.has_commit(FakeAPI(bridge.Unavailable('404')), sha))
+        self.assertFalse(bridge.has_commit(FakeAPI({'sha': sha}), 'not-a-sha'))
+
+    def test_push_head_uses_api_ref_creation_when_mirrored_and_falls_back_to_git_push(self):
+        import subprocess as sp
+        sha = 'a' * 40
+        created = []
+        class MirroredAPI:
+            def request(self, path, method='GET', data=None):
+                created.append((path, method, data))
+                return {'ref': data['ref']}
+        with patch.object(bridge.subprocess, 'check_output', return_value=sha + '\n'), \
+                patch.object(bridge.subprocess, 'run') as git_run:
+            bridge.push_head('forgejo-check-pr/x', sha, 'token', api=MirroredAPI())
+        self.assertEqual(created, [('git/refs', 'POST', {'ref': 'refs/heads/forgejo-check-pr/x', 'sha': sha})])
+        git_run.assert_not_called()
+
+        class MissingAPI:
+            def request(self, path, method='GET', data=None):
+                raise bridge.Unavailable('HTTP 422')
+        with patch.object(bridge.subprocess, 'check_output', return_value=sha + '\n'), \
+                patch.object(bridge.subprocess, 'run', return_value=sp.CompletedProcess([], 0)) as git_run:
+            bridge.push_head('forgejo-check-pr/x', sha, 'token', api=MissingAPI())
+        self.assertEqual(git_run.call_count, 1)
+
 
 class PushDiagnosticTests(PushRetryTests):
     def test_specific_remote_rejection_survives_generic_tail(self):

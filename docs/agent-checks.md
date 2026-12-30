@@ -4,18 +4,44 @@
 
 `pre-merge` runs on GitHub-hosted `ubuntu-24.04` (#3218). `hosted-pre-merge.py`
 executes the existing `pool-pre-merge.sh` phase script directly on that runner;
-it never dispatches a build-slot job. The workflow/job names, exact SHA binding,
-every phase command and the 1800-second execution ceiling are retained. The
-wrapper refuses execution outside a GitHub-hosted runner. Only a complete
-phase receipt and matching final exit produce a verdict; missing/truncated
-receipts, timeout or cancellation are infrastructure (helper exit 75). The
-unchanged per-phase reporters and `Verify every pre-merge phase passed` reject
-failed/skipped phases; no skipped Rust/Python check can be hidden by a completed
-wrapper. The execution receipt names `github-hosted` and the exact SHA; it is
-not a build-slot/OOM receipt. Branch runs restore main's cache and save none.
+it never dispatches a build-slot job. The exact SHA binding, every phase command
+and the 1800-second execution ceiling are retained. The wrapper refuses
+execution outside a GitHub-hosted runner. Only a complete phase receipt and
+matching final exit produce a verdict; missing/truncated receipts, timeout or
+cancellation are infrastructure (helper exit 75).
 
-The full verdict stays on the hosted Ubuntu `linux` job (`ubuntu-24.04`, the
-job as it was before #3186) until a pool run is green in ≤ 20 minutes
+The phases run as three parallel `pre-merge-part` jobs (`OKILUM_PRE_MERGE_PART`):
+
+| Part | Phases |
+|---|---|
+| `checks` | vendor regeneration control, formatting, helper controls, Python suites, Sync Help and brand, line budget |
+| `lint` | workspace clippy, feature combinations that check test targets |
+| `release` | release binaries, feature combinations that check binaries only |
+
+Each part verifies its own toolchain, vendor tree and locked dependencies. The
+job `pre-merge` stays the only required result: it starts even when a part
+failed or the run was cancelled, collects the three receipts from the job outputs,
+passes only when the parts' job result is also `success`, and runs the same
+named reporters and `Verify every pre-merge phase passed` as before.
+`hosted-pre-merge.py` lists the phases each part must record; a missing part,
+phase or a receipt of another commit gives no verdict.
+
+`pre-merge-cache.yml` runs on every push to `main` and saves one dependency
+cache for `lint` and one for `release` when the toolchain, lock, dependency or
+feature tables, vendor inputs, phase scripts or native environment (runner image,
+C compiler, installed package versions, build settings) changed
+(`pre-merge-cache-key.py`); otherwise it exits after a lookup. The entry holds
+compiled registry and vendored crates and `vendor/` itself (Cargo compares its
+file times), never a workspace crate (`prune-workspace-artifacts.py`), so a PR
+always compiles all of Okilum's own code. Only an exact key is restored; any
+other dependency set builds cold. Over the 100 merges before 24.12 that key would
+have hit for an estimated 81 to 83 PR heads with a weekly runner image change. Branch runs save none. Remaining trust: an entry is not
+signed, so a part trusts whatever a workflow run on `main` or on the same
+`agent-checks-fast/**` ref saved under that key, and only our own sessions can
+push to those refs.
+
+The full verdict stays on the hosted Ubuntu jobs `linux` and `linux-workspace`
+(`ubuntu-24.04`, the gate as it was before #3186) until a pool run is green in ≤ 20 minutes
 (Oleg 21.11). The sharded pool gate (`pool-linux-gate.sh`) runs as the
 separate job `linux-pool`, only in a dispatched run with `pool_linux`
 (`gh-check.sh --dispatch --pool-linux`) and with `continue-on-error`.
@@ -28,10 +54,10 @@ slots (Oleg 21.11: 4–6 shards, PR gate tickets first in build-slot, target
 `build-slot run --priority critical` per shard; the nightly scheduled run on
 `main` uses normal priority. Host capabilities come from the build-slot
 coordinator (`--needs`). A critical ticket skips the `--host` preference
-delay, so every shard is pinned with `--require-host` within each host's
-memory budget. Managed admission and Sync source sharing stay off ZFS
+delay, so every shard except `desktop` is pinned with `--require-host` within
+each host's memory budget. Managed admission and Sync source sharing stay off ZFS
 okilum-build-nas, where managed admission overran its 600 s deadline; the
-desktop shard there still pairs through a real Syncthing. Each shard runs with umask 022 and its own `XDG_STATE_HOME` and
+desktop shard may run there and pairs through a real Syncthing. Each shard runs with umask 022 and its own `XDG_STATE_HOME` and
 `XDG_DATA_HOME`, as on a fresh hosted runner (`pool_hosted_env`): a pool host
 keeps one account across runs.
 
@@ -40,7 +66,7 @@ keeps one account across runs.
 | `base` | baldr | `docker` | AppImage runtime image, helper controls, CI/releases/updater Python suites, Sync Help and brand, managed admission crash checkpoints |
 | `admission` | baldr | `tmpfs`, `pidns` | managed admission `remaining-0` and the negative controls, real disk-full transfer (private tmpfs) |
 | `sync` | okilum-dev | — | Sync source sharing, managed admission `remaining-1`, local writer authority |
-| `desktop` | okilum-build-nas | `dbus` | workspace clippy, `cargo fmt --check` and desktop build, pairing through `okilum sync serve`, reveal stress, vault regression controls |
+| `desktop` | any | `dbus` | workspace clippy, `cargo fmt --check` and desktop build, pairing through `okilum sync serve`, reveal stress, vault regression controls |
 | `rust-a` | slava | `userbus`, `dbus` | `okilum-core` suite, Linux Rust groups outside the workspace census |
 | `rust-b` | okilum-dev | `userbus`, `dbus` | Linux Rust workspace census |
 
@@ -86,10 +112,9 @@ macOS jobs are unchanged. Who merges and when is the merge gate in
 
 ## When which check runs (Oleg 13.11 ~14:20, ~15:10)
 
-- **Before merge:** nothing from this file gates a day merge; the merge gate
-  is `devctl gate` (`AGENTS.md`). The optional fast check (formatting, script
-  checks and a Linux workspace compile, about 10–15 minutes) is still
-  available:
+- **Before merge:** the merge gate is `devctl gate` (`AGENTS.md`).
+  Fast check (formatting, script checks and a Linux workspace compile,
+  about 10–15 minutes):
 
   ```bash
   H=github scripts/agent/gh-check.sh --fast
@@ -103,7 +128,12 @@ macOS jobs are unchanged. Who merges and when is the merge gate in
   `okilum-sync-launch` binaries the AppImage builds. Clippy over all targets
   turns on dev-dependency features such as gpui `test-support`, so a call to a
   test-only API passes it and still breaks the beta (#2916); the check builds
-  without dev-dependencies and catches that. No Rust test suites, no desktop
+  without dev-dependencies and catches that. `scripts/ci/shell-feature-combos.sh`
+  then runs `cargo check` for every okilum-shell feature combination that a
+  native control, workflow or package builds (`data-view-native-harness`
+  with and without `reader-test-support`, the UI harnesses, Sprint, and all
+  harnesses together); the workspace lint enables none of them, and on
+  2026-12-21 nine of thirteen no longer compiled (#4145). No Rust test suites, no desktop
   build, no Windows or macOS job. A pre-merge verdict never counts as a full one.
 - **Beta** is built hourly from the newest main as it is; no check gates it.
   If main does not build, that hour's beta is skipped and the offending PR is
@@ -115,7 +145,7 @@ macOS jobs are unchanged. Who merges and when is the merge gate in
 - **Caches** (#2880, #2881): only runs on `main` save Cargo caches; branch
   runs restore main's and save nothing, so they cannot evict main's caches
   from the 10 GB repository quota. A daily scheduled `agent-checks` run on
-  `main` (22:30 UTC) runs `pre-merge`, `linux` and `windows-recovery` only to
+  `main` (22:30 UTC) runs `pre-merge`, `linux`, `linux-workspace` and `windows-recovery` only to
   warm those caches; it gates nothing.
 
 ## The full set
@@ -148,10 +178,14 @@ and open its PR there as usual. The merge gate (`devctl gate`, merged by the
 PR's author at the exact head) is in `AGENTS.md`.
 Forgejo CI does not run on PRs; main has no required status checks. Forgejo
 suites run nightly and on workflow_dispatch; pre-Stable certification remains
-source-pinned and on demand. Main pushes only mirror source and build the beta of
+source-pinned, dispatched at night or by hand. Main pushes only mirror source and build the beta of
 that exact commit for every OS.
+`macos-platform-nightly.yml` runs the complete `okilum-shell-platform` suite on a
+hosted Mac once a day on main (#4336). A second tick retries when GitHub had no
+Mac for the first; nothing waits for either.
 Ordinary fast manual retries on one ref supersede older manual runs; each
-certification dispatch has its own concurrency group and is never cancelled.
+certified source has its own concurrency group and is never cancelled, so the
+certifications of two Stable candidates run at the same time.
 
 The standard public `ubuntu-24.04` runner has 4 vCPUs. This worker lane omits
 dev/test debug symbols to keep the complete desktop and test targets within the
@@ -231,9 +265,15 @@ CI backtraces no longer include DWARF line tables. The existing 900 s budget
 still includes compilation and every admission/review group. No prewarming,
 separate compile allowance, release-profile change or deadline increase is used.
 
-The full hosted native Mac gate runs its production Reader/Sparkle lifecycle
-and workspace release tests in independent jobs on the same source. Both jobs
-are mandatory for workflow success. Cold native run `42965153887` passed in
+The full hosted native Mac gate runs its production Reader/Sparkle lifecycle,
+its workspace release tests (`macos`) and its Reader harness with the separately
+built crates (`reader`) in independent jobs on the same source. All three
+are mandatory for workflow success. The test half was split again in December
+2026 (#4178): the workspace test build alone took 42–52 minutes, and compiling
+the Reader harness and the other closures after it reached the 75-minute limit.
+`run_tests` in `check-macos.sh` assigns each command to exactly one shard.
+
+Cold native run `42965153887` passed in
 67 minutes, but its canonical Forgejo wrapper had already been cancelled at
 the runner's 60-minute maximum. With no native cache, controller compilation
 used 4m26s, the production app 17m35s and workspace test compilation 28m34s.
@@ -440,13 +480,35 @@ measurements. The jobs retain both measurements, all calibration modes, the
 both unpatched binaries on one runner. Artifacts are `perf-linux-<sha>` for A/B
 and `perf-scroll-<sha>` for scroll, with the trace binary/checksum under `trace/`.
 
+### The workspace census job
+
+`linux-workspace` runs `linux-rust-tests.sh workspace` beside `linux`, which runs
+`checks` (the split of #3198). It compiles the census selection before the
+census deadline starts. `gh_check.py` gives no green verdict unless the job
+is there, succeeded and passed its census step; its group limit fires before the
+job limit, so a hang is a failure and not a cancelled job.
+
+In one job (hosted runs of 27 December) the group compiled inside its deadline
+and the job reached its own 100 minutes:
+
+| Runner | `agent-core` | Group total | Compile and inventory | Shards |
+|---|---|---|---|---|
+| ordinary, run 52092439882 | 168 s | 1087 s | 334 s | 709 s, 561 s |
+| slow, run 52080973228 (two attempts) | 232 s, 224 s | stopped at 1320 s | 441 s, 422 s | unfinished |
+
+Hosted runners differ by CPU: the ordinary one above is an Intel Xeon 6973P-C,
+the slow one an AMD EPYC 7763 (`lscpu` is in each job's log). Halfway through,
+the slow runner had needed about 1.9 times the ordinary time for the same tests,
+so the tests alone need an estimated 1440 s there. The 1800 s deadline leaves
+25 % above that estimate; it is not a measured complete slow run.
+
 The complete workspace invocation isolates Reader Log and private reveal-bus cases
 in separate serial processes; ordinary cases run with four test threads.
 They share the product's process-wide log memory pool and async runtime: an
 unrelated case retaining snapshots can correctly cause another small Follow
 fixture to fail admission, and resource contention can leave the D-Bus timeout
 control without its required receipt. This isolates scenarios without changing
-the production pool, test inventory, assertions, operation deadlines or 1320 s
+the production pool, test inventory, assertions, operation deadlines or
 group deadline. Explicit concurrency within individual tests and the separate
 20-run reveal stress/negative controls remain enabled. Hosted attempts of
 `42373775429` recorded these two failures; the exact cause of the missing D-Bus
@@ -457,7 +519,8 @@ verdict.
 same four packages. Its four disjoint selections must report exactly that
 inventory in their completed/ignored counts. Every Cargo invocation keeps all
 four packages for the same feature unification and test environment. One
-1320 s deadline covers the complete census and all four selections together.
+1800 s deadline covers the complete census and all selections together
+(1320 s until 27 December; see "The workspace census job" above).
 After inventory compilation, two ordinary shards and the serial Log cases
 execute concurrently in separate processes. Stable SHA-256 assignment of full
 test names and libtest `--exact` filters keep both ordinary shards disjoint,
@@ -499,8 +562,12 @@ device` with the largest `target/debug` directories, so the helper classifies
 it as infrastructure rather than a code verdict.
 
 The `forgejo-native-core-pr/**` Windows lane also runs the complete deleted-note
-Reader group. Its #2700 controls reproduce the three old test failures at
-runtime, restore the current tests and require a nonempty pass for each.
+Reader group and verifies the three exact #2700 recovery controls
+(`windows-main-recovery-check.py`): it temporarily reverts each recovery guard in
+the current tree (`release_deleted_editor` in `reader_editor.rs` and the
+pre-admission `self.persist()?` in `file_editor.rs`), requires all three exact
+tests to execute and fail at runtime, restores the exact original bytes, and
+requires a nonempty pass for each.
 Recovery refusal uses a directory at the journal JSON destination while keeping
 the held lock and its parent in place. The quick-file changed-parent test
 requires authority refusal for the replacement and recovers the exact queued
@@ -575,17 +642,6 @@ Cargo downloads/target on the same 4-vCPU VM. Each pass has separately timed ste
 each new head gets a cold branch cache scope. `--rerun` instead measures a new
 hosted job including archive restoration; its VM hardware may differ.
 
-For source-pinned editor publication measurements and a real main negative
-control on the same hosted VM, supply the public main SHA explicitly:
-
-```bash
-H=github scripts/agent/gh-check.sh --dispatch --publication-baseline <full-main-sha>
-```
-
-This also runs the normal complete checks. The helper requires the comparison
-step to succeed; missing/skipped comparison work is not a passing verdict.
-The baseline compile must pass before its failing regression counts as evidence.
-
 Each Linux Rust group now runs through the same `test-group.py` subreaper as
 nightly/manual fast checks (#2510, #2592). A deadline prints
 `TEST_GROUP_TIMEOUT group=<name> limit=<seconds>s`, fails the group, and terminates,
@@ -598,7 +654,7 @@ Initial sizing uses the timestamps from hosted run `41825902192` (4 vCPU), with
 compilation included: core 206 s -> 480 s; local-writer 347 s -> 900 s;
 AppImage 26 s -> 120 s; HTTP 32 s -> 180 s; web 3 s -> 60 s;
 filtered groups up to 35 s -> 120 s. The full workspace group did **not** finish
-in that run, so its last output is not a passing runtime sample. Its 1320 s
+in that run, so its last output is not a passing runtime sample. Its former 1320 s
 policy also reserves compilation/core overhead around the separate shell
 execution policy from #2510 (990 s, including margin above its measured baldr
 805 s execution). These are conservative deadline policies, not fleet percentiles
@@ -686,7 +742,7 @@ including symlink/outside-path and build-lock controls. The separate
 `sprint-cache-native/**` refs repeat them on hosted macOS, with a real allocated
 `du` control; they never build, sign or install an app.
 
-The local Mac Sprint script defaults to a 20 GiB target cap, configurable with
+The local Mac Sprint script defaults to a 16 GiB target cap, configurable with
 `OKILUM_SPRINT_TARGET_CAP_GIB`. Under its existing `build.lock`, it removes the
 Mac Sprint incremental cache first, then that profile if needed, before Cargo
 and after bundle staging. Other target profiles remain untouched; excess there

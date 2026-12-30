@@ -30,6 +30,7 @@ fn routed(snapshot: Snapshot, mode: router::Mode, source: &str) -> Box<router::R
             note_rel: Some("note.md"),
             stamp: "20261101120000",
             ask_above: None,
+            attachment_folder: None,
         },
     )
     .unwrap()
@@ -280,6 +281,7 @@ fn lazy_paste(
             note_rel: Some("note.md"),
             stamp: "20261101120000",
             ask_above: None,
+            attachment_folder: None,
         },
         Some(read),
     )

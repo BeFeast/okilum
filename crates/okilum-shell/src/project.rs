@@ -4,20 +4,12 @@
 use super::*;
 pub(crate) use okilum_shell_project::project::*;
 
-pub(crate) mod agent_rules;
-#[cfg(test)]
-pub(crate) mod agent_skills;
 #[cfg(native_manager)]
 pub(crate) mod links;
 #[cfg(all(target_os = "linux", any(test, feature = "project-ui-harness")))]
 pub(crate) mod performance;
-#[cfg(test)]
-pub(crate) mod rules_reread;
 
-#[cfg(all(test, native_manager))]
-mod panel_tests;
-
-#[cfg(test)]
+#[cfg(all(feature = "reader-test-support", not(test)))]
 pub(crate) fn bind_reader_resources(
     view: &mut ProjectView,
     reader: &Entity<Reader>,
@@ -53,8 +45,9 @@ pub(crate) fn bind_reader_resources(
     view.bind_resources(root, source, observer, cx);
 }
 
-#[cfg(test)]
-mod tests;
+/// Entry points for the Project integration harness (#3981, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;
 
 impl Reader {
     pub(super) fn refresh_project_resources(
@@ -76,7 +69,7 @@ impl Reader {
         self.project = None;
     }
 
-    #[cfg(test)]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     pub(super) fn toggle_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.project_open {
             self.close_project(window, cx);
@@ -279,7 +272,7 @@ fn open_mounted_header(
         Ok("320") => 320.,
         _ => 560.,
     };
-    cx.open_window(
+    let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
@@ -326,8 +319,10 @@ fn open_mounted_header(
             });
             cx.new(|cx| Root::new(reader, window, cx))
         },
-    )
-    .expect("mounted Manager fixture window");
+    );
+    // GPUI 0.3 opens the window asynchronously.
+    cx.spawn(async move |_| opened.await.expect("mounted Manager fixture window"))
+        .detach();
 }
 
 #[cfg(feature = "project-ui-harness")]

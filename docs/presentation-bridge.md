@@ -19,25 +19,19 @@ they do not authorize a newer editor or navigation result.
 Checked views expose display/maps, styles, decorations, reasons and raw policy
 from that same immutable publication. Raw parser, Classification,
 RetainedPresentation and structural session/ticket handles remain private.
-The shell's explicitly constructed `PreparedProvider` converts that view using
-the existing style, heading, marker and rendered-block helpers. Construction is
-outside `compose`: compose only compares exact source and the entire native active
-state, then returns the already prepared immutable SourceProjection trait object.
-It does not parse, lookup, reindex, derive reveal or create root authority.
-
-This adapter is **unselected**. Production CachedProvider remains the selected display backend. Brain navigation
-request ownership and Reader legacy delivery are described below. The legacy document-links
-inventory has different parsing semantics from classifier links and is not
+No shell provider consumes this view: the adapter that converted it for the
+editor was never selected and has been removed. Production CachedProvider remains
+the display backend. Brain navigation request ownership and Reader legacy delivery
+are described below. The legacy document-links inventory has different parsing
+semantics from classifier links and is not
 replaced. Retained remap/raw-tail continuity is not supplied by a current-root
 publication; replacing that production behavior with raw frames is not an
 activation workaround. Those are separate activation obligations.
 
 PublicationId is a core view identity, not a native presentation epoch.
 ProjectionProvider::compose receives no epoch; existing native ProjectionSession
-and PinnedProjection own epoch/layout/gesture binding. Full native active remains
-part of the adapter lease even if core normalization permits the same underlying
-view. Core completion, native installation, pinned prepaint and painted/post-frame
-proof are distinct. No observer, frame proof or acceptance endpoint is added.
+and PinnedProjection own epoch/layout/gesture binding. Core completion, native installation, pinned
+prepaint and painted/post-frame proof are distinct. No observer, frame proof or acceptance endpoint is added.
 
 The ordinary 64KiB wall, 256KiB native guard, range/work/per-block caps,
 full-parent cache key and canonical recompute remain. There is no fragment replay,

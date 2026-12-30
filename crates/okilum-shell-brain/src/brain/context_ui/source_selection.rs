@@ -1,7 +1,7 @@
 //! Preview exact saved source lines before staging one existing Context citation.
 use super::*;
 use crate::brain::source_input::LinkSelection;
-use gpui_component::input::projection::SourceStamp;
+use okilum_shell_editor::projection::SourceStamp;
 
 #[derive(Clone)]
 struct Owner {

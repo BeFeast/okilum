@@ -3,8 +3,9 @@ on:
   push:
     branches: ['main', 't3/windows-external-data-drops']
     paths:
-      - 'scripts/patches/gpui-pre*/**'
-      - 'scripts/gpui-pre*/**'
+      - 'scripts/patches/gpui*/**'
+      - 'scripts/gpui-0.3.0/**'
+      - 'scripts/gpui-0.3.0-setup.py'
       - 'scripts/*setup*'
       - 'crates/okilum-shell-platform/src/note_paste*'
       - 'crates/okilum-shell-platform/src/note_paste/**'
@@ -26,6 +27,11 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_BUILD_JOBS: '4'
     steps:
+      - name: Keep source and vendor patches in LF format
+        shell: bash
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
       - uses: actions/checkout@v4
       - uses: ilammy/msvc-dev-cmd@v1
       - uses: Swatinem/rust-cache@v2

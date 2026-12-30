@@ -7,6 +7,42 @@ use std::collections::BTreeMap;
 pub type States = Arc<BTreeMap<String, LinkState>>;
 pub type SnippetLinks = Vec<(std::ops::Range<usize>, String)>;
 
+pub fn read_heading_source(vault: &Vault, rel: &str) -> std::io::Result<String> {
+    let bytes = okilum_core::vault::read_note_source_bytes(&vault.root, &vault.root.join(rel))?;
+    Ok(okilum_core::text_encoding::decode(&bytes)?.0.into_owned())
+}
+
+/// Add click destinations to the visible Reader's unresolved links using
+/// only session metadata. Hover and export still use ordinary preparation.
+pub fn offer_outside_note_actions(
+    states: &mut BTreeMap<String, LinkState>,
+    vault: &Vault,
+    snapshot: &okilum_core::note_symlink::OutsideNoteLinks,
+    identities: &[document_links::prepared::LinkIdentity],
+) {
+    use document_links::prepared::LinkStatus;
+    for link in identities {
+        let Some(state) = states.get_mut(&link.url) else {
+            continue;
+        };
+        if !matches!(
+            state.status,
+            LinkStatus::Unknown | LinkStatus::MissingDocument
+        ) || !state
+            .action_url
+            .as_deref()
+            .is_some_and(|url| url.starts_with(okilum_core::render::UNRESOLVED_SCHEME))
+        {
+            continue;
+        }
+        if let Some(action) = document_links::outside_note_action(vault, snapshot, link) {
+            state.status = LinkStatus::Resolved;
+            state.reason = okilum_core::note_symlink::OUTSIDE_READ_ONLY.into();
+            state.action_url = Some(action);
+        }
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static PAINTED_LINKS: std::cell::RefCell<Option<Vec<(String, bool, bool)>>> = const { std::cell::RefCell::new(None) };
@@ -201,8 +237,12 @@ pub fn presentation(
 }
 
 pub struct PreparedDocument {
+    pub unavailable_reason: Option<okilum_core::note_symlink::UnavailableNoteLink>,
+    pub outside_link: bool,
+    /// Display title derived from the same source as the note body.
+    pub title: Option<String>,
     pub canonical_source: Option<Arc<str>>,
-    pub encoding_damaged: bool,
+    pub encoding: okilum_core::text_encoding::TextEncoding,
     /// Shipped content with no on-disk note, even when a view path is assigned.
     pub built_in: bool,
     pub source: String,
@@ -218,8 +258,11 @@ pub struct PreparedDocument {
 impl From<okilum_core::render::ReaderDocument> for PreparedDocument {
     fn from(document: okilum_core::render::ReaderDocument) -> Self {
         Self {
-            canonical_source: (!document.encoding_damaged).then_some(document.canonical_source),
-            encoding_damaged: document.encoding_damaged,
+            unavailable_reason: None,
+            outside_link: false,
+            title: okilum_core::note_title::from_bytes(document.canonical_source.as_bytes()),
+            canonical_source: (!document.encoding.read_only()).then_some(document.canonical_source),
+            encoding: document.encoding,
             built_in: false,
             source: document.rendered,
             original: Some(document.original_body),
@@ -231,16 +274,72 @@ impl From<okilum_core::render::ReaderDocument> for PreparedDocument {
 }
 
 impl PreparedDocument {
+    pub fn outside(
+        vault: &Vault,
+        rel: &str,
+        display: okilum_core::vault::DisplayNote,
+        html: bool,
+    ) -> anyhow::Result<Self> {
+        let mut document = Self {
+            outside_link: true,
+            encoding: display.encoding,
+            ..Self::empty()
+        };
+        if html {
+            document.source = okilum_core::render::render_html_from_source(
+                vault,
+                rel,
+                &display.text,
+                "InspiredGitHub",
+            )?;
+            document.original = None;
+        } else {
+            let reader =
+                okilum_core::render::reader_document_from_source(vault, rel, &display.text);
+            document.source = reader.rendered;
+            document.original = Some(reader.original_body);
+            document.identities = reader.links;
+            document.frontmatter = reader.frontmatter;
+        }
+        Ok(document)
+    }
+
+    pub fn empty() -> Self {
+        Self {
+            unavailable_reason: None,
+            outside_link: false,
+            title: None,
+            canonical_source: None,
+            encoding: Default::default(),
+            built_in: false,
+            source: String::new(),
+            original: Some(String::new()),
+            identities: Vec::new(),
+            frontmatter: None,
+            outline: None,
+        }
+    }
+
+    pub fn unavailable(reason: okilum_core::note_symlink::UnavailableNoteLink) -> Self {
+        Self {
+            unavailable_reason: Some(reason),
+            ..Self::empty()
+        }
+    }
+
     pub fn html(vault: &Vault, rel: &str, source: Option<String>) -> anyhow::Result<Self> {
         let source = match source {
             Some(text) => okilum_core::vault::DisplayNote {
                 text,
-                encoding_damaged: vault.note_encoding_damaged(rel),
+                encoding: vault.note_encoding(rel),
             },
             None => vault.read_note_display(rel)?,
         };
         Ok(Self {
-            encoding_damaged: source.encoding_damaged,
+            unavailable_reason: None,
+            outside_link: false,
+            title: okilum_core::note_title::from_bytes(source.text.as_bytes()),
+            encoding: source.encoding,
             built_in: false,
             source: okilum_core::render::render_html_from_source(
                 vault,

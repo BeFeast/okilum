@@ -1,12 +1,13 @@
 diff --git a/crates/base/src/text/inline.rs b/crates/base/src/text/inline.rs
-index 8e2d800b..8d84de85 100644
+index e7e82eb7..f24f40fd 100644
 --- a/crates/base/src/text/inline.rs
 +++ b/crates/base/src/text/inline.rs
-@@ -806,6 +806,24 @@ impl Element for Inline {
-             });
+@@ -1640,6 +1640,27 @@ impl Element for Inline {
+             window.set_cursor_style(CursorStyle::IBeam, &hitbox);
          }
  
-+        if let Some(handler) = GlobalState::global(cx).text_view_state()
++        if let Some(handler) = GlobalState::global(cx)
++            .text_view_state()
 +            .and_then(|view| view.read(cx).link_secondary_press.clone())
 +        {
 +            let links = self.links.clone();
@@ -17,17 +18,19 @@ index 8e2d800b..8d84de85 100644
 +                if !phase.bubble() || event.button != MouseButton::Right || !hitbox.is_hovered(window) {
 +                    return;
 +                }
-+                let Some(offset) = layout.index_for_position(event.position).ok() else { return; };
++                let Some(offset) = aligned_index_for_position(&layout, align, event.position).ok() else {
++                    return;
++                };
 +                if let Some(press) = link_press_at(&text, &links, offset) {
 +                    handler(&press, event, window, cx);
 +                }
 +            });
 +        }
 +
-         // link cursor pointer
-         let mouse_position = window.mouse_position();
-         if let Some(link) = Self::link_for_position(&text_layout, &self.links, mouse_position) {
-@@ -1016,6 +1034,34 @@ impl Element for Inline {
+         // link cursor pointer. Only text under the pointer reads where the pointer
+         // is: under GPUI's retained views, reading it makes the text depend on
+         // every pointer move, so a transcript of markdown would be drawn again
+@@ -4351,6 +4372,34 @@ mod uniform_list_tests {
      }
  }
  
@@ -59,40 +62,40 @@ index 8e2d800b..8d84de85 100644
 +    ))
 +}
 +
- fn selection_for_multi_click(
-     text: &str,
-     text_layout: &AlignedLayout,
+ #[cfg(test)]
+ mod font_presentation_regressions {
+     use super::{InlineHighlight, text_runs};
 diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
-index 81ecfd0a..8c8259c6 100644
+index 789fc7b1..184e3b55 100644
 --- a/crates/base/src/text/node.rs
 +++ b/crates/base/src/text/node.rs
-@@ -1470,6 +1470,12 @@ impl CodeBlock {
-                 div()
-                     .id(("codeblock", options.ix))
-                     .group("code-block")
-+                    .when_some(node_cx.code_block_secondary_press.clone(), |this, f| {
-+                        let block = display.clone();
-+                        this.on_mouse_down(MouseButton::Right, move |event, window, cx| {
-+                            f(&block, event, window, cx)
-+                        })
-+                    })
-                     .w_full()
-                     .min_w_0()
-                     .p_3()
-@@ -1677,6 +1683,8 @@ pub(crate) struct NodeContext {
+@@ -3000,6 +3000,12 @@ impl CodeBlock {
+ 
+         let block = div()
+             .group("code-block")
++            .when_some(node_cx.code_block_secondary_press.clone(), |this, f| {
++                let block = display.clone();
++                this.on_mouse_down(MouseButton::Right, move |event, window, cx| {
++                    f(&block, event, window, cx)
++                })
++            })
+             .w_full()
+             .min_w_0()
+             .px_4()
+@@ -3265,6 +3271,8 @@ pub(crate) struct NodeContext {
      pub(crate) table_actions: Option<Arc<TableActionsFn>>,
      pub(crate) table_cell_press: Option<Arc<super::text_view::TableCellPressFn>>,
      pub(crate) table_secondary_press: Option<Arc<super::text_view::TableSecondaryPressFn>>,
 +    pub(crate) code_block_secondary_press:
 +        Option<Arc<super::text_view::CodeBlockSecondaryPressFn>>,
-     pub(crate) link_presentation: Option<Arc<super::text_view::LinkPresentationFn>>,
+     pub(crate) image_source: Option<Arc<super::text_view::ImageSourceFn>>,
      pub(crate) link_click_handler: Option<Arc<LinkClickHandlerFn>>,
-     pub(crate) link_hover_handler: Option<Arc<super::text_view::LinkHoverHandlerFn>>,
+     /// Replaces each link before it is drawn; links are kept as written when
 diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
-index ab26a58e..212af050 100644
+index 95b7810c..05a38dee 100644
 --- a/crates/base/src/text/state.rs
 +++ b/crates/base/src/text/state.rs
-@@ -126,6 +126,10 @@ pub struct TextViewState {
+@@ -160,6 +160,10 @@ pub struct TextViewState {
      pub(super) table_cell_press: Option<std::sync::Arc<super::text_view::TableCellPressFn>>,
      pub(super) table_secondary_press:
          Option<std::sync::Arc<super::text_view::TableSecondaryPressFn>>,
@@ -100,31 +103,31 @@ index ab26a58e..212af050 100644
 +        Option<std::sync::Arc<super::text_view::LinkSecondaryPressFn>>,
 +    pub(super) code_block_secondary_press:
 +        Option<std::sync::Arc<super::text_view::CodeBlockSecondaryPressFn>>,
-     pub(super) link_presentation: Option<std::sync::Arc<super::text_view::LinkPresentationFn>>,
-     pub(super) link_hover_handler: Option<Arc<super::text_view::LinkHoverHandlerFn>>,
+     pub(super) image_source: Option<std::sync::Arc<super::text_view::ImageSourceFn>>,
      pub(super) link_click_handler: Option<std::sync::Arc<LinkClickHandlerFn>>,
-@@ -308,6 +312,8 @@ impl TextViewState {
+     // Only views with a selection handler build reports.
+@@ -310,6 +314,8 @@ impl TextViewState {
              table_actions: None,
              table_cell_press: None,
              table_secondary_press: None,
 +            link_secondary_press: None,
 +            code_block_secondary_press: None,
              link_click_handler: None,
-             link_hover_handler: None,
-             link_presentation: None,
-@@ -1103,6 +1124,7 @@ impl Render for TextViewState {
-         node_cx.table_actions = self.table_actions.clone();
-         node_cx.table_cell_press = self.table_cell_press.clone();
-         node_cx.table_secondary_press = self.table_secondary_press.clone();
-+        node_cx.code_block_secondary_press = self.code_block_secondary_press.clone();
-         node_cx.link_click_handler = self.link_click_handler.clone();
-         node_cx.link_hover_handler = self.link_hover_handler.clone();
-         node_cx.link_presentation = self.link_presentation.clone();
+             reports_selection: false,
+             selection_report_pending: false,
+@@ -1914,6 +1920,7 @@ impl Render for TextViewState {
+             table_actions: self.table_actions.clone(),
+             table_cell_press: self.table_cell_press.clone(),
+             table_secondary_press: self.table_secondary_press.clone(),
++            code_block_secondary_press: self.code_block_secondary_press.clone(),
+             link_click_handler: self.link_click_handler.clone(),
+             link_hook: self.link_hook.clone(),
+             link_presentation: self.link_presentation.clone(),
 diff --git a/crates/base/src/text/text_view.rs b/crates/base/src/text/text_view.rs
-index 8a548bdc..d5bb94f7 100644
+index 4c22cd34..5e16f525 100644
 --- a/crates/base/src/text/text_view.rs
 +++ b/crates/base/src/text/text_view.rs
-@@ -126,6 +126,36 @@ impl TableSecondaryPress {
+@@ -138,6 +138,36 @@ impl TableSecondaryPress {
  pub(crate) type TableSecondaryPressFn =
      dyn Fn(&TableSecondaryPress, &gpui::MouseDownEvent, &mut Window, &mut App) + Send + Sync;
  
@@ -158,46 +161,46 @@ index 8a548bdc..d5bb94f7 100644
 +pub(crate) type CodeBlockSecondaryPressFn =
 +    dyn Fn(&CodeBlock, &gpui::MouseDownEvent, &mut Window, &mut App) + Send + Sync;
 +
- pub(crate) type LinkHoverHandlerFn =
-     dyn Fn(&SharedString, bool, gpui::Point<Pixels>, &mut Window, &mut App) + Send + Sync;
+ pub(crate) type ImageSourceFn = dyn Fn(&gpui::SharedUri) -> gpui::ImageSource + Send + Sync;
  
-@@ -186,6 +216,8 @@ pub struct TextView {
+ pub(crate) type LinkFn = dyn Fn(&Link, &App) -> Option<Link> + Send + Sync;
+@@ -365,6 +395,8 @@ pub struct TextView {
      table_actions: Option<Arc<TableActionsFn>>,
      table_cell_press: Option<Arc<TableCellPressFn>>,
      table_secondary_press: Option<Arc<TableSecondaryPressFn>>,
 +    link_secondary_press: Option<Arc<LinkSecondaryPressFn>>,
 +    code_block_secondary_press: Option<Arc<CodeBlockSecondaryPressFn>>,
      link_click_handler: Option<Arc<LinkClickHandlerFn>>,
-     link_hover_handler: Option<Arc<LinkHoverHandlerFn>>,
+     link_hook: Option<Arc<LinkFn>>,
      link_presentation: Option<Arc<LinkPresentationFn>>,
-@@ -235,6 +267,8 @@ impl TextView {
+@@ -424,6 +456,8 @@ impl TextView {
              table_actions: None,
              table_cell_press: None,
              table_secondary_press: None,
 +            link_secondary_press: None,
 +            code_block_secondary_press: None,
              link_click_handler: None,
-             link_hover_handler: None,
+             link_hook: None,
              link_presentation: None,
-@@ -261,6 +295,8 @@ impl TextView {
+@@ -460,6 +494,8 @@ impl TextView {
              table_actions: None,
              table_cell_press: None,
              table_secondary_press: None,
 +            link_secondary_press: None,
 +            code_block_secondary_press: None,
              link_click_handler: None,
-             link_hover_handler: None,
+             link_hook: None,
              link_presentation: None,
-@@ -287,6 +323,8 @@ impl TextView {
+@@ -496,6 +532,8 @@ impl TextView {
              table_actions: None,
              table_cell_press: None,
              table_secondary_press: None,
 +            link_secondary_press: None,
 +            code_block_secondary_press: None,
              link_click_handler: None,
-             link_hover_handler: None,
+             link_hook: None,
              link_presentation: None,
-@@ -428,6 +466,33 @@ impl TextView {
+@@ -714,6 +752,30 @@ impl TextView {
          self
      }
  
@@ -219,32 +222,91 @@ index 8a548bdc..d5bb94f7 100644
 +    /// unchanged.
 +    pub fn on_code_block_secondary_press<F>(mut self, f: F) -> Self
 +    where
-+        F: Fn(&CodeBlock, &gpui::MouseDownEvent, &mut Window, &mut App)
-+            + Send
-+            + Sync
-+            + 'static,
++        F: Fn(&CodeBlock, &gpui::MouseDownEvent, &mut Window, &mut App) + Send + Sync + 'static,
 +    {
 +        self.code_block_secondary_press = Some(Arc::new(f));
 +        self
 +    }
 +
-     /// Style and explain links without replacing their text or selection runs.
-     pub fn link_presentation<F>(mut self, presentation: F) -> Self
-     where
-@@ -688,6 +753,8 @@ impl Element for TextView {
+     /// Handle pointer events on rendered links.
+     ///
+     /// The handler receives the resolved URL and the original GPUI click event.
+@@ -1151,6 +1213,8 @@ impl Element for TextView {
              state.table_actions = self.table_actions.clone();
              state.table_cell_press = self.table_cell_press.clone();
              state.table_secondary_press = self.table_secondary_press.clone();
 +            state.link_secondary_press = self.link_secondary_press.clone();
 +            state.code_block_secondary_press = self.code_block_secondary_press.clone();
              state.link_click_handler = self.link_click_handler.clone();
-             state.link_hover_handler = self.link_hover_handler.clone();
+             state.link_hook = self.link_hook.clone();
              state.link_presentation = self.link_presentation.clone();
+@@ -3811,6 +3875,61 @@ mod tests {
+         );
+     }
+ 
++    #[gpui::test]
++    fn link_and_code_block_secondary_press_report_targets(cx: &mut TestAppContext) {
++        use std::sync::{Arc, Mutex};
++        cx.update(crate::init);
++
++        struct SecondaryRoot {
++            links: Arc<Mutex<Vec<super::LinkSecondaryPress>>>,
++            codes: Arc<Mutex<Vec<String>>>,
++        }
++
++        impl Render for SecondaryRoot {
++            fn render(
++                &mut self,
++                _window: &mut Window,
++                _cx: &mut Context<Self>,
++            ) -> impl IntoElement {
++                let links = self.links.clone();
++                let codes = self.codes.clone();
++                div().size_full().child(
++                    TextView::markdown(
++                        "secondary-press-objects",
++                        "[**bold** link](https://example.com)\n\n```rust\nfn demo() {}\n```",
++                    )
++                    .on_link_secondary_press(move |press, _, _, _| {
++                        links.lock().unwrap().push(press.clone());
++                    })
++                    .on_code_block_secondary_press(move |block, _, _, _| {
++                        codes.lock().unwrap().push(block.code().to_string());
++                    }),
++                )
++            }
++        }
++
++        let links = Arc::new(Mutex::new(Vec::new()));
++        let codes = Arc::new(Mutex::new(Vec::new()));
++        let (_, cx) = cx.add_window_view({
++            let links = links.clone();
++            let codes = codes.clone();
++            move |_, _| SecondaryRoot { links, codes }
++        });
++        cx.run_until_parked();
++        cx.update(|window, cx| {
++            let _ = window.draw(cx);
++        });
++        cx.simulate_mouse_down(
++            point(px(16.), px(10.)),
++            gpui::MouseButton::Right,
++            gpui::Modifiers::none(),
++        );
++        let link_hits = links.lock().unwrap().clone();
++        assert_eq!(link_hits.len(), 1);
++        assert_eq!(link_hits[0].url().as_ref(), "https://example.com");
++        assert_eq!(link_hits[0].text().as_ref(), "bold link");
++    }
++
+     #[gpui::test]
+     fn table_content_wrapping_exposes_cell_selectors_and_keeps_long_word_whole(
+         cx: &mut TestAppContext,
 diff --git a/crates/component/src/text/compat.rs b/crates/component/src/text/compat.rs
-index 2e5484ed..388fd394 100644
+index 02fe3293..cc96a32a 100644
 --- a/crates/component/src/text/compat.rs
 +++ b/crates/component/src/text/compat.rs
-@@ -129,6 +129,25 @@ impl TextView {
+@@ -199,6 +199,25 @@ impl TextView {
          self.inner = self.inner.on_table_secondary_press(f);
          self
      }
@@ -268,18 +330,19 @@ index 2e5484ed..388fd394 100644
 +        self
 +    }
      /// Handles link clicks instead of opening the URL.
-     pub fn link_presentation<F>(mut self, f: F) -> Self
+     pub fn on_link_click<F>(mut self, f: F) -> Self
      where
 diff --git a/crates/component/src/text/mod.rs b/crates/component/src/text/mod.rs
-index 1affbfdb..be965048 100644
+index 5c67610f..a784afd9 100644
 --- a/crates/component/src/text/mod.rs
 +++ b/crates/component/src/text/mod.rs
-@@ -7,7 +7,7 @@ pub use compat::{
-     Text, TextView, TextViewLayoutState, TextViewPlugin, TextViewPrepaintState, html, markdown,
+@@ -9,7 +9,8 @@ pub use compat::{
  };
+ pub use frontmatter::FrontmatterPlugin;
  pub use gpui_base::text::{
--    LinkPresentation, MarkdownBlockParserFn, MarkdownBlockRenderFn, MarkdownExtensions,
-+    LinkPresentation, LinkSecondaryPress, MarkdownBlockParserFn, MarkdownBlockRenderFn, MarkdownExtensions,
-     MarkdownNode, MarkdownParseContext, MarkdownPlugin, SelectionFormat, TableCellPress, TableData,
-     TableSecondaryPress, TextViewState, markdown_ast,
- };
+-    CaretAffinity, InlineElement, InlineRenderContext, LinkPresentation, MarkdownBlockParserFn,
++    CaretAffinity, InlineElement, InlineRenderContext, LinkPresentation, LinkSecondaryPress,
++    MarkdownBlockParserFn,
+     MarkdownBlockRenderFn, MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin,
+     RangeHighlight, RangeHighlightError, RenderedText, SelectionFormat, SourceHit, TableCellPress,
+     TableData, TableSecondaryPress, TaskToggleEvent, TextViewMotion, TextViewState, markdown_ast,

@@ -1,0 +1,64 @@
+# #3689: an ordinary warm restart of an unchanged, already-indexed vault
+# must not show "Checking search data" in the toolbar.
+note: |
+  # Warm restart sentinel
+
+  Ordinary restart with an unchanged vault stays silent in the toolbar.
+appearance: light
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+region: [260, 70, 815, 610]
+ready_text: Warm restart sentinel
+wait_for_vault: 120
+generate_numbered:
+  - path: 'Notes/Note-{i:04d}.md'
+    count: 9000
+    text: |
+      # Warm note {i:04d}
+
+      Background reconciliation fixture note {i:04d} with enough body text so the
+      persisted warm source bank takes more than half a second to reconcile on a
+      normal restart, exercising the warm progress delay without any vault edits.
+      Paragraph alpha {i:04d}: local-first knowledge vault indexing stability check.
+      Paragraph beta {i:04d}: cached search generation reuse on unchanged restart.
+      Paragraph gamma {i:04d}: warm tree and document publication before reconcile.
+      Paragraph delta {i:04d}: repeated prose to approximate a realistic note size
+      and ensure reader-snapshot decoding crosses the 500 ms toolbar delay window.
+      Paragraph epsilon {i:04d}: local-first knowledge vault indexing stability check.
+      Paragraph zeta {i:04d}: cached search generation reuse on unchanged restart.
+      Paragraph eta {i:04d}: warm tree and document publication before reconcile.
+      Paragraph theta {i:04d}: repeated prose to approximate a realistic note size
+      and ensure reader-snapshot decoding crosses the 500 ms toolbar delay window.
+      Paragraph iota {i:04d}: local-first knowledge vault indexing stability check.
+      Paragraph kappa {i:04d}: cached search generation reuse on unchanged restart.
+steps:
+  - id: warm-restart-t0
+    restart: session
+    wait: 1.0
+    region: &toolbar [0, 0, 1366, 120]
+    text_absent: Checking search data
+  - id: warm-restart-t1
+    wait: 0.05
+    region: *toolbar
+    text_absent: Checking search data
+  - id: warm-restart-t2
+    wait: 0.05
+    region: *toolbar
+    text_absent: Checking search data
+  - id: warm-restart-t3
+    wait: 0.05
+    region: *toolbar
+    text_absent: Checking search data
+  - id: warm-restart-t4
+    wait: 0.05
+    region: *toolbar
+    text_absent: Checking search data
+  - id: warm-restart-t5
+    wait: 0.05
+    region: *toolbar
+    text_absent: Checking search data
+  - id: warm-restart-note-visible
+    text: Warm restart sentinel

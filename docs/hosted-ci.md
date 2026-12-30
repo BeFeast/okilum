@@ -270,9 +270,13 @@ An `always()` cleanup copied outside the product checkout deletes only the exact
 operation keychain/files and restores/verifies baseline before artifact upload.
 Partial import/notary failure is cleaned; unknown/foreign/aliased residue stops
 rather than removing it. Private keychain/P12/env never enter caches/artifacts.
-The four reviewed delivery scripts are retained before checkout of an older
-product source: app/Rust source remains that exact tree, while provenance records
-workflow SHA and delivery-script hashes. No tracked product-source overlay or
+The reviewed delivery scripts (`DELIVERY_SCRIPTS` in
+`scripts/releases/macos-hosted.py`: the build entry point, sync-helper and
+draft-shortcut-helper staging/signing, bundle signing, DMG and stapler) are
+retained before checkout of an older product source and sourced from
+`OKILUM_DELIVERY_TOOLS`: app/Rust source, the helper executables and their
+LaunchAgent plist remain that exact tree, while provenance records workflow SHA
+and delivery-script hashes. No tracked product-source overlay or
 fabricated source marker is used.
 
 Live operation/rollback (separate approval): first freeze the existing identity

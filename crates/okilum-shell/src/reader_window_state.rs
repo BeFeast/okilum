@@ -22,16 +22,18 @@ impl Reader {
         if opts.read_only {
             opts.session_directory = None;
         } else if opts.session_directory.is_none() {
-            #[cfg(not(test))]
-            {
-                opts.session_directory = reader_history::state_directory().ok();
-            }
-            #[cfg(test)]
-            {
-                opts.session_directory = cx
-                    .try_global::<reader_history::TestSessionDirectory>()
-                    .map(|d| d.0.clone());
-            }
+            opts.session_directory = if unit_test_defaults(cx) {
+                #[cfg(any(test, feature = "reader-test-support"))]
+                {
+                    test_session_directory(cx)
+                }
+                #[cfg(not(any(test, feature = "reader-test-support")))]
+                {
+                    None
+                }
+            } else {
+                reader_history::state_directory().ok()
+            };
         }
         #[cfg(windows)]
         if let (Some(state), Some(root)) = (&opts.session_directory, &opts.vault) {
@@ -129,20 +131,23 @@ impl Reader {
             open_started: None,
             note_body_trace: None,
             session_directory: opts.session_directory.clone(),
+            scratch_storage: false,
             session_records: None,
             title_note: None,
             index_dir,
             cache_lease: None,
             vault,
+            outside_notes: None,
             searcher,
             vault_root: vault_root.clone(),
             watcher: None,
             quick_folders: Default::default(),
             quick_folder_refreshes: Default::default(),
+            quick_folder_errors: Vec::new(),
             watcher_generation: 0,
             open_note_watch: None,
             watcher_poll_active: false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "reader-test-support"))]
             watcher_poll_hold: None,
             deferred_vault_changes: Default::default(),
             incremental_state: None,
@@ -151,7 +156,7 @@ impl Reader {
             incremental_active: false,
             incremental_epoch: 0,
             incremental_cancel: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "reader-test-support"))]
             incremental_hold: None,
             single_file: false,
             read_only: opts.read_only,
@@ -164,6 +169,7 @@ impl Reader {
             sidebar_search_focus: cx.focus_handle(),
             recent_switcher: Default::default(),
             quick_open,
+            preview_escape: Default::default(),
             shortcut_sheet,
             zoom_hud: Default::default(),
             viewer_save_controls: Default::default(),
@@ -214,11 +220,16 @@ impl Reader {
             trash_undo: reader_trash::UndoHistory::default(),
             #[cfg(any(unix, windows))]
             move_index: None,
+            #[cfg(any(unix, windows))]
+            agent_proposals: reader_agent_proposals::State::default(),
+            agent_queue_prompt: reader_agent_edit_queue::Prompt::default(),
             link_notice: None,
+            link_click_notice: None,
             displayed_deleted_notice: None,
             deleted_notice_generation: 0,
             deleted_note_asking: false,
-            displayed_notice: None,
+            displayed_notice: [None, None],
+            displayed_link_click_notice: None,
             displayed_choices: Vec::new(),
             displayed_recovery: None,
             recovery_toast: None,
@@ -228,6 +239,7 @@ impl Reader {
             displayed_history_notice: None,
             history_notice_generation: 0,
             notice_generation: 0,
+            link_click_generation: 0,
             toast_subscription: None,
             pane: reader_pane::Surface::new(
                 content,
@@ -238,6 +250,7 @@ impl Reader {
                     .is_some_and(|state| state.0),
             ),
             backlinks_list: ListState::new(0, ListAlignment::Top, px(200.)),
+            backlink_hover: Default::default(),
             stignore: None,
             stignore_offered: Default::default(),
             stignore_busy: false,
@@ -245,11 +258,12 @@ impl Reader {
             perf_probe: reader_perf_probe::Probe::from_env(),
             sel_format,
             focus_handle: cx.focus_handle(),
-            note_encoding_damaged: false,
+            note_encoding: Default::default(),
             encoding_repair_pending: None,
             draft_outline: Default::default(),
             tree: reader_tree::Tree::default(),
             tree_source: None,
+            tree_listing: None,
             tree_rules_source: None,
             tree_rules_running: false,
             tree_revealed: String::new(),
@@ -258,6 +272,7 @@ impl Reader {
             tree_reveal_waiting: false,
             tree_reveal_retry: None,
             tree_index_entry: None,
+            tree_typeahead: Default::default(),
             tree_preview: Default::default(),
             tree_sticky: Vec::new(),
             tree_earlier_roots: Vec::new(),
@@ -271,14 +286,19 @@ impl Reader {
             tree_focus: cx.focus_handle(),
             now_feed_focus: cx.focus_handle(),
             tree_scroll: UniformListScrollHandle::new(),
+            areas_scroll: ScrollHandle::new(),
+            areas_first: None,
             sidebar: reader_sidebar::State::default(),
             open_drafts: Default::default(),
             sidebar_path: None,
             agents_offer: reader_agents_offer::Offer::default(),
+            logs_offer: reader_agents_offer::LogsOffer::default(),
+            logs_link_offer: None,
             agent_document: None,
             agent_language: None,
             _agent_language_events: None,
             agent_language_marks: None,
+            spellcheck: Default::default(),
             hover_revision: None,
             inbox: Vec::new(),
             projects: Arc::default(),
@@ -286,6 +306,8 @@ impl Reader {
             view_query_generation: 0,
             workbench: Arc::default(),
             workbench_ready: None,
+            workbench_current: false,
+            now_rows_traced: None,
             workbench_pending: 0,
             workbench_clock_minute: 0,
             workbench_times: Default::default(),
@@ -296,15 +318,15 @@ impl Reader {
             inbox_scan: 0,
             inbox_opened: None,
             recent_expanded: false,
-            sidebar_save_sequence: Arc::default(),
+            sidebar_saves: Arc::default(),
             inbox_ready_root: None,
             backlink_titles: Arc::default(),
             // docs/design/reader.md: from R2 the sidebar starts open where it
             // docks; compact windows still start with every panel closed.
             // Tests keep the accepted closed default (#321).
             panels: reader_layout::Panels {
-                notes: cfg!(not(test)) && !reader_recovery::is_recovering(cx),
-                backlinks: cfg!(not(test)) && !reader_recovery::is_recovering(cx),
+                notes: !unit_test_defaults(cx) && !reader_recovery::is_recovering(cx),
+                backlinks: !unit_test_defaults(cx) && !reader_recovery::is_recovering(cx),
                 ..Default::default()
             },
             embedded_in_workspace: false,
@@ -315,6 +337,7 @@ impl Reader {
             body_bounds: Bounds::default(),
             body_viewport_width: window.viewport_size().width,
             resizing_panel: None,
+            dock_tab_bounds: Default::default(),
             refocus_if_lost: false,
             split: None,
             _subs: vec![find_sub],
@@ -327,6 +350,10 @@ impl Reader {
             }
         })
         .detach();
+        this._subs
+            .push(cx.on_app_quit(|this, cx| this.finish_sidebar(cx)));
+        this._subs
+            .push(cx.on_release(|this, cx| this.finish_sidebar(cx).detach()));
         let weak = cx.weak_entity();
         this._subs
             .push(
@@ -342,6 +369,7 @@ impl Reader {
                 this.refocus_lost_field(window, cx)
             }));
         this.side_panels = reader_side_panel::SidePanel::pair(cx);
+        this.init_open_drafts_view(cx);
         // Nothing has focus on a fresh window, and gpui then dispatches keys
         // to the root node only, where the reader's context is not on the
         // stack. Take focus so the bindings are live from the first keystroke.
@@ -385,6 +413,7 @@ impl Reader {
             if window.is_window_active() {
                 reader_open::focused(cx.entity().downgrade(), cx);
                 reader_open_windows::focused(window.window_handle(), cx);
+                this.load_open_drafts(cx);
                 this.recheck_agents_offer(cx);
             }
         })
@@ -408,6 +437,8 @@ impl Reader {
     pub(super) fn poll_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_workbench_clock(cx);
         self.refresh_open_drafts_clock(cx);
+        #[cfg(any(unix, windows))]
+        self.refresh_agent_proposals(cx);
         if self.shared_session.is_some() {
             if !self.loading.as_ref().is_some_and(|load| load.active) {
                 self.poll_shared_session(window, cx);
@@ -428,7 +459,7 @@ impl Reader {
         let Some(mut watcher) = self.watcher.take() else {
             return;
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "reader-test-support"))]
         let hold = self.watcher_poll_hold.take();
         self.watcher_poll_active = true;
         let generation = self.watcher_generation;
@@ -438,7 +469,7 @@ impl Reader {
             let (watcher, changes, error, poll_unavailable) = cx
                 .background_executor()
                 .spawn(async move {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "reader-test-support"))]
                     if let Some(hold) = hold {
                         let _ = hold.recv().await;
                     }
@@ -463,7 +494,7 @@ impl Reader {
                 this.watcher = Some(watcher);
                 this.update_network_poll_availability(poll_unavailable, cx);
                 if let Some(error) = error {
-                    let message = format!("Automatic folder updates unavailable: {error}");
+                    let message = format!("{}{error}", reader_toast::WATCHER_NOTICE);
                     if this.link_notice.as_deref() != Some(message.as_str()) {
                         this.link_notice = Some(message.into());
                         cx.notify();
@@ -633,7 +664,7 @@ impl Reader {
         if log.is_some_and(|log| log.update(cx, |log, cx| log.dismiss_saving(window, cx))) {
             return;
         }
-        if self.pane.hover_preview.is_active() {
+        if self.preview_escape.dismiss(window, cx) || self.pane.hover_preview.is_active() {
             self.clear_hover(cx);
             return;
         }
@@ -680,6 +711,11 @@ impl Reader {
                     .update(cx, |input, cx| input.set_value("", window, cx));
                 self.run_find(window, cx);
             }
+            return;
+        }
+        #[cfg(any(unix, windows))]
+        if self.queue_prompt_open() {
+            self.cancel_queue_prompt(window, cx);
             return;
         }
         #[cfg(unix)]
@@ -740,8 +776,152 @@ impl Reader {
                 project.update(cx, |project, cx| project.manager_surface_visible(false, cx));
             }
         }
-        self.panels.close(panel);
+        self.panels.close_from_ui(panel);
         self.focus_after_layout_change(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn dock_context(&self) -> reader_layout::DockContext {
+        reader_layout::DockContext {
+            project: self.project_navigation.active.is_some(),
+            history: !self.pane.current_rel.is_empty()
+                && self.pane.file_preview.is_none()
+                && self.session_directory.is_some(),
+        }
+    }
+
+    pub(super) fn visible_right_dock_panel(&self) -> reader_layout::DockPanelId {
+        self.dock_context().visible_right(&self.panels)
+    }
+
+    pub(super) fn sync_dock_panel_auto_hide(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dock = self.dock_context();
+        dock.sync(&mut self.panels, |id| {
+            reader_ui_state::panel_auto_hide(id, cx)
+        });
+        // Restore pinned history after restart once the note is loaded.
+        if dock.selected(&self.panels) == reader_layout::DockPanelId::NoteHistory
+            && self.panels.backlinks
+            && !self.panels.auto_hide_right
+            && self.active_timeline().is_none()
+        {
+            self.open_timeline(window, cx);
+        }
+    }
+
+    pub(super) fn hover_reveal_dock_panel(
+        &mut self,
+        panel: reader_layout::DockPanelId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.dock_context().available(panel) || !reader_ui_state::panel_auto_hide(panel, cx) {
+            return;
+        }
+        if panel == reader_layout::DockPanelId::NoteHistory && self.active_timeline().is_none() {
+            self.open_timeline(window, cx);
+            return;
+        }
+        if self.panels.reveal_panel(panel) {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn collapse_dock_reveal(
+        &mut self,
+        edge: reader_layout::DockEdge,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.panels.collapse_edge_reveal(edge) {
+            self.focus_after_layout_change(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn click_dock_tab(
+        &mut self,
+        panel: reader_layout::DockPanelId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dock = self.dock_context();
+        if !dock.available(panel) {
+            return;
+        }
+        let auto = reader_ui_state::panel_auto_hide(panel, cx);
+        let width = f32::from(self.body_bounds.size.width);
+        if !auto
+            && self.panels.revealed(panel.edge()).is_none()
+            && dock.is_open(&self.workspace_panels(), panel, width)
+        {
+            self.close_panel(panel.side(), window, cx);
+            return;
+        }
+        self.ui_state.interacted = true;
+        self.resizing_panel = None;
+        self.open_dock_tool(panel, auto, window, cx);
+    }
+
+    fn open_dock_tool(
+        &mut self,
+        panel: reader_layout::DockPanelId,
+        auto: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use reader_layout::DockPanelId::*;
+        if panel == NoteHistory && self.active_timeline().is_none() {
+            self.open_timeline(window, cx);
+            return;
+        }
+        if panel == OnThisPage
+            && !auto
+            && self.active_timeline().is_some_and(|t| t.selected.is_some())
+        {
+            self.back_from_timeline(window, cx);
+        }
+        self.panels.open_tool(panel, auto);
+        if panel == Vault {
+            if self.can_focus_now_feed() {
+                self.now_feed_focus.focus(window, cx);
+            } else {
+                self.focus_sidebar_search(window, cx);
+            }
+        } else {
+            self.focus_handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_dock_panel_auto_hide(
+        &mut self,
+        panel: reader_layout::DockPanelId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let auto = !reader_ui_state::panel_auto_hide(panel, cx);
+        self.ui_state.interacted = true;
+        reader_ui_state::set_panel_auto_hide(panel, auto, cx);
+        if auto {
+            if self.panels.revealed(panel.edge()) == Some(panel) {
+                self.panels.collapse_edge_reveal(panel.edge());
+            }
+            self.focus_after_layout_change(window, cx);
+        } else if panel == reader_layout::DockPanelId::NoteHistory
+            && self.active_timeline().is_none()
+        {
+            self.open_timeline(window, cx);
+        } else {
+            self.panels.open_tool(panel, false);
+        }
+        self.dock_context().sync(&mut self.panels, |id| {
+            reader_ui_state::panel_auto_hide(id, cx)
+        });
         cx.notify();
     }
 
@@ -751,31 +931,24 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if panel == reader_layout::Panel::Notes && self.project_navigation.active.is_some() {
+        use reader_layout::Panel;
+        if panel == Panel::Notes && self.project_navigation.active.is_some() {
             self.show_vault_files(window, cx);
             return;
         }
-        self.ui_state.interacted = true;
-        self.resizing_panel = None;
         if self
             .panels
             .visible(panel, f32::from(self.body_bounds.size.width))
         {
             self.close_panel(panel, window, cx);
-        } else {
-            self.panels.open(panel);
-            if panel == reader_layout::Panel::Notes {
-                if self.can_focus_now_feed() {
-                    self.now_feed_focus.focus(window, cx);
-                    cx.notify();
-                } else {
-                    self.focus_sidebar_search(window, cx);
-                }
-            } else {
-                self.focus_handle.focus(window, cx);
-                cx.notify();
-            }
+            return;
         }
+        let id = match panel {
+            Panel::Notes => reader_layout::DockPanelId::Vault,
+            Panel::Backlinks => self.dock_context().selected(&self.panels),
+            Panel::Closed => return,
+        };
+        self.click_dock_tab(id, window, cx);
     }
 
     pub(super) fn maximize_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -806,7 +979,7 @@ impl Reader {
     /// - the vault search entry once Notes is hidden: the header always draws
     ///   it, but it is the Notes panel's entry point (opening Notes focuses
     ///   it), as a resize that hides Notes already treats it.
-    fn focus_after_layout_change(&mut self, window: &mut Window, cx: &mut App) {
+    pub(super) fn focus_after_layout_change(&mut self, window: &mut Window, cx: &mut App) {
         let reader_stand_in = self.focus_handle.is_focused(window);
         let search_without_notes = self.sidebar_search_focus.is_focused(window)
             && !self.panels.visible(
@@ -826,7 +999,9 @@ impl Reader {
     /// long as the Reader is still drawn (the element's nearest drawn ancestor
     /// is the Reader or inside it).
     pub(super) fn refocus_lost_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !std::mem::take(&mut self.refocus_if_lost) {
+        // Now went away with the focus, or a field of its feed did (#4317).
+        let now = self.showing_now_feed() || self.now_feed_focus.is_focused(window);
+        if !std::mem::take(&mut self.refocus_if_lost) && !now {
             return;
         }
         let reader_drawn = window.focus_lost_restore_target(cx).is_some_and(|target| {
@@ -838,14 +1013,16 @@ impl Reader {
         }
     }
 
-    /// Keyboard focus goes to the document as it is drawn (#2957): the editor
+    /// Keyboard focus goes to the document as it is drawn (#2957): Now, the editor
     /// while editing, the file viewer while a file preview replaces the note,
     /// otherwise the note. A file preview, the empty vault page, a timeline
     /// version or a tree Quick Look does not draw the note's TextView, so
     /// focusing it would leave key dispatch at the window root, outside every
     /// Reader context, until a click; the last three take the Reader's handle.
     pub(crate) fn focus_document(&self, window: &mut Window, cx: &mut App) {
-        if self.main_area_without_document() {
+        if self.showing_now_feed() {
+            self.now_feed_focus.focus(window, cx);
+        } else if self.viewing_t3_dashboard() || self.main_area_without_document() {
             // Nothing that owns focus is drawn there; the Reader's handle
             // keeps its key contexts in the dispatch path.
             self.focus_handle.focus(window, cx);
@@ -875,4 +1052,31 @@ impl Reader {
                 .as_ref()
                 .is_some_and(|load| load.active && !load.published)
     }
+}
+
+/// A harness asked for the app's unit-test Reader defaults (closed side
+/// panels, the `TestSessionDirectory` fallback, asynchronous first
+/// publication), which the library otherwise builds without `cfg(test)`.
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub(crate) struct UnitTestDefaults;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+impl Global for UnitTestDefaults {}
+
+/// `cfg(test)`, or a harness that installed `UnitTestDefaults`.
+pub(crate) fn unit_test_defaults(cx: &App) -> bool {
+    #[cfg(all(feature = "reader-test-support", not(test)))]
+    if cx.has_global::<UnitTestDefaults>() {
+        return true;
+    }
+    let _ = cx;
+    cfg!(test)
+}
+
+/// The tests' state directory, when the unit-test defaults apply.
+#[cfg(any(test, feature = "reader-test-support"))]
+pub(crate) fn test_session_directory(cx: &App) -> Option<PathBuf> {
+    unit_test_defaults(cx)
+        .then(|| cx.try_global::<reader_history::TestSessionDirectory>())
+        .flatten()
+        .map(|directory| directory.0.clone())
 }

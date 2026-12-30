@@ -1,0 +1,173 @@
+# Hover Reader table and prose links, cross the gap into the card, copy, then leave.
+# The prose links have Markdown titles that used to show below the pointer.
+appearance: light
+preferences:
+  note_open_mode: read
+  full_note_width: true
+rig:
+  persistent_pointer: true
+region: [280, 100, 1078, 660]
+note: |
+  # Link hover cards
+
+  | Kind | Link |
+  | ---- | ---- |
+  | Audio | [Chime](assets/Chime-with-an-exceptionally-long-name-for-the-Reader-link-card.wav) |
+  | Missing | [Gone](assets/missing.wav) |
+  | Web | [Upstream](https://github.com/example/reader) |
+  | Long URL | [Docs](https://docs.example.org/a-long-segment/another-long-segment/yet-another-long-segment/final-source.pdf) |
+
+  [Ticket](https://web.example.org/ticket "https://web.example.org/ticket") has the reproduction steps.
+
+  [Sound](assets/Chime-with-an-exceptionally-long-name-for-the-Reader-link-card.wav "Duplicate sound title") is the recording.
+
+  [Lost](assets/missing.wav "Duplicate missing title") was removed from the vault.
+
+  The fourth paragraph separates the two tables.
+
+  The fifth paragraph separates the two tables.
+
+  The sixth paragraph separates the two tables.
+
+  | One | Two | Three | Four | Five | Six | Seven | Eight |
+  | --- | --- | ----- | ---- | ---- | --- | ----- | ----- |
+  | 1 | 2 | 3 | 4 | 5 | 6 | 7 | [Edge](https://edge.example.org/example) |
+ready_text: Link hover cards
+wait_for_vault: 20
+generate:
+  - path: assets/Chime-with-an-exceptionally-long-name-for-the-Reader-link-card.wav
+    kind: wav
+steps:
+  - id: hover-wav
+    hover_direct: [714, 245]
+    wait: 0.7
+  - id: wav-inside-frame
+    region: [735, 300, 318, 93]
+    text: [Chime, WAV, assets, "8.7 MB", Preview file, Copy path]
+    pixels:
+      region: [724, 290, 340, 114]
+      expression: &frame >-
+        ((i>8 && i<w-9 && (j==0 || j==h-1)) ||
+        (j>8 && j<h-9 && (i==0 || i==w-1))) &&
+        abs(r-196/255)<0.003 && abs(g-199/255)<0.003 && abs(b-204/255)<0.003
+      min: 785
+      max: 836
+  - id: leave-wav
+    hover_direct: [1180, 560]
+    wait: 0.5
+    text_absent: Preview file
+  - id: hover-missing
+    hover_direct: [710, 277]
+    wait: 0.7
+    region: [731, 332, 318, 94]
+    text: [File not found, assets, missing.wav, Copy path]
+    pixels:
+      region: [720, 322, 340, 114]
+      expression: *frame
+      min: 785
+      max: 836
+  - id: leave-missing
+    hover_direct: [1180, 560]
+    wait: 0.5
+    text_absent: File not found
+  - id: hover-external
+    hover_direct: [730, 309]
+    wait: 0.7
+    region: &external_card [751, 364, 318, 75]
+    text: [github.com, Open link, Copy URL]
+    pixels:
+      region: [740, 354, 340, 96]
+      expression: *frame
+      min: 750
+      max: 800
+  - id: enter-external-card
+    hover_direct: [855, 429]
+    wait: 0.6
+    region: *external_card
+    text: [github.com, Open link]
+  - id: copy-external-url
+    click_at_pointer: true
+    region: *external_card
+    text: [github.com, Copied]
+  - id: leave-card
+    hover_direct: [1180, 560]
+    wait: 0.5
+    text_absent: [github.com, Copied]
+  - id: prose-external-marker
+    gate: prose-marker-uses-card
+    hover_direct: [376, 385]
+    wait: 0.9
+    region: [386, 430, 340, 96]
+    text: [web.example.org, https://web.example.org/ticket, Open link, Copy URL]
+    # Catch the stock tooltip background anywhere, including over the card.
+    pixels: &no_tooltip
+      region: [0, 0, 1366, 768]
+      expression: abs(r-36/255)<0.002 && abs(g-36/255)<0.002 && abs(b-36/255)<0.002
+      min: 0
+      max: 100
+  - id: prose-external
+    hover_direct: [345, 385]
+    wait: 0.9
+    # The card can remain anchored at the marker when crossing to its label.
+    region: [395, 441, 297, 78]
+    text: [web.example.org, https://web.example.org/ticket, Copy URL]
+  - id: prose-external-no-tooltip
+    gate: prose-labels-use-card
+    region: [280, 375, 1078, 55]
+    text_absent: web.example.org
+    pixels: *no_tooltip
+  - id: prose-file
+    hover_direct: [345, 428]
+    wait: 0.9
+    region: [355, 473, 340, 114]
+    text: [Chime, WAV, "8.7 MB", Preview file, Copy path]
+  - id: prose-file-no-tooltip
+    gate: prose-labels-use-card
+    region: [280, 418, 1078, 55]
+    text_absent: Duplicate sound title
+    pixels: *no_tooltip
+  - id: prose-missing
+    hover_direct: [345, 471]
+    wait: 0.9
+    region: [355, 516, 340, 114]
+    text: [File not found, missing.wav, Copy path]
+  - id: prose-missing-no-tooltip
+    gate: prose-labels-use-card
+    region: [280, 461, 1078, 55]
+    text_absent: Duplicate missing title
+    pixels: *no_tooltip
+  - id: hover-long-url
+    hover_direct: [710, 341]
+    wait: 0.7
+    region: [731, 396, 318, 75]
+    text: [docs.example.org, final-source.pdf, Open link, Copy URL]
+    pixels:
+      region: [720, 386, 340, 96]
+      expression: *frame
+      min: 750
+      max: 800
+  - id: widen-reader
+    click: [1341, 22]
+    wait: 0.5
+  - id: hover-edge
+    hover_direct: [1220, 678]
+    wait: 0.7
+    text: [edge.example.org, Open link, Copy URL]
+    region: [881, 571, 318, 75]
+    pixels:
+      region: [870, 561, 340, 96]
+      expression: *frame
+      min: 750
+      max: 800
+  - id: return-to-wav
+    hover_direct: [853, 245]
+    wait: 0.7
+    region: [874, 300, 318, 93]
+    text: ["8.7 MB", Preview file]
+  - id: preview-wav
+    hover_direct: [893, 384]
+    click_at_pointer: true
+    wait: 0.7
+    region: [310, 54, 1000, 390]
+    text: Chime-with-an-exceptionally-long-name
+    text_absent: Link hover cards

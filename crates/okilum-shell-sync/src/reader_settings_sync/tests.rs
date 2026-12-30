@@ -113,6 +113,80 @@ fn reader_settings_sync_nonempty_and_expired_errors_have_actionable_recovery() {
 }
 
 #[test]
+fn issue3764_share_on_a_synced_vault_opens_existing_review() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let controller = Controller::open(directory.path().join("direct"), vec![])?;
+    let vault = directory.path().join("vault-b");
+    std::fs::create_dir(&vault)?;
+    let plain = super::route_existing_share(&controller, Operation::Share(vault.clone()))?;
+    assert!(matches!(plain, Operation::Share(path) if path == vault));
+    std::fs::create_dir(vault.join(".stfolder"))?;
+    let routed = super::route_existing_share(&controller, Operation::Share(vault.clone()))?;
+    assert!(matches!(routed, Operation::Inspect(path) if path == vault));
+    let read = super::route_existing_share(&controller, Operation::Read)?;
+    assert!(matches!(read, Operation::Read));
+    Ok(())
+}
+
+#[test]
+fn issue3764_share_and_received_vault_errors_are_not_connection_failures() {
+    let fallback = "Check the connection on both computers";
+    for (error, expected) in [
+        (
+            anyhow::anyhow!("existing Syncthing vault requires Choose existing synced vault")
+                .context("share vault /synthetic/vault-b using /synthetic/state"),
+            "already belongs to Syncthing",
+        ),
+        (
+            anyhow::anyhow!("Use Choose existing synced vault for an external Mac Sync connection"),
+            "already belongs to Syncthing",
+        ),
+        (
+            anyhow::anyhow!("select the managed Sync connection before sharing"),
+            "bundled Sync connection",
+        ),
+        (
+            anyhow::anyhow!("Ignore policy needs review before excluding interrupted .okilum-create files; custom rules were preserved"),
+            ".stignore needs review",
+        ),
+        (
+            anyhow::anyhow!("owned replica membership changed"),
+            "changed outside Okilum",
+        ),
+        (
+            anyhow::anyhow!("owned replica configuration witness changed"),
+            "changed outside Okilum",
+        ),
+    ] {
+        let message = user_error(&error);
+        assert!(message.contains(expected), "{error:#}: {message}");
+        assert!(!message.contains(fallback), "{error:#}: {message}");
+    }
+}
+
+#[test]
+fn issue3764_refresh_failure_reaches_the_diagnostic_log_once() {
+    let event = super::refresh_failure_event("refresh", None, Some("owned replica changed"))
+        .expect("a new refresh failure is logged");
+    assert_eq!(event["action"], "refresh");
+    assert_eq!(event["stage"], "refresh");
+    assert_eq!(event["error"], "owned replica changed");
+    assert!(super::refresh_failure_event(
+        "refresh",
+        Some("owned replica changed"),
+        Some("owned replica changed")
+    )
+    .is_none());
+    assert!(super::refresh_failure_event(
+        "refresh",
+        Some("owned replica changed"),
+        Some("daemon inventory is incomplete")
+    )
+    .is_some());
+    assert!(super::refresh_failure_event("refresh", None, None).is_none());
+}
+
+#[test]
 fn issue2589_mac_first_add_mints_url_without_runtime_or_approval() -> anyhow::Result<()> {
     use std::cell::Cell;
     let directory = tempfile::tempdir()?;
@@ -148,7 +222,7 @@ fn issue2589_mac_first_add_mints_url_without_runtime_or_approval() -> anyhow::Re
         "receiving still requires authenticated runtime preparation"
     );
     assert!(user_error(&error).contains("Login Items"));
-    assert!(user_error(&anyhow::anyhow!("Sync is disabled")).contains("Features"));
+    assert!(user_error(&anyhow::anyhow!("Sync is disabled")).contains("Modules"));
     Ok(())
 }
 
@@ -2543,4 +2617,489 @@ fn issue3533_waiting_title_names_the_link_creator_not_an_address() -> anyhow::Re
         "{bare_help}"
     );
     Ok(())
+}
+
+/// Loopback Syncthing REST double for read-only inventory routes.
+#[cfg(unix)]
+fn issue3764_rest(folders: serde_json::Value) -> std::net::SocketAddr {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut line = String::new();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            if reader.read_line(&mut line).is_err() {
+                continue;
+            }
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).is_err() || header.trim().is_empty() {
+                    break;
+                }
+            }
+            let path = line.split_whitespace().nth(1).unwrap_or_default();
+            let folder = path.strip_prefix("/rest/config/folders/");
+            let reply = match path {
+                "/rest/system/status" => Some(serde_json::json!({"myID":"local-device"})),
+                "/rest/system/version" => Some(serde_json::json!({"version":"v2.1.6"})),
+                "/rest/config" => Some(serde_json::json!({"folders": folders, "devices": []})),
+                _ => folder.and_then(|id| {
+                    folders
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|f| f["id"] == id)
+                        .cloned()
+                }),
+            };
+            let (status, body) = match reply {
+                Some(value) => ("200 OK", value.to_string()),
+                None => ("404 Not Found", String::new()),
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    address
+}
+
+/// #3764: with a read-only archive in the same Syncthing connection and an
+/// unanswered pairing link, Share on a vault Syncthing already syncs opens
+/// «Use your existing Sync connection» without an error banner. A background
+/// refresh keeps that review open, and consent attaches the vault.
+#[cfg(unix)]
+#[gpui::test]
+fn issue3764_share_on_synced_vault_next_to_archive_opens_existing_review(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    cx.update(sync_fixture_init);
+    let features = tempfile::tempdir().unwrap();
+    cx.update(|cx| {
+        reader_features::install(features.path(), cx);
+        reader_features::set_enabled(reader_features::Feature::Sync, true, cx);
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let base = directory.path().canonicalize().unwrap();
+    let archive = base.join("archive-vault");
+    let synced = base.join("synced-vault");
+    for vault in [&archive, &synced] {
+        std::fs::create_dir_all(vault.join(".stfolder")).unwrap();
+    }
+    std::fs::create_dir(archive.join(".okilum")).unwrap();
+    std::fs::write(
+        archive.join(".okilum/vault.json"),
+        br#"{"version":1,"lifecycle":{"state":"archive","read_only":true}}"#,
+    )
+    .unwrap();
+    let folder = |id: &str, path: &Path| {
+        serde_json::json!({"id":id,"label":id,"path":path,"type":"sendreceive","paused":false,
+            "devices":[{"deviceID":"local-device"}]})
+    };
+    let address = issue3764_rest(serde_json::json!([
+        folder("archive-vault", &archive),
+        folder("synced-vault", &synced),
+    ]));
+    let home = base.join("connection");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let config = home.join("config.xml");
+    std::fs::write(&config, format!(r#"<configuration><gui tls="false"><address>{address}</address><apikey>synthetic-fixture-key</apikey></gui></configuration>"#)).unwrap();
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(home.join("cert.pem"), b"synthetic certificate").unwrap();
+    let controller = Controller::open(base.join("direct"), vec![config]).unwrap();
+    {
+        let access = okilum_t3::NetworkAccess::new(true);
+        let _scope = access.enter();
+        let link = controller
+            .begin_pairing_at(
+                "This Mac",
+                "127.0.0.1:0".parse().unwrap(),
+                "127.0.0.1".parse().unwrap(),
+            )
+            .unwrap();
+        assert!(link.offer_url.is_some(), "an unanswered pairing link");
+    }
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+    let recorded = calls.clone();
+    let worker = controller.clone();
+    let vaults = vec![synced.clone()];
+    cx.update(|cx| {
+        cx.set_global(TestWorker(std::sync::Arc::new(move |operation| {
+            // The macOS/Windows order of perform_scoped: route, then the action.
+            let operation = super::route_existing_share(&worker, operation)?;
+            let mut inspected = None;
+            let mut connection_error = None;
+            let snapshot = match operation {
+                Operation::Read => {
+                    recorded.lock().unwrap().push("read");
+                    match worker.refresh() {
+                        Ok(snapshot) => snapshot,
+                        Err(error) => {
+                            connection_error = Some(user_error(&error));
+                            worker.snapshot()?
+                        }
+                    }
+                }
+                Operation::Inspect(path) => {
+                    recorded.lock().unwrap().push("inspect");
+                    inspected = Some(direct::inspect_existing(
+                        &worker.configuration_paths()?,
+                        &path,
+                    )?);
+                    worker.snapshot()?
+                }
+                Operation::Consent(vault) => {
+                    recorded.lock().unwrap().push("consent");
+                    worker.attach_existing(&vault, true)?;
+                    worker.snapshot()?
+                }
+                other => panic!("unexpected operation {}", other.action_name()),
+            };
+            Ok(Output {
+                runtime_health: Default::default(),
+                overview: Default::default(),
+                connection_error,
+                diagnostic: None,
+                controller: worker.clone(),
+                snapshot,
+                inspected,
+                selected_destination: None,
+                first_sync: Default::default(),
+                #[cfg(target_os = "linux")]
+                runtimes: vec![],
+                vaults: vaults.clone(),
+            })
+        })));
+    });
+    let (root, visual) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| {
+            let mut view = fixture(window, cx);
+            view.presentation = Default::default();
+            view
+        });
+        Root::new(view, window, cx)
+    });
+    let view = root.read_with(visual, |root, _| {
+        root.view().clone().downcast::<SyncSettings>().unwrap()
+    });
+    visual.simulate_resize(size(px(1000.), px(900.)));
+    view.update(visual, |view, cx| view.refresh_in_background(cx));
+    visual.run_until_parked();
+    assert_visible(visual, "sync-share-vault-0");
+    assert!(
+        visual.debug_bounds("sync-error").is_none(),
+        "no error banner"
+    );
+    let share = visual.debug_bounds("sync-share-vault-0").unwrap();
+    visual.simulate_click(share.center(), Modifiers::default());
+    visual.run_until_parked();
+    assert_visible(visual, "sync-consent-existing");
+    view.read_with(visual, |view, _| {
+        assert_eq!(
+            view.presentation.wizard,
+            Some(super::presentation::Step::Existing)
+        );
+        assert_eq!(view.inspected.as_ref().unwrap().path, synced);
+        assert!(view.error.is_none(), "{:?}", view.error);
+    });
+    // The periodic refresh sees the unanswered link; the review stays open.
+    view.update(visual, |view, cx| view.refresh_in_background(cx));
+    visual.run_until_parked();
+    assert_visible(visual, "sync-consent-existing");
+    view.read_with(visual, |view, _| {
+        assert_eq!(
+            view.presentation.wizard,
+            Some(super::presentation::Step::Existing)
+        );
+        assert!(view.snapshot.as_ref().unwrap().offer_url.is_some());
+    });
+    let consent = visual.debug_bounds("sync-consent-existing").unwrap();
+    visual.simulate_click(consent.center(), Modifiers::default());
+    visual.run_until_parked();
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec!["read", "inspect", "read", "consent"]
+    );
+    draw_sync_fixture(visual);
+    assert!(visual.debug_bounds("sync-modal").is_none());
+    assert!(visual.debug_bounds("sync-error").is_none());
+    view.read_with(visual, |view, _| {
+        let attached = &view.snapshot.as_ref().unwrap().attached;
+        assert_eq!(attached.len(), 1);
+        assert_eq!(attached[0].path, synced);
+    });
+    controller.shutdown();
+}
+
+/// Post-merge review of #3768: Settings opened before this computer had any
+/// Sync connection keeps its controller. Once a connection exists, Share on a
+/// vault Syncthing syncs routes to Inspect on that same controller, which must
+/// see the discovered configuration instead of the empty one it opened with.
+#[cfg(unix)]
+#[test]
+fn issue3764_reused_controller_adopts_discovered_connections() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let access = okilum_t3::NetworkAccess::new(true);
+    let _scope = access.enter();
+    let directory = tempfile::tempdir()?;
+    let base = directory.path().canonicalize()?;
+    let state = base.join("direct");
+    let opened = super::open_or_reuse(None, &state, &[])?;
+    assert!(opened.configuration_paths()?.is_empty());
+
+    let vault = base.join("synced-vault");
+    std::fs::create_dir_all(vault.join(".stfolder"))?;
+    let address = issue3764_rest(
+        serde_json::json!([{"id":"synced-vault","label":"synced-vault",
+        "path":vault,"type":"sendreceive","paused":false,"devices":[{"deviceID":"local-device"}]}]),
+    );
+    let home = base.join("connection");
+    std::fs::create_dir(&home)?;
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))?;
+    let config = home.join("config.xml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"<configuration><gui tls="false"><address>{address}</address><apikey>synthetic-fixture-key</apikey></gui></configuration>"#
+        ),
+    )?;
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600))?;
+    std::fs::write(home.join("cert.pem"), b"synthetic certificate")?;
+    let configs = vec![config];
+    // Control: the empty inventory the controller opened with cannot inspect it.
+    assert!(direct::inspect_existing(&opened.configuration_paths()?, &vault).is_err());
+
+    let reused = super::open_or_reuse(Some(opened.clone()), &state, &configs)?;
+    assert_eq!(
+        opened.configuration_paths()?,
+        configs,
+        "the same controller adopts the connection"
+    );
+    let routed = super::route_existing_share(&reused, Operation::Share(vault.clone()))?;
+    let Operation::Inspect(path) = routed else {
+        panic!("Share on a synced vault opens the existing-vault review");
+    };
+    let inspected = direct::inspect_existing(&reused.configuration_paths()?, &path)?;
+    assert_eq!(inspected.path, vault);
+
+    // A controller with its own connections keeps them.
+    let other = base.join("other/config.xml");
+    super::open_or_reuse(Some(reused.clone()), &state, std::slice::from_ref(&other))?;
+    assert_eq!(reused.configuration_paths()?, configs);
+    reused.shutdown();
+    Ok(())
+}
+
+#[test]
+fn issue3764_unverifiable_lifecycle_error_names_the_lifecycle() {
+    let message = user_error(
+        &anyhow::anyhow!(
+            "Vault writes are blocked because the lifecycle cannot be verified: /synthetic/shelf"
+        )
+        .context("refresh Sync"),
+    );
+    assert_eq!(
+        message,
+        "Sync leaves this vault unchanged because its lifecycle cannot be verified. Check .okilum/vault.json in the vault and its enclosing folders, then refresh."
+    );
+    assert!(
+        !message.contains("/synthetic"),
+        "no local path in the banner"
+    );
+}
+
+/// Review of #3770: a folder name in the reported path never selects the
+/// other lifecycle message. The refusals come from the real lifecycle check.
+#[test]
+fn issue3764_lifecycle_error_ignores_folder_names_in_the_path() -> anyhow::Result<()> {
+    use okilum_write_authority::vault_descriptor::{Lifecycle, ARCHIVE_MARKER, DIRECTORY, FILE};
+    let unverifiable = user_error(&anyhow::anyhow!(
+        "Vault writes are blocked because the lifecycle cannot be verified: x"
+    ));
+    let archive = user_error(&anyhow::anyhow!("This vault is a read-only archive: x"));
+    let directory = tempfile::tempdir()?;
+    let named_archive = directory.path().join("read-only archive");
+    std::fs::create_dir_all(named_archive.join(DIRECTORY))?;
+    std::fs::write(named_archive.join(DIRECTORY).join(FILE), b"{not json")?;
+    let error = Lifecycle::check_ancestors(&named_archive)
+        .unwrap_err()
+        .context("refresh Sync");
+    assert_eq!(user_error(&error), unverifiable, "{error:#}");
+    let named_unverifiable = directory.path().join("lifecycle cannot be verified");
+    std::fs::create_dir(&named_unverifiable)?;
+    std::fs::write(named_unverifiable.join(ARCHIVE_MARKER), b"")?;
+    let error = Lifecycle::check_ancestors(&named_unverifiable)
+        .unwrap_err()
+        .context("refresh Sync");
+    assert_eq!(user_error(&error), archive, "{error:#}");
+    // Round 4: no whole-chain substring check outranks a lifecycle refusal.
+    let disabled = user_error(&anyhow::anyhow!("Sync is disabled"));
+    let named_disabled = directory.path().join("sync is disabled");
+    for (marker, expected) in [(false, &unverifiable), (true, &archive)] {
+        let vault = named_disabled.join(if marker { "archive" } else { "malformed" });
+        std::fs::create_dir_all(vault.join(DIRECTORY))?;
+        if marker {
+            std::fs::write(vault.join(ARCHIVE_MARKER), b"")?;
+        } else {
+            std::fs::write(vault.join(DIRECTORY).join(FILE), b"{not json")?;
+        }
+        let error = Lifecycle::check_ancestors(&vault)
+            .unwrap_err()
+            .context("refresh Sync");
+        assert_ne!(user_error(&error), disabled, "{error:#}");
+        assert_eq!(&user_error(&error), expected, "{error:#}");
+    }
+    Ok(())
+}
+
+#[test]
+fn issue3764_read_only_archive_error_names_the_archive() {
+    let message = user_error(
+        &anyhow::anyhow!("This vault is a read-only archive: /synthetic/archive-vault")
+            .context("share vault /synthetic/archive-vault"),
+    );
+    assert_eq!(
+        message,
+        "This vault is a read-only archive and cannot be modified by Sync."
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn issue3328_foreign_bundle_owner_surfaces_path_and_reason() {
+    use okilum_sync_controller::sidecar::macos::bundle::{UntrustedBundleOwner, HELPER};
+
+    let error = anyhow::Error::new(UntrustedBundleOwner {
+        bundle_path: PathBuf::from("/Applications/Okilum.app"),
+        entry_path: PathBuf::from("/Applications/Okilum.app"),
+        owner_uid: 501,
+        current_uid: 502,
+    })
+    .context("macOS Sync connection setup failed");
+    let message = user_error(&error);
+    assert_eq!(
+        message,
+        "Sync cannot use /Applications/Okilum.app because it is owned by another user. Make it root-owned for everyone, or install a copy owned by this account."
+    );
+    assert!(
+        !message.contains("Install a signed beta"),
+        "foreign owner must not generalize to signed-beta advice: {message}"
+    );
+
+    // Root-owned bundle with a foreign-owned helper inside it distinguishes the descendant entry.
+    let helper_error = anyhow::Error::new(UntrustedBundleOwner {
+        bundle_path: PathBuf::from("/Applications/Okilum.app"),
+        entry_path: PathBuf::from("/Applications/Okilum.app").join(HELPER),
+        owner_uid: 501,
+        current_uid: 502,
+    })
+    .context("macOS Sync connection setup failed");
+    assert_eq!(
+        user_error(&helper_error),
+        format!(
+            "Sync cannot use /Applications/Okilum.app because {HELPER} inside it is owned by another user. Make the app bundle and its contents root-owned for everyone, or install a copy owned by this account."
+        )
+    );
+
+    // A folder name in the install path never hijacks another substring branch.
+    let tricky_path = PathBuf::from("/Users/admin/Sync is disabled/Okilum.app");
+    let tricky_error = anyhow::Error::new(UntrustedBundleOwner {
+        bundle_path: tricky_path.clone(),
+        entry_path: tricky_path.clone(),
+        owner_uid: 501,
+        current_uid: 502,
+    })
+    .context("macOS Sync connection setup failed");
+    assert_eq!(
+        user_error(&tricky_error),
+        format!(
+            "Sync cannot use {} because it is owned by another user. Make it root-owned for everyone, or install a copy owned by this account.",
+            tricky_path.display()
+        )
+    );
+
+    // Negative controls: other bundle admission failures keep the signed-beta message.
+    for other in [
+        anyhow::anyhow!("bundle entry is writable by other users")
+            .context("macOS Sync connection setup failed"),
+        anyhow::anyhow!("code signing requirement failed")
+            .context("macOS Sync connection setup failed"),
+    ] {
+        assert_eq!(
+            user_error(&other),
+            "A verified Sync runtime is not available in this build. Install a signed beta that includes Sync and try again."
+        );
+    }
+}
+
+#[gpui::test]
+fn sync_settings_show_the_result_of_the_background_helper_check(cx: &mut TestAppContext) {
+    cx.update(sync_fixture_init);
+    let (root, visual) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| fixture(window, cx));
+        Root::new(view, window, cx)
+    });
+    let view = root.read_with(visual, |root, _| {
+        root.view().clone().downcast::<SyncSettings>().unwrap()
+    });
+    view.update(visual, |view, cx| {
+        view.presentation.wizard = None;
+        cx.notify();
+    });
+    visual.run_until_parked();
+    draw_sync_fixture(visual);
+    assert!(visual.debug_bounds("sync-helper-notice").is_none());
+    view.update(visual, |view, cx| {
+        view.presentation.helper_notice = Some(super::presentation::HelperNotice {
+            text: "The background Sync helper is from an earlier Okilum and was not restarted."
+                .into(),
+            attention: true,
+            pending: true,
+        });
+        cx.notify();
+    });
+    visual.run_until_parked();
+    draw_sync_fixture(visual);
+    assert_visible(visual, "sync-helper-notice");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hebrew_wrapping_leaves_room_for_the_computer_name_above_its_device_id() {
+    let mut cx = TestAppContext::build_with_text_system(
+        gpui::TestDispatcher::new(0),
+        None,
+        std::sync::Arc::new(gpui_wgpu::CosmicTextSystem::new("DejaVu Sans")),
+    );
+    cx.update(sync_fixture_init);
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| {
+            let mut view = fixture(window, cx);
+            view.presentation.wizard = None;
+            view.snapshot = Some(snapshot(Some(direct::Pending {
+                request_id: uuid::Uuid::new_v4(),
+                incoming: true,
+                name: "נמל קטן על החוף ומגדלור גבוה ".repeat(6),
+                device_id: "device".into(),
+                fingerprint: "identity".into(),
+            })));
+            view
+        });
+        Root::new(view, window, cx)
+    });
+    visual.simulate_resize(size(px(560.), px(900.)));
+    visual.run_until_parked();
+    draw_sync_fixture(visual);
+    let banner = visual.debug_bounds("sync-approval-banner").unwrap();
+    let device = visual.debug_bounds("sync-approval-device").unwrap();
+    // 16 px padding, then at least three lines of the name before the ID.
+    assert!(
+        device.top() - banner.top() > px(80.),
+        "{banner:?} {device:?}"
+    );
+    cx.quit();
 }
