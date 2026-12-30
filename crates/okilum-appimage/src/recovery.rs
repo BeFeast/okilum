@@ -857,7 +857,7 @@ if test "$restore" = 1 || test -e "$state" || test -L "$state"; then
         if test ! -L "$stage/apply.log" && test -w "$stage"; then
             printf '%s\n' 'Recovered interrupted AppImage update; restored previous AppImage' >> "$stage/apply.log" 2>/dev/null || :
         fi
-        if { test "$as_phase" = applying || test "$as_phase" = probing; } &&
+        if {{ test "$as_phase" = applying || test "$as_phase" = probing; }} &&
             is_owned_regular_0600 "$stage/apply-interrupted"; then
             start_selected "$@"
         fi
