@@ -1,8 +1,9 @@
-use super::{finish_document, Fragment, Link};
+use super::{finish_document, key, Fragment, Link};
 use crate::document_links;
 use comrak::html;
 use comrak::nodes::{AstNode, NodeValue};
 use comrak::Arena;
+use std::collections::HashSet;
 use std::fmt::{self, Write};
 
 /// Render the supplied note alone, with no vault lookup or image requests.
@@ -58,6 +59,55 @@ pub(super) fn hide_target_label<'a>(
         }
         node.append(arena.alloc(NodeValue::Text(wiki_label(target, None).into()).into()));
     }
+}
+
+/// Keep balanced bare marks under the same parent and give footnote anchors a
+/// numeric namespace. Comrak appends used definitions in reference order and
+/// numbers them from one, including a distinct count for repeated references.
+pub(super) fn prepare_markup<'a>(root: &'a AstNode<'a>) -> HashSet<usize> {
+    let mut definition_number = 0;
+    for definition in root.children() {
+        if let NodeValue::FootnoteDefinition(footnote) = &mut definition.data.borrow_mut().value {
+            definition_number += 1;
+            footnote.name = definition_number.to_string();
+        }
+    }
+
+    let mut marks = HashSet::new();
+    let mut open_marks = Vec::new();
+    for parent in root.descendants() {
+        if let NodeValue::FootnoteReference(reference) = &mut parent.data.borrow_mut().value {
+            reference.name = reference.ix.to_string();
+        }
+        open_marks.clear();
+        for child in parent.children() {
+            let data = child.data.borrow();
+            let NodeValue::HtmlInline(tag) = &data.value else {
+                continue;
+            };
+            if mark_tag(tag, "<mark") {
+                // An attributed opener may consume its closing tag, but
+                // neither tag is emitted for this pair.
+                open_marks.push((tag == "<mark>").then(|| key(child)));
+            } else if mark_tag(tag, "</mark") {
+                if let Some(open) = open_marks.pop().flatten().filter(|_| tag == "</mark>") {
+                    marks.extend([open, key(child)]);
+                }
+            }
+        }
+    }
+    marks
+}
+
+fn mark_tag(tag: &str, prefix: &str) -> bool {
+    let (name, following) = tag
+        .as_bytes()
+        .split_at_checked(prefix.len())
+        .unwrap_or_default();
+    name.eq_ignore_ascii_case(prefix.as_bytes())
+        && following
+            .first()
+            .is_some_and(|byte| byte.is_ascii_whitespace() || matches!(byte, b'>' | b'/'))
 }
 
 pub(super) fn start_document<'a>(
@@ -237,8 +287,15 @@ Safe <em onclick="alert(1)">text</em> and `a < b`.
     fn sample_page_keeps_the_notes_structure() {
         let markdown = "# Trip plan\n\n## Packing\n\n- [x] Tent\n- [ ] Water\n\n\
             > Meet at the trailhead.\n\nשלום לכולם.\n\n\
-            | Item | Count |\n| --- | --- |\n| Tent | 1 |\n\n\
-            ```\ncheck < forecast\n```\n\n[Map](https://example.com/map)\n";
+            > [!TIP] Maps\n> Bring a paper map.\n\n\
+            ==Check the weather== using $x^2 + y$. ^forecast\n\n\
+            - Navigation\n  - Compass\n\n\
+            | Item | Count |\n| --- | ---: |\n| Tent | 1 |\n\n\
+            ```sh\ncheck < forecast\n```\n\n\
+            %%This comment stays in the Markdown.%%\n\n\
+            ![[Private/Route.md|Route notes]]\n\n\
+            [Map](https://example.com/map)[^map]\n\n\
+            [^map]: The map is a planning aid.\n";
         let html = render_shared_note(markdown, "Note", MARKDOWN_URL).unwrap();
         assert_eq!(
             html,

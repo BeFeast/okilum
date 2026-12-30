@@ -14,9 +14,10 @@ shows "Share note is only available for vault notes."
 
 ## What is sent
 
-- The note's Markdown exactly as shown: the editor buffer while editing
-  (unsaved text included), the saved file otherwise. No attachments or
-  linked notes.
+- **Original Markdown** links to the complete note source, including front
+  matter and `%%comments%%`. Okilum sends the editor buffer while editing,
+  including unsaved text, or the saved file otherwise. No attachments or
+  linked notes are uploaded.
 - First, a `POST https://pomoi.co/` multipart upload, field `file`, file name
   = the note's own name, `Content-Type: text/markdown; charset=utf-8`,
   `Authorization: Bearer <token>`.
@@ -27,8 +28,10 @@ shows "Share note is only available for vault notes."
 - Then a `PUT https://html.me.uk/t/<random-topic>/note.html` with the same
   token and expiry. The topic has 128 random bits, and Okilum copies the
   confirmed page URL. The page uses inline styles and its own Content
-  Security Policy. It skips front matter, shows image labels as text,
-  and carries only HTTP, HTTPS, and mailto links from the note.
+  Security Policy. It renders highlights and numbered footnotes with jumps
+  within the page. It omits front matter, comments, and block IDs. Images
+  and embedded notes appear as labels. Links authored in the note are
+  limited to HTTP, HTTPS, and mailto.
 - Notes over 16 MiB are refused before sending. Each request has a 60 s timeout.
 
 ## Token

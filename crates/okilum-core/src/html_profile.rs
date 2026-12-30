@@ -87,6 +87,7 @@ struct Profile<'a> {
 #[derive(Default)]
 struct Metadata {
     shared: bool,
+    shared_marks: HashSet<usize>,
     links: HashMap<usize, Link>,
     heading_ids: HashMap<usize, String>,
     block_ids: HashMap<usize, String>,
@@ -200,11 +201,7 @@ impl Fragment<'_, '_> {
         };
         let source = obsidian::strip_comments(text);
         let source = obsidian::rewrite_block_ids(&source);
-        let source = if shared {
-            source
-        } else {
-            render::rewrite_highlights(&source)
-        };
+        let source = render::rewrite_highlights(&source);
         let source = match self {
             Self::Vault { profile, .. } => render::html_link_source(&source, profile.vault, path),
             Self::Snapshot | Self::Share { .. } => source,
@@ -223,10 +220,7 @@ impl Fragment<'_, '_> {
             }
         }
         let masked = String::from_utf8(masked).expect("only ASCII markers replaced");
-        let mut options = options();
-        if shared {
-            options.extension.footnotes = false;
-        }
+        let options = options();
         let arena = Arena::new();
         let root = render::parse_html_source(&arena, &masked, &options);
         let mut metadata = Metadata {
@@ -355,6 +349,7 @@ impl Fragment<'_, '_> {
             markdown_url,
         } = self
         {
+            metadata.shared_marks = share::prepare_markup(root);
             share::start_document(out, root, fallback_title, markdown_url)?;
         }
         MobileFormatter::format_document(root, &options, out, metadata).map(|_| ())
@@ -530,7 +525,11 @@ comrak::create_formatter!(MobileFormatter<Metadata>, {
         }
     },
     NodeValue::HtmlInline(ref html) => |context, node, entering| {
-        if entering && !context.user.shared && matches!(html.as_str(), "<mark>" | "</mark>") {
+        if entering && if context.user.shared {
+            context.user.shared_marks.contains(&key(node))
+        } else {
+            matches!(html.as_str(), "<mark>" | "</mark>")
+        } {
             context.write_str(html)?;
         } else {
             render_block_id(context, node, entering)?;
