@@ -74,19 +74,61 @@ fn is_appimage_extracted_name(name: &str, expected_uid: u32) -> bool {
         && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+#[repr(C)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+
+const RESOLVE_NO_XDEV: u64 = 0x01;
+const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+const RESOLVE_BENEATH: u64 = 0x08;
+
+/// Open a child directory strictly beneath `parent_fd` using Linux `openat2`
+/// with `RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH`.
+/// Refuses symlinks, path escape, and any mount point (including same-device
+/// bind mounts). If `openat2` is unavailable (`ENOSYS`, `EPERM`) or fails for
+/// any reason, returns `None` (fail closed: keep the directory).
 fn open_dir_nofollow(parent_fd: RawFd, name: &CStr) -> Option<OwnedFd> {
+    let how = OpenHow {
+        flags: (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
+        mode: 0,
+        resolve: RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH,
+    };
     let fd = unsafe {
-        libc::openat(
+        libc::syscall(
+            libc::SYS_openat2,
             parent_fd,
             name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            &how as *const OpenHow,
+            std::mem::size_of::<OpenHow>(),
         )
     };
     if fd < 0 {
         None
     } else {
-        Some(unsafe { OwnedFd::from_raw_fd(fd) })
+        Some(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static FOREIGN_LEAF_SEAM: std::cell::RefCell<Option<CString>> = const { std::cell::RefCell::new(None) };
+}
+
+fn stat_child_nofollow(dir_fd: RawFd, child: &CStr) -> std::io::Result<libc::stat> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatat(dir_fd, child.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    #[cfg(test)]
+    FOREIGN_LEAF_SEAM.with(|seam| {
+        if seam.borrow().as_deref() == Some(child) {
+            st.st_uid = st.st_uid.wrapping_add(1);
+        }
+    });
+    Ok(st)
 }
 
 fn open_reg_nofollow(parent_fd: RawFd, name: &CStr) -> Option<OwnedFd> {
@@ -391,18 +433,9 @@ fn verify_tree_before_delete(dir_fd: RawFd, expected_uid: u32, expected_dev: u64
         return false;
     };
     for child in &children {
-        let mut child_st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe {
-            libc::fstatat(
-                dir_fd,
-                child.as_ptr(),
-                &mut child_st,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        } != 0
-        {
+        let Ok(child_st) = stat_child_nofollow(dir_fd, child) else {
             return false;
-        }
+        };
         if child_st.st_uid != expected_uid || child_st.st_dev != expected_dev {
             return false;
         }
@@ -453,21 +486,11 @@ fn remove_dir_tree_safe(
     };
 
     for child in &children {
-        let mut child_st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe {
-            libc::fstatat(
-                dir_fd.as_raw_fd(),
-                child.as_ptr(),
-                &mut child_st,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        } != 0
-        {
-            if std::io::Error::last_os_error().kind() == ErrorKind::NotFound {
-                continue;
-            }
-            return false;
-        }
+        let child_st = match stat_child_nofollow(dir_fd.as_raw_fd(), child) {
+            Ok(st) => st,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        };
         if child_st.st_dev != expected_dev || child_st.st_uid != expected_uid {
             return false;
         }
@@ -1051,33 +1074,39 @@ exec \"$APPDIR/usr/bin/okilum\" \"$@\"
     #[test]
     fn keeps_extraction_with_foreign_owned_file_inside() {
         let dir = tempfile::tempdir().unwrap();
-        let file_path = dir.path().join("foreign-leaf.txt");
-        fs::write(&file_path, b"owned by another user").unwrap();
-        let c_dir = CString::new(dir.path().as_os_str().as_bytes()).unwrap();
-        let raw_fd = unsafe {
-            libc::open(
-                c_dir.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        };
-        assert!(raw_fd >= 0);
-        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-        let st = fstat_fd(fd.as_raw_fd()).unwrap();
+        let proc_dir = tempfile::tempdir().unwrap();
+        let age = Duration::from_secs(3600);
 
-        // Positive control: same uid passes pre-walk.
-        assert!(verify_tree_before_delete(
-            fd.as_raw_fd(),
+        let with_foreign = create_okilum_extraction(dir.path(), &valid_name("ForIn1"), age);
+        let share_dir = with_foreign.join("usr/share");
+        fs::create_dir_all(&share_dir).unwrap();
+        let foreign_leaf = share_dir.join("foreign-leaf.txt");
+        fs::write(&foreign_leaf, b"owned by another user").unwrap();
+        set_dir_mtime_ago(&share_dir, age);
+        set_dir_mtime_ago(&with_foreign, age);
+
+        let clean_sibling = create_okilum_extraction(dir.path(), &valid_name("Clean1"), age);
+
+        FOREIGN_LEAF_SEAM.with(|s| *s.borrow_mut() = Some(c"foreign-leaf.txt".to_owned()));
+        let removed = cleanup_in_as_uid_with_mountinfo(
+            dir.path(),
+            proc_dir.path(),
+            Path::new("/proc/self/mountinfo"),
             my_uid(),
-            st.st_dev
-        ));
-        // Foreign uid: leaf file fails pre-walk before anything is deleted.
-        let other_uid = my_uid().wrapping_add(1);
-        assert!(!verify_tree_before_delete(
-            fd.as_raw_fd(),
-            other_uid,
-            st.st_dev
-        ));
-        assert!(file_path.is_file());
+            SystemTime::now(),
+            DEFAULT_MIN_AGE,
+        );
+        FOREIGN_LEAF_SEAM.with(|s| *s.borrow_mut() = None);
+
+        assert_eq!(removed, 1, "clean sibling must be removed");
+        assert!(!clean_sibling.exists());
+        assert!(
+            with_foreign.is_dir()
+                && with_foreign.join("okilum.desktop").is_file()
+                && with_foreign.join("AppRun").is_file()
+                && foreign_leaf.is_file(),
+            "candidate with a foreign-owned leaf must be kept completely intact (nothing partially deleted)"
+        );
     }
 
     #[test]
