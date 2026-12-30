@@ -1,13 +1,27 @@
 use super::*;
 
-fn resolve(target: &str, _wiki: bool) -> (LinkStatus, String) {
+fn resolve(target: &str, _wiki: bool) -> (ResolvedLink, LinkState) {
     let status = match target {
         "missing" => LinkStatus::MissingDocument,
         "manual.pdf" | "photo.png" => LinkStatus::MissingFile,
-        "#gone" | "#^gone" => LinkStatus::MissingHeading,
+        "#gone" | "#^gone" | "Release notes.md#gone" => LinkStatus::MissingHeading,
         _ => LinkStatus::Resolved,
     };
-    (status, format!("Missing: {target}"))
+    let mut state = LinkState::unknown();
+    state.status = status;
+    state.reason = format!("Missing: {target}");
+    let resolved = ResolvedLink {
+        url: String::new(),
+        status: if matches!(status, LinkStatus::Resolved | LinkStatus::MissingHeading) {
+            "resolved"
+        } else {
+            "unresolved"
+        },
+        candidates: Vec::new(),
+        heading: None,
+        reason: None,
+    };
+    (resolved, state)
 }
 
 fn expect(source: &str, expected: &[(usize, &str, &str)]) {
@@ -30,13 +44,14 @@ fn expect(source: &str, expected: &[(usize, &str, &str)]) {
 #[test]
 fn missing_links_and_image_in_rtl_crlf_source() {
     expect(
-        "# אבג\r\n\r\nאבג [[missing]] [heading](#gone) [[#^gone]]\r\n[file](manual.pdf) ![image](photo.png)\r\n",
+        "# אבג\r\n\r\nאבג [[missing]] [heading](#gone) [[#^gone]]\r\n[file](manual.pdf) ![image](photo.png)\r\nSee [notes](Release notes.md#gone).\r\n",
         &[
             (3, "[[missing]]", "missing"),
             (3, "[heading](#gone)", "#gone"),
             (3, "[[#^gone]]", "#^gone"),
             (4, "[file](manual.pdf)", "manual.pdf"),
             (4, "![image](photo.png)", "photo.png"),
+            (5, "[notes](Release notes.md#gone)", "Release notes.md#gone"),
         ],
     );
 }
@@ -105,6 +120,7 @@ The label [draft] is ordinary prose. Use `[[missing]] ![image](photo.png) [^lost
 
 > ```markdown
 > [[missing]]
+> ![[photo.png]]
 > [^lost]
 > ```
 

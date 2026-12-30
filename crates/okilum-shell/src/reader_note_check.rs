@@ -3,7 +3,8 @@ use okilum_shell_text::note_check;
 
 impl Reader {
     pub(super) fn can_check_note(&self) -> bool {
-        self.pane.file_preview.is_none()
+        self.project_navigation.section == reader_project_navigation::Section::Reader
+            && self.pane.file_preview.is_none()
             && !self.pane.built_in_document
             && self
                 .active_timeline()
@@ -87,6 +88,33 @@ impl Reader {
                                 editing.scroll_line_to_top(finding.line - 1, cx);
                             } else {
                                 note_check::show_source(&source, finding, window, cx);
+                                if let (Some(rendered), Ok(line)) = (
+                                    this.pane.link_rendered_source.clone(),
+                                    u32::try_from(finding.line),
+                                ) {
+                                    let source = source.clone();
+                                    let reader = cx.weak_entity();
+                                    cx.spawn(async move |_, cx| {
+                                        let block = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                okilum_core::deep_link::reader_block(
+                                                    &source, &rendered, line,
+                                                )
+                                            })
+                                            .await;
+                                        if let Some(block) = block {
+                                            let _ = reader.update(cx, |this, cx| {
+                                                if this.pane.navigation_ticket() == ticket
+                                                    && this.pane.editing.is_none()
+                                                {
+                                                    this.jump_to_block(block, cx);
+                                                }
+                                            });
+                                        }
+                                    })
+                                    .detach();
+                                }
                             }
                         });
                     },

@@ -1,6 +1,10 @@
 //! Read-only diagnostics for a Markdown source snapshot.
 use crate::{
-    document_links::{self, prepared::LinkStatus},
+    document_links::{
+        self,
+        prepared::{LinkState, LinkStatus},
+        ResolvedLink,
+    },
     properties, render,
 };
 use comrak::{nodes::NodeValue, options::BrokenLinkReference, parse_document, Arena};
@@ -17,7 +21,7 @@ pub struct Finding {
 /// evidence for this snapshot. Unknown and ambiguous targets do not prove absence.
 pub fn check(
     source: &str,
-    mut resolve: impl FnMut(&str, bool) -> (LinkStatus, String),
+    mut resolve: impl FnMut(&str, bool) -> (ResolvedLink, LinkState),
 ) -> Vec<Finding> {
     let mut report = Report {
         lines: render::markdown_line_offsets(source),
@@ -44,10 +48,34 @@ pub fn check(
     let arena = Arena::new();
     let root = parse_document(&arena, &parsed, &options);
     let mut footnotes = HashSet::new();
+    let mut literal = Vec::new();
+    let has_embeds = body.contains("![[");
     let links = document_links::links_from_ast(root, body, &parsed, &lines);
     for node in root.descendants() {
         let data = node.data.borrow();
         let pos = data.sourcepos;
+        if has_embeds
+            && matches!(
+                data.value,
+                NodeValue::Code(_)
+                    | NodeValue::CodeBlock(_)
+                    | NodeValue::HtmlInline(_)
+                    | NodeValue::HtmlBlock(_)
+            )
+        {
+            if let Some(range) = render::html_source_range(&lines, pos) {
+                literal.push(range);
+            }
+        }
+        if !matches!(
+            data.value,
+            NodeValue::CodeBlock(_)
+                | NodeValue::TableRow(false)
+                | NodeValue::FootnoteReference(_)
+                | NodeValue::Image(_)
+        ) {
+            continue;
+        }
         let Some(start) = lines.get(pos.start.line.saturating_sub(1)).copied() else {
             continue;
         };
@@ -96,17 +124,28 @@ pub fn check(
                 footnotes.insert(range);
             }
             NodeValue::Image(image) if !in_image_label(node) => {
-                report.link(shift(range, base), &image.url, false, &mut resolve);
+                report.link(shift(range, base), &image.url, false, true, &mut resolve);
             }
             _ => {}
         }
     }
     // Comrak treats raw wiki embeds separately from ordinary wikilinks.
-    if body.contains("![[") {
+    if has_embeds {
+        literal.sort_unstable_by_key(|range| range.start);
+        let mut before = 0;
         for span in crate::prose::prose_spans(body) {
             for captures in render::embed_regex().captures_iter(&body[span.clone()]) {
                 let found = captures.get(0).expect("whole embed");
                 let start = span.start + found.start();
+                while literal.get(before).is_some_and(|range| range.end <= start) {
+                    before += 1;
+                }
+                if literal
+                    .get(before)
+                    .is_some_and(|range| range.start <= start)
+                {
+                    continue;
+                }
                 let escapes = body.as_bytes()[..start]
                     .iter()
                     .rev()
@@ -118,17 +157,39 @@ pub fn check(
                         start + base..span.start + found.end() + base,
                         target,
                         true,
+                        false,
                         &mut resolve,
                     );
                 }
             }
         }
     }
-    for link in links {
+    let fallback = document_links::fallback_after_strict(
+        body,
+        &links,
+        |target| {
+            if is_external(target) {
+                return ResolvedLink {
+                    url: String::new(),
+                    status: "external",
+                    candidates: Vec::new(),
+                    heading: None,
+                    reason: None,
+                };
+            }
+            resolve(target, false).0
+        },
+        true,
+    );
+    for link in links
+        .into_iter()
+        .chain(fallback.into_iter().map(|(link, _)| link))
+    {
         report.link(
             shift(link.range, base),
             &link.target,
             link.wiki,
+            false,
             &mut resolve,
         );
     }
@@ -160,16 +221,28 @@ impl Report {
         range: Range<usize>,
         target: &str,
         wiki: bool,
-        resolve: &mut impl FnMut(&str, bool) -> (LinkStatus, String),
+        image: bool,
+        resolve: &mut impl FnMut(&str, bool) -> (ResolvedLink, LinkState),
     ) {
-        if !wiki && (document_links::is_external_url(target) || target.starts_with("//")) {
+        if !wiki && is_external(target) {
             return;
         }
-        let (status, reason) = resolve(target, wiki);
-        if status.is_missing() {
-            self.push(range, reason);
+        let (_, state) = resolve(target, wiki);
+        if state.status.is_missing() {
+            let message = if image {
+                format!("Image not found: {target}")
+            } else if state.status == LinkStatus::MissingFile {
+                format!("File not found: {target}")
+            } else {
+                state.reason
+            };
+            self.push(range, message);
         }
     }
+}
+
+fn is_external(target: &str) -> bool {
+    document_links::is_external_url(target) || target.starts_with("//")
 }
 
 fn shift(range: Range<usize>, base: usize) -> Range<usize> {

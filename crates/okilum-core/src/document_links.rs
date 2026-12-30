@@ -5,7 +5,7 @@ mod local_files;
 pub use indexed::IndexedResolver;
 mod paths;
 pub mod prepared;
-pub(crate) use paths::fallback_links;
+pub(crate) use paths::{fallback_after_strict, fallback_links};
 pub use paths::{markdown_path, parse_in_vault};
 
 use crate::{render, Resolution, Vault};

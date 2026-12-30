@@ -10,16 +10,12 @@ note: |-
 region: [0, 0, 1366, 768]
 ready_text: Release plan
 steps:
-  - id: open-palette
-    keys: [k]
-    mods: [ctrl]
-    wait: 0.5
-  - id: find-check-note
-    type: Check note
-    wait: 0.5
+  - id: open-document-actions
+    click: [1058, 69]
+    region: [740, 92, 610, 670]
     text: Check note
   - id: report-missing-document
-    keys: [Return]
+    click_word: {word: Check, region: [740, 92, 610, 670]}
     wait: 0.8
     text:
       - Line 3

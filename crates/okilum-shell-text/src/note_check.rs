@@ -37,10 +37,7 @@ pub fn check(source: &str, vault: &Vault, from: &str) -> Vec<Finding> {
         })
     })
     .with_local_files();
-    note_check::check(source, |target, wiki| {
-        let (_, state) = preparation.link(target, wiki);
-        (state.status, state.reason)
-    })
+    note_check::check(source, |target, wiki| preparation.link(target, wiki))
 }
 
 pub fn show(
@@ -69,7 +66,16 @@ pub fn show(
         dialog.child(
             list(rows.clone(), move |index, _, _| {
                 let finding = results[index].clone();
-                let label = format!("Line {} · {}", finding.line, finding.message);
+                let mut detail = finding
+                    .message
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if detail.len() > 240 {
+                    detail.truncate(detail.floor_char_boundary(240));
+                    detail.push('…');
+                }
+                let label = format!("Line {} · {detail}", finding.line);
                 let jump = jump.clone();
                 div()
                     .p_1()
@@ -93,19 +99,23 @@ pub fn show(
 /// A Reader finding can be on a line that has no rendered content, such
 /// as invalid frontmatter or a fence. Show that exact source without an edit lock.
 pub fn show_source(source: &str, finding: &Finding, window: &mut Window, cx: &mut App) {
-    let start = source[..finding.range.start]
+    let offset = finding.range.start;
+    let before = source.ceil_char_boundary(offset.saturating_sub(160));
+    let start = source[before..offset]
         .rfind(['\r', '\n'])
-        .map_or(0, |i| i + 1);
-    let end = source[finding.range.end..]
+        .map_or(before, |i| before + i + 1);
+    let limit = source.floor_char_boundary(source.len().min(offset.saturating_add(4096)));
+    let selection_end = finding.range.end.min(limit);
+    let end = source[selection_end..limit]
         .find(['\r', '\n'])
-        .map_or(source.len(), |i| finding.range.end + i);
+        .map_or(limit, |i| selection_end + i);
     let input = cx.new(|cx| {
         let mut input = EditorState::new(window, cx)
             .document_newlines(true)
             .soft_wrap(true);
         input.set_readonly(true, cx);
         input.set_value(source[start..end].to_owned(), window, cx);
-        input.set_selected_range(finding.range.start - start..finding.range.end - start, cx);
+        input.set_selected_range(offset - start..selection_end - start, cx);
         input
     });
     let title = format!("Line {}", finding.line);
