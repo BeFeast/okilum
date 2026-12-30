@@ -173,14 +173,19 @@
         {
           "path": "../patches/gpui_renderer_wgpu/0001-vulkan-only-instance-first.diff",
           "sha256": "f5badb0c9a47f24ae1321d47c6f38221072d0c3f1c1133e83b1c7969d0a68dca"
+        },
+        {
+          "path": "../patches/gpui_renderer_wgpu/0002-lazy-render-pipelines.diff",
+          "sha256": "f4843c70057846851a7e4cad209b9b454ffab0b7d146055fe60eb2de16af27e7"
         }
       ],
       "changed_files": [
+        "Cargo.toml",
         "src/wgpu_context.rs",
         "src/wgpu_renderer.rs"
       ],
       "generated_path": "vendor/gpui_renderer_wgpu-0.3.0",
-      "tree_sha256": "1eed59a7f3568aab8cf0bf68072dc4c8f211a4cd401dc2a9522090e4671e7de5"
+      "tree_sha256": "439d34323da8a3008c2a543d4c298943bc1024ee1bed3e96f1c663aad6be44db"
     }
   ]
 }

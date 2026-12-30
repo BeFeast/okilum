@@ -24,11 +24,21 @@ if [ "${GPUI_WGPU_ADAPTER_TESTS:-0}" = 1 ]; then
     skip=()
     filters+=(wgpu_atlas::)
 fi
-unset GPUI_DEVICE_ID GPUI_WGPU_VULKAN_FIRST
+unset GPUI_WGPU_LAZY_PIPELINES GPUI_WGPU_FIRST_FRAME GPUI_DEVICE_ID GPUI_WGPU_VULKAN_FIRST
 cargo test --manifest-path "$crate/Cargo.toml" \
   --config "patch.crates-io.gpui.path='$ROOT/vendor/gpui-0.3.0'" \
   --features test-support --lib -- "${filters[@]}" "${skip[@]}" 2>&1 | tee "$work/tests.log"
 for test in \
+    only_native_backends_other_than_gl_create_pipelines_lazily \
+    frames_create_only_the_pipelines_they_bind \
+    subpixel_sprites_use_the_mono_pipeline_without_dual_source_blending \
+    only_first_frame_pipelines_are_predicted \
+    worker_skips_busy_and_ready_slots \
+    failed_compile_retries_on_draw \
+    quit_and_present_during_compile_stop_the_worker \
+    alpha_mode_rebuild_starts_over_with_the_same_shaders \
+    pipelines_of_a_lost_device_are_released_and_created_again \
+    eager_pipelines_are_all_created_up_front \
     failed_vulkan_attempt_falls_back_to_every_backend \
     vulkan_choice_is_final_only_when_gl_cannot_outrank_it; do
     grep -q "$test ... ok" "$work/tests.log"
