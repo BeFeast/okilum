@@ -1096,6 +1096,65 @@ class UnpackedHelpers(unittest.TestCase):
             )
             self.assertEqual((share / '.unpacked-active').read_text(encoding='utf-8'), '8899\n')
 
+    def test_activate_unpacked_seal_failure_returns_false_and_apply_rolls_back(self):
+        import errno
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            share = root / 'okilum'
+            share.mkdir()
+            image = share / 'Okilum.AppImage'
+            old_bytes = b'\x7fELF' + b'\x00' * 4 + b'AI\x02' + b'old-payload'
+            image.write_bytes(old_bytes)
+            image.chmod(0o755)
+            # Existing previous unpacked build 8898.
+            prev_runtime = share / 'unpacked' / '8898' / 'usr' / 'bin' / 'okilum'
+            prev_runtime.parent.mkdir(parents=True)
+            prev_runtime.write_bytes(b'#!/bin/sh\n')
+            prev_runtime.chmod(0o755)
+            D.write_private_atomic(share / '.unpacked-active', '8898\n')
+
+            # 1. Direct activate_unpacked_from_stage returns False on seal OSError.
+            stage = root / 'stage-direct'
+            src = stage / 'unpacked-next'
+            runtime = src / 'usr' / 'bin' / 'okilum'
+            runtime.parent.mkdir(parents=True)
+            runtime.write_bytes(b'#!/bin/sh\n')
+            runtime.chmod(0o755)
+            with mock.patch.object(D, 'seal_unpacked_tree', side_effect=OSError(errno.ENOSPC, 'No space left on device')):
+                self.assertFalse(D.activate_unpacked_from_stage(image, 8899, stage))
+            self.assertFalse((share / 'unpacked' / '8899').exists())
+            self.assertEqual((share / '.unpacked-active').read_text(encoding='utf-8'), '8898\n')
+
+            # 2. Full apply() rolls back to previous.AppImage and raises Refused.
+            new_bytes = b'\x7fELF' + b'\x00' * 4 + b'AI\x02' + b'new-payload'
+            new_file = root / 'new.AppImage'
+            new_file.write_bytes(new_bytes)
+            sig_file = root / 'payload.sig'
+            sig_file.write_bytes(b'sig')
+            prov_file = root / 'provenance.json'
+            prov_file.write_bytes(b'{}')
+            release = {
+                'build': 8899,
+                'sha256': D.sha256(new_file),
+            }
+            settings = mock.Mock(image=image)
+
+            def fake_unpack(_img, st):
+                nxt = st / 'unpacked-next' / 'usr' / 'bin' / 'okilum'
+                nxt.parent.mkdir(parents=True, exist_ok=True)
+                nxt.write_bytes(b'#!/bin/sh\n')
+                nxt.chmod(0o755)
+                return True
+
+            with mock.patch.object(D, 'unpack_image_into_stage', side_effect=fake_unpack), \
+                 mock.patch.object(D, 'seal_unpacked_tree', side_effect=OSError(errno.ENOSPC, 'No space left on device')):
+                with self.assertRaises(D.Refused) as ctx:
+                    D.apply(settings, release, (new_file, sig_file, prov_file))
+            self.assertIn('restored previous AppImage', str(ctx.exception))
+            self.assertEqual(image.read_bytes(), old_bytes)
+            self.assertEqual((share / '.unpacked-active').read_text(encoding='utf-8'), '8898\n')
+
     def test_restore_without_previous_clears_active(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)

@@ -1761,6 +1761,148 @@ fn intact_legacy_tree_without_proof_starts_on_readonly_and_full_disk() {
     );
 }
 
+/// #4272 round 2: a process running from an unsealed `unpacked/<build>` tree
+/// (started by an old helper or old launcher) must not replace or unlink its
+/// own tree. `enter_managed` stays in that process and refreshes `okilum-launch`;
+/// the next start falls back to the AppImage, repairs and seals the tree, and
+/// the following start uses it.
+#[test]
+fn process_running_from_unsealed_tree_does_not_replace_it_and_next_start_repairs_it() {
+    const NAME: &str = "recovery::rollback_tests::\
+        process_running_from_unsealed_tree_does_not_replace_it_and_next_start_repairs_it";
+    const SELF_UNPACK: &str = "OKILUM_TEST_SELF_UNPACK";
+    if std::env::var_os(SELF_UNPACK).is_some() {
+        let home = PathBuf::from(std::env::var_os(CHILD).unwrap());
+        let image = PathBuf::from(std::env::var_os("APPIMAGE").unwrap());
+        let build: u64 = std::env::var("OKILUM_TEST_BUILD").unwrap().parse().unwrap();
+        let out = PathBuf::from(std::env::var_os("OUT").unwrap());
+        let entered = enter_managed(&home, &image, build, None);
+        assert!(
+            matches!(entered, EnterManaged::Continue(_)),
+            "enter_managed should stay in the unpacked process"
+        );
+        let published =
+            crate::installation::publish_managed_unpacked(&home, &image, build).unwrap();
+        let exe = fs::read_link("/proc/self/exe").unwrap();
+        fs::write(
+            out.join("self-unpack-result"),
+            format!(
+                "published={}\ndeleted={}\n",
+                published.is_some(),
+                exe.to_string_lossy().ends_with(" (deleted)")
+            ),
+        )
+        .unwrap();
+        return;
+    }
+
+    let _env = crate::unpacked::test_support::unpack_env_lock();
+    let install = Install::with_builds(RECORDED, SEALED_OLD, SEALED_NEW);
+    fs::remove_file(install.tree(SEALED_OLD).join(".okilum-tree")).unwrap();
+    // Simulate an older launcher still on disk before this start.
+    older_launcher(&install);
+    assert!(
+        !fs::read_to_string(launcher_path(&install.image))
+            .unwrap()
+            .contains("test \"$1\" -lt 8785"),
+        "precondition: old launcher does not know 8785"
+    );
+
+    // Put the real test binary inside unpacked/8785 so /proc/self/exe lives there.
+    let runtime = install.tree(SEALED_OLD).join("usr/bin/okilum");
+    let status = Command::new("cp")
+        .arg("-f")
+        .arg(std::env::current_exe().unwrap())
+        .arg(&runtime)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    type2(&install.image);
+    crate::installation::write_build_record(
+        &install.data(".appimage-build"),
+        SEALED_OLD,
+        &install.image,
+    )
+    .unwrap();
+    let source = install.dir.path().join("source-self-unpack");
+    copy(&format!("tree-{SEALED_OLD}"), &source);
+    fs::remove_file(source.join(".okilum-tree")).unwrap();
+    let ino_before = fs::symlink_metadata(install.tree(SEALED_OLD))
+        .unwrap()
+        .ino();
+
+    let output = Command::new(&runtime)
+        .args(["--exact", NAME, "--nocapture"])
+        .env(SELF_UNPACK, "1")
+        .env(CHILD, install.home())
+        .env("APPIMAGE", &install.image)
+        .env("OKILUM_TEST_BUILD", SEALED_OLD.to_string())
+        .env("OUT", install.dir.path())
+        .env("OKILUM_TEST_UNPACK_ROOT", &source)
+        .env("HOME", install.home())
+        .env("XDG_DATA_HOME", install.home().join(".local/share"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child failed: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = fs::read_to_string(install.dir.path().join("self-unpack-result")).unwrap();
+    assert_eq!(
+        report, "published=false\ndeleted=false\n",
+        "running from unsealed tree must not replace or unlink it"
+    );
+    assert_eq!(
+        fs::symlink_metadata(install.tree(SEALED_OLD))
+            .unwrap()
+            .ino(),
+        ino_before,
+        "tree inode must stay unchanged while running from it"
+    );
+    assert!(
+        !install.sealed(SEALED_OLD),
+        "tree stays unsealed until next start"
+    );
+    assert!(
+        fs::read_to_string(launcher_path(&install.image))
+            .unwrap()
+            .contains("test \"$1\" -lt 8785"),
+        "enter_managed must refresh okilum-launch to the new launcher"
+    );
+
+    // Next start through the refreshed launcher falls back to the AppImage.
+    copy(&format!("image-{SEALED_OLD}"), &install.image);
+    crate::installation::write_build_record(
+        &install.data(".appimage-build"),
+        SEALED_OLD,
+        &install.image,
+    )
+    .unwrap();
+    assert_eq!(
+        install.start(How::Launcher, &[], &NONE).unwrap_or_default(),
+        [format!("image-{SEALED_OLD}")],
+        "next start through refreshed launcher falls back to AppImage"
+    );
+
+    // Running from the AppImage (outside unpacked/8785) repairs and seals the tree.
+    assert!(publish_build(&install, SEALED_OLD).is_some());
+    assert!(install.sealed(SEALED_OLD));
+    copy(&format!("image-{SEALED_OLD}"), &install.image);
+    crate::installation::write_build_record(
+        &install.data(".appimage-build"),
+        SEALED_OLD,
+        &install.image,
+    )
+    .unwrap();
+    assert_eq!(
+        install.start(How::Launcher, &[], &NONE).unwrap_or_default(),
+        [format!("unpacked-{SEALED_OLD}")],
+        "following start uses the repaired sealed tree"
+    );
+}
+
 /// Everybody who comes from main has trees without that proof. Nothing gets slower:
 /// ordinary starts, a failed update, a good one and a manual restore all use them.
 #[test]

@@ -961,7 +961,10 @@ def activate_unpacked_from_stage(image, build, stage):
     runtime = src / 'usr' / 'bin' / 'okilum'
     if not runtime.is_file() or not os.access(runtime, os.X_OK):
         return False
-    seal_unpacked_tree(src, build)
+    try:
+        seal_unpacked_tree(src, build)
+    except OSError:
+        return False
     dest = image.parent / 'unpacked' / str(build)
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists():
