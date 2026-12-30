@@ -71,6 +71,47 @@ pub(super) fn notice_text([own, other]: &[Option<Notice>; 2]) -> Option<String> 
 }
 
 impl Reader {
+    pub(super) fn set_link_click_notice(&mut self, text: impl Into<String>) {
+        self.link_click_notice = Some(Notice::link_click(text));
+    }
+
+    pub(super) fn dismiss_link_click_notices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cleared = self.link_click_notice.take().is_some()
+            || self
+                .split
+                .as_mut()
+                .is_some_and(|split| split.other.link_click_notice.take().is_some());
+        if !cleared {
+            return;
+        }
+        self.pane.link_choices.clear();
+        self.displayed_notice = self.shown_notices();
+        self.displayed_choices.clear();
+        self.notice_generation = self.notice_generation.wrapping_add(1);
+        window.remove_notification::<LinkNotice>(cx);
+        if self.shown_notices().iter().flatten().next().is_some() {
+            self.sync_notice_toast(window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn shown_notices(&self) -> [Option<Notice>; 2] {
+        let own = self.link_click_notice.clone().or_else(|| {
+            self.link_notice
+                .clone()
+                .filter(|notice| !self.file_conflict_in_status(notice))
+        });
+        let other = self.split.as_ref().and_then(|split| {
+            split
+                .other
+                .link_click_notice
+                .clone()
+                .or_else(|| split.other.notice.clone())
+        });
+        [own, other]
+    }
+
     fn sync_recovery_toast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let recovery = (self.pane.recovery_offer
             && !self.pane.recovery_dismissed
@@ -216,18 +257,8 @@ impl Reader {
         crate::updater::ready_notice(window, cx);
         self.sync_recovery_toast(window, cx);
         self.sync_deleted_notice(window, cx);
-        // File conflicts already have actions in the bottom line. A second,
-        // persistent toast can cover Close, keeping draft in a narrow pane.
-        let own = self
-            .link_notice
-            .clone()
-            .filter(|notice| !self.file_conflict_in_status(notice));
-        // Each notice belongs to its pane (#4430); this one is not active.
-        let other = self
-            .split
-            .as_ref()
-            .and_then(|split| split.other.notice.clone());
-        let notice = [own, other];
+        let notice = self.shown_notices();
+        let transient = notice.iter().flatten().any(|n| n.link_click);
         let choices = self.pane.link_choices.clone();
         if notice == self.displayed_notice && choices == self.displayed_choices {
             return;
@@ -247,61 +278,76 @@ impl Reader {
                     let reader = cx.weak_entity();
                     let dismissed = notice.clone();
                     let actions_reader = reader.clone();
+                    let mut toast = Notification::new()
+                        .id::<LinkNotice>()
+                        .message(message)
+                        .content(move |_, _, _| {
+                            let reader = actions_reader.clone();
+                            v_flex()
+                                .gap_1()
+                                .children(choices.iter().enumerate().map(|(i, (path, heading))| {
+                                    let reader = reader.clone();
+                                    let path = path.clone();
+                                    let heading = heading.clone();
+                                    Button::new(("reader-link-choice", i))
+                                        .small()
+                                        .label(path.clone())
+                                        .on_click(move |_, window, cx| {
+                                            let _ = reader.update(cx, |this, cx| {
+                                                if this.notice_generation == generation {
+                                                    this.open_note_at(
+                                                        &path,
+                                                        None,
+                                                        heading.as_deref(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            });
+                                        })
+                                }))
+                                .into_any_element()
+                        })
+                        .placement(Anchor::BottomRight)
+                        .py_2();
+                    toast = if transient {
+                        toast.timeout(Duration::from_secs(8)).autohide(true)
+                    } else {
+                        toast.autohide(false)
+                    };
                     window.push_notification(
-                        Notification::new()
-                            .id::<LinkNotice>()
-                            .message(message)
-                            .content(move |_, _, _| {
-                                let reader = actions_reader.clone();
-                                v_flex()
-                                    .gap_1()
-                                    .children(choices.iter().enumerate().map(
-                                        |(i, (path, heading))| {
-                                            let reader = reader.clone();
-                                            let path = path.clone();
-                                            let heading = heading.clone();
-                                            Button::new(("reader-link-choice", i))
-                                                .small()
-                                                .label(path.clone())
-                                                .on_click(move |_, window, cx| {
-                                                    let _ = reader.update(cx, |this, cx| {
-                                                        if this.notice_generation == generation {
-                                                            this.open_note_at(
-                                                                &path,
-                                                                None,
-                                                                heading.as_deref(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        }
-                                                    });
-                                                })
-                                        },
-                                    ))
-                                    .into_any_element()
-                            })
-                            .placement(Anchor::BottomRight)
-                            .py_2()
-                            .autohide(false)
-                            .on_close(move |_, cx| {
-                                let _ = reader.update(cx, |this, cx| {
-                                    if this.notice_generation != generation {
-                                        return;
-                                    }
-                                    let [own, other] = &dismissed;
-                                    if own.is_some() && this.link_notice == *own {
+                        toast.on_close(move |_, cx| {
+                            let _ = reader.update(cx, |this, cx| {
+                                if this.notice_generation != generation {
+                                    return;
+                                }
+                                let [own, other] = &dismissed;
+                                if let Some(shown) = own {
+                                    if shown.link_click {
+                                        if this.link_click_notice.as_ref() == Some(shown) {
+                                            this.link_click_notice = None;
+                                            this.pane.link_choices.clear();
+                                        }
+                                    } else if this.link_notice.as_ref() == Some(shown) {
                                         this.link_notice = None;
                                         this.pane.link_choices.clear();
-                                        cx.notify();
                                     }
-                                    if let Some(split) = this.split.as_mut() {
-                                        if other.is_some() && split.other.notice == *other {
+                                }
+                                if let Some(split) = this.split.as_mut() {
+                                    if let Some(shown) = other {
+                                        if shown.link_click {
+                                            if split.other.link_click_notice.as_ref() == Some(shown)
+                                            {
+                                                split.other.link_click_notice = None;
+                                            }
+                                        } else if split.other.notice.as_ref() == Some(shown) {
                                             split.other.notice = None;
-                                            cx.notify();
                                         }
                                     }
-                                });
-                            }),
+                                }
+                                cx.notify();
+                            });
+                        }),
                         cx,
                     );
                 }

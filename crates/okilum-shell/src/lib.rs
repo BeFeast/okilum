@@ -695,6 +695,7 @@ struct Reader {
     /// Transient "− 110% + Reset" overlay after a note text zoom (#1652).
     zoom_hud: reader_text_zoom::Hud,
     link_notice: Option<reader_toast::Notice>,
+    link_click_notice: Option<reader_toast::Notice>,
     displayed_deleted_notice: Option<(String, reader_deleted_note::Disk)>,
     deleted_notice_generation: u64,
     /// «Save the deleted note?» is open; a second navigation does not stack another.

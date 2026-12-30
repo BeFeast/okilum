@@ -453,12 +453,9 @@ impl Reader {
                     }
                 }
                 if let Some(line) = unplaced_line {
-                    this.link_notice = Some(
-                        format!(
-                            "Line {line} can\u{2019}t be shown in the reading view. Edit the note to go to it."
-                        )
-                        .into(),
-                    );
+                    this.set_link_click_notice(format!(
+                        "Line {line} can\u{2019}t be shown in the reading view. Edit the note to go to it."
+                    ));
                     cx.notify();
                 }
                 });

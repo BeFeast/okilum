@@ -16,6 +16,9 @@ impl ReaderView<'_> {
     pub fn link_notice_ref(&self) -> Option<&Notice> {
         self.reader.link_notice.as_ref()
     }
+    pub fn link_click_notice_ref(&self) -> Option<&Notice> {
+        self.reader.link_click_notice.as_ref()
+    }
 }
 
 impl ReaderMut<'_, '_> {
@@ -41,5 +44,8 @@ impl ReaderMut<'_, '_> {
     }
     pub fn set_notice(&mut self, notice: Notice) {
         self.reader.link_notice = Some(notice);
+    }
+    pub fn set_link_click_notice(&mut self, notice: impl Into<String>) {
+        self.reader.set_link_click_notice(notice);
     }
 }

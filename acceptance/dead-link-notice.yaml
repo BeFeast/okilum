@@ -1,0 +1,46 @@
+# Issue #4557: a link-click notice auto-dismisses; a second dead link shows again.
+appearance: light
+open: docs/source.md
+note: |
+  # Starter
+
+  This starter is not the source note.
+generate:
+  - path: docs/source.md
+    kind: text
+    text: |
+      # Dead Link Notice
+
+      [Missing Folder](Nope/)
+
+      [Still Missing](Nowhere/)
+preferences:
+  note_open_mode: read
+rig:
+  persistent_pointer: true
+region: [280, 90, 900, 540]
+ready_text: Dead Link Notice
+wait_for_vault: 30
+steps:
+  - id: links-visible
+    text: Still Missing
+  - id: pointer-away
+    hover: [950, 450]
+    wait: 1
+    region: [280, 90, 800, 540]
+    text: Missing Folder
+  - id: first-missing-link
+    click_word: {word: Missing, region: [280, 90, 800, 540]}
+    wait: 1.5
+    region: &notice [700, 580, 660, 180]
+    text: Folder not found
+  - id: pointer-away-after-first
+    hover: [950, 450]
+    wait: 9
+    region: *notice
+    text_absent: Folder not found
+  - id: second-missing-link
+    click_word: {word: Still, region: [280, 90, 800, 540]}
+    wait: 1.5
+    region: *notice
+    text: Folder not found

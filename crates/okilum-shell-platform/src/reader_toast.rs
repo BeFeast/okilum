@@ -24,6 +24,8 @@ static NEXT_NOTICE: AtomicU64 = AtomicU64::new(1);
 pub struct Notice {
     pub text: String,
     occurrence: u64,
+    /// Answers a click on a link; auto-dismisses in the Reader overlay (#4557).
+    pub link_click: bool,
 }
 
 impl Notice {
@@ -31,6 +33,15 @@ impl Notice {
         Self {
             text: text.into(),
             occurrence: NEXT_NOTICE.fetch_add(1, Ordering::Relaxed),
+            link_click: false,
+        }
+    }
+
+    pub fn link_click(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            occurrence: NEXT_NOTICE.fetch_add(1, Ordering::Relaxed),
+            link_click: true,
         }
     }
 }

@@ -26,7 +26,7 @@ impl Reader {
                         .map(okilum_core::vault::note_path)
                 });
                 let Some(relative) = target else {
-                    this.link_notice = Some("This chat file is outside the current vault.".into());
+                    this.set_link_click_notice("This chat file is outside the current vault.");
                     cx.notify();
                     return;
                 };
