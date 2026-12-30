@@ -302,42 +302,39 @@ impl FailedUpdateTracker {
         }
     }
 
-    /// Reload a persisted failure record (e.g. forwarded from a second launch)
-    /// without resurrecting an already-acknowledged notice. When `expected_stage`
-    /// is supplied and disagrees with the persisted stage, treats the forward
-    /// as stale and leaves the current state untouched (#4314).
+    /// Take over a rollback that a second launch forwarded. `None`: the record
+    /// has moved on since, so the request is stale and nothing may change.
+    /// Without a stage the sender could not store or name the event; it is
+    /// real all the same, and the failed build is unknown (#4314).
     pub fn reload_after_forwarded_rollback(
         &self,
         expected_stage: Option<&str>,
         path: Option<&Path>,
-    ) -> RollbackEventOutcome {
-        if let Some(existing) = path.and_then(FailedUpdate::load) {
-            if expected_stage.is_some() && existing.stage.as_deref() != expected_stage {
-                let known = self.record.lock().unwrap().is_some();
-                return RollbackEventOutcome {
-                    identity_known: known,
-                    show_notice: false,
-                };
-            }
-            let show_notice = existing.notice_unread;
-            *self.record.lock().unwrap() = Some(existing);
-            self.unread.store(show_notice, Ordering::Release);
-            RollbackEventOutcome {
-                identity_known: true,
-                show_notice,
-            }
-        } else if self.record.lock().unwrap().is_some() {
-            RollbackEventOutcome {
-                identity_known: true,
-                show_notice: self.unread.load(Ordering::Acquire),
-            }
-        } else {
+    ) -> Option<RollbackEventOutcome> {
+        let Some(expected) = expected_stage else {
             self.unread.store(true, Ordering::Release);
-            RollbackEventOutcome {
+            return Some(RollbackEventOutcome {
                 identity_known: false,
                 show_notice: true,
-            }
-        }
+            });
+        };
+        let existing = path
+            .and_then(FailedUpdate::load)
+            .filter(|existing| existing.stage.as_deref() == Some(expected))?;
+        let show_notice = existing.notice_unread;
+        *self.record.lock().unwrap() = Some(existing);
+        self.unread.store(show_notice, Ordering::Release);
+        Some(RollbackEventOutcome {
+            identity_known: true,
+            show_notice,
+        })
+    }
+
+    /// The event name to forward: only when the stored record is of this event.
+    pub fn stored_event_id(stage: &Path, path: Option<&Path>) -> Option<String> {
+        let id = FailedUpdate::stage_event_id(stage)?;
+        let stored = path.and_then(FailedUpdate::load)?;
+        (stored.stage.as_deref() == Some(id.as_str())).then_some(id)
     }
 
     /// Load a persisted failure record at startup. Returns `true` when an
@@ -383,7 +380,19 @@ impl FailedUpdateTracker {
             })
         };
         if let (Some(failed), Some(path)) = (updated, path) {
-            let _ = failed.save(path);
+            // Another start may have stored a newer rollback meanwhile, or a
+            // confirmed update removed the record: this event is not theirs.
+            let read = |stored: FailedUpdate| {
+                let unread = stored.notice_unread;
+                stored
+                    == FailedUpdate {
+                        notice_unread: unread,
+                        ..failed.clone()
+                    }
+            };
+            if FailedUpdate::load(path).is_some_and(read) {
+                let _ = failed.save(path);
+            }
         }
     }
 
@@ -851,7 +860,9 @@ mod tests {
         // Forwarded delivery after user already closed the notice must NOT resurrect unread.
         let stage_id = FailedUpdate::stage_event_id(stage.path());
         let t_fwd = FailedUpdateTracker::new();
-        let ev_fwd = t_fwd.reload_after_forwarded_rollback(stage_id.as_deref(), Some(&record));
+        let ev_fwd = t_fwd
+            .reload_after_forwarded_rollback(stage_id.as_deref(), Some(&record))
+            .unwrap();
         assert!(ev_fwd.identity_known && !ev_fwd.show_notice);
         assert!(
             !t_fwd.notice_unread(),
@@ -877,7 +888,56 @@ mod tests {
 
         // A delayed forward for the older stage1 does not clobber stage2.
         let ev_stale = t.reload_after_forwarded_rollback(stage_id.as_deref(), Some(&record));
-        assert!(!ev_stale.show_notice);
+        assert_eq!(ev_stale, None);
         assert!(t.notice_unread());
+    }
+
+    #[test]
+    fn closing_an_older_message_keeps_a_newer_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join(RECORD_FILE);
+        let stage = |build, sha| {
+            let stage = tempfile::Builder::new()
+                .prefix(".okilum-update-")
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir_in(dir.path())
+                .unwrap();
+            let release = serde_json::to_vec(&sample_release(build, sha, '1')).unwrap();
+            fs::write(stage.path().join("expected.json"), release).unwrap();
+            stage
+        };
+        let (a, b) = (stage(8761, 'a'), stage(8762, 'b'));
+        let running = FailedUpdateTracker::new();
+        running.record_rollback(Some(a.path()), Some(&record));
+        // The start after rollback B stores it; A is closed before B arrives.
+        FailedUpdateTracker::new().record_rollback(Some(b.path()), Some(&record));
+        let id = FailedUpdateTracker::stored_event_id(b.path(), Some(&record));
+        running.acknowledge(Some(&record));
+        let event = running.reload_after_forwarded_rollback(id.as_deref(), Some(&record));
+        assert!(event.is_some_and(|event| event.identity_known && event.show_notice));
+        assert_eq!(running.current().unwrap().build, 8762);
+
+        // A confirmed update removed the record: a late close or forward of B
+        // neither writes it back nor counts as a new rollback.
+        clear(&record).unwrap();
+        running.acknowledge(Some(&record));
+        assert!(!record.exists());
+        let late = running.reload_after_forwarded_rollback(id.as_deref(), Some(&record));
+        assert_eq!(late, None);
+    }
+
+    #[test]
+    fn rollback_that_could_not_be_stored_is_still_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join(".okilum-update-x");
+        let record = dir.path().join(RECORD_FILE);
+        let mut older = FailedUpdate::from_release(&sample_release(8761, 'a', '1'));
+        older.stage = Some(".okilum-update-older".into());
+        older.notice_unread = false;
+        older.save(&record).unwrap();
+        let id = FailedUpdateTracker::stored_event_id(&stage, Some(&record));
+        assert_eq!(id, None);
+        let event = FailedUpdateTracker::new().reload_after_forwarded_rollback(None, Some(&record));
+        assert!(event.is_some_and(|event| !event.identity_known && event.show_notice));
     }
 }

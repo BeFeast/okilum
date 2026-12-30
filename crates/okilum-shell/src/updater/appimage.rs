@@ -87,12 +87,11 @@ pub(super) fn ready_package() -> Option<String> {
 pub(super) fn ready() -> bool {
     GUARD.is_ready()
 }
-fn apply_rollback_event(
-    load: impl FnOnce() -> (
-        Option<okilum_appimage::FailedUpdate>,
-        okilum_appimage::RollbackEventOutcome,
-    ),
-) {
+/// The record is in the tracker already, so a check decides by it from here on;
+/// GUARD then stops the one that decided before. No file is read under GUARD.
+fn apply_rollback_event(ev: okilum_appimage::RollbackEventOutcome) {
+    let failed = FAILED.current().filter(|_| ev.identity_known);
+    let load = || (failed, ev);
     if okilum_appimage::handle_rollback_event(&GUARD, RESTART.requested(), load, |o, ev| {
         match o.status {
             RefuseStatus::Keep => {}
@@ -114,16 +113,12 @@ fn apply_rollback_event(
     }
 }
 fn start_rolled_back(stage: Option<PathBuf>) {
-    apply_rollback_event(|| {
-        let ev = FAILED.record_rollback(stage.as_deref(), failed_path().as_deref());
-        (FAILED.current(), ev)
-    });
+    apply_rollback_event(FAILED.record_rollback(stage.as_deref(), failed_path().as_deref()));
 }
 pub(crate) fn start_rolled_back_forwarded(stage: Option<&str>) {
-    apply_rollback_event(|| {
-        let ev = FAILED.reload_after_forwarded_rollback(stage, failed_path().as_deref());
-        (FAILED.current(), ev)
-    });
+    if let Some(ev) = FAILED.reload_after_forwarded_rollback(stage, failed_path().as_deref()) {
+        apply_rollback_event(ev);
+    }
 }
 
 /// The helper refused the update before the swap: the installed version simply
@@ -171,7 +166,9 @@ pub(crate) fn rolled_back_at_launch() -> bool {
 }
 pub(crate) fn rolled_back_stage() -> Option<String> {
     match LAUNCH_NOTICE.lock().unwrap().as_ref()? {
-        LaunchNotice::RolledBack(Some(p)) => okilum_appimage::FailedUpdate::stage_event_id(p),
+        LaunchNotice::RolledBack(Some(stage)) => {
+            FailedUpdateTracker::stored_event_id(stage, failed_path().as_deref())
+        }
         _ => None,
     }
 }
