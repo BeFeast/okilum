@@ -94,7 +94,28 @@ fn path_without_systemd(bin: &Path) -> String {
 }
 
 fn short_grace_script() -> String {
-    apply_script().replace("display_poll_sleep=0.5", "display_poll_sleep=0.05")
+    apply_script()
+        .replace("display_poll_sleep=0.5", "display_poll_sleep=0.05")
+        .replace("display_unknown_polls=20", "display_unknown_polls=4")
+        .replace("display_active_polls=120", "display_active_polls=6")
+}
+
+/// Install a `python3` wrapper in `bin` that delegates to `/usr/bin/python3`
+/// and touches `failed_marker` whenever the display probe exits 42 (refused).
+fn install_python3_probe_wrapper(bin: &Path, failed_marker: &Path) {
+    let real_py = if Path::new("/usr/bin/python3").exists() {
+        "/usr/bin/python3"
+    } else {
+        "/bin/python3"
+    };
+    executable(
+        &bin.join("python3"),
+        format!(
+            "#!/bin/sh\n\"{real_py}\" \"$@\"\nrc=$?\nif [ \"$rc\" -eq 42 ]; then : > \"{}\"; fi\nexit \"$rc\"\n",
+            failed_marker.display()
+        )
+        .as_bytes(),
+    );
 }
 
 #[test]
@@ -345,15 +366,28 @@ fn short_display_hiccup_is_not_treated_as_logout() {
 
     let bin = fake_bin_dir(dir.path(), &dialog_marker, None, None);
     let path_env = path_without_systemd(&bin);
+    let first_check_failed = dir.path().join("first-check-failed");
+    install_python3_probe_wrapper(&bin, &first_check_failed);
 
-    // Socket is initially absent (hiccup) and reappears after 120 ms.
+    // Deterministic sync (#4303 P3): bind the socket only AFTER the helper was
+    // observed to fail its first display check (exit 42).
     let sock_for_thread = sock_path.clone();
+    let marker_for_thread = first_check_failed.clone();
     let rebind = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(120));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !marker_for_thread.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "helper never ran a failing display check"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         UnixListener::bind(&sock_for_thread).unwrap()
     });
 
-    let script = apply_script().replace("display_poll_sleep=0.5", "display_poll_sleep=0.1");
+    let script = apply_script()
+        .replace("display_poll_sleep=0.5", "display_poll_sleep=0.1")
+        .replace("display_unknown_polls=20", "display_unknown_polls=15");
     let log = File::create(stage.path().join("apply.log")).unwrap();
     let status = Command::new("/bin/sh")
         .env("PATH", &path_env)
@@ -874,6 +908,68 @@ fn hanging_loginctl_and_systemctl_are_bounded_by_timeout_and_never_block() {
         "hanging bus commands were not bounded by timeout (took {:?})",
         elapsed
     );
+
+    // Subcase B (P3): when `timeout` is absent from PATH, loginctl and systemctl
+    // must NOT be called at all; session control is "unknown" and update commits.
+    let dir2 = tempfile::tempdir().unwrap();
+    let target2 = dir2.path().join("Okilum.AppImage");
+    let bus_called = dir2.path().join("bus-called");
+    let dialog_marker2 = dir2.path().join("dialog-ran-2");
+    executable(&target2, b"#!/bin/sh\nexit 0\n");
+    let orig_sha2 = sha(&target2).unwrap();
+    let stage2 = stage_directory(&target2).unwrap();
+    fs::hard_link(&target2, stage2.path().join("previous.AppImage")).unwrap();
+    executable(
+        &stage2.path().join("new.AppImage"),
+        b"#!/bin/sh\nprintf 'ok\\n' > \"$OKILUM_APPIMAGE_UPDATE_RECEIPT/started\"\nexit 0\n",
+    );
+    let new_sha2 = sha(&stage2.path().join("new.AppImage")).unwrap();
+
+    let bin2 = fake_bin_dir(
+        dir2.path(),
+        &dialog_marker2,
+        Some(&format!(
+            "#!/bin/sh\n: > \"{}\"\nsleep 15\n",
+            bus_called.display()
+        )),
+        Some(&format!(
+            "#!/bin/sh\n: > \"{}\"\nsleep 15\n",
+            bus_called.display()
+        )),
+    );
+    let path_no_timeout = path_without_systemd(&bin2);
+    let _ = fs::remove_file(bin2.join("timeout"));
+
+    let log2 = File::create(stage2.path().join("apply.log")).unwrap();
+    let status2 = Command::new("/bin/sh")
+        .env("PATH", &path_no_timeout)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("WAYLAND_DISPLAY", "wayland-0")
+        .env("XDG_SESSION_ID", "42")
+        .env_remove("DISPLAY")
+        .args([
+            "-c",
+            &short_grace_script(),
+            "okilum-appimage-update",
+            "2147483647",
+        ])
+        .arg(&target2)
+        .arg(stage2.path())
+        .arg(&new_sha2)
+        .arg(&orig_sha2)
+        .stdout(log2.try_clone().unwrap())
+        .stderr(log2)
+        .status()
+        .unwrap();
+    let apply_log2 = fs::read_to_string(stage2.path().join("apply.log")).unwrap_or_default();
+    assert!(
+        status2.success() && stage2.path().join("completed").exists(),
+        "without timeout, update must still commit; log:\n{apply_log2}"
+    );
+    assert!(
+        !bus_called.exists(),
+        "without timeout, loginctl/systemctl must never be called"
+    );
 }
 
 #[test]
@@ -1084,4 +1180,321 @@ fn logout_after_replacement_not_recorded_as_failed_build_while_real_failure_is()
             ReleasePolicy::SkipFailedAuto
         );
     }
+}
+
+#[test]
+fn compositor_away_for_8s_in_active_session_still_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime_dir = dir.path().join("runtime");
+    fs::create_dir(&runtime_dir).unwrap();
+    let sock_path = runtime_dir.join("wayland-0");
+
+    let target = dir.path().join("Okilum.AppImage");
+    let dialog_marker = dir.path().join("dialog-ran");
+    executable(&target, b"#!/bin/sh\nexit 0\n");
+    let original_sha = sha(&target).unwrap();
+
+    let stage = stage_directory(&target).unwrap();
+    fs::hard_link(&target, stage.path().join("previous.AppImage")).unwrap();
+    executable(
+        &stage.path().join("new.AppImage"),
+        b"#!/bin/sh\nprintf 'ok\\n' > \"$OKILUM_APPIMAGE_UPDATE_RECEIPT/started\"\nexit 0\n",
+    );
+    let new_sha = sha(&stage.path().join("new.AppImage")).unwrap();
+
+    let bin = fake_bin_dir(
+        dir.path(),
+        &dialog_marker,
+        Some("#!/bin/sh\necho 'State=active'\nexit 0\n"),
+        None,
+    );
+    let first_check_failed = dir.path().join("first-check-failed");
+    install_python3_probe_wrapper(&bin, &first_check_failed);
+    let path_env = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let sock_for_thread = sock_path.clone();
+    let marker_for_thread = first_check_failed.clone();
+    let rebind = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !marker_for_thread.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "helper never observed initial display outage"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_secs(8));
+        UnixListener::bind(&sock_for_thread).unwrap()
+    });
+
+    // Use real production apply_script() (60 s active-session window).
+    let log = File::create(stage.path().join("apply.log")).unwrap();
+    let status = Command::new("/bin/sh")
+        .env("PATH", &path_env)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("WAYLAND_DISPLAY", "wayland-0")
+        .env("XDG_SESSION_ID", "11")
+        .env_remove("DISPLAY")
+        .args(["-c", apply_script(), "okilum-appimage-update", "2147483647"])
+        .arg(&target)
+        .arg(stage.path())
+        .arg(&new_sha)
+        .arg(&original_sha)
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .status()
+        .unwrap();
+    let _listener = rebind.join().unwrap();
+    let apply_log = fs::read_to_string(stage.path().join("apply.log")).unwrap_or_default();
+    assert!(
+        status.success() && stage.path().join("completed").exists(),
+        "8s compositor outage in an active session must still commit; log:\n{apply_log}"
+    );
+}
+
+#[test]
+fn other_session_ends_while_display_lives_still_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime_dir = dir.path().join("runtime");
+    fs::create_dir(&runtime_dir).unwrap();
+    let sock_path = runtime_dir.join("wayland-0");
+    let _listener = UnixListener::bind(&sock_path).unwrap();
+
+    let target = dir.path().join("Okilum.AppImage");
+    let dialog_marker = dir.path().join("dialog-ran");
+    executable(&target, b"#!/bin/sh\nexit 0\n");
+    let original_sha = sha(&target).unwrap();
+
+    let stage = stage_directory(&target).unwrap();
+    fs::hard_link(&target, stage.path().join("previous.AppImage")).unwrap();
+    executable(
+        &stage.path().join("new.AppImage"),
+        b"#!/bin/sh\nprintf 'ok\\n' > \"$OKILUM_APPIMAGE_UPDATE_RECEIPT/started\"\nexit 0\n",
+    );
+    let new_sha = sha(&stage.path().join("new.AppImage")).unwrap();
+
+    // First call (initial snapshot after fd 8 gate) returns State=active;
+    // subsequent calls return State=closing while the display stays live.
+    let init_seen = dir.path().join("init-seen");
+    let loginctl_script = format!(
+        "#!/bin/sh\nif [ ! -f \"{}\" ]; then : > \"{}\"; echo 'State=active'; else echo 'State=closing'; fi\nexit 0\n",
+        init_seen.display(),
+        init_seen.display()
+    );
+    let bin = fake_bin_dir(dir.path(), &dialog_marker, Some(&loginctl_script), None);
+    let path_env = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let script = apply_script()
+        .replace("display_poll_sleep=0.5", "display_poll_sleep=0.05")
+        .replace("display_ended_live_polls=10", "display_ended_live_polls=4");
+    let log = File::create(stage.path().join("apply.log")).unwrap();
+    let status = Command::new("/bin/sh")
+        .env("PATH", &path_env)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("WAYLAND_DISPLAY", "wayland-0")
+        .env("XDG_SESSION_ID", "12")
+        .env_remove("DISPLAY")
+        .args(["-c", &script, "okilum-appimage-update", "2147483647"])
+        .arg(&target)
+        .arg(stage.path())
+        .arg(&new_sha)
+        .arg(&original_sha)
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .status()
+        .unwrap();
+    let apply_log = fs::read_to_string(stage.path().join("apply.log")).unwrap_or_default();
+    assert!(
+        status.success() && stage.path().join("completed").exists(),
+        "another session ending while the display stays live must let the update proceed; log:\n{apply_log}"
+    );
+}
+
+#[test]
+fn active_session_with_display_that_never_returns_stops_before_swap() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime_dir = dir.path().join("runtime");
+    fs::create_dir(&runtime_dir).unwrap();
+
+    let target = dir.path().join("Okilum.AppImage");
+    let new_marker = dir.path().join("new-ran");
+    let dialog_marker = dir.path().join("dialog-ran");
+    executable(&target, b"#!/bin/sh\nexit 0\n");
+    let orig_bytes = fs::read(&target).unwrap();
+    let original_sha = sha(&target).unwrap();
+
+    let stage = stage_directory(&target).unwrap();
+    fs::hard_link(&target, stage.path().join("previous.AppImage")).unwrap();
+    executable(
+        &stage.path().join("new.AppImage"),
+        format!("#!/bin/sh\n: > \"{}\"\nexit 101\n", new_marker.display()).as_bytes(),
+    );
+    let new_sha = sha(&stage.path().join("new.AppImage")).unwrap();
+
+    let bin = fake_bin_dir(
+        dir.path(),
+        &dialog_marker,
+        Some("#!/bin/sh\necho 'State=active'\nexit 0\n"),
+        None,
+    );
+    let path_env = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let log = File::create(stage.path().join("apply.log")).unwrap();
+    let status = Command::new("/bin/sh")
+        .env("PATH", &path_env)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("WAYLAND_DISPLAY", "wayland-0")
+        .env("XDG_SESSION_ID", "13")
+        .env_remove("DISPLAY")
+        .args([
+            "-c",
+            &short_grace_script(),
+            "okilum-appimage-update",
+            "2147483647",
+        ])
+        .arg(&target)
+        .arg(stage.path())
+        .arg(&new_sha)
+        .arg(&original_sha)
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .status()
+        .unwrap();
+    let apply_log = fs::read_to_string(stage.path().join("apply.log")).unwrap_or_default();
+    assert!(
+        status.success() && fs::read(&target).unwrap() == orig_bytes,
+        "active session with permanently gone display must stop before swap; log:\n{apply_log}"
+    );
+    assert_eq!(fs::metadata(&target).unwrap().nlink(), 1);
+    assert!(!new_marker.exists());
+    assert!(!dialog_marker.exists());
+    assert!(!apply_log.contains("Applied;"));
+}
+
+#[test]
+fn unpack_failure_after_logout_restores_without_launching_or_recording_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime_dir = dir.path().join("runtime");
+    fs::create_dir(&runtime_dir).unwrap();
+    let sock_path = runtime_dir.join("wayland-0");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let target = dir.path().join("Okilum.AppImage");
+    let orig_marker = dir.path().join("orig-ran");
+    let dialog_marker = dir.path().join("dialog-ran");
+    executable(
+        &target,
+        format!("#!/bin/sh\n: > \"{}\"\nexit 0\n", orig_marker.display()).as_bytes(),
+    );
+    let orig_bytes = fs::read(&target).unwrap();
+    let original_sha = sha(&target).unwrap();
+
+    let stage = stage_directory(&target).unwrap();
+    fs::hard_link(&target, stage.path().join("previous.AppImage")).unwrap();
+    // Write a fake Type-2 AppImage header (\x7fELF....AI\x02) that fails --appimage-extract.
+    let mut bad_appimage = b"\x7fELF0000AI\x02".to_vec();
+    bad_appimage.extend_from_slice(b"not-a-real-elf-will-fail-extract");
+    executable(&stage.path().join("new.AppImage"), &bad_appimage);
+    crate::atomic_receipt(&stage.path().join("expected-build"), b"8902\n").unwrap();
+    let new_sha = sha(&stage.path().join("new.AppImage")).unwrap();
+
+    let bin = fake_bin_dir(dir.path(), &dialog_marker, None, None);
+    let path_env = path_without_systemd(&bin);
+
+    // Drop the display right before unpack fails by injecting a hook right after `mv`.
+    let drop_hook = format!(
+        "mv -f -- \"$stage/new.AppImage\" \"$target\"\nrm -f -- \"{}\"\n",
+        sock_path.display()
+    );
+    let script = short_grace_script().replace(
+        "mv -f -- \"$stage/new.AppImage\" \"$target\" || refuse_failed_write 'Could not replace AppImage; refusing apply' \"$@\"",
+        &drop_hook,
+    );
+    drop(listener);
+    // Rebind so pre-swap check passes; the hook unlinks the socket right after `mv`.
+    let _listener2 = UnixListener::bind(&sock_path).unwrap();
+
+    let log = File::create(stage.path().join("apply.log")).unwrap();
+    let status = Command::new("/bin/sh")
+        .env("PATH", &path_env)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("WAYLAND_DISPLAY", "wayland-0")
+        .env_remove("DISPLAY")
+        .env_remove("XDG_SESSION_ID")
+        .args(["-c", &script, "okilum-appimage-update", "2147483647"])
+        .arg(&target)
+        .arg(stage.path())
+        .arg(&new_sha)
+        .arg(&original_sha)
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .status()
+        .unwrap();
+    let apply_log = fs::read_to_string(stage.path().join("apply.log")).unwrap_or_default();
+    assert!(
+        status.success(),
+        "unpack failure after logout must exit cleanly; log:\n{apply_log}"
+    );
+    assert_eq!(fs::read(&target).unwrap(), orig_bytes);
+    assert!(
+        !orig_marker.exists(),
+        "relaunch_previous must not launch old build without a display; log:\n{apply_log}"
+    );
+    assert!(!dialog_marker.exists());
+    assert!(stage.path().join("stopped-on-logout").is_file());
+    assert_eq!(FailedUpdate::from_rolled_back_stage(stage.path()), None);
+}
+
+#[test]
+fn applying_phase_recovery_without_marker_is_interruption_not_failed_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("Okilum.AppImage");
+    let rolled_back_seen = dir.path().join("rolled-back-seen");
+    let v1 = format!(
+        "#!/bin/sh\nprintf '%s' \"${{OKILUM_APPIMAGE_ROLLED_BACK-UNSET}}\" > \"{}\"\nexit 0\n",
+        rolled_back_seen.display()
+    );
+    executable(&target, v1.as_bytes());
+    let old_sha = sha(&target).unwrap();
+
+    let stage = stage_directory(&target).unwrap();
+    executable(&stage.path().join("previous.AppImage"), v1.as_bytes());
+    executable(&target, b"#!/bin/sh\nexit 42\n");
+    let new_sha = sha(&target).unwrap();
+
+    // Write apply-state in phase=applying with NO stopped-on-logout marker
+    // (e.g. post-swap TERM or full disk before probe).
+    let state_path = recovery::apply_state_path(&target).unwrap();
+    let state_body = format!(
+        "version=1\nstage={}\nnew_sha256={new_sha}\nold_sha256={old_sha}\nphase=applying\nprobe_pid=0\nprobe_start=0\n",
+        stage.path().file_name().unwrap().to_str().unwrap()
+    );
+    crate::write_private_atomic(&state_path, state_body.as_bytes()).unwrap();
+
+    let launcher = recovery::launcher_path(&target);
+    recovery::write_launcher(&launcher, &target).unwrap();
+    let status = Command::new(&launcher)
+        .env_remove("OKILUM_APPIMAGE_ROLLED_BACK")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(
+        fs::read_to_string(&rolled_back_seen).unwrap(),
+        "UNSET",
+        "recovery from phase=applying without marker must not emit OKILUM_APPIMAGE_ROLLED_BACK"
+    );
+    assert!(!state_path.exists());
+    assert_eq!(fs::read(&target).unwrap(), v1.as_bytes());
 }

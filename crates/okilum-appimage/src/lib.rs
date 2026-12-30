@@ -1408,29 +1408,42 @@ forced_exit=124
 # on during suspend: a lid closed meanwhile would use up both limits.
 close_limit=120
 close_give_up=3600
-# Polls before treating an unreachable display as a logout, so a short display
-# hiccup or compositor restart does not cancel the update (#4303).
-display_grace_polls=6
+# Poll interval (0.5 s) and session-dependent display outage windows (#4303):
+# - ended session + display unreachable: ~1 s (2 polls)
+# - ended session + display still reachable: wait up to 5 s (10 polls) for it
+#   to drop; if it stays reachable, the session id may belong to another session
+# - active session + display unreachable: up to 60 s (120 polls) for a
+#   compositor restart, then stop
+# - unknown session + display unreachable: 10 s (20 polls)
 display_poll_sleep=0.5
+display_ended_polls=2
+display_ended_live_polls=10
+display_active_polls=120
+display_unknown_polls=20
 had_graphical_target=0
 had_live_session=0
 run_bus_cmd_sh() {
-    if command -v timeout >/dev/null 2>&1; then
-        env -u LD_LIBRARY_PATH -u LD_PRELOAD timeout 2 "$@"
-    else
-        env -u LD_LIBRARY_PATH -u LD_PRELOAD "$@"
-    fi
+    command -v timeout >/dev/null 2>&1 || return 124
+    env -u LD_LIBRARY_PATH -u LD_PRELOAD timeout 2 "$@"
 }
-session_control_ended_sh() {
+# Sets $sc_state to "ended", "active", or "unknown". Never blocks without
+# `timeout`, and only treats a session/target that was alive at helper start
+# as ended.
+session_control_state_sh() {
+    sc_state=unknown
+    command -v timeout >/dev/null 2>&1 || return 0
+    _sc_any_active=0
     if test "$had_live_session" = 1 && test -n "${XDG_SESSION_ID:-}" && command -v loginctl >/dev/null 2>&1; then
         _sc_rc=0
         _sc_out=$(run_bus_cmd_sh loginctl show-session "$XDG_SESSION_ID" -p State 2>&1) || _sc_rc=$?
         if test "$_sc_rc" -eq 0; then
             case $_sc_out in
-                State=closing|State=closing*) return 0 ;;
+                State=closing|State=closing*) sc_state=ended; return 0 ;;
+                State=active|State=online|State=active*|State=online*) _sc_any_active=1 ;;
             esac
         elif test "$_sc_rc" -ne 124 && test "$_sc_rc" -ne 137 &&
             run_bus_cmd_sh loginctl list-sessions >/dev/null 2>&1; then
+            sc_state=ended
             return 0
         fi
     fi
@@ -1439,32 +1452,64 @@ session_control_ended_sh() {
         _sc_gt=$(run_bus_cmd_sh systemctl --user is-active graphical-session.target 2>/dev/null) || _sc_rc=$?
         if test "$_sc_rc" -ne 124 && test "$_sc_rc" -ne 137; then
             case $_sc_gt in
-                inactive|deactivating|failed) return 0 ;;
+                inactive|deactivating|failed) sc_state=ended; return 0 ;;
+                active) _sc_any_active=1 ;;
             esac
         fi
     fi
-    return 1
+    if test "$_sc_any_active" = 1; then
+        sc_state=active
+    fi
 }
+# Returns 0 only when BOTH the GPUI display is unreachable AND it stays so for
+# the session-dependent duration. Returns 1 (session alive) as soon as the
+# display answers. Optional $1 caps the poll count (e.g. during check_restart).
 session_ended_sh() {
-    if session_control_ended_sh; then
-        return 0
-    fi
+    _se_cap=${1:-}
     if display_reachable_sh; then
-        return 1
+        session_control_state_sh
+        if test "$sc_state" != ended; then
+            return 1
+        fi
+        # Session control says ended, but display is still reachable: wait up to
+        # display_ended_live_polls (5 s) for it to drop; if it stays reachable,
+        # the session id may belong to another session -> treat as ALIVE.
+        _se_live_limit=$display_ended_live_polls
+        if test -n "$_se_cap" && test "$_se_cap" -lt "$_se_live_limit"; then
+            _se_live_limit=$_se_cap
+        fi
+        _se_l=0
+        while test "$_se_l" -lt "$_se_live_limit"; do
+            sleep "$display_poll_sleep"
+            if ! display_reachable_sh; then
+                break
+            fi
+            _se_l=$((_se_l + 1))
+        done
+        if display_reachable_sh; then
+            return 1
+        fi
     fi
-    _se_polls=${1:-$display_grace_polls}
     _se_i=0
-    while test "$_se_i" -lt "$_se_polls"; do
-        sleep "$display_poll_sleep"
-        if session_control_ended_sh; then
+    while :; do
+        session_control_state_sh
+        case $sc_state in
+            ended) _se_limit=$display_ended_polls ;;
+            active) _se_limit=$display_active_polls ;;
+            *) _se_limit=$display_unknown_polls ;;
+        esac
+        if test -n "$_se_cap" && test "$_se_cap" -lt "$_se_limit"; then
+            _se_limit=$_se_cap
+        fi
+        if test "$_se_i" -ge "$_se_limit"; then
             return 0
         fi
+        sleep "$display_poll_sleep"
         if display_reachable_sh; then
             return 1
         fi
         _se_i=$((_se_i + 1))
     done
-    return 0
 }
 mark_stopped_on_logout() {
     if test ! -L "$stage" && test -d "$stage"; then
@@ -1614,6 +1659,13 @@ check_restart() {
     test "$rc" -eq 0 || restart_failed "$3 exited during restart (status $rc)."
 }
 relaunch_previous() {
+    if session_ended_sh; then
+        trap - EXIT
+        mark_stopped_on_logout
+        echo 'Session ended before relaunch; stopping without starting Okilum' >&2 || :
+        exec 9>&-
+        return 0
+    fi
     # Chosen once, while this helper still holds the update lock. After a
     # refusal only $target itself was checksummed: use an unpacked build only
     # if the record bound to that file names it, otherwise the AppImage.
@@ -1672,11 +1724,6 @@ refuse_before_swap() {
     shift 2
     printf '%s\n' "$reason" >&2 || :
     cleanup_unapplied || :
-    if session_ended_sh; then
-        echo 'Session ended before relaunch; stopping without starting Okilum' >&2 || :
-        exec 9>&-
-        exit 0
-    fi
     if test ! -L "$target" && test -f "$target" && test -x "$target" &&
         actual=$(sha256sum < "$target" 2>/dev/null) &&
         test "${actual%% *}" = "$original"; then
@@ -1722,15 +1769,17 @@ if test -e /dev/fd/8; then
     read -r _ <&8 || :
     exec 8<&-
 fi
-if command -v systemctl >/dev/null 2>&1 &&
-    test "$(run_bus_cmd_sh systemctl --user is-active graphical-session.target 2>/dev/null || :)" = active; then
-    had_graphical_target=1
-fi
-if test -n "${XDG_SESSION_ID:-}" && command -v loginctl >/dev/null 2>&1; then
-    _sc_init=$(run_bus_cmd_sh loginctl show-session "$XDG_SESSION_ID" -p State 2>/dev/null || :)
-    case $_sc_init in
-        State=active|State=online|State=active*|State=online*) had_live_session=1 ;;
-    esac
+if command -v timeout >/dev/null 2>&1; then
+    if command -v systemctl >/dev/null 2>&1 &&
+        test "$(run_bus_cmd_sh systemctl --user is-active graphical-session.target 2>/dev/null || :)" = active; then
+        had_graphical_target=1
+    fi
+    if test -n "${XDG_SESSION_ID:-}" && command -v loginctl >/dev/null 2>&1; then
+        _sc_init=$(run_bus_cmd_sh loginctl show-session "$XDG_SESSION_ID" -p State 2>/dev/null || :)
+        case $_sc_init in
+            State=active|State=online|State=active*|State=online*) had_live_session=1 ;;
+        esac
+    fi
 fi
 # A pending save can take longer than the limit and is never interrupted. The
 # update is refused then, but the user still asked for a restart: start the

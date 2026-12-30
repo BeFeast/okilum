@@ -860,7 +860,7 @@ if test "$restore" = 1 || test -e "$state" || test -L "$state"; then
         if test ! -L "$stage/apply.log" && test -w "$stage"; then
             printf '%s\n' 'Recovered interrupted AppImage update; restored previous AppImage' >> "$stage/apply.log" 2>/dev/null || :
         fi
-        if is_owned_regular_0600 "$stage/stopped-on-logout"; then
+        if test "$as_phase" = applying || is_owned_regular_0600 "$stage/stopped-on-logout"; then
             start_selected "$@"
         fi
         {ROLLED_BACK_ENV}="$stage" start_selected "$@"
@@ -1471,6 +1471,14 @@ pub(crate) fn recover_internal(
     kill_live_probe: bool,
     wait_for_lock: Duration,
 ) -> Result<RecoveryOutcome> {
+    recover_internal_with_phase(target, kill_live_probe, wait_for_lock).map(|(outcome, _)| outcome)
+}
+
+fn recover_internal_with_phase(
+    target: &Path,
+    kill_live_probe: bool,
+    wait_for_lock: Duration,
+) -> Result<(RecoveryOutcome, Option<ApplyPhase>)> {
     ensure!(target.is_absolute(), "APPIMAGE path must be absolute");
     let parent = target.parent().context("Missing AppImage parent")?;
     let state_path = apply_state_path(target)?;
@@ -1478,7 +1486,7 @@ pub(crate) fn recover_internal(
     let target_meta = fs::symlink_metadata(target)?;
     let owned_target = target_meta.is_file() && target_meta.uid() == unsafe { libc::geteuid() };
     if initial_state.is_none() && (!owned_target || target_meta.nlink() == 1) {
-        return Ok(RecoveryOutcome::Ready);
+        return Ok((RecoveryOutcome::Ready, None));
     }
     ensure!(owned_target, "AppImage must be a regular file owned by you");
     let Some(_lock) = acquire_lock_wait(target, wait_for_lock)? else {
@@ -1490,12 +1498,12 @@ pub(crate) fn recover_internal(
                         m.is_file() && target_meta.dev() == m.dev() && target_meta.ino() == m.ino()
                     });
                 if is_confirmed(&stage) || linked_original {
-                    return Ok(RecoveryOutcome::HelperActive);
+                    return Ok((RecoveryOutcome::HelperActive, None));
                 }
             }
-            return Ok(RecoveryOutcome::HelperStarting);
+            return Ok((RecoveryOutcome::HelperStarting, None));
         }
-        return Ok(RecoveryOutcome::HelperActive);
+        return Ok((RecoveryOutcome::HelperActive, None));
     };
     let Some(state) = read_apply_state(&state_path)? else {
         if target_meta.nlink() > 1 {
@@ -1503,28 +1511,29 @@ pub(crate) fn recover_internal(
                 let _ = recover_pre_rename_link(target, parent, &stage)?;
             }
         }
-        return Ok(RecoveryOutcome::Ready);
+        return Ok((RecoveryOutcome::Ready, None));
     };
+    let phase = state.phase;
     let stage = match validate_stage_dir(target, &state.stage) {
         Ok(stage) => stage,
-        Err(error) => return Ok(discard_unverified(target, &state_path, error)),
+        Err(error) => return Ok((discard_unverified(target, &state_path, error), Some(phase))),
     };
     if is_confirmed(&stage) {
         finish_commit(&stage, target, parent);
-        return Ok(RecoveryOutcome::Ready);
+        return Ok((RecoveryOutcome::Ready, Some(phase)));
     }
     if recover_pre_rename_link(target, parent, &stage)? {
-        return Ok(RecoveryOutcome::Ready);
+        return Ok((RecoveryOutcome::Ready, Some(phase)));
     }
     if fs::symlink_metadata(stage.join("previous.AppImage"))
         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         && crate::sha(target).is_ok_and(|sha| sha == state.old_sha256)
     {
         finish_restore(target, parent, &stage);
-        return Ok(RecoveryOutcome::Ready);
+        return Ok((RecoveryOutcome::Ready, Some(phase)));
     }
     if let Err(error) = verify_restore(target, &stage, &state) {
-        return Ok(discard_unverified(target, &state_path, error));
+        return Ok((discard_unverified(target, &state_path, error), Some(phase)));
     }
     if kill_live_probe
         && state.probe_pid != 0
@@ -1537,23 +1546,26 @@ pub(crate) fn recover_internal(
     {
         stop_probe_tree(state.probe_pid, state.probe_start);
         if let Err(error) = verify_restore(target, &stage, &state) {
-            return Ok(discard_unverified(target, &state_path, error));
+            return Ok((discard_unverified(target, &state_path, error), Some(phase)));
         }
     }
     if is_confirmed(&stage) {
         finish_commit(&stage, target, parent);
-        return Ok(RecoveryOutcome::Ready);
+        return Ok((RecoveryOutcome::Ready, Some(phase)));
     }
     if state.probe_pid != 0 && process_alive(state.probe_pid, state.probe_start) {
-        return Ok(RecoveryOutcome::ProbeStillRunning {
-            previous: stage.join("previous.AppImage"),
-            stage,
-            pid: state.probe_pid,
-            timed_out: state.phase == ApplyPhase::TimedOut,
-        });
+        return Ok((
+            RecoveryOutcome::ProbeStillRunning {
+                previous: stage.join("previous.AppImage"),
+                stage,
+                pid: state.probe_pid,
+                timed_out: state.phase == ApplyPhase::TimedOut,
+            },
+            Some(phase),
+        ));
     }
     restore_verified(target, parent, &stage)?;
-    Ok(RecoveryOutcome::RestoredPrevious { stage })
+    Ok((RecoveryOutcome::RestoredPrevious { stage }, Some(phase)))
 }
 
 pub fn recover_startup(target: &Path) -> Result<RecoveryOutcome> {
@@ -2218,22 +2230,25 @@ pub fn enter_managed(
             continue;
         }
         managed = Some(target);
-        let outcome = match recover_startup(target) {
-            Ok(RecoveryOutcome::ProbeStillRunning {
-                stage,
-                pid,
-                timed_out,
-                ..
-            }) => {
-                match offer_live_recovery(target, &stage, pid, timed_out) {
+        let (outcome, recovered_phase) =
+            match recover_internal_with_phase(target, false, Duration::ZERO) {
+                Ok((
+                    RecoveryOutcome::ProbeStillRunning {
+                        stage,
+                        pid,
+                        timed_out,
+                        ..
+                    },
+                    phase,
+                )) => match offer_live_recovery(target, &stage, pid, timed_out) {
                     // A receipt can arrive while the prompt is open. Use the
                     // now-confirmed image instead of installing over it.
-                    Ok(RecoveryOutcome::Ready) => Ok(RecoveryOutcome::Unverified),
-                    outcome => outcome,
-                }
-            }
-            outcome => outcome,
-        };
+                    Ok(RecoveryOutcome::Ready) => (Ok(RecoveryOutcome::Unverified), phase),
+                    outcome => (outcome, phase),
+                },
+                Ok((outcome, phase)) => (Ok(outcome), phase),
+                Err(error) => (Err(error), None),
+            };
         let stage = match outcome {
             Ok(RecoveryOutcome::Ready | RecoveryOutcome::HelperActive) => continue,
             Ok(RecoveryOutcome::HelperStarting) => {
@@ -2272,7 +2287,9 @@ pub fn enter_managed(
                 )));
             }
         };
-        let notice_stage = (!is_logout_stop_stage(&stage)).then_some(stage);
+        let notice_stage = (recovered_phase != Some(ApplyPhase::Applying)
+            && !is_logout_stop_stage(&stage))
+        .then_some(stage);
         if !running_target {
             rolled_back_stage = notice_stage;
             break;
