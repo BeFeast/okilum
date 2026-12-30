@@ -1,2 +1,4 @@
-//! Native-only subtree timing trace for `data-view-native-harness` (#3238).
+//! Native frame submission and subtree timing for the code viewer (#3238).
+pub mod exercise;
+pub mod frame;
 pub mod trace;

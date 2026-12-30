@@ -4,11 +4,11 @@
     "crates/okilum-shell/src": {
       "max_lines": 107884,
       "measured": {
-        "lines": 107501,
-        "commit": "#3241 shell-room round 2b: unit tests beside moved code; harness keeps shell-backed tests only (HEAD afe596b66)",
+        "lines": 107366,
+        "commit": "#3241 shell-room round C",
         "date": "2026-12-30",
         "lowered_from": 108089,
-        "reason": "Move version-line and Linux install-display logic to okilum-shell-platform and theme picker/appearance JSON to okilum-shell-kit; unit tests live in those sibling crates (eight platform, two kit), while four shell-backed cases stay in the Reader harness (version line report + theme picker UI). Retain about 400 lines of headroom."
+        "reason": "Move startup vault preparation and its unit test to okilum-shell-platform. Move the native code viewer exercise, frame submission, and its unit test to okilum-shell-viewers."
       },
       "raised": [
         {
