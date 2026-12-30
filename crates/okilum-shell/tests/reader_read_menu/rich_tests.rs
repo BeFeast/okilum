@@ -449,3 +449,186 @@ fn rich_link_group_uses_captured_selection_after_the_displayed_revision_changes(
         NOTE.as_bytes()
     );
 }
+
+#[gpui::test]
+fn clicking_read_context_menu_item_keeps_selection_and_ctrl_c_copies_it(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    let paragraph = f
+        .visual
+        .update(|_, cx| f.reader.content_item_bounds(1, cx).unwrap());
+    let start = point(
+        paragraph.left() + px(2.),
+        paragraph.top() + px(BODY_FONT_SIZE * 0.8),
+    );
+    let end = point(paragraph.right() - px(2.), start.y);
+    f.visual
+        .simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    f.visual
+        .simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+    f.visual
+        .simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    f.visual.run_until_parked();
+
+    let (plain, markdown) = f.visual.update(|_, cx| {
+        (
+            f.reader.selected_text_as(SelectionFormat::Plain, cx),
+            f.reader.selected_text_as(SelectionFormat::Source, cx),
+        )
+    });
+    assert!(
+        plain.contains("café 雪") && !plain.contains("Title") && !plain.contains("After"),
+        "positive control: partial selection in Read: {plain:?}"
+    );
+    let expected_ctrl_c = plain.trim_end_matches('\n');
+    let menu_at = f.background();
+
+    // Control: choosing Copy with the keyboard keeps the selection.
+    f.seed_clipboard();
+    f.right_click(menu_at);
+    // Items with selection: Copy for agent (0), Copy (1).
+    f.visual.simulate_keystrokes("down down enter");
+    f.visual.run_until_parked();
+    assert_eq!(f.clipboard(), plain, "keyboard Copy copies the selection");
+    assert_eq!(
+        f.visual
+            .update(|_, cx| f.reader.selected_text_as(SelectionFormat::Plain, cx)),
+        plain,
+        "control: keyboard menu confirmation keeps the selection"
+    );
+    f.seed_clipboard();
+    f.visual.simulate_keystrokes("secondary-c");
+    f.visual.run_until_parked();
+    assert_eq!(
+        f.clipboard(),
+        expected_ctrl_c,
+        "control: Ctrl+C copies the retained selection after keyboard Copy"
+    );
+
+    // Bug case 1: clicking Copy with the mouse must also keep the selection.
+    f.seed_clipboard();
+    f.right_click(menu_at);
+    f.pick("read-menu-Copy");
+    assert_eq!(f.clipboard(), plain, "mouse Copy copies the selection");
+    assert_eq!(
+        f.visual
+            .update(|_, cx| f.reader.selected_text_as(SelectionFormat::Plain, cx)),
+        plain,
+        "clicking Copy in the Read context menu keeps the selection"
+    );
+    f.seed_clipboard();
+    f.visual.simulate_keystrokes("secondary-c");
+    f.visual.run_until_parked();
+    assert_eq!(
+        f.clipboard(),
+        expected_ctrl_c,
+        "Ctrl+C still copies the selection after mouse Copy"
+    );
+
+    // Bug case 2: clicking Copy as Markdown with the mouse keeps the selection.
+    f.seed_clipboard();
+    f.right_click(menu_at);
+    f.pick("read-menu-Copy as Markdown");
+    assert_eq!(
+        f.clipboard(),
+        markdown,
+        "mouse Copy as Markdown copies Markdown"
+    );
+    assert_eq!(
+        f.visual
+            .update(|_, cx| f.reader.selected_text_as(SelectionFormat::Plain, cx)),
+        plain,
+        "clicking Copy as Markdown keeps the selection"
+    );
+    f.seed_clipboard();
+    f.visual.simulate_keystrokes("secondary-c");
+    f.visual.run_until_parked();
+    assert_eq!(
+        f.clipboard(),
+        expected_ctrl_c,
+        "Ctrl+C still copies the selection after mouse Copy as Markdown"
+    );
+
+    // Search the Web, the row under the last copy command, keeps it as well.
+    f.seed_clipboard();
+    f.right_click(menu_at);
+    let row = |label: &str, f: &mut Fixture| {
+        f.visual
+            .debug_bounds(Box::leak(format!("read-menu-{label}").into_boxed_str()))
+            .expect("copy command in the menu")
+    };
+    let (first, second) = (row("Copy", &mut f), row("Copy as Markdown", &mut f));
+    let last = [
+        "Copy",
+        "Copy as Markdown",
+        "Copy as Rich Text",
+        "Copy as Jira",
+    ]
+    .map(|label| row(label, &mut f))
+    .into_iter()
+    .max_by(|a, b| a.top().partial_cmp(&b.top()).unwrap())
+    .unwrap();
+    let pitch = second.top() - first.top();
+    assert!(
+        pitch > px(0.) && pitch < px(60.),
+        "adjacent rows: {pitch:?}"
+    );
+    assert_eq!(f.visual.opened_url(), None);
+    let search_at = point(last.center().x, last.center().y + pitch);
+    f.visual.simulate_click(search_at, Modifiers::default());
+    f.visual.run_until_parked();
+    assert!(
+        f.visual
+            .opened_url()
+            .is_some_and(|url| url.contains("search")),
+        "positive control: the click hit Search the Web"
+    );
+    assert_eq!(f.clipboard(), "sentinel", "the search copies nothing");
+    f.visual.simulate_keystrokes("secondary-c");
+    f.visual.run_until_parked();
+    assert_eq!(
+        f.clipboard(),
+        expected_ctrl_c,
+        "Ctrl+C still copies the selection after Search the Web"
+    );
+
+    // Escape closes the menu and keeps the selection.
+    f.right_click(menu_at);
+    f.visual.simulate_keystrokes("escape");
+    f.visual.run_until_parked();
+    assert_eq!(
+        f.visual
+            .update(|_, cx| f.reader.selected_text_as(SelectionFormat::Plain, cx)),
+        plain,
+        "Escape closes the menu without clearing the selection"
+    );
+
+    // Clicking in the text still clears the selection.
+    f.visual.simulate_click(start, Modifiers::default());
+    f.visual.run_until_parked();
+    assert!(
+        f.visual
+            .update(|_, cx| f.reader.selected_text(cx).is_empty()),
+        "clicking in the text removes the selection"
+    );
+
+    // Clicking Select all in the context menu still selects the whole note.
+    f.right_click(menu_at);
+    f.pick("read-menu-Select all");
+    let all = f
+        .visual
+        .update(|_, cx| f.reader.selected_text_as(SelectionFormat::Plain, cx));
+    assert!(
+        all.contains("Title") && all.contains("Second"),
+        "Select all selects the whole note: {all:?}"
+    );
+
+    // Clicking outside an open context menu dismisses it and clears selection.
+    f.right_click(menu_at);
+    f.visual.simulate_click(start, Modifiers::default());
+    f.visual.run_until_parked();
+    assert!(
+        f.visual
+            .update(|_, cx| f.reader.selected_text(cx).is_empty()),
+        "clicking outside the open menu clears the selection"
+    );
+}

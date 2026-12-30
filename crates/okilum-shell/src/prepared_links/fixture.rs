@@ -191,6 +191,12 @@ impl PreparedLinksReader {
             .read_with(visual, |v, _| v.link_notice.as_deref().map(str::to_owned))
     }
 
+    pub fn link_click_notice(&self, visual: &VisualTestContext) -> Option<String> {
+        self.entity.read_with(visual, |v, _| {
+            v.link_click_notice.as_deref().map(str::to_owned)
+        })
+    }
+
     pub fn set_link_notice(&self, notice: Option<String>, visual: &mut VisualTestContext) {
         self.entity
             .update_in(visual, |v, _, _| v.link_notice = notice.map(Into::into));

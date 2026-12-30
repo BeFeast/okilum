@@ -89,7 +89,7 @@ fn unsaved_editor_exit_keeps_missing_paint_through_overlapping_save_watcher_refr
     reader.handle_link(&url, visual);
     assert_eq!(reader.current_rel(visual), "start.md");
     assert_eq!(
-        reader.link_notice(visual).as_deref(),
+        reader.link_click_notice(visual).as_deref(),
         Some(LinkState::unknown().reason.as_str())
     );
     assert!(!drawn().is_empty(), "watcher refresh must paint a frame");

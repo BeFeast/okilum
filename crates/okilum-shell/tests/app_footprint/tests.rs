@@ -1015,12 +1015,9 @@ const BASE_DIRECTORY_SITES: &[(&str, usize)] = &[
         "crates/okilum-shell-sync/src/reader_settings_sync/linux_runtime.rs",
         2,
     ),
-    // Records the managed AppImage build beside
-    // ~/.local/share/okilum/Okilum.AppImage, removed by installation::remove.
-    ("crates/okilum-shell/src/updater/appimage.rs", 1),
     // Reads HOME only to say whether the app is in ~/Applications (About,
     // version info); writes nothing there.
-    ("crates/okilum-shell/src/version_info.rs", 1),
+    ("crates/okilum-shell-platform/src/version_line.rs", 1),
     // Windows: long-lived children start in the home folder, outside the
     // install folder Velopack renames (#3756); writes nothing there.
     ("crates/okilum-shell-platform/src/child_dir.rs", 1),
