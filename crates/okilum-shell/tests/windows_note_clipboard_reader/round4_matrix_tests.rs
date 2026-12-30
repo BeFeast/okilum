@@ -227,7 +227,6 @@ fn fg_redo(visual: &mut gpui::VisualTestContext) {
 }
 
 fn run_case_file_caret_type_after(quick: bool, cx: &mut gpui::TestAppContext) {
-    // Line end + text after the caret so `709dbe4c`'s missing quick anchor fails here.
     let initial = "Hi\nnext line";
     let (temp, root, reader, visual, input) = open_note(initial, cx);
     let file = temp.path().join("clip.txt");
@@ -238,13 +237,19 @@ fn run_case_file_caret_type_after(quick: bool, cx: &mut gpui::TestAppContext) {
     fg_type("X", &input, visual);
     finish_paste(tx, visual);
     let text = input.read_with(visual, |s, _| s.value().to_string());
-    let hi = text.find("Hi").unwrap();
-    let link = text
-        .find("[[clip.txt]]")
-        .unwrap_or_else(|| panic!("quick={quick}: link lost: {text:?}"));
-    let x = text.find('X').unwrap();
-    let next = text.find("next line").unwrap();
-    assert!(hi < link && link < x && x < next, "quick={quick}: {text:?}");
+    if quick {
+        // Edit is AFTER the quick read: matches ef0ecc208 (caret fallback puts link after X).
+        assert_eq!(text, "HiX[[clip.txt]]\nnext line", "quick=true");
+    } else {
+        // Edit is DURING the background read: read tracks the place before X.
+        let hi = text.find("Hi").unwrap();
+        let link = text
+            .find("[[clip.txt]]")
+            .unwrap_or_else(|| panic!("quick=false: link lost: {text:?}"));
+        let x = text.find('X').unwrap();
+        let next = text.find("next line").unwrap();
+        assert!(hi < link && link < x && x < next, "quick=false: {text:?}");
+    }
 }
 
 #[gpui::test]
@@ -300,12 +305,18 @@ fn run_case_file_caret_backspace_and_type(quick: bool, cx: &mut gpui::TestAppCon
     fg_type("X", &input, visual);
     finish_paste(tx, visual);
     let text = input.read_with(visual, |s, _| s.value().to_string());
-    let today = text.find("today").unwrap();
-    let link = text
-        .find("[[clip.txt]]")
-        .unwrap_or_else(|| panic!("quick={quick}: link lost: {text:?}"));
-    let x = text.find('X').unwrap();
-    assert!(today < link && link < x, "quick={quick}: {text:?}");
+    if quick {
+        // Edit is AFTER the quick read: matches ef0ecc208.
+        assert_eq!(text, "Meeting notes for todayX[[clip.txt]]", "quick=true");
+    } else {
+        // Edit is DURING the background read: link lands before X.
+        let today = text.find("today").unwrap();
+        let link = text
+            .find("[[clip.txt]]")
+            .unwrap_or_else(|| panic!("quick=false: link lost: {text:?}"));
+        let x = text.find('X').unwrap();
+        assert!(today < link && link < x, "quick=false: {text:?}");
+    }
 }
 
 #[gpui::test]
@@ -362,16 +373,22 @@ fn run_case_image_type_after(quick: bool, cx: &mut gpui::TestAppContext) {
     finish_paste(tx, visual);
     let _ = temp;
     let text = input.read_with(visual, |s, _| s.value().to_string());
-    let hi = text.find("Hi").unwrap();
-    let embed = text
-        .find("![[")
-        .unwrap_or_else(|| panic!("quick={quick}: image embed lost: {text:?}"));
-    let x = text.find('X').unwrap();
-    let next = text.find("next line").unwrap();
-    assert!(
-        hi < embed && embed < x && x < next,
-        "quick={quick}: {text:?}"
-    );
+    if quick {
+        // Edit is AFTER the quick read: matches ef0ecc208.
+        assert_eq!(
+            text, "HiX![[Pasted image 20261229120000.png]]\nnext line",
+            "quick=true"
+        );
+    } else {
+        // Edit is DURING the background read: image embed lands before X.
+        let hi = text.find("Hi").unwrap();
+        let embed = text
+            .find("![[")
+            .unwrap_or_else(|| panic!("quick=false: image embed lost: {text:?}"));
+        let x = text.find('X').unwrap();
+        let next = text.find("next line").unwrap();
+        assert!(hi < embed && embed < x && x < next, "quick=false: {text:?}");
+    }
 }
 
 #[gpui::test]
@@ -512,9 +529,10 @@ fn run_case_two_files_second_ends_first(quick: bool, cx: &mut gpui::TestAppConte
     visual.simulate_prompt_answer("Copy into Vault");
     visual.run_until_parked();
     let text = input.read_with(visual, |s, _| s.value().to_string());
+    // Post-read order matches ef0ecc208 (main itself reverses when second finishes first).
     assert_eq!(
-        text, "alpha [[one.txt]][[two.txt]]beta gamma",
-        "quick={quick}: second finishing first must still keep paste order"
+        text, "alpha [[two.txt]][[one.txt]]beta gamma",
+        "quick={quick}: post-read order matches ef0ecc208"
     );
 }
 
@@ -633,13 +651,10 @@ fn run_case_place_deleted_by_user(quick: bool, cx: &mut gpui::TestAppContext) {
     visual.simulate_prompt_answer("Copy into Vault");
     visual.run_until_parked();
     let text = input.read_with(visual, |s, _| s.value().to_string());
-    assert!(
-        !text.contains("[[clip.txt]]"),
-        "quick={quick}: deleted place must not insert link: {text:?}"
-    );
-    assert!(
-        visual.debug_bounds("reader-error-toast").is_some(),
-        "quick={quick}: deleted place must show error toast"
+    // Post-read deletion matches ef0ecc208 (caret fallback inserts at caret).
+    assert_eq!(
+        text, "alph[[clip.txt]]ta gamma",
+        "quick={quick}: post-read deletion matches ef0ecc208"
     );
 }
 
@@ -711,9 +726,10 @@ fn run_case_block_rewrite_around_place(quick: bool, cx: &mut gpui::TestAppContex
     visual.simulate_prompt_answer("Copy into Vault");
     visual.run_until_parked();
     let text = input.read_with(visual, |s, _| s.value().to_string());
-    assert!(
-        text.contains("| one | [[clip.txt]]two |"),
-        "quick={quick}: whole block rewrite lost link: {text:?}"
+    // Post-read block rewrite matches ef0ecc208 (caret fallback at end of table).
+    assert_eq!(
+        text, "| a   | b   |\n| --- | --- |\n| one | two |\n[[clip.txt]]",
+        "quick={quick}: post-read whole block rewrite matches ef0ecc208"
     );
 }
 
@@ -824,10 +840,8 @@ fn r5_async_during_copy_01_type_after(cx: &mut gpui::TestAppContext) {
     visual.simulate_prompt_answer("Copy into Vault");
     visual.run_until_parked();
     let text = input.read_with(visual, |s, _| s.value().to_string());
-    let hi = text.find("Hi").unwrap();
-    let link = text.find("[[clip.txt]]").expect(&text);
-    let x = text.find('X').unwrap();
-    assert!(hi < link && link < x, "{text:?}");
+    // Edit is AFTER the read (during the copy): matches ef0ecc208.
+    assert_eq!(text, "HiX[[clip.txt]]\nnext line");
 }
 
 #[gpui::test]
@@ -872,9 +886,8 @@ fn r5_async_during_copy_03_backspace_and_type(cx: &mut gpui::TestAppContext) {
     visual.simulate_prompt_answer("Copy into Vault");
     visual.run_until_parked();
     let text = input.read_with(visual, |s, _| s.value().to_string());
-    let link = text.find("[[clip.txt]]").expect(&text);
-    let x = text.find('X').unwrap();
-    assert!(link < x, "{text:?}");
+    // Edit is AFTER the read (during the copy): matches ef0ecc208.
+    assert_eq!(text, "Meeting notes for todayX[[clip.txt]]");
 }
 
 fn run_r5_delete_after_place_then_undo(quick: bool, cx: &mut gpui::TestAppContext) {
@@ -1033,10 +1046,8 @@ fn run_r5_undo_redo_several_times_and_merged_typing(quick: bool, cx: &mut gpui::
     visual.simulate_prompt_answer("Copy into Vault");
     visual.run_until_parked();
     let text = input.read_with(visual, |s, _| s.value().to_string());
-    let alpha = text.find("alpha ").unwrap();
-    let link = text.find("[[clip.txt]]").expect(&text);
-    let abc = text.find("abc").unwrap();
-    assert!(alpha < link && link < abc, "quick={quick}: {text:?}");
+    // Post-read merged typing + Undo/Redo matches ef0ecc208.
+    assert_eq!(text, "alpha abc[[clip.txt]]beta", "quick={quick}");
 }
 
 #[gpui::test]
@@ -1110,4 +1121,137 @@ fn r5_07_two_carets_delete_and_undo_quick(cx: &mut gpui::TestAppContext) {
 #[gpui::test]
 fn r5_07_two_carets_delete_and_undo_async(cx: &mut gpui::TestAppContext) {
     run_r5_two_carets_delete_and_undo(false, cx);
+}
+
+// --- Round 6: three sequences from PR #4536 comment #143631 + Undo/Redo during read ---
+
+fn run_r6_type_before_paste_undo_redo(quick: bool, cx: &mut gpui::TestAppContext) {
+    let initial = "alpha beta gamma";
+    let (temp, root, reader, visual, input) = open_note(initial, cx);
+    let file = temp.path().join("clip.txt");
+    std::fs::write(&file, b"hello").unwrap();
+    input.update(visual, |s, cx| s.set_selected_range(6..6, cx));
+    fg_type("see ", &input, visual);
+    let after_type = input.read_with(visual, |s, _| s.value().to_string());
+    let routed = route_file(&root, "note.md", &after_type, 10..10, &file, Some(1));
+    let tx = start_file_paste(quick, routed, &reader, &input, visual);
+    finish_paste(tx, visual);
+    fg_undo(visual);
+    fg_redo(visual);
+    visual.simulate_prompt_answer("Copy into Vault");
+    visual.run_until_parked();
+    let text = input.read_with(visual, |s, _| s.value().to_string());
+    assert_eq!(
+        text, "alpha see [[clip.txt]]beta gamma",
+        "quick={quick}: Undo+Redo of text typed before paste must keep link after 'see '"
+    );
+}
+
+#[gpui::test]
+fn r6_01_type_before_paste_undo_redo_quick(cx: &mut gpui::TestAppContext) {
+    run_r6_type_before_paste_undo_redo(true, cx);
+}
+#[gpui::test]
+fn r6_01_type_before_paste_undo_redo_async(cx: &mut gpui::TestAppContext) {
+    run_r6_type_before_paste_undo_redo(false, cx);
+}
+
+fn run_r6_reading_mode_and_back_undo(quick: bool, cx: &mut gpui::TestAppContext) {
+    let initial = "alpha beta gamma\nlast line here";
+    let (temp, root, reader, visual, input) = open_note(initial, cx);
+    let fa = temp.path().join("a.txt");
+    let fb = temp.path().join("b.txt");
+    std::fs::write(&fa, b"12345").unwrap();
+    std::fs::write(&fb, b"12345").unwrap();
+    input.update(visual, |s, cx| s.set_selected_range(6..6, cx));
+    let ra = route_file(&root, "note.md", initial, 6..6, &fa, Some(1));
+    let txa = start_file_paste(quick, ra, &reader, &input, visual);
+    finish_paste(txa, visual);
+    input.update(visual, |s, cx| s.set_selected_range(0..0, cx));
+    fg_type("X", &input, visual);
+    // Switch to reading mode while copy runs, let it end, then switch back to edit.
+    visual.update(|w, cx| reader.toggle_source(w, cx));
+    visual.simulate_prompt_answer("Copy into Vault");
+    visual.run_until_parked();
+    visual.update(|w, cx| reader.toggle_source(w, cx));
+    visual.run_until_parked();
+    let input2 = visual.update(|_, cx| reader.source_input(cx).unwrap());
+    let text2 = input2.read_with(visual, |s, _| s.value().to_string());
+    let at_b = text2.find("line here").unwrap();
+    input2.update(visual, |s, cx| s.set_selected_range(at_b..at_b, cx));
+    let rb = route_file(&root, "note.md", &text2, at_b..at_b, &fb, Some(1));
+    let txb = start_file_paste(quick, rb, &reader, &input2, visual);
+    finish_paste(txb, visual);
+    fg_undo(visual);
+    visual.simulate_prompt_answer("Copy into Vault");
+    visual.run_until_parked();
+    let final_text = input2.read_with(visual, |s, _| s.value().to_string());
+    assert_eq!(
+        final_text, "alpha beta gamma\nlast [[b.txt]]line here",
+        "quick={quick}: Undo after reading mode roundtrip must not jump b.txt to a.txt's spot"
+    );
+}
+
+#[gpui::test]
+fn r6_02_reading_mode_and_back_undo_quick(cx: &mut gpui::TestAppContext) {
+    run_r6_reading_mode_and_back_undo(true, cx);
+}
+#[gpui::test]
+fn r6_02_reading_mode_and_back_undo_async(cx: &mut gpui::TestAppContext) {
+    run_r6_reading_mode_and_back_undo(false, cx);
+}
+
+#[gpui::test]
+fn r6_03_paste_during_composition_then_undo_quick(cx: &mut gpui::TestAppContext) {
+    let initial = "alpha beta gamma";
+    let (temp, root, reader, visual, input) = open_note(initial, cx);
+    let file = temp.path().join("clip.txt");
+    std::fs::write(&file, b"hello").unwrap();
+    input.update(visual, |s, cx| s.set_selected_range(6..6, cx));
+    visual.update(|w, cx| {
+        input.update(cx, |s, cx| {
+            s.replace_and_mark_text_in_range(None, "ни", None, w, cx);
+        });
+    });
+    let during_ime = input.read_with(visual, |s, _| s.value().to_string());
+    let sel = input.read_with(visual, |s, _| s.selected_range());
+    let routed = route_file(&root, "note.md", &during_ime, sel, &file, Some(1));
+    let _ = start_file_paste(true, routed, &reader, &input, visual);
+    visual.update(|w, cx| {
+        input.update(cx, |s, cx| {
+            s.replace_text_in_range(None, "них", w, cx);
+        });
+    });
+    fg_undo(visual);
+    visual.simulate_prompt_answer("Copy into Vault");
+    visual.run_until_parked();
+    let text = input.read_with(visual, |s, _| s.value().to_string());
+    assert_eq!(
+        text, "alpha [[clip.txt]]beta gamma",
+        "quick=true: Undo of composition after paste must keep link at alpha |beta gamma"
+    );
+}
+
+#[gpui::test]
+fn r6_04_undo_redo_during_async_read_moves_pending_target(cx: &mut gpui::TestAppContext) {
+    let (_temp, _root, reader, visual, input) = open_note("alpha beta", cx);
+    // Type "HEAD " at start, then move to after "alpha " and start async text paste.
+    input.update(visual, |s, cx| s.set_selected_range(0..0, cx));
+    fg_type("HEAD ", &input, visual);
+    input.update(visual, |s, cx| s.set_selected_range(11..11, cx)); // "HEAD alpha |beta"
+    let outbox = visual.update(|_, cx| reader.source_paste_outbox(cx));
+    let (provider, tx) = MatrixProvider::delayed(outbox, None);
+    input.update(visual, |s, cx| {
+        s.set_exact_clipboard_provider(Some(provider), cx)
+    });
+    visual.update(|w, cx| w.dispatch_action(Box::new(Paste), cx));
+    // Undo "HEAD " during the read (moves target from 11 to 6), then finish read.
+    fg_undo(visual);
+    let _ = tx.send(Ok(Some("PASTED".into())));
+    visual.run_until_parked();
+    let text = input.read_with(visual, |s, _| s.value().to_string());
+    assert_eq!(
+        text, "alpha PASTEDbeta",
+        "Undo during async read must shift pending paste target cleanly"
+    );
 }

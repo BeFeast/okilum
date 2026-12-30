@@ -92,22 +92,6 @@ pub(crate) fn external_editor_label(cx: &App) -> String {
 
 /// What a paste that inserted nothing tells the user (#1602); it is never
 /// silent. `None` for a second paste while the first is still reading.
-fn paste_failure_text(error: &ClipboardReadError, image: bool) -> Option<&'static str> {
-    use ClipboardReadError as E;
-    Some(match error {
-        E::Unavailable if image => "Images can’t be pasted into a note yet, only text.",
-        E::Unavailable => "Nothing to paste: the clipboard has no text or image.",
-        E::Busy => "Previous paste is still running — paste again in a moment.",
-        E::Cancelled => "Paste was cancelled. Click in the note and paste again.",
-        E::Timeout => "The clipboard didn’t answer in time. Paste again.",
-        E::TooLarge => "The clipboard text is too large to paste.",
-        E::InvalidUtf8 => "The clipboard text isn’t valid UTF-8, so it wasn’t pasted.",
-        E::ChangedOffer => "The clipboard changed while pasting. Paste again.",
-        E::Unsupported | E::AmbiguousSeat => "Paste isn’t available here.",
-        E::Io => "The clipboard couldn’t be read.",
-    })
-}
-
 #[cfg(test)]
 fn source_link_at(source: &str, offset: usize) -> Option<okilum_core::document_links::ParsedLink> {
     if !source.is_char_boundary(offset) {
@@ -1574,25 +1558,7 @@ impl Reader {
         // never clipboard text); one that inserts nothing also says why.
         #[cfg(all(feature = "reader-test-support", not(test)))]
         let test_paste_outbox = paste_outbox.clone();
-        struct EditingLiveGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
-        impl Drop for EditingLiveGuard {
-            fn drop(&mut self) {
-                self.0.store(false, std::sync::atomic::Ordering::Release);
-            }
-        }
-        let editing_live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let orphaned_live = editing_live.clone();
-        input.update(cx, |state, _| {
-            state.set_exact_clipboard_orphaned_cancel(Some(std::rc::Rc::new(move |window, cx| {
-                if !orphaned_live.load(std::sync::atomic::Ordering::Acquire) {
-                    diagnostic_error!("Paste: nothing inserted (Cancelled; editor closed)");
-                    if let Some(text) = paste_failure_text(&ClipboardReadError::Cancelled, false) {
-                        reader_toast::error(text, window, cx);
-                    }
-                }
-            })));
-        });
-        let editing_guard = EditingLiveGuard(editing_live);
+        let editing_guard = crate::note_paste::install_orphaned_cancel_guard(&input, cx);
         let pasted = cx.subscribe_in(
             &input,
             window,
@@ -1616,36 +1582,11 @@ impl Reader {
                     Some(crate::note_paste::router::FollowUp::RemoteImages { .. })
                 );
                 if let Some(mut follow_up) = pending.follow_up {
-                    // #4532: every paste with a follow-up gets a tracked active
-                    // place — whether text was inserted (`Applied`) or only a
-                    // follow-up ran (`Failed(Unavailable)`), on both quick and
-                    // async paths.
-                    let tracked = matches!(
-                        event,
-                        ClipboardPasteEvent::Applied { .. }
-                            | ClipboardPasteEvent::Failed(ClipboardReadError::Unavailable)
-                    )
-                    .then(|| input.read(cx).last_exact_paste_active_range())
-                    .flatten()
-                    .map(|active_range| {
-                        let current = input.read(cx).value();
-                        okilum_shell_platform::reader_paste_jobs::retarget(
-                            &mut follow_up,
-                            crate::note_paste::anchor::Anchor::at(
-                                current.as_ref(),
-                                active_range.start,
-                            ),
-                        );
-                        input.update(cx, |state, _| state.track_paste_anchor(active_range))
-                    });
+                    crate::note_paste::retarget_async_follow_up(input, &mut follow_up, cx);
                     // Decided and tracked at the paste, run after the downloads.
                     let upload_after = match event {
                         ClipboardPasteEvent::Applied { bytes, .. } if downloads => {
-                            let span =
-                                input.read(cx).last_exact_paste_range().unwrap_or_else(|| {
-                                    let caret = input.read(cx).cursor();
-                                    caret.saturating_sub(*bytes)..caret
-                                });
+                            let span = crate::note_paste::exact_paste_span(input, *bytes, cx);
                             let target = this.paste_target(input.clone(), cx);
                             paste_upload::track(
                                 target,
@@ -1658,26 +1599,12 @@ impl Reader {
                         }
                         _ => None,
                     };
-                    this.run_paste_follow_up(
-                        input.clone(),
-                        follow_up,
-                        tracked,
-                        upload_after,
-                        window,
-                        cx,
-                    );
+                    this.run_paste_follow_up(input.clone(), follow_up, upload_after, window, cx);
                 }
                 match event {
                     ClipboardPasteEvent::Applied { bytes, .. } => {
-                        // #1073: track the exact pasted span (which may be
-                        // before the current caret if the user typed or moved
-                        // while an async clipboard read was in flight, #4532).
                         if !pending.saved_files.is_empty() && !downloads {
-                            let span =
-                                input.read(cx).last_exact_paste_range().unwrap_or_else(|| {
-                                    let caret = input.read(cx).cursor();
-                                    caret.saturating_sub(*bytes)..caret
-                                });
+                            let span = crate::note_paste::exact_paste_span(input, *bytes, cx);
                             let target = this.paste_target(input.clone(), cx);
                             paste_upload::start(
                                 target,
@@ -1727,13 +1654,7 @@ impl Reader {
                                     .iter()
                                     .any(|entry| matches!(entry, ClipboardEntry::Image(_)))
                             });
-                        if let Some(text) = paste_failure_text(error, image) {
-                            if matches!(error, ClipboardReadError::Busy) {
-                                reader_toast::transient(text, window, cx);
-                            } else {
-                                reader_toast::error(text, window, cx);
-                            }
-                        }
+                        crate::note_paste::show_paste_failure(error, image, window, cx);
                     }
                 }
             },
