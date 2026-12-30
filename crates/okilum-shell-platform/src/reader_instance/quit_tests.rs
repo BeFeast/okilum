@@ -772,3 +772,64 @@ fn a_failed_update_leaves_a_sigterm_standing() {
     quit_cancelled();
     assert!(!quit::takes_nothing(true));
 }
+
+/// #4289: a refused-update relaunch that arrives during a user's quit is
+/// carried through `--reopen`, even alongside a link that has its own target.
+#[gpui::test]
+fn a_refused_update_during_a_quit_is_reopened_even_alongside_a_link(cx: &mut TestAppContext) {
+    let fixture = tempfile::tempdir().unwrap();
+    let state = fixture.path().to_owned();
+    let owner = owner(&state, cx);
+    let sender = state.clone();
+    quit_with_blocked_save(cx, move || {
+        launch(&sender, Some(A));
+        let mut refused = intent();
+        refused.vault = None;
+        refused.update_refused = Some("disk-full".into());
+        assert!(matches!(
+            connect_reserved(sender, refused, None).unwrap(),
+            Instance::Forwarded
+        ));
+    });
+    let left = owner.reopened();
+    assert_eq!(
+        left.len(),
+        2,
+        "both the link and the refusal survive --reopen"
+    );
+    assert_eq!(left[0].link.as_deref(), Some(A));
+    assert_eq!(left[0].update_refused, None);
+    assert_eq!(left[1].link, None);
+    assert_eq!(left[1].update_refused.as_deref(), Some("disk-full"));
+    // The reopened process gets both in its queue.
+    let Ok(Instance::Primary(_lock, requests)) = connect_reopening(state, intent(), None, left)
+    else {
+        panic!("the old process still owns the lock");
+    };
+    let first = requests.try_recv().unwrap();
+    let second = requests.try_recv().unwrap();
+    assert_eq!(first.link.as_deref(), Some(A));
+    assert_eq!(second.update_refused.as_deref(), Some("disk-full"));
+    assert!(requests.try_recv().is_err());
+}
+
+#[test]
+fn a_refused_update_with_invalid_code_in_reopen_is_rejected() {
+    let valid = intent().request(Path::new("/profile")).unwrap();
+    let mut oversized = valid.clone();
+    oversized.update_refused = Some("a".repeat(MAX_UPDATE_REFUSED_LEN + 1));
+    let mut bad_chars = valid.clone();
+    bad_chars.update_refused = Some("<b>bad</b>".into());
+    let mut empty = valid.clone();
+    empty.update_refused = Some(String::new());
+    for invalid in [oversized, bad_chars, empty] {
+        let json = serde_json::to_string(&[invalid]).unwrap();
+        assert!(parse_reopen(json.as_ref()).is_err());
+    }
+    let mut ok = valid;
+    ok.update_refused = Some("disk-full".into());
+    let json = serde_json::to_string(&[ok]).unwrap();
+    let parsed = parse_reopen(json.as_ref()).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].update_refused.as_deref(), Some("disk-full"));
+}

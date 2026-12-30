@@ -23,6 +23,7 @@ pub mod desktop;
 mod doh;
 pub mod installation;
 mod launch_notice;
+pub mod refusal_guard;
 pub mod unpacked;
 #[macro_use]
 pub mod recovery;
@@ -30,6 +31,9 @@ pub mod xdg;
 pub use launch_notice::{take_launch_notice, LaunchNotice, Refusal};
 pub use recovery::{
     cli_restore_previous_update, enter_managed, EnterManaged, RESTORE_FLAG, ROLLED_BACK_ENV,
+};
+pub use refusal_guard::{
+    BeginCheck, CheckId, CheckNotice, RefusalGuard, RefuseOutcome, RefuseStatus, StageClaim,
 };
 
 pub const FINGERPRINT: &str = "7FFE9F27ECC8E253E45BAEA08AACBFB2C9E47882";
@@ -719,6 +723,68 @@ fn descriptor(
     Ok(release)
 }
 
+/// Exclusive `flock` guard for an unarmed `Staged` update.
+///
+/// Dropping an unarmed guard explicitly calls `LOCK_UN` before closing the
+/// descriptor so a child process forked while the lock was held (for example
+/// background unpack between `fork` and `exec`) cannot keep the lock alive via
+/// its inherited duplicate descriptor (#4460). When arming hands the lock to
+/// the apply helper on fd 9, `hand_off` closes only the parent's descriptor
+/// without unlocking.
+pub(crate) struct UpdateLock(Option<File>);
+
+impl UpdateLock {
+    #[cfg(test)]
+    pub(crate) fn from_file(file: File) -> Self {
+        Self(Some(file))
+    }
+
+    fn acquire(path: &Path) -> Result<Self> {
+        Ok(Self(Some(update_lock(path)?)))
+    }
+
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        self.0
+            .as_ref()
+            .expect("UpdateLock used after handoff")
+            .as_raw_fd()
+    }
+
+    fn hand_off(mut self) {
+        drop(self.0.take());
+    }
+
+    fn matches_path(&self, path: &Path) -> Result<bool> {
+        let Some(lock) = self.0.as_ref() else {
+            return Ok(false);
+        };
+        let held = lock.metadata()?;
+        let current = match fs::symlink_metadata(update_lock_path(path)?) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(current.is_file()
+            && current.nlink() == 1
+            && current.uid() == unsafe { libc::geteuid() }
+            && current.mode() & 0o077 == 0
+            && current.dev() == held.dev()
+            && current.ino() == held.ino())
+    }
+}
+
+impl Drop for UpdateLock {
+    fn drop(&mut self) {
+        if let Some(file) = self.0.take() {
+            use std::os::fd::AsRawFd;
+            unsafe {
+                libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+}
+
 /// Staging is ephemeral until an explicit restart. Crash before restart leaves
 /// the installed file intact. The private sibling directory survives apply and
 /// holds the old executable plus a recovery log. The next preparation retains
@@ -728,7 +794,7 @@ pub struct Staged {
     directory: tempfile::TempDir,
     target: Target,
     release: Release,
-    _lock: File,
+    lock: UpdateLock,
 }
 impl Staged {
     /// Identity authenticated before this unarmed stage was published Ready.
@@ -745,9 +811,16 @@ impl Staged {
         release.validate(if beta { "beta" } else { "stable" })?;
         Self::prepare_with(target, release, gpgv, KEY, FINGERPRINT, download)
     }
-    /// Cancellation removes the private unarmed stage and releases its lock.
-    /// Nothing is applied until the separate explicit `arm` operation.
+    /// Prepare `release`, in place of the unarmed `waiting` update if there is
+    /// one: its held lock goes straight to the new preparation. So a child
+    /// forked meanwhile, which holds a copy until `exec`, cannot refuse it, and
+    /// no other updater can enter in between (#4460).
+    ///
+    /// Failure or cancellation removes both private stages and releases the
+    /// lock. Nothing is applied until the separate explicit `arm` operation.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_cancellable(
+        waiting: Option<Self>,
         target: Target,
         release: Release,
         beta: bool,
@@ -758,20 +831,17 @@ impl Staged {
     ) -> Result<Self> {
         release.validate(if beta { "beta" } else { "stable" })?;
         let image_key = release.key.clone();
-        Self::prepare_with(
-            target,
-            release,
-            gpgv,
-            KEY,
-            FINGERPRINT,
-            |key, path, limit| {
-                download_controlled(key, path, limit, http, cancelled, |percent| {
-                    if key == image_key {
-                        progress(percent);
-                    }
-                })
-            },
-        )
+        let fetch = |key: &str, path: &Path, limit: u64| {
+            download_controlled(key, path, limit, http, cancelled, |percent| {
+                if key == image_key {
+                    progress(percent);
+                }
+            })
+        };
+        match waiting {
+            Some(waiting) => waiting.replace_with(target, release, gpgv, KEY, FINGERPRINT, fetch),
+            None => Self::prepare_with(target, release, gpgv, KEY, FINGERPRINT, fetch),
+        }
     }
     fn prepare_with(
         target: Target,
@@ -781,7 +851,45 @@ impl Staged {
         fingerprint: &str,
         fetch: impl Fn(&str, &Path, u64) -> Result<()>,
     ) -> Result<Self> {
-        let lock = update_lock(&target.path)?;
+        let lock = UpdateLock::acquire(&target.path)?;
+        Self::prepare_locked(lock, target, release, gpgv, public_key, fingerprint, fetch)
+    }
+    fn replace_with(
+        self,
+        target: Target,
+        release: Release,
+        gpgv: &Path,
+        public_key: &str,
+        fingerprint: &str,
+        fetch: impl Fn(&str, &Path, u64) -> Result<()>,
+    ) -> Result<Self> {
+        let Self {
+            directory: old_directory,
+            target: old_target,
+            lock: old_lock,
+            ..
+        } = self;
+        // Remove the superseded unarmed stage before pruning or downloading
+        // the replacement so disk space is freed and prune_stages cannot race
+        // with TempDir::drop.
+        drop(old_directory);
+        let lock = if old_target.path == target.path && old_lock.matches_path(&target.path)? {
+            old_lock
+        } else {
+            drop(old_lock);
+            UpdateLock::acquire(&target.path)?
+        };
+        Self::prepare_locked(lock, target, release, gpgv, public_key, fingerprint, fetch)
+    }
+    fn prepare_locked(
+        lock: UpdateLock,
+        target: Target,
+        release: Release,
+        gpgv: &Path,
+        public_key: &str,
+        fingerprint: &str,
+        fetch: impl Fn(&str, &Path, u64) -> Result<()>,
+    ) -> Result<Self> {
         target.unchanged()?;
         prune_stages(&target.path)?;
         let directory = stage_directory(&target.path)?;
@@ -825,19 +933,23 @@ impl Staged {
             directory,
             target,
             release,
-            _lock: lock,
+            lock,
         })
     }
     /// Must only be called after editors and window state have been protected.
     /// A bounded external helper waits for normal application shutdown before
     /// replacing the file. No user command/path is interpolated into shell code.
-    #[allow(clippy::zombie_processes)] // Helper deliberately outlives the quitting GUI.
     pub fn arm(self, args: &[std::ffi::OsString]) -> Result<PathBuf> {
+        self.arm_with(args, true)
+    }
+
+    /// `leave_service` is false only in tests, which must not ask systemd.
+    #[allow(clippy::zombie_processes)] // Helper deliberately outlives the quitting GUI.
+    fn arm_with(self, args: &[std::ffi::OsString], leave_service: bool) -> Result<PathBuf> {
         let log = self.record_transaction()?;
         let dir = self.directory.path();
         let mut note = log.try_clone()?;
         // Keep the flock across shutdown until the helper has finished.
-        use std::os::fd::AsRawFd;
         let mut command = helper_command(apply_script());
         command
             .arg(recovery::process_identity(std::process::id()))
@@ -848,7 +960,8 @@ impl Staged {
             .args(args)
             .stdout(log.try_clone()?)
             .stderr(log);
-        let (_helper, outcome) = start_helper(command, self._lock.as_raw_fd(), true)?;
+        let (_helper, outcome) = start_helper(command, self.lock.as_raw_fd(), leave_service)?;
+        self.lock.hand_off();
         if let Some(outcome) = outcome {
             use std::io::Write;
             let _ = writeln!(note, "{outcome}");
@@ -3915,5 +4028,369 @@ trace_stage shell-start
         .unwrap();
         symlink(&target_copy, sym_meta.join(STAGE_TARGET_FILE)).unwrap();
         assert_eq!(run_confirm(&app_a, &sym_meta).status.code(), Some(2));
+    }
+
+    /// A real child process paused inside `pre_exec` between `fork` and `exec`,
+    /// holding a duplicate of every parent file descriptor (including O_CLOEXEC
+    /// ones such as the update lock) until dropped.
+    struct ChildPausedBeforeExec {
+        release_write: Option<File>,
+        spawner: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ChildPausedBeforeExec {
+        fn spawn() -> Self {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            use std::os::unix::process::CommandExt;
+
+            let pipe = || -> (File, File) {
+                let mut fds = [0; 2];
+                assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+                unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) }
+            };
+            let (mut ready_read, ready_write) = pipe();
+            let (go_read, go_write) = pipe();
+            let ready_fd = ready_write.as_raw_fd();
+            let go_fd = go_read.as_raw_fd();
+
+            let spawner = std::thread::spawn(move || {
+                let mut cmd = Command::new("/bin/true");
+                // SAFETY: only async-signal-safe syscalls run between fork and exec.
+                unsafe {
+                    cmd.pre_exec(move || {
+                        let byte = *b"R";
+                        loop {
+                            let n = libc::write(ready_fd, byte.as_ptr().cast(), 1);
+                            if n == 1 {
+                                break;
+                            }
+                            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                        }
+                        let mut buf = [0u8; 1];
+                        loop {
+                            let n = libc::read(go_fd, buf.as_mut_ptr().cast(), 1);
+                            if n >= 0 {
+                                break;
+                            }
+                            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                        }
+                        Ok(())
+                    });
+                }
+                let status = cmd.status().expect("spawn /bin/true");
+                assert!(status.success());
+                drop((ready_write, go_read));
+            });
+
+            let mut ack = [0u8; 1];
+            ready_read
+                .read_exact(&mut ack)
+                .expect("child reached pre_exec");
+            assert_eq!(&ack, b"R");
+
+            Self {
+                release_write: Some(go_write),
+                spawner: Some(spawner),
+            }
+        }
+    }
+
+    impl Drop for ChildPausedBeforeExec {
+        fn drop(&mut self) {
+            use std::io::Write;
+            if let Some(mut write) = self.release_write.take() {
+                // Write a byte rather than relying on EOF: the forked child
+                // itself still holds a duplicate of `go_write` until exec.
+                let _ = write.write_all(b"G");
+            }
+            if let Some(spawner) = self.spawner.take() {
+                let _ = spawner.join();
+            }
+        }
+    }
+
+    #[test]
+    fn replacing_waiting_update_succeeds_while_child_holds_lock_before_exec() {
+        if run_in_child(
+            "tests::replacing_waiting_update_succeeds_while_child_holds_lock_before_exec",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Okilum.AppImage");
+        executable(&app, b"installed build");
+
+        let (signer, pubkey, fpr) = disposable_authority();
+        let fixture = dir.path().join("fixture");
+        fs::create_dir(&fixture).unwrap();
+        let rel_v1 = signed_fixture_release(signer.path(), &fixture, &fpr, 5010, b"payload v1");
+        let rel_v2 = signed_fixture_release(signer.path(), &fixture, &fpr, 5011, b"payload v2");
+
+        let fetch = |key: &str, output: &Path, limit: u64| -> Result<()> {
+            let src = fixture.join(key);
+            ensure!(fs::metadata(&src)?.len() <= limit);
+            fs::copy(src, output)?;
+            Ok(())
+        };
+
+        let staged_v1 = Staged::prepare_with(
+            Target::open(&app).unwrap(),
+            rel_v1,
+            Path::new("gpgv"),
+            &pubkey,
+            &fpr,
+            fetch,
+        )
+        .unwrap();
+
+        // Another thread forks a child (e.g. background unpack) while the
+        // waiting update holds the flock; the child has not reached exec yet.
+        let child = ChildPausedBeforeExec::spawn();
+
+        drop(staged_v1);
+        let staged_v2 = Staged::prepare_with(
+            Target::open(&app).unwrap(),
+            rel_v2,
+            Path::new("gpgv"),
+            &pubkey,
+            &fpr,
+            fetch,
+        )
+        .expect("replacing a waiting update must succeed while a child holds the old lock fd before exec");
+
+        assert_eq!(staged_v2.release().build, 5011);
+        assert_eq!(
+            fs::read(staged_v2.directory.path().join("new.AppImage")).unwrap(),
+            b"payload v2"
+        );
+        drop(child);
+        drop(staged_v2);
+    }
+
+    #[test]
+    fn replace_with_keeps_lock_held_across_replacement_and_releases_on_failure() {
+        const MODE: &str = "OKILUM_TEST_LOCK_PROBE";
+        const NAME: &str =
+            "tests::replace_with_keeps_lock_held_across_replacement_and_releases_on_failure";
+        if let Some(app) = std::env::var_os(MODE) {
+            match update_lock(Path::new(&app)) {
+                Ok(_lock) => return,
+                Err(error)
+                    if error
+                        .to_string()
+                        .contains("Another AppImage updater is active") =>
+                {
+                    std::process::exit(42);
+                }
+                Err(error) => panic!("unexpected lock error: {error:#}"),
+            }
+        }
+        if run_in_child(NAME) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Okilum.AppImage");
+        executable(&app, b"installed build");
+
+        let (signer, pubkey, fpr) = disposable_authority();
+        let fixture = dir.path().join("fixture");
+        fs::create_dir(&fixture).unwrap();
+        let rel_v1 = signed_fixture_release(signer.path(), &fixture, &fpr, 5010, b"payload v1");
+        let rel_v2 = signed_fixture_release(signer.path(), &fixture, &fpr, 5011, b"payload v2");
+        let rel_v3 = signed_fixture_release(signer.path(), &fixture, &fpr, 5012, b"payload v3");
+
+        let probe_other_process = |app: &Path| {
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(MODE, app)
+                .status()
+                .unwrap()
+        };
+
+        let fetch_ok = |key: &str, output: &Path, limit: u64| -> Result<()> {
+            let src = fixture.join(key);
+            ensure!(fs::metadata(&src)?.len() <= limit);
+            fs::copy(src, output)?;
+            Ok(())
+        };
+
+        let staged_v1 = Staged::prepare_with(
+            Target::open(&app).unwrap(),
+            rel_v1,
+            Path::new("gpgv"),
+            &pubkey,
+            &fpr,
+            fetch_ok,
+        )
+        .unwrap();
+        let old_stage_dir = staged_v1.directory.path().to_path_buf();
+
+        // Another thread forks a child while staged_v1 holds the lock.
+        let child = ChildPausedBeforeExec::spawn();
+
+        // Hand the held lock directly to the replacement preparation.
+        let probed_during_replace = std::cell::Cell::new(false);
+        let staged_v2 = staged_v1
+            .replace_with(
+                Target::open(&app).unwrap(),
+                rel_v2,
+                Path::new("gpgv"),
+                &pubkey,
+                &fpr,
+                |key, output, limit| {
+                    if !probed_during_replace.replace(true) {
+                        assert!(
+                            !old_stage_dir.exists(),
+                            "superseded unarmed stage must be removed before downloading replacement"
+                        );
+                        assert_eq!(
+                            probe_other_process(&app).code(),
+                            Some(42),
+                            "another process must stay excluded while replacing a waiting update"
+                        );
+                    }
+                    fetch_ok(key, output, limit)
+                },
+            )
+            .expect("replace_with must succeed while child holds old lock fd before exec");
+        assert!(probed_during_replace.get());
+        assert_eq!(staged_v2.release().build, 5011);
+        assert_eq!(
+            fs::read(staged_v2.directory.path().join("new.AppImage")).unwrap(),
+            b"payload v2"
+        );
+
+        // Now fail halfway through a second replacement while the child STILL
+        // holds a duplicate of the lock descriptor before exec.
+        let failed = staged_v2.replace_with(
+            Target::open(&app).unwrap(),
+            rel_v3,
+            Path::new("gpgv"),
+            &pubkey,
+            &fpr,
+            |_, output, _| {
+                fs::write(output, b"partial download")?;
+                anyhow::bail!("simulated download failure");
+            },
+        );
+        assert!(failed.is_err());
+        assert!(
+            private_stages(dir.path()).unwrap().is_empty(),
+            "halfway replacement failure must leave no stage behind"
+        );
+        assert_eq!(
+            fs::read(&app).unwrap(),
+            b"installed build",
+            "installed AppImage must stay untouched on failure"
+        );
+        assert!(
+            probe_other_process(&app).success(),
+            "halfway failure must release the lock even while child still holds old fd before exec"
+        );
+        drop(child);
+    }
+
+    #[test]
+    fn two_processes_exclude_each_other_and_halfway_failure_leaves_no_lock() {
+        const MODE: &str = "OKILUM_TEST_COMPETING_UPDATER";
+        const NAME: &str =
+            "tests::two_processes_exclude_each_other_and_halfway_failure_leaves_no_lock";
+        if let Some(app) = std::env::var_os(MODE) {
+            let app = PathBuf::from(app);
+            let result = Staged::prepare_with(
+                Target::open(&app).unwrap(),
+                release(),
+                Path::new("unused-gpgv"),
+                KEY,
+                FINGERPRINT,
+                |_, _, _| anyhow::bail!("fetch must not run when lock is held"),
+            );
+            match result {
+                Err(error)
+                    if error
+                        .to_string()
+                        .contains("Another AppImage updater is active") =>
+                {
+                    std::process::exit(42);
+                }
+                Err(error) if error.to_string().contains("fetch must not run") => {
+                    std::process::exit(0);
+                }
+                Ok(_) => panic!("unexpected competing updater success"),
+                Err(error) => panic!("unexpected competing updater error: {error:#}"),
+            }
+        }
+        if run_in_child(NAME) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Okilum.AppImage");
+        executable(&app, b"installed build");
+
+        let (signer, pubkey, fpr) = disposable_authority();
+        let fixture = dir.path().join("fixture");
+        fs::create_dir(&fixture).unwrap();
+        let rel_v1 = signed_fixture_release(signer.path(), &fixture, &fpr, 5010, b"payload v1");
+        let rel_v2 = signed_fixture_release(signer.path(), &fixture, &fpr, 5011, b"payload v2");
+
+        let run_competing_process = || {
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(MODE, &app)
+                .status()
+                .unwrap()
+        };
+
+        let staged = Staged::prepare_with(
+            Target::open(&app).unwrap(),
+            rel_v1,
+            Path::new("gpgv"),
+            &pubkey,
+            &fpr,
+            |key, output, limit| {
+                let src = fixture.join(key);
+                ensure!(fs::metadata(&src)?.len() <= limit);
+                fs::copy(src, output)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            run_competing_process().code(),
+            Some(42),
+            "second process must be excluded while a waiting update holds the lock"
+        );
+
+        drop(staged);
+        assert!(
+            run_competing_process().success(),
+            "second process must acquire the lock once the waiting update is dropped"
+        );
+
+        // Failure halfway through preparation leaves no lock behind and the
+        // installed AppImage untouched.
+        let failed = Staged::prepare_with(
+            Target::open(&app).unwrap(),
+            rel_v2,
+            Path::new("gpgv"),
+            &pubkey,
+            &fpr,
+            |_, output, _| {
+                fs::write(output, b"partial")?;
+                anyhow::bail!("network interrupted");
+            },
+        );
+        assert!(failed.is_err());
+        assert!(private_stages(dir.path()).unwrap().is_empty());
+        assert_eq!(fs::read(&app).unwrap(), b"installed build");
+        assert!(
+            run_competing_process().success(),
+            "second process must acquire the lock after a halfway preparation failure"
+        );
     }
 }

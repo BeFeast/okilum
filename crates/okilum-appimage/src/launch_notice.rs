@@ -48,6 +48,15 @@ impl Refusal {
         }
     }
 
+    /// Parse a wire or environment refusal code. Unknown codes fall back to
+    /// [`Self::Unexpected`], so displayed text is always static plain text.
+    pub fn from_code(code: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|refusal| code == refusal.code())
+            .unwrap_or(Self::Unexpected)
+    }
+
     pub fn message(self) -> &'static str {
         match self {
             Self::DiskFull => {
@@ -92,16 +101,26 @@ pub enum LaunchNotice {
 }
 
 impl LaunchNotice {
+    pub fn refusal(self) -> Option<Refusal> {
+        match self {
+            Self::Refused(refusal) => Some(refusal),
+            Self::RolledBack => None,
+        }
+    }
+
+    pub fn refusal_code(self) -> Option<&'static str> {
+        self.refusal().map(Refusal::code)
+    }
+
     fn read(get: impl Fn(&str) -> Option<OsString>) -> Option<Self> {
         // A restored version is the stronger fact, whatever else is set.
         if get(ROLLED_BACK_ENV).is_some() {
             return Some(Self::RolledBack);
         }
         let code = get(UPDATE_REFUSED_ENV).filter(|code| !code.is_empty())?;
-        let refusal = Refusal::ALL
-            .into_iter()
-            .find(|refusal| code == refusal.code())
-            .unwrap_or(Refusal::Unexpected);
+        let refusal = code
+            .to_str()
+            .map_or(Refusal::Unexpected, Refusal::from_code);
         Some(Self::Refused(refusal))
     }
 }
@@ -164,6 +183,16 @@ mod tests {
             read(&[(UPDATE_REFUSED_ENV, "from-a-later-helper")]),
             Some(LaunchNotice::Refused(Refusal::Unexpected))
         );
+        assert_eq!(Refusal::from_code("disk-full"), Refusal::DiskFull);
+        assert_eq!(
+            Refusal::from_code("from-a-later-helper"),
+            Refusal::Unexpected
+        );
+        assert_eq!(
+            LaunchNotice::Refused(Refusal::DiskFull).refusal(),
+            Some(Refusal::DiskFull)
+        );
+        assert_eq!(LaunchNotice::RolledBack.refusal(), None);
         assert_eq!(
             read(&[
                 (ROLLED_BACK_ENV, "/stage"),

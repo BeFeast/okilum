@@ -109,6 +109,10 @@ impl Request {
                 && (self.path.is_none() || self.vault.is_some() || self.link.is_some()))
             && !(self.path.is_some() && (note.is_some() || self.jump))
             && note.is_none_or(|note| self.vault.is_some() && !Path::new(note).is_absolute())
+            && self
+                .update_refused
+                .as_deref()
+                .is_none_or(super::is_valid_refusal_code)
     }
 }
 
@@ -126,8 +130,9 @@ pub fn parse_reopen(value: &OsStr) -> anyhow::Result<Vec<Request>> {
     requests.retain(Request::is_launch);
     anyhow::ensure!(!requests.is_empty(), "--reopen has no valid request");
     // A plain start only raises the app, and the others do that as well.
+    // A refused-update notice from the helper has no target of its own, so keep it.
     if requests.iter().any(Request::has_target) {
-        requests.retain(Request::has_target);
+        requests.retain(|request| request.has_target() || request.update_refused.is_some());
     }
     Ok(requests)
 }
@@ -304,6 +309,7 @@ pub(super) fn start(arguments: Vec<OsString>) -> anyhow::Result<()> {
         "APPIMAGE_EXTRACT_AND_RUN",
         "OKILUM_APPIMAGE_UPDATE_RECEIPT",
         "OKILUM_APPIMAGE_ROLLED_BACK",
+        "OKILUM_APPIMAGE_UPDATE_REFUSED",
     ] {
         command.env_remove(name);
     }
