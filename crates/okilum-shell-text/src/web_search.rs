@@ -18,6 +18,9 @@ const MAX_URL_BYTES: usize = 2000;
 const SEARCH_BASE: &str = "https://www.google.com/search";
 /// The menu is built on the UI thread: classify only this much of a long note.
 const CLASSIFY_BYTES: usize = 64 * 1024;
+/// Otherwise only the lines from the start of the selection, far more than a
+/// query holds and few enough for the node limit of the classifier.
+const WINDOW_BYTES: usize = 8 * 1024;
 
 /// Normalize selected text and build `https://www.google.com/search?q=<text>`.
 ///
@@ -83,27 +86,29 @@ pub fn visible_markdown_selection(source: &str, range: Range<usize>) -> String {
     let Some(range) = clamp_char_range(source, range) else {
         return String::new();
     };
-    let (window, local_range) = if source.len() <= CLASSIFY_BYTES {
-        (source, range.clone())
-    } else {
-        let line_start = source[..range.start].rfind('\n').map_or(0, |i| i + 1);
-        let line_end = source[range.end..]
-            .find('\n')
-            .map_or(source.len(), |i| range.end + i);
-        let slice_end = line_end.min(line_start + CLASSIFY_BYTES);
-        let slice_end = floor_char_boundary(source, slice_end);
-        let local_end = range.end.min(slice_end);
-        if range.start >= local_end {
-            return source[range].to_owned();
-        }
-        (
-            &source[line_start..slice_end],
-            (range.start - line_start)..(local_end - line_start),
-        )
+    let visible = |window: &str, range: Range<usize>| {
+        let snapshot = Snapshot::new("web-search", 0, window);
+        visible_slice_from_classification(&source_classifier::classify(&snapshot), range)
     };
-    let snapshot = Snapshot::new("web-search", 0, window);
-    let classification = source_classifier::classify(&snapshot);
-    visible_slice_from_classification(&classification, local_range)
+    if source.len() <= CLASSIFY_BYTES {
+        if let Some(text) = visible(source, range.clone()) {
+            return text;
+        }
+    }
+    let line_start = source[..range.start].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = source[range.end..]
+        .find('\n')
+        .map_or(source.len(), |i| range.end + i);
+    let window_end = floor_char_boundary(source, line_end.min(line_start + WINDOW_BYTES));
+    let end = range.end.min(window_end);
+    (range.start < end)
+        .then(|| {
+            visible(
+                &source[line_start..window_end],
+                range.start - line_start..end - line_start,
+            )
+        })
+        .flatten()
         .unwrap_or_else(|| source[range].to_owned())
 }
 
@@ -273,6 +278,12 @@ mod tests {
         // Selecting everything still gives a query from the beginning.
         let all = visible_markdown_selection(&doc, 0..doc.len());
         assert!(all.starts_with("Filler line with bold text"));
+
+        // So does a note small enough to classify whole but too dense for it.
+        let dense = "**a** b\n".repeat(6000);
+        assert!(dense.len() <= CLASSIFY_BYTES);
+        let all = visible_markdown_selection(&dense, 0..dense.len());
+        assert!(all.starts_with("a b\na b"), "{:?}", &all[..40]);
 
         // A selection far inside one huge line keeps the item.
         let line = format!("{}needle", "x".repeat(2 * CLASSIFY_BYTES));
