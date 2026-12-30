@@ -49,16 +49,15 @@ fn is_hex32(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Exact name forms produced by the AppImage runtime:
-/// - Okilum patched per-user runtime: `appimage_extracted_<uid>_<32-hex>_<6-alnum>`
-/// - Legacy upstream runtime: `appimage_extracted_<32-hex>`
+/// Exact name form produced by Okilum's patched per-user AppImage runtime
+/// (`scripts/appimage/runtime-per-user.diff`, since Linux build 7676):
+/// `appimage_extracted_<uid>_<32-hex>_<6-alnum>`.
+/// The legacy content-only form `appimage_extracted_<32-hex>` is intentionally
+/// NOT matched because that older runtime reuses the folder across launches.
 fn is_appimage_extracted_name(name: &str, expected_uid: u32) -> bool {
     let Some(rest) = name.strip_prefix(PREFIX) else {
         return false;
     };
-    if is_hex32(rest) {
-        return true;
-    }
     let mut parts = rest.split('_');
     let (Some(uid_str), Some(digest), Some(suffix), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -571,7 +570,7 @@ exec \"$APPDIR/usr/bin/okilum\" \"$@\"
     }
 
     #[test]
-    fn removes_stale_dead_okilum_extraction_both_runtime_name_forms() {
+    fn removes_stale_dead_okilum_extraction_per_user_form_only() {
         let dir = tempfile::tempdir().unwrap();
         let proc_dir = tempfile::tempdir().unwrap();
         let patched =
@@ -590,11 +589,14 @@ exec \"$APPDIR/usr/bin/okilum\" \"$@\"
             DEFAULT_MIN_AGE,
         );
         assert_eq!(
-            removed, 2,
-            "both stale Okilum extraction forms must be removed"
+            removed, 1,
+            "only the per-user random-suffix extraction form may be removed"
         );
         assert!(!patched.exists());
-        assert!(!legacy.exists());
+        assert!(
+            legacy.is_dir(),
+            "legacy content-only appimage_extracted_<32-hex> folder must be kept"
+        );
     }
 
     #[test]
@@ -607,6 +609,7 @@ exec \"$APPDIR/usr/bin/okilum\" \"$@\"
         let other_uid = my_uid().wrapping_add(1);
         let bad_names = [
             "appimage_extracted_foo".to_string(),
+            format!("appimage_extracted_{SAMPLE_DIGEST}"),
             format!("appimage_extracted_{other_uid}_{SAMPLE_DIGEST}_Ab12Cd"),
             format!("appimage_extracted_{SAMPLE_DIGEST}_extra"),
             format!("prefix_appimage_extracted_{SAMPLE_DIGEST}"),
