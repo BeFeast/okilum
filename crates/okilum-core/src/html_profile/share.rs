@@ -187,6 +187,53 @@ Safe <em onclick="alert(1)">text</em> and `a < b`.
     }
 
     #[test]
+    fn highlights_require_balanced_bare_tags() {
+        let markdown = concat!(
+            "A ==bright **idea**== and a <mark>bare mark</mark>.\n\n",
+            "One <mark>unclosed start.\n\n",
+            "Then an unmatched end</mark>.\n\n",
+            "A <mark onclick=\"alert(1)\">tag with attributes</mark>.\n\n",
+            "Show `==syntax==` and leave ==unfinished alone.\n",
+        );
+        let html = render_shared_note(markdown, "Note", MARKDOWN_URL).unwrap();
+        assert!(html.contains("<mark>bright <strong>idea</strong></mark>"));
+        assert!(html.contains("<mark>bare mark</mark>"));
+        assert_eq!(html.matches("<mark>").count(), 2);
+        assert_eq!(html.matches("</mark>").count(), 2);
+        assert!(!html.contains("onclick="));
+        assert!(html.contains("<code>==syntax==</code>"));
+        assert!(html.contains("==unfinished"));
+    }
+
+    #[test]
+    fn footnote_jumps_use_unique_ids_independent_of_labels() {
+        let markdown = concat!(
+            "First[^a], again[^a], second[^a-2], and a quoted name[^evil\"onmouseover=oops].\n\n",
+            "[^a]: First footnote.\n",
+            "[^a-2]: Second footnote.\n",
+            "[^evil\"onmouseover=oops]: Quoted name.\n",
+        );
+        let html = render_shared_note(markdown, "Note", MARKDOWN_URL).unwrap();
+        assert!(html.contains("<section class=\"footnotes\""));
+        assert!(html.contains("<p dir=\"auto\">First footnote."));
+        assert!(html.contains("<p dir=\"auto\">Second footnote."));
+        assert!(html.contains("<p dir=\"auto\">Quoted name."));
+        assert!(!html.contains("onmouseover"));
+        for id in [
+            "fn-1",
+            "fn-2",
+            "fn-3",
+            "fnref-1",
+            "fnref-1-2",
+            "fnref-2",
+            "fnref-3",
+        ] {
+            assert_eq!(html.matches(&format!(" id=\"{id}\"")).count(), 1, "{id}");
+            assert!(html.contains(&format!(" href=\"#{id}\"")), "{id}");
+        }
+    }
+
+    #[test]
     fn sample_page_keeps_the_notes_structure() {
         let markdown = "# Trip plan\n\n## Packing\n\n- [x] Tent\n- [ ] Water\n\n\
             > Meet at the trailhead.\n\nשלום לכולם.\n\n\
