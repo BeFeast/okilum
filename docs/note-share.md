@@ -1,7 +1,7 @@
-# Share note (#3997)
+# Share note (#3997, #4173)
 
-**Share note** publishes the open Markdown note through pomoi.co and puts
-the link on the clipboard.
+**Share note** publishes the open Markdown note through pomoi and puts a
+readable page link on the clipboard. The page links to the original Markdown.
 
 ## Where
 
@@ -17,17 +17,19 @@ shows "Share note is only available for vault notes."
 - The note's Markdown exactly as shown: the editor buffer while editing
   (unsaved text included), the saved file otherwise. No attachments or
   linked notes.
-- One `POST https://pomoi.co/` multipart upload, field `file`, file name
+- First, a `POST https://pomoi.co/` multipart upload, field `file`, file name
   = the note's own name, `Content-Type: text/markdown; charset=utf-8`,
   `Authorization: Bearer <token>`.
 - Header `expire: 30d` and no `private` header: the upload is **public**.
   Anyone with the link can read the note for 30 days. Unlike pasted
   files (`private: true`, `expire: never`, see `paste-upload.md`), a share
   is meant for other people, who have no pomoi sign-in.
-- The answer is pomoi's JSON. `url` must be a pomoi file URL
-  (`https://pomoi.co/f/…`); the copied link is `short` when it is a plain
-  `https://` URL, otherwise `url`.
-- Notes over 16 MiB are refused before sending. Timeout 60 s.
+- Then a `PUT https://html.me.uk/t/<random-topic>/note.html` with the same
+  token and expiry. The topic has 128 random bits, and Okilum copies the
+  confirmed page URL. The page uses inline styles and its own Content
+  Security Policy. It skips front matter, shows image labels as text,
+  and carries only HTTP, HTTPS, and mailto links from the note.
+- Notes over 16 MiB are refused before sending. Each request has a 60 s timeout.
 
 ## Token
 
@@ -43,9 +45,12 @@ network request.
   metadata stay as they were, also when the upload fails.
 - Success: the link goes to the clipboard and a notice shows it and says
   that anyone with it can read the note for 30 days.
-- Failure (no token, refused token, HTTP error, network, timeout, an
-  answer Okilum cannot read): an error notice ending "Nothing was
-  changed.", and the clipboard keeps what it had.
+- If publishing the page fails after Markdown was uploaded, the notice says
+  so and the clipboard gets the Markdown short link, or the file URL when
+  no HTTPS short link is available. The notice still says who can read it
+  and for how long.
+- If publishing the Markdown fails, an error notice ends "Nothing was
+  changed." The clipboard keeps what it had.
 - Logs record only success or the kind of failure, never the link, the
   note path or the token.
 
@@ -62,5 +67,4 @@ network request.
 ## Follow-ups
 
 - A choice of visibility and expiry (private link, 7 days, never).
-- Rendered HTML through html.me.uk instead of the raw Markdown file.
 - Revoking a share from Okilum.

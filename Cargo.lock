@@ -6514,6 +6514,7 @@ dependencies = [
  "dirs",
  "futures",
  "futures-util",
+ "getrandom 0.4.3",
  "gpui-component",
  "gpui_platform",
  "gpui_renderer_wgpu",

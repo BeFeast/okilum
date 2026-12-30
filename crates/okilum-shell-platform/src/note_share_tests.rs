@@ -46,6 +46,8 @@ fn mock(status: u16, body: &str) -> Mock {
             }
             let mut body_in = vec![0; length];
             let _ = reader.read_exact(&mut body_in);
+            let request_path = head.split_whitespace().nth(1).unwrap_or("/");
+            let body = body.replace("{request_path}", request_path.trim_start_matches('/'));
             let _ = tx.send(Seen {
                 head,
                 body: body_in,
@@ -60,6 +62,7 @@ fn mock(status: u16, body: &str) -> Mock {
     });
     Mock {
         endpoint: Endpoint {
+            page: upload.clone(),
             upload,
             timeout: Duration::from_secs(10),
         },
@@ -76,6 +79,7 @@ fn closed_endpoint() -> Endpoint {
         .port();
     Endpoint {
         upload: format!("http://127.0.0.1:{port}/"),
+        page: format!("http://127.0.0.1:{port}/"),
         timeout: Duration::from_secs(5),
     }
 }
@@ -128,14 +132,23 @@ fn share_from_vault(
 }
 
 #[test]
-fn a_share_uploads_the_note_publicly_for_30_days_and_returns_the_short_link() {
+fn a_share_uploads_the_note_publicly_for_30_days_and_returns_the_page_link() {
     let server = mock(
         200,
         r#"{"url":"{endpoint}f/0b6c/Trip%20plan.md","short":"https://short.example/abc","private":false,"expires_at":"2027-01-16T00:00:00Z"}"#,
     );
+    let pages = mock(
+        200,
+        r#"{"url":"{endpoint}{request_path}","short":"https://short.example/page","private":false,"expires_at":"2027-01-16T00:00:00Z"}"#,
+    );
+    let endpoint = Endpoint {
+        upload: server.endpoint.upload.clone(),
+        page: pages.endpoint.page.clone(),
+        timeout: server.endpoint.timeout,
+    };
     let (vault, before) = vault();
-    let shared = share_from_vault(vault.path(), &server.endpoint, "secret-token").unwrap();
-    assert_eq!(shared.link, "https://short.example/abc");
+    let shared = share_from_vault(vault.path(), &endpoint, "secret-token").unwrap();
+    assert!(!shared.page_unavailable);
 
     let seen = server.seen.recv_timeout(Duration::from_secs(5)).unwrap();
     let head = seen.head.to_ascii_lowercase();
@@ -152,16 +165,40 @@ fn a_share_uploads_the_note_publicly_for_30_days_and_returns_the_short_link() {
     assert!(body.contains("filename=\"Trip plan.md\""), "{body}");
     assert!(body.contains("text/markdown"), "{body}");
     assert!(body.contains("# Trip plan\n\nPack the tent.\n"), "{body}");
-    let page = server
+    let page = pages
         .seen
         .recv_timeout(Duration::from_secs(2))
         .expect("sharing should attempt to publish a readable page");
-    assert!(page.head.starts_with("PUT /t/"), "{}", page.head);
+    let mut request_line = page.head.lines().next().unwrap().split_whitespace();
+    assert_eq!(request_line.next(), Some("PUT"));
+    let url_path = request_line.next().unwrap();
+    let topic = url_path
+        .strip_prefix("/t/")
+        .and_then(|path| path.strip_suffix("/note.html"))
+        .unwrap();
+    assert_eq!(topic.len(), 32);
+    assert!(topic.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(shared.link, format!("{}{}", endpoint.page, &url_path[1..]));
+    let page_head = page.head.to_ascii_lowercase();
+    assert!(page_head.contains("authorization: bearer secret-token"));
+    assert!(page_head.contains("expire: 30d"));
+    assert!(page_head.contains("chat: off"));
+    assert!(page_head.contains("content-type: text/html; charset=utf-8"));
+    assert!(!page_head.contains("\r\nprivate:"));
+    let html = String::from_utf8(page.body).unwrap();
+    assert!(html.contains("<title>Trip plan</title>"));
+    assert!(html.contains("Pack the tent."));
+    assert!(html.contains(&format!(
+        "href=\"{}f/0b6c/Trip%20plan.md\">Original Markdown",
+        endpoint.upload
+    )));
     assert_eq!(
         snapshot(vault.path()),
         before,
         "sharing never writes the vault"
     );
+    let again = share_from_vault(vault.path(), &endpoint, "secret-token").unwrap();
+    assert_ne!(again.link, shared.link);
 }
 
 #[test]
@@ -170,14 +207,15 @@ fn without_a_short_link_the_file_url_is_shared() {
     let body = serde_json::json!({"url": "https://pomoi.co/f/1/Note.md"});
     assert_eq!(
         parse(&endpoint, &body),
-        Ok(Shared {
-            link: "https://pomoi.co/f/1/Note.md".into()
-        })
+        Ok((
+            "https://pomoi.co/f/1/Note.md",
+            "https://pomoi.co/f/1/Note.md"
+        ))
     );
     let plain_short =
         serde_json::json!({"url": "https://pomoi.co/f/1/Note.md", "short": "http://x.example/a"});
     assert_eq!(
-        parse(&endpoint, &plain_short).unwrap().link,
+        parse(&endpoint, &plain_short).unwrap().1,
         "https://pomoi.co/f/1/Note.md"
     );
     for refused in [
@@ -188,6 +226,40 @@ fn without_a_short_link_the_file_url_is_shared() {
         serde_json::json!({"url": "https://pomoi.co/f/1/a b.md"}),
     ] {
         assert_eq!(parse(&endpoint, &refused), Err(UploadError::Response));
+    }
+}
+
+#[test]
+fn a_page_http_or_response_error_falls_back_to_the_original_markdown_link() {
+    for (status, answer) in [
+        (401, "{}"),
+        (500, "{}"),
+        (200, "{}"),
+        (
+            200,
+            r#"{"url":"https://elsewhere.example/note.html","private":false}"#,
+        ),
+    ] {
+        let files = mock(
+            200,
+            r#"{"url":"{endpoint}f/0b6c/Trip%20plan.md","short":"https://short.example/markdown"}"#,
+        );
+        let pages = mock(status, answer);
+        let (vault, before) = vault();
+        let endpoint = Endpoint {
+            page: pages.endpoint.page.clone(),
+            ..files.endpoint.clone()
+        };
+        let shared = share_from_vault(vault.path(), &endpoint, "secret-token").unwrap();
+        let page = pages.seen.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(page.head.starts_with("PUT /t/"));
+        let Outcome::Copied { link, notice } = outcome(Ok(shared)) else {
+            panic!("the original Markdown was published");
+        };
+        assert_eq!(link, "https://short.example/markdown");
+        assert!(notice.contains("Couldn’t publish the readable page. Markdown link copied"));
+        assert!(notice.contains("anyone with the link can read it for 30 days"));
+        assert_eq!(snapshot(vault.path()), before);
     }
 }
 
@@ -246,6 +318,7 @@ fn a_timeout_is_a_network_failure() {
     });
     let endpoint = Endpoint {
         upload: format!("http://127.0.0.1:{port}/"),
+        page: format!("http://127.0.0.1:{port}/"),
         timeout: Duration::from_millis(500),
     };
     let error = share(&endpoint, "a.md", "x", "t").unwrap_err();
@@ -301,6 +374,7 @@ fn a_finished_share_copies_the_link_and_confirms(cx: &mut gpui::TestAppContext) 
         finish(
             Ok(Shared {
                 link: "https://short.example/abc".into(),
+                page_unavailable: false,
             }),
             cx,
         )

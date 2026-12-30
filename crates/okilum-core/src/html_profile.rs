@@ -15,8 +15,10 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write};
 use std::path::{Component, Path};
 
+mod share;
 mod snapshot;
 pub use crate::view::snapshot::SnapshotJson;
+pub use share::render_shared_note;
 pub use snapshot::render_view_snapshot;
 
 pub const VERSION: u8 = 1;
@@ -84,6 +86,7 @@ struct Profile<'a> {
 
 #[derive(Default)]
 struct Metadata {
+    shared: bool,
     links: HashMap<usize, Link>,
     heading_ids: HashMap<usize, String>,
     block_ids: HashMap<usize, String>,
@@ -174,6 +177,10 @@ enum Fragment<'profile, 'vault> {
         page: bool,
     },
     Snapshot,
+    Share {
+        fallback_title: &'profile str,
+        markdown_url: &'profile str,
+    },
 }
 
 impl Fragment<'_, '_> {
@@ -181,20 +188,26 @@ impl Fragment<'_, '_> {
         match self {
             Self::Vault { profile, .. } => profile.link(target, wiki, from),
             Self::Snapshot => snapshot::excerpt_link(target, wiki, from),
+            Self::Share { .. } => share::link(target, wiki),
         }
     }
 
     fn render(&mut self, path: &str, raw: &str, out: &mut String) -> fmt::Result {
+        let shared = matches!(self, Self::Share { .. });
         let text = match self {
-            Self::Vault { .. } => render::without_frontmatter(raw),
+            Self::Vault { .. } | Self::Share { .. } => render::without_frontmatter(raw),
             Self::Snapshot => raw,
         };
         let source = obsidian::strip_comments(text);
         let source = obsidian::rewrite_block_ids(&source);
-        let source = render::rewrite_highlights(&source);
+        let source = if shared {
+            source
+        } else {
+            render::rewrite_highlights(&source)
+        };
         let source = match self {
             Self::Vault { profile, .. } => render::html_link_source(&source, profile.vault, path),
-            Self::Snapshot => source,
+            Self::Snapshot | Self::Share { .. } => source,
         };
         let lines = render::markdown_line_offsets(&source);
         let mut masked = document_links::wiki_parse_source(&source).into_bytes();
@@ -210,10 +223,16 @@ impl Fragment<'_, '_> {
             }
         }
         let masked = String::from_utf8(masked).expect("only ASCII markers replaced");
-        let options = options();
+        let mut options = options();
+        if shared {
+            options.extension.footnotes = false;
+        }
         let arena = Arena::new();
         let root = render::parse_html_source(&arena, &masked, &options);
-        let mut metadata = Metadata::default();
+        let mut metadata = Metadata {
+            shared,
+            ..Metadata::default()
+        };
 
         // Collect first so transforms can detach nodes while keeping the
         // traversal independent of changes to the AST.
@@ -281,16 +300,25 @@ impl Fragment<'_, '_> {
                         for child in node.children().collect::<Vec<_>>() {
                             child.detach();
                         }
-                        node.append(arena.alloc(
-                            NodeValue::Text(alias.unwrap_or(target).to_owned().into()).into(),
-                        ));
+                        let label = if shared {
+                            share::wiki_label(target, alias)
+                        } else {
+                            alias.unwrap_or(target).to_owned()
+                        };
+                        node.append(arena.alloc(NodeValue::Text(label.into()).into()));
                     }
                     metadata.links.insert(key(node), link);
                 }
                 NodeValue::Link(link) => {
-                    metadata
-                        .links
-                        .insert(key(node), self.link(&link.url, false, path));
+                    let destination = self.link(&link.url, false, path);
+                    if shared && matches!(destination, Link::Inert(_)) {
+                        share::hide_target_label(&arena, node, &link.url);
+                    }
+                    metadata.links.insert(key(node), destination);
+                }
+                NodeValue::Image(image) if shared => {
+                    share::hide_target_label(&arena, node, &image.url);
+                    metadata.links.insert(key(node), Link::Inert("image"));
                 }
                 NodeValue::Image(image) => {
                     let mut link = self.link(&image.url, false, path);
@@ -321,6 +349,13 @@ impl Fragment<'_, '_> {
         } = self
         {
             profile.mark_anchors(path, raw, root, &mut metadata);
+        }
+        if let Self::Share {
+            fallback_title,
+            markdown_url,
+        } = self
+        {
+            share::start_document(out, root, fallback_title, markdown_url)?;
         }
         MobileFormatter::format_document(root, &options, out, metadata).map(|_| ())
     }
@@ -483,6 +518,9 @@ comrak::create_formatter!(MobileFormatter<Metadata>, {
         if entering {
             context.cr()?;
             write!(context, "<h{level}")?;
+            if context.user.shared {
+                context.write_str(" dir=\"auto\"")?;
+            }
             if let Some(id) = context.user.heading_ids.get(&key(node)).cloned() {
                 write!(context, " id=\"{id}\"")?;
             }
@@ -492,7 +530,7 @@ comrak::create_formatter!(MobileFormatter<Metadata>, {
         }
     },
     NodeValue::HtmlInline(ref html) => |context, node, entering| {
-        if entering && matches!(html.as_str(), "<mark>" | "</mark>") {
+        if entering && !context.user.shared && matches!(html.as_str(), "<mark>" | "</mark>") {
             context.write_str(html)?;
         } else {
             render_block_id(context, node, entering)?;
@@ -509,6 +547,17 @@ comrak::create_formatter!(MobileFormatter<Metadata>, {
                 context.write_str(&embed)?;
             }
             return Ok(ChildRendering::Skip);
+        }
+        if context.user.shared && !node.parent().and_then(|item| item.parent()).is_some_and(
+            |parent| matches!(&parent.data.borrow().value, NodeValue::List(list) if list.tight),
+        ) {
+            if entering {
+                context.cr()?;
+                context.write_str("<p dir=\"auto\">")?;
+            } else {
+                context.write_str("</p>\n")?;
+            }
+            return Ok(ChildRendering::HTML);
         }
         return html::format_node_default(context, node, entering);
     },
@@ -581,7 +630,7 @@ fn render_link(
             }
             None => context.write_str("<span")?,
         }
-        if !title.is_empty() {
+        if !title.is_empty() && !context.user.shared {
             context.write_str(" title=\"")?;
             context.escape(title)?;
             context.write_str("\"")?;
