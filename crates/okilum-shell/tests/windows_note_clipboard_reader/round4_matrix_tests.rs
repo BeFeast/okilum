@@ -238,8 +238,7 @@ fn run_case_file_caret_type_after(quick: bool, cx: &mut gpui::TestAppContext) {
     finish_paste(tx, visual);
     let text = input.read_with(visual, |s, _| s.value().to_string());
     if quick {
-        // Edit is AFTER the quick read: matches ef0ecc208 (caret fallback puts link after X).
-        assert_eq!(text, "HiX[[clip.txt]]\nnext line", "quick=true");
+        assert_eq!(text, "Hi[[clip.txt]]X\nnext line", "quick=true");
     } else {
         // Edit is DURING the background read: read tracks the place before X.
         let hi = text.find("Hi").unwrap();
@@ -306,8 +305,7 @@ fn run_case_file_caret_backspace_and_type(quick: bool, cx: &mut gpui::TestAppCon
     finish_paste(tx, visual);
     let text = input.read_with(visual, |s, _| s.value().to_string());
     if quick {
-        // Edit is AFTER the quick read: matches ef0ecc208.
-        assert_eq!(text, "Meeting notes for todayX[[clip.txt]]", "quick=true");
+        assert_eq!(text, "Meeting notes for today[[clip.txt]]X", "quick=true");
     } else {
         // Edit is DURING the background read: link lands before X.
         let today = text.find("today").unwrap();
@@ -374,9 +372,8 @@ fn run_case_image_type_after(quick: bool, cx: &mut gpui::TestAppContext) {
     let _ = temp;
     let text = input.read_with(visual, |s, _| s.value().to_string());
     if quick {
-        // Edit is AFTER the quick read: matches ef0ecc208.
         assert_eq!(
-            text, "HiX![[Pasted image 20261229120000.png]]\nnext line",
+            text, "Hi![[Pasted image 20261229120000.png]]X\nnext line",
             "quick=true"
         );
     } else {
@@ -528,10 +525,9 @@ fn run_case_two_files_second_ends_first(quick: bool, cx: &mut gpui::TestAppConte
     visual.simulate_prompt_answer("Copy into Vault");
     visual.run_until_parked();
     let text = input.read_with(visual, |s, _| s.value().to_string());
-    // Post-read order matches ef0ecc208 (main itself reverses when second finishes first).
     assert_eq!(
-        text, "alpha [[two.txt]][[one.txt]]beta gamma",
-        "quick={quick}: post-read order matches ef0ecc208"
+        text, "alpha [[one.txt]][[two.txt]]beta gamma",
+        "quick={quick}: paste order must survive reversed completion"
     );
 }
 
@@ -650,11 +646,9 @@ fn run_case_place_deleted_by_user(quick: bool, cx: &mut gpui::TestAppContext) {
     visual.simulate_prompt_answer("Copy into Vault");
     visual.run_until_parked();
     let text = input.read_with(visual, |s, _| s.value().to_string());
-    // Post-read deletion matches ef0ecc208 (caret fallback inserts at caret).
-    assert_eq!(
-        text, "alph[[clip.txt]]ta gamma",
-        "quick={quick}: post-read deletion matches ef0ecc208"
-    );
+    assert_eq!(text, "alphta gamma", "quick={quick}");
+    assert!(visual.debug_bounds("reader-error-toast").is_some());
+
 }
 
 #[gpui::test]
@@ -839,8 +833,7 @@ fn r5_async_during_copy_01_type_after(cx: &mut gpui::TestAppContext) {
     visual.simulate_prompt_answer("Copy into Vault");
     visual.run_until_parked();
     let text = input.read_with(visual, |s, _| s.value().to_string());
-    // Edit is AFTER the read (during the copy): matches ef0ecc208.
-    assert_eq!(text, "HiX[[clip.txt]]\nnext line");
+    assert_eq!(text, "Hi[[clip.txt]]X\nnext line");
 }
 
 #[gpui::test]
@@ -885,8 +878,7 @@ fn r5_async_during_copy_03_backspace_and_type(cx: &mut gpui::TestAppContext) {
     visual.simulate_prompt_answer("Copy into Vault");
     visual.run_until_parked();
     let text = input.read_with(visual, |s, _| s.value().to_string());
-    // Edit is AFTER the read (during the copy): matches ef0ecc208.
-    assert_eq!(text, "Meeting notes for todayX[[clip.txt]]");
+    assert_eq!(text, "Meeting notes for today[[clip.txt]]X");
 }
 
 fn run_r5_delete_after_place_then_undo(quick: bool, cx: &mut gpui::TestAppContext) {
