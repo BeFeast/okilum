@@ -72,6 +72,7 @@ pub(super) struct Surface {
     /// This pane's notice while it is not the active one. The active pane's is
     /// `Reader::link_notice`; `swap_panes` exchanges them.
     pub notice: Option<reader_toast::Notice>,
+    pub link_click_notice: Option<reader_toast::Notice>,
     pub prepared_links: prepared_links::States,
     /// Last verified appearance for this exact displayed source. Pending action
     /// evidence is cleared separately during same-document verification.
@@ -181,6 +182,7 @@ impl Surface {
             find_open: false,
             link_choices: Vec::new(),
             notice: None,
+            link_click_notice: None,
             prepared_links: Arc::default(),
             link_presentations: Arc::default(),
             link_preparation_generation: 0,
@@ -623,6 +625,8 @@ impl Reader {
             std::mem::swap(&mut self.pane, &mut split.other);
             split.other.notice = self.link_notice.take();
             self.link_notice = self.pane.notice.take();
+            split.other.link_click_notice = self.link_click_notice.take();
+            self.link_click_notice = self.pane.link_click_notice.take();
             split.active_left = !split.active_left;
         }
     }

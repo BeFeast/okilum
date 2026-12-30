@@ -8,6 +8,7 @@ pub(super) use okilum_shell_platform::reader_toast::{
 };
 
 struct LinkNotice;
+struct LinkClickNotice;
 struct HistoryNotice;
 
 pub(super) fn saved_attachments(root: &Path, paths: &[PathBuf], window: &mut Window, cx: &mut App) {
@@ -71,6 +72,32 @@ pub(super) fn notice_text([own, other]: &[Option<Notice>; 2]) -> Option<String> 
 }
 
 impl Reader {
+    pub(super) fn set_link_click_notice(&mut self, text: impl Into<String>) {
+        self.link_click_notice = Some(text.into().into());
+        self.pane.link_choices.clear();
+    }
+
+    pub(super) fn dismiss_link_click_notices(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut cleared = self.link_click_notice.take().is_some();
+        if let Some(split) = self.split.as_mut() {
+            cleared |= split.other.link_click_notice.take().is_some();
+            split.other.link_choices.clear();
+        }
+        if !cleared {
+            return;
+        }
+        self.pane.link_choices.clear();
+        self.displayed_link_click_notice = None;
+        self.displayed_choices.clear();
+        self.link_click_generation = self.link_click_generation.wrapping_add(1);
+        window.remove_notification::<LinkClickNotice>(cx);
+        cx.notify();
+    }
+
     fn sync_recovery_toast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let recovery = (self.pane.recovery_offer
             && !self.pane.recovery_dismissed
@@ -210,6 +237,85 @@ impl Reader {
         cleared
     }
 
+    fn sync_link_click_toast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let notice = self.link_click_notice.clone();
+        let choices = self.pane.link_choices.clone();
+        if notice == self.displayed_link_click_notice && choices == self.displayed_choices {
+            return;
+        }
+        self.displayed_link_click_notice = notice.clone();
+        self.displayed_choices = choices.clone();
+        self.link_click_generation = self.link_click_generation.wrapping_add(1);
+        let generation = self.link_click_generation;
+        let reader = cx.weak_entity();
+        window.defer(cx, move |window, cx| {
+            let _ = reader.update(cx, |this, cx| {
+                if this.link_click_generation != generation {
+                    return;
+                }
+                window.remove_notification::<LinkClickNotice>(cx);
+                if let Some(message) = notice.as_deref().map(|n| n.to_owned()) {
+                    let dismissed = notice.clone();
+                    let actions_reader = reader.clone();
+                    let close_reader = reader.clone();
+                    window.push_notification(
+                        Notification::new()
+                            .id::<LinkClickNotice>()
+                            .content(move |_, _, _| {
+                                let reader = actions_reader.clone();
+                                v_flex()
+                                    .debug_selector(|| "reader-link-click-toast".into())
+                                    .child(div().text_sm().child(message.clone()))
+                                    .gap_1()
+                                    .children(choices.iter().enumerate().map(
+                                        |(i, (path, heading))| {
+                                            let reader = reader.clone();
+                                            let path = path.clone();
+                                            let heading = heading.clone();
+                                            Button::new(("reader-link-choice", i))
+                                                .small()
+                                                .label(path.clone())
+                                                .on_click(move |_, window, cx| {
+                                                    let _ = reader.update(cx, |this, cx| {
+                                                        if this.link_click_generation == generation
+                                                        {
+                                                            this.open_note_at(
+                                                                &path,
+                                                                None,
+                                                                heading.as_deref(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    });
+                                                })
+                                        },
+                                    ))
+                                    .into_any_element()
+                            })
+                            .placement(Anchor::BottomRight)
+                            .py_2()
+                            .timeout(Duration::from_secs(8))
+                            .autohide(true)
+                            .on_close(move |_, cx| {
+                                let _ = close_reader.update(cx, |this, cx| {
+                                    if this.link_click_generation != generation {
+                                        return;
+                                    }
+                                    if this.link_click_notice == dismissed {
+                                        this.link_click_notice = None;
+                                        this.pane.link_choices.clear();
+                                        cx.notify();
+                                    }
+                                });
+                            }),
+                        cx,
+                    );
+                }
+            });
+        });
+    }
+
     /// Existing error producers retain their state; presentation never takes a layout row.
     pub(super) fn sync_notice_toast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.end_left_compositions(window, cx);
@@ -228,11 +334,10 @@ impl Reader {
             .as_ref()
             .and_then(|split| split.other.notice.clone());
         let notice = [own, other];
-        let choices = self.pane.link_choices.clone();
-        if notice == self.displayed_notice && choices == self.displayed_choices {
+        if notice == self.displayed_notice {
+            self.sync_link_click_toast(window, cx);
             return;
         }
-        self.displayed_choices = choices.clone();
         self.displayed_notice = notice.clone();
         self.notice_generation = self.notice_generation.wrapping_add(1);
         let generation = self.notice_generation;
@@ -246,40 +351,10 @@ impl Reader {
                 if let Some(message) = notice_text(&notice) {
                     let reader = cx.weak_entity();
                     let dismissed = notice.clone();
-                    let actions_reader = reader.clone();
                     window.push_notification(
                         Notification::new()
                             .id::<LinkNotice>()
                             .message(message)
-                            .content(move |_, _, _| {
-                                let reader = actions_reader.clone();
-                                v_flex()
-                                    .gap_1()
-                                    .children(choices.iter().enumerate().map(
-                                        |(i, (path, heading))| {
-                                            let reader = reader.clone();
-                                            let path = path.clone();
-                                            let heading = heading.clone();
-                                            Button::new(("reader-link-choice", i))
-                                                .small()
-                                                .label(path.clone())
-                                                .on_click(move |_, window, cx| {
-                                                    let _ = reader.update(cx, |this, cx| {
-                                                        if this.notice_generation == generation {
-                                                            this.open_note_at(
-                                                                &path,
-                                                                None,
-                                                                heading.as_deref(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        }
-                                                    });
-                                                })
-                                        },
-                                    ))
-                                    .into_any_element()
-                            })
                             .placement(Anchor::BottomRight)
                             .py_2()
                             .autohide(false)
@@ -291,7 +366,6 @@ impl Reader {
                                     let [own, other] = &dismissed;
                                     if own.is_some() && this.link_notice == *own {
                                         this.link_notice = None;
-                                        this.pane.link_choices.clear();
                                         cx.notify();
                                     }
                                     if let Some(split) = this.split.as_mut() {
@@ -307,6 +381,7 @@ impl Reader {
                 }
             });
         });
+        self.sync_link_click_toast(window, cx);
     }
 }
 

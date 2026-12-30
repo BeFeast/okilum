@@ -226,7 +226,7 @@ impl Reader {
                 self.open_note_at(&path, None, heading.as_deref(), window, cx)
             }
             Resolution::Ambiguous { candidates } => {
-                self.link_notice = Some(format!("«{path}» names several notes:").into());
+                self.set_link_click_notice(format!("«{path}» names several notes:"));
                 self.pane.link_choices = candidates
                     .into_iter()
                     .map(|c| (c, heading.clone()))
@@ -234,7 +234,7 @@ impl Reader {
                 cx.notify();
             }
             Resolution::Unresolved => {
-                self.link_notice = Some(format!("No note named «{path}».").into());
+                self.set_link_click_notice(format!("No note named «{path}»."));
                 cx.notify();
             }
         }

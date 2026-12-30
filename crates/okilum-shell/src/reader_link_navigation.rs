@@ -26,6 +26,9 @@ pub(super) fn handle_link_to(
     window: &mut Window,
     cx: &mut App,
 ) {
+    if let Some(entity) = entity.upgrade() {
+        entity.update(cx, |this, cx| this.dismiss_link_click_notices(window, cx));
+    }
     // Remote Markdown never enters local prepared-link navigation, writer state
     // or history. Rewritten links use captured source identity, not diagnostics.
     let remote = entity.upgrade().map_or_else(
@@ -50,7 +53,7 @@ pub(super) fn handle_link_to(
     if let Some(result) = remote_result {
         if let Err(error) = result {
             let _ = entity.update(cx, |this, cx| {
-                this.link_notice = Some(error.to_string().into());
+                this.set_link_click_notice(error.to_string());
                 cx.notify();
             });
         }
@@ -61,7 +64,7 @@ pub(super) fn handle_link_to(
             let landing = reader_obsidian::footnote_landing(url, &this.pane.note_source)?;
             match landing {
                 Ok(ix) => this.scroll_to_block(ix, cx),
-                Err(reason) => this.link_notice = Some(reason.into()),
+                Err(reason) => this.set_link_click_notice(reason),
             }
             cx.notify();
             Some(())
@@ -102,7 +105,7 @@ pub(super) fn handle_link_to(
     {
         if let Some(entity) = entity.upgrade() {
             entity.update(cx, |this, cx| {
-                this.link_notice = Some(state.reason.clone().into());
+                this.set_link_click_notice(state.reason.clone());
                 cx.notify();
             });
         }
@@ -165,7 +168,7 @@ pub(super) fn handle_link_to(
                     &this.vault,
                     &this.pane.current_rel,
                 );
-                this.link_notice = Some(ambiguous_notice(&resolved.candidates).into());
+                this.set_link_click_notice(ambiguous_notice(&resolved.candidates));
                 this.pane.link_choices = resolved
                     .candidates
                     .into_iter()
@@ -177,23 +180,17 @@ pub(super) fn handle_link_to(
     } else if let Some(reason) = url.strip_prefix("okilum://unsupported/") {
         if let Some(entity) = entity.upgrade() {
             entity.update(cx, |this, cx| {
-                this.link_notice = Some(okilum_core::document_links::decode(reason).into());
-                this.pane.link_choices.clear();
+                this.set_link_click_notice(okilum_core::document_links::decode(reason));
                 cx.notify();
             });
         }
     } else if url.starts_with(UNRESOLVED_SCHEME) {
         if let Some(entity) = entity.upgrade() {
             entity.update(cx, |this, cx| {
-                this.link_notice = Some(
-                    format!(
-                        "No document matches this link: {}",
-                        okilum_core::document_links::decode(
-                            url.trim_start_matches(UNRESOLVED_SCHEME)
-                        )
-                    )
-                    .into(),
-                );
+                this.set_link_click_notice(format!(
+                    "No document matches this link: {}",
+                    okilum_core::document_links::decode(url.trim_start_matches(UNRESOLVED_SCHEME))
+                ));
                 cx.notify();
             });
         }
@@ -201,7 +198,7 @@ pub(super) fn handle_link_to(
         cx.open_url(url);
     } else if let Some(entity) = entity.upgrade() {
         entity.update(cx, |this, cx| {
-            this.link_notice = Some("This link action is not supported.".into());
+            this.set_link_click_notice("This link action is not supported.");
             cx.notify();
         });
     }

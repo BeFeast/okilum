@@ -1482,6 +1482,7 @@ impl Reader {
                 if resolved.status != "resolved" && !this.save_source(cx) {
                     return;
                 }
+                this.dismiss_link_click_notices(window, cx);
                 match resolved.status {
                     "resolved" => this.open_note_at(
                         &resolved.candidates[0],
@@ -1495,9 +1496,9 @@ impl Reader {
                     "folder" => this.reveal_folder_link(&resolved.candidates[0], window, cx),
                     "outside_file" => this.outside_file_menu(&resolved.url, window, cx),
                     "ambiguous" => {
-                        this.link_notice = Some(
-                            reader_link_navigation::ambiguous_notice(&resolved.candidates).into(),
-                        );
+                        this.set_link_click_notice(reader_link_navigation::ambiguous_notice(
+                            &resolved.candidates,
+                        ));
                         this.pane.link_choices = resolved
                             .candidates
                             .into_iter()
@@ -1505,12 +1506,8 @@ impl Reader {
                             .collect();
                     }
                     _ => {
-                        this.pane.link_choices.clear();
-                        this.link_notice = Some(
-                            resolved
-                                .reason
-                                .unwrap_or("No document matches this link.")
-                                .into(),
+                        this.set_link_click_notice(
+                            resolved.reason.unwrap_or("No document matches this link."),
                         );
                     }
                 }
