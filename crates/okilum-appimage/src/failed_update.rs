@@ -131,8 +131,12 @@ impl FailedUpdate {
         if !is_private_stage_dir(stage).ok()? {
             return None;
         }
-        // A stage with `completed` or `started` was not a failed start.
-        if path_exists(&stage.join("completed")) || path_exists(&stage.join("started")) {
+        // A stage with `completed`, `started`, or `apply-interrupted` was not a
+        // confirmed failed start (#4303, #4314).
+        if path_exists(&stage.join("completed"))
+            || path_exists(&stage.join("started"))
+            || path_exists(&stage.join("apply-interrupted"))
+        {
             return None;
         }
         let bytes = read_owned_regular_file(&stage.join("expected.json"), MAX_EXPECTED_JSON_BYTES)?;

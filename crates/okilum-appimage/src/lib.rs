@@ -24,7 +24,10 @@ mod doh;
 pub mod failed_update;
 pub mod installation;
 mod launch_notice;
+#[cfg(test)]
+mod logout_tests;
 pub mod refusal_guard;
+pub mod tmp_cleanup;
 pub mod unpacked;
 #[macro_use]
 pub mod recovery;
@@ -41,6 +44,7 @@ pub use refusal_guard::{
     BeginCheck, CheckId, CheckNotice, GuardDecision, QueuedManual, RefusalGuard, RefuseOutcome,
     RefuseStatus, StageClaim,
 };
+pub use tmp_cleanup::{cleanup_stale_extractions, spawn_cleanup_stale_extractions};
 
 pub const FINGERPRINT: &str = "7FFE9F27ECC8E253E45BAEA08AACBFB2C9E47882";
 const ORIGIN: &str = "https://updates.befeast.com/";
@@ -1404,6 +1408,145 @@ forced_exit=124
 # on during suspend: a lid closed meanwhile would use up both limits.
 close_limit=120
 close_give_up=3600
+# Poll interval (0.5 s) and session-dependent display outage windows (#4303):
+# - ended session + display unreachable: ~1 s (2 polls)
+# - ended session + display still reachable: wait up to 5 s (10 polls) for it
+#   to drop; if it stays reachable, the session id may belong to another session
+# - active session + display unreachable: up to 60 s (120 polls) for a
+#   compositor restart, then stop
+# - unknown session + display unreachable: 10 s (20 polls)
+display_poll_sleep=0.5
+display_ended_polls=2
+display_ended_live_polls=10
+display_active_polls=120
+display_unknown_polls=20
+had_graphical_target=0
+had_live_session=0
+run_bus_cmd_sh() {
+    command -v timeout >/dev/null 2>&1 || return 124
+    env -u LD_LIBRARY_PATH -u LD_PRELOAD timeout 2 "$@"
+}
+# Sets $sc_state to "ended", "active", or "unknown". If any signal that was
+# alive at the start is still active, the state is "active"; "ended" only when
+# none is active any more. A bus that times out once is disabled for the rest
+# of this helper so a hanging bus cannot multiply poll latency (#4303).
+session_control_state_sh() {
+    sc_state=unknown
+    command -v timeout >/dev/null 2>&1 || return 0
+    _sc_any_active=0
+    _sc_any_ended=0
+    if test "$had_live_session" = 1 && test -n "${XDG_SESSION_ID:-}" && command -v loginctl >/dev/null 2>&1; then
+        _sc_rc=0
+        _sc_out=$(run_bus_cmd_sh loginctl show-session "$XDG_SESSION_ID" -p State 2>&1) || _sc_rc=$?
+        if test "$_sc_rc" -eq 0; then
+            case $_sc_out in
+                State=active|State=online|State=active*|State=online*) _sc_any_active=1 ;;
+                State=closing|State=closing*) _sc_any_ended=1 ;;
+            esac
+        elif test "$_sc_rc" -eq 124 || test "$_sc_rc" -eq 137; then
+            had_live_session=0
+        else
+            _sc_lrc=0
+            run_bus_cmd_sh loginctl list-sessions >/dev/null 2>&1 || _sc_lrc=$?
+            if test "$_sc_lrc" -eq 0; then
+                _sc_any_ended=1
+            elif test "$_sc_lrc" -eq 124 || test "$_sc_lrc" -eq 137; then
+                had_live_session=0
+            fi
+        fi
+    fi
+    if test "$had_graphical_target" = 1 && command -v systemctl >/dev/null 2>&1; then
+        _sc_rc=0
+        _sc_gt=$(run_bus_cmd_sh systemctl --user is-active graphical-session.target 2>/dev/null) || _sc_rc=$?
+        if test "$_sc_rc" -eq 124 || test "$_sc_rc" -eq 137; then
+            had_graphical_target=0
+        else
+            case $_sc_gt in
+                active) _sc_any_active=1 ;;
+                inactive|deactivating|failed) _sc_any_ended=1 ;;
+            esac
+        fi
+    fi
+    if test "$_sc_any_active" = 1; then
+        sc_state=active
+    elif test "$_sc_any_ended" = 1; then
+        sc_state=ended
+    fi
+}
+# Returns 0 only when BOTH the GPUI display is unreachable AND it stays so for
+# the session-dependent duration. Returns 1 (session alive) as soon as the
+# display answers. Optional $1 caps the poll count (e.g. during check_restart).
+session_ended_sh() {
+    _se_cap=${1:-}
+    if display_reachable_sh; then
+        session_control_state_sh
+        if test "$sc_state" != ended; then
+            return 1
+        fi
+        # Session control says ended, but display is still reachable: wait up to
+        # display_ended_live_polls (5 s) for it to drop; if it stays reachable,
+        # the session id says nothing -> forget it so the wait happens once.
+        _se_live_limit=$display_ended_live_polls
+        if test -n "$_se_cap" && test "$_se_cap" -lt "$_se_live_limit"; then
+            _se_live_limit=$_se_cap
+        fi
+        _se_l=0
+        while test "$_se_l" -lt "$_se_live_limit"; do
+            sleep "$display_poll_sleep"
+            if ! display_reachable_sh; then
+                break
+            fi
+            _se_l=$((_se_l + 1))
+        done
+        if display_reachable_sh; then
+            had_live_session=0
+            had_graphical_target=0
+            return 1
+        fi
+    fi
+    _se_i=0
+    while :; do
+        session_control_state_sh
+        case $sc_state in
+            ended) _se_limit=$display_ended_polls ;;
+            active) _se_limit=$display_active_polls ;;
+            *) _se_limit=$display_unknown_polls ;;
+        esac
+        if test -n "$_se_cap" && test "$_se_cap" -lt "$_se_limit"; then
+            _se_limit=$_se_cap
+        fi
+        if test "$_se_i" -ge "$_se_limit"; then
+            return 0
+        fi
+        sleep "$display_poll_sleep"
+        if display_reachable_sh; then
+            return 1
+        fi
+        _se_i=$((_se_i + 1))
+    done
+}
+# Created before the replacement and removed only when the helper confirms a
+# real startup failure or timeout on a live display (#4303). Its presence during
+# applying/probing recovery means the update was interrupted (logout, TERM,
+# SIGKILL, power cut, full disk) and must not be recorded as a failed build.
+clear_interrupted_marker() {
+    if test ! -L "$stage/apply-interrupted" && test -f "$stage/apply-interrupted"; then
+        rm -f -- "$stage/apply-interrupted" && sync -- "$stage" || :
+    fi
+}
+stop_on_logout_before_swap() {
+    trap - EXIT
+    echo 'Session ended before replacement; stopping update helper without replacing AppImage' >&2 || :
+    cleanup_unapplied || :
+    exec 9>&-
+    exit 0
+}
+stop_on_logout_after_swap() {
+    trap - EXIT
+    printf '%s\n' "$1" >&2 || :
+    exec 9>&-
+    exit 0
+}
 write_state() {
     (
         umask 077
@@ -1479,7 +1622,7 @@ restart_failed() {
     message="$1${reason:+
 Update stopped: $reason}
 $advice"
-    test -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" || return 0
+    test -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" && display_reachable_sh || return 0
     if command -v zenity >/dev/null 2>&1 &&
         zenity --warning --no-markup --title="Okilum update recovery" --text="$message"; then
         return 0
@@ -1520,9 +1663,19 @@ check_restart() {
         echo "$3 was closed; its quit limit ended it (status $rc)" >&2 || :
         return 0
     fi
+    if test "$rc" -ne 0 && session_ended_sh 1; then
+        echo "$3 exited after session end (status $rc); skipping recovery dialog" >&2 || :
+        return 0
+    fi
     test "$rc" -eq 0 || restart_failed "$3 exited during restart (status $rc)."
 }
 relaunch_previous() {
+    if session_ended_sh; then
+        trap - EXIT
+        echo 'Session ended before relaunch; stopping without starting Okilum' >&2 || :
+        exec 9>&-
+        return 0
+    fi
     # Chosen once, while this helper still holds the update lock. After a
     # refusal only $target itself was checksummed: use an unpacked build only
     # if the record bound to that file names it, otherwise the AppImage.
@@ -1626,6 +1779,18 @@ if test -e /dev/fd/8; then
     read -r _ <&8 || :
     exec 8<&-
 fi
+if command -v timeout >/dev/null 2>&1; then
+    if command -v systemctl >/dev/null 2>&1 &&
+        test "$(run_bus_cmd_sh systemctl --user is-active graphical-session.target 2>/dev/null || :)" = active; then
+        had_graphical_target=1
+    fi
+    if test -n "${XDG_SESSION_ID:-}" && command -v loginctl >/dev/null 2>&1; then
+        _sc_init=$(run_bus_cmd_sh loginctl show-session "$XDG_SESSION_ID" -p State 2>/dev/null || :)
+        case $_sc_init in
+            State=active|State=online|State=active*|State=online*) had_live_session=1 ;;
+        esac
+    fi
+fi
 # A pending save can take longer than the limit and is never interrupted. The
 # update is refused then, but the user still asked for a restart: start the
 # installed version once the old process has gone (#4258). That process gave its
@@ -1647,6 +1812,9 @@ while old_alive; do
     n=$((n+1))
     test "$n" -ne $((close_limit+1)) || echo 'Shutdown timed out; original retained' || :
     test "$n" -le "$close_give_up" || { echo 'Okilum is still closing; nothing was started'; exit 1; }
+    if test $((n % 5)) -eq 0 && session_ended_sh; then
+        stop_on_logout_before_swap
+    fi
     sleep 1
 done
 slow_close=
@@ -1676,6 +1844,9 @@ fi
 # signal. Launched applications get the default disposition back.
 trap '' PIPE
 trap 'refuse_before_swap unexpected "Okilum could not apply the update before replacement." "$@"' EXIT
+if session_ended_sh; then
+    stop_on_logout_before_swap
+fi
 test -z "$slow_close" || refuse_before_swap slow-close "Okilum took more than $close_limit seconds to close; refusing apply" "$@"
 test ! -L "$target" && test ! -L "$stage" && test ! -L "$stage/previous.AppImage" && test ! -L "$stage/new.AppImage" || refuse_before_swap unsafe-files 'Unsafe link; refusing apply' "$@"
 test "$target" -ef "$stage/previous.AppImage" || refuse_before_swap installed-unverified 'Original changed; refusing apply' "$@"
@@ -1691,6 +1862,13 @@ test -f "$stage/new.AppImage" || refuse_before_swap download-damaged 'Staged App
 actual=$(sha256sum < "$stage/new.AppImage") || refuse_before_swap download-damaged 'Could not verify staged AppImage; refusing apply' "$@"
 actual=${actual%% *}
 test "$actual" = "$digest" || refuse_before_swap download-damaged 'Staged AppImage checksum mismatch; refusing apply' "$@"
+(
+    umask 077
+    printf 'pending\n' > "$stage/apply-interrupted.tmp"
+) &&
+    sync -- "$stage/apply-interrupted.tmp" &&
+    mv -f -- "$stage/apply-interrupted.tmp" "$stage/apply-interrupted" &&
+    sync -- "$stage" || refuse_failed_write 'Could not write apply interruption marker; refusing apply' "$@"
 write_state applying 0 0 || refuse_failed_write 'Could not write apply state; refusing apply' "$@"
 # With explicit operands and no -f, coreutils sync uses fsync per file,
 # never syncfs of the entire busy filesystem. Persist the rename directory too.
@@ -1706,6 +1884,7 @@ if test "$target_name" = Okilum.AppImage && is_owned_regular_0600 "$stage/expect
             *[!0-9]*|'')
                 reason='Invalid expected build for unpacked activation'
                 printf '%s\n' "$reason" >&2 || :
+                session_ended_sh || clear_interrupted_marker
                 restore_previous_copy || exit 1
                 relaunch_previous "$@"
                 exit 0
@@ -1715,6 +1894,7 @@ if test "$target_name" = Okilum.AppImage && is_owned_regular_0600 "$stage/expect
             ! publish_unpacked_build_sh "$expected_build" "$stage"; then
             reason='Unpacked activation failed'
             printf '%s\n' "$reason; restoring previous AppImage" >&2 || :
+            session_ended_sh || clear_interrupted_marker
             restore_previous_copy || exit 1
             relaunch_previous "$@"
             exit 0
@@ -1723,6 +1903,9 @@ if test "$target_name" = Okilum.AppImage && is_owned_regular_0600 "$stage/expect
     fi
 fi
 echo 'Applied; previous.AppImage is the manual rollback copy' || :
+if session_ended_sh; then
+    stop_on_logout_after_swap 'Session ended after replacement; leaving apply state for next start'
+fi
 unset APPIMAGE APPDIR LD_LIBRARY_PATH APPIMAGE_EXTRACT_AND_RUN
 # The application never inherits the transaction lock. A startup confirmation
 # commits this transaction; a later session exit must never trigger rollback.
@@ -1749,6 +1932,10 @@ write_state probing "$child" "$child_start"
 n=0
 while test ! -f "$stage/started" && child_alive "$child" "$child_start"; do
     n=$((n+1)); test "$n" -le 60 || {
+        if session_ended_sh; then
+            stop_on_logout_after_swap 'Session ended during startup confirmation; leaving apply state for next start'
+        fi
+        clear_interrupted_marker
         write_state timed_out "$child" "$child_start"
         echo 'Startup confirmation timed out; application remains open, previous copy retained for manual recovery' || :
         exec 9>&-
@@ -1803,6 +1990,10 @@ if test "$child_status" = "$handed_over"; then
     recovery_notice_sh "$reason" </dev/null >/dev/null 2>&1 || :
     exit 0
 fi
+if session_ended_sh; then
+    stop_on_logout_after_swap "Session ended during startup probe ($child_status); leaving apply state for next start"
+fi
+clear_interrupted_marker
 reason="Updated application exited before startup confirmation ($child_status)"
 printf '%s\n' "$reason; restoring previous AppImage" >&2 || :
 # Do not clobber another install/update made while the child was starting.
@@ -3174,6 +3365,11 @@ sync() {
                 output
             );
             let calls = fs::read_to_string(stage.join("sync-calls")).unwrap();
+            let marker_pair = format!(
+                "{}\n{}\n",
+                stage.join("apply-interrupted.tmp").display(),
+                stage.display()
+            );
             let state_pair = format!(
                 "{}\n{}\n",
                 stage.join("apply-state.tmp").display(),
@@ -3182,7 +3378,7 @@ sync() {
             let target_pair = format!("{}\n{}\n", original.display(), parent.display());
             let expected = if committed {
                 format!(
-                    "{state_pair}{target_pair}{state_pair}{}\n{}\n{}\n",
+                    "{marker_pair}{state_pair}{target_pair}{state_pair}{}\n{}\n{}\n",
                     stage.join("completed.tmp").display(),
                     stage.display(),
                     parent.display(),
@@ -3191,14 +3387,17 @@ sync() {
                 // The independent installer owns the new file. The identity
                 // guard must stop before rollback, and clear stale apply state.
                 format!(
-                    "{state_pair}{target_pair}{state_pair}{}\n",
+                    "{marker_pair}{state_pair}{target_pair}{state_pair}{}\n{}\n",
+                    stage.display(),
                     parent.display()
                 )
             } else {
-                // Failed launch must persist both the restored image and its
-                // parent, then remove durable apply state and persist parent.
+                // Failed launch must clear the interruption marker, persist both
+                // the restored image and its parent, then remove durable apply
+                // state and persist parent.
                 format!(
-                    "{state_pair}{target_pair}{state_pair}{target_pair}{}\n",
+                    "{marker_pair}{state_pair}{target_pair}{state_pair}{}\n{target_pair}{}\n",
+                    stage.display(),
                     parent.display()
                 )
             };
@@ -3553,6 +3752,8 @@ trace_stage shell-start
         assert_eq!(
             synced,
             vec![
+                stage.join("apply-interrupted.tmp"),
+                stage.clone(),
                 stage.join("apply-state.tmp"),
                 dir.path().to_path_buf(),
                 target.clone(),
