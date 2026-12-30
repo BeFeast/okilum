@@ -2014,7 +2014,7 @@ fn logout_crossing_probe_timeout_gives_no_notice_and_no_4314_launcher_and_rust()
     {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
-        let app_dir = home.join(".local/bin");
+        let app_dir = home.join(".local/share/okilum");
         fs::create_dir_all(&app_dir).unwrap();
 
         let target = app_dir.join("Okilum.AppImage");
@@ -2028,6 +2028,9 @@ fn logout_crossing_probe_timeout_gives_no_notice_and_no_4314_launcher_and_rust()
 
         let stage = stage_directory(&target).unwrap();
         fs::hard_link(&target, stage.path().join("previous.AppImage")).unwrap();
+        // Unlink target before writing the new image so the hard-linked
+        // previous.AppImage keeps the original v1 inode and bytes.
+        fs::remove_file(&target).unwrap();
         executable(&target, b"#!/bin/sh\nexit 101\n");
         let new_sha = sha(&target).unwrap();
         write_expected_release(stage.path(), new_sha.clone());
@@ -2042,7 +2045,7 @@ fn logout_crossing_probe_timeout_gives_no_notice_and_no_4314_launcher_and_rust()
             state_text.as_bytes(),
         );
 
-        let status = Command::new(std::env::current_exe().unwrap())
+        let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "logout_tests::logout_crossing_probe_timeout_gives_no_notice_and_no_4314_launcher_and_rust",
@@ -2050,10 +2053,17 @@ fn logout_crossing_probe_timeout_gives_no_notice_and_no_4314_launcher_and_rust()
             ])
             .env("OKILUM_TEST_R5_ENTER_MANAGED_HOME", &home)
             .env("OKILUM_TEST_R5_ENTER_MANAGED_TARGET", &target)
+            .env_remove("XDG_DATA_HOME")
             .env_remove("OKILUM_APPIMAGE_ROLLED_BACK")
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success(), "enter_managed child exited {status}");
+        assert!(
+            output.status.success(),
+            "enter_managed child exited {}; stdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert_eq!(
             fs::read_to_string(&rolled_back_seen).unwrap(),
             "UNSET",
