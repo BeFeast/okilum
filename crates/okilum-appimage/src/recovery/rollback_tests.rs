@@ -9,6 +9,9 @@ use std::{os::fd::AsRawFd, process::Child, sync::OnceLock};
 
 const OLD: u64 = 123;
 const NEW: u64 = 124;
+const LEGACY_LAST: u64 = 8784;
+const SEALED_OLD: u64 = 8785;
+const SEALED_NEW: u64 = 8786;
 const CHECKPOINT: &str = "OKILUM_TEST_CHECKPOINT";
 /// Tools through which the scripts change the disk.
 const WRITERS: [&str; 5] = ["mv", "rm", "sync", "mktemp", "mkdir"];
@@ -100,7 +103,13 @@ fn template() -> &'static Path {
                  while [ -n \"${HOLD:-}\" ] && [ ! -e \"$OUT/go\" ]; do /usr/bin/sleep 0.02; done\n\
                  [ -n \"${CONFIRM:-}\" ] || exit 42\n\
                  : > \"$OKILUM_APPIMAGE_UPDATE_RECEIPT/started\"\nfi\n";
-            for (build, rest) in [(OLD, "[ -z \"${OLD_STATUS:-}\" ] || exit \"$OLD_STATUS\"\n"), (NEW, confirm)] {
+            for (build, rest) in [
+                (OLD, "[ -z \"${OLD_STATUS:-}\" ] || exit \"$OLD_STATUS\"\n"),
+                (NEW, confirm),
+                (LEGACY_LAST, ""),
+                (SEALED_OLD, ""),
+                (SEALED_NEW, confirm),
+            ] {
                 let runtime = tree(build, &(instance(build) + rest));
                 let tree = root.join(format!("tree-{build}"));
                 script(tree.join("usr/bin/okilum"), runtime.clone());
@@ -273,30 +282,41 @@ struct Install {
     dir: tempfile::TempDir,
     image: PathBuf,
     origin: Origin,
+    old: u64,
+    new: u64,
 }
 impl Install {
     /// Build 123, unpacked and active.
     fn new(origin: Origin) -> Self {
+        Self::with_builds(origin, OLD, NEW)
+    }
+    fn with_builds(origin: Origin, old: u64, new: u64) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("home/.local/share/okilum");
         fs::create_dir_all(data.join("unpacked")).unwrap();
         let image = data.join("Okilum.AppImage");
-        copy(&format!("image-{OLD}"), &image);
+        copy(&format!("image-{old}"), &image);
         copy(
-            &format!("tree-{OLD}"),
-            &data.join(format!("unpacked/{OLD}")),
+            &format!("tree-{old}"),
+            &data.join(format!("unpacked/{old}")),
         );
         fs::write(data.join(".appimage-owner"), "Okilum managed AppImage v1\n").unwrap();
         if origin.unsealed {
-            fs::remove_file(data.join(format!("unpacked/{OLD}/.okilum-tree"))).unwrap();
+            fs::remove_file(data.join(format!("unpacked/{old}/.okilum-tree"))).unwrap();
         }
         if !origin.unrecorded {
-            crate::installation::write_build_record(&data.join(".appimage-build"), OLD, &image)
+            crate::installation::write_build_record(&data.join(".appimage-build"), old, &image)
                 .unwrap();
         }
-        crate::unpacked::write_active_record(&image, OLD).unwrap();
+        crate::unpacked::write_active_record(&image, old).unwrap();
         write_launcher(&launcher_path(&image), &image).unwrap();
-        Self { dir, image, origin }
+        Self {
+            dir,
+            image,
+            origin,
+            old,
+            new,
+        }
     }
     fn home(&self) -> PathBuf {
         self.dir.path().join("home")
@@ -319,7 +339,7 @@ impl Install {
     /// The build whose bytes are installed.
     fn installed(&self) -> u64 {
         let bytes = fs::read(&self.image).unwrap();
-        [OLD, NEW]
+        [self.old, self.new]
             .into_iter()
             .find(|b| fs::read(template().join(format!("image-{b}"))).unwrap() == bytes)
             .unwrap()
@@ -334,8 +354,9 @@ impl Install {
     /// The stage as `Staged::arm` leaves it.
     fn arm(&self) -> PathBuf {
         let stage = crate::stage_directory(&self.image).unwrap().keep();
-        copy(&format!("image-{NEW}"), &stage.join("new.AppImage"));
-        crate::installation::note_incoming(&self.image, &stage.join("new.AppImage"), NEW).unwrap();
+        copy(&format!("image-{}", self.new), &stage.join("new.AppImage"));
+        crate::installation::note_incoming(&self.image, &stage.join("new.AppImage"), self.new)
+            .unwrap();
         fs::hard_link(&self.image, stage.join("previous.AppImage")).unwrap();
         let receipt = |name: &str, text: &str| {
             crate::atomic_receipt(&stage.join(name), text.as_bytes()).unwrap()
@@ -348,14 +369,14 @@ impl Install {
         if crate::installation::recorded_build_for(&self.image).is_some() {
             crate::installation::write_build_record(
                 &stage.join("previous-build-record"),
-                OLD,
+                self.old,
                 &stage.join("previous.AppImage"),
             )
             .unwrap();
-            receipt("previous-build", &OLD.to_string());
+            receipt("previous-build", &self.old.to_string());
         }
-        receipt("expected-build", &NEW.to_string());
-        crate::unpacked::record_previous_unpacked_build(&stage, OLD).unwrap();
+        receipt("expected-build", &self.new.to_string());
+        crate::unpacked::record_previous_unpacked_build(&stage, self.old).unwrap();
         stage
     }
 
@@ -368,10 +389,10 @@ impl Install {
             crate::sha(&self.image).unwrap(),
         );
         fs::rename(stage.join("new.AppImage"), &self.image).unwrap();
-        if !self.tree(NEW).exists() {
-            copy(&format!("tree-{NEW}"), &self.tree(NEW));
+        if !self.tree(self.new).exists() {
+            copy(&format!("tree-{}", self.new), &self.tree(self.new));
             // Its proof goes in when the build has confirmed.
-            fs::remove_file(self.tree(NEW).join(".okilum-tree")).unwrap();
+            fs::remove_file(self.tree(self.new).join(".okilum-tree")).unwrap();
         }
         crate::unpacked::write_active_record(&self.image, active).unwrap();
         let name = stage.file_name().unwrap().to_str().unwrap();
@@ -396,13 +417,19 @@ impl Install {
 
     /// An update that confirmed and committed.
     fn updated(&self) -> PathBuf {
-        let stage = self.swapped(NEW);
+        let stage = self.swapped(self.new);
         if !self.origin.unsealed {
-            copy(&format!("tree-{NEW}/.okilum-tree"), &self.tree(NEW));
+            copy(
+                &format!("tree-{}/.okilum-tree", self.new),
+                &self.tree(self.new),
+            );
         }
         fs::write(stage.join("started"), "startup confirmed\n").unwrap();
         commit_and_clear_state(&stage, &self.image, self.image.parent().unwrap()).unwrap();
-        assert_eq!((self.installed(), self.active()), (NEW, Some(NEW)));
+        assert_eq!(
+            (self.installed(), self.active()),
+            (self.new, Some(self.new))
+        );
         if self.origin.copied {
             let copied = self.data("copied");
             let status = Command::new("cp")
@@ -1463,17 +1490,275 @@ fn the_background_unpack_replaces_a_tree_that_misses_other_files() {
 /// The background unpack of a running AppImage: a type-2 image whose contents
 /// come from the test override. The caller holds `unpack_env_lock`.
 fn publish(install: &Install) -> Option<PathBuf> {
+    publish_build(install, install.old)
+}
+
+fn publish_build(install: &Install, build: u64) -> Option<PathBuf> {
     type2(&install.image);
-    crate::installation::write_build_record(&install.data(".appimage-build"), OLD, &install.image)
-        .unwrap();
-    let source = install.dir.path().join("source");
-    copy(&format!("tree-{OLD}"), &source);
+    crate::installation::write_build_record(
+        &install.data(".appimage-build"),
+        build,
+        &install.image,
+    )
+    .unwrap();
+    let source = install.dir.path().join(format!("source-{build}"));
+    if source.exists() {
+        fs::remove_dir_all(&source).unwrap();
+    }
+    copy(&format!("tree-{build}"), &source);
     fs::remove_file(source.join(".okilum-tree")).unwrap();
     unsafe { std::env::set_var("OKILUM_TEST_UNPACK_ROOT", &source) };
     let published =
-        crate::installation::publish_managed_unpacked(&install.home(), &install.image, OLD);
+        crate::installation::publish_managed_unpacked(&install.home(), &install.image, build);
     unsafe { std::env::remove_var("OKILUM_TEST_UNPACK_ROOT") };
     published.unwrap()
+}
+
+/// #4272: a build that seals its trees (>= 8785) is never started without
+/// `.okilum-tree`, even when `.unpacked-active` names it. After a partial
+/// backup copy (proof and a library missing together) both the launcher and
+/// Rust fall back to the AppImage, background unpack replaces the tree, and
+/// the next start uses it.
+#[test]
+fn partial_sealed_tree_without_proof_falls_back_and_gets_replaced() {
+    type Damage = fn(&Install);
+    let cases: [(&str, Damage); 2] = [
+        ("proof and library missing", |i| {
+            fs::remove_file(i.tree(SEALED_OLD).join(".okilum-tree")).unwrap();
+            fs::remove_file(i.tree(SEALED_OLD).join("usr/lib/libsample one.so")).unwrap();
+        }),
+        ("proof missing alone (old helper install)", |i| {
+            fs::remove_file(i.tree(SEALED_OLD).join(".okilum-tree")).unwrap();
+        }),
+    ];
+    let _env = crate::unpacked::test_support::unpack_env_lock();
+    for (name, damage) in cases {
+        let install = Install::with_builds(RECORDED, SEALED_OLD, SEALED_NEW);
+        damage(&install);
+        assert_eq!(install.active(), Some(SEALED_OLD), "{name}");
+
+        assert_eq!(
+            install.start(How::Launcher, &[], &NONE).unwrap_or_default(),
+            [format!("image-{SEALED_OLD}")],
+            "{name}: shell launcher must not start unsealed build {SEALED_OLD}"
+        );
+        let program = image_command(&install.image, &[], None)
+            .get_program()
+            .to_owned();
+        assert_eq!(
+            program,
+            install.image.as_os_str(),
+            "{name}: Rust image_command must fall back to AppImage"
+        );
+        assert!(
+            !crate::unpacked::tree_ready(&install.image, SEALED_OLD),
+            "{name}: Rust tree_ready must reject unsealed build {SEALED_OLD}"
+        );
+
+        assert!(
+            publish_build(&install, SEALED_OLD).is_some(),
+            "{name}: background unpack must replace the tree"
+        );
+        assert!(install.sealed(SEALED_OLD), "{name}: replacement is sealed");
+        assert!(
+            install
+                .tree(SEALED_OLD)
+                .join("usr/lib/libsample one.so")
+                .is_file(),
+            "{name}: missing library restored"
+        );
+        assert!(
+            crate::unpacked::tree_ready(&install.image, SEALED_OLD),
+            "{name}: Rust tree_ready after replace"
+        );
+        // Restore executable stub after type2() so launcher execs the unpacked tree.
+        copy(&format!("image-{SEALED_OLD}"), &install.image);
+        crate::installation::write_build_record(
+            &install.data(".appimage-build"),
+            SEALED_OLD,
+            &install.image,
+        )
+        .unwrap();
+        assert_eq!(
+            install.start(How::Launcher, &[], &NONE).unwrap_or_default(),
+            [format!("unpacked-{SEALED_OLD}")],
+            "{name}: next shell start must use replaced tree"
+        );
+        let program = image_command(&install.image, &[], None)
+            .get_program()
+            .to_owned();
+        assert_eq!(
+            program,
+            crate::unpacked::runtime_binary(&install.tree(SEALED_OLD)).as_os_str(),
+            "{name}: next Rust start must use replaced tree"
+        );
+    }
+}
+
+/// #4272: manual restore to a previous build (>= 8785) whose proof and a
+/// library are missing together must fall back to the restored AppImage,
+/// through both the shell launcher and Rust, then replace the tree.
+#[test]
+fn manual_restore_to_partial_sealed_tree_falls_back_and_gets_replaced() {
+    let _env = crate::unpacked::test_support::unpack_env_lock();
+
+    // 1. Shell launcher manual restore (`okilum-launch --restore-previous-update`).
+    let install = Install::with_builds(RECORDED, SEALED_OLD, SEALED_NEW);
+    let stage = install.updated();
+    fs::remove_file(install.tree(SEALED_OLD).join(".okilum-tree")).unwrap();
+    fs::remove_file(install.tree(SEALED_OLD).join("usr/lib/libsample one.so")).unwrap();
+
+    let ran = install
+        .start(How::Launcher, &[RESTORE_FLAG], &NONE)
+        .unwrap_or_default();
+    assert_eq!(
+        ran,
+        [format!("image-{SEALED_OLD}")],
+        "Launcher manual restore must fall back to AppImage: {}",
+        install.trace()
+    );
+    assert_eq!(install.installed(), SEALED_OLD);
+    assert!(
+        crate::unpacked::runtime_after_restore(&install.image, Some(&stage)).is_err(),
+        "Rust runtime_after_restore must reject unsealed {SEALED_OLD}"
+    );
+    assert!(publish_build(&install, SEALED_OLD).is_some());
+    assert!(install.sealed(SEALED_OLD));
+    assert!(install
+        .tree(SEALED_OLD)
+        .join("usr/lib/libsample one.so")
+        .is_file());
+    copy(&format!("image-{SEALED_OLD}"), &install.image);
+    crate::installation::write_build_record(
+        &install.data(".appimage-build"),
+        SEALED_OLD,
+        &install.image,
+    )
+    .unwrap();
+    assert_eq!(
+        install.start(How::Launcher, &[], &NONE).unwrap_or_default(),
+        [format!("unpacked-{SEALED_OLD}")],
+        "Launcher: next start after background unpack uses replaced tree"
+    );
+
+    // 2. Rust manual restore (`restore_previous_update` + `image_command`).
+    let install = Install::with_builds(RECORDED, SEALED_OLD, SEALED_NEW);
+    let stage = install.updated();
+    fs::remove_file(install.tree(SEALED_OLD).join(".okilum-tree")).unwrap();
+    fs::remove_file(install.tree(SEALED_OLD).join("usr/lib/libsample one.so")).unwrap();
+
+    let outcome = restore_previous_update(&install.image).unwrap();
+    assert!(
+        matches!(outcome, RecoveryOutcome::RestoredPrevious { .. }),
+        "Rust restore outcome: {outcome:?}"
+    );
+    assert_eq!(install.installed(), SEALED_OLD);
+    assert_eq!(
+        install.active(),
+        None,
+        "Rust restore must not select unsealed {SEALED_OLD}"
+    );
+    assert!(
+        crate::unpacked::runtime_after_restore(&install.image, Some(&stage)).is_err(),
+        "Rust runtime_after_restore must reject unsealed {SEALED_OLD}"
+    );
+    assert_eq!(
+        image_command(&install.image, &[], Some(&stage)).get_program(),
+        install.image.as_os_str(),
+        "Rust image_command after restore must fall back to AppImage"
+    );
+    assert!(publish_build(&install, SEALED_OLD).is_some());
+    assert!(install.sealed(SEALED_OLD));
+    assert_eq!(
+        image_command(&install.image, &[], Some(&stage)).get_program(),
+        crate::unpacked::runtime_binary(&install.tree(SEALED_OLD)).as_os_str(),
+        "Rust image_command after background unpack uses replaced tree"
+    );
+}
+
+/// #4272 control: an intact tree of an older build (< 8785, boundary 8784)
+/// without `.okilum-tree` stays usable on ordinary start (including on a full
+/// or read-only data folder) and on manual restore, in both shell and Rust.
+#[test]
+fn intact_legacy_tree_without_proof_starts_on_readonly_and_full_disk() {
+    let install = Install::with_builds(UNSEALED, LEGACY_LAST, SEALED_OLD);
+    assert!(!install.sealed(LEGACY_LAST));
+
+    // Full disk (RLIMIT_FSIZE = 0): shell launcher and Rust both use the tree.
+    let full = Fault {
+        full_disk: true,
+        ..NONE
+    };
+    assert_eq!(
+        install.start(How::Launcher, &[], &full).unwrap_or_default(),
+        [format!("unpacked-{LEGACY_LAST}")],
+        "legacy tree on full disk (shell)"
+    );
+    assert!(
+        crate::unpacked::tree_ready(&install.image, LEGACY_LAST),
+        "legacy tree (Rust)"
+    );
+    assert_eq!(
+        image_command(&install.image, &[], None).get_program(),
+        crate::unpacked::runtime_binary(&install.tree(LEGACY_LAST)).as_os_str(),
+        "legacy tree image_command (Rust)"
+    );
+
+    // Read-only data folder: shell launcher and Rust both use the tree.
+    let data = install.image.parent().unwrap().to_path_buf();
+    let unpacked_dir = install.data("unpacked");
+    let tree_dir = install.tree(LEGACY_LAST);
+    fs::set_permissions(&tree_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    fs::set_permissions(&unpacked_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o555)).unwrap();
+    let ro_shell = install.start(How::Launcher, &[], &NONE).unwrap_or_default();
+    let ro_rust_ready = crate::unpacked::tree_ready(&install.image, LEGACY_LAST);
+    let ro_rust_prog = image_command(&install.image, &[], None)
+        .get_program()
+        .to_owned();
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&unpacked_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&tree_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        ro_shell,
+        [format!("unpacked-{LEGACY_LAST}")],
+        "legacy tree on read-only data folder (shell)"
+    );
+    assert!(ro_rust_ready, "legacy tree on read-only data folder (Rust)");
+    assert_eq!(
+        ro_rust_prog,
+        crate::unpacked::runtime_binary(&tree_dir).as_os_str(),
+        "legacy tree image_command on read-only data folder (Rust)"
+    );
+
+    // Manual restore from 8785 back to intact unsealed 8784: shell and Rust.
+    let install = Install::with_builds(RECORDED, LEGACY_LAST, SEALED_OLD);
+    fs::remove_file(install.tree(LEGACY_LAST).join(".okilum-tree")).unwrap();
+    let stage = install.updated();
+    assert_eq!(
+        install
+            .start(How::Launcher, &[RESTORE_FLAG], &NONE)
+            .unwrap_or_default(),
+        [format!("unpacked-{LEGACY_LAST}")],
+        "Launcher: manual restore to intact legacy tree"
+    );
+    assert_eq!(
+        image_command(&install.image, &[], Some(&stage)).get_program(),
+        crate::unpacked::runtime_binary(&install.tree(LEGACY_LAST)).as_os_str(),
+        "Launcher: Rust image_command after restore to intact legacy tree"
+    );
+
+    let install = Install::with_builds(RECORDED, LEGACY_LAST, SEALED_OLD);
+    fs::remove_file(install.tree(LEGACY_LAST).join(".okilum-tree")).unwrap();
+    let stage = install.updated();
+    let outcome = restore_previous_update(&install.image).unwrap();
+    assert!(matches!(outcome, RecoveryOutcome::RestoredPrevious { .. }));
+    assert_eq!(install.active(), Some(LEGACY_LAST));
+    assert_eq!(
+        image_command(&install.image, &[], Some(&stage)).get_program(),
+        crate::unpacked::runtime_binary(&install.tree(LEGACY_LAST)).as_os_str(),
+        "Rust: image_command after restore to intact legacy tree"
+    );
 }
 
 /// Everybody who comes from main has trees without that proof. Nothing gets slower:

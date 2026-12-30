@@ -194,9 +194,12 @@ The proof is `.okilum-tree` inside the tree, written last, after the files are o
 disk: the build, then number and total size of the files, once for `usr/bin` and
 `usr/lib` and once for everything. An ordinary shell start compares only the file
 count and total size of those start-up folders, so it does not notice a file
-replaced by another of the same size; Rust also compares the whole tree. Trees of older builds have no such file; there the proof
+replaced by another of the same size; Rust also compares the whole tree. Trees of
+older builds (`< 8785`, before #4248/#4327) have no such file; there the proof
 is a `.unpacked-active` that names the build, as it was for them, or, during a
-restore, the stage that recorded the build as usable.
+restore, the stage that recorded the build as usable. Builds from `8785` onward
+must carry `.okilum-tree`; without it, the AppImage runs and the background
+unpack replaces the tree (#4272).
 
 Syncing the files takes seconds (2.5 to 4.5 s for 333 MB on a virtual ext4 disk),
 so no start waits for it: the helper does it after the new window has confirmed,

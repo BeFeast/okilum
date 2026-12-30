@@ -105,6 +105,11 @@ fn verify_tree(tree: &Path) -> Result<()> {
 /// compares only the first line, to start as fast as before. The shell twins
 /// are `describe_tree_sh` and `seal_unpacked_build_sh`.
 const TREE_PROOF: &str = ".okilum-tree";
+/// First published Linux build that seals unpacked trees with `.okilum-tree`
+/// (PR #4327 / `437a79ef0`, merging #4248). Older builds (`< 8785`) never
+/// wrote a proof and remain usable without one when selected or proven by a
+/// stage; newer builds (`>= 8785`) require `.okilum-tree` (#4272).
+pub(crate) const FIRST_SEALED_BUILD: u64 = 8785;
 
 /// Files and links below `tree`, and its directories.
 fn walk_tree(tree: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
@@ -156,10 +161,13 @@ pub(crate) fn seal_tree(tree: &Path, build: u64) -> Result<()> {
     write_private_atomic(&tree.join(TREE_PROOF), proof.as_bytes())
 }
 
-/// `None` for a tree of an older build, which has no proof of its own.
+/// `None` only for an older build (`< FIRST_SEALED_BUILD`) that has no proof
+/// of its own; builds from `FIRST_SEALED_BUILD` onward must carry `.okilum-tree`.
 fn tree_complete(tree: &Path, build: u64) -> Option<bool> {
     let proof = tree.join(TREE_PROOF);
-    proof.symlink_metadata().ok()?;
+    if proof.symlink_metadata().is_err() {
+        return (build >= FIRST_SEALED_BUILD).then_some(false);
+    }
     let found = walk_tree(tree).and_then(|(files, _)| describe_tree(tree, &files, build));
     Some(matches!((found, fs::read_to_string(proof)), (Ok(a), Ok(b)) if a == b))
 }
@@ -622,8 +630,9 @@ unpacked_complete_sh() {
     read -r _uc_published < "$parent/unpacked/$1/.okilum-tree" || return 1
     test "$_uc_published" = "$1 $_uc_found"
 }
-# Trees of older builds have no such file. Their proof is what it was then: the
-# selection, written last, or $proven_build, which this script knows to be good.
+# Trees of older builds (< 8785) have no .okilum-tree proof. Their proof is
+# what it was then: the selection, written last, or $proven_build, which this
+# script knows to be good. Builds from 8785 onward must carry a proof (#4272).
 unpacked_ready_sh() {
     for _ur_dir in "$parent/unpacked/$1" "$parent/unpacked/$1/usr" "$parent/unpacked/$1/usr/bin"; do
         test ! -L "$_ur_dir" || return 1
@@ -636,6 +645,10 @@ unpacked_ready_sh() {
         unpacked_complete_sh "$1"
         return
     fi
+    case $1 in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    test "$1" -lt 8785 || return 1
     test "$1" != "${proven_build:-}" || return 0
     _ur_build=${build:-}
     if read_active_build_sh && test "$build" = "$1"; then
@@ -863,6 +876,10 @@ pub fn shell_helpers() -> &'static str {
 pub fn restore_active_build(image: &Path, build: u64) -> Result<()> {
     let tree = version_dir(image, build)?;
     verify_tree(&tree)?;
+    ensure!(
+        tree_complete(&tree, build) != Some(false),
+        "Unpacked build {build} is incomplete or missing proof"
+    );
     write_active_record(image, build)
 }
 
@@ -1203,6 +1220,14 @@ mod tests {
         unsafe {
             std::env::remove_var("OKILUM_TEST_UNPACK_ROOT");
         }
+    }
+
+    #[test]
+    fn shell_and_rust_agree_on_first_sealed_build() {
+        assert!(
+            SHELL_HELPERS.contains(&format!("test \"$1\" -lt {FIRST_SEALED_BUILD} || return 1")),
+            "SHELL_HELPERS must enforce FIRST_SEALED_BUILD ({FIRST_SEALED_BUILD})"
+        );
     }
 
     #[test]

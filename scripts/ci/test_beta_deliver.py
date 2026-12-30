@@ -1059,6 +1059,43 @@ class UnpackedHelpers(unittest.TestCase):
             self.assertTrue(D.promote_squashfs_extract(root))
             self.assertTrue((root / 'usr' / 'bin' / 'okilum').is_file())
 
+    def test_activate_unpacked_from_stage_seals_tree(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            share = root / 'okilum'
+            share.mkdir()
+            image = share / 'Okilum.AppImage'
+            image.write_bytes(b'image')
+            stage = root / 'stage'
+            src = stage / 'unpacked-next'
+            runtime = src / 'usr' / 'bin' / 'okilum'
+            lib = src / 'usr' / 'lib' / 'libsample.so'
+            helper = src / 'usr' / 'lib' / 'okilum' / 'helper'
+            hidden = src / 'usr' / 'bin' / '.hidden'
+            for path, data in [
+                (runtime, b'#!/bin/sh\n'),
+                (lib, b'library'),
+                (helper, b'helper'),
+                (hidden, b'dot'),
+            ]:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            runtime.chmod(0o755)
+            os.symlink('usr/bin/okilum', src / 'AppRun')
+            self.assertTrue(D.activate_unpacked_from_stage(image, 8899, stage))
+            tree = share / 'unpacked' / '8899'
+            proof = tree / '.okilum-tree'
+            self.assertTrue(proof.is_file())
+            self.assertEqual(os.lstat(proof).st_mode & 0o777, 0o600)
+            link_len = len('usr/bin/okilum')
+            expected_start = (2, len(b'#!/bin/sh\n') + len(b'library'))
+            expected_all = (5, len(b'#!/bin/sh\n') + len(b'library') + len(b'helper') + len(b'dot') + link_len)
+            self.assertEqual(
+                proof.read_text(encoding='utf-8'),
+                f'8899 {expected_start[0]} {expected_start[1]}\n{expected_all[0]} {expected_all[1]}\n',
+            )
+            self.assertEqual((share / '.unpacked-active').read_text(encoding='utf-8'), '8899\n')
+
     def test_restore_without_previous_clears_active(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
