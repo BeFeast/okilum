@@ -742,7 +742,7 @@ including symlink/outside-path and build-lock controls. The separate
 `sprint-cache-native/**` refs repeat them on hosted macOS, with a real allocated
 `du` control; they never build, sign or install an app.
 
-The local Mac Sprint script defaults to a 16 GiB target cap, configurable with
+The local Mac Sprint script defaults to an 8 GiB target cap, configurable with
 `OKILUM_SPRINT_TARGET_CAP_GIB`. Under its existing `build.lock`, it removes the
 Mac Sprint incremental cache first, then that profile if needed, before Cargo
 and after bundle staging. Other target profiles remain untouched; excess there
