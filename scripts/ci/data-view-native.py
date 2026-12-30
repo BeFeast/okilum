@@ -7,7 +7,6 @@ import subprocess
 import sys
 
 CONTROL = 'OKILUM_DATA_VIEW_NATIVE_CONTROL'
-SHELL = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib', '--features', 'data-view-native-harness']
 VIEWERS = ['cargo', 'test', '--locked', '-p', 'okilum-shell-viewers', '--lib', '--features', 'data-view-native-harness']
 # Reader tests that run from the reader-test-support integration targets (#3241, #4016).
 def harness(target):
@@ -32,7 +31,7 @@ def run(*args, control=None):
     return result
 
 
-def suite(filter_, expected=None, *, base=SHELL):
+def suite(filter_, expected=None, *, base):
     inventory = run(*base, filter_, '--', '--list')
     assert inventory.returncode == 0
     names = [line for line in inventory.stdout.splitlines() if line.endswith(': test')]
@@ -94,8 +93,6 @@ pub(crate) fn data_view_native_control(name: &str) -> bool {
         suite('edit2803_', base=INCREMENTAL)
     suite('edit2803_', base=PLATFORM)
     suite('edit2803_', base=KIT)
-    # The remaining shell unit test of the header Find series.
-    suite('code2810_')
     suite('reader_files::tests::delimited_attachment_edit_saves_only_changed_bytes_and_conflicts_keep_drafts',
           1, base=READER)
     suite('reader_files::live::native_tests::native_image_notifications_evict_cached_pixels_and_recover',
@@ -137,8 +134,6 @@ for filter_, marker in [
     ('code2810_', 'CODE2810_RESTORED_NATIVE_SUITE_PASS'),
 ]:
     suite(filter_, base=VIEWERS)
-    if filter_ == 'code2810_':
-        suite(filter_)
     if filter_ != 'data_table_2735_':
         suite(filter_, base=READER)
     print(marker, flush=True)
