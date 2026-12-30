@@ -723,6 +723,7 @@ pub struct Vault {
     pub(crate) graph_os_paths: std::sync::Arc<std::sync::Mutex<HashMap<String, Option<String>>>>,
     /// Attachment suffix lookup for this exact inventory (#2803).
     attachment_index: attachment_index::Slot,
+    directory_index: attachment_index::DirectorySlot,
 }
 
 fn available_link_candidates(
@@ -1195,6 +1196,7 @@ impl Vault {
             graph_root: None,
             graph_os_paths: Default::default(),
             attachment_index: Default::default(),
+            directory_index: Default::default(),
         })
     }
 
@@ -1429,6 +1431,7 @@ impl Vault {
             graph_root: None,
             graph_os_paths: Default::default(),
             attachment_index: Default::default(),
+            directory_index: Default::default(),
         };
         for entry in entries {
             let path = &entry.path;
@@ -2040,6 +2043,53 @@ impl Vault {
                 .ancestors()
                 .skip(1)
                 .any(|parent| self.non_directory_paths.contains(&note_path(parent)))
+    }
+
+    pub(crate) fn find_directory(&self, key: &str, exact_rel: &str, from: &str) -> Option<String> {
+        if self.paths_complete()
+            && !self.occupied_paths.is_empty()
+            && (!self.occupied_paths.contains(key) || self.non_directory_paths.contains(key))
+        {
+            return None;
+        }
+        let index = self.directory_index();
+        let matches: Vec<&String> = index
+            .paths(self, key)
+            .filter(|path| !self.crosses_nested_boundary(Path::new(path), from))
+            .collect();
+        match matches.as_slice() {
+            [only] => Some((*only).clone()),
+            many if many.len() > 1 => many
+                .iter()
+                .find(|path| path.as_str() == exact_rel)
+                .map(|path| (*path).clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether a note exists at the exact vault-relative key (no root or suffix
+    /// fallback). Used so `X` without a slash gives way only to its direct
+    /// neighbour `X.md` (#4534).
+    pub(crate) fn has_direct_note(&self, key_without_md: &str) -> bool {
+        let bucket = key_without_md
+            .rsplit('/')
+            .next()
+            .unwrap_or(key_without_md)
+            .trim_end_matches(".md");
+        self.suffix_map
+            .get(bucket)
+            .into_iter()
+            .flatten()
+            .any(|path| {
+                path.link_key().strip_suffix(".md") == Some(key_without_md)
+                    && self.link_target_available(path)
+            })
+    }
+
+    pub(crate) fn is_directory_symlink(&self, key: &str) -> bool {
+        !self.symlink_paths.is_empty()
+            && self.symlink_paths.contains(key)
+            && self.directory_index().is_directory_symlink(key)
     }
 
     /// A Markdown link written in a note of a nested vault names a file of that

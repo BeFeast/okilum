@@ -152,7 +152,7 @@ fn fallback_after_strict(
             continue;
         }
         let resolved = resolve_target(target);
-        if !matches!(resolved.status, "resolved" | "attachment")
+        if !matches!(resolved.status, "resolved" | "attachment" | "folder")
             && !(allow_verified_outside && resolved.status == "outside_file")
         {
             continue;

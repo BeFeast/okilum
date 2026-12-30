@@ -145,6 +145,7 @@ impl<'a, F: FnMut(&str) -> Result<TargetSnapshot, String>> LinkPreparation<'a, F
                 LinkState::new(LinkStatus::Resolved, "File outside vault: choose Reveal")
             }
             "attachment" => LinkState::new(LinkStatus::Resolved, "Preview file"),
+            "folder" => LinkState::new(LinkStatus::Resolved, "Reveal folder in tree"),
             "resolved" => LinkState::new(LinkStatus::Resolved, "Open document"),
             _ => LinkState::unknown(),
         };

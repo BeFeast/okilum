@@ -111,6 +111,9 @@ pub(super) fn prepare(
                 format!("{spelling}#{heading}")
             });
         let resolved = resolve(&spelling, wiki, vault, from);
+        if resolved.status == "folder" {
+            return None;
+        }
         if matches!(resolved.status, "attachment" | "resolved" | "ambiguous") {
             let status = if resolved.status == "ambiguous" {
                 LinkStatus::Ambiguous

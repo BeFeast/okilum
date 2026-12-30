@@ -1484,6 +1484,7 @@ impl Reader {
                     ),
                     "external" => cx.open_url(&resolved.url),
                     "attachment" => this.preview_file(&resolved.candidates[0], window, cx),
+                    "folder" => this.reveal_folder_link(&resolved.candidates[0], window, cx),
                     "outside_file" => this.outside_file_menu(&resolved.url, window, cx),
                     "ambiguous" => {
                         this.link_notice = Some(

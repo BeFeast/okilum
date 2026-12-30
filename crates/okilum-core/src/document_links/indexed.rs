@@ -173,6 +173,13 @@ impl<'a> IndexedResolver<'a> {
         } else {
             decode(raw)
         };
+        if !wiki && super::has_trailing_folder_slash(target) {
+            if let Some(dir) =
+                super::folder(target, wiki, self.vault, from, true).filter(|r| r.status == "folder")
+            {
+                return dir;
+            }
+        }
         let path = self.path(&raw);
         let native_absolute = !wiki && Path::new(&raw).is_absolute();
         let in_root = self
@@ -183,7 +190,13 @@ impl<'a> IndexedResolver<'a> {
             .any(|root| !root.as_os_str().is_empty() && Path::new(&raw).starts_with(root));
         let attachment = self.file_link(target, wiki);
         let (resolution, heading) = if attachment {
-            (self.asset(&path, wiki, from), None)
+            let asset_res = self.asset(&path, wiki, from);
+            if asset_res == Resolution::Unresolved {
+                if let Some(dir) = super::folder(target, wiki, self.vault, from, true) {
+                    return dir;
+                }
+            }
+            (asset_res, None)
         } else {
             let normalized_target = if !wiki && path.as_ref() != raw {
                 format!(
@@ -207,9 +220,17 @@ impl<'a> IndexedResolver<'a> {
                     }
                 }
                 Destination::Unsupported(_) if native_absolute && !in_root => {
+                    if super::has_trailing_folder_slash(target) {
+                        if let Some(dir) = super::folder(target, wiki, self.vault, from, true) {
+                            return dir;
+                        }
+                    }
                     return outside_file(&raw, None);
                 }
                 Destination::Unsupported(reason) => {
+                    if let Some(dir) = super::folder(target, wiki, self.vault, from, true) {
+                        return dir;
+                    }
                     return ResolvedLink {
                         url: format!(
                             "okilum://unsupported/{}",
@@ -219,7 +240,7 @@ impl<'a> IndexedResolver<'a> {
                         candidates: vec![],
                         heading: None,
                         reason: Some(reason),
-                    }
+                    };
                 }
                 Destination::Note { heading, .. } => {
                     let resolution = if path.is_empty() {
