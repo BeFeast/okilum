@@ -1,5 +1,8 @@
 //! Background preparation and the results dialog for Check note.
-use gpui::{div, list, px, App, IntoElement, ListAlignment, ListState, Styled, Window};
+use gpui::{
+    div, list, px, App, AppContext as _, IntoElement, ListAlignment, ListState, ParentElement as _,
+    Styled, Window,
+};
 use gpui_component::{
     button::{Button, ButtonVariants},
     input::{Editor, EditorState},
