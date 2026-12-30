@@ -21,8 +21,8 @@ diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/st
 @@ -689,6 +695,7 @@
      pub(super) last_gutter_bounds: Option<Bounds<Pixels>>,
      pub(super) last_selected_range: Option<CursorSelection>,
-     /// The current edit batch, copied into an event when a change is emitted.
 +    emitting_replay: bool,
+     /// The current edit batch, copied into an event when a change is emitted.
      pub(super) last_input_edits: Vec<(InputEdit, Rope)>,
      pub(super) selecting: bool,
      /// Source carets sharing the pressed X at a bidi run boundary, with their

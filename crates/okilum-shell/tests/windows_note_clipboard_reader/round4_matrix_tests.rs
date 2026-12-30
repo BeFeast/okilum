@@ -648,7 +648,6 @@ fn run_case_place_deleted_by_user(quick: bool, cx: &mut gpui::TestAppContext) {
     let text = input.read_with(visual, |s, _| s.value().to_string());
     assert_eq!(text, "alphta gamma", "quick={quick}");
     assert!(visual.debug_bounds("reader-error-toast").is_some());
-
 }
 
 #[gpui::test]

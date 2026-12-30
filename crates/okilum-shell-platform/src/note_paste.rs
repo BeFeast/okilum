@@ -10,6 +10,7 @@ pub mod attachments;
 pub mod block_drop;
 pub mod cf_html;
 pub mod context;
+pub mod copy_place;
 pub mod download;
 pub mod fetch;
 pub mod files;

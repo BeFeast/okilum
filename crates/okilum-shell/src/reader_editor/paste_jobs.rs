@@ -3,7 +3,7 @@
 //! (copying files, a large image, a page title, large rich text, the remote
 //! images of rich text).
 //!
-//! Background results go to the paste position, found again after edits
+//! Copies follow exact edits while possible. Otherwise results use the paste position
 //! ([`Anchor`]); when it cannot be found they go to the caret, with a toast.
 //! A file's link is inserted only after the file is complete on disk. They
 //! go into the note they were pasted into ([`Target`]): its editor while
@@ -12,6 +12,7 @@
 use super::*;
 use crate::note_paste::anchor::{Anchor, Region};
 use crate::note_paste::block_drop::BlockSlot;
+use crate::note_paste::copy_place::{CopyPlace, Place};
 use crate::note_paste::download::DownloadError;
 use crate::note_paste::files::{self, FileAction, FilePlan};
 use crate::note_paste::router::{self, FollowUp, RemoteImage, RichJob, RouteContext, Routed};
@@ -32,6 +33,7 @@ const PROGRESS_AFTER: Duration = Duration::from_millis(300);
 #[derive(Clone)]
 pub(super) struct Target {
     reader: WeakEntity<Reader>,
+    place: Option<std::rc::Rc<CopyPlace>>,
     input: Entity<EditorState>,
     root: PathBuf,
     /// The note's file, to find its editor again after it was reopened.
@@ -128,12 +130,23 @@ enum Missed {
     Closed,
     /// #1615: a block drop's place in the note could no longer be found.
     Moved,
+    Deleted,
 }
 
 /// Say why a background result was not inserted, naming what was saved.
 fn not_inserted(missed: Missed, saved: &str, window: &mut Window, cx: &mut App) {
     match missed {
         Missed::Closed => note_closed(saved, window, cx),
+        Missed::Deleted if saved.is_empty() => reader_toast::error(
+            "The paste position was deleted. Nothing was inserted.",
+            window,
+            cx,
+        ),
+        Missed::Deleted => reader_toast::error(
+            format!("The paste position was deleted. Nothing was inserted. Saved: {saved}"),
+            window,
+            cx,
+        ),
         Missed::Moved => {
             let text = if saved.is_empty() {
                 "The note changed where the drop went, so nothing was inserted.".to_string()
@@ -635,6 +648,7 @@ impl Reader {
             .filter(|editing| editing.input == input)
             .map(|editing| editing.store.path().to_path_buf());
         Target {
+            place: None,
             reader: cx.entity().downgrade(),
             input,
             root: self.vault_root.clone(),
@@ -657,7 +671,17 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let input = self.follow_up_target(input, slot, drop, cx);
+        let mut input = self.follow_up_target(input, slot, drop, cx);
+        if !drop && matches!(follow_up, FollowUp::Files { .. } | FollowUp::Image { .. }) {
+            if let Some(editing) = self
+                .pane
+                .editing
+                .as_ref()
+                .filter(|e| e.input == input.input)
+            {
+                input.place = CopyPlace::start(&input.input, editing.paste_order.clone(), cx);
+            }
+        }
         match follow_up {
             FollowUp::Files { plan, anchor } => {
                 if plan.ask {
@@ -994,7 +1018,13 @@ fn insert_at_anchor(
     };
     let current = input.read(cx).value().to_string();
     // A block drop only while its block is still there (#1615).
-    let located = if target.slot {
+    let place = target.place.as_ref().filter(|_| input == target.input);
+    let tracked = place.map_or(Place::Search, |p| p.resolve(input.read(cx), cx));
+    let located = if tracked == Place::Deleted {
+        return Err(Missed::Deleted);
+    } else if let Place::Exact(at) = tracked {
+        Some(at)
+    } else if target.slot {
         anchor.locate_block(&current)
     } else {
         anchor.locate(&current)
@@ -1011,9 +1041,12 @@ fn insert_at_anchor(
             Some(at) => (at, false),
             None => (state.cursor(), true),
         };
-        // Typed at the paste position meanwhile: on its own line, not glued
-        // to the typed text (`![[clip.mov]]# Trip`).
-        let block = block || (!moved && anchor.typed_at(&current, at));
+        // Keep the own-line rule wherever the old search found this same
+        // spot, including before a newly typed heading.
+        let block = block
+            || (!moved
+                && anchor.typed_at(&current, at)
+                && (tracked == Place::Search || anchor.locate(&current) == Some(at)));
         // A block drop (#1615): fitted to an empty line before the block,
         // then that line and the text go in as one edit.
         let slot = target.slot.then(|| BlockSlot::new(&current, at));
@@ -1031,6 +1064,9 @@ fn insert_at_anchor(
             None => (at, fitted.clone(), at),
         };
         let inserted = state.replace_source_range(at..at, &edit, window, cx);
+        if let Some(place) = place.filter(|_| inserted) {
+            place.inserted(state);
+        }
         if !inserted {
             diagnostic_error!("Paste: background result not inserted (the editor is read-only)");
         }
