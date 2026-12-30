@@ -59,7 +59,7 @@ pub fn edit_error_text(error: &anyhow::Error) -> String {
 }
 
 pub fn paste_failure_text(error: &ClipboardReadError, image: bool) -> Option<&'static str> {
-    super::paste_failure_text(error, image)
+    crate::note_paste::paste_failure_text(error, image)
 }
 
 pub fn protect_all_for_quit(cx: &mut App) -> bool {

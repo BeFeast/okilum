@@ -5,6 +5,7 @@
 //! failures — shares one notification id, so a window shows at most one
 //! update notice and a newer message replaces the older one in place.
 use gpui::App;
+use okilum_shell_platform::update_notice::{NoticeMessage as Message, UpdateNoticeQueue};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex,
@@ -12,20 +13,10 @@ use std::sync::{
 
 static TRACE: Mutex<Option<crate::reader_diagnostics::Trace>> = Mutex::new(None);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-static MESSAGE: Mutex<Option<Message>> = Mutex::new(None);
+static QUEUE: UpdateNoticeQueue = UpdateNoticeQueue::new();
 
 /// The single update notice's id on every platform.
 pub(super) struct UpdateNotice;
-
-#[derive(Clone, Debug)]
-struct Message {
-    text: String,
-    /// A refusal or failure offers one action; progress offers none.
-    actionable: bool,
-    ready: bool,
-    /// Said once, in one window, instead of in every open window.
-    one_window: bool,
-}
 
 /// Remembers which ready package was announced, so the same package is not
 /// announced twice but a newer one always is (#2679), even after the older
@@ -56,11 +47,7 @@ pub(super) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(all(test, target_os = "linux", not(feature = "linux-sprint")))]
 pub(super) fn pending_message() -> Option<String> {
-    MESSAGE
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|message| message.text.clone())
+    QUEUE.pending_text()
 }
 
 pub(super) fn install(cx: &App) {
@@ -88,7 +75,7 @@ pub(super) fn attempt() {
 
 fn post(outcome: &str, reason: String, actionable: bool) {
     record(outcome, &reason);
-    *MESSAGE.lock().unwrap() = Some(Message {
+    QUEUE.set_message(Message {
         text: reason,
         actionable,
         ready: false,
@@ -104,19 +91,33 @@ pub(super) fn notify(outcome: &str, reason: impl Into<String>) {
 /// A completed replacement must not be overwritten by queued download progress.
 #[cfg(any(target_os = "linux", windows))]
 pub(super) fn clear_pending() {
-    *MESSAGE.lock().unwrap() = None;
+    QUEUE.clear_message();
+}
+
+#[cfg(all(test, target_os = "linux", not(feature = "linux-sprint")))]
+pub(super) fn clear_all_pending() {
+    QUEUE.clear_all();
 }
 
 /// Replace download progress in every window, including ones that lost focus.
 #[cfg(any(target_os = "linux", windows, test))]
 pub(super) fn latest_ready() {
     record("ready", "The latest update is ready");
-    *MESSAGE.lock().unwrap() = Some(Message {
+    QUEUE.set_message(Message {
         text: "Update ready".into(),
         actionable: true,
         ready: true,
         one_window: false,
     });
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn ready_settled(replacing: bool) {
+    if replacing || QUEUE.has_launch_refusal() {
+        latest_ready();
+    } else {
+        clear_pending();
+    }
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -129,16 +130,11 @@ pub(super) fn refused(reason: impl Into<String>) {
     post("refused", reason.into(), true);
 }
 
-/// A refusal reported by the update helper at launch (#4235).
+/// A refusal reported by the update helper at launch (#4235, #4289).
 #[cfg(target_os = "linux")]
-pub(super) fn refused_at_launch(reason: &str) {
+pub(super) fn refused_at_launch(reason: &str, clear_other_windows: bool) {
     record("refused", reason);
-    *MESSAGE.lock().unwrap() = Some(Message {
-        text: reason.into(),
-        actionable: true,
-        ready: false,
-        one_window: true,
-    });
+    QUEUE.set_launch_refusal(reason.into(), clear_other_windows);
 }
 
 #[cfg(target_os = "macos")]
@@ -270,29 +266,13 @@ fn show_message(window: &mut gpui::Window, cx: &mut App, message: Message) {
 }
 
 pub(super) fn present(cx: &mut App) {
-    // A launch notice (#4235) can be posted before the first window exists.
-    if cfg!(target_os = "linux") && cx.windows().is_empty() {
-        return;
-    }
-    let Some(message) = MESSAGE.lock().unwrap().take() else {
-        return;
-    };
-    // Includes Settings/About and windows that lost focus after the click.
-    let one_window = message.one_window;
-    let active = cx.active_window().filter(|_| one_window);
-    for handle in active.into_iter().chain(cx.windows()) {
-        let message = message.clone();
-        let shown = handle.update(cx, |_, window, cx| {
-            if message.ready {
-                show_ready(window, cx, super::restart_now);
-            } else {
-                show_message(window, cx, message);
-            }
-        });
-        if one_window && shown.is_ok() {
-            break;
+    QUEUE.present::<UpdateNotice>(cx, |window, cx, message| {
+        if message.ready {
+            show_ready(window, cx, super::restart_now);
+        } else {
+            show_message(window, cx, message);
         }
-    }
+    });
 }
 
 #[cfg(test)]
@@ -441,7 +421,7 @@ mod tests {
                 })
                 .sum()
         };
-        refused_at_launch("The update was not installed.");
+        refused_at_launch("The update was not installed.", false);
         cx.update(present);
         assert_eq!(notices(cx), 1);
         // Control: an ordinary outcome still reaches every window.

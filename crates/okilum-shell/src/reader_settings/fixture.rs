@@ -179,6 +179,25 @@ pub fn theme_action_vault(cx: &App) -> Option<PathBuf> {
     cx.global::<theme_picker::ThemeActionVault>().0.clone()
 }
 
+pub fn sync_appearance(window: &mut Window, cx: &mut App) {
+    crate::sync_appearance(window, cx);
+}
+
+pub fn set_theme(theme: brand::ThemeId, vault: Option<&Path>, window: &mut Window, cx: &mut App) {
+    crate::set_theme(theme, vault, window, cx);
+}
+
+pub fn load_appearance(cx: &App) -> (AppearancePreference, brand::ThemeChoice) {
+    crate::load_appearance(cx)
+}
+
+pub fn new_theme_picker(
+    vault: Option<PathBuf>,
+    cx: &mut gpui::Context<okilum_shell_kit::theme_picker::ThemePicker>,
+) -> okilum_shell_kit::theme_picker::ThemePicker {
+    okilum_shell_kit::theme_picker::ThemePicker::new(vault, crate::set_theme, cx)
+}
+
 #[cfg(target_os = "linux")]
 pub fn record_closes_with_drawn_controls(state: &Path, cx: &mut App) {
     reader_diagnostics::record_closes_with_drawn_controls(state, cx);

@@ -2252,6 +2252,10 @@ def run_app(args, scenario, output, result):
             require(type(delay) is int and 0 < delay <= 2000, 'slow_fsync_ms must be 1 to 2000')
             slow_io_env['OKILUM_VERIFY_SLOW_FSYNC_MS'] = str(delay)
             wait_for_quiet_disk(result)
+        if 'slow_paste_ms' in scenario:
+            delay = scenario['slow_paste_ms']
+            require(type(delay) is int and 0 < delay <= 5000, 'slow_paste_ms must be 1 to 5000')
+            slow_io_env['OKILUM_VERIFY_ASYNC_PASTE_MS'] = str(delay)
         if 'slow_metadata' in scenario:
             target = (vault / scenario['slow_metadata']).resolve()
             require(target.is_relative_to(vault), 'Slow metadata path must stay inside the vault')

@@ -3,7 +3,9 @@
 //! open intents. Canonical path selection remains in reader_open.
 use super::*;
 pub(crate) use okilum_shell_platform::reader_instance::{
-    parse_reopen, Instance, LaunchIntent, Queue, Request, StartupReservation,
+    drop_window_flight_handle, hold_for_window, hold_serve, parse_reopen, pass_window_flight,
+    pending_flag, pending_window_target, take_in_flight, with_in_flight, Instance, LaunchIntent,
+    PendingFlag, PendingGuard, Queue, Request, StartupReservation,
 };
 
 /// Parse only to choose the same IPC profile as the later normal launch. Fast
@@ -62,6 +64,10 @@ pub(crate) fn connect_reserved(
             link: opts.link.clone(),
             single_file: opts.single_file,
             new_draft: opts.new_draft,
+            #[cfg(target_os = "linux")]
+            update_refused: updater::appimage::refused_code(),
+            #[cfg(not(target_os = "linux"))]
+            update_refused: None,
         },
         reservation,
         opts.reopen.clone(),
@@ -69,6 +75,10 @@ pub(crate) fn connect_reserved(
 }
 
 pub(crate) fn open(request: Request, cx: &mut App) {
+    #[cfg(target_os = "linux")]
+    if let Some(code) = request.update_refused.as_deref() {
+        updater::appimage::start_refused(okilum_appimage::Refusal::from_code(code));
+    }
     if let Some(link) = &request.link {
         return reader_open::open_deep_link(link, cx);
     }

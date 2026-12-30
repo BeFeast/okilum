@@ -1,0 +1,66 @@
+# #4532: Typing right after Paste while an asynchronous clipboard read is still
+# in flight must not cancel the paste. The pasted text lands where the caret
+# was when Paste was pressed, the typed text stays after it, and the caret
+# stays after the typed text.
+#
+# Linux reads the clipboard synchronously in the paste command, so this
+# scenario uses the debug-only `slow_paste_ms` hook to exercise the same
+# asynchronous `paste_exact` path that Windows uses in production.
+appearance: dark
+preferences:
+  theme: obsidianite
+  note_open_mode: read
+slow_paste_ms: 500
+note: |-
+  PASTEDWORD
+
+  Anchor line
+region: [300, 80, 720, 560]
+ready_text: PASTEDWORD
+steps:
+  - id: enter-editor
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 1.0
+    text: Anchor line
+  - id: select-first-line
+    keys: [Home]
+    mods: [ctrl]
+    wait: 0.2
+  - id: extend-first-line
+    keys: [End]
+    mods: [shift]
+    wait: 0.2
+  - id: copy-word
+    keys: [c]
+    mods: [ctrl]
+    wait: 0.3
+  - id: go-to-end
+    keys: [End]
+    mods: [ctrl]
+    wait: 0.2
+  - id: start-paste-line
+    keys: [Return]
+    wait: 0.2
+  - id: type-prefix
+    type: 'Line: '
+    wait: 0.3
+    text: 'Line:'
+  - id: paste-then-type
+    keys: [v]
+    mods: [ctrl]
+    type: 'AFTER'
+    wait: 1.2
+    text: 'Line: PASTEDWORDAFTER'
+    text_absent: 'Paste was cancelled'
+  - id: type-after-paste-lands
+    type: ' TAIL'
+    wait: 0.5
+    text: 'Line: PASTEDWORDAFTER TAIL'
+    vault_text_within: 20
+    vault_text:
+      scenario.md: |-
+        PASTEDWORD
+
+        Anchor line
+        Line: PASTEDWORDAFTER TAIL

@@ -1,0 +1,78 @@
+# #4543: notes with two code blocks where at least one is an HTML `<pre>` must
+# render without crashing when accessibility is active, in Read and Live Preview.
+appearance: light
+accessibility: true
+preferences: {note_open_mode: read}
+rig: {persistent_pointer: true}
+generate:
+  - path: two-pre.md
+    kind: text
+    text: |
+      # Two pre
+
+      <pre>
+      alpha
+      </pre>
+
+      Middle
+
+      <pre>
+      bravo
+      </pre>
+
+      End two pre
+  - path: pre-code-fenced.md
+    kind: text
+    text: |
+      # Pre code fenced
+
+      <pre>
+      charlie
+      </pre>
+
+      <pre><code>
+      delta
+      </code></pre>
+
+      ```
+      echo
+      ```
+
+      End mixed
+  - path: pre-fenced.md
+    kind: text
+    text: |
+      # Pre fenced
+
+      <pre>
+      foxtrot
+              hotel
+      </pre>
+
+      Middle
+
+      ```
+      golf
+          india
+      ```
+
+      End live
+open: two-pre.md
+region: [300, 60, 800, 700]
+ready_text: End two pre
+steps:
+  - id: two-pre-read
+    text: [alpha, bravo, End two pre]
+  - id: pre-code-fenced-read
+    click_word: {word: pre-code-fenced, region: [0, 60, 290, 700]}
+    wait: 1.5
+    text: [charlie, delta, echo, End mixed]
+  - id: pre-fenced-read
+    click_word: {word: pre-fenced, region: [0, 60, 290, 700]}
+    wait: 1.5
+    text: [foxtrot, golf, End live]
+  - id: pre-fenced-live-preview
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 1.5
+    text: [foxtrot, golf, End live]

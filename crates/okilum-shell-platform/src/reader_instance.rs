@@ -11,8 +11,13 @@ use std::time::{Duration, Instant};
 pub mod close_wait;
 #[path = "reader_instance/quit.rs"]
 mod quit;
-pub use quit::{closing_for_update, parse_reopen, quit, quit_cancelled, session_ended};
-pub use quit::{stay_closed, update_failed, Queue};
+pub use quit::{
+    begin_update_restart, closing_for_update, drop_window_flight_handle, hold_for_window,
+    hold_serve, parse_reopen, pass_window_flight, pending_flag, pending_window_target, quit,
+    quit_cancelled, run_update_restart, session_ended, stay_closed, take_in_flight,
+    take_window_flight, update_failed, with_in_flight, InFlight, PendingFlag, PendingGuard, Queue,
+    ServeHold, UpdateRestartHandoff,
+};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Endpoint {
@@ -43,6 +48,35 @@ pub struct Request {
     pub new_draft: Option<uuid::Uuid>,
     #[serde(default)]
     pub draft_activation_token: Option<String>,
+    /// Linux AppImage update refusal code from the helper's relaunch (#4289);
+    /// omitted when absent so older receivers keep working without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_refused: Option<String>,
+}
+
+/// Maximum byte length of an `update_refused` code carried over the instance
+/// channel (#4289). Known codes are short ASCII slugs (e.g. `disk-full`);
+/// anything longer or malformed is normalized to `unexpected` on receipt.
+pub const MAX_UPDATE_REFUSED_LEN: usize = 64;
+
+pub(super) fn is_valid_refusal_code(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= MAX_UPDATE_REFUSED_LEN
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn sanitize_update_refused(value: Option<String>) -> Option<String> {
+    let code = value?;
+    if code.is_empty() {
+        return None;
+    }
+    if is_valid_refusal_code(&code) {
+        Some(code)
+    } else {
+        Some("unexpected".into())
+    }
 }
 
 /// Forwarded launch intent extracted from the CLI options without depending on `Opts`.
@@ -58,6 +92,7 @@ pub struct LaunchIntent {
     pub link: Option<String>,
     pub single_file: bool,
     pub new_draft: bool,
+    pub update_refused: Option<String>,
 }
 
 pub enum Instance {
@@ -128,6 +163,8 @@ pub struct Ownership {
     index_dir: Option<PathBuf>,
     /// Set once a quit has begun: what its restart can still carry.
     room: Room,
+    /// Puts requests back into the UI queue if arming an update fails (#4363).
+    requeue: async_channel::Sender<Request>,
     directory: PathBuf,
     _lock: std::fs::File,
 }
@@ -237,6 +274,7 @@ pub fn connect_reopening(
     );
     if matches!(ownership, Err(std::fs::TryLockError::WouldBlock)) {
         let ordinary = reopen.is_empty();
+        let mut appended_refusal = false;
         if ordinary {
             reopen.push(intent.request(&directory)?);
         } else if okilum_shell_kit::reader_history::recording_disabled() {
@@ -244,6 +282,11 @@ pub fn connect_reopening(
             let lost = reopen.len();
             diagnostic_error!("Another Okilum started first: {lost} requests not reopened");
             return Ok(Instance::Forwarded);
+        } else if let Some(code) = sanitize_update_refused(intent.update_refused.clone()) {
+            // Helper refused the update before swap and relaunched with --reopen (#4363, #4289):
+            // forward the refusal notice too, after the reopened requests.
+            reopen.push(refusal_request(code, &directory));
+            appended_refusal = true;
         }
         if hand_over(&directory, &lock, &mut reopen)? == HandedOver::All {
             return Ok(Instance::Forwarded);
@@ -252,6 +295,9 @@ pub fn connect_reopening(
         if ordinary {
             // The app opens what it was started with itself, not from the queue.
             reopen.clear();
+        } else if appended_refusal {
+            // This process became primary, so its own launch notice shows the refusal.
+            reopen.pop();
         }
     }
     match ownership {
@@ -265,6 +311,7 @@ pub fn connect_reopening(
             let descriptor = serde_json::to_vec(&endpoint)?;
             let unpublished = publish_or_withdraw(&directory, &descriptor)?;
             let (send, receive) = async_channel::unbounded();
+            let requeue = send.clone();
             // Their senders may ask again too, if the answer was lost.
             let mut delivered_drafts: std::collections::VecDeque<_> = reopen
                 .iter()
@@ -272,6 +319,7 @@ pub fn connect_reopening(
                 .collect();
             for mut request in reopen {
                 request.session_directory = Some(directory.clone());
+                request.update_refused = sanitize_update_refused(request.update_refused);
                 let _ = send.try_send(request);
             }
             let room = Room::default();
@@ -300,6 +348,7 @@ pub fn connect_reopening(
                             continue;
                         }
                         request.session_directory = Some(profile.clone());
+                        request.update_refused = sanitize_update_refused(request.update_refused);
                         let draft = request.new_draft;
                         // If the first acknowledgement was lost, retrying this
                         // request must not allocate a second scratch draft.
@@ -337,6 +386,7 @@ pub fn connect_reopening(
                 retry: None,
                 index_dir,
                 room,
+                requeue,
                 directory: own_directory,
                 _lock: lock,
             };
@@ -371,6 +421,26 @@ pub fn connect_reopening(
     }
 }
 
+fn refusal_request(code: String, directory: &Path) -> Request {
+    Request {
+        nonce: String::new(),
+        vault: None,
+        path: None,
+        note: None,
+        index_dir: None,
+        session_directory: Some(directory.to_owned()),
+        query: None,
+        use_html: false,
+        copy_source: false,
+        jump: false,
+        link: None,
+        single_file: false,
+        new_draft: None,
+        draft_activation_token: None,
+        update_refused: Some(code),
+    }
+}
+
 impl LaunchIntent {
     fn request(self, directory: &Path) -> anyhow::Result<Request> {
         let cwd = std::env::current_dir()?;
@@ -392,6 +462,7 @@ impl LaunchIntent {
                 .new_draft
                 .then(|| std::env::var("XDG_ACTIVATION_TOKEN").ok())
                 .flatten(),
+            update_refused: sanitize_update_refused(self.update_refused),
         })
     }
 }
@@ -563,6 +634,10 @@ mod handover_tests;
 #[path = "reader_instance/quit_tests.rs"]
 mod quit_tests;
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "reader_instance/update_restart_tests.rs"]
+mod update_restart_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,6 +656,7 @@ mod tests {
             link: None,
             single_file: false,
             new_draft: false,
+            update_refused: None,
         }
     }
 
@@ -774,10 +850,113 @@ mod tests {
         let mut ack = [0; 3];
         stream.read_exact(&mut ack).unwrap();
         assert_eq!(&ack, b"OK\n");
+        let received = requests.try_recv().unwrap();
+        assert_eq!(received.link.as_deref(), Some("okilum://open?note=a"));
+        assert_eq!(received.update_refused, None);
+    }
+
+    #[test]
+    fn a_launch_with_update_refused_hands_over_to_an_older_receiver_and_keeps_its_target() {
+        #[derive(serde::Deserialize)]
+        struct OlderRequest {
+            nonce: String,
+            link: Option<String>,
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        let _older = {
+            let lock = open_lock(&state).unwrap();
+            lock.try_lock().unwrap();
+            lock
+        };
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let descriptor = serde_json::json!({
+            "port": listener.local_addr().unwrap().port(), "pid": 1, "nonce": "older"
+        });
+        std::fs::write(state.join(DESCRIPTOR), descriptor.to_string()).unwrap();
+        let answered = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(&mut stream)
+                .read_line(&mut line)
+                .unwrap();
+            stream.write_all(b"OK\n").unwrap();
+            line
+        });
+        let mut refused = intent();
+        refused.link = Some("okilum://open?note=a".into());
+        refused.update_refused = Some("disk-full".into());
+        assert!(matches!(
+            connect_reserved(state, refused, None).unwrap(),
+            Instance::Forwarded
+        ));
+        let line = answered.join().unwrap();
+        let older: OlderRequest = serde_json::from_str(&line).unwrap();
+        assert_eq!(older.nonce, "older");
+        assert_eq!(older.link.as_deref(), Some("okilum://open?note=a"));
+        let raw: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(raw["update_refused"].as_str(), Some("disk-full"));
+    }
+
+    #[test]
+    fn update_refused_is_bounded_sanitized_and_requires_the_same_user_nonce() {
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        let Ok(Instance::Primary(_owner, requests)) =
+            connect_reserved(state.clone(), intent(), None)
+        else {
+            panic!("primary expected");
+        };
+        let descriptor = std::fs::read(state.join(DESCRIPTOR)).unwrap();
+        let endpoint: Endpoint = serde_json::from_slice(&descriptor).unwrap();
+        let send = |nonce: &str, update_refused: Option<&str>| {
+            let mut stream =
+                TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, endpoint.port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut payload = serde_json::json!({
+                "nonce": nonce, "use_html": false, "copy_source": false, "jump": false
+            });
+            if let Some(code) = update_refused {
+                payload["update_refused"] = serde_json::Value::String(code.into());
+            }
+            writeln!(stream, "{payload}").unwrap();
+            let mut ack = Vec::new();
+            let _ = stream.read_to_end(&mut ack);
+            ack == b"OK\n"
+        };
+        // Different user / wrong nonce is rejected.
+        assert!(!send("wrong-nonce", Some("disk-full")));
+        assert!(requests.try_recv().is_err());
+        // Empty string is treated as no refusal.
+        assert!(send(&endpoint.nonce, Some("")));
+        assert_eq!(requests.try_recv().unwrap().update_refused, None);
+        // Oversized and malformed values are collapsed to bounded "unexpected".
+        let huge = "a".repeat(4096);
+        assert!(send(&endpoint.nonce, Some(&huge)));
         assert_eq!(
-            requests.try_recv().unwrap().link.as_deref(),
-            Some("okilum://open?note=a")
+            requests.try_recv().unwrap().update_refused.as_deref(),
+            Some("unexpected")
         );
+        assert!(send(&endpoint.nonce, Some("<b>bad\nline</b>")));
+        assert_eq!(
+            requests.try_recv().unwrap().update_refused.as_deref(),
+            Some("unexpected")
+        );
+        // Valid slug is preserved.
+        assert!(send(&endpoint.nonce, Some("disk-full")));
+        assert_eq!(
+            requests.try_recv().unwrap().update_refused.as_deref(),
+            Some("disk-full")
+        );
+        // Ordinary launch omits update_refused on the wire.
+        let ordinary = intent().request(&state).unwrap();
+        let json = serde_json::to_string(&ordinary).unwrap();
+        assert!(!json.contains("update_refused"), "{json}");
     }
 
     #[cfg(target_os = "linux")]

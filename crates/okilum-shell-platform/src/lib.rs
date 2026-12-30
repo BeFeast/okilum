@@ -13,6 +13,8 @@ mod diagnostic_io;
 pub mod about;
 // #3814, #4107: launch work that waits for the first window's first frame.
 pub mod after_first_frame;
+// #4289: two-slot update notice queue and multi-window presentation.
+pub mod update_notice;
 // #1110, #3333: the launch trace, its writer thread and the bounded diagnostic log.
 pub mod diagnostic_trace;
 // The "Items needing attention" dialog for unreadable notes and warnings.
@@ -114,7 +116,10 @@ pub mod t3_sign_in_cli;
 #[cfg(windows)]
 pub mod url_protocol;
 // #1097: the OS name in the version line and Feedback.
+#[cfg(any(target_os = "linux", test))]
+pub mod linux_install_display;
 pub mod version_info;
+pub mod version_line;
 #[cfg(any(windows, test))]
 pub mod windows_about;
 #[cfg(windows)]

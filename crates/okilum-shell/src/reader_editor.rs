@@ -90,24 +90,6 @@ pub(crate) fn external_editor_label(cx: &App) -> String {
     external_edit::editor_label(cx)
 }
 
-/// What a paste that inserted nothing tells the user (#1602); it is never
-/// silent. `None` for a second paste while the first is still reading.
-fn paste_failure_text(error: &ClipboardReadError, image: bool) -> Option<&'static str> {
-    use ClipboardReadError as E;
-    Some(match error {
-        E::Unavailable if image => "Images can’t be pasted into a note yet, only text.",
-        E::Unavailable => "Nothing to paste: the clipboard has no text or image.",
-        E::Busy => return None,
-        E::Cancelled => "Paste was cancelled. Click in the note and paste again.",
-        E::Timeout => "The clipboard didn’t answer in time. Paste again.",
-        E::TooLarge => "The clipboard text is too large to paste.",
-        E::InvalidUtf8 => "The clipboard text isn’t valid UTF-8, so it wasn’t pasted.",
-        E::ChangedOffer => "The clipboard changed while pasting. Paste again.",
-        E::Unsupported | E::AmbiguousSeat => "Paste isn’t available here.",
-        E::Io => "The clipboard couldn’t be read.",
-    })
-}
-
 #[cfg(test)]
 fn source_link_at(source: &str, offset: usize) -> Option<okilum_core::document_links::ParsedLink> {
     if !source.is_char_boundary(offset) {
@@ -1575,10 +1557,12 @@ impl Reader {
         // never clipboard text); one that inserts nothing also says why.
         #[cfg(all(feature = "reader-test-support", not(test)))]
         let test_paste_outbox = paste_outbox.clone();
+        let editing_guard = crate::note_paste::install_orphaned_cancel_guard(&input, cx);
         let pasted = cx.subscribe_in(
             &input,
             window,
             move |this, input, event: &ClipboardPasteEvent, window, cx| {
+                let _ = &editing_guard;
                 // #1611: the paste's notice and background work (file copies,
                 // a page title) run whatever was inserted now.
                 let pending = paste_outbox
@@ -1596,16 +1580,17 @@ impl Reader {
                     pending.follow_up,
                     Some(crate::note_paste::router::FollowUp::RemoteImages { .. })
                 );
-                if let Some(follow_up) = pending.follow_up {
+                if let Some(mut follow_up) = pending.follow_up {
+                    crate::note_paste::retarget_async_follow_up(input, &mut follow_up, cx);
                     // Decided and tracked at the paste, run after the downloads.
                     let upload_after = match event {
                         ClipboardPasteEvent::Applied { bytes, .. } if downloads => {
-                            let caret = input.read(cx).cursor();
+                            let span = crate::note_paste::exact_paste_span(input, *bytes, cx);
                             let target = this.paste_target(input.clone(), cx);
                             paste_upload::track(
                                 target,
                                 input,
-                                caret.saturating_sub(*bytes)..caret,
+                                span,
                                 &pending.saved_files,
                                 window,
                                 cx,
@@ -1617,11 +1602,8 @@ impl Reader {
                 }
                 match event {
                     ClipboardPasteEvent::Applied { bytes, .. } => {
-                        // #1073: the pasted text ends at the caret; its links
-                        // to the files this paste saved may be uploaded.
                         if !pending.saved_files.is_empty() && !downloads {
-                            let caret = input.read(cx).cursor();
-                            let span = caret.saturating_sub(*bytes)..caret;
+                            let span = crate::note_paste::exact_paste_span(input, *bytes, cx);
                             let target = this.paste_target(input.clone(), cx);
                             paste_upload::start(
                                 target,
@@ -1671,9 +1653,7 @@ impl Reader {
                                     .iter()
                                     .any(|entry| matches!(entry, ClipboardEntry::Image(_)))
                             });
-                        if let Some(text) = paste_failure_text(error, image) {
-                            reader_toast::error(text, window, cx);
-                        }
+                        crate::note_paste::show_paste_failure(error, image, window, cx);
                     }
                 }
             },

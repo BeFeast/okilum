@@ -1,4 +1,5 @@
 //! Validated, local-only Reader entry points. Validation never creates files.
+use super::reader_instance as inst;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context as _, Result};
@@ -1062,7 +1063,7 @@ pub(crate) fn open_window(opts: super::Opts, cx: &mut App) -> Result<()> {
     if let Some(path) = &draft_path {
         cx.default_global::<OpeningDrafts>().0.push(path.clone());
     }
-    let attempt = first_window::attempt();
+    let (attempt, flight) = (first_window::attempt(), inst::take_in_flight(cx));
     let resolving = resolve(opts, cx);
     cx.spawn(async move |cx| {
         let _attempt = attempt;
@@ -1074,7 +1075,7 @@ pub(crate) fn open_window(opts: super::Opts, cx: &mut App) -> Result<()> {
                     opening.swap_remove(index);
                 }
             }
-            finish_open_from(resolved, source, cx);
+            inst::with_in_flight(flight, cx, |cx| finish_open_from(resolved, source, cx));
         });
     })
     .detach();
@@ -1275,6 +1276,7 @@ fn finish_open_from(
 }
 
 fn replace_vault(source: WeakEntity<super::Reader>, opts: super::Opts, cx: &mut App) {
+    let flight = inst::take_in_flight(cx);
     let Some(reader) = source.upgrade() else {
         return;
     };
@@ -1299,6 +1301,7 @@ fn replace_vault(source: WeakEntity<super::Reader>, opts: super::Opts, cx: &mut 
     };
     const MAX_FLUSHES: usize = 4;
     cx.spawn(async move |cx| {
+        let _flight = flight;
         for attempt in 1..=MAX_FLUSHES {
             let result = flush_task
                 .await
@@ -1360,6 +1363,7 @@ use okilum_shell_kit::open_prompts::{
 };
 
 fn ask_vault_destination(source: WeakEntity<super::Reader>, opts: super::Opts, cx: &mut App) {
+    let flight = inst::take_in_flight(cx);
     let result = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(super::window_state::default_bounds(
@@ -1372,7 +1376,8 @@ fn ask_vault_destination(source: WeakEntity<super::Reader>, opts: super::Opts, c
             is_minimizable: false,
             ..window_options(cx)
         },
-        |window, cx| {
+        move |window, cx| {
+            inst::hold_for_window(window.window_handle(), flight, cx);
             window.set_window_title("Okilum — Open another vault");
             let view = cx.new(|cx| VaultDestination::new(source, opts, cx));
             view.read(cx).focus.clone().focus(window, cx);
@@ -1380,8 +1385,8 @@ fn ask_vault_destination(source: WeakEntity<super::Reader>, opts: super::Opts, c
         },
     );
     cx.spawn(async move |cx| {
-        if let Err(error) = result.await {
-            cx.update(|cx| show_error(error, cx));
+        if let Err(e) = result.await {
+            cx.update(|cx| show_error(e, cx));
         }
     })
     .detach();
@@ -1413,11 +1418,13 @@ impl VaultDestination {
         if self.remember {
             super::reader_ui_state::set_vault_open(if current { "current" } else { "new" }, cx);
         }
-        if current {
-            replace_vault(self.source.clone(), self.opts.clone(), cx);
-        } else if let Err(error) = create_window(self.opts.clone(), None, None, cx) {
-            show_error(error, cx);
-        }
+        inst::pass_window_flight(window.window_handle(), cx, |cx| {
+            if current {
+                replace_vault(self.source.clone(), self.opts.clone(), cx);
+            } else if let Err(error) = create_window(self.opts.clone(), None, None, cx) {
+                show_error(error, cx);
+            }
+        });
         window.remove_window();
     }
 }
@@ -1615,6 +1622,7 @@ pub(crate) fn open_reader_window(
     let platform = super::reader_diagnostics::phase(cx, "window_platform_create");
     let first_draw = std::rc::Rc::new(std::cell::RefCell::new(None));
     let first_draw_slot = first_draw.clone();
+    let flight = inst::take_in_flight(cx);
     let opened = cx.open_window(options, move |window, cx| {
         drop(platform);
         let _build = super::reader_diagnostics::phase(cx, "window_view_build");
@@ -1655,6 +1663,9 @@ pub(crate) fn open_reader_window(
             if let Some(root) = root_path {
                 register(reader.downgrade(), root, cx);
             }
+            drop(flight);
+        } else {
+            inst::hold_for_window(window.window_handle(), flight, cx);
         }
         if let Some(session) = shared {
             reader.update(cx, |reader, cx| {
@@ -1933,6 +1944,7 @@ impl Global for LinkPrompts {}
 /// The first external link to a vault asks before opening it (#1049,
 /// docs/deep-links.md «Security»). Open remembers the vault for links.
 fn confirm_link_vault(root: PathBuf, opts: super::Opts, cx: &mut App) {
+    let flight = inst::take_in_flight(cx);
     let open = cx
         .default_global::<LinkPrompts>()
         .0
@@ -1940,6 +1952,7 @@ fn confirm_link_vault(root: PathBuf, opts: super::Opts, cx: &mut App) {
         .map(|(handle, _)| *handle)
         .filter(|handle| cx.windows().contains(handle));
     if let Some(handle) = open {
+        inst::hold_for_window(handle, flight, cx);
         if let Some((_, latest)) = cx.global_mut::<LinkPrompts>().0.get_mut(&root) {
             *latest = opts;
         }
@@ -1960,6 +1973,7 @@ fn confirm_link_vault(root: PathBuf, opts: super::Opts, cx: &mut App) {
     };
     let view_root = root.clone();
     let result = cx.open_window(options, move |window, cx| {
+        inst::hold_for_window(window.window_handle(), flight, cx);
         window.set_window_title("Okilum — Open link");
         let view = cx.new(|cx| LinkConfirm {
             root: view_root,
@@ -1998,7 +2012,9 @@ fn answer_link_vault(root: &Path, open: bool, window: &mut Window, cx: &mut App)
         window.remove_window();
         return;
     };
-    open_from_prompt(root, opts, window, cx);
+    inst::pass_window_flight(window.window_handle(), cx, |cx| {
+        open_from_prompt(root, opts, window, cx)
+    });
 }
 
 /// Open a vault the user just chose in a prompt window: choosing it is the
@@ -2048,6 +2064,7 @@ fn choose_link_vault(
     position: okilum_core::deep_link::Position,
     cx: &mut App,
 ) {
+    let flight = inst::take_in_flight(cx);
     if let Some(old) = cx.default_global::<LinkChooser>().0.take() {
         let _ = old.update(cx, |_, window, _| window.remove_window());
     }
@@ -2087,6 +2104,7 @@ fn choose_link_vault(
         match result.await {
             Ok(handle) => {
                 cx.update(|cx| {
+                    inst::hold_for_window(handle.into(), flight, cx);
                     cx.global_mut::<LinkChooser>().0 = Some(handle.into());
                 });
             }
@@ -2104,7 +2122,9 @@ fn open_link_choice(root: &Path, opts: super::Opts, window: &mut Window, cx: &mu
     cx.default_global::<LinkChooser>().0 = None;
     let mut opts = opts;
     opts.reusable_roots = reusable_roots(cx);
-    open_from_prompt(root, opts, window, cx)
+    inst::pass_window_flight(window.window_handle(), cx, |cx| {
+        open_from_prompt(root, opts, window, cx)
+    })
 }
 
 fn cancel_link_choice(window: &mut Window, cx: &mut App) {

@@ -1,7 +1,7 @@
 //! Launches and links that reach a quitting owner (#4255). They were answered
 //! "OK", so the owner starts Okilum again with them as its very last act.
 use super::{Ownership, Request};
-use gpui::{App, Global};
+use gpui::{AnyWindowHandle, App, Global, WindowId};
 use std::cell::{Cell, RefCell};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -32,12 +32,187 @@ pub fn closing_for_update() -> bool {
     STAY_CLOSED.load(Ordering::SeqCst)
 }
 
+struct InFlightEntry {
+    id: u64,
+    request: Request,
+}
+
+/// Keeps an accepted request in the queue's in-flight list until its target is
+/// actually open, refused with a message, or declined by the user (#4363).
+pub struct InFlight {
+    id: u64,
+    list: Rc<RefCell<Vec<InFlightEntry>>>,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.list.borrow_mut().retain(|entry| entry.id != self.id);
+    }
+}
+
+/// Delays opening queued requests until dropped (e.g. while an update restart
+/// restores its previous windows, #4363).
+pub struct ServeHold(Option<async_channel::Sender<()>>);
+
+impl Drop for ServeHold {
+    fn drop(&mut self) {
+        self.0.take();
+    }
+}
+
+#[derive(Default)]
+struct ActiveInFlight(Option<InFlight>);
+impl Global for ActiveInFlight {}
+
+#[derive(Default)]
+struct WindowFlights(Vec<(WindowId, InFlight)>);
+impl Global for WindowFlights {}
+
+/// Take the currently dispatching request's in-flight guard so an async open
+/// or prompt window can hold it until settled.
+pub fn take_in_flight(cx: &mut App) -> Option<InFlight> {
+    cx.try_global::<ActiveInFlight>()
+        .is_some()
+        .then(|| cx.global_mut::<ActiveInFlight>().0.take())
+        .flatten()
+}
+
+/// Make `flight` active for the synchronous duration of `f`; if `f` does not
+/// take it, it drops when `f` returns (settling the request).
+pub fn with_in_flight<R>(
+    flight: Option<InFlight>,
+    cx: &mut App,
+    f: impl FnOnce(&mut App) -> R,
+) -> R {
+    let previous = std::mem::replace(&mut cx.default_global::<ActiveInFlight>().0, flight);
+    let result = f(cx);
+    // Drop any unclaimed flight before restoring the previous one.
+    let _ = std::mem::replace(&mut cx.default_global::<ActiveInFlight>().0, previous);
+    result
+}
+
+/// Attach an in-flight request to a prompt window ("Open link", vault chooser);
+/// closing the window settles (declines) it automatically.
+pub fn hold_for_window(window: AnyWindowHandle, flight: Option<InFlight>, cx: &mut App) {
+    let Some(flight) = flight else {
+        return;
+    };
+    let id = window.window_id();
+    let flights = &mut cx.default_global::<WindowFlights>().0;
+    flights.retain(|(handle, _)| *handle != id);
+    flights.push((id, flight));
+}
+
+/// Take the in-flight request attached to a prompt window when the user accepts it.
+pub fn take_window_flight(window: AnyWindowHandle, cx: &mut App) -> Option<InFlight> {
+    if !cx.has_global::<WindowFlights>() {
+        return None;
+    }
+    let id = window.window_id();
+    let flights = &mut cx.global_mut::<WindowFlights>().0;
+    let index = flights.iter().position(|(handle, _)| *handle == id)?;
+    Some(flights.swap_remove(index).1)
+}
+
+/// Transfer a prompt window's in-flight request into `f`.
+pub fn pass_window_flight<R>(
+    window: AnyWindowHandle,
+    cx: &mut App,
+    f: impl FnOnce(&mut App) -> R,
+) -> R {
+    let flight = take_window_flight(window, cx);
+    with_in_flight(flight, cx, f)
+}
+
+/// Live flag for a pending note preparation; cleared automatically when its
+/// [`PendingGuard`] drops (whether accepted, failed, or refused before exit).
+pub struct PendingFlag(Rc<Cell<bool>>);
+
+impl PendingFlag {
+    pub fn is_live(&self) -> bool {
+        self.0.get()
+    }
+}
+
+/// Drops a pending note preparation target when the owning closure or task ends.
+pub struct PendingGuard(Rc<Cell<bool>>);
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+/// Create a linked `(PendingFlag, PendingGuard)` pair (#4363).
+pub fn pending_flag() -> (PendingFlag, PendingGuard) {
+    let flag = Rc::new(Cell::new(true));
+    (PendingFlag(flag.clone()), PendingGuard(flag))
+}
+
+fn drop_window_flight(window: WindowId, cx: &mut App) {
+    if cx.has_global::<WindowFlights>() {
+        cx.global_mut::<WindowFlights>()
+            .0
+            .retain(|(handle, _)| *handle != window);
+    }
+}
+
+/// Drop any in-flight request attached to `window` (e.g. once a single-file
+/// Reader registers or its initial load fails, #4363).
+pub fn drop_window_flight_handle(window: AnyWindowHandle, cx: &mut App) {
+    drop_window_flight(window.window_id(), cx);
+}
+
+/// Live target of an open Reader window that is still loading a vault, switching
+/// vaults, preparing a note, or holding a queued note behind an initial load (#4363).
+pub fn pending_window_target(
+    vault_root: &Path,
+    single_file: bool,
+    queued_note: Option<&str>,
+    preparing_note: Option<(u64, &str)>,
+    preparation_generation: u64,
+    active_load: Option<(Option<&Path>, Option<&str>, bool)>,
+) -> Option<((std::path::PathBuf, Option<String>), bool)> {
+    let root = active_load
+        .and_then(|(vault, _, _)| vault)
+        .unwrap_or(vault_root)
+        .to_path_buf();
+    if let Some(note) = queued_note.filter(|note| !note.is_empty()) {
+        return Some(((root, Some(note.to_owned())), single_file));
+    }
+    if let Some((gen, note)) = preparing_note {
+        if gen == preparation_generation && !note.is_empty() {
+            return Some(((root, Some(note.to_owned())), single_file));
+        }
+    }
+    if let Some((_, note, load_single)) = active_load {
+        let note = note.filter(|note| !note.is_empty()).map(str::to_owned);
+        return Some(((root, note), load_single));
+    }
+    None
+}
+
+/// Hold dispatching queued requests until the returned guard is dropped.
+pub fn hold_serve(cx: &mut App) -> ServeHold {
+    let Some(serving) = cx.try_global::<Serving>() else {
+        return ServeHold(None);
+    };
+    let (tx, rx) = async_channel::bounded(1);
+    *serving.0.serve_gate.borrow_mut() = Some(rx);
+    ServeHold(Some(tx))
+}
+
 /// The owner's lock and the requests it has not opened yet.
 pub struct Queue {
     lock: RefCell<Option<Ownership>>,
     requests: async_channel::Receiver<Request>,
     /// Taken from the queue when the quit could not be stopped any more.
     late: RefCell<Vec<Request>>,
+    /// Requests handed to `open` whose window/note/prompt has not settled yet.
+    in_flight: Rc<RefCell<Vec<InFlightEntry>>>,
+    next_flight_id: Cell<u64>,
+    /// Optional gate holding `serve` while update-restart windows are restored.
+    serve_gate: RefCell<Option<async_channel::Receiver<()>>>,
     /// The updater can still cancel a quit that the user asked for (macOS).
     cancellable: bool,
     /// Starts Okilum again with these arguments.
@@ -109,6 +284,10 @@ impl Request {
                 && (self.path.is_none() || self.vault.is_some() || self.link.is_some()))
             && !(self.path.is_some() && (note.is_some() || self.jump))
             && note.is_none_or(|note| self.vault.is_some() && !Path::new(note).is_absolute())
+            && self
+                .update_refused
+                .as_deref()
+                .is_none_or(super::is_valid_refusal_code)
     }
 }
 
@@ -126,8 +305,9 @@ pub fn parse_reopen(value: &OsStr) -> anyhow::Result<Vec<Request>> {
     requests.retain(Request::is_launch);
     anyhow::ensure!(!requests.is_empty(), "--reopen has no valid request");
     // A plain start only raises the app, and the others do that as well.
+    // A refused-update notice from the helper has no target of its own, so keep it.
     if requests.iter().any(Request::has_target) {
-        requests.retain(Request::has_target);
+        requests.retain(|request| request.has_target() || request.update_refused.is_some());
     }
     Ok(requests)
 }
@@ -147,9 +327,32 @@ impl Queue {
             lock: RefCell::new(Some(lock)),
             requests,
             late: RefCell::default(),
+            in_flight: Rc::default(),
+            next_flight_id: Cell::new(1),
+            serve_gate: RefCell::default(),
             cancellable,
             restart: Box::new(restart),
         })
+    }
+
+    fn track_in_flight(&self, request: Request) -> InFlight {
+        let id = self.next_flight_id.get();
+        self.next_flight_id.set(id.wrapping_add(1));
+        self.in_flight
+            .borrow_mut()
+            .push(InFlightEntry { id, request });
+        InFlight {
+            id,
+            list: self.in_flight.clone(),
+        }
+    }
+
+    fn in_flight_requests(&self) -> Vec<Request> {
+        self.in_flight
+            .borrow()
+            .iter()
+            .map(|entry| entry.request.clone())
+            .collect()
     }
 
     /// The quit has begun: from now on the listener answers "OK" only to what
@@ -217,20 +420,31 @@ impl Queue {
             }
         })
         .detach();
-        cx.spawn(async move |cx| {
-            while let Ok(request) = self.requests.recv().await {
-                cx.update(|cx| {
-                    // Work already queued on this thread still runs after a quit
-                    // was requested.
-                    let quitting = !self.cancellable
-                        && (BY_USER.get() || last_closed.get() && cx.windows().is_empty());
-                    if quitting {
-                        self.late.borrow_mut().push(request);
-                    } else {
-                        open(request, cx);
-                    }
-                });
+        cx.on_window_closed(|cx, window| {
+            drop_window_flight(window, cx);
+        })
+        .detach();
+        cx.spawn(async move |cx| loop {
+            let gate = self.serve_gate.borrow().clone();
+            if let Some(gate) = gate {
+                let _ = gate.recv().await;
+                self.serve_gate.borrow_mut().take();
             }
+            let Ok(request) = self.requests.recv().await else {
+                break;
+            };
+            cx.update(|cx| {
+                // Work already queued on this thread still runs after a quit
+                // was requested.
+                let quitting = !self.cancellable
+                    && (BY_USER.get() || last_closed.get() && cx.windows().is_empty());
+                if quitting {
+                    self.late.borrow_mut().push(request);
+                } else {
+                    let flight = self.track_in_flight(request.clone());
+                    with_in_flight(Some(flight), cx, |cx| open(request, cx));
+                }
+            });
         })
         .detach();
     }
@@ -285,6 +499,142 @@ pub fn quit(cx: &mut App) {
     cx.quit();
 }
 
+/// Requests already acknowledged by this process before an update helper is
+/// armed (#4363). While this guard lives, the listener answers no new requests;
+/// [`commit`] keeps the process closed for the update, while dropping it
+/// without `commit` puts every drained request back in order and lets the
+/// listener answer again.
+pub struct UpdateRestartHandoff {
+    queue: Option<Rc<Queue>>,
+    /// Already handed to `open` and still opening/prompting; carried in
+    /// `--reopen` but never requeued on a failed `arm`.
+    in_flight: Vec<Request>,
+    /// Not yet handed to `open`; requeued in order if `arm` fails.
+    queued: Vec<Request>,
+    committed: bool,
+}
+
+/// Freeze new acknowledgements and collect every in-flight or queued request
+/// from the running instance queue before arming an update helper (#4363).
+pub fn begin_update_restart(cx: &mut App) -> UpdateRestartHandoff {
+    stay_closed();
+    let queue = cx.try_global::<Serving>().map(|serving| serving.0.clone());
+    let mut in_flight = Vec::new();
+    let mut queued = Vec::new();
+    if let Some(queue) = &queue {
+        // Synchronize with the listener thread: every request that already
+        // passed `takes_nothing` finishes `try_send` and "OK\n" before this
+        // lock is acquired, and no later request can pass `takes_nothing`.
+        let lock = queue.lock.borrow();
+        let _room = lock.as_ref().map(Ownership::room);
+        in_flight = queue.in_flight_requests();
+        queued = queue.late.take();
+        queued.extend(std::iter::from_fn(|| queue.requests.try_recv().ok()));
+    }
+    UpdateRestartHandoff {
+        queue,
+        in_flight,
+        queued,
+        committed: false,
+    }
+}
+
+impl UpdateRestartHandoff {
+    /// Append `--no-history` (when recording is disabled) and `--reopen <json>`
+    /// to `args` for the in-flight and drained requests, bounded by the same
+    /// `LIMIT` as an ordinary quit. Anything that cannot be carried is logged
+    /// rather than dropped silently.
+    pub fn append_reopen_args(&self, args: &mut Vec<OsString>) {
+        if okilum_shell_kit::reader_history::recording_disabled()
+            && !args.iter().any(|arg| arg == "--no-history")
+        {
+            args.push(OsString::from("--no-history"));
+        }
+        if self.in_flight.is_empty() && self.queued.is_empty() {
+            return;
+        }
+        let (mut free, mut invalid, mut overflow) = (LIMIT, 0usize, 0usize);
+        let mut kept = Vec::new();
+        for request in self.in_flight.iter().chain(&self.queued) {
+            if !request.is_launch() {
+                invalid += 1;
+                continue;
+            }
+            if let Some(left) = free.checked_sub(cost(request)) {
+                free = left;
+                kept.push(request.clone());
+            } else {
+                overflow += 1;
+            }
+        }
+        if invalid > 0 {
+            diagnostic_error!("Cannot reopen {invalid} invalid requests across the update restart");
+        }
+        if overflow > 0 {
+            diagnostic_error!(
+                "Too much arrived before the update restart: {overflow} not reopened"
+            );
+        }
+        if kept.is_empty() {
+            return;
+        }
+        match serde_json::to_string(&kept) {
+            Ok(json) => args.extend([OsString::from("--reopen"), OsString::from(json)]),
+            Err(error) => {
+                let lost = kept.len();
+                diagnostic_error!(
+                    "Cannot serialize {lost} requests for the update restart: {error:#}"
+                );
+            }
+        }
+    }
+
+    /// The update helper is armed and carries the `--reopen` arguments: keep
+    /// the instance closed for the update without requeuing on drop.
+    pub fn commit(mut self) {
+        self.committed = true;
+        self.in_flight.clear();
+        self.queued.clear();
+    }
+}
+
+impl Drop for UpdateRestartHandoff {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if let Some(queue) = self.queue.take() {
+            let lock = queue.lock.borrow();
+            if let Some(lock) = lock.as_ref() {
+                // Hold `room` while `STAY_CLOSED` is still set so the listener
+                // cannot interleave new requests ahead of the drained ones.
+                let _room = lock.room();
+                for request in self.queued.drain(..) {
+                    let _ = lock.requeue.try_send(request);
+                }
+                update_failed();
+                return;
+            }
+        }
+        update_failed();
+    }
+}
+
+/// Run an update restart's preparation and arming while carrying every request
+/// acknowledged before arming (queued or still opening) into `--reopen` (#4363).
+pub fn run_update_restart<T>(
+    cx: &mut App,
+    prepare: impl FnOnce(&mut App) -> anyhow::Result<Vec<OsString>>,
+    arm: impl FnOnce(&[OsString]) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let mut args = prepare(cx)?;
+    let handoff = begin_update_restart(cx);
+    handoff.append_reopen_args(&mut args);
+    let result = arm(&args)?;
+    handoff.commit();
+    Ok(result)
+}
+
 /// Replace this process: systemd ends every other process of a user service
 /// with its main one, so a child would not survive (#3077).
 #[cfg(target_os = "linux")]
@@ -304,6 +654,7 @@ pub(super) fn start(arguments: Vec<OsString>) -> anyhow::Result<()> {
         "APPIMAGE_EXTRACT_AND_RUN",
         "OKILUM_APPIMAGE_UPDATE_RECEIPT",
         "OKILUM_APPIMAGE_ROLLED_BACK",
+        "OKILUM_APPIMAGE_UPDATE_REFUSED",
     ] {
         command.env_remove(name);
     }

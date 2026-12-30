@@ -778,6 +778,7 @@ pub(crate) fn open_new_draft(mut opts: Opts, cx: &mut App) {
         let session = session.clone();
         async move { super::reader_untitled::create(&session, None) }
     });
+    let flight = crate::reader_instance::take_in_flight(cx);
     let attempt = first_window::attempt();
     cx.spawn(async move |cx| {
         let _attempt = attempt;
@@ -792,8 +793,10 @@ pub(crate) fn open_new_draft(mut opts: Opts, cx: &mut App) {
                 opts.single_file = true;
                 opts.created_note = true;
                 opts.session_directory = Some(session);
-                if let Err(error) = reader_open::open_window(opts, cx) {
-                    reader_open::show_error(error, cx);
+                use crate::reader_instance::with_in_flight;
+                if let Err(e) = with_in_flight(flight, cx, |cx| reader_open::open_window(opts, cx))
+                {
+                    reader_open::show_error(e, cx);
                 }
             }
             Err(error) => {
