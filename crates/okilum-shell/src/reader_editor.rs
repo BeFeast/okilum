@@ -591,6 +591,14 @@ impl Reader {
             .is_some_and(|editing| editing.live_preview.enabled)
     }
 
+    /// In Live Preview, the parse it draws, if there is one yet.
+    pub(super) fn live_preview_parse(
+        &self,
+    ) -> Option<Option<std::sync::Arc<crate::source_presentation::CachedProvider>>> {
+        let live = &self.pane.editing.as_ref()?.live_preview;
+        live.enabled.then(|| live.accepted.clone())
+    }
+
     /// The source editor's input, while editing.
     pub(super) fn source_input(&self) -> Option<Entity<EditorState>> {
         self.pane

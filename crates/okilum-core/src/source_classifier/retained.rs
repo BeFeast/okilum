@@ -100,7 +100,8 @@ thread_local! {
 }
 
 impl RetainedPresentation {
-    pub(super) fn base_projection(&self) -> Option<&crate::source_projection::Projection> {
+    /// The whole revision with nothing revealed.
+    pub fn base_projection(&self) -> Option<&crate::source_projection::Projection> {
         self.base.as_deref().ok()
     }
 
