@@ -919,6 +919,11 @@ fn ambiguous_property_link_offers_choices_in_link_click_toast(cx: &mut gpui::Tes
         assert_eq!(v.link_choice_count(), 2);
     });
     assert!(visual.debug_bounds("reader-link-click-toast").is_some());
+    // The next dead link does not keep the choices of this one.
+    view.update(visual, |v| v.open_property_link("nowhere"));
+    view.read_with(visual, |v| assert_eq!(v.link_choice_count(), 0));
+    view.update(visual, |v| v.open_property_link("ambig"));
+    visual.run_until_parked();
     view.update(visual, |v| v.activate_link_choice(0));
     visual.run_until_parked();
     view.read_with(visual, |v| {

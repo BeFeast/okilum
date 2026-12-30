@@ -65,6 +65,9 @@ impl ReaderMut<'_, '_> {
             split.other.notice = Some(notice.into());
         }
     }
+    pub fn swap_panes(&mut self) {
+        self.reader.swap_panes();
+    }
     pub fn clear_notices(&mut self) {
         self.reader.link_notice = None;
         self.reader.link_click_notice = None;

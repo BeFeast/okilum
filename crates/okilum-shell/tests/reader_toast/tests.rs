@@ -502,6 +502,19 @@ fn link_click_and_persistent_toasts_are_separate_two_panes(cx: &mut TestAppConte
     visual.run_until_parked();
     assert_eq!(notification_count(visual), 2);
     assert_after_timer(&reader, visual);
+    // One dismissal removes the message of both panes, not only of the active one.
+    reader.update_visual(visual, |r| {
+        r.clear_notices();
+        r.set_link_click_notice(link_dead);
+        r.swap_panes();
+        r.set_link_click_notice(link_dead);
+        r.dismiss_link_click_notices();
+        r.swap_panes();
+        r.notify();
+    });
+    visual.run_until_parked();
+    reader.read_with(visual, |r, _| assert!(r.link_click_notice_ref().is_none()));
+    visual.update(|window, cx| assert!(window.notifications(cx).is_empty()));
 }
 
 #[gpui::test]
