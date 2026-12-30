@@ -127,6 +127,7 @@ The label [draft] is ordinary prose. Use `[[missing]] ![image](photo.png) [^lost
 The report is ready.[^detail]
 
 [^detail]: The run finished on Friday.
+
 [guide]: overview.md
 "#;
     let resolver = |target: &str, wiki| {
