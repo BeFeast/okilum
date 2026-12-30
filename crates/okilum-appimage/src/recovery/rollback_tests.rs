@@ -160,7 +160,9 @@ fn template() -> &'static Path {
             for bin in ["bin", "bin-all"] {
                 script(
                     root.join(bin).join("df"),
-                    "#!/bin/sh\nif [ -n \"${FAKE_DF_AVAIL_KIB:-}\" ]; then\n\
+                    "#!/bin/sh\nif [ -n \"${FAKE_DF_UNREADABLE:-}\" ]; then\n\
+                     : > \"$OUT/df-called\"\nprintf 'unreadable\\n'\nexit 0\nfi\n\
+                     if [ -n \"${FAKE_DF_AVAIL_KIB:-}\" ]; then\n\
                      printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n\
                      tmpfs 1048576 0 %s 1%% /tmp\\n' \"$FAKE_DF_AVAIL_KIB\"\n\
                      exit 0\nfi\nexec /usr/bin/df \"$@\"\n"
@@ -700,6 +702,10 @@ fn child_process() {
     let out = PathBuf::from(std::env::var_os("OUT").unwrap());
     let image = PathBuf::from(std::env::var_os("APPIMAGE").unwrap());
     let ran = match std::env::var("OKILUM_TEST_ENTRY").as_deref() {
+        Ok("image-command") => {
+            use std::os::unix::process::CommandExt;
+            panic!("{}", image_command(&image, &[], None).exec());
+        }
         Ok("restore") => match restore_previous_update(&image).map(|_| ()) {
             Ok(()) => return,
             Err(error) => format!("refused {error:#}").replace('/', "_"),
@@ -2124,6 +2130,38 @@ fn proofless_sealed_tree_starts_when_extract_dir_is_full_or_unwritable() {
         install.image.as_os_str(),
         "Rust: mismatched proof must still reject even when TMPDIR is full"
     );
+}
+
+#[test]
+fn only_proofless_starts_probe_extraction_space() {
+    let install = Install::with_builds(RECORDED, SEALED_OLD, SEALED_NEW);
+    let temp = install.dir.path().join("extract");
+    fs::create_dir(&temp).unwrap();
+    let fault = Fault {
+        env: vec![
+            ("TMPDIR", temp.display().to_string()),
+            ("FAKE_DF_UNREADABLE", "1".into()),
+            ("OKILUM_TEST_ENTRY", "image-command".into()),
+        ],
+        ..NONE
+    };
+    let marker = install.dir.path().join("df-called");
+    for has_proof in [true, false] {
+        if !has_proof {
+            fs::remove_file(install.tree(SEALED_OLD).join(".okilum-tree")).unwrap();
+        }
+        for how in [How::Launcher, How::Rust] {
+            assert_eq!(
+                install.start(how, &[], &fault).unwrap_or_default(),
+                [format!("unpacked-{SEALED_OLD}")],
+                "{how:?}, proof={has_proof}"
+            );
+            assert_ne!(marker.exists(), has_proof, "{how:?}");
+            if !has_proof {
+                fs::remove_file(&marker).unwrap();
+            }
+        }
+    }
 }
 
 /// The running AppImage fills the extraction folder itself. The missing room
