@@ -2,10 +2,7 @@
 //! and Source views (#4555).
 use std::ops::Range;
 
-use okilum_core::{
-    source_classifier::{self, decorations, Classification},
-    source_projection::Projection,
-};
+use okilum_core::source_classifier;
 use okilum_shell_editor::projection::SourceSnapshot;
 use unicode_segmentation::UnicodeSegmentation as _;
 use url::Url;
@@ -92,64 +89,6 @@ pub fn editor_search_url(
     };
     let parsed = parsed.filter(|parsed| parsed.source().stamp == source.stamp)?;
     search_url(&parsed.visible_text(range)?)
-}
-
-/// The text of `range` with every Markdown marker concealed, from the complete
-/// projection of the same revision.
-pub(crate) fn visible_slice(
-    classification: &Classification,
-    projection: &Projection,
-    range: Range<usize>,
-) -> Option<String> {
-    let snapshot = projection.snapshot();
-    let markers = classification.decorations_for(snapshot).ok()?;
-    let d_start = projection.source_to_display(snapshot, range.start).ok()?;
-    let d_end = projection.source_to_display(snapshot, range.end).ok()?;
-    if d_start >= d_end {
-        return Some(String::new());
-    }
-    let display = projection.display();
-    let mut hidden: Vec<Range<usize>> = markers
-        .iter()
-        .filter(|marker| {
-            matches!(
-                marker.kind,
-                decorations::Kind::Unordered { .. }
-                    | decorations::Kind::Quote { .. }
-                    | decorations::Kind::Task { .. }
-            )
-        })
-        .filter_map(|marker| {
-            let s = projection
-                .source_to_display(snapshot, marker.range.start)
-                .ok()?;
-            let e = projection
-                .source_to_display(snapshot, marker.range.end)
-                .ok()?;
-            let clamped = s.max(d_start)..e.min(d_end);
-            (clamped.start < clamped.end).then_some(clamped)
-        })
-        .collect();
-    if hidden.is_empty() {
-        return display.get(d_start..d_end).map(str::to_owned);
-    }
-    hidden.sort_by_key(|r| (r.start, r.end));
-    let mut out = String::with_capacity(d_end - d_start);
-    let mut cursor = d_start;
-    for skip in hidden {
-        if skip.start > cursor {
-            if let Some(chunk) = display.get(cursor..skip.start) {
-                out.push_str(chunk);
-            }
-        }
-        cursor = cursor.max(skip.end);
-    }
-    if cursor < d_end {
-        if let Some(chunk) = display.get(cursor..d_end) {
-            out.push_str(chunk);
-        }
-    }
-    Some(out)
 }
 
 fn clamp_char_range(text: &str, range: Range<usize>) -> Option<Range<usize>> {

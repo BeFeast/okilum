@@ -368,9 +368,59 @@ impl CachedProvider {
     }
     /// The text of `range` without Markdown markers, from the projection kept
     /// for this revision: nothing is parsed (#4555).
+    #[allow(dead_code)] // The standalone examples include this file alone.
     pub fn visible_text(&self, range: Range<usize>) -> Option<String> {
         let retained = self.retained.lock().ok()?;
-        crate::web_search::visible_slice(&self.classified, retained.base_projection()?, range)
+        let projection = retained.base_projection()?;
+        let snapshot = projection.snapshot();
+        let markers = self.classified.decorations_for(snapshot).ok()?;
+        let d_start = projection.source_to_display(snapshot, range.start).ok()?;
+        let d_end = projection.source_to_display(snapshot, range.end).ok()?;
+        if d_start >= d_end {
+            return Some(String::new());
+        }
+        let display = projection.display();
+        let mut hidden: Vec<Range<usize>> = markers
+            .iter()
+            .filter(|marker| {
+                matches!(
+                    marker.kind,
+                    source_classifier::decorations::Kind::Unordered { .. }
+                        | source_classifier::decorations::Kind::Quote { .. }
+                        | source_classifier::decorations::Kind::Task { .. }
+                )
+            })
+            .filter_map(|marker| {
+                let s = projection
+                    .source_to_display(snapshot, marker.range.start)
+                    .ok()?;
+                let e = projection
+                    .source_to_display(snapshot, marker.range.end)
+                    .ok()?;
+                let clamped = s.max(d_start)..e.min(d_end);
+                (clamped.start < clamped.end).then_some(clamped)
+            })
+            .collect();
+        if hidden.is_empty() {
+            return display.get(d_start..d_end).map(str::to_owned);
+        }
+        hidden.sort_by_key(|r| (r.start, r.end));
+        let mut out = String::with_capacity(d_end - d_start);
+        let mut cursor = d_start;
+        for skip in hidden {
+            if skip.start > cursor {
+                if let Some(chunk) = display.get(cursor..skip.start) {
+                    out.push_str(chunk);
+                }
+            }
+            cursor = cursor.max(skip.end);
+        }
+        if cursor < d_end {
+            if let Some(chunk) = display.get(cursor..d_end) {
+                out.push_str(chunk);
+            }
+        }
+        Some(out)
     }
     // Used by the isolated native evidence fixture.
     #[allow(dead_code)]
