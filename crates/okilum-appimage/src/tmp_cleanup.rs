@@ -1,11 +1,14 @@
 //! Safe background cleanup of stale `appimage_extracted_*` directories left by
 //! killed AppImage starts (#4303, Part 2).
 use std::{
-    ffi::{CStr, CString, OsStr},
+    ffi::{CStr, CString, OsStr, OsString},
     fs::{self, File},
     io::{ErrorKind, Read},
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::MetadataExt,
+    },
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -34,9 +37,10 @@ pub fn spawn_cleanup_stale_extractions() {
 /// doubt a directory is kept.
 pub fn cleanup_stale_extractions() -> usize {
     let uid = unsafe { libc::geteuid() };
-    cleanup_in_as_uid(
+    cleanup_in_as_uid_with_mountinfo(
         &std::env::temp_dir(),
         Path::new("/proc"),
+        Path::new("/proc/self/mountinfo"),
         uid,
         SystemTime::now(),
         DEFAULT_MIN_AGE,
@@ -302,6 +306,126 @@ fn is_path_in_use(raw_path: &Path, canonical_path: Option<&Path>, in_use: &[Path
     })
 }
 
+/// Unescape octal sequences (`\040`, `\011`, `\012`, `\134`, etc.) used in
+/// `/proc/self/mountinfo` mount point paths.
+fn unescape_mountinfo_path(raw: &str) -> PathBuf {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && (b'0'..=b'7').contains(&bytes[i + 1])
+            && (b'0'..=b'7').contains(&bytes[i + 2])
+            && (b'0'..=b'7').contains(&bytes[i + 3])
+        {
+            let val =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(val);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    PathBuf::from(OsString::from_vec(out))
+}
+
+/// Read all mount point paths from `mountinfo_path` (`/proc/self/mountinfo`).
+/// Returns `None` if the file cannot be read (fail closed: keep everything).
+fn collect_mount_points(mountinfo_path: &Path) -> Option<Vec<PathBuf>> {
+    let text = fs::read_to_string(mountinfo_path).ok()?;
+    let mut mounts = Vec::new();
+    for line in text.lines() {
+        let Some(mount_point) = line.split_whitespace().nth(4) else {
+            continue;
+        };
+        mounts.push(unescape_mountinfo_path(mount_point));
+    }
+    Some(mounts)
+}
+
+fn has_mount_at_or_under(
+    raw_path: &Path,
+    canonical_path: Option<&Path>,
+    mounts: &[PathBuf],
+) -> bool {
+    mounts.iter().any(|m| {
+        m.starts_with(raw_path) || canonical_path.is_some_and(|canon| m.starts_with(canon))
+    })
+}
+
+fn list_dir_entries(dir_fd: RawFd) -> Option<Vec<CString>> {
+    let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return None;
+    }
+    let dir_ptr = unsafe { libc::fdopendir(dup_fd) };
+    if dir_ptr.is_null() {
+        unsafe { libc::close(dup_fd) };
+        return None;
+    }
+    let mut children = Vec::new();
+    loop {
+        let entry = unsafe { libc::readdir(dir_ptr) };
+        if entry.is_null() {
+            break;
+        }
+        let c_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if c_name == c"." || c_name == c".." {
+            continue;
+        }
+        children.push(c_name.to_owned());
+    }
+    unsafe { libc::closedir(dir_ptr) };
+    Some(children)
+}
+
+/// Walk the entire candidate tree BEFORE deleting anything (never following
+/// symlinks). Every entry (directory, file, symlink, etc.) must belong to
+/// `expected_uid` and reside on `expected_dev`. Any error or mismatch aborts
+/// so nothing in the candidate is deleted.
+fn verify_tree_before_delete(dir_fd: RawFd, expected_uid: u32, expected_dev: u64) -> bool {
+    let Some(children) = list_dir_entries(dir_fd) else {
+        return false;
+    };
+    for child in &children {
+        let mut child_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::fstatat(
+                dir_fd,
+                child.as_ptr(),
+                &mut child_st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return false;
+        }
+        if child_st.st_uid != expected_uid || child_st.st_dev != expected_dev {
+            return false;
+        }
+        if (child_st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+            let Some(sub_fd) = open_dir_nofollow(dir_fd, child) else {
+                return false;
+            };
+            let Some(sub_st) = fstat_fd(sub_fd.as_raw_fd()) else {
+                return false;
+            };
+            if sub_st.st_uid != expected_uid
+                || sub_st.st_dev != expected_dev
+                || sub_st.st_ino != child_st.st_ino
+            {
+                return false;
+            }
+            if !verify_tree_before_delete(sub_fd.as_raw_fd(), expected_uid, expected_dev) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Recursively remove directory `name` under `parent_fd` without ever
 /// following symlinks or crossing devices/mountpoints or foreign owners.
 fn remove_dir_tree_safe(
@@ -323,28 +447,9 @@ fn remove_dir_tree_safe(
     {
         return false;
     }
-    let dup_fd = unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-    if dup_fd < 0 {
+    let Some(children) = list_dir_entries(dir_fd.as_raw_fd()) else {
         return false;
-    }
-    let dir_ptr = unsafe { libc::fdopendir(dup_fd) };
-    if dir_ptr.is_null() {
-        unsafe { libc::close(dup_fd) };
-        return false;
-    }
-    let mut children = Vec::new();
-    loop {
-        let entry = unsafe { libc::readdir(dir_ptr) };
-        if entry.is_null() {
-            break;
-        }
-        let c_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
-        if c_name == c"." || c_name == c".." {
-            continue;
-        }
-        children.push(c_name.to_owned());
-    }
-    unsafe { libc::closedir(dir_ptr) };
+    };
 
     for child in &children {
         let mut child_st: libc::stat = unsafe { std::mem::zeroed() };
@@ -362,10 +467,10 @@ fn remove_dir_tree_safe(
             }
             return false;
         }
+        if child_st.st_dev != expected_dev || child_st.st_uid != expected_uid {
+            return false;
+        }
         if (child_st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
-            if child_st.st_dev != expected_dev || child_st.st_uid != expected_uid {
-                return false;
-            }
             if !remove_dir_tree_safe(
                 dir_fd.as_raw_fd(),
                 child,
@@ -385,9 +490,28 @@ fn remove_dir_tree_safe(
     unsafe { libc::unlinkat(parent_fd, name.as_ptr(), libc::AT_REMOVEDIR) == 0 }
 }
 
+#[cfg(test)]
 pub(crate) fn cleanup_in_as_uid(
     temp_dir: &Path,
     proc_root: &Path,
+    expected_uid: u32,
+    now: SystemTime,
+    min_age: Duration,
+) -> usize {
+    cleanup_in_as_uid_with_mountinfo(
+        temp_dir,
+        proc_root,
+        Path::new("/proc/self/mountinfo"),
+        expected_uid,
+        now,
+        min_age,
+    )
+}
+
+pub(crate) fn cleanup_in_as_uid_with_mountinfo(
+    temp_dir: &Path,
+    proc_root: &Path,
+    mountinfo_path: &Path,
     expected_uid: u32,
     now: SystemTime,
     min_age: Duration,
@@ -443,12 +567,18 @@ pub(crate) fn cleanup_in_as_uid(
         if !is_okilum_extraction(cand_fd.as_raw_fd(), expected_uid, temp_dev, now, min_age) {
             continue;
         }
+        if !verify_tree_before_delete(cand_fd.as_raw_fd(), expected_uid, temp_dev) {
+            continue;
+        }
         candidates.push((c_name, temp_dir.join(&os_name), cand_st.st_ino));
     }
     if candidates.is_empty() {
         return 0;
     }
     let Some(in_use) = collect_in_use_paths(proc_root, expected_uid) else {
+        return 0;
+    };
+    let Some(mounts) = collect_mount_points(mountinfo_path) else {
         return 0;
     };
     let canonical_temp = fs::canonicalize(temp_dir).ok();
@@ -458,6 +588,9 @@ pub(crate) fn cleanup_in_as_uid(
             .as_ref()
             .and_then(|c| raw_path.file_name().map(|n| c.join(n)));
         if is_path_in_use(&raw_path, canon_path.as_deref(), &in_use) {
+            continue;
+        }
+        if has_mount_at_or_under(&raw_path, canon_path.as_deref(), &mounts) {
             continue;
         }
         if remove_dir_tree_safe(
@@ -681,8 +814,8 @@ exec \"$APPDIR/usr/bin/okilum\" \"$@\"
             "top-level symlink must not be removed"
         );
         assert!(
-            outside_target.is_dir(),
-            "top-level symlink target must stay intact"
+            outside_target.is_dir() && outside_target.join("okilum.desktop").is_file(),
+            "top-level symlink target and its contents must stay intact"
         );
         assert_eq!(
             fs::read(&sentinel).unwrap(),
@@ -912,5 +1045,100 @@ exec \"$APPDIR/usr/bin/okilum\" \"$@\"
         );
         assert!(!control.exists());
         assert!(!candidate.exists());
+    }
+
+    #[test]
+    fn keeps_extraction_with_foreign_owned_file_inside() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("foreign-leaf.txt");
+        fs::write(&file_path, b"owned by another user").unwrap();
+        let c_dir = CString::new(dir.path().as_os_str().as_bytes()).unwrap();
+        let raw_fd = unsafe {
+            libc::open(
+                c_dir.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        assert!(raw_fd >= 0);
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let st = fstat_fd(fd.as_raw_fd()).unwrap();
+
+        // Positive control: same uid passes pre-walk.
+        assert!(verify_tree_before_delete(
+            fd.as_raw_fd(),
+            my_uid(),
+            st.st_dev
+        ));
+        // Foreign uid: leaf file fails pre-walk before anything is deleted.
+        let other_uid = my_uid().wrapping_add(1);
+        assert!(!verify_tree_before_delete(
+            fd.as_raw_fd(),
+            other_uid,
+            st.st_dev
+        ));
+        assert!(file_path.is_file());
+    }
+
+    #[test]
+    fn keeps_extraction_with_mount_point_under_candidate_and_unescapes_mountinfo() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc_dir = tempfile::tempdir().unwrap();
+        let age = Duration::from_secs(3600);
+
+        let with_bind_under = create_okilum_extraction(dir.path(), &valid_name("MntSub"), age);
+        let bind_dir = with_bind_under.join("usr/share/bind dir");
+        fs::create_dir_all(&bind_dir).unwrap();
+        set_dir_mtime_ago(&with_bind_under, age);
+
+        let with_mount_at = create_okilum_extraction(dir.path(), &valid_name("MntTop"), age);
+        let unmounted = create_okilum_extraction(dir.path(), &valid_name("MntClr"), age);
+
+        let escaped_bind = bind_dir.to_str().unwrap().replace(' ', r"\040");
+        let mountinfo_file = dir.path().join("mountinfo");
+        fs::write(
+            &mountinfo_file,
+            format!(
+                "22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n\
+                 99 22 8:1 /var/src {escaped_bind} rw,relatime - ext4 /dev/sda1 rw\n\
+                 100 22 8:1 /var/src2 {} rw,relatime - ext4 /dev/sda1 rw\n",
+                with_mount_at.display()
+            ),
+        )
+        .unwrap();
+
+        let removed = cleanup_in_as_uid_with_mountinfo(
+            dir.path(),
+            proc_dir.path(),
+            &mountinfo_file,
+            my_uid(),
+            SystemTime::now(),
+            DEFAULT_MIN_AGE,
+        );
+        assert_eq!(removed, 1, "only the unmounted candidate may be removed");
+        assert!(!unmounted.exists());
+        assert!(
+            with_bind_under.is_dir() && with_bind_under.join("okilum.desktop").is_file(),
+            "candidate with a bind mount under it must be kept intact"
+        );
+        assert!(
+            with_mount_at.is_dir() && with_mount_at.join("okilum.desktop").is_file(),
+            "candidate that is itself a mount point must be kept intact"
+        );
+
+        // Unreadable/missing mountinfo -> fail closed (keep everything).
+        let unmounted2 = create_okilum_extraction(dir.path(), &valid_name("MntNoF"), age);
+        let missing_mountinfo = dir.path().join("no-such-mountinfo");
+        assert_eq!(
+            cleanup_in_as_uid_with_mountinfo(
+                dir.path(),
+                proc_dir.path(),
+                &missing_mountinfo,
+                my_uid(),
+                SystemTime::now(),
+                DEFAULT_MIN_AGE,
+            ),
+            0
+        );
+        assert!(unmounted2.is_dir());
     }
 }
