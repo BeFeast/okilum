@@ -1,3 +1,165 @@
+diff --git a/crates/base/src/element_ext.rs b/crates/base/src/element_ext.rs
+index 7db1f749..237207a4 100644
+--- a/crates/base/src/element_ext.rs
++++ b/crates/base/src/element_ext.rs
+@@ -41,8 +41,8 @@ pub trait ElementExt: ParentElement + Sized {
+     /// its click still finds the selection. `id` must be unique among this
+     /// element's children. Works inside a cached view.
+     ///
+-    /// The window remembers each element marked this way until it closes, so
+-    /// mark the row of buttons, not each row of a long list.
++    /// Every press checks each element marked this way, so mark the row of
++    /// buttons, not each row of a long list.
+     fn keep_text_selection(self, id: impl Into<ElementId>) -> Self {
+         self.child(crate::text_selection::keep_text_selection(id.into()))
+     }
+diff --git a/crates/base/src/selectable_text.rs b/crates/base/src/selectable_text.rs
+index a671d09c..16fe2996 100644
+--- a/crates/base/src/selectable_text.rs
++++ b/crates/base/src/selectable_text.rs
+@@ -841,4 +841,69 @@ mod tests {
+             assert_eq!(selected(cx), "", "cached: {cached}");
+         }
+     }
++
++    /// A cached control beside one with a new identity in every frame, as a
++    /// menu has at every opening.
++    struct TransientControlsView {
++        control: gpui::Entity<ControlView>,
++        generation: usize,
++    }
++
++    impl Render for TransientControlsView {
++        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++            use crate::ElementExt as _;
++            self.generation += 1;
++            div()
++                .size_full()
++                .child(TextSelectionLayer)
++                .child(
++                    div()
++                        .w(px(240.))
++                        .h(px(32.))
++                        .child(SelectableText::new("local", "alpha beta")),
++                )
++                .child(
++                    gpui::AnyView::from(self.control.clone())
++                        .cached(gpui::StyleRefinement::default().w(px(60.)).h(px(20.))),
++                )
++                .child(
++                    div()
++                        .w(px(60.))
++                        .h(px(20.))
++                        .keep_text_selection(("transient", self.generation)),
++                )
++        }
++    }
++
++    #[gpui::test]
++    fn elements_no_longer_drawn_leave_no_keep_regions(cx: &mut TestAppContext) {
++        let renders = Rc::new(Cell::new(0));
++        let (view, cx) = cx.add_window_view(|_, cx| TransientControlsView {
++            control: cx.new(|_| ControlView {
++                renders: renders.clone(),
++            }),
++            generation: 0,
++        });
++        cx.update(|window, cx| {
++            let _ = window.draw(cx);
++        });
++        select_line(cx);
++        let drawn = renders.get();
++        for _ in 0..20 {
++            view.update(cx, |_, cx| cx.notify());
++            assert_eq!(selected(cx), "alpha beta");
++        }
++        assert!(view.read_with(cx, |view, _| view.generation) > 20);
++        assert_eq!(renders.get(), drawn, "the cached control is replayed");
++        let regions = cx.update(|window, cx| crate::text_selection::keep_region_count(window, cx));
++        // The cached control, the current one and at most the previous one.
++        assert!((2..=3).contains(&regions), "{regions} regions kept");
++
++        press(point(px(30.), px(42.)), cx);
++        assert_eq!(selected(cx), "alpha beta", "the cached control");
++        press(point(px(30.), px(62.)), cx);
++        assert_eq!(selected(cx), "alpha beta", "the current control");
++        press(point(px(120.), px(42.)), cx);
++        assert_eq!(selected(cx), "");
++    }
+ }
+diff --git a/crates/base/src/text_selection.rs b/crates/base/src/text_selection.rs
+index 645ba912..9bc6a893 100644
+--- a/crates/base/src/text_selection.rs
++++ b/crates/base/src/text_selection.rs
+@@ -2,7 +2,7 @@ use std::{
+     cell::{Cell, RefCell},
+     collections::HashMap,
+     ops::Range,
+-    rc::Rc,
++    rc::{Rc, Weak},
+     sync::{
+         Arc,
+         atomic::{AtomicU64, Ordering},
+@@ -2118,14 +2118,14 @@ struct WindowSelectionState {
+     touch: TouchSelection,
+     /// The hitboxes where a press keeps the selection, by element (see
+     /// [`crate::ElementExt::keep_text_selection`]). One drawn from an earlier
+-    /// frame (a cached view) keeps its hitbox, and one no longer drawn never
+-    /// hits again. GPUI cannot tell the two apart, so an entry stays for the
+-    /// window's lifetime: one per element id.
+-    keep_regions: HashMap<GlobalElementId, Hitbox>,
++    /// frame (a cached view) keeps its hitbox. The element holds the other end
++    /// of the `Weak` in its element state, which GPUI drops once it is no longer
++    /// drawn; the next region recorded removes such entries.
++    keep_regions: HashMap<GlobalElementId, (Weak<()>, Hitbox)>,
+     /// Where each element marked with
+     /// [`crate::ElementExt::contain_text_selection`] was drawn, with how many
+-    /// such elements enclose it and when it was drawn. Kept like
+-    /// `keep_regions`.
++    /// such elements enclose it and when it was drawn. An entry stays for
++    /// the window's lifetime: one per element id.
+     containment_regions: HashMap<GlobalElementId, ContainmentRegion>,
+     /// Counts the containment regions drawn, to order overlapping ones.
+     containment_draws: u64,
+@@ -2780,7 +2780,7 @@ impl WindowSelectionState {
+     fn keeps_selection_at(&self, position: Point<Pixels>, window: &Window) -> bool {
+         // the bounds first: each hit test walks the frame's hitboxes
+         self.touch.covers(position)
+-            || self.keep_regions.values().any(|hitbox| {
++            || self.keep_regions.values().any(|(_, hitbox)| {
+                 hitbox.bounds.contains(&position) && hitbox.is_hovered_at(position, window)
+             })
+     }
+@@ -3989,6 +3989,12 @@ impl TextSelection {
+ /// element identity retains the window-local selection entity across frames.
+ pub struct TextSelectionLayer;
+ 
++#[cfg(test)]
++pub(crate) fn keep_region_count(window: &Window, cx: &App) -> usize {
++    WindowSelectionState::existing(window, cx)
++        .map_or(0, |state| state.read(cx).keep_regions.len())
++}
++
+ pub(crate) fn keep_text_selection(id: ElementId) -> impl IntoElement {
+     KeepTextSelection { id }
+ }
+@@ -4039,8 +4045,15 @@ impl Element for KeepTextSelection {
+         // `Normal`: the element under it is still hovered and clicked.
+         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+         if let (Some(id), Some(state)) = (id, WindowSelectionState::existing(window, cx)) {
++            let drawn = window.with_element_state(id, |drawn: Option<Rc<()>>, _| {
++                let drawn = drawn.unwrap_or_default();
++                (Rc::downgrade(&drawn), drawn)
++            });
+             state.update(cx, |state, _| {
+-                state.keep_regions.insert(id.clone(), hitbox);
++                state
++                    .keep_regions
++                    .retain(|_, (drawn, _)| drawn.strong_count() > 0);
++                state.keep_regions.insert(id.clone(), (drawn, hitbox));
+             });
+         }
+     }
 diff --git a/crates/component/src/menu/context_menu.rs b/crates/component/src/menu/context_menu.rs
 index fcc59a89..75df3ec4 100644
 --- a/crates/component/src/menu/context_menu.rs

@@ -548,6 +548,49 @@ fn clicking_read_context_menu_item_keeps_selection_and_ctrl_c_copies_it(cx: &mut
         "Ctrl+C still copies the selection after mouse Copy as Markdown"
     );
 
+    // Search the Web, the row under the last copy command, keeps it as well.
+    f.seed_clipboard();
+    f.right_click(menu_at);
+    let row = |label: &str, f: &mut Fixture| {
+        f.visual
+            .debug_bounds(Box::leak(format!("read-menu-{label}").into_boxed_str()))
+            .expect("copy command in the menu")
+    };
+    let (first, second) = (row("Copy", &mut f), row("Copy as Markdown", &mut f));
+    let last = [
+        "Copy",
+        "Copy as Markdown",
+        "Copy as Rich Text",
+        "Copy as Jira",
+    ]
+    .map(|label| row(label, &mut f))
+    .into_iter()
+    .max_by(|a, b| a.top().partial_cmp(&b.top()).unwrap())
+    .unwrap();
+    let pitch = second.top() - first.top();
+    assert!(
+        pitch > px(0.) && pitch < px(60.),
+        "adjacent rows: {pitch:?}"
+    );
+    assert_eq!(f.visual.opened_url(), None);
+    let search_at = point(last.center().x, last.center().y + pitch);
+    f.visual.simulate_click(search_at, Modifiers::default());
+    f.visual.run_until_parked();
+    assert!(
+        f.visual
+            .opened_url()
+            .is_some_and(|url| url.contains("search")),
+        "positive control: the click hit Search the Web"
+    );
+    assert_eq!(f.clipboard(), "sentinel", "the search copies nothing");
+    f.visual.simulate_keystrokes("secondary-c");
+    f.visual.run_until_parked();
+    assert_eq!(
+        f.clipboard(),
+        expected_ctrl_c,
+        "Ctrl+C still copies the selection after Search the Web"
+    );
+
     // Escape closes the menu and keeps the selection.
     f.right_click(menu_at);
     f.visual.simulate_keystrokes("escape");
