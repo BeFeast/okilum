@@ -108,8 +108,10 @@ fn install_python3_probe_wrapper(bin: &Path, failed_marker: &Path) {
     } else {
         "/bin/python3"
     };
+    let wrapper = bin.join("python3");
+    let _ = fs::remove_file(&wrapper);
     executable(
-        &bin.join("python3"),
+        &wrapper,
         format!(
             "#!/bin/sh\n\"{real_py}\" \"$@\"\nrc=$?\nif [ \"$rc\" -eq 42 ]; then : > \"{}\"; fi\nexit \"$rc\"\n",
             failed_marker.display()
@@ -1422,9 +1424,7 @@ fn unpack_failure_after_logout_restores_without_launching_or_recording_failure()
         "mv -f -- \"$stage/new.AppImage\" \"$target\" || refuse_failed_write 'Could not replace AppImage; refusing apply' \"$@\"",
         &drop_hook,
     );
-    drop(listener);
-    // Rebind so pre-swap check passes; the hook unlinks the socket right after `mv`.
-    let _listener2 = UnixListener::bind(&sock_path).unwrap();
+    let _listener = listener;
 
     let log = File::create(stage.path().join("apply.log")).unwrap();
     let status = Command::new("/bin/sh")

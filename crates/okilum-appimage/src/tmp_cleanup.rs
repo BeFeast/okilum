@@ -365,6 +365,7 @@ fn list_dir_entries(dir_fd: RawFd) -> Option<Vec<CString>> {
         unsafe { libc::close(dup_fd) };
         return None;
     }
+    unsafe { libc::rewinddir(dir_ptr) };
     let mut children = Vec::new();
     loop {
         let entry = unsafe { libc::readdir(dir_ptr) };
