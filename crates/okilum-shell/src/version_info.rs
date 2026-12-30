@@ -168,7 +168,7 @@ pub(crate) fn linux_install() -> Option<&'static LinuxInstall> {
 #[cfg(target_os = "linux")]
 pub(crate) fn load_linux_install(cx: &mut App) {
     use crate::updater::linux_repo::{detect, run};
-    use okilum_shell_platform::linux_install_display::{self, CommandOutcome, SystemRepo};
+    use okilum_shell_platform::linux_install_display::{self, CommandOutcome};
     use std::sync::atomic::Ordering;
 
     if std::env::var_os("APPIMAGE").is_some() || LINUX_INSTALL_STARTED.swap(true, Ordering::Relaxed)
