@@ -235,6 +235,14 @@ impl LivePreviewHost {
         crate::editor_ext::track_source_lineage(&input, cx);
         let obs = cx.observe(&input, |_, _, cx| cx.notify());
         let focus = input.read(cx).focus_handle(cx);
+        let weak_host = cx.entity().downgrade();
+        input.update(cx, |state, _| {
+            state.set_external_composing(Some(Rc::new(move |rev, cx: &App| {
+                weak_host
+                    .upgrade()
+                    .is_some_and(|host| host.read(cx).composing_at(rev))
+            })));
+        });
         Self {
             input,
             provider: None,
@@ -778,9 +786,16 @@ impl LivePreviewHost {
         (*revision == self.input.read(cx).document_revision()).then(|| range.clone())
     }
 
+    /// An input method composition is open here at `document_revision`.
+    pub fn composing_at(&self, document_revision: u64) -> bool {
+        self.marked
+            .as_ref()
+            .is_some_and(|(_, rev)| *rev == document_revision)
+    }
+
     /// An input method composition is open here.
     pub fn composing(&self, cx: &App) -> bool {
-        self.marked_range(cx).is_some()
+        self.composing_at(self.input.read(cx).document_revision())
     }
 
     /// The host stops being the input: its input method cannot finish here any
