@@ -46,6 +46,10 @@ Tree or Now feed has focus, `j` and `k` act as ordinary letters for type-ahead;
 elsewhere in the Reader they keep `ListNext` / `ListPrev`, and `Ctrl+Up` /
 `Ctrl+Down` keep working in the Tree. These keys leave focus in the Tree.
 
+In Read mode, with focus on the page, Space scrolls one page down and
+Shift+Space scrolls one page up (matching Page Down / Page Up) without taking
+Space away from focused buttons, checkboxes, links, media players, Quick Look,
+the Tree or text fields (#4541).
 
 Space opens a read-only preview of an attachment. While that preview is open,
 Up/Down follow the cursor without adding document history or changing the open

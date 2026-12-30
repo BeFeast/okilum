@@ -1,0 +1,149 @@
+# Issue #4541: Space scrolls one page down and Shift+Space one page up in Read
+# mode when the page has focus, while editing modes still type a space.
+appearance: light
+open: Long.md
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+rig:
+  persistent_pointer: true
+region: &page [280, 90, 900, 620]
+ready_text: Section 001
+wait_for_vault: 30
+generate:
+  - path: Long.md
+    kind: text
+    text: |
+      # Long Reading Note
+
+      Section 001 — opening paragraph at the very top of the note.
+
+      Section 002 — steady reading text to fill the viewport height.
+
+      Section 003 — steady reading text to fill the viewport height.
+
+      Section 004 — steady reading text to fill the viewport height.
+
+      Section 005 — steady reading text to fill the viewport height.
+
+      Section 006 — steady reading text to fill the viewport height.
+
+      Section 007 — steady reading text to fill the viewport height.
+
+      Section 008 — steady reading text to fill the viewport height.
+
+      Section 009 — steady reading text to fill the viewport height.
+
+      Section 010 — steady reading text to fill the viewport height.
+
+      Section 011 — steady reading text to fill the viewport height.
+
+      Section 012 — steady reading text to fill the viewport height.
+
+      Section 013 — steady reading text to fill the viewport height.
+
+      Section 014 — steady reading text to fill the viewport height.
+
+      Section 015 — steady reading text to fill the viewport height.
+
+      Section 016 — steady reading text to fill the viewport height.
+
+      Section 017 — steady reading text to fill the viewport height.
+
+      Section 018 — steady reading text to fill the viewport height.
+
+      Section 019 — steady reading text to fill the viewport height.
+
+      Section 020 — steady reading text to fill the viewport height.
+
+      Section 021 — steady reading text to fill the viewport height.
+
+      Section 022 — steady reading text to fill the viewport height.
+
+      Section 023 — steady reading text to fill the viewport height.
+
+      Section 024 — steady reading text to fill the viewport height.
+
+      Section 025 — steady reading text to fill the viewport height.
+
+      Section 026 — steady reading text to fill the viewport height.
+
+      Section 027 — steady reading text to fill the viewport height.
+
+      Section 028 — steady reading text to fill the viewport height.
+
+      Section 029 — steady reading text to fill the viewport height.
+
+      Section 030 — steady reading text to fill the viewport height.
+
+      Section 031 — steady reading text to fill the viewport height.
+
+      Section 032 — steady reading text to fill the viewport height.
+
+      Section 033 — steady reading text to fill the viewport height.
+
+      Section 034 — steady reading text to fill the viewport height.
+
+      Section 035 — steady reading text to fill the viewport height.
+
+      Section 036 — steady reading text to fill the viewport height.
+
+      Section 037 — steady reading text to fill the viewport height.
+
+      Section 038 — steady reading text to fill the viewport height.
+
+      Section 039 — steady reading text to fill the viewport height.
+
+      Section 040 — steady reading text to fill the viewport height.
+
+      Section 041 — steady reading text to fill the viewport height.
+
+      Section 042 — steady reading text to fill the viewport height.
+
+      Section 043 — steady reading text to fill the viewport height.
+
+      Section 044 — steady reading text to fill the viewport height.
+
+      Section 045 — steady reading text to fill the viewport height.
+
+      Section 046 — steady reading text to fill the viewport height.
+
+      Section 047 — steady reading text to fill the viewport height.
+
+      Section 048 — steady reading text to fill the viewport height.
+
+      Section 049 — steady reading text to fill the viewport height.
+
+      Section 050 — final paragraph near the end of the note.
+steps:
+  - id: top-visible
+    region: *page
+    text: Section 001
+    text_absent: Section 035
+  - id: focus-page
+    click: [650, 220]
+    wait: 0.3
+    region: *page
+    text: Section 001
+  - id: space-page-down
+    keys: [space]
+    wait: 0.4
+    region: *page
+    text_absent: Section 001
+    changed_from: focus-page
+    min_changed_pixels: 1000
+  - id: shift-space-page-up
+    keys: [space]
+    mods: [shift]
+    wait: 0.4
+    region: *page
+    text: Section 001
+  - id: source-mode-types-space
+    keys: [e]
+    mods: [ctrl]
+    wait: 0.5
+    type: "alpha beta "
+    region: *page
+    text: alpha beta

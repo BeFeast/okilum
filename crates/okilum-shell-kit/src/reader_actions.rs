@@ -340,6 +340,16 @@ pub fn bind_mode_and_surface_keys(open_in_editor: KeyBinding, cx: &mut App) {
             Some("Reader > TextView && !Input && !ReaderTree"),
         ),
         gpui::key_binding(
+            "space",
+            ReaderPageDown,
+            Some("ReaderRead > TextView && !Input && !ReaderTree"),
+        ),
+        gpui::key_binding(
+            "shift-space",
+            ReaderPageUp,
+            Some("ReaderRead > TextView && !Input && !ReaderTree"),
+        ),
+        gpui::key_binding(
             "pagedown",
             ReaderPageDown,
             Some("Reader > TextView && !Input && !ReaderTree"),

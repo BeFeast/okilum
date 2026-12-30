@@ -93,6 +93,136 @@ fn document_keys_scroll_after_click_and_compact_sidebar_selection(cx: &mut TestA
 }
 
 #[gpui::test]
+fn read_space_and_shift_space_scroll_page_and_keep_controls(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        harness::test_init(cx);
+        harness::bind_keys(cx);
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("vault");
+    std::fs::create_dir_all(&root).unwrap();
+    let body: String = (0..180)
+        .map(|i| format!("Paragraph {i:03}. Enough reading text to fill many pages.\n\n"))
+        .collect();
+    std::fs::write(root.join("Long.md"), format!("# Long\n\n{body}")).unwrap();
+    std::fs::write(root.join("Second.md"), format!("# Second\n\n{body}")).unwrap();
+
+    let (reader, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root.clone()),
+            note: Some("Long.md".into()),
+            index_dir: Some(temp.path().join("index")),
+            session_directory: Some(temp.path().join("state")),
+            ..Launch::default()
+        },
+    );
+    visual.simulate_resize(size(px(1400.), px(800.)));
+    visual.run_until_parked();
+
+    let position = |visual: &mut gpui::VisualTestContext| {
+        reader.read_with(visual, |r| {
+            let top = r.list_state().logical_scroll_top();
+            (top.item_ix, f32::from(top.offset_in_item))
+        })
+    };
+
+    reader.update(visual, |r| r.focus_content());
+    visual.run_until_parked();
+    let at_top = position(visual);
+
+    // Shift+Space at top does nothing.
+    visual.simulate_keystrokes("shift-space");
+    visual.run_until_parked();
+    assert_eq!(at_top, position(visual), "Shift+Space at top must not move");
+
+    // Space pages down.
+    visual.simulate_keystrokes("space");
+    visual.run_until_parked();
+    let after_down = position(visual);
+    assert!(
+        after_down.0 > at_top.0 || after_down.1 > at_top.1,
+        "Space in Read must scroll down: before={at_top:?}, after={after_down:?}"
+    );
+
+    // Shift+Space pages back up.
+    visual.simulate_keystrokes("shift-space");
+    visual.run_until_parked();
+    let after_up = position(visual);
+    assert!(
+        after_up.0 < after_down.0 || (after_up.0 == after_down.0 && after_up.1 < after_down.1),
+        "Shift+Space in Read must scroll up: before={after_down:?}, after={after_up:?}"
+    );
+
+    // Control: tree focus must not scroll Read when Space is pressed.
+    let before_tree = position(visual);
+    reader.update(visual, |r| r.focus_tree());
+    visual.run_until_parked();
+    visual.simulate_keystrokes("space");
+    visual.run_until_parked();
+    assert_eq!(
+        before_tree,
+        position(visual),
+        "Space in tree must not scroll Read"
+    );
+
+    // Control: Source mode still types a space.
+    reader.update(visual, |r| r.toggle_source());
+    visual.run_until_parked();
+    let before_source = reader.read_with(visual, |r| {
+        r.editing_input().unwrap().read(r.cx()).value().to_string()
+    });
+    visual.simulate_keystrokes("space");
+    visual.run_until_parked();
+    let after_source = reader.read_with(visual, |r| {
+        r.editing_input().unwrap().read(r.cx()).value().to_string()
+    });
+    assert_eq!(
+        after_source.len(),
+        before_source.len() + 1,
+        "Space in Source must insert a space character"
+    );
+
+    // Control: Live Preview still types a space.
+    reader.update(visual, |r| r.toggle_live_preview());
+    visual.run_until_parked();
+    let before_live = reader.read_with(visual, |r| {
+        r.editing_input().unwrap().read(r.cx()).value().to_string()
+    });
+    visual.simulate_keystrokes("space");
+    visual.run_until_parked();
+    let after_live = reader.read_with(visual, |r| {
+        r.editing_input().unwrap().read(r.cx()).value().to_string()
+    });
+    assert_eq!(
+        after_live.len(),
+        before_live.len() + 1,
+        "Space in Live Preview must insert a space character"
+    );
+
+    // Control: Find-in-note input keeps Space instead of scrolling Read.
+    reader.update(visual, |r| r.toggle_source());
+    visual.run_until_parked();
+    reader.update(visual, |r| r.focus_content());
+    visual.run_until_parked();
+    let before_find = position(visual);
+    #[cfg(target_os = "macos")]
+    visual.simulate_keystrokes("cmd-f");
+    #[cfg(not(target_os = "macos"))]
+    visual.simulate_keystrokes("ctrl-f");
+    visual.run_until_parked();
+    visual.simulate_keystrokes("space");
+    visual.run_until_parked();
+    assert_eq!(
+        before_find,
+        position(visual),
+        "Space in Find-in-note must not scroll Read"
+    );
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+}
+
+#[gpui::test]
 fn tree_letter_jump_selects_cycles_and_keeps_controls(cx: &mut TestAppContext) {
     cx.update(|cx| {
         harness::test_init(cx);
