@@ -12,14 +12,19 @@ use url::Url;
 
 pub const LABEL: &str = "Search the Web";
 pub const MAX_QUERY_CHARS: usize = 1000;
+/// Windows and some browsers refuse longer addresses, and one Cyrillic letter
+/// takes six characters of it.
+const MAX_URL_BYTES: usize = 2000;
 const SEARCH_BASE: &str = "https://www.google.com/search";
+/// The menu is built on the UI thread: classify only this much of a long note.
+const CLASSIFY_BYTES: usize = 64 * 1024;
 
 /// Normalize selected text and build `https://www.google.com/search?q=<text>`.
 ///
 /// Collapses line breaks, tabs, and runs of spaces into one space, trims both
 /// ends, treats whitespace-only input as empty (`None`), truncates to at most
-/// 1000 Unicode scalar values without splitting a grapheme cluster, and
-/// UTF-8 percent-encodes the query parameter.
+/// 1000 Unicode scalar values and a 2000-byte address without splitting a
+/// grapheme cluster, and UTF-8 percent-encodes the query parameter.
 pub fn search_url(selected: &str) -> Option<String> {
     let mut normalized = String::new();
     for word in selected.split_whitespace() {
@@ -34,13 +39,18 @@ pub fn search_url(selected: &str) -> Option<String> {
 
     let mut truncated = String::with_capacity(normalized.len().min(MAX_QUERY_CHARS * 4));
     let mut chars = 0usize;
+    let mut url_bytes = SEARCH_BASE.len() + "?q=".len();
     for grapheme in normalized.graphemes(true) {
         let count = grapheme.chars().count();
-        if chars + count > MAX_QUERY_CHARS {
+        let encoded: usize = url::form_urlencoded::byte_serialize(grapheme.as_bytes())
+            .map(str::len)
+            .sum();
+        if chars + count > MAX_QUERY_CHARS || url_bytes + encoded > MAX_URL_BYTES {
             break;
         }
         truncated.push_str(grapheme);
         chars += count;
+        url_bytes += encoded;
     }
     let query = truncated.trim_end();
     if query.is_empty() {
@@ -73,18 +83,18 @@ pub fn visible_markdown_selection(source: &str, range: Range<usize>) -> String {
     let Some(range) = clamp_char_range(source, range) else {
         return String::new();
     };
-    let (window, local_range) = if source.len() <= source_classifier::MAX_BYTES {
+    let (window, local_range) = if source.len() <= CLASSIFY_BYTES {
         (source, range.clone())
     } else {
         let line_start = source[..range.start].rfind('\n').map_or(0, |i| i + 1);
         let line_end = source[range.end..]
             .find('\n')
             .map_or(source.len(), |i| range.end + i);
-        let slice_end = line_end.min(line_start + source_classifier::MAX_BYTES);
+        let slice_end = line_end.min(line_start + CLASSIFY_BYTES);
         let slice_end = floor_char_boundary(source, slice_end);
         let local_end = range.end.min(slice_end);
         if range.start >= local_end {
-            return String::new();
+            return source[range].to_owned();
         }
         (
             &source[line_start..slice_end],
@@ -236,6 +246,38 @@ mod tests {
         let url = search_url(&input).unwrap();
         assert_eq!(decoded_query(&url).chars().count(), MAX_QUERY_CHARS);
         assert_eq!(decoded_query(&url), "a".repeat(MAX_QUERY_CHARS));
+    }
+
+    #[test]
+    fn long_non_latin_text_keeps_the_address_within_the_limit() {
+        for letter in ["ж", "ש", "🦀"] {
+            let url = search_url(&letter.repeat(1500)).unwrap();
+            assert!(url.len() <= MAX_URL_BYTES, "{}", url.len());
+            assert!(url.len() > MAX_URL_BYTES - 12, "{}", url.len());
+            let query = decoded_query(&url);
+            assert_eq!(query, letter.repeat(query.chars().count()));
+        }
+    }
+
+    #[test]
+    fn long_note_is_searched_from_the_selected_lines() {
+        let filler = "Filler line with **bold** text\n".repeat(5000);
+        assert!(filler.len() > CLASSIFY_BYTES);
+        let doc = format!("{filler}Alpha **bravo** delta\n{filler}");
+        let start = filler.len();
+        let end = start + "Alpha **bravo** delta".len();
+        assert_eq!(
+            visible_markdown_selection(&doc, start..end),
+            "Alpha bravo delta"
+        );
+        // Selecting everything still gives a query from the beginning.
+        let all = visible_markdown_selection(&doc, 0..doc.len());
+        assert!(all.starts_with("Filler line with bold text"));
+
+        // A selection far inside one huge line keeps the item.
+        let line = format!("{}needle", "x".repeat(2 * CLASSIFY_BYTES));
+        let at = line.len() - "needle".len();
+        assert_eq!(visible_markdown_selection(&line, at..line.len()), "needle");
     }
 
     #[test]
