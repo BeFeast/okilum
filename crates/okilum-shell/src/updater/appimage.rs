@@ -552,7 +552,8 @@ mod restart_tests {
         };
 
         // 1. Manual restore of a confirmed build: neutral message, nothing recorded as failed.
-        FAILED.clear(None);
+        let record_path = failed_path();
+        FAILED.clear(record_path.as_deref());
         super::super::restart_feedback::clear_all_pending();
         status::set(CheckStatus::Idle);
         let completed = make_stage(true);
@@ -579,7 +580,7 @@ mod restart_tests {
         );
         assert_eq!(status::get(), CheckStatus::Note(RESTORED_MESSAGE.into()));
         assert_eq!(FAILED.current().map(|f| f.build), Some(8901));
-        FAILED.clear(None);
+        FAILED.clear(record_path.as_deref());
         acknowledge_restored_notice();
         super::super::restart_feedback::clear_all_pending();
         status::set(CheckStatus::Idle);
