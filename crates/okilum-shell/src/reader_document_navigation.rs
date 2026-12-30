@@ -748,14 +748,8 @@ impl Reader {
         }
     }
 
-    pub(super) fn scroll_reader_key(
-        &mut self,
-        direction: f32,
-        page: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.pane.typed_navigation.active.get() && self.focus_handle.is_focused(window) {
+    fn scroll_read_surface(&mut self, direction: f32, page: bool, cx: &mut Context<Self>) {
+        if self.pane.typed_navigation.active.get() {
             let distance = if page {
                 self.pane.typed_navigation.scroll.bounds().size.height * 0.9
             } else {
@@ -769,6 +763,47 @@ impl Reader {
             cx.notify();
             return;
         }
+        let visible = self.visible_markdown();
+        let content = visible.read(cx);
+        let distance = if page {
+            (f32::from(content.list_state().viewport_bounds().size.height) * 0.9).max(40.)
+        } else {
+            reader_ui_state::font_size(cx) * 2.
+        };
+        content.list_state().scroll_by(px(direction * distance));
+        cx.notify();
+    }
+
+    /// Scroll the active Read page when the tree cursor is a single Markdown row
+    /// for the currently open note (#4553). Keeps focus in the tree.
+    pub(super) fn scroll_tree_open_read(&mut self, direction: f32, cx: &mut Context<Self>) -> bool {
+        let on_open_read = self.tree.selected_paths().len() <= 1
+            && !self.tree_preview.is_open()
+            && self.pane.editing.is_none()
+            && self.pane.file_preview.is_none()
+            && !self.pane.current_rel.is_empty()
+            && self.tree.cursor_index().is_some_and(|i| {
+                let row = &self.tree.rows[i];
+                row.kind == okilum_core::vault::EntryKind::Markdown
+                    && row.path == self.pane.current_rel
+            });
+        if on_open_read {
+            self.scroll_read_surface(direction, true, cx);
+        }
+        on_open_read
+    }
+
+    pub(super) fn scroll_reader_key(
+        &mut self,
+        direction: f32,
+        page: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pane.typed_navigation.active.get() && self.focus_handle.is_focused(window) {
+            self.scroll_read_surface(direction, page, cx);
+            return;
+        }
         if self.pane.editing.is_some()
             || self.pane.file_preview.is_some()
             || !self
@@ -780,15 +815,7 @@ impl Reader {
             cx.propagate();
             return;
         }
-        let visible = self.visible_markdown();
-        let content = visible.read(cx);
-        let distance = if page {
-            (f32::from(content.list_state().viewport_bounds().size.height) * 0.9).max(40.)
-        } else {
-            reader_ui_state::font_size(cx) * 2.
-        };
-        content.list_state().scroll_by(px(direction * distance));
-        cx.notify();
+        self.scroll_read_surface(direction, page, cx);
     }
 
     pub(super) fn history_move(

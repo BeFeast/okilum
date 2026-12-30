@@ -56,8 +56,10 @@ Up/Down follow the cursor without adding document history or changing the open
 document. Space or Escape closes the preview and restores the document. macOS
 prefers native Quick Look; if the system cannot provide a controller, the bounded
 Reader preview takes over for that session. Its existing format/size limits and
-explicit unsupported/decode messages still apply. Space on a note opens it;
-Space on a folder expands/collapses it using ordinary folder activation.
+explicit unsupported/decode messages still apply. Space on a note opens it; when the selected row is the currently open note in
+Read mode, Space scrolls one page down and Shift+Space scrolls one page up
+while keeping focus in the Tree (#4553). Space on a folder expands/collapses it
+using ordinary folder activation.
 
 Enter opens an attachment in the Reader, including formats that only have a
 file card. Enter on a note/folder retains inline rename, as does F2; input fields
