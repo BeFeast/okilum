@@ -1,0 +1,72 @@
+# Issue #4555: "Search the Web" context menu item for selected text in Read
+# and Live Preview. Uses the isolated rig's stub xdg-open (opened_url) so no
+# real browser or network request is launched.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+note: |-
+  Alpha **bravo charlie** delta
+region: [260, 60, 1080, 640]
+ready_text: Alpha bravo charlie delta
+steps:
+  - id: read-open-bg-menu
+    right_click: [500, 180]
+    wait: 0.4
+    text: Select all
+    opened_url_absent: true
+  - id: read-select-all
+    click_word: Select
+    wait: 0.4
+    opened_url_absent: true
+  - id: read-context-menu
+    right_click: [500, 180]
+    wait: 0.5
+    text: Search the Web
+    opened_url_absent: true
+  - id: read-click-search
+    click_word: Search
+    wait: 0.8
+    opened_url: 'https://www.google.com/search?q=Alpha+bravo+charlie+delta'
+  - id: read-clear-selection
+    click: [700, 450]
+    wait: 0.3
+    opened_url_absent: true
+  - id: read-no-selection-menu
+    right_click: [700, 450]
+    wait: 0.5
+    text: Select all
+    text_absent: Search the Web
+    opened_url_absent: true
+  - id: close-read-menu
+    keys: [Escape]
+    wait: 0.2
+  - id: enter-live-preview
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 0.8
+    text: delta
+  - id: live-focus
+    click_word: delta
+    wait: 0.3
+    opened_url_absent: true
+  - id: live-select-all
+    keys: [a]
+    mods: [ctrl]
+    wait: 0.4
+    opened_url_absent: true
+  - id: live-context-menu
+    right_click: [450, 115]
+    wait: 0.5
+    text: Search the Web
+    opened_url_absent: true
+  - id: live-click-search
+    click_word: Search
+    wait: 0.8
+    opened_url: 'https://www.google.com/search?q=Alpha+bravo+charlie+delta'
+  - id: live-note-unchanged
+    wait: 0.2
+    vault_text:
+      scenario.md: |-
+        Alpha **bravo charlie** delta

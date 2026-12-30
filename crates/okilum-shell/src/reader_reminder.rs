@@ -107,6 +107,7 @@ pub(super) struct MenuFacts(
 struct MenuSource {
     source: okilum_shell_editor::projection::SourceSnapshot,
     cursor: usize,
+    selection: std::ops::Range<usize>,
     reader: WeakEntity<Reader>,
     markdown: bool,
 }
@@ -177,6 +178,7 @@ impl MenuFacts {
         *self.2.borrow_mut() = Some(MenuSource {
             source: state.source_snapshot(),
             cursor: state.cursor(),
+            selection: state.selected_range(),
             reader: cx.entity().downgrade(),
             markdown,
         });
@@ -230,11 +232,16 @@ pub(super) fn editor_menu(menu: NativeMenu, facts: &MenuFacts, cx: &App) -> Nati
             .try_global::<crate::note_paste::ManagedNoteClipboard>()
             .is_some_and(|clipboard| clipboard.0.has_content());
     let code_block = code_block.zip(editor.as_deref());
-    let markdown = facts
-        .2
-        .borrow()
-        .as_ref()
-        .is_some_and(|source| source.markdown);
+    let (markdown, web_search) = facts.2.borrow().as_ref().map_or((false, None), |s| {
+        let live = s.markdown
+            && s.reader
+                .upgrade()
+                .is_some_and(|e| e.read(cx).live_preview_shown());
+        (
+            s.markdown,
+            okilum_shell_text::web_search::editor_search_url(&s.source, s.selection.clone(), live),
+        )
+    });
     let menu = editor_entries(&capabilities, clipboard, date, code_block)
         .into_iter()
         .fold(menu, |menu, entry| match entry {
@@ -267,7 +274,7 @@ pub(super) fn editor_menu(menu: NativeMenu, facts: &MenuFacts, cx: &App) -> Nati
                     }
                 };
                 let menu = menu.menu_with_disabled(label, disabled, action);
-                if command == Command::Copy && markdown {
+                let menu = if command == Command::Copy && markdown {
                     menu.menu_with_disabled(
                         "Copy as Markdown",
                         disabled,
@@ -291,6 +298,17 @@ pub(super) fn editor_menu(menu: NativeMenu, facts: &MenuFacts, cx: &App) -> Nati
                     )
                 } else {
                     menu
+                };
+                match (command == Command::Copy)
+                    .then(|| web_search.clone())
+                    .flatten()
+                {
+                    Some(url) => menu.menu_with_disabled(
+                        okilum_shell_text::web_search::LABEL,
+                        false,
+                        Box::new(crate::reader_read_menu::SearchTheWeb { url }),
+                    ),
+                    None => menu,
                 }
             }
         });

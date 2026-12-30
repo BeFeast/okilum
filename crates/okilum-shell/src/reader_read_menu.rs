@@ -7,6 +7,12 @@ gpui::actions!(
     [CopyAsMarkdown, CopyWithFormatting, CopyAsJira]
 );
 
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = reader_read_menu, no_json, no_register)]
+pub(crate) struct SearchTheWeb {
+    pub(crate) url: String,
+}
+
 pub(super) const COPY_MARKDOWN_KEY: &str = "secondary-shift-c";
 
 impl Reader {
@@ -239,6 +245,12 @@ fn build(
                     snapshot.copy(command, window, cx);
                 }
             }),
+        );
+    }
+    if let Some(url) = okilum_shell_text::web_search::search_url(&snapshot.plain) {
+        menu = menu.item(
+            PopupMenuItem::new(okilum_shell_text::web_search::LABEL)
+                .on_click(move |_, _, cx| cx.open_url(&url)),
         );
     }
     menu
