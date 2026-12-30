@@ -1,8 +1,13 @@
 --- a/src/window.rs
 +++ b/src/window.rs
-@@ -10356,6 +10356,36 @@
-     }
- 
+@@ -2359,3 +2359,5 @@
+                     || scene_animation_interval.get().is_some()
+-                    || high_rate_input;
++                    // Keep ProMotion at high refresh during input. On Wayland an
++                    // empty present arms another callback and delays the next input.
++                    || (cfg!(target_os = "macos") && high_rate_input);
+                 if should_draw {
+@@ -10358,2 +10360,32 @@
      #[gpui::test]
 +    fn input_burst_presents_only_for_redraw_or_promotion(cx: &mut TestAppContext) {
 +        let window = cx.add_window(|_, _| Empty);
@@ -35,5 +40,3 @@
 +
 +    #[gpui::test]
      fn queued_frame_callback_wakes_a_parked_render_loop(cx: &mut TestAppContext) {
-         let window = cx.add_window(|_, _| Empty);
-         let test_window = cx.test_window(window.into());
