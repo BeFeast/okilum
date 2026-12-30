@@ -96,8 +96,10 @@ suite direct-origin-tests 120 cargo test --locked -p okilum-sync-controller --li
 suite source-presentation 120 cargo test --locked -p okilum-shell-text --lib source_presentation:: -- --nocapture
 # Match hosted concurrency rather than starting a native fixture per heavy CPU.
 # These two groups together run every test once: one was stopped after its 120 s.
-suite reader-editor-live-preview 120 cargo test --locked -p okilum-shell --features okilum-shell/reader-test-support --test reader reader_editor::live_preview:: -- --nocapture --test-threads=4 --skip reader_editor::live_preview::hebrew_
-suite reader-editor-live-preview-hebrew 120 cargo test --locked -p okilum-shell --features okilum-shell/reader-test-support --test reader reader_editor::live_preview::hebrew_ -- --nocapture --test-threads=4
+# The limit catches a hang. Usual runs take 35 to 78 s with Hebrew and about 60 s
+# without, but a slow hosted runner needed 100 s and over 120 s (#4549).
+suite reader-editor-live-preview 240 cargo test --locked -p okilum-shell --features okilum-shell/reader-test-support --test reader reader_editor::live_preview:: -- --nocapture --test-threads=4 --skip reader_editor::live_preview::hebrew_
+suite reader-editor-live-preview-hebrew 240 cargo test --locked -p okilum-shell --features okilum-shell/reader-test-support --test reader reader_editor::live_preview::hebrew_ -- --nocapture --test-threads=4
 suite input-anchor-tests 120 cargo test --locked -p okilum-shell-text --lib input_anchor_tests:: -- --nocapture
 suite reader-editor-tables-grid 120 cargo test --locked -p okilum-shell --lib reader_editor::tables::grid:: -- --nocapture
 suite reader-editor-lists-key-tests 120 cargo test --locked -p okilum-shell --features reader-test-support --test reader reader_editor::lists::key_tests:: -- --nocapture
