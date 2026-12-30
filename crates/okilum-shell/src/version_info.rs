@@ -223,8 +223,11 @@ pub(crate) fn display_channel(channel: &str) -> &str {
 }
 
 #[cfg(target_os = "linux")]
-fn source_to_system_repo(source: crate::updater::linux_repo::Source) -> SystemRepo {
+fn source_to_system_repo(
+    source: crate::updater::linux_repo::Source,
+) -> okilum_shell_platform::linux_install_display::SystemRepo {
     use crate::updater::linux_repo::Source;
+    use okilum_shell_platform::linux_install_display::SystemRepo;
     match source {
         Source::Beta => SystemRepo::Beta,
         Source::Stable => SystemRepo::Stable,
