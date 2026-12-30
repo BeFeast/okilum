@@ -4,8 +4,8 @@
     "crates/okilum-shell/src": {
       "max_lines": 107884,
       "measured": {
-        "lines": 107478,
-        "commit": "#3241 shell-room round 2: version line, Linux install labels, theme picker and appearance settings into sibling crates; Reader harness for former unit tests",
+        "lines": 107501,
+        "commit": "#3241 shell-room round 2b: unit tests beside moved code; harness keeps shell-backed tests only (HEAD afe596b66)",
         "date": "2026-12-30",
         "lowered_from": 108089,
         "reason": "Move version-line and Linux install-display logic (~500 lines) to okilum-shell-platform, theme picker and appearance JSON (~150 lines) to okilum-shell-kit, and move matching unit tests into the Reader harness without #[path] from src. Retain about 400 lines of headroom."
