@@ -131,11 +131,11 @@ impl FailedUpdate {
         if !is_private_stage_dir(stage).ok()? {
             return None;
         }
-        // A stage with `completed`, `started`, or `stopped-on-logout` was not a
-        // failed start (#4303, #4314).
+        // A stage with `completed`, `started`, or `apply-interrupted` was not a
+        // confirmed failed start (#4303, #4314).
         if path_exists(&stage.join("completed"))
             || path_exists(&stage.join("started"))
-            || path_exists(&stage.join("stopped-on-logout"))
+            || path_exists(&stage.join("apply-interrupted"))
         {
             return None;
         }

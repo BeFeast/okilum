@@ -1426,39 +1426,51 @@ run_bus_cmd_sh() {
     command -v timeout >/dev/null 2>&1 || return 124
     env -u LD_LIBRARY_PATH -u LD_PRELOAD timeout 2 "$@"
 }
-# Sets $sc_state to "ended", "active", or "unknown". Never blocks without
-# `timeout`, and only treats a session/target that was alive at helper start
-# as ended.
+# Sets $sc_state to "ended", "active", or "unknown". If any signal that was
+# alive at the start is still active, the state is "active"; "ended" only when
+# none is active any more. A bus that times out once is disabled for the rest
+# of this helper so a hanging bus cannot multiply poll latency (#4303).
 session_control_state_sh() {
     sc_state=unknown
     command -v timeout >/dev/null 2>&1 || return 0
     _sc_any_active=0
+    _sc_any_ended=0
     if test "$had_live_session" = 1 && test -n "${XDG_SESSION_ID:-}" && command -v loginctl >/dev/null 2>&1; then
         _sc_rc=0
         _sc_out=$(run_bus_cmd_sh loginctl show-session "$XDG_SESSION_ID" -p State 2>&1) || _sc_rc=$?
         if test "$_sc_rc" -eq 0; then
             case $_sc_out in
-                State=closing|State=closing*) sc_state=ended; return 0 ;;
                 State=active|State=online|State=active*|State=online*) _sc_any_active=1 ;;
+                State=closing|State=closing*) _sc_any_ended=1 ;;
             esac
-        elif test "$_sc_rc" -ne 124 && test "$_sc_rc" -ne 137 &&
-            run_bus_cmd_sh loginctl list-sessions >/dev/null 2>&1; then
-            sc_state=ended
-            return 0
+        elif test "$_sc_rc" -eq 124 || test "$_sc_rc" -eq 137; then
+            had_live_session=0
+        else
+            _sc_lrc=0
+            run_bus_cmd_sh loginctl list-sessions >/dev/null 2>&1 || _sc_lrc=$?
+            if test "$_sc_lrc" -eq 0; then
+                _sc_any_ended=1
+            elif test "$_sc_lrc" -eq 124 || test "$_sc_lrc" -eq 137; then
+                had_live_session=0
+            fi
         fi
     fi
     if test "$had_graphical_target" = 1 && command -v systemctl >/dev/null 2>&1; then
         _sc_rc=0
         _sc_gt=$(run_bus_cmd_sh systemctl --user is-active graphical-session.target 2>/dev/null) || _sc_rc=$?
-        if test "$_sc_rc" -ne 124 && test "$_sc_rc" -ne 137; then
+        if test "$_sc_rc" -eq 124 || test "$_sc_rc" -eq 137; then
+            had_graphical_target=0
+        else
             case $_sc_gt in
-                inactive|deactivating|failed) sc_state=ended; return 0 ;;
                 active) _sc_any_active=1 ;;
+                inactive|deactivating|failed) _sc_any_ended=1 ;;
             esac
         fi
     fi
     if test "$_sc_any_active" = 1; then
         sc_state=active
+    elif test "$_sc_any_ended" = 1; then
+        sc_state=ended
     fi
 }
 # Returns 0 only when BOTH the GPUI display is unreachable AND it stays so for
@@ -1473,7 +1485,7 @@ session_ended_sh() {
         fi
         # Session control says ended, but display is still reachable: wait up to
         # display_ended_live_polls (5 s) for it to drop; if it stays reachable,
-        # the session id may belong to another session -> treat as ALIVE.
+        # the session id says nothing -> forget it so the wait happens once.
         _se_live_limit=$display_ended_live_polls
         if test -n "$_se_cap" && test "$_se_cap" -lt "$_se_live_limit"; then
             _se_live_limit=$_se_cap
@@ -1487,6 +1499,7 @@ session_ended_sh() {
             _se_l=$((_se_l + 1))
         done
         if display_reachable_sh; then
+            had_live_session=0
             return 1
         fi
     fi
@@ -1511,15 +1524,13 @@ session_ended_sh() {
         _se_i=$((_se_i + 1))
     done
 }
-mark_stopped_on_logout() {
-    if test ! -L "$stage" && test -d "$stage"; then
-        (
-            umask 077
-            printf 'logout\n' > "$stage/stopped-on-logout.tmp"
-        ) 2>/dev/null &&
-            sync -- "$stage/stopped-on-logout.tmp" 2>/dev/null &&
-            mv -f -- "$stage/stopped-on-logout.tmp" "$stage/stopped-on-logout" 2>/dev/null &&
-            sync -- "$stage" 2>/dev/null || rm -f -- "$stage/stopped-on-logout.tmp" 2>/dev/null || :
+# Created before the replacement and removed only when the helper confirms a
+# real startup failure or timeout on a live display (#4303). Its presence during
+# applying/probing recovery means the update was interrupted (logout, TERM,
+# SIGKILL, power cut, full disk) and must not be recorded as a failed build.
+clear_interrupted_marker() {
+    if test ! -L "$stage/apply-interrupted" && test -f "$stage/apply-interrupted"; then
+        rm -f -- "$stage/apply-interrupted" && sync -- "$stage" || :
     fi
 }
 stop_on_logout_before_swap() {
@@ -1531,7 +1542,6 @@ stop_on_logout_before_swap() {
 }
 stop_on_logout_after_swap() {
     trap - EXIT
-    mark_stopped_on_logout
     printf '%s\n' "$1" >&2 || :
     exec 9>&-
     exit 0
@@ -1661,7 +1671,6 @@ check_restart() {
 relaunch_previous() {
     if session_ended_sh; then
         trap - EXIT
-        mark_stopped_on_logout
         echo 'Session ended before relaunch; stopping without starting Okilum' >&2 || :
         exec 9>&-
         return 0
@@ -1852,6 +1861,13 @@ test -f "$stage/new.AppImage" || refuse_before_swap download-damaged 'Staged App
 actual=$(sha256sum < "$stage/new.AppImage") || refuse_before_swap download-damaged 'Could not verify staged AppImage; refusing apply' "$@"
 actual=${actual%% *}
 test "$actual" = "$digest" || refuse_before_swap download-damaged 'Staged AppImage checksum mismatch; refusing apply' "$@"
+(
+    umask 077
+    printf 'pending\n' > "$stage/apply-interrupted.tmp"
+) &&
+    sync -- "$stage/apply-interrupted.tmp" &&
+    mv -f -- "$stage/apply-interrupted.tmp" "$stage/apply-interrupted" &&
+    sync -- "$stage" || refuse_failed_write 'Could not write apply interruption marker; refusing apply' "$@"
 write_state applying 0 0 || refuse_failed_write 'Could not write apply state; refusing apply' "$@"
 # With explicit operands and no -f, coreutils sync uses fsync per file,
 # never syncfs of the entire busy filesystem. Persist the rename directory too.
@@ -1918,6 +1934,7 @@ while test ! -f "$stage/started" && child_alive "$child" "$child_start"; do
         if session_ended_sh; then
             stop_on_logout_after_swap 'Session ended during startup confirmation; leaving apply state for next start'
         fi
+        clear_interrupted_marker
         exec 9>&-
         if offer_live_recovery_sh "$target" "$stage" "$child"; then
             if test ! -L "$lock" && test -f "$lock" && is_owned_regular_0600 "$lock"; then
@@ -1973,6 +1990,7 @@ fi
 if session_ended_sh; then
     stop_on_logout_after_swap "Session ended during startup probe ($child_status); leaving apply state for next start"
 fi
+clear_interrupted_marker
 reason="Updated application exited before startup confirmation ($child_status)"
 printf '%s\n' "$reason; restoring previous AppImage" >&2 || :
 # Do not clobber another install/update made while the child was starting.
@@ -3344,6 +3362,11 @@ sync() {
                 output
             );
             let calls = fs::read_to_string(stage.join("sync-calls")).unwrap();
+            let marker_pair = format!(
+                "{}\n{}\n",
+                stage.join("apply-interrupted.tmp").display(),
+                stage.display()
+            );
             let state_pair = format!(
                 "{}\n{}\n",
                 stage.join("apply-state.tmp").display(),
@@ -3352,7 +3375,7 @@ sync() {
             let target_pair = format!("{}\n{}\n", original.display(), parent.display());
             let expected = if committed {
                 format!(
-                    "{state_pair}{target_pair}{state_pair}{}\n{}\n{}\n",
+                    "{marker_pair}{state_pair}{target_pair}{state_pair}{}\n{}\n{}\n",
                     stage.join("completed.tmp").display(),
                     stage.display(),
                     parent.display(),
@@ -3361,14 +3384,17 @@ sync() {
                 // The independent installer owns the new file. The identity
                 // guard must stop before rollback, and clear stale apply state.
                 format!(
-                    "{state_pair}{target_pair}{state_pair}{}\n",
+                    "{marker_pair}{state_pair}{target_pair}{state_pair}{}\n{}\n",
+                    stage.display(),
                     parent.display()
                 )
             } else {
-                // Failed launch must persist both the restored image and its
-                // parent, then remove durable apply state and persist parent.
+                // Failed launch must clear the interruption marker, persist both
+                // the restored image and its parent, then remove durable apply
+                // state and persist parent.
                 format!(
-                    "{state_pair}{target_pair}{state_pair}{target_pair}{}\n",
+                    "{marker_pair}{state_pair}{target_pair}{state_pair}{}\n{target_pair}{}\n",
+                    stage.display(),
                     parent.display()
                 )
             };

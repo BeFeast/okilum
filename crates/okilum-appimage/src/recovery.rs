@@ -262,13 +262,10 @@ display_reachable_sh() {
                 ;;
         esac
     fi
-    if command -v python3 >/dev/null 2>&1; then
+    if command -v timeout >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
         _dr_rc=0
-        set -- env -u LD_LIBRARY_PATH -u LD_PRELOAD -u PYTHONHOME -u PYTHONPATH
-        if command -v timeout >/dev/null 2>&1; then
-            set -- "$@" timeout 2
-        fi
-        "$@" python3 -I - "$_dr_wl" "$_dr_xnum" <<'PY' >/dev/null 2>&1 || _dr_rc=$?
+        env -u LD_LIBRARY_PATH -u LD_PRELOAD -u PYTHONHOME -u PYTHONPATH \
+            timeout 2 python3 -I - "$_dr_wl" "$_dr_xnum" <<'PY' >/dev/null 2>&1 || _dr_rc=$?
 import errno, socket, sys
 
 wl = sys.argv[1]
@@ -860,7 +857,8 @@ if test "$restore" = 1 || test -e "$state" || test -L "$state"; then
         if test ! -L "$stage/apply.log" && test -w "$stage"; then
             printf '%s\n' 'Recovered interrupted AppImage update; restored previous AppImage' >> "$stage/apply.log" 2>/dev/null || :
         fi
-        if test "$as_phase" = applying || is_owned_regular_0600 "$stage/stopped-on-logout"; then
+        if { test "$as_phase" = applying || test "$as_phase" = probing; } &&
+            is_owned_regular_0600 "$stage/apply-interrupted"; then
             start_selected "$@"
         fi
         {ROLLED_BACK_ENV}="$stage" start_selected "$@"
@@ -1248,8 +1246,8 @@ fn is_confirmed(stage: &Path) -> bool {
         || fs::symlink_metadata(stage.join("completed")).is_ok_and(|m| m.is_file())
 }
 
-pub(crate) fn is_logout_stop_stage(stage: &Path) -> bool {
-    fs::symlink_metadata(stage.join("stopped-on-logout")).is_ok_and(|m| {
+pub(crate) fn is_interrupted_stage(stage: &Path) -> bool {
+    fs::symlink_metadata(stage.join("apply-interrupted")).is_ok_and(|m| {
         m.is_file()
             && m.nlink() == 1
             && m.uid() == unsafe { libc::geteuid() }
@@ -2287,9 +2285,11 @@ pub fn enter_managed(
                 )));
             }
         };
-        let notice_stage = (recovered_phase != Some(ApplyPhase::Applying)
-            && !is_logout_stop_stage(&stage))
-        .then_some(stage);
+        let interrupted = matches!(
+            recovered_phase,
+            Some(ApplyPhase::Applying | ApplyPhase::Probing)
+        ) && is_interrupted_stage(&stage);
+        let notice_stage = (!interrupted).then_some(stage);
         if !running_target {
             rolled_back_stage = notice_stage;
             break;
