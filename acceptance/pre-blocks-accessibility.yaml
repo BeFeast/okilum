@@ -3,6 +3,7 @@
 appearance: light
 accessibility: true
 preferences: {note_open_mode: read}
+rig: {persistent_pointer: true}
 generate:
   - path: two-pre.md
     kind: text
@@ -64,14 +65,14 @@ steps:
     text: [alpha, bravo, End two pre]
   - id: pre-code-fenced-read
     click_word: {word: pre-code-fenced, region: [0, 60, 290, 700]}
-    wait: 0.6
+    wait: 1.5
     text: [charlie, delta, echo, End mixed]
   - id: pre-fenced-read
     click_word: {word: pre-fenced, region: [0, 60, 290, 700]}
-    wait: 0.6
+    wait: 1.5
     text: [foxtrot, golf, End live]
   - id: pre-fenced-live-preview
     keys: [e]
     mods: [ctrl, shift]
-    wait: 1.0
+    wait: 1.5
     text: [foxtrot, golf, End live]
