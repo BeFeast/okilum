@@ -1182,11 +1182,8 @@ mod tests {
 
     static SUPERVISE: Mutex<()> = Mutex::new(());
 
-    /// Every crates.io registry copy of the locked gpui-pre-wgpu (sparse and
-    /// git index caches can both hold it; all are checked). Read from Cargo.lock
-    /// and the Cargo home rather than `cargo metadata`: an offline metadata
-    /// call resolves every platform's packages, and the Linux suite only
-    /// fetches Linux ones (accesskit_macos is missing there).
+    /// The renderer source in the build graph: the checksum-pinned vendor tree
+    /// of `scripts/gpui-0.3.0-setup.py`, which Cargo.toml patches in.
     fn gpui_wgpu_sources() -> Vec<std::path::PathBuf> {
         let lock = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"));
         let entries: Vec<_> = lock
@@ -1195,44 +1192,17 @@ mod tests {
             .collect();
         assert_eq!(entries.len(), 1, "one gpui_renderer_wgpu in Cargo.lock");
         assert!(
-            entries[0]
-                .contains("\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"),
-            "gpui_renderer_wgpu no longer comes from crates.io; locate its source here"
+            !entries[0].contains("\nsource = "),
+            "gpui_renderer_wgpu no longer comes from vendor/; locate its source here"
         );
-        let version = entries[0]
-            .lines()
-            .find_map(|line| line.strip_prefix("version = \""))
-            .and_then(|rest| rest.strip_suffix('"'))
-            .expect("gpui_renderer_wgpu version in Cargo.lock");
-        let home = std::env::var_os("CARGO_HOME")
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| std::path::Path::new(&home).join(".cargo"))
-            })
-            .expect("CARGO_HOME or HOME");
-        let registry = home.join("registry").join("src");
-        let found: Vec<_> = std::fs::read_dir(&registry)
-            .unwrap_or_else(|error| panic!("read {}: {error}", registry.display()))
-            .filter_map(|index| {
-                let index = index.ok()?.path();
-                // crates.io caches: sparse `index.crates.io-*`, git `github.com-<hash>`
-                // (the hash changed across Cargo releases). Every copy is checked.
-                let name = index.file_name()?.to_str()?.to_owned();
-                if !(name.starts_with("index.crates.io-") || name.starts_with("github.com-")) {
-                    return None;
-                }
-                let src = index
-                    .join(format!("gpui_renderer_wgpu-{version}"))
-                    .join("src");
-                src.join("shaders.wgsl").is_file().then_some(src)
-            })
-            .collect();
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../vendor/gpui_renderer_wgpu-0.3.0/src");
         assert!(
-            !found.is_empty(),
-            "gpui_renderer_wgpu {version} source not under {}",
-            registry.display()
+            source.join("shaders.wgsl").is_file(),
+            "{} missing; run scripts/vendor-setup.sh",
+            source.display()
         );
-        found
+        vec![source]
     }
 
     /// The copies must equal the shaders of the gpui-pre-wgpu in the build
