@@ -48,16 +48,21 @@ pub fn map_channel<'a>(channel: &'a str, install: Option<&LinuxInstall<'_>>) -> 
     }
 }
 
+/// Who owns the running executable, asked of the package managers
+/// themselves (#3331) rather than inferred from its path.
 #[derive(Debug, PartialEq, Eq)]
 #[cfg(any(target_os = "linux", test))]
 pub enum Owner {
     Pacman(String),
     Deb(String),
     Rpm(String),
+    /// Every package manager present said it does not own the file.
     NotOwned,
+    /// A query timed out or could not be read; nothing is established.
     Unknown,
 }
 
+/// One package-manager ownership query: program, arguments, owner constructor.
 #[cfg(target_os = "linux")]
 type OwnerQuery<'a> = (&'a str, Vec<&'a std::ffi::OsStr>, fn(String) -> Owner);
 
@@ -118,6 +123,8 @@ fn dpkg_owner<'a>(output: &'a str, exe: &std::ffi::OsStr) -> Option<&'a str> {
         (reported == path).then_some(package)
     });
     let package = packages.next()?;
+    // Diversions and multiple owners are ambiguous. A multiarch suffix is
+    // part of the package identity and is preserved.
     (!package.is_empty()
         && !package.contains(|c: char| c.is_whitespace() || c == ',')
         && packages.next().is_none())
@@ -135,10 +142,14 @@ fn definite_miss(program: &str, exe: &std::ffi::OsStr, stdout: &str, stderr: &st
         "rpm" => format!("file {path} is not owned by any package"),
         _ => return false,
     };
+    // A database error (including one printed alongside a miss) leaves
+    // ownership unresolved.
     (stdout.is_empty() && stderr.trim_end_matches('\n') == expected)
         || (program == "rpm" && stderr.is_empty() && stdout.trim_end_matches('\n') == expected)
 }
 
+/// Linux install kind outside an AppImage: the owning package, with the
+/// pacman repository only when the configuration names one.
 #[cfg(target_os = "linux")]
 pub fn linux_install_kind(
     exe: Option<&std::path::Path>,
@@ -166,5 +177,182 @@ pub fn linux_install_kind(
         Owner::Rpm(name) => format!("rpm package {name}").into(),
         Owner::NotOwned => "standalone binary".into(),
         Owner::Unknown => "binary (package owner not determined)".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn issue3331_uncached_display_preserves_the_channel() {
+        // Startup diagnostics and an immediate Copy can run before the probe finishes.
+        for name in ["Beta", "Stable", "Beta and Stable", "System packages"] {
+            assert_eq!(map_channel(name, None), name);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn issue3331_cached_display_uses_the_detected_repo_for_system_channels() {
+        for (repo, expected) in [
+            (Some(SystemRepo::Beta), "Beta"),
+            (Some(SystemRepo::Stable), "Stable"),
+            (Some(SystemRepo::Both), "Beta and Stable"),
+            (Some(SystemRepo::Unknown), "System packages"),
+            (None, "System packages"),
+        ] {
+            let install = LinuxInstall {
+                kind: "binary".into(),
+                repo,
+            };
+            assert_eq!(map_channel("Beta", Some(&install)), expected);
+            assert_eq!(map_channel("Sprint", Some(&install)), "Sprint");
+        }
+    }
+
+    /// #3331: ownership comes from the package manager, not the path.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn issue3331_install_kind_from_package_ownership() {
+        let pacman_owns = |program: &str, args: &[&OsStr]| match program {
+            "pacman" if args.last() == Some(&OsStr::new("/opt/okilum/okilum")) => {
+                CommandOutcome::Success("okilum\n".into())
+            }
+            "pacman" => CommandOutcome::Failure {
+                code: Some(1),
+                stdout: String::new(),
+                stderr: format!(
+                    "error: No package owns {}\n",
+                    args.last().unwrap().to_string_lossy()
+                ),
+            },
+            _ => CommandOutcome::Missing,
+        };
+        assert_eq!(
+            linux_install_kind(Some(Path::new("/opt/okilum/okilum")), &pacman_owns, || {
+                SystemRepo::Beta
+            }),
+            "pacman okilum-beta",
+            "a package-owned binary outside /usr/bin is not standalone"
+        );
+        assert_eq!(
+            linux_install_kind(Some(Path::new("/opt/okilum/okilum")), &pacman_owns, || {
+                SystemRepo::Unknown
+            }),
+            "pacman package",
+            "no configured repository: only the package is said"
+        );
+        assert_eq!(
+            linux_install_kind(Some(Path::new("/home/u/okilum")), &pacman_owns, || {
+                panic!("an unowned binary does not read the repository")
+            }),
+            "standalone binary",
+            "control: pacman ran and does not own it"
+        );
+        let deb = |program: &str, _: &[&OsStr]| match program {
+            "dpkg-query" => CommandOutcome::Success("okilum: /usr/bin/okilum\n".into()),
+            _ => CommandOutcome::Missing,
+        };
+        assert_eq!(
+            linux_install_kind(Some(Path::new("/usr/bin/okilum")), &deb, || {
+                SystemRepo::Unknown
+            }),
+            "deb package okilum"
+        );
+        let rpm = |program: &str, _: &[&OsStr]| match program {
+            "rpm" => CommandOutcome::Success("okilum\n".into()),
+            _ => CommandOutcome::Missing,
+        };
+        assert_eq!(
+            linux_install_kind(Some(Path::new("/usr/bin/okilum")), &rpm, || {
+                SystemRepo::Unknown
+            }),
+            "rpm package okilum"
+        );
+        let git = |_: &str, _: &[&OsStr]| CommandOutcome::Success("okilum-git\n".into());
+        assert_eq!(
+            linux_install_kind(Some(Path::new("/usr/bin/okilum")), &git, || {
+                SystemRepo::Stable
+            }),
+            "pacman okilum-stable okilum-git"
+        );
+    }
+
+    /// #3331: a timed-out query establishes nothing; /usr/bin/okilum alone is
+    /// not taken as proof of a pacman package, nor of a standalone binary.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn issue3331_unanswered_ownership_is_not_guessed() {
+        let stuck = |program: &str, _: &[&OsStr]| match program {
+            "pacman" => CommandOutcome::NoAnswer,
+            _ => CommandOutcome::Missing,
+        };
+        let kind = linux_install_kind(Some(Path::new("/usr/bin/okilum")), &stuck, || {
+            SystemRepo::Beta
+        });
+        assert_eq!(kind, "binary (package owner not determined)");
+        assert_eq!(
+            linux_install_kind(None, &stuck, || SystemRepo::Beta),
+            "binary (package owner not determined)"
+        );
+        let none = |_: &str, _: &[&OsStr]| CommandOutcome::Missing;
+        assert_eq!(
+            linux_install_kind(Some(Path::new("/usr/bin/okilum")), &none, || {
+                SystemRepo::Beta
+            }),
+            "binary (package owner not determined)",
+            "no package manager answered"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn issue3331_dpkg_requires_one_exact_undiverted_owner() {
+        let path = Path::new("/opt/okilum-*/okilum");
+        for (output, expected) in [
+            ("other: /opt/okilum-real/okilum\n", Owner::Unknown),
+            (
+                "diversion by other from: /opt/okilum-*/okilum\n",
+                Owner::Unknown,
+            ),
+            (
+                "diversion by other from: /opt/okilum-*/okilum\nokilum: /opt/okilum-*/okilum\n",
+                Owner::Unknown,
+            ),
+            (
+                "other: /opt/okilum-real/okilum\nokilum:amd64: /opt/okilum-*/okilum\n",
+                Owner::Deb("okilum:amd64".into()),
+            ),
+        ] {
+            let run = |program: &str, _: &[&OsStr]| match program {
+                "dpkg-query" => CommandOutcome::Success(output.into()),
+                _ => CommandOutcome::Missing,
+            };
+            assert_eq!(owner(path, &run), expected, "{output}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn issue3331_database_error_is_not_a_definite_miss() {
+        let run = |program: &str, _: &[&OsStr]| match program {
+            "dpkg-query" => CommandOutcome::Failure {
+                code: Some(2),
+                stdout: String::new(),
+                stderr: "dpkg-query: error: reading package database\n".into(),
+            },
+            "pacman" => CommandOutcome::Failure {
+                code: Some(1),
+                stdout: String::new(),
+                stderr: "error: No package owns /opt/okilum\n".into(),
+            },
+            _ => CommandOutcome::Missing,
+        };
+        assert_eq!(owner(Path::new("/opt/okilum"), &run), Owner::Unknown);
     }
 }

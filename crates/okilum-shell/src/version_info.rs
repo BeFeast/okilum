@@ -197,12 +197,7 @@ pub(crate) fn load_linux_install(cx: &mut App) {
                 std::fs::read_to_string(path).ok()
             });
             repo = Some(source);
-            match source {
-                crate::updater::linux_repo::Source::Beta => SystemRepo::Beta,
-                crate::updater::linux_repo::Source::Stable => SystemRepo::Stable,
-                crate::updater::linux_repo::Source::Both => SystemRepo::Both,
-                crate::updater::linux_repo::Source::Unknown => SystemRepo::Unknown,
-            }
+            source_to_system_repo(source)
         });
         let _ = LINUX_INSTALL.set(LinuxInstall { kind, repo });
     });
@@ -222,14 +217,20 @@ pub(crate) fn display_channel(channel: &str) -> &str {
     }
     let install = linux_install().map(|install| linux_install_display::LinuxInstall {
         kind: std::borrow::Cow::Borrowed(install.kind.as_ref()),
-        repo: install.repo.map(|source| match source {
-            crate::updater::linux_repo::Source::Beta => SystemRepo::Beta,
-            crate::updater::linux_repo::Source::Stable => SystemRepo::Stable,
-            crate::updater::linux_repo::Source::Both => SystemRepo::Both,
-            crate::updater::linux_repo::Source::Unknown => SystemRepo::Unknown,
-        }),
+        repo: install.repo.map(source_to_system_repo),
     });
     linux_install_display::map_channel(channel, install.as_ref())
+}
+
+#[cfg(target_os = "linux")]
+fn source_to_system_repo(source: crate::updater::linux_repo::Source) -> SystemRepo {
+    use crate::updater::linux_repo::Source;
+    match source {
+        Source::Beta => SystemRepo::Beta,
+        Source::Stable => SystemRepo::Stable,
+        Source::Both => SystemRepo::Both,
+        Source::Unknown => SystemRepo::Unknown,
+    }
 }
 
 /// Reader harness (`tests/reader.rs`, `mod version_info`) (#3241).

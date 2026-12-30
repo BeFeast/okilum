@@ -1,4 +1,8 @@
-//! Theme picker surface: compact swatch cards, one per `brand::ThemeId` (#349).
+//! Theme picker (#349): compact swatch cards, one per `brand::ThemeId`.
+//!
+//! Hosted in Settings → Appearance after its redesign (#623).
+//! Selecting a card applies the theme live and stores it app-wide; the
+//! light/dark/system mode is left untouched.
 use crate::theme_picker_card::{self, SetTheme};
 use gpui::*;
 use gpui_component::h_flex;

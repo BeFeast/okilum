@@ -61,6 +61,7 @@ pub fn platform_arch() -> String {
 
 #[cfg(target_os = "macos")]
 pub fn macos_install_label(exe: Option<&std::path::Path>) -> String {
+    // Okilum.app/Contents/MacOS/okilum
     match exe.and_then(|exe| exe.ancestors().nth(3)) {
         Some(app) if app.extension().is_some_and(|e| e == "app") => {
             let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
@@ -73,5 +74,58 @@ pub fn macos_install_label(exe: Option<&std::path::Path>) -> String {
             }
         }
         _ => "standalone binary".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+
+    #[test]
+    fn parts_are_named_for_people() {
+        assert_eq!(channel_label("Beta"), "beta channel");
+        assert_eq!(channel_label("Development"), "development");
+        assert_eq!(arch_name("aarch64", false), "arm64");
+        assert_eq!(arch_name("x86_64", true), "x64");
+        assert_eq!(arch_name("x86_64", false), "x86_64");
+        assert_eq!(
+            source_commit("beed5ef1a2b3c4d5e6f708192a3b4c5d6e7f8091"),
+            "beed5ef1"
+        );
+        assert_eq!(
+            source_commit("unknown (development)"),
+            "unknown (development)"
+        );
+        assert_eq!(
+            build_part("5068", None, "portable", "portable"),
+            "build 5068"
+        );
+        // Positive control: a real channel stays next to the build.
+        assert_eq!(
+            build_part("5068", None, "beta channel", "installer"),
+            "build 5068, beta channel"
+        );
+    }
+
+    /// A re-signed stable build: binaries 0.1.12166 inside package 0.1.12401
+    /// (#1319). Both numbers are named; equal ones are said once.
+    #[test]
+    fn a_package_apart_from_the_build_is_named() {
+        assert_eq!(
+            differing_package("0.1.12166", Some("0.1.12401".into())).as_deref(),
+            Some("0.1.12401")
+        );
+        assert_eq!(
+            build_part("12166", Some("0.1.12401"), "stable channel", "installer"),
+            "build 12166, package 0.1.12401, stable channel"
+        );
+        // Controls: the same version, an empty manifest and no install say nothing.
+        assert_eq!(
+            differing_package("0.1.12166", Some("0.1.12166".into())),
+            None
+        );
+        assert_eq!(differing_package("0.1.12166", Some(String::new())), None);
+        assert_eq!(differing_package("0.1.12166", None), None);
     }
 }

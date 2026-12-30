@@ -504,7 +504,6 @@ mod reader_tree {
 }
 
 mod reader_tree_breadcrumbs {
-    mod compact_tests;
     mod tests;
 }
 

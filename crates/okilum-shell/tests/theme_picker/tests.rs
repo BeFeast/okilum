@@ -1,10 +1,8 @@
-//! Moved from `okilum-shell/src/theme_picker.rs` (#3241).
-use ::core::prelude::v1::test;
+//! Theme picker tests that mount Reader (`tests/reader.rs`, `mod theme_picker`) (#3241).
 use gpui::{Modifiers, TestAppContext, VisualTestContext};
 use gpui_component::{Root, ThemeMode};
 use okilum_shell::reader_settings_fixture as fixture;
 use okilum_shell_kit::appearance::AppearancePreference;
-use okilum_shell_kit::appearance_settings::{appearance_settings_json, parse_appearance_settings};
 use okilum_shell_kit::brand;
 use okilum_shell_platform::launch_marker as reader_recovery;
 
@@ -26,6 +24,7 @@ fn cards_select_one_app_wide_theme_in_place(cx: &mut TestAppContext) {
             .debug_bounds(format!("theme-picker-{}", theme.key()).leak())
             .expect("theme card rendered")
     };
+    // Every theme is offered, at one size, and selection never moves a card.
     let before: Vec<_> = brand::ThemeId::ALL
         .into_iter()
         .map(|theme| card(visual, theme))
@@ -37,6 +36,7 @@ fn cards_select_one_app_wide_theme_in_place(cx: &mut TestAppContext) {
         visual.run_until_parked();
         visual.update(|_, cx| {
             assert_eq!(brand::theme_id(cx), theme);
+            // The light/dark choice is independent and kept.
             assert_eq!(fixture::appearance_label(cx), "Dark");
             assert_eq!(
                 brand::palette(cx).surface,
@@ -57,6 +57,7 @@ fn cards_select_one_app_wide_theme_in_place(cx: &mut TestAppContext) {
 #[gpui::test]
 fn saved_appearance_survives_a_crash_restart(cx: &mut gpui::TestAppContext) {
     let state = tempfile::tempdir().unwrap();
+    // A non-default theme, so keeping it is distinguishable from a reset.
     let theme = brand::ThemeId::ALL[brand::ThemeId::ALL.len() - 1];
     std::fs::write(
         state.path().join("reader-ui.json"),
@@ -75,21 +76,4 @@ fn saved_appearance_survives_a_crash_restart(cx: &mut gpui::TestAppContext) {
         );
         assert_eq!(choice.0, theme, "saved theme kept");
     });
-}
-
-#[test]
-fn appearance_settings_round_trip_theme_and_accept_older_files() {
-    for theme in brand::ThemeId::ALL {
-        let (mode, choice) = parse_appearance_settings(&appearance_settings_json("dark", theme));
-        assert!(mode.0 == Some(ThemeMode::Dark));
-        assert_eq!(choice.0, theme);
-    }
-    let (mode, choice) = parse_appearance_settings(&serde_json::json!({ "appearance": "light" }));
-    assert!(mode.0 == Some(ThemeMode::Light));
-    assert_eq!(choice.0, brand::ThemeId::Okilum);
-    let (mode, choice) = parse_appearance_settings(
-        &serde_json::json!({ "appearance": "system", "theme": "solarized" }),
-    );
-    assert!(mode.0.is_none());
-    assert_eq!(choice.0, brand::ThemeId::Okilum);
 }
