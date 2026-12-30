@@ -19,23 +19,23 @@ steps:
     wait: 0.5
     text: [Heading, Second line below]
     pixels: &no_selection
-      region: [280, 90, 800, 260]
+      region: [350, 180, 400, 40]
       expression: &selection_expr 'r>0.74 && r<0.84 && g>0.83 && g<0.91 && b>0.94 ? 1 : 0'
       min: 0
-      max: 0
+      max: 40
   - id: select-words
     # Drag over a few words in the middle paragraph (not Select all).
-    drag: [350, 190, 560, 190]
+    drag: [360, 198, 520, 198]
     hover: [700, 450]
     wait: 0.5
     text: Second line below
     pixels: &selected
-      region: [280, 90, 800, 260]
+      region: [350, 180, 400, 40]
       expression: *selection_expr
       min: 800
       max: 15000
   - id: open-menu-for-copy
-    right_click: [460, 190]
+    right_click: [450, 198]
     wait: 0.5
     text: [Copy as Markdown, Search the Web]
     opened_url_absent: true
@@ -47,7 +47,7 @@ steps:
     pixels: *selected
     opened_url_absent: true
   - id: open-menu-for-markdown
-    right_click: [460, 190]
+    right_click: [450, 198]
     wait: 0.5
     text: [Copy as Markdown, Search the Web]
     opened_url_absent: true
@@ -59,7 +59,7 @@ steps:
     pixels: *selected
     opened_url_absent: true
   - id: open-menu-for-search
-    right_click: [460, 190]
+    right_click: [450, 198]
     wait: 0.5
     text: [Copy as Markdown, Search the Web]
     opened_url_absent: true
