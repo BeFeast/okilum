@@ -68,6 +68,14 @@ pub(crate) fn connect_reserved(
             update_refused: updater::appimage::refused_code(),
             #[cfg(not(target_os = "linux"))]
             update_refused: None,
+            #[cfg(target_os = "linux")]
+            update_rolled_back: updater::appimage::rolled_back_at_launch(),
+            #[cfg(not(target_os = "linux"))]
+            update_rolled_back: false,
+            #[cfg(target_os = "linux")]
+            update_rolled_back_stage: updater::appimage::rolled_back_stage(),
+            #[cfg(not(target_os = "linux"))]
+            update_rolled_back_stage: None,
         },
         reservation,
         opts.reopen.clone(),
@@ -78,6 +86,10 @@ pub(crate) fn open(request: Request, cx: &mut App) {
     #[cfg(target_os = "linux")]
     if let Some(code) = request.update_refused.as_deref() {
         updater::appimage::start_refused(okilum_appimage::Refusal::from_code(code));
+    }
+    #[cfg(target_os = "linux")]
+    if request.update_rolled_back {
+        updater::appimage::start_rolled_back_forwarded(request.update_rolled_back_stage.as_deref());
     }
     if let Some(link) = &request.link {
         return reader_open::open_deep_link(link, cx);

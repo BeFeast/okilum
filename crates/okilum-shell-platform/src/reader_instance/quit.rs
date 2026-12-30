@@ -307,7 +307,9 @@ pub fn parse_reopen(value: &OsStr) -> anyhow::Result<Vec<Request>> {
     // A plain start only raises the app, and the others do that as well.
     // A refused-update notice from the helper has no target of its own, so keep it.
     if requests.iter().any(Request::has_target) {
-        requests.retain(|request| request.has_target() || request.update_refused.is_some());
+        requests.retain(|request| {
+            request.has_target() || request.update_refused.is_some() || request.update_rolled_back
+        });
     }
     Ok(requests)
 }

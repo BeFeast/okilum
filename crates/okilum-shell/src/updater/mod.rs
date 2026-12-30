@@ -198,6 +198,7 @@ fn start_check(trigger: Trigger) -> bool {
     return appimage::check(
         mode().download(matches!(trigger, Trigger::Download)),
         trigger.manual(),
+        matches!(trigger, Trigger::Download),
     );
     #[cfg(not(target_os = "linux"))]
     let _ = trigger;
@@ -673,6 +674,11 @@ fn announce_ready(
     restart: impl Fn(&mut App) + 'static,
 ) {
     use status::CheckStatus;
+    if matches!(status, CheckStatus::Ready | CheckStatus::RestartRetry(_))
+        && restart_feedback::ready_held(cx)
+    {
+        return;
+    }
     let live_windows: Vec<_> = cx
         .windows()
         .iter()
@@ -713,13 +719,59 @@ fn show_ready_notice(
     cx: &mut App,
     restart: impl Fn(&mut App) + 'static,
 ) {
-    restart_feedback::show_ready(window, cx, restart);
+    restart_feedback::show_ready(window, cx, status::failed_last_time(), restart);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn r2_announce_ready_respects_launch_refusal_dwell_and_draws_after_delay(
+        cx: &mut TestAppContext,
+    ) {
+        let _guard = restart_feedback::TEST_LOCK.lock().unwrap();
+        restart_feedback::clear_all_pending();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::test_init(cx);
+        });
+        let app = cx.clone();
+        let (_, w1) = cx.add_window_view(|w, cx| Root::new(cx.new(|_| Empty), w, cx));
+        restart_feedback::refused_at_launch("The update was not installed.", false);
+        app.update(restart_feedback::present);
+        w1.run_until_parked();
+        for (wait, expected) in [(1, false), (5, true)] {
+            w1.executor().advance_clock(Duration::from_secs(wait));
+            w1.update(|w, cx| {
+                announce_ready(
+                    &status::CheckStatus::Ready,
+                    Some("Beta:8800:dead"),
+                    w,
+                    cx,
+                    |_| {},
+                );
+            });
+            w1.run_until_parked();
+            assert_eq!(w1.debug_bounds("restart-update").is_some(), expected);
+        }
+        // Periodic tick alone (no redraw) presents Ready after a 5 s dwell.
+        restart_feedback::clear_all_pending();
+        restart_feedback::refused_at_launch("The update was not installed.", false);
+        app.update(restart_feedback::present);
+        w1.run_until_parked();
+        w1.executor().advance_clock(Duration::from_secs(1));
+        restart_feedback::ready_settled(false, false);
+        for (tick, expected) in [(0, false), (5, true)] {
+            w1.executor().advance_clock(Duration::from_secs(tick));
+            app.update(restart_feedback::present);
+            w1.run_until_parked();
+            assert_eq!(w1.debug_bounds("restart-update").is_some(), expected);
+        }
+        restart_feedback::clear_all_pending();
+    }
 
     #[test]
     fn macos_ready_copy_mentions_install_on_quit() {
@@ -1014,6 +1066,7 @@ mod tests {
     /// package is announced even after the older notice was closed.
     #[gpui::test]
     fn consecutive_ready_updates_show_one_notice_for_the_newest(cx: &mut TestAppContext) {
+        let _guard = restart_feedback::TEST_LOCK.lock().unwrap();
         use std::{cell::RefCell, rc::Rc};
         let visual = notice_window(cx);
         let restarted = Rc::new(RefCell::new(Vec::<&str>::new()));
@@ -1089,6 +1142,7 @@ mod tests {
     /// #2719: one restored window must not consume another window's Ready.
     #[gpui::test]
     fn ready_announcements_belong_to_each_window(cx: &mut TestAppContext) {
+        let _guard = restart_feedback::TEST_LOCK.lock().unwrap();
         use std::{cell::Cell, rc::Rc};
         let app = cx.clone();
         let mut first_app = cx.clone();

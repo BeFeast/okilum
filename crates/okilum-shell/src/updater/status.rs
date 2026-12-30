@@ -50,6 +50,7 @@ pub(crate) struct UpdateState {
     preparing_timed_out: bool,
     pub status: CheckStatus,
     fallback_dns: bool,
+    failed_last_time: bool,
 }
 impl UpdateState {
     pub const fn new() -> Self {
@@ -62,6 +63,7 @@ impl UpdateState {
             preparing_timed_out: false,
             status: CheckStatus::Idle,
             fallback_dns: false,
+            failed_last_time: false,
         }
     }
 
@@ -69,6 +71,7 @@ impl UpdateState {
         self.generation += 1;
         if matches!(status, CheckStatus::Idle | CheckStatus::Checking) {
             self.fallback_dns = false;
+            self.failed_last_time = false;
         }
         if matches!(status, CheckStatus::Preparing) {
             if !matches!(self.status, CheckStatus::Preparing) {
@@ -248,6 +251,17 @@ pub(crate) fn set_fallback_dns(used: bool) {
 pub(crate) fn fallback_dns() -> bool {
     STATUS.lock().unwrap().fallback_dns
 }
+#[cfg(target_os = "linux")]
+pub(crate) fn set_failed_last_time(failed: bool) {
+    let mut state = STATUS.lock().unwrap();
+    if state.failed_last_time != failed {
+        state.generation += 1;
+        state.failed_last_time = failed;
+    }
+}
+pub(crate) fn failed_last_time() -> bool {
+    STATUS.lock().unwrap().failed_last_time
+}
 pub(crate) fn begin_restart() -> bool {
     STATUS.lock().unwrap().begin_restart()
 }
@@ -294,6 +308,9 @@ pub(crate) fn text_with_dns(
     now: SystemTime,
 ) -> Option<String> {
     let mut line = text(status, now)?;
+    if failed_last_time() && matches!(status, CheckStatus::Available(_) | CheckStatus::Ready) {
+        line.push_str(" This update failed to open last time.");
+    }
     if used_fallback_dns
         && matches!(
             status,

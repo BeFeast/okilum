@@ -5,7 +5,7 @@
 //! application takes it out of its own environment at startup, before a
 //! terminal, a helper or another program can inherit it.
 use crate::recovery::ROLLED_BACK_ENV;
-use std::ffi::OsString;
+use std::{ffi::OsString, path::PathBuf};
 
 /// Set by APPLY to a [`Refusal`] code when it starts the unchanged installed
 /// version again after refusing an update before the swap.
@@ -92,30 +92,32 @@ impl Refusal {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LaunchNotice {
     /// The previous version was put back after the update did not open.
-    RolledBack,
+    /// Carries the rolled-back stage path when supplied by the helper (#4314).
+    RolledBack(Option<PathBuf>),
     /// The update was refused; the installed file never changed.
     Refused(Refusal),
 }
 
 impl LaunchNotice {
-    pub fn refusal(self) -> Option<Refusal> {
+    pub fn refusal(&self) -> Option<Refusal> {
         match self {
-            Self::Refused(refusal) => Some(refusal),
-            Self::RolledBack => None,
+            Self::Refused(refusal) => Some(*refusal),
+            Self::RolledBack(_) => None,
         }
     }
 
-    pub fn refusal_code(self) -> Option<&'static str> {
+    pub fn refusal_code(&self) -> Option<&'static str> {
         self.refusal().map(Refusal::code)
     }
 
     fn read(get: impl Fn(&str) -> Option<OsString>) -> Option<Self> {
         // A restored version is the stronger fact, whatever else is set.
-        if get(ROLLED_BACK_ENV).is_some() {
-            return Some(Self::RolledBack);
+        if let Some(stage) = get(ROLLED_BACK_ENV) {
+            let stage = (!stage.is_empty()).then(|| PathBuf::from(stage));
+            return Some(Self::RolledBack(stage));
         }
         let code = get(UPDATE_REFUSED_ENV).filter(|code| !code.is_empty())?;
         let refusal = code
@@ -192,13 +194,17 @@ mod tests {
             LaunchNotice::Refused(Refusal::DiskFull).refusal(),
             Some(Refusal::DiskFull)
         );
-        assert_eq!(LaunchNotice::RolledBack.refusal(), None);
+        assert_eq!(LaunchNotice::RolledBack(None).refusal(), None);
         assert_eq!(
             read(&[
                 (ROLLED_BACK_ENV, "/stage"),
                 (UPDATE_REFUSED_ENV, "disk-full")
             ]),
-            Some(LaunchNotice::RolledBack)
+            Some(LaunchNotice::RolledBack(Some(PathBuf::from("/stage"))))
+        );
+        assert_eq!(
+            read(&[(ROLLED_BACK_ENV, "")]),
+            Some(LaunchNotice::RolledBack(None))
         );
     }
 

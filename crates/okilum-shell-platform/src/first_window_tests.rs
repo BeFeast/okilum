@@ -167,6 +167,8 @@ mod launches {
             single_file: false,
             new_draft: false,
             update_refused: None,
+            update_rolled_back: false,
+            update_rolled_back_stage: None,
         }
     }
 
