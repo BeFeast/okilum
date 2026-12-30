@@ -2053,8 +2053,11 @@ pub fn run_check_worker(
                 let (should_download, failed_last_time) =
                     match failed.decide(&release, manual, explicit_download) {
                         ReleasePolicy::SkipFailedAuto => {
-                            guard.publish_skipped_failed(id, publish);
-                            return Ok(());
+                            if guard.publish_skipped_failed(id, publish) {
+                                return Ok(());
+                            }
+                            // "Check for Updates" was clicked meanwhile.
+                            (false, true)
                         }
                         ReleasePolicy::OfferFailedManual { download } => (download, true),
                         ReleasePolicy::Proceed => (download, false),

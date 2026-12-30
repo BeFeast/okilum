@@ -357,11 +357,23 @@ impl<S> RefusalGuard<S> {
 
     /// Automatic check skipped the remembered failed build without downloading
     /// or offering it (#4314).
-    pub fn publish_skipped_failed(&self, id: CheckId, publish: impl FnOnce(CheckNotice)) {
+    ///
+    /// Returns `false`, without a notice, when the user asked for a check while
+    /// this one was running: they must get an answer, so the caller offers it.
+    pub fn publish_skipped_failed(&self, id: CheckId, publish: impl FnOnce(CheckNotice)) -> bool {
         let inner = self.inner.lock().unwrap();
-        if !Self::is_suppressed(&inner, id) {
-            publish(CheckNotice::SkippedFailed);
+        if Self::is_suppressed(&inner, id) {
+            return true;
         }
+        if inner
+            .active
+            .as_ref()
+            .is_some_and(|c| c.id == id.0 && c.manual)
+        {
+            return false;
+        }
+        publish(CheckNotice::SkippedFailed);
+        true
     }
 
     /// Attach a download cancellation token under the lock. Returns `false`
@@ -1228,12 +1240,13 @@ mod tests {
         h.end(id);
 
         let id = h.begin(false);
-        h.guard.publish_skipped_failed(id, |n| {
+        let skipped = h.guard.publish_skipped_failed(id, |n| {
             assert_eq!(n, CheckNotice::SkippedFailed);
             assert!(!n.failed_last_time());
             assert_eq!(n.offer_message(), None);
             h.publish(n);
         });
+        assert!(skipped);
         h.end(id);
 
         let id = h.begin(true);
@@ -1244,6 +1257,18 @@ mod tests {
                 assert!(n.failed_last_time());
                 h.publish(n);
             });
+        h.end(id);
+    }
+
+    #[test]
+    fn click_during_an_automatic_check_is_answered_for_the_failed_build() {
+        // The startup check runs while the restored message is on screen.
+        let h = Harness::new();
+        let id = h.begin(false);
+        assert_eq!(h.begin_or_queue(true, true), BeginCheck::Busy);
+        assert!(!h
+            .guard
+            .publish_skipped_failed(id, |n| panic!("the click ends in silence: {n:?}")));
         h.end(id);
     }
 
