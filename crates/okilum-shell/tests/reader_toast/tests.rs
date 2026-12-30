@@ -513,6 +513,9 @@ fn link_click_and_persistent_toasts_are_separate_two_panes(cx: &mut TestAppConte
         r.notify();
     });
     visual.run_until_parked();
+    // Closing is animated.
+    visual.executor().advance_clock(Duration::from_secs(1));
+    visual.run_until_parked();
     reader.read_with(visual, |r, _| assert!(r.link_click_notice_ref().is_none()));
     visual.update(|window, cx| assert!(window.notifications(cx).is_empty()));
 }
