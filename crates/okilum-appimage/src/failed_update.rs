@@ -29,6 +29,7 @@ use std::{
 
 pub const RESTORED_MESSAGE: &str =
     "The update could not open, so Okilum restored the previous version.";
+pub const MANUAL_RESTORED_MESSAGE: &str = "Okilum restored the previous version.";
 pub const FAILED_LAST_TIME_SENTENCE: &str = "This update failed to open last time.";
 pub const RECORD_FILE: &str = "appimage-failed-update.json";
 
@@ -62,6 +63,19 @@ pub struct RollbackEventOutcome {
     /// True when the restored-version notice should be shown (false when this
     /// exact rollback event was already acknowledged by the user).
     pub show_notice: bool,
+    /// True when the user manually restored a build that had already opened
+    /// and confirmed (`--restore-previous-update` on a completed stage) (#4568).
+    pub manual_restore: bool,
+}
+
+impl RollbackEventOutcome {
+    pub fn notice_message(self) -> &'static str {
+        if self.manual_restore {
+            MANUAL_RESTORED_MESSAGE
+        } else {
+            RESTORED_MESSAGE
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -119,6 +133,14 @@ impl FailedUpdate {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))
         .then(|| name.to_owned())
+    }
+
+    /// True when `stage` is a private stage directory of an update that had
+    /// already opened and confirmed (restored manually via
+    /// `--restore-previous-update`, not rolled back after a failed start) (#4568).
+    pub fn is_completed_stage(stage: &Path) -> bool {
+        is_private_stage_dir(stage).unwrap_or(false)
+            && read_owned_regular_file(&stage.join("completed"), MAX_RECORD_BYTES).is_some()
     }
 
     /// Extract the failed build identity from a rolled-back stage directory
@@ -276,6 +298,14 @@ impl FailedUpdateTracker {
         stage: Option<&Path>,
         path: Option<&Path>,
     ) -> RollbackEventOutcome {
+        if stage.is_some_and(FailedUpdate::is_completed_stage) {
+            self.unread.store(true, Ordering::Release);
+            return RollbackEventOutcome {
+                identity_known: false,
+                show_notice: true,
+                manual_restore: true,
+            };
+        }
         if let Some(incoming) = stage.and_then(FailedUpdate::from_rolled_back_stage) {
             if let Some(existing) = path.and_then(FailedUpdate::load) {
                 if incoming.stage.is_some() && existing.stage == incoming.stage {
@@ -285,6 +315,7 @@ impl FailedUpdateTracker {
                     return RollbackEventOutcome {
                         identity_known: true,
                         show_notice,
+                        manual_restore: false,
                     };
                 }
             }
@@ -296,12 +327,14 @@ impl FailedUpdateTracker {
             RollbackEventOutcome {
                 identity_known: true,
                 show_notice: true,
+                manual_restore: false,
             }
         } else {
             self.unread.store(true, Ordering::Release);
             RollbackEventOutcome {
                 identity_known: false,
                 show_notice: true,
+                manual_restore: false,
             }
         }
     }
@@ -320,6 +353,7 @@ impl FailedUpdateTracker {
             return Some(RollbackEventOutcome {
                 identity_known: false,
                 show_notice: true,
+                manual_restore: false,
             });
         };
         let existing = path
@@ -331,6 +365,7 @@ impl FailedUpdateTracker {
         Some(RollbackEventOutcome {
             identity_known: true,
             show_notice,
+            manual_restore: false,
         })
     }
 
@@ -512,6 +547,28 @@ mod tests {
         // A completed stage (e.g. --restore-previous-update) is not a failed start.
         fs::write(dir.path().join("completed"), b"committed\n").unwrap();
         assert_eq!(FailedUpdate::from_rolled_back_stage(dir.path()), None);
+        assert!(FailedUpdate::is_completed_stage(dir.path()));
+
+        let state = tempfile::tempdir().unwrap();
+        let record_path = state.path().join(RECORD_FILE);
+        let tracker = FailedUpdateTracker::new();
+        let ev = tracker.record_rollback(Some(dir.path()), Some(&record_path));
+        assert!(ev.manual_restore);
+        assert!(!ev.identity_known);
+        assert!(ev.show_notice);
+        assert_eq!(ev.notice_message(), MANUAL_RESTORED_MESSAGE);
+        assert!(!record_path.exists());
+        assert_eq!(tracker.current(), None);
+
+        // Symlinked `completed` is rejected so it cannot spoof a manual restore.
+        let sym_dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let target_file = state.path().join("real-completed");
+        fs::write(&target_file, b"committed\n").unwrap();
+        std::os::unix::fs::symlink(&target_file, sym_dir.path().join("completed")).unwrap();
+        assert!(!FailedUpdate::is_completed_stage(sym_dir.path()));
     }
 
     #[test]

@@ -93,11 +93,12 @@ fn apply_rollback_event(ev: okilum_appimage::RollbackEventOutcome) {
     let failed = FAILED.current().filter(|_| ev.identity_known);
     let load = || (failed, ev);
     if okilum_appimage::handle_rollback_event(&GUARD, RESTART.requested(), load, |o, ev| {
+        let message = ev.notice_message();
         match o.status {
             RefuseStatus::Keep => {}
             RefuseStatus::RestoreReady => status::set(CheckStatus::Ready),
             RefuseStatus::Refused => status::set(if ev.show_notice {
-                CheckStatus::Note(RESTORED_MESSAGE.into())
+                CheckStatus::Note(message.into())
             } else {
                 CheckStatus::Idle
             }),
@@ -106,7 +107,7 @@ fn apply_rollback_event(ev: okilum_appimage::RollbackEventOutcome) {
             super::restart_feedback::clear_update_windows();
         }
         if ev.show_notice {
-            super::restart_feedback::restored_at_launch(RESTORED_MESSAGE);
+            super::restart_feedback::restored_at_launch(message);
         }
     }) {
         super::hold_automatic_checks();
@@ -508,6 +509,77 @@ mod restart_tests {
         assert!(matches!(status::get(), CheckStatus::Note(ref msg) if msg.contains("restored")));
         assert!(super::super::restart_feedback::pending_message()
             .is_some_and(|msg| msg.contains("restored")));
+        acknowledge_restored_notice();
+        super::super::restart_feedback::clear_all_pending();
+        status::set(CheckStatus::Idle);
+    }
+
+    #[test]
+    fn manual_restore_of_completed_stage_shows_neutral_notice_while_failed_rollback_keeps_error_text(
+    ) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _guard = super::super::restart_feedback::TEST_LOCK.lock().unwrap();
+        let make_stage = |completed: bool| {
+            let dir = tempfile::Builder::new()
+                .prefix(".okilum-update-")
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let release = serde_json::json!({
+                "schema": 1,
+                "platform": "linux-appimage",
+                "channel": "beta",
+                "build": 8901,
+                "version": "0.1.8901",
+                "source": "1".repeat(40),
+                "filename": "Okilum-x86_64.AppImage",
+                "sha256": "a".repeat(64),
+                "size": 1024,
+                "key": "okilum/linux/builds/8901/Okilum-x86_64.AppImage",
+                "fingerprint": okilum_appimage::FINGERPRINT,
+                "provenance_sha256": "c".repeat(64),
+            });
+            std::fs::write(
+                dir.path().join("expected.json"),
+                serde_json::to_vec(&release).unwrap(),
+            )
+            .unwrap();
+            if completed {
+                std::fs::write(dir.path().join("completed"), b"committed\n").unwrap();
+            }
+            dir
+        };
+
+        // 1. Manual restore of a confirmed build: neutral message, nothing recorded as failed.
+        FAILED.clear(None);
+        super::super::restart_feedback::clear_all_pending();
+        status::set(CheckStatus::Idle);
+        let completed = make_stage(true);
+        start_rolled_back(Some(completed.path().to_path_buf()));
+        assert_eq!(
+            super::super::restart_feedback::pending_message().as_deref(),
+            Some("Okilum restored the previous version."),
+        );
+        assert_eq!(
+            status::get(),
+            CheckStatus::Note("Okilum restored the previous version.".into()),
+        );
+        assert_eq!(FAILED.current(), None);
+        acknowledge_restored_notice();
+
+        // 2. Automatic rollback of an unconfirmed build: keeps error text and records failure.
+        super::super::restart_feedback::clear_all_pending();
+        status::set(CheckStatus::Idle);
+        let failed = make_stage(false);
+        start_rolled_back(Some(failed.path().to_path_buf()));
+        assert_eq!(
+            super::super::restart_feedback::pending_message().as_deref(),
+            Some(RESTORED_MESSAGE),
+        );
+        assert_eq!(status::get(), CheckStatus::Note(RESTORED_MESSAGE.into()));
+        assert_eq!(FAILED.current().map(|f| f.build), Some(8901));
+        FAILED.clear(None);
         acknowledge_restored_notice();
         super::super::restart_feedback::clear_all_pending();
         status::set(CheckStatus::Idle);
