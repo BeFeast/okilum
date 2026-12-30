@@ -1,0 +1,39 @@
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -10356,6 +10356,36 @@
+     }
+ 
+     #[gpui::test]
++    fn input_burst_presents_only_for_redraw_or_promotion(cx: &mut TestAppContext) {
++        let window = cx.add_window(|_, _| Empty);
++        let platform = cx.test_window(window.into());
++        assert!(platform.simulate_scheduled_frame());
++        assert!(platform.simulate_scheduled_frame());
++        assert!(!platform.frame_scheduled());
++
++        cx.update_window(window.into(), |_, window, _| {
++            window.active.set(true);
++            window.refresh();
++            let mut tracker = window.input_rate_tracker.borrow_mut();
++            for _ in 0..6 {
++                tracker.record_input();
++            }
++            assert!(tracker.is_high_rate());
++        })
++        .unwrap();
++        assert!(platform.simulate_scheduled_frame());
++        assert!(platform.frame_scheduled(), "dirty frame must present");
++        assert!(platform.simulate_scheduled_frame());
++        assert_eq!(platform.frame_scheduled(), cfg!(target_os = "macos"));
++
++        platform.simulate_frame_request(RequestFrameOptions {
++            require_presentation: true,
++            ..Default::default()
++        });
++        assert!(platform.frame_scheduled(), "required frame must present");
++    }
++
++    #[gpui::test]
+     fn queued_frame_callback_wakes_a_parked_render_loop(cx: &mut TestAppContext) {
+         let window = cx.add_window(|_, _| Empty);
+         let test_window = cx.test_window(window.into());

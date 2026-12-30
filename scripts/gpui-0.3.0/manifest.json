@@ -27,6 +27,10 @@
         {
           "path": "../patches/gpui/0005-right-to-left-colors.diff",
           "sha256": "2bdc71878d1d4a1d6a5de54106d4a4aaa65ae487666dc6f883ef97729f74de23"
+        },
+        {
+          "path": "../patches/gpui/0006-input-burst-presentation.diff",
+          "sha256": "39119207c2fb2cacbffbded56017a4441cda54bc13b0a70c3d73569e285853b4"
         }
       ],
       "changed_files": [
@@ -37,7 +41,7 @@
         "src/window.rs"
       ],
       "generated_path": "vendor/gpui-0.3.0",
-      "tree_sha256": "4ce644d17333a6788ceced5db385991726557f960fcb1359d60f40fdd996b6a2"
+      "tree_sha256": "f5db5cda64afde3b214fe06143765b739f27d02eeecbf619225ac6b5119f193f"
     },
     {
       "package": "gpui_platform_linux",
