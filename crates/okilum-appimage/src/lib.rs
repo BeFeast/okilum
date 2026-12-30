@@ -24,6 +24,8 @@ mod doh;
 pub mod failed_update;
 pub mod installation;
 mod launch_notice;
+#[cfg(test)]
+mod logout_tests;
 pub mod refusal_guard;
 pub mod unpacked;
 #[macro_use]
@@ -1404,6 +1406,65 @@ forced_exit=124
 # on during suspend: a lid closed meanwhile would use up both limits.
 close_limit=120
 close_give_up=3600
+# Polls before treating an unreachable display as a logout, so a short display
+# hiccup or compositor restart does not cancel the update (#4303).
+display_grace_polls=6
+display_poll_sleep=0.5
+had_graphical_target=0
+session_control_ended_sh() {
+    if test -n "${XDG_SESSION_ID:-}" && command -v loginctl >/dev/null 2>&1; then
+        _sc_rc=0
+        _sc_out=$(loginctl show-session "$XDG_SESSION_ID" -p State 2>&1) || _sc_rc=$?
+        if test "$_sc_rc" -eq 0; then
+            case $_sc_out in
+                State=closing|State=closing*) return 0 ;;
+            esac
+        elif loginctl list-sessions >/dev/null 2>&1; then
+            return 0
+        fi
+    fi
+    if test "$had_graphical_target" = 1 && command -v systemctl >/dev/null 2>&1; then
+        _sc_gt=$(systemctl --user is-active graphical-session.target 2>/dev/null || :)
+        case $_sc_gt in
+            inactive|deactivating|failed) return 0 ;;
+        esac
+    fi
+    return 1
+}
+session_ended_sh() {
+    if session_control_ended_sh; then
+        return 0
+    fi
+    if display_reachable_sh; then
+        return 1
+    fi
+    _se_polls=${1:-$display_grace_polls}
+    _se_i=0
+    while test "$_se_i" -lt "$_se_polls"; do
+        sleep "$display_poll_sleep"
+        if session_control_ended_sh; then
+            return 0
+        fi
+        if display_reachable_sh; then
+            return 1
+        fi
+        _se_i=$((_se_i + 1))
+    done
+    return 0
+}
+stop_on_logout_before_swap() {
+    trap - EXIT
+    echo 'Session ended before replacement; stopping update helper without replacing AppImage' >&2 || :
+    cleanup_unapplied || :
+    exec 9>&-
+    exit 0
+}
+stop_on_logout_after_swap() {
+    trap - EXIT
+    printf '%s\n' "$1" >&2 || :
+    exec 9>&-
+    exit 0
+}
 write_state() {
     (
         umask 077
@@ -1479,7 +1540,7 @@ restart_failed() {
     message="$1${reason:+
 Update stopped: $reason}
 $advice"
-    test -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" || return 0
+    test -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" && display_reachable_sh || return 0
     if command -v zenity >/dev/null 2>&1 &&
         zenity --warning --no-markup --title="Okilum update recovery" --text="$message"; then
         return 0
@@ -1518,6 +1579,10 @@ check_restart() {
         # The user quit, and the quit limit ended a teardown that hung after
         # every save was done (#4257).
         echo "$3 was closed; its quit limit ended it (status $rc)" >&2 || :
+        return 0
+    fi
+    if test "$rc" -ne 0 && session_ended_sh 1; then
+        echo "$3 exited after session end (status $rc); skipping recovery dialog" >&2 || :
         return 0
     fi
     test "$rc" -eq 0 || restart_failed "$3 exited during restart (status $rc)."
@@ -1581,6 +1646,11 @@ refuse_before_swap() {
     shift 2
     printf '%s\n' "$reason" >&2 || :
     cleanup_unapplied || :
+    if session_ended_sh; then
+        echo 'Session ended before relaunch; stopping without starting Okilum' >&2 || :
+        exec 9>&-
+        exit 0
+    fi
     if test ! -L "$target" && test -f "$target" && test -x "$target" &&
         actual=$(sha256sum < "$target" 2>/dev/null) &&
         test "${actual%% *}" = "$original"; then
@@ -1626,6 +1696,10 @@ if test -e /dev/fd/8; then
     read -r _ <&8 || :
     exec 8<&-
 fi
+if command -v systemctl >/dev/null 2>&1 &&
+    test "$(systemctl --user is-active graphical-session.target 2>/dev/null || :)" = active; then
+    had_graphical_target=1
+fi
 # A pending save can take longer than the limit and is never interrupted. The
 # update is refused then, but the user still asked for a restart: start the
 # installed version once the old process has gone (#4258). That process gave its
@@ -1647,6 +1721,9 @@ while old_alive; do
     n=$((n+1))
     test "$n" -ne $((close_limit+1)) || echo 'Shutdown timed out; original retained' || :
     test "$n" -le "$close_give_up" || { echo 'Okilum is still closing; nothing was started'; exit 1; }
+    if test $((n % 5)) -eq 0 && session_ended_sh; then
+        stop_on_logout_before_swap
+    fi
     sleep 1
 done
 slow_close=
@@ -1676,6 +1753,9 @@ fi
 # signal. Launched applications get the default disposition back.
 trap '' PIPE
 trap 'refuse_before_swap unexpected "Okilum could not apply the update before replacement." "$@"' EXIT
+if session_ended_sh; then
+    stop_on_logout_before_swap
+fi
 test -z "$slow_close" || refuse_before_swap slow-close "Okilum took more than $close_limit seconds to close; refusing apply" "$@"
 test ! -L "$target" && test ! -L "$stage" && test ! -L "$stage/previous.AppImage" && test ! -L "$stage/new.AppImage" || refuse_before_swap unsafe-files 'Unsafe link; refusing apply' "$@"
 test "$target" -ef "$stage/previous.AppImage" || refuse_before_swap installed-unverified 'Original changed; refusing apply' "$@"
@@ -1723,6 +1803,9 @@ if test "$target_name" = Okilum.AppImage && is_owned_regular_0600 "$stage/expect
     fi
 fi
 echo 'Applied; previous.AppImage is the manual rollback copy' || :
+if session_ended_sh; then
+    stop_on_logout_after_swap 'Session ended after replacement; leaving apply state for next start'
+fi
 unset APPIMAGE APPDIR LD_LIBRARY_PATH APPIMAGE_EXTRACT_AND_RUN
 # The application never inherits the transaction lock. A startup confirmation
 # commits this transaction; a later session exit must never trigger rollback.
@@ -1751,6 +1834,9 @@ while test ! -f "$stage/started" && child_alive "$child" "$child_start"; do
     n=$((n+1)); test "$n" -le 60 || {
         write_state timed_out "$child" "$child_start"
         echo 'Startup confirmation timed out; application remains open, previous copy retained for manual recovery' || :
+        if session_ended_sh; then
+            stop_on_logout_after_swap 'Session ended during startup confirmation; leaving apply state for next start'
+        fi
         exec 9>&-
         if offer_live_recovery_sh "$target" "$stage" "$child"; then
             if test ! -L "$lock" && test -f "$lock" && is_owned_regular_0600 "$lock"; then
@@ -1802,6 +1888,9 @@ if test "$child_status" = "$handed_over"; then
     exec 9>&-
     recovery_notice_sh "$reason" </dev/null >/dev/null 2>&1 || :
     exit 0
+fi
+if session_ended_sh; then
+    stop_on_logout_after_swap "Session ended during startup probe ($child_status); leaving apply state for next start"
 fi
 reason="Updated application exited before startup confirmation ($child_status)"
 printf '%s\n' "$reason; restoring previous AppImage" >&2 || :

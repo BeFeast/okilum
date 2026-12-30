@@ -226,8 +226,94 @@ read_apply_state_sh() {
     is_uint "$as_pid" && is_uint "$as_start" || return 1
     return 0
 }
-recovery_notice_sh() {
+# Whether a configured local Wayland or X11 display still accepts a socket
+# connection (#4303). Returns 0 when no display variable is set (non-GUI /
+# tests), when DISPLAY names a remote X server, or when any local socket is
+# listening (including busy/slow compositors returning EAGAIN/ETIMEDOUT).
+display_reachable_sh() {
     test -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" || return 0
+    _dr_wl=
+    if test -n "${WAYLAND_DISPLAY:-}"; then
+        case $WAYLAND_DISPLAY in
+            /*) _dr_wl=$WAYLAND_DISPLAY ;;
+            *) _dr_wl=${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY} ;;
+        esac
+    fi
+    _dr_xnum=
+    if test -n "${DISPLAY:-}"; then
+        _dr_d=$DISPLAY
+        case $_dr_d in
+            unix/*) _dr_d=${_dr_d#unix/} ;;
+        esac
+        case $_dr_d in
+            :*)
+                _dr_n=${_dr_d#:}
+                _dr_n=${_dr_n%%.*}
+                if is_uint "$_dr_n"; then
+                    _dr_xnum=$_dr_n
+                else
+                    return 0
+                fi
+                ;;
+            *)
+                # Remote TCP DISPLAY: never treat as a local logout.
+                return 0
+                ;;
+        esac
+    fi
+    if test -z "$_dr_wl" && test -z "$_dr_xnum"; then
+        return 1
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$_dr_wl" "$_dr_xnum" <<'PY'
+import errno, socket, sys
+
+wl = sys.argv[1]
+xnum = sys.argv[2]
+targets = []
+if wl:
+    targets.append(wl)
+if xnum:
+    targets.append(f"/tmp/.X11-unix/X{xnum}")
+    targets.append(f"\0/tmp/.X11-unix/X{xnum}")
+
+busy_or_ok = {
+    errno.EAGAIN,
+    getattr(errno, "EWOULDBLOCK", errno.EAGAIN),
+    errno.EINTR,
+    errno.ETIMEDOUT,
+    errno.EACCES,
+    errno.EPERM,
+}
+
+for addr in targets:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(1.0)
+    try:
+        s.connect(addr)
+        sys.exit(0)
+    except OSError as exc:
+        if exc.errno in busy_or_ok:
+            sys.exit(0)
+    finally:
+        s.close()
+sys.exit(1)
+PY
+        return
+    fi
+    if test -n "$_dr_wl" && test -S "$_dr_wl"; then
+        return 0
+    fi
+    if test -n "$_dr_xnum"; then
+        if test -S "/tmp/.X11-unix/X$_dr_xnum" ||
+            grep -qF "@/tmp/.X11-unix/X$_dr_xnum" /proc/net/unix 2>/dev/null; then
+            return 0
+        fi
+    fi
+    return 1
+}
+recovery_notice_sh() {
+    test -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" && display_reachable_sh || return 0
     if command -v notify-send >/dev/null 2>&1 &&
         notify-send "Okilum update recovery" "$1"; then
         return 0
@@ -368,7 +454,7 @@ CLI recovery: $_ol_cli --restore-previous-update"
             *) return 1 ;;
         esac
     fi
-    if test -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}"; then
+    if test -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" && display_reachable_sh; then
         if command -v zenity >/dev/null 2>&1; then
             if zenity --question --title="Okilum update did not open" \
                 --ok-label="Restore previous version" \
