@@ -1096,64 +1096,103 @@ class UnpackedHelpers(unittest.TestCase):
             )
             self.assertEqual((share / '.unpacked-active').read_text(encoding='utf-8'), '8899\n')
 
-    def test_activate_unpacked_seal_failure_returns_false_and_apply_rolls_back(self):
+    def test_apply_rolls_back_on_every_oserror_after_image_replace(self):
         import errno
         from unittest import mock
-        with tempfile.TemporaryDirectory() as scratch:
-            root = Path(scratch)
-            share = root / 'okilum'
-            share.mkdir()
-            image = share / 'Okilum.AppImage'
-            old_bytes = b'\x7fELF' + b'\x00' * 4 + b'AI\x02' + b'old-payload'
-            image.write_bytes(old_bytes)
-            image.chmod(0o755)
-            # Existing previous unpacked build 8898.
-            prev_runtime = share / 'unpacked' / '8898' / 'usr' / 'bin' / 'okilum'
-            prev_runtime.parent.mkdir(parents=True)
-            prev_runtime.write_bytes(b'#!/bin/sh\n')
-            prev_runtime.chmod(0o755)
-            D.write_private_atomic(share / '.unpacked-active', '8898\n')
 
-            # 1. Direct activate_unpacked_from_stage returns False on seal OSError.
-            stage = root / 'stage-direct'
-            src = stage / 'unpacked-next'
-            runtime = src / 'usr' / 'bin' / 'okilum'
-            runtime.parent.mkdir(parents=True)
-            runtime.write_bytes(b'#!/bin/sh\n')
-            runtime.chmod(0o755)
-            with mock.patch.object(D, 'seal_unpacked_tree', side_effect=OSError(errno.ENOSPC, 'No space left on device')):
-                self.assertFalse(D.activate_unpacked_from_stage(image, 8899, stage))
-            self.assertFalse((share / 'unpacked' / '8899').exists())
-            self.assertEqual((share / '.unpacked-active').read_text(encoding='utf-8'), '8898\n')
+        for point in (
+            'unpack',
+            'seal',
+            'rename',
+            'fsync_dest',
+            'fsync_parent',
+            'write_active',
+            'post_select_sync',
+        ):
+            with self.subTest(point=point), tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch)
+                share = root / 'okilum'
+                share.mkdir()
+                image = share / 'Okilum.AppImage'
+                old_bytes = b'\x7fELF' + b'\x00' * 4 + b'AI\x02' + b'old-payload'
+                image.write_bytes(old_bytes)
+                image.chmod(0o755)
+                prev_runtime = share / 'unpacked' / '8898' / 'usr' / 'bin' / 'okilum'
+                prev_runtime.parent.mkdir(parents=True)
+                prev_runtime.write_bytes(b'#!/bin/sh\n')
+                prev_runtime.chmod(0o755)
+                D.write_private_atomic(share / '.unpacked-active', '8898\n')
 
-            # 2. Full apply() rolls back to previous.AppImage and raises Refused.
-            new_bytes = b'\x7fELF' + b'\x00' * 4 + b'AI\x02' + b'new-payload'
-            new_file = root / 'new.AppImage'
-            new_file.write_bytes(new_bytes)
-            sig_file = root / 'payload.sig'
-            sig_file.write_bytes(b'sig')
-            prov_file = root / 'provenance.json'
-            prov_file.write_bytes(b'{}')
-            release = {
-                'build': 8899,
-                'sha256': D.sha256(new_file),
-            }
-            settings = mock.Mock(image=image)
+                new_bytes = b'\x7fELF' + b'\x00' * 4 + b'AI\x02' + b'new-payload'
+                new_file = root / 'new.AppImage'
+                new_file.write_bytes(new_bytes)
+                sig_file = root / 'payload.sig'
+                sig_file.write_bytes(b'sig')
+                prov_file = root / 'provenance.json'
+                prov_file.write_bytes(b'{}')
+                release = {'build': 8899, 'sha256': D.sha256(new_file)}
+                settings = mock.Mock(image=image)
 
-            def fake_unpack(_img, st):
-                nxt = st / 'unpacked-next' / 'usr' / 'bin' / 'okilum'
-                nxt.parent.mkdir(parents=True, exist_ok=True)
-                nxt.write_bytes(b'#!/bin/sh\n')
-                nxt.chmod(0o755)
-                return True
+                def fake_unpack(_img, st):
+                    if point == 'unpack':
+                        raise OSError(errno.ENOSPC, 'unpack full')
+                    nxt = st / 'unpacked-next' / 'usr' / 'bin' / 'okilum'
+                    nxt.parent.mkdir(parents=True, exist_ok=True)
+                    nxt.write_bytes(b'#!/bin/sh\n')
+                    nxt.chmod(0o755)
+                    return True
 
-            with mock.patch.object(D, 'unpack_image_into_stage', side_effect=fake_unpack), \
-                 mock.patch.object(D, 'seal_unpacked_tree', side_effect=OSError(errno.ENOSPC, 'No space left on device')):
-                with self.assertRaises(D.Refused) as ctx:
-                    D.apply(settings, release, (new_file, sig_file, prov_file))
-            self.assertIn('restored previous AppImage', str(ctx.exception))
-            self.assertEqual(image.read_bytes(), old_bytes)
-            self.assertEqual((share / '.unpacked-active').read_text(encoding='utf-8'), '8898\n')
+                real_fsync_dir = D.fsync_dir
+                real_write_private = D.write_private_atomic
+                real_rename = Path.rename
+                dest_tree = share / 'unpacked' / '8899'
+                unpacked_dir = share / 'unpacked'
+                failed_once = {'done': False}
+
+                def flaky_fsync_dir(path):
+                    if point == 'fsync_dest' and path == dest_tree and not failed_once['done']:
+                        failed_once['done'] = True
+                        raise OSError(errno.EIO, 'fsync dest failed')
+                    if point == 'fsync_parent' and path == unpacked_dir and not failed_once['done']:
+                        failed_once['done'] = True
+                        raise OSError(errno.EIO, 'fsync parent failed')
+                    return real_fsync_dir(path)
+
+                def flaky_write_private(path, text):
+                    if path == share / '.unpacked-active' and text == '8899\n' and not failed_once['done']:
+                        if point == 'write_active':
+                            failed_once['done'] = True
+                            raise OSError(errno.ENOSPC, 'active record full')
+                        if point == 'post_select_sync':
+                            failed_once['done'] = True
+                            real_write_private(path, text)
+                            raise OSError(errno.EIO, 'post-select sync failed')
+                    return real_write_private(path, text)
+
+                def flaky_rename(self_path, target):
+                    if point == 'rename' and target == dest_tree and not failed_once['done']:
+                        failed_once['done'] = True
+                        raise OSError(errno.EIO, 'rename failed')
+                    return real_rename(self_path, target)
+
+                patches = [
+                    mock.patch.object(D, 'unpack_image_into_stage', side_effect=fake_unpack),
+                    mock.patch.object(D, 'fsync_dir', side_effect=flaky_fsync_dir),
+                    mock.patch.object(D, 'write_private_atomic', side_effect=flaky_write_private),
+                    mock.patch.object(Path, 'rename', autospec=True, side_effect=flaky_rename),
+                ]
+                if point == 'seal':
+                    patches.append(
+                        mock.patch.object(D, 'seal_unpacked_tree', side_effect=OSError(errno.ENOSPC, 'seal full'))
+                    )
+                with contextlib.ExitStack() as stack:
+                    for p in patches:
+                        stack.enter_context(p)
+                    with self.assertRaises(D.Refused) as ctx:
+                        D.apply(settings, release, (new_file, sig_file, prov_file))
+                self.assertIn('restored previous AppImage', str(ctx.exception))
+                self.assertEqual(image.read_bytes(), old_bytes)
+                self.assertEqual((share / '.unpacked-active').read_text(encoding='utf-8'), '8898\n')
 
     def test_restore_without_previous_clears_active(self):
         with tempfile.TemporaryDirectory() as scratch:

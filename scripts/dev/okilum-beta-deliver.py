@@ -961,10 +961,7 @@ def activate_unpacked_from_stage(image, build, stage):
     runtime = src / 'usr' / 'bin' / 'okilum'
     if not runtime.is_file() or not os.access(runtime, os.X_OK):
         return False
-    try:
-        seal_unpacked_tree(src, build)
-    except OSError:
-        return False
+    seal_unpacked_tree(src, build)
     dest = image.parent / 'unpacked' / str(build)
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists():
@@ -1064,8 +1061,14 @@ def apply(settings, release, payload):
         os.replace(new, image)
         fsync_dir(image.parent)
         if looks_like_type2_appimage(image):
-            if not unpack_image_into_stage(image, stage) or not activate_unpacked_from_stage(
-                    image, release['build'], stage):
+            try:
+                activated = (
+                    unpack_image_into_stage(image, stage)
+                    and activate_unpacked_from_stage(image, release['build'], stage)
+                )
+            except OSError:
+                activated = False
+            if not activated:
                 os.replace(stage / 'previous.AppImage', image)
                 fsync_dir(image.parent)
                 restore_previous_unpacked_active(image, stage)

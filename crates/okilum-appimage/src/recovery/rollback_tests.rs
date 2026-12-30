@@ -156,6 +156,17 @@ fn template() -> &'static Path {
                 root.join("bin/sleep"),
                 "#!/bin/sh\n[ \"$1\" != 1 ] || set -- 0.2\nexec /usr/bin/sleep \"$1\"\n".into(),
             );
+            // Real df unless a test simulates a specific available-KiB count.
+            for bin in ["bin", "bin-all"] {
+                script(
+                    root.join(bin).join("df"),
+                    "#!/bin/sh\nif [ -n \"${FAKE_DF_AVAIL_KIB:-}\" ]; then\n\
+                     printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n\
+                     tmpfs 1048576 0 %s 1%% /tmp\\n' \"$FAKE_DF_AVAIL_KIB\"\n\
+                     exit 0\nfi\nexec /usr/bin/df \"$@\"\n"
+                        .into(),
+                );
+            }
             // Reached only by a test that sets DISPLAY.
             script(
                 root.join("bin/notify-send"),
@@ -1802,10 +1813,8 @@ fn process_running_from_unsealed_tree_does_not_replace_it_and_next_start_repairs
     // Simulate an older launcher still on disk before this start.
     older_launcher(&install);
     assert!(
-        !fs::read_to_string(launcher_path(&install.image))
-            .unwrap()
-            .contains("test \"$1\" -lt 8785"),
-        "precondition: old launcher does not know 8785"
+        !launcher_is_current(&install),
+        "precondition: old launcher is on disk"
     );
 
     // Put the real test binary inside unpacked/8785 so /proc/self/exe lives there.
@@ -1831,16 +1840,19 @@ fn process_running_from_unsealed_tree_does_not_replace_it_and_next_start_repairs
         .unwrap()
         .ino();
 
-    let output = Command::new(&runtime)
+    // Launch through the real older launcher script so the handoff is covered.
+    let output = Command::new(launcher_path(&install.image))
         .args(["--exact", NAME, "--nocapture"])
         .env(SELF_UNPACK, "1")
         .env(CHILD, install.home())
-        .env("APPIMAGE", &install.image)
         .env("OKILUM_TEST_BUILD", SEALED_OLD.to_string())
         .env("OUT", install.dir.path())
         .env("OKILUM_TEST_UNPACK_ROOT", &source)
         .env("HOME", install.home())
         .env("XDG_DATA_HOME", install.home().join(".local/share"))
+        .env("PATH", template().join("bin"))
+        .env_remove("APPIMAGE")
+        .env_remove("APPDIR")
         .output()
         .unwrap();
     assert!(
@@ -1866,9 +1878,7 @@ fn process_running_from_unsealed_tree_does_not_replace_it_and_next_start_repairs
         "tree stays unsealed until next start"
     );
     assert!(
-        fs::read_to_string(launcher_path(&install.image))
-            .unwrap()
-            .contains("test \"$1\" -lt 8785"),
+        launcher_is_current(&install),
         "enter_managed must refresh okilum-launch to the new launcher"
     );
 
@@ -1900,6 +1910,176 @@ fn process_running_from_unsealed_tree_does_not_replace_it_and_next_start_repairs
         install.start(How::Launcher, &[], &NONE).unwrap_or_default(),
         [format!("unpacked-{SEALED_OLD}")],
         "following start uses the repaired sealed tree"
+    );
+}
+
+/// #4272 round 3: a selected/proven tree of build >= 8785 with no `.okilum-tree`
+/// falls back to running the tree when the AppImage extraction directory
+/// (`TMPDIR` or `/tmp`) is full or not writable, and starts the AppImage when
+/// there is room. A present but mismatched proof still always rejects the tree.
+#[test]
+fn proofless_sealed_tree_starts_when_extract_dir_is_full_or_unwritable() {
+    let _env = crate::unpacked::test_support::unpack_env_lock();
+
+    // 1. Ordinary start: intact 8785 without proof.
+    let install = Install::with_builds(RECORDED, SEALED_OLD, SEALED_NEW);
+    fs::remove_file(install.tree(SEALED_OLD).join(".okilum-tree")).unwrap();
+
+    // 1a. Full extraction directory (< 512 MiB free): both shell and Rust start the tree.
+    let tmp_ok = install.dir.path().join("tmp-writable");
+    fs::create_dir(&tmp_ok).unwrap();
+    let full_fault = Fault {
+        env: vec![
+            ("TMPDIR", tmp_ok.display().to_string()),
+            ("FAKE_DF_AVAIL_KIB", "1024".into()),
+        ],
+        ..NONE
+    };
+    assert_eq!(
+        install
+            .start(How::Launcher, &[], &full_fault)
+            .unwrap_or_default(),
+        [format!("unpacked-{SEALED_OLD}")],
+        "shell: proofless 8785 must start tree when TMPDIR is full"
+    );
+    let prev_tmpdir = std::env::var_os("TMPDIR");
+    unsafe {
+        std::env::set_var("TMPDIR", &tmp_ok);
+        std::env::set_var("OKILUM_TEST_EXTRACT_FREE_KIB", "1024");
+    }
+    let rust_full_prog = image_command(&install.image, &[], None)
+        .get_program()
+        .to_owned();
+    let rust_full_ready = crate::unpacked::tree_ready(&install.image, SEALED_OLD);
+    unsafe {
+        std::env::remove_var("OKILUM_TEST_EXTRACT_FREE_KIB");
+    }
+    assert_eq!(
+        rust_full_prog,
+        crate::unpacked::runtime_binary(&install.tree(SEALED_OLD)).as_os_str(),
+        "Rust image_command: proofless 8785 must start tree when TMPDIR is full"
+    );
+    assert!(rust_full_ready, "Rust tree_ready when TMPDIR is full");
+
+    // 1b. Unwritable extraction directory (real chmod 0555, no fake env): both start the tree.
+    let tmp_ro = install.dir.path().join("tmp-readonly");
+    fs::create_dir(&tmp_ro).unwrap();
+    fs::set_permissions(&tmp_ro, fs::Permissions::from_mode(0o555)).unwrap();
+    let ro_fault = Fault {
+        env: vec![("TMPDIR", tmp_ro.display().to_string())],
+        ..NONE
+    };
+    let ro_shell = install
+        .start(How::Launcher, &[], &ro_fault)
+        .unwrap_or_default();
+    unsafe { std::env::set_var("TMPDIR", &tmp_ro) };
+    let ro_rust_prog = image_command(&install.image, &[], None)
+        .get_program()
+        .to_owned();
+    let ro_rust_ready = crate::unpacked::tree_ready(&install.image, SEALED_OLD);
+    fs::set_permissions(&tmp_ro, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        ro_shell,
+        [format!("unpacked-{SEALED_OLD}")],
+        "shell: proofless 8785 must start tree when TMPDIR is not writable"
+    );
+    assert_eq!(
+        ro_rust_prog,
+        crate::unpacked::runtime_binary(&install.tree(SEALED_OLD)).as_os_str(),
+        "Rust image_command: proofless 8785 must start tree when TMPDIR is not writable"
+    );
+    assert!(ro_rust_ready, "Rust tree_ready when TMPDIR is not writable");
+
+    // 1c. With room in TMPDIR: both shell and Rust still start the AppImage.
+    let room_fault = Fault {
+        env: vec![
+            ("TMPDIR", tmp_ok.display().to_string()),
+            ("FAKE_DF_AVAIL_KIB", "1048576".into()),
+        ],
+        ..NONE
+    };
+    assert_eq!(
+        install
+            .start(How::Launcher, &[], &room_fault)
+            .unwrap_or_default(),
+        [format!("image-{SEALED_OLD}")],
+        "shell: proofless 8785 with room must start AppImage"
+    );
+    unsafe {
+        std::env::set_var("TMPDIR", &tmp_ok);
+        std::env::set_var("OKILUM_TEST_EXTRACT_FREE_KIB", "1048576");
+    }
+    let rust_room_prog = image_command(&install.image, &[], None)
+        .get_program()
+        .to_owned();
+    unsafe { std::env::remove_var("OKILUM_TEST_EXTRACT_FREE_KIB") };
+    assert_eq!(
+        rust_room_prog,
+        install.image.as_os_str(),
+        "Rust image_command: proofless 8785 with room must start AppImage"
+    );
+
+    // 2. Manual restore to proofless 8785 when TMPDIR is full: both shell and Rust start the tree.
+    let install = Install::with_builds(RECORDED, SEALED_OLD, SEALED_NEW);
+    let stage = install.updated();
+    fs::remove_file(install.tree(SEALED_OLD).join(".okilum-tree")).unwrap();
+    let restore_tmp = install.dir.path().join("tmp-restore");
+    fs::create_dir(&restore_tmp).unwrap();
+    let restore_full = Fault {
+        env: vec![
+            ("TMPDIR", restore_tmp.display().to_string()),
+            ("FAKE_DF_AVAIL_KIB", "1024".into()),
+        ],
+        ..NONE
+    };
+    assert_eq!(
+        install
+            .start(How::Launcher, &[RESTORE_FLAG], &restore_full)
+            .unwrap_or_default(),
+        [format!("unpacked-{SEALED_OLD}")],
+        "shell manual restore: proofless 8785 must start tree when TMPDIR is full"
+    );
+    unsafe {
+        std::env::set_var("TMPDIR", &restore_tmp);
+        std::env::set_var("OKILUM_TEST_EXTRACT_FREE_KIB", "1024");
+    }
+    let rust_restore_prog = image_command(&install.image, &[], Some(&stage))
+        .get_program()
+        .to_owned();
+    unsafe { std::env::remove_var("OKILUM_TEST_EXTRACT_FREE_KIB") };
+    assert_eq!(
+        rust_restore_prog,
+        crate::unpacked::runtime_binary(&install.tree(SEALED_OLD)).as_os_str(),
+        "Rust manual restore: proofless 8785 must start tree when TMPDIR is full"
+    );
+
+    // 3. Control: a present but mismatched proof still rejects the tree even when TMPDIR is full.
+    fs::write(install.tree(SEALED_OLD).join(".okilum-tree"), "bad proof\n").unwrap();
+    assert_eq!(
+        install
+            .start(How::Launcher, &[], &restore_full)
+            .unwrap_or_default(),
+        [format!("image-{SEALED_OLD}")],
+        "shell: mismatched proof must still reject even when TMPDIR is full"
+    );
+    unsafe {
+        std::env::set_var("TMPDIR", &restore_tmp);
+        std::env::set_var("OKILUM_TEST_EXTRACT_FREE_KIB", "1024");
+    }
+    let rust_bad_prog = image_command(&install.image, &[], None)
+        .get_program()
+        .to_owned();
+    unsafe {
+        std::env::remove_var("OKILUM_TEST_EXTRACT_FREE_KIB");
+        match prev_tmpdir {
+            Some(v) => std::env::set_var("TMPDIR", v),
+            None => std::env::remove_var("TMPDIR"),
+        }
+    }
+    assert_eq!(
+        rust_bad_prog,
+        install.image.as_os_str(),
+        "Rust: mismatched proof must still reject even when TMPDIR is full"
     );
 }
 
