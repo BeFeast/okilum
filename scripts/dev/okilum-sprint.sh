@@ -889,8 +889,9 @@ def trim_target(root, lock_pid=None):
     print(f'Sprint target: before_kib={before} after_kib={after} cap_gib={cap} '
           f'removed={",".join(removed) or "none"}', flush=True)
     if after > cap_kib:
-        raise ValueError('Sprint target is still over cap outside the allowed Mac Sprint profile; '
-                         'build stopped without deleting other target outputs')
+        # A cache must not stop a build, least of all one that is signed already.
+        print('Sprint target: WARNING still over cap outside the allowed Mac Sprint profile; '
+              'other target outputs were kept', flush=True)
 
 
 def collect(context, stage, app_log=None):

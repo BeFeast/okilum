@@ -501,12 +501,12 @@ class SprintTargetTests(unittest.TestCase):
             self.assertIn('removed=none', result.stdout)
             self.assert_kept(root, outside)
 
-    def test_cli_refuses_oversized_other_outputs_without_deleting_them(self):
+    def test_cli_warns_about_oversized_other_outputs_without_deleting_them(self):
         with self.tree() as (root, helper, outside):
             other = self.fill(root, 'other-triple/debug/keep', 256)
             result = self.budget(root, helper)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn('outside the allowed Mac Sprint profile', result.stderr)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('WARNING still over cap outside the allowed Mac Sprint profile', result.stdout)
             self.assertEqual(other.stat().st_size, 256 * 1024)
             self.assert_kept(root, outside)
 
