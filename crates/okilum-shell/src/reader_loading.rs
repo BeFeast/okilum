@@ -1775,12 +1775,7 @@ impl Reader {
         let Some((rel, document)) = document else {
             // A terminal candidate result is not a publication. Keep every
             // field of the previously usable Reader, including its watcher.
-            if let Some(load) = &mut self.loading {
-                load.phase = "This folder contains no readable Markdown documents.".into();
-                load.active = false;
-                load.opts.cache_lease = None;
-                load.cancellation.cancel();
-            }
+            self.stop_loading("This folder contains no readable Markdown documents.", cx);
             drop(published);
             cx.notify();
             return;
@@ -2009,11 +2004,7 @@ impl Reader {
             return;
         };
         if let Some(Err(error)) = status {
-            if let Some(load) = &mut self.loading {
-                load.phase = error;
-                load.active = false;
-                load.cancellation.cancel();
-            }
+            self.stop_loading(error, cx);
             cx.notify();
             return;
         }
@@ -2133,6 +2124,7 @@ impl Reader {
             .filter(|rel| reader_delimited::previewable(rel) || opens_as_file(rel));
         let created_note = pending.intent.created_note;
         reader_open::register(cx.entity().downgrade(), pending.intent.root, cx);
+        crate::reader_instance::drop_window_flight_handle(self.reader_window, cx);
         if self.single_file {
             self.refresh_quick_viewer_vault(cx);
         } else {
@@ -2905,13 +2897,20 @@ impl Reader {
         self.pane.usable_document
     }
 
-    pub(crate) fn cancel_loading(&mut self, cx: &mut Context<Self>) {
-        if let Some(load) = self.loading.as_mut().filter(|l| l.active) {
-            load.cancellation.cancel();
-            self.pane.pending_open_document = None;
+    fn stop_loading(&mut self, phase: impl Into<String>, cx: &mut Context<Self>) {
+        if let Some(load) = &mut self.loading {
+            load.phase = phase.into();
             load.active = false;
-            load.phase = "Preparation cancelled".into();
             load.opts.cache_lease = None;
+            load.cancellation.cancel();
+        }
+        crate::reader_instance::drop_window_flight_handle(self.reader_window, cx);
+    }
+
+    pub(crate) fn cancel_loading(&mut self, cx: &mut Context<Self>) {
+        if self.loading.as_ref().is_some_and(|l| l.active) {
+            self.pane.pending_open_document = None;
+            self.stop_loading("Preparation cancelled", cx);
             self.pane.navigation.preparation_generation =
                 self.pane.navigation.preparation_generation.wrapping_add(1);
             cx.notify();
@@ -3822,6 +3821,7 @@ impl Reader {
                 }
                 load.fail(failure);
                 load.opts.cache_lease = None;
+                crate::reader_instance::drop_window_flight_handle(self.reader_window, cx);
                 self.finish_shared_refresh_error();
             }
         }
@@ -3862,6 +3862,8 @@ impl Reader {
                             load.fail(failure);
                             // The refusal names what to finish; the user may re-attach again.
                             load.replaced_root = Some(root);
+                            let w = this.reader_window;
+                            crate::reader_instance::drop_window_flight_handle(w, cx);
                             cx.notify();
                         }
                     }

@@ -395,16 +395,23 @@ fn restart_verified(cx: &mut gpui::App) {
     }
     let mut folder = crate::reader_history::state_directory().ok();
     let result = (|| -> anyhow::Result<()> {
-        #[allow(unused_mut)]
-        let mut args = prepare_restart(cx)?;
-        #[cfg(feature = "appimage-acceptance-harness")]
-        crate::appimage_acceptance::restart_arguments(&mut args);
-        let staged = GUARD
-            .take_pending()
-            .ok_or_else(|| anyhow::anyhow!("Check for updates again"))?;
-        folder = staged.folder().map(Into::into);
-        let recovery = staged.arm(&args)?;
-        okilum_shell_platform::reader_instance::stay_closed();
+        let recovery = okilum_shell_platform::reader_instance::run_update_restart(
+            cx,
+            |cx| {
+                #[allow(unused_mut)]
+                let mut args = prepare_restart(cx)?;
+                #[cfg(feature = "appimage-acceptance-harness")]
+                crate::appimage_acceptance::restart_arguments(&mut args);
+                Ok(args)
+            },
+            |args| {
+                let staged = GUARD
+                    .take_pending()
+                    .ok_or_else(|| anyhow::anyhow!("Check for updates again"))?;
+                folder = staged.folder().map(Into::into);
+                staged.arm(args)
+            },
+        )?;
         diagnostic_error!("AppImage update recovery directory: {}", recovery.display());
         super::restart_feedback::record(
             "accepted",

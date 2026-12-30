@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 const FILE: &str = "open-windows.json";
+const RESTART_FILE: &str = "update-restart-windows.json";
 const SCHEMA: u32 = 1;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -32,6 +33,93 @@ pub type Recorded = (Window, bool);
 pub fn as_saved(((root, note), single_file): &Recorded) -> Recorded {
     let note = note.clone().filter(|note| !note.is_empty());
     ((root.clone(), note), *single_file)
+}
+
+/// One window carried across an update restart, independent of the ordinary saved session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RestartWindow {
+    Vault {
+        root: PathBuf,
+        note: Option<String>,
+    },
+    /// A target written by builds before #3124: the file alone, so its parent
+    /// becomes the root. Still read from an older build's restart handoff.
+    File {
+        path: PathBuf,
+    },
+    /// A quick viewer or folder view with the folder it was opened with
+    /// (#3124): a document in a subfolder does not narrow the root.
+    Quick {
+        root: PathBuf,
+        note: Option<String>,
+    },
+}
+
+impl RestartWindow {
+    /// This window as the list of open windows holds it.
+    pub fn recorded(self) -> Recorded {
+        match self {
+            Self::Vault { root, note } => ((root, note), false),
+            Self::Quick { root, note } => ((root, note), true),
+            Self::File { path } => {
+                let note = path.file_name().map(|name| name.to_string_lossy().into());
+                let root = path.parent().unwrap_or(&path).to_path_buf();
+                ((root, note), true)
+            }
+        }
+    }
+
+    pub fn into_args(self) -> Vec<std::ffi::OsString> {
+        match self {
+            Self::Vault { root, note } => vec![
+                "--restore-vault-window".into(),
+                root.into_os_string(),
+                note.unwrap_or_default().into(),
+            ],
+            Self::File { path } => vec!["--restore-file-window".into(), path.into_os_string()],
+            Self::Quick { root, note } => vec![
+                "--restore-quick-window".into(),
+                root.into_os_string(),
+                note.unwrap_or_default().into(),
+            ],
+        }
+    }
+}
+
+impl From<Recorded> for RestartWindow {
+    fn from(((root, note), single_file): Recorded) -> Self {
+        match single_file {
+            true => Self::Quick { root, note },
+            false => Self::Vault { root, note },
+        }
+    }
+}
+
+/// Write the update-restart window handoff file atomically.
+pub fn persist_restart_windows(directory: &Path, windows: &[RestartWindow]) -> anyhow::Result<()> {
+    std::fs::create_dir_all(directory)?;
+    let mut pending = tempfile::NamedTempFile::new_in(directory)?;
+    serde_json::to_writer(&mut pending, windows)?;
+    pending.as_file().sync_all()?;
+    pending.persist(directory.join(RESTART_FILE))?;
+    Ok(())
+}
+
+/// Remove any pending update-restart window handoff file.
+pub fn clear_restart_windows(directory: &Path) {
+    let _ = std::fs::remove_file(directory.join(RESTART_FILE));
+}
+
+/// Read and remove a pending update-restart window handoff file.
+pub fn take_restart_windows(directory: &Path) -> anyhow::Result<Vec<RestartWindow>> {
+    let bytes = match std::fs::read(directory.join(RESTART_FILE)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(error) => return Err(error.into()),
+    };
+    let windows = serde_json::from_slice(&bytes)?;
+    std::fs::remove_file(directory.join(RESTART_FILE))?;
+    Ok(windows)
 }
 
 /// The saved windows that no window of this session stands for (#4240, #4346).

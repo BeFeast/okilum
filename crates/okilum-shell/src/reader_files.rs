@@ -506,7 +506,8 @@ impl Reader {
         if self.leaving_deleted_note(Some(rel), cx) {
             let retry = rel.to_owned();
             let history = self.pane.navigation.history_nav;
-            self.ask_leaving_deleted_note(
+            self.ask_leaving_deleted_note_for(
+                rel,
                 Box::new(move |this, window, cx| {
                     let outer = std::mem::replace(&mut this.pane.navigation.history_nav, history);
                     this.preview_file(&retry, window, cx);

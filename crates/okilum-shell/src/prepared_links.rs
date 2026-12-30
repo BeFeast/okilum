@@ -127,7 +127,8 @@ impl Reader {
             let jump = location.0.map(str::to_owned);
             let heading = location.1.map(str::to_owned);
             let history = self.pane.navigation.history_nav;
-            self.ask_leaving_deleted_note(
+            self.ask_leaving_deleted_note_for(
+                rel,
                 Box::new(move |this, window, cx| {
                     let outer = std::mem::replace(&mut this.pane.navigation.history_nav, history);
                     this.prepare_document_target(
@@ -156,6 +157,9 @@ impl Reader {
         self.cancel_pending_landing();
         self.pane.navigation.preparation_generation =
             self.pane.navigation.preparation_generation.wrapping_add(1);
+        let generation = self.pane.navigation.preparation_generation;
+        let (flag, guard) = crate::reader_instance::pending_flag();
+        self.pane.navigation.preparing_note = Some((generation, rel.clone(), flag));
         let ticket = self.pane.preparation_ticket();
         let source = self.pane.current_rel.clone();
         let retained = self.pane.deleted_note.is_some();
@@ -176,6 +180,7 @@ impl Reader {
                     (jump.as_deref(), heading.as_deref()),
                     landing,
                     explicit_selection,
+                    guard,
                     window,
                     cx,
                 );
@@ -184,12 +189,14 @@ impl Reader {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_after_exit(
         &mut self,
         rel: &str,
         location: (Option<&str>, Option<&str>),
         landing: Option<Landing>,
         explicit_selection: bool,
+        guard: crate::reader_instance::PendingGuard,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -400,6 +407,7 @@ impl Reader {
                 let _ = hold.recv().await;
             }
             let _ = this.update_in_own_window(cx, move |this, window, cx| {
+                let _guard = guard;
                 this.run_for_pane(ticket.pane(), window, cx, move |this, window, cx| {
                 if !this.pane.holds_preparation(ticket) {
                     return;
