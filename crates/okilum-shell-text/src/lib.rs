@@ -96,6 +96,7 @@ pub mod source_presentation;
 pub mod table_grid;
 pub mod text_ranges;
 pub mod typed_preview;
+pub mod web_search;
 pub mod writing_modes;
 
 #[cfg(test)]

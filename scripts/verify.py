@@ -2434,6 +2434,7 @@ def run_app(args, scenario, output, result):
         proc = None
         t3 = None
         t3_opened_url = None
+        opened_url_file = None
         feedback_intake_server = None
         languagetool_server = None
         languagetool_log = None
@@ -2546,6 +2547,13 @@ def run_app(args, scenario, output, result):
                 if any('t3_opened_url' in step for step in scenario['steps']):
                     t3_opened_url = capture_open_url(rig, root)
                 rig.env['OKILUM_VERIFY_T3_ORIGIN'] = t3.origin
+            if any('opened_url' in step or step.get('opened_url_absent')
+                   for step in scenario['steps']):
+                if t3_opened_url is not None:
+                    opened_url_file = t3_opened_url
+                else:
+                    from verify_t3_projects import capture_open_url
+                    opened_url_file = capture_open_url(rig, root)
             if 'cli_before_launch' in scenario:
                 run_cli_probes(rig, binary, scenario['cli_before_launch'], vault, root, output, result)
             cursor_trace = any('cursor_shape' in step.get('window_drag', {})
@@ -2977,6 +2985,24 @@ def run_app(args, scenario, output, result):
                             check['t3_opened_url'] = t3_opened_url.read_text().strip()
                             t3_opened_url.unlink()
                             require(check['t3_opened_url'] == step['t3_opened_url'], check)
+                        if step.get('opened_url_absent'):
+                            require(opened_url_file is not None,
+                                    'opened_url_absent needs URL capture')
+                            if opened_url_file.is_file():
+                                unexpected = opened_url_file.read_text().strip()
+                                require(False, f'Unexpected desktop URL opened: {unexpected}')
+                        if 'opened_url' in step:
+                            require(opened_url_file is not None, 'opened_url needs URL capture')
+                            deadline = time.monotonic() + 2.0
+                            while not (opened_url_file.is_file()
+                                       and opened_url_file.read_text().strip()):
+                                if time.monotonic() >= deadline:
+                                    break
+                                time.sleep(0.05)
+                            require(opened_url_file.is_file(), 'No desktop URL was opened')
+                            check['opened_url'] = opened_url_file.read_text().strip()
+                            opened_url_file.unlink()
+                            require(check['opened_url'] == step['opened_url'], check)
                         if 't3_commands' in step:
                             require(t3 is not None, 't3_commands needs a t3_projects fixture')
                             check['t3_commands'] = t3.observed_commands()

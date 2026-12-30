@@ -1318,6 +1318,7 @@ impl Reader {
                     this.copy_as_jira(window, cx)
                 }),
             )
+            .on_action(|action: &reader_read_menu::SearchTheWeb, _, cx| cx.open_url(&action.url))
             .on_action(
                 cx.listener(|this, _: &reader_agent_context::CopyForAgent, window, cx| {
                     this.copy_for_agent(window, cx)
