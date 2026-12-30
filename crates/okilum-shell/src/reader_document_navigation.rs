@@ -214,9 +214,9 @@ impl Reader {
         } else {
             None
         };
-        if let Some(reason) = unavailable_reason {
-            self.link_notice = Some(UnavailableNoteLink::message(reason).into());
-        }
+        self.link_notice = unavailable_reason
+            .map(UnavailableNoteLink::message)
+            .map(Into::into);
         self.pane.link_choices.clear();
         let place = self.retained_document_position(cx);
         // A root publication clears history before replacing its old document;

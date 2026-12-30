@@ -276,6 +276,12 @@ macro_rules! read_accessors {
             pub fn link_notice_shown(&self) -> bool {
                 self.reader.link_notice.is_some()
             }
+            pub fn link_click_notice_shown(&self) -> bool {
+                self.reader.link_click_notice.is_some()
+            }
+            pub fn link_choice_count(&self) -> usize {
+                self.reader.pane.link_choices.len()
+            }
             pub fn link_notice(&self) -> Option<&str> {
                 self.reader.link_notice.as_deref()
             }
@@ -533,6 +539,11 @@ impl ReaderMut<'_, '_> {
     }
     pub fn open_property_link(&mut self, target: &str) {
         self.reader.open_property_link(target, self.window, self.cx);
+    }
+    pub fn activate_link_choice(&mut self, index: usize) {
+        let (path, heading) = self.reader.pane.link_choices[index].clone();
+        self.reader
+            .open_note_at(&path, None, heading.as_deref(), self.window, self.cx);
     }
     pub fn toggle_panel(&mut self, panel: reader_layout::Panel) {
         self.reader.toggle_panel(panel, self.window, self.cx);

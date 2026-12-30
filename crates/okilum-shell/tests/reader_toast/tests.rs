@@ -444,12 +444,6 @@ fn link_click_and_persistent_toasts_are_separate_one_pane(cx: &mut TestAppContex
         assert_eq!(r.persistent_notice_text().as_deref(), Some(save_error));
         assert!(r.link_click_notice_ref().is_none());
     });
-    reader.update_visual(visual, |r| r.open_note("other.md"));
-    visual.run_until_parked();
-    reader.read_with(visual, |r, _| {
-        assert_eq!(r.persistent_notice_text().as_deref(), Some(save_error));
-        assert!(r.link_click_notice_ref().is_none());
-    });
 }
 
 #[gpui::test]
@@ -553,7 +547,7 @@ fn link_click_toast_hovers_past_eight_seconds(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn opening_note_clears_link_click_keeps_save_error(cx: &mut TestAppContext) {
+fn opening_note_clears_link_click_and_persistent_notice_like_main(cx: &mut TestAppContext) {
     cx.update(|cx| {
         cx.set_reduce_motion(true);
         test_init(cx);
@@ -588,30 +582,54 @@ fn opening_note_clears_link_click_keeps_save_error(cx: &mut TestAppContext) {
     visual.executor().advance_clock(Duration::from_secs(2));
     visual.run_until_parked();
     assert!(visual.debug_bounds("reader-link-click-toast").is_none());
-    assert_eq!(notification_count(visual), 1);
     reader.read_with(visual, |r, _| {
         assert!(r.link_click_notice_ref().is_none());
-        assert_eq!(r.persistent_notice_text().as_deref(), Some(save_error));
+        assert!(
+            r.link_notice_ref().is_none(),
+            "like main, open clears link_notice"
+        );
     });
+}
+
+#[gpui::test]
+fn persistent_link_notice_does_not_survive_opening_another_note(cx: &mut TestAppContext) {
+    use okilum_core::note_symlink::UNAVAILABLE;
+    cx.update(|cx| {
+        cx.set_reduce_motion(true);
+        test_init(cx);
+        bind_keys(cx);
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("vault");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("start.md"), "# Stable\n").unwrap();
+    std::fs::write(root.join("other.md"), "# Other\n").unwrap();
+    let (reader, visual) = OpenReader::mount(
+        cx,
+        Opts {
+            vault: Some(root.clone()),
+            open_path: Some(root.join("start.md")),
+            index_dir: Some(temp.path().join("index")),
+            session_directory: Some(temp.path().join("state")),
+            ..Default::default()
+        },
+    );
+    visual.run_until_parked();
     reader.update_visual(visual, |r| {
-        r.clear_notices();
-        r.set_notice(save_error.into());
-        r.set_link_click_notice("Choose the matching note");
-        r.set_link_choices(vec![("other.md".into(), None)]);
+        r.set_notice(UNAVAILABLE.into());
         r.notify();
     });
     visual.run_until_parked();
-    assert_eq!(notification_count(visual), 2);
+    assert_eq!(notification_count(visual), 1);
     reader.update_visual(visual, |r| r.open_note("other.md"));
     visual.run_until_parked();
     visual.executor().advance_clock(Duration::from_secs(2));
     visual.run_until_parked();
-    assert!(visual.debug_bounds("reader-link-click-toast").is_none());
-    assert_eq!(notification_count(visual), 1);
     reader.read_with(visual, |r, _| {
-        assert!(r.link_click_notice_ref().is_none());
-        assert_eq!(r.persistent_notice_text().as_deref(), Some(save_error));
+        assert!(r.link_notice_ref().is_none());
+        assert_eq!(r.current_rel(), "other.md");
     });
+    visual.update(|window, cx| assert!(window.notifications(cx).is_empty()));
 }
 
 #[gpui::test]

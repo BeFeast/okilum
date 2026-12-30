@@ -73,7 +73,7 @@ pub(super) fn notice_text([own, other]: &[Option<Notice>; 2]) -> Option<String> 
 
 impl Reader {
     pub(super) fn set_link_click_notice(&mut self, text: impl Into<String>) {
-        self.link_click_notice = Some(Notice::link_click(text));
+        self.link_click_notice = Some(text.into().into());
     }
 
     pub(super) fn dismiss_link_click_notices(
@@ -321,10 +321,13 @@ impl Reader {
         crate::updater::ready_notice(window, cx);
         self.sync_recovery_toast(window, cx);
         self.sync_deleted_notice(window, cx);
+        // File conflicts already have actions in the bottom line. A second,
+        // persistent toast can cover Close, keeping draft in a narrow pane.
         let own = self
             .link_notice
             .clone()
             .filter(|notice| !self.file_conflict_in_status(notice));
+        // Each notice belongs to its pane (#4430); this one is not active.
         let other = self
             .split
             .as_ref()
