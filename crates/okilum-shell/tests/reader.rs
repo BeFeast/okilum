@@ -507,6 +507,14 @@ mod reader_tree_breadcrumbs {
     mod tests;
 }
 
+mod theme_picker {
+    mod tests;
+}
+
+mod version_info {
+    mod tests;
+}
+
 mod reader_tree_follow {
     mod tests;
 }
