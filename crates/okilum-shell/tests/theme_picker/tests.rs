@@ -13,6 +13,7 @@ fn cards_select_one_app_wide_theme_in_place(cx: &mut TestAppContext) {
         cx.set_global(AppearancePreference(Some(ThemeMode::Dark)));
     });
     let (_, visual) = cx.add_window_view(|window, cx| {
+        // As at startup: the themed typography is in place before layout.
         fixture::sync_appearance(window, cx);
         let picker = cx.new(|cx| fixture::new_theme_picker(None, cx));
         Root::new(picker, window, cx)

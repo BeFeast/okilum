@@ -35,6 +35,7 @@ impl ThemePicker {
     }
 
     /// Settings can rebind to another Reader or its Reader can switch vaults.
+    /// Keep the same canonical-root guard as the appearance mode controls.
     pub fn set_vault(&mut self, vault: Option<PathBuf>, cx: &mut Context<Self>) {
         if self.vault != vault {
             self.vault = vault;

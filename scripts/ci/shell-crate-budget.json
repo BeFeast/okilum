@@ -8,7 +8,7 @@
         "commit": "#3241 shell-room round 2b: unit tests beside moved code; harness keeps shell-backed tests only (HEAD afe596b66)",
         "date": "2026-12-30",
         "lowered_from": 108089,
-        "reason": "Move version-line and Linux install-display logic (~500 lines) to okilum-shell-platform, theme picker and appearance JSON (~150 lines) to okilum-shell-kit, and move matching unit tests into the Reader harness without #[path] from src. Retain about 400 lines of headroom."
+        "reason": "Move version-line and Linux install-display logic to okilum-shell-platform and theme picker/appearance JSON to okilum-shell-kit; unit tests live in those sibling crates (eight platform, two kit), while four shell-backed cases stay in the Reader harness (version line report + theme picker UI). Retain about 400 lines of headroom."
       },
       "raised": [
         {

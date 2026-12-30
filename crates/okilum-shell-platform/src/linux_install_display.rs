@@ -180,7 +180,7 @@ pub fn linux_install_kind(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
