@@ -77,7 +77,7 @@ first ordinary start through it (and a receipt start) rewrites it to v2.
 | Disk full during unpack | Same; staged temp dir removed |
 | Kill mid-unpack after AppImage rename | Next launch restores the previous AppImage, whose record names its unpacked build |
 | Partial tree (no executable) | Verify fails before the tree is published |
-| Tree damaged later (power loss, partial restore from a backup) | `.okilum-tree` does not match: the AppImage runs and the tree is replaced |
+| Tree damaged later (power loss, partial restore from a backup) | `.okilum-tree` is missing (for builds ≥ 8785, #4272) or does not match: the AppImage runs and the tree is replaced |
 | Downgrade / foreign command | Unchanged refusal from `installation.rs` |
 | `noexec` home | Unchanged EACCES guard before publish |
 

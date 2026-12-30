@@ -920,12 +920,48 @@ def read_active_unpacked_build(image):
     return int(text) if text.isdigit() else None
 
 
+def seal_unpacked_tree(tree, build):
+    """Sync files and write `.okilum-tree` matching `unpacked::seal_tree` (#4238, #4272)."""
+    files = []
+    directories = [tree]
+    idx = 0
+    while idx < len(directories):
+        current = directories[idx]
+        for entry in os.scandir(current):
+            path = Path(entry.path)
+            if entry.is_dir(follow_symlinks=False):
+                directories.append(path)
+            elif idx > 0 or entry.name != '.okilum-tree':
+                files.append(path)
+        idx += 1
+    needed = {tree / 'usr' / 'bin', tree / 'usr' / 'lib', tree / 'usr' / 'lib' / 'x86_64-linux-gnu'}
+    start_count = start_size = all_count = all_size = 0
+    for path in files:
+        st = os.lstat(path)
+        all_count += 1
+        all_size += st.st_size
+        if not path.name.startswith('.') and path.parent in needed:
+            start_count += 1
+            start_size += st.st_size
+        if not stat_module.S_ISLNK(st.st_mode):
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+    for directory in reversed(directories):
+        fsync_dir(directory)
+    proof = f'{build} {start_count} {start_size}\n{all_count} {all_size}\n'
+    write_private_atomic(tree / '.okilum-tree', proof)
+
+
 def activate_unpacked_from_stage(image, build, stage):
-    """APPLY's publish_unpacked_build_sh, but selecting the build at once."""
+    """APPLY's publish_unpacked_build_sh, sealing and selecting the build at once."""
     src = stage / 'unpacked-next'
     runtime = src / 'usr' / 'bin' / 'okilum'
     if not runtime.is_file() or not os.access(runtime, os.X_OK):
         return False
+    seal_unpacked_tree(src, build)
     dest = image.parent / 'unpacked' / str(build)
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists():
@@ -940,6 +976,7 @@ def activate_unpacked_from_stage(image, build, stage):
     else:
         src.rename(dest)
     fsync_dir(dest)
+    fsync_dir(dest.parent)
     # The launcher and this script's reader accept only an owned 0600 record.
     write_private_atomic(image.parent / '.unpacked-active', f'{build}\n')
     return True
@@ -1024,8 +1061,14 @@ def apply(settings, release, payload):
         os.replace(new, image)
         fsync_dir(image.parent)
         if looks_like_type2_appimage(image):
-            if not unpack_image_into_stage(image, stage) or not activate_unpacked_from_stage(
-                    image, release['build'], stage):
+            try:
+                activated = (
+                    unpack_image_into_stage(image, stage)
+                    and activate_unpacked_from_stage(image, release['build'], stage)
+                )
+            except OSError:
+                activated = False
+            if not activated:
                 os.replace(stage / 'previous.AppImage', image)
                 fsync_dir(image.parent)
                 restore_previous_unpacked_active(image, stage)

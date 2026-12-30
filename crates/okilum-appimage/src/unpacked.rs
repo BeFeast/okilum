@@ -105,6 +105,50 @@ fn verify_tree(tree: &Path) -> Result<()> {
 /// compares only the first line, to start as fast as before. The shell twins
 /// are `describe_tree_sh` and `seal_unpacked_build_sh`.
 const TREE_PROOF: &str = ".okilum-tree";
+/// First published Linux build that seals unpacked trees with `.okilum-tree`
+/// (PR #4327 / `437a79ef0`, merging #4248). Older builds (`< 8785`) never
+/// wrote a proof and remain usable without one when selected or proven by a
+/// stage; newer builds (`>= 8785`) require `.okilum-tree` (#4272).
+pub(crate) const FIRST_SEALED_BUILD: u64 = 8785;
+/// Free space (KiB) required in the runtime extraction directory (`TMPDIR` or
+/// `/tmp`) to fall back to `APPIMAGE_EXTRACT_AND_RUN` (~333 MiB tree + margin).
+/// Shared with `appimage_can_extract_sh` (#4272).
+pub(crate) const EXTRACT_FALLBACK_MIN_KIB: u64 = 512 * 1024;
+
+/// Whether `APPIMAGE_EXTRACT_AND_RUN` can extract into the runtime's temp base
+/// (`TMPDIR` when set, else `/tmp`, matching `runtime.c`). Called only when a
+/// build `>= FIRST_SEALED_BUILD` has no `.okilum-tree` at all (#4272).
+fn appimage_can_extract() -> bool {
+    let dir = std::env::var_os("TMPDIR").unwrap_or_else(|| "/tmp".into());
+    let Ok(cpath) = std::ffi::CString::new(dir.as_encoded_bytes()) else {
+        return false;
+    };
+    if dir.is_empty()
+        || !Path::new(&dir).is_dir()
+        || unsafe { libc::access(cpath.as_ptr(), libc::W_OK | libc::X_OK) } != 0
+    {
+        return false;
+    }
+    #[cfg(test)]
+    if std::env::var_os("OKILUM_TEST_EXTRACT_NOEXEC").is_some() {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(kib) = std::env::var_os("OKILUM_TEST_EXTRACT_FREE_KIB")
+        .and_then(|v| v.to_str().and_then(|s| s.parse::<u64>().ok()))
+    {
+        return kib >= EXTRACT_FALLBACK_MIN_KIB;
+    }
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) } != 0 {
+        return true;
+    }
+    // The runtime runs the extracted AppRun from there.
+    if stat.f_flag & libc::ST_NOEXEC != 0 {
+        return false;
+    }
+    (stat.f_bavail as u128) * (stat.f_frsize as u128) >= u128::from(EXTRACT_FALLBACK_MIN_KIB) * 1024
+}
 
 /// Files and links below `tree`, and its directories.
 fn walk_tree(tree: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
@@ -156,10 +200,13 @@ pub(crate) fn seal_tree(tree: &Path, build: u64) -> Result<()> {
     write_private_atomic(&tree.join(TREE_PROOF), proof.as_bytes())
 }
 
-/// `None` for a tree of an older build, which has no proof of its own.
+/// `None` for an older build (`< FIRST_SEALED_BUILD`) without a proof, or a
+/// newer build without a proof when the AppImage has no room to extract.
 fn tree_complete(tree: &Path, build: u64) -> Option<bool> {
     let proof = tree.join(TREE_PROOF);
-    proof.symlink_metadata().ok()?;
+    if proof.symlink_metadata().is_err() {
+        return (build >= FIRST_SEALED_BUILD && appimage_can_extract()).then_some(false);
+    }
     let found = walk_tree(tree).and_then(|(files, _)| describe_tree(tree, &files, build));
     Some(matches!((found, fs::read_to_string(proof)), (Ok(a), Ok(b)) if a == b))
 }
@@ -304,7 +351,7 @@ pub fn publish_from_appimage(appimage: &Path, build: u64) -> Result<PathBuf> {
     let root = unpacked_root(appimage)?;
     fs::create_dir_all(&root)?;
     let final_dir = version_dir(appimage, build)?;
-    if tree_ready(appimage, build) {
+    if tree_intact(appimage, build) {
         write_active_record(appimage, build)?;
         return Ok(final_dir);
     }
@@ -341,7 +388,7 @@ pub(crate) fn activate_staging(
     let root = unpacked_root(appimage)?;
     fs::create_dir_all(&root)?;
     let final_dir = version_dir(appimage, build)?;
-    if tree_ready(appimage, build) {
+    if tree_intact(appimage, build) {
         staging.close().ok();
     } else {
         let retired = root.join(format!("{build}.retiring.{}", std::process::id()));
@@ -431,6 +478,16 @@ pub(crate) fn selected_build(image: &Path, restored_from: Option<&Path>) -> Opti
 
 pub(crate) fn tree_ready(image: &Path, build: u64) -> bool {
     tree_usable(image, build, false)
+}
+
+/// Whether the tree needs no new unpack. Unlike a start, this never lets a
+/// missing proof pass for want of room: the running AppImage takes that room
+/// itself, and the tree would never be repaired (#4272).
+pub(crate) fn tree_intact(image: &Path, build: u64) -> bool {
+    tree_ready(image, build)
+        && (build < FIRST_SEALED_BUILD
+            || version_dir(image, build)
+                .is_ok_and(|tree| tree.join(TREE_PROOF).symlink_metadata().is_ok()))
 }
 
 /// The build a start of `image` runs from its unpacked tree.
@@ -622,8 +679,35 @@ unpacked_complete_sh() {
     read -r _uc_published < "$parent/unpacked/$1/.okilum-tree" || return 1
     test "$_uc_published" = "$1 $_uc_found"
 }
-# Trees of older builds have no such file. Their proof is what it was then: the
-# selection, written last, or $proven_build, which this script knows to be good.
+# Whether APPIMAGE_EXTRACT_AND_RUN can extract into the runtime's temp base
+# ($TMPDIR when set, else /tmp; runtime.c). Called only when a build >= 8785
+# has no .okilum-tree at all (#4272). Without df or an unreadable answer,
+# decide for the AppImage (return 0).
+appimage_can_extract_sh() {
+    if test "${TMPDIR+x}" = x; then _ae_dir=$TMPDIR; else _ae_dir=/tmp; fi
+    test -n "$_ae_dir" && test -d "$_ae_dir" && test -w "$_ae_dir" && test -x "$_ae_dir" || return 1
+    # The runtime runs the extracted AppRun from there: not on a noexec mount.
+    _ae_probe=$(mktemp "$_ae_dir/.okilum-exec.XXXXXX" 2>/dev/null) || return 1
+    _ae_rc=0
+    { printf '#!/bin/sh\n' > "$_ae_probe" && chmod 700 "$_ae_probe" && "$_ae_probe"; } 2>/dev/null || _ae_rc=$?
+    rm -f -- "$_ae_probe"
+    test "$_ae_rc" -eq 0 || return 1
+    _ae_out=$(df -kP -- "$_ae_dir" 2>/dev/null) || return 0
+    _ae_line=${_ae_out##*'
+'}
+    set -- $_ae_line
+    _ae_avail=
+    while test $# -ge 2; do
+        case $2 in *%) _ae_avail=$1; break ;; esac
+        shift
+    done
+    case $_ae_avail in ''|*[!0-9]*) return 0 ;; esac
+    test "$_ae_avail" -ge 524288
+}
+# Trees of older builds (< 8785) have no .okilum-tree proof. Their proof is
+# what it was then: the selection, written last, or $proven_build, which this
+# script knows to be good. Builds from 8785 onward must carry a proof unless
+# the AppImage has no room to extract (#4272).
 unpacked_ready_sh() {
     for _ur_dir in "$parent/unpacked/$1" "$parent/unpacked/$1/usr" "$parent/unpacked/$1/usr/bin"; do
         test ! -L "$_ur_dir" || return 1
@@ -635,6 +719,12 @@ unpacked_ready_sh() {
     if test -e "$parent/unpacked/$1/.okilum-tree" || test -L "$parent/unpacked/$1/.okilum-tree"; then
         unpacked_complete_sh "$1"
         return
+    fi
+    case $1 in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    if test "$1" -ge 8785 && appimage_can_extract_sh; then
+        return 1
     fi
     test "$1" != "${proven_build:-}" || return 0
     _ur_build=${build:-}
@@ -863,6 +953,10 @@ pub fn shell_helpers() -> &'static str {
 pub fn restore_active_build(image: &Path, build: u64) -> Result<()> {
     let tree = version_dir(image, build)?;
     verify_tree(&tree)?;
+    ensure!(
+        tree_complete(&tree, build) != Some(false),
+        "Unpacked build {build} is incomplete or missing proof"
+    );
     write_active_record(image, build)
 }
 
@@ -1203,6 +1297,22 @@ mod tests {
         unsafe {
             std::env::remove_var("OKILUM_TEST_UNPACK_ROOT");
         }
+    }
+
+    #[test]
+    fn shell_and_rust_agree_on_first_sealed_build() {
+        assert!(
+            SHELL_HELPERS.contains(&format!(
+                "if test \"$1\" -ge {FIRST_SEALED_BUILD} && appimage_can_extract_sh;"
+            )),
+            "SHELL_HELPERS must enforce FIRST_SEALED_BUILD ({FIRST_SEALED_BUILD})"
+        );
+        assert!(
+            SHELL_HELPERS.contains(&format!(
+                "test \"$_ae_avail\" -ge {EXTRACT_FALLBACK_MIN_KIB}"
+            )),
+            "SHELL_HELPERS must match EXTRACT_FALLBACK_MIN_KIB ({EXTRACT_FALLBACK_MIN_KIB})"
+        );
     }
 
     #[test]

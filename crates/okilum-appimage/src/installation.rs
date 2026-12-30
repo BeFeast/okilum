@@ -610,6 +610,20 @@ pub(crate) fn install_with_desktop_changed(
     Ok((image, desktop_changed))
 }
 
+/// True when the current process runs from `unpacked/<build>` beside `image`.
+/// Replacing that tree would unlink the running executable (#4272).
+fn running_from_unpacked_tree(image: &Path, build: u64) -> bool {
+    let Ok(tree) =
+        crate::unpacked::version_dir(image, build).and_then(|dir| Ok(fs::canonicalize(dir)?))
+    else {
+        return false;
+    };
+    let Ok(exe) = fs::canonicalize("/proc/self/exe") else {
+        return false;
+    };
+    exe.starts_with(tree)
+}
+
 /// Unpack the managed image this process runs from into `unpacked/<build>`
 /// (#3910), meant for a background thread after the first frame (#4018).
 ///
@@ -634,8 +648,11 @@ pub fn publish_managed_unpacked(home: &Path, source: &Path, build: u64) -> Resul
     let publish_build = committed_build(&image).unwrap_or(build);
     let previous_active = crate::unpacked::read_active_build(&image).ok().flatten();
     // After a restore the tree is there and at most the selection is missing.
-    let tree_ready = crate::unpacked::tree_ready(&image, publish_build);
+    let tree_ready = crate::unpacked::tree_intact(&image, publish_build);
     if previous_active == Some(publish_build) && tree_ready {
+        return Ok(None);
+    }
+    if !tree_ready && running_from_unpacked_tree(&image, publish_build) {
         return Ok(None);
     }
     let staging = if tree_ready {
