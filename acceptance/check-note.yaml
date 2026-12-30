@@ -3,10 +3,14 @@
 appearance: light
 preferences:
   note_open_mode: read
-note: |-
-  # Release plan
+generate:
+  - path: Notes/Release.md
+    kind: text
+    text: &original |-
+      # Release plan
 
-  See [the draft](missing-release.md).
+      See [the draft](missing-release.md).
+open: Notes/Release.md
 region: [0, 0, 1366, 768]
 ready_text: Release plan
 steps:
@@ -24,14 +28,20 @@ steps:
     click_word: {word: Document, below: Check}
     wait: 0.8
     text: missing-release.md
+    vault_text:
+      Notes/Release.md: *original
   - id: close-source-location
     keys: [Escape]
     wait: 0.4
   - id: open-edit
     keys: [e]
-    mods: [ctrl, shift]
+    mods: [ctrl]
     wait: 0.8
     text: missing-release.md
+  # Keep the normal focus-loss save and the idle autosave from committing the
+  # edit, so the disk and the visible buffer are distinct for the assertion.
+  - id: refuse-folder-writes
+    vault_chmod: {Notes: '555'}
   - id: select-source
     keys: [a]
     mods: [ctrl]
@@ -52,7 +62,6 @@ steps:
     wait: 0.8
     text: No issues found
     vault_text:
-      scenario.md: |-
-        # Release plan
-
-        See [the draft](missing-release.md).
+      Notes/Release.md: *original
+  - id: restore-folder-permissions
+    vault_chmod: {Notes: '755'}
