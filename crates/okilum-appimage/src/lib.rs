@@ -3749,6 +3749,8 @@ trace_stage shell-start
         assert_eq!(
             synced,
             vec![
+                stage.join("apply-interrupted.tmp"),
+                stage.clone(),
                 stage.join("apply-state.tmp"),
                 dir.path().to_path_buf(),
                 target.clone(),

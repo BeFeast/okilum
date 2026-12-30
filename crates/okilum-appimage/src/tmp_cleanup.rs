@@ -196,6 +196,11 @@ fn read_small_owned_file(
 
 /// Prove by content that `cand_fd` is an extracted Okilum AppImage owned by
 /// `expected_uid` on the same device, without following any symlinks.
+///
+/// In a real AppDir built by `scripts/appimage/build.sh` (`linuxdeploy`),
+/// root `okilum.desktop` is a symlink to `usr/share/applications/okilum.desktop`,
+/// so we inspect the regular file `usr/share/applications/okilum.desktop` via
+/// confined directory opens (`openat2`) without following any symlinks.
 fn is_okilum_extraction(
     cand_fd: RawFd,
     expected_uid: u32,
@@ -203,21 +208,6 @@ fn is_okilum_extraction(
     now: SystemTime,
     min_age: Duration,
 ) -> bool {
-    let Some(desktop) = read_small_owned_file(
-        cand_fd,
-        c"okilum.desktop",
-        expected_uid,
-        expected_dev,
-        false,
-    ) else {
-        return false;
-    };
-    if !desktop.contains("Name=Okilum")
-        || !desktop.contains("Exec=okilum")
-        || !desktop.contains("StartupWMClass=okilum")
-    {
-        return false;
-    }
     let Some(apprun) = read_small_owned_file(cand_fd, c"AppRun", expected_uid, expected_dev, true)
     else {
         return false;
@@ -232,6 +222,39 @@ fn is_okilum_extraction(
         return false;
     };
     if usr_st.st_uid != expected_uid || usr_st.st_dev != expected_dev {
+        return false;
+    }
+    let Some(share_fd) = open_dir_nofollow(usr_fd.as_raw_fd(), c"share") else {
+        return false;
+    };
+    let Some(share_st) = fstat_fd(share_fd.as_raw_fd()) else {
+        return false;
+    };
+    if share_st.st_uid != expected_uid || share_st.st_dev != expected_dev {
+        return false;
+    }
+    let Some(apps_fd) = open_dir_nofollow(share_fd.as_raw_fd(), c"applications") else {
+        return false;
+    };
+    let Some(apps_st) = fstat_fd(apps_fd.as_raw_fd()) else {
+        return false;
+    };
+    if apps_st.st_uid != expected_uid || apps_st.st_dev != expected_dev {
+        return false;
+    }
+    let Some(desktop) = read_small_owned_file(
+        apps_fd.as_raw_fd(),
+        c"okilum.desktop",
+        expected_uid,
+        expected_dev,
+        false,
+    ) else {
+        return false;
+    };
+    if !desktop.contains("Name=Okilum")
+        || !desktop.contains("Exec=okilum")
+        || !desktop.contains("StartupWMClass=okilum")
+    {
         return false;
     }
     let Some(bin_fd) = open_dir_nofollow(usr_fd.as_raw_fd(), c"bin") else {
@@ -272,12 +295,38 @@ fn is_vanished(err: &std::io::Error) -> bool {
     err.kind() == ErrorKind::NotFound || err.raw_os_error() == Some(libc::ESRCH)
 }
 
+struct InUseSnapshot {
+    paths: Vec<PathBuf>,
+    cmdlines: Vec<Vec<u8>>,
+}
+
+fn is_permission_denied(err: &std::io::Error) -> bool {
+    err.kind() == ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM))
+}
+
+fn read_nondumpable_cmdline(pid_dir: &Path, cmdlines: &mut Vec<Vec<u8>>) -> bool {
+    match fs::read(pid_dir.join("cmdline")) {
+        Ok(bytes) => {
+            if !bytes.is_empty() {
+                cmdlines.push(bytes);
+            }
+            true
+        }
+        Err(err) if is_vanished(&err) => true,
+        Err(_) => false,
+    }
+}
+
 /// Collect all paths referenced by running processes of `expected_uid` via
-/// `exe`, `cwd`, open `fd/*`, and `maps`. Returns `None` if `/proc` cannot be
-/// inspected safely (fail closed: keep everything).
-fn collect_in_use_paths(proc_root: &Path, expected_uid: u32) -> Option<Vec<PathBuf>> {
+/// `exe`, `cwd`, open `fd/*`, and `maps`. Non-dumpable processes owned by the
+/// same user (e.g. `gpg-agent`, `ssh-agent`, `sshd-session`, whose `exe`
+/// returns `EACCES`/`EPERM`) are judged by their readable `cmdline` only; an
+/// unreadable `cmdline` or unreadable `/proc` fails closed (keep everything).
+fn collect_in_use_paths(proc_root: &Path, expected_uid: u32) -> Option<InUseSnapshot> {
     let entries = fs::read_dir(proc_root).ok()?;
     let mut paths = Vec::new();
+    let mut cmdlines = Vec::new();
     if let Some(appdir) = std::env::var_os("APPDIR") {
         paths.push(PathBuf::from(appdir));
     }
@@ -298,12 +347,23 @@ fn collect_in_use_paths(proc_root: &Path, expected_uid: u32) -> Option<Vec<PathB
         if meta.uid() != expected_uid {
             continue;
         }
+        let mut nondumpable = false;
         for link_name in ["exe", "cwd"] {
             match fs::read_link(pid_dir.join(link_name)) {
                 Ok(target) => paths.push(strip_deleted_suffix(target)),
                 Err(err) if is_vanished(&err) => {}
+                Err(err) if is_permission_denied(&err) => {
+                    if !read_nondumpable_cmdline(&pid_dir, &mut cmdlines) {
+                        return None;
+                    }
+                    nondumpable = true;
+                    break;
+                }
                 Err(_) => return None,
             }
+        }
+        if nondumpable {
+            continue;
         }
         match fs::read_dir(pid_dir.join("fd")) {
             Ok(fds) => {
@@ -314,12 +374,28 @@ fn collect_in_use_paths(proc_root: &Path, expected_uid: u32) -> Option<Vec<PathB
                     match fs::read_link(fd_entry.path()) {
                         Ok(target) => paths.push(strip_deleted_suffix(target)),
                         Err(err) if is_vanished(&err) => {}
+                        Err(err) if is_permission_denied(&err) => {
+                            if !read_nondumpable_cmdline(&pid_dir, &mut cmdlines) {
+                                return None;
+                            }
+                            nondumpable = true;
+                            break;
+                        }
                         Err(_) => return None,
                     }
                 }
             }
             Err(err) if is_vanished(&err) => {}
+            Err(err) if is_permission_denied(&err) => {
+                if !read_nondumpable_cmdline(&pid_dir, &mut cmdlines) {
+                    return None;
+                }
+                nondumpable = true;
+            }
             Err(_) => return None,
+        }
+        if nondumpable {
+            continue;
         }
         match fs::read_to_string(pid_dir.join("maps")) {
             Ok(maps) => {
@@ -336,15 +412,31 @@ fn collect_in_use_paths(proc_root: &Path, expected_uid: u32) -> Option<Vec<PathB
                 }
             }
             Err(err) if is_vanished(&err) => {}
+            Err(err) if is_permission_denied(&err) => {
+                if !read_nondumpable_cmdline(&pid_dir, &mut cmdlines) {
+                    return None;
+                }
+            }
             Err(_) => return None,
         }
     }
-    Some(paths)
+    Some(InUseSnapshot { paths, cmdlines })
 }
 
-fn is_path_in_use(raw_path: &Path, canonical_path: Option<&Path>, in_use: &[PathBuf]) -> bool {
-    in_use.iter().any(|p| {
+fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn is_path_in_use(raw_path: &Path, canonical_path: Option<&Path>, in_use: &InUseSnapshot) -> bool {
+    if in_use.paths.iter().any(|p| {
         p.starts_with(raw_path) || canonical_path.is_some_and(|canon| p.starts_with(canon))
+    }) {
+        return true;
+    }
+    let raw_bytes = raw_path.as_os_str().as_bytes();
+    let canon_bytes = canonical_path.map(|c| c.as_os_str().as_bytes());
+    in_use.cmdlines.iter().any(|cmd| {
+        bytes_contain(cmd, raw_bytes) || canon_bytes.is_some_and(|cb| bytes_contain(cmd, cb))
     })
 }
 
@@ -705,12 +797,34 @@ exec \"$APPDIR/usr/bin/okilum\" \"$@\"
         );
     }
 
+    /// Build a fixture matching a real Okilum AppDir produced by
+    /// `scripts/appimage/build.sh` (`linuxdeploy`): regular `AppRun`,
+    /// `SOURCE_SHA`, `usr/share/applications/okilum.desktop`,
+    /// `usr/share/icons/hicolor/scalable/apps/okilum.svg`, `usr/bin/okilum`,
+    /// and root symlinks `okilum.desktop`, `okilum.svg`, and `.DirIcon`.
     fn create_okilum_extraction(parent: &Path, name: &str, age: Duration) -> PathBuf {
         let root = parent.join(name);
         let usr_bin = root.join("usr/bin");
+        let usr_apps = root.join("usr/share/applications");
+        let usr_icons = root.join("usr/share/icons/hicolor/scalable/apps");
         fs::create_dir_all(&usr_bin).unwrap();
+        fs::create_dir_all(&usr_apps).unwrap();
+        fs::create_dir_all(&usr_icons).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::write(root.join("okilum.desktop"), SAMPLE_DESKTOP).unwrap();
+        fs::write(usr_apps.join("okilum.desktop"), SAMPLE_DESKTOP).unwrap();
+        fs::write(usr_icons.join("okilum.svg"), b"<svg/>").unwrap();
+        fs::write(root.join("SOURCE_SHA"), format!("{}\n", "a".repeat(40))).unwrap();
+        symlink(
+            "usr/share/applications/okilum.desktop",
+            root.join("okilum.desktop"),
+        )
+        .unwrap();
+        symlink(
+            "usr/share/icons/hicolor/scalable/apps/okilum.svg",
+            root.join("okilum.svg"),
+        )
+        .unwrap();
+        symlink("okilum.svg", root.join(".DirIcon")).unwrap();
         let apprun = root.join("AppRun");
         fs::write(&apprun, SAMPLE_APPRUN).unwrap();
         fs::set_permissions(&apprun, fs::Permissions::from_mode(0o755)).unwrap();
@@ -718,6 +832,7 @@ exec \"$APPDIR/usr/bin/okilum\" \"$@\"
         fs::write(&bin, b"\x7fELFokilum-test-binary").unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
         set_dir_mtime_ago(&usr_bin, age);
+        set_dir_mtime_ago(&usr_apps, age);
         set_dir_mtime_ago(&root, age);
         root
     }
@@ -838,7 +953,10 @@ exec \"$APPDIR/usr/bin/okilum\" \"$@\"
             "top-level symlink must not be removed"
         );
         assert!(
-            outside_target.is_dir() && outside_target.join("okilum.desktop").is_file(),
+            outside_target.is_dir()
+                && outside_target
+                    .join("usr/share/applications/okilum.desktop")
+                    .is_file(),
             "top-level symlink target and its contents must stay intact"
         );
         assert_eq!(
@@ -898,16 +1016,31 @@ exec \"$APPDIR/usr/bin/okilum\" \"$@\"
         // Other AppImage (different desktop file).
         let other_app = create_okilum_extraction(dir.path(), &valid_name("Other1"), age);
         fs::write(
-            other_app.join("okilum.desktop"),
+            other_app.join("usr/share/applications/okilum.desktop"),
             "[Desktop Entry]\nName=OtherApp\nExec=other\n",
         )
         .unwrap();
         set_dir_mtime_ago(&other_app, age);
 
-        // Missing okilum.desktop.
+        // Missing usr/share/applications/okilum.desktop, even if root okilum.desktop
+        // symlink points to an outside Okilum desktop file (must not follow symlink).
+        let outside_desktop = outside.path().join("okilum.desktop");
+        fs::write(&outside_desktop, SAMPLE_DESKTOP).unwrap();
         let no_desktop = create_okilum_extraction(dir.path(), &valid_name("NoDsk1"), age);
+        fs::remove_file(no_desktop.join("usr/share/applications/okilum.desktop")).unwrap();
         fs::remove_file(no_desktop.join("okilum.desktop")).unwrap();
+        symlink(&outside_desktop, no_desktop.join("okilum.desktop")).unwrap();
         set_dir_mtime_ago(&no_desktop, age);
+
+        // usr/share/applications/okilum.desktop itself is a symlink to outside.
+        let sym_desktop = create_okilum_extraction(dir.path(), &valid_name("SymDsk"), age);
+        fs::remove_file(sym_desktop.join("usr/share/applications/okilum.desktop")).unwrap();
+        symlink(
+            &outside_desktop,
+            sym_desktop.join("usr/share/applications/okilum.desktop"),
+        )
+        .unwrap();
+        set_dir_mtime_ago(&sym_desktop, age);
 
         // AppRun doesn't reference usr/bin/okilum.
         let bad_apprun = create_okilum_extraction(dir.path(), &valid_name("BadRun"), age);
@@ -933,7 +1066,8 @@ exec \"$APPDIR/usr/bin/okilum\" \"$@\"
         );
         assert_eq!(removed, 1, "only genuine Okilum extraction may be removed");
         assert!(!control.exists());
-        for kept in [other_app, no_desktop, bad_apprun, sym_bin] {
+        assert!(outside_desktop.is_file());
+        for kept in [other_app, no_desktop, sym_desktop, bad_apprun, sym_bin] {
             assert!(
                 kept.is_dir(),
                 "unproven folder must be kept: {}",
@@ -1102,7 +1236,9 @@ exec \"$APPDIR/usr/bin/okilum\" \"$@\"
         assert!(!clean_sibling.exists());
         assert!(
             with_foreign.is_dir()
-                && with_foreign.join("okilum.desktop").is_file()
+                && with_foreign
+                    .join("usr/share/applications/okilum.desktop")
+                    .is_file()
                 && with_foreign.join("AppRun").is_file()
                 && foreign_leaf.is_file(),
             "candidate with a foreign-owned leaf must be kept completely intact (nothing partially deleted)"
@@ -1147,11 +1283,17 @@ exec \"$APPDIR/usr/bin/okilum\" \"$@\"
         assert_eq!(removed, 1, "only the unmounted candidate may be removed");
         assert!(!unmounted.exists());
         assert!(
-            with_bind_under.is_dir() && with_bind_under.join("okilum.desktop").is_file(),
+            with_bind_under.is_dir()
+                && with_bind_under
+                    .join("usr/share/applications/okilum.desktop")
+                    .is_file(),
             "candidate with a bind mount under it must be kept intact"
         );
         assert!(
-            with_mount_at.is_dir() && with_mount_at.join("okilum.desktop").is_file(),
+            with_mount_at.is_dir()
+                && with_mount_at
+                    .join("usr/share/applications/okilum.desktop")
+                    .is_file(),
             "candidate that is itself a mount point must be kept intact"
         );
 
@@ -1170,5 +1312,121 @@ exec \"$APPDIR/usr/bin/okilum\" \"$@\"
             0
         );
         assert!(unmounted2.is_dir());
+    }
+
+    #[test]
+    fn nondumpable_fake_proc_removes_dead_sibling_and_keeps_cmdline_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc_dir = tempfile::tempdir().unwrap();
+        let age = Duration::from_secs(3600);
+
+        let named_in_cmd = create_okilum_extraction(dir.path(), &valid_name("NdKeep"), age);
+        let dead_sibling = create_okilum_extraction(dir.path(), &valid_name("NdDead"), age);
+
+        // Fake non-dumpable process (e.g. gpg-agent): fd/maps are EACCES (0o000),
+        // cmdline is readable and mentions `named_in_cmd`.
+        let p201 = proc_dir.path().join("201");
+        fs::create_dir_all(p201.join("fd")).unwrap();
+        symlink("/usr/bin/gpg-agent", p201.join("exe")).unwrap();
+        symlink("/", p201.join("cwd")).unwrap();
+        fs::write(p201.join("maps"), "").unwrap();
+        fs::write(
+            p201.join("cmdline"),
+            format!("/usr/bin/gpg-agent\0--dir={}\0", named_in_cmd.display()),
+        )
+        .unwrap();
+        fs::set_permissions(p201.join("fd"), fs::Permissions::from_mode(0o000)).unwrap();
+
+        let removed = cleanup_in_as_uid(
+            dir.path(),
+            proc_dir.path(),
+            my_uid(),
+            SystemTime::now(),
+            DEFAULT_MIN_AGE,
+        );
+        assert_eq!(
+            removed, 1,
+            "non-dumpable process must not block dead sibling removal"
+        );
+        assert!(!dead_sibling.exists());
+        assert!(
+            named_in_cmd.is_dir(),
+            "candidate named in non-dumpable process cmdline must be kept"
+        );
+
+        // If cmdline itself is unreadable (0o000), fail closed and keep everything.
+        let dead_sibling2 = create_okilum_extraction(dir.path(), &valid_name("NdFcl2"), age);
+        fs::set_permissions(p201.join("cmdline"), fs::Permissions::from_mode(0o000)).unwrap();
+        let removed2 = cleanup_in_as_uid(
+            dir.path(),
+            proc_dir.path(),
+            my_uid(),
+            SystemTime::now(),
+            DEFAULT_MIN_AGE,
+        );
+        fs::set_permissions(p201.join("cmdline"), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(p201.join("fd"), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(removed2, 0, "unreadable cmdline must fail closed");
+        assert!(dead_sibling2.is_dir());
+    }
+
+    #[test]
+    fn nondumpable_real_proc_child_does_not_block_cleanup_and_keeps_cmdline_match() {
+        use std::process::{Command, Stdio};
+
+        let dir = tempfile::tempdir().unwrap();
+        let age = Duration::from_secs(3600);
+        let named_in_cmd = create_okilum_extraction(dir.path(), &valid_name("RlKeep"), age);
+        let dead_sibling = create_okilum_extraction(dir.path(), &valid_name("RlDead"), age);
+
+        // Spawn a real child that sets PR_SET_DUMPABLE=0 (4) after exec,
+        // mirroring gpg-agent/ssh-agent on a real Linux desktop.
+        let mut child = Command::new("python3")
+            .args([
+                "-c",
+                "import ctypes, time; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); time.sleep(30)",
+            ])
+            .arg(named_in_cmd.as_os_str())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let child_exe = PathBuf::from(format!("/proc/{}/exe", child.id()));
+        // Positive control: wait until /proc/<pid>/exe returns EACCES/EPERM.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Err(err) = fs::read_link(&child_exe) {
+                if is_permission_denied(&err) {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            fs::read_link(&child_exe).is_err_and(|e| is_permission_denied(&e)),
+            "positive control: child /proc/<pid>/exe must return PermissionDenied"
+        );
+
+        let removed = cleanup_in_as_uid_with_mountinfo(
+            dir.path(),
+            Path::new("/proc"),
+            Path::new("/proc/self/mountinfo"),
+            my_uid(),
+            SystemTime::now(),
+            DEFAULT_MIN_AGE,
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert_eq!(
+            removed, 1,
+            "real non-dumpable child must not block dead sibling removal"
+        );
+        assert!(!dead_sibling.exists());
+        assert!(
+            named_in_cmd.is_dir(),
+            "candidate named in real non-dumpable child cmdline must be kept"
+        );
     }
 }
