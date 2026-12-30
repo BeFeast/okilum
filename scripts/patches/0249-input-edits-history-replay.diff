@@ -8,7 +8,7 @@ diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/st
 +    history_replay: bool,
      edits: Vec<(InputEdit, Rope)>,
  }
- 
+
  impl InputEditsEvent {
 +    /// Whether this change was emitted while replaying undo or redo.
 +    pub fn is_history_replay(&self) -> bool {
@@ -44,7 +44,7 @@ diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/st
          cx.emit(InputEvent::Change);
 @@ -5279,6 +5288,14 @@
      }
- 
+
      fn replay_history(&mut self, undo: bool, window: &mut Window, cx: &mut Context<Self>) {
 +        // Capture the origin on the event itself, before queued delivery.
 +        // replaying_history only controls normalization for token-aware inputs.
@@ -59,7 +59,7 @@ diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/st
              return;
 @@ -13182,6 +13199,48 @@
      }
- 
+
      #[gpui::test]
 +    fn input_edits_report_replay_even_for_autoformat_backspace(cx: &mut TestAppContext) {
 +        cx.update(crate::init);
