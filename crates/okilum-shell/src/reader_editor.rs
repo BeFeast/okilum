@@ -1474,6 +1474,7 @@ impl Reader {
                 if resolved.status != "resolved" && !this.save_source(cx) {
                     return;
                 }
+                this.dismiss_link_click_notices(window, cx);
                 match resolved.status {
                     "resolved" => this.open_note_at(
                         &resolved.candidates[0],
@@ -1497,7 +1498,6 @@ impl Reader {
                             .collect();
                     }
                     _ => {
-                        this.pane.link_choices.clear();
                         this.set_link_click_notice(
                             resolved.reason.unwrap_or("No document matches this link."),
                         );

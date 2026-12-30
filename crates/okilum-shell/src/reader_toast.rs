@@ -74,6 +74,7 @@ pub(super) fn notice_text([own, other]: &[Option<Notice>; 2]) -> Option<String> 
 impl Reader {
     pub(super) fn set_link_click_notice(&mut self, text: impl Into<String>) {
         self.link_click_notice = Some(text.into().into());
+        self.pane.link_choices.clear();
     }
 
     pub(super) fn dismiss_link_click_notices(
@@ -81,11 +82,11 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let cleared = self.link_click_notice.take().is_some()
-            || self
-                .split
-                .as_mut()
-                .is_some_and(|s| s.other.link_click_notice.take().is_some());
+        let mut cleared = self.link_click_notice.take().is_some();
+        if let Some(split) = self.split.as_mut() {
+            cleared |= split.other.link_click_notice.take().is_some();
+            split.other.link_choices.clear();
+        }
         if !cleared {
             return;
         }

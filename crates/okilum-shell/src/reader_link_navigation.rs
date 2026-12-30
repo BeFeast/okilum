@@ -26,6 +26,9 @@ pub(super) fn handle_link_to(
     window: &mut Window,
     cx: &mut App,
 ) {
+    if let Some(entity) = entity.upgrade() {
+        entity.update(cx, |this, cx| this.dismiss_link_click_notices(window, cx));
+    }
     // Remote Markdown never enters local prepared-link navigation, writer state
     // or history. Rewritten links use captured source identity, not diagnostics.
     let remote = entity.upgrade().map_or_else(
@@ -55,9 +58,6 @@ pub(super) fn handle_link_to(
             });
         }
         return;
-    }
-    if let Some(entity) = entity.upgrade() {
-        entity.update(cx, |this, cx| this.dismiss_link_click_notices(window, cx));
     }
     if let Some(entity) = entity.upgrade() {
         let landed = entity.update(cx, |this, cx| {
@@ -181,7 +181,6 @@ pub(super) fn handle_link_to(
         if let Some(entity) = entity.upgrade() {
             entity.update(cx, |this, cx| {
                 this.set_link_click_notice(okilum_core::document_links::decode(reason));
-                this.pane.link_choices.clear();
                 cx.notify();
             });
         }
