@@ -93,6 +93,28 @@ impl Reader {
         self.pane.deleted_note.is_some() && target != Some(self.pane.current_rel.as_str())
     }
 
+    pub(crate) fn ask_leaving_deleted_note_for(
+        &mut self,
+        rel: &str,
+        retry: Continue,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.deleted_note_asking {
+            return;
+        }
+        let (flag, guard) = crate::reader_instance::pending_flag();
+        let nav = &mut self.pane.navigation;
+        nav.preparing_note = Some((nav.preparation_generation, rel.to_owned(), flag));
+        let retry = Box::new(
+            move |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| {
+                let _guard = guard;
+                retry(this, w, cx);
+            },
+        );
+        self.ask_leaving_deleted_note(retry, window, cx);
+    }
+
     /// Ask before a deleted note's contents are left behind; `retry` runs the
     /// navigation once the person has decided to save them or not.
     pub(crate) fn ask_leaving_deleted_note(

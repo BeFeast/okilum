@@ -1131,14 +1131,21 @@ mod update_restart_round2 {
     /// step that `capture` + `--reopen` preserve the target:
     /// - at least once from "OK" until `is_shown` becomes true,
     /// - exactly once once `is_shown` is true (and never in `--reopen` then).
+    ///
     /// Returns `(steps_run, saw_both_overlap)`.
-    fn step_until_shown(
+    fn step_until_shown_with(
         dispatcher: &gpui::TestDispatcher,
         cx: &mut gpui::TestAppContext,
         root: &std::path::Path,
         note: Option<&str>,
         label: &str,
         mut is_shown: impl FnMut(&mut gpui::App) -> bool,
+        mut on_step: impl FnMut(
+            usize,
+            &[okilum_shell::reader_loading_fixture::reader_update_restart::Window],
+            &[Request],
+            &mut gpui::App,
+        ),
     ) -> (usize, bool) {
         let mut saw_overlap = false;
         let mut steps = 0usize;
@@ -1147,6 +1154,7 @@ mod update_restart_round2 {
             let (captured, reopen, shown) = cx.update(|cx| {
                 let (captured, reopen) = probe_restart(cx);
                 let shown = is_shown(cx);
+                on_step(steps, &captured, &reopen, cx);
                 (captured, reopen, shown)
             });
             let cap_count = captured
@@ -1188,6 +1196,17 @@ mod update_restart_round2 {
             }
         }
         panic!("{label}: exceeded 2000 steps without reaching shown state");
+    }
+
+    fn step_until_shown(
+        dispatcher: &gpui::TestDispatcher,
+        cx: &mut gpui::TestAppContext,
+        root: &std::path::Path,
+        note: Option<&str>,
+        label: &str,
+        is_shown: impl FnMut(&mut gpui::App) -> bool,
+    ) -> (usize, bool) {
+        step_until_shown_with(dispatcher, cx, root, note, label, is_shown, |_, _, _, _| {})
     }
 
     fn seeded_cx(seed: u64) -> (gpui::TestDispatcher, gpui::TestAppContext) {
@@ -1248,53 +1267,7 @@ mod update_restart_round2 {
                 queue.restart();
             }
 
-            // 2. New single-file window (Repair 2 — red on fccdde5e6!).
-            {
-                quit_cancelled();
-                let (dispatcher, mut cx) = seeded_cx(seed);
-                let fixture = tempfile::tempdir().unwrap();
-                let state = fixture.path().join("state");
-                let folder = fixture.path().join("SingleDir");
-                std::fs::create_dir_all(&folder).unwrap();
-                let folder = folder.canonicalize().unwrap();
-                let file = folder.join("solo.md");
-                std::fs::write(&file, "# Solo").unwrap();
-                let Instance::Primary(lock, rx) =
-                    connect_reserved(state.clone(), bare_intent(), None).unwrap()
-                else {
-                    panic!("primary");
-                };
-                let queue = Queue::new(lock, rx);
-                cx.update(|cx| {
-                    reader_startup_fixture::test_init(cx);
-                    reader_startup_fixture::install_open(cx);
-                    reader_startup_fixture::install_ui_state(&state, cx);
-                    reader_startup_fixture::set_test_session_directory(state.clone(), cx);
-                    queue.clone().serve(cx, dispatch_request);
-                });
-                let mut req = bare_intent();
-                req.open_path = Some(file.clone());
-                req.single_file = true;
-                assert!(matches!(
-                    connect_reserved(state.clone(), req, None).unwrap(),
-                    Instance::Forwarded
-                ));
-                step_until_shown(
-                    &dispatcher,
-                    &mut cx,
-                    &folder,
-                    Some("solo.md"),
-                    &format!("single_file(seed={seed})"),
-                    |cx| {
-                        let snaps = reader_startup_fixture::reader_snapshots(cx);
-                        snaps.len() == 1 && snaps[0].current_rel == "solo.md"
-                    },
-                );
-                cx.quit();
-                queue.restart();
-            }
-
-            // 3. Note in an open vault + non-Markdown file in an open vault.
+            // 2. Note in an open vault + non-Markdown file in an open vault.
             {
                 quit_cancelled();
                 let (dispatcher, mut cx) = seeded_cx(seed);
@@ -1374,6 +1347,68 @@ mod update_restart_round2 {
     }
 
     #[test]
+    fn r5_single_file_window_preserved_until_registered() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for seed in [1u64, 7, 42] {
+            quit_cancelled();
+            let (dispatcher, mut cx) = seeded_cx(seed);
+            let fixture = tempfile::tempdir().unwrap();
+            let state = fixture.path().join("state");
+            let folder = fixture.path().join("SingleDir");
+            std::fs::create_dir_all(&folder).unwrap();
+            let folder = folder.canonicalize().unwrap();
+            let file = folder.join("solo.md");
+            std::fs::write(&file, "# Solo").unwrap();
+            let Instance::Primary(lock, rx) =
+                connect_reserved(state.clone(), bare_intent(), None).unwrap()
+            else {
+                panic!("primary");
+            };
+            let queue = Queue::new(lock, rx);
+            cx.update(|cx| {
+                reader_open_fixture::test_init(cx);
+                reader_startup_fixture::install_open(cx);
+                reader_startup_fixture::install_ui_state(&state, cx);
+                reader_startup_fixture::set_test_session_directory(state.clone(), cx);
+                queue.clone().serve(cx, dispatch_request);
+            });
+            let mut req = bare_intent();
+            req.open_path = Some(file.clone());
+            req.single_file = true;
+            assert!(matches!(
+                connect_reserved(state.clone(), req, None).unwrap(),
+                Instance::Forwarded
+            ));
+            let mut saw_unregistered_reopen = 0usize;
+            step_until_shown_with(
+                &dispatcher,
+                &mut cx,
+                &folder,
+                Some("solo.md"),
+                &format!("single_file(seed={seed})"),
+                |cx| {
+                    let snaps = reader_startup_fixture::reader_snapshots(cx);
+                    snaps.len() == 1 && snaps[0].current_rel == "solo.md"
+                },
+                |_, _, reopen, cx| {
+                    if cx.windows().len() == 1
+                        && reader_startup_fixture::reader_snapshots(cx).is_empty()
+                        && reopen_has(reopen, &folder, Some("solo.md"))
+                    {
+                        saw_unregistered_reopen += 1;
+                    }
+                },
+            );
+            assert!(
+                saw_unregistered_reopen >= 1,
+                "single_file(seed={seed}): must observe at least one step with window open, unregistered Reader, and request in --reopen"
+            );
+            cx.quit();
+            queue.restart();
+        }
+    }
+
+    #[test]
     fn r4_repair1_restart_during_vault_scan_restores_shown_document() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for seed in [1u64, 5, 19] {
@@ -1388,8 +1423,10 @@ mod update_restart_round2 {
                 std::fs::write(vault.join("first.md"), "# First").unwrap();
                 std::fs::write(vault.join("second.md"), "# Second").unwrap();
                 std::fs::write(vault.join("plain.txt"), "plain text").unwrap();
+                let (release_scan, hold_scan) = async_channel::bounded::<()>(1);
+                let mut release_scan = Some(release_scan);
                 cx.update(|cx| {
-                    reader_startup_fixture::test_init(cx);
+                    reader_open_fixture::test_init(cx);
                     reader_startup_fixture::install_open(cx);
                     reader_startup_fixture::install_ui_state(&state, cx);
                     reader_startup_fixture::set_test_session_directory(state.clone(), cx);
@@ -1399,18 +1436,21 @@ mod update_restart_round2 {
                             note: Some("first.md".into()),
                             session_directory: Some(state.clone()),
                             cache_base_override: Some(fixture.path().join("cache")),
+                            preparation_hold: Some(hold_scan),
                             ..Default::default()
                         },
                         cx,
                     );
                 });
-                // Step until first.md is published (vault scan may still be active!),
-                // then immediately navigate to `target` and verify every step during
-                // the rest of the scan captures `target` (never reverts to first.md).
                 let mut switched = false;
-                for _ in 0..500 {
+                let mut active_checks = 0usize;
+                for _ in 0..1_000 {
                     let snaps = cx.update(|cx| reader_startup_fixture::reader_snapshots(cx));
-                    if !switched && snaps.len() == 1 && snaps[0].current_rel == "first.md" {
+                    if !switched
+                        && snaps.len() == 1
+                        && snaps[0].document_ready
+                        && snaps[0].current_rel == "first.md"
+                    {
                         cx.update(|cx| {
                             let window = cx.windows()[0];
                             reader_startup_fixture::navigate(window, target, cx);
@@ -1418,28 +1458,37 @@ mod update_restart_round2 {
                         switched = true;
                     }
                     if switched {
-                        let selected = cx.update(|cx| {
-                            reader_open_fixture::reader_of(&vault, cx)
+                        let (selected, scan_active) = cx.update(|cx| {
+                            let sel = reader_open_fixture::reader_of(&vault, cx)
                                 .and_then(|r| r.upgrade())
-                                .map(|r| r.read(cx).selected_file().to_owned())
+                                .map(|r| r.read(cx).selected_file().to_owned());
+                            let snaps = reader_startup_fixture::reader_snapshots(cx);
+                            let active = snaps.len() == 1 && snaps[0].load_phase.is_none();
+                            (sel, active)
                         });
-                        if selected.as_deref() == Some(target) {
+                        if selected.as_deref() == Some(target) && scan_active {
+                            active_checks += 1;
                             let captured = cx.update(|cx| {
                                 okilum_shell::reader_loading_fixture::reader_update_restart::capture(cx)
                             });
                             assert!(
                                 captured_has(&captured, &vault, Some(target)),
-                                "Repair 1 (seed={seed}, target={target}): restart during scan captured wrong doc: {captured:?}"
+                                "Repair 1 (seed={seed}, target={target}): restart during active scan captured wrong doc: {captured:?}"
                             );
+                            if active_checks >= 2 {
+                                if let Some(tx) = release_scan.take() {
+                                    let _ = tx.try_send(());
+                                }
+                            }
                         }
                     }
                     if !dispatcher.tick(false) {
                         cx.executor().advance_clock(Duration::from_millis(50));
                         if switched
+                            && release_scan.is_none()
                             && cx.update(|cx| {
-                                reader_open_fixture::reader_of(&vault, cx)
-                                    .and_then(|r| r.upgrade())
-                                    .is_some_and(|r| r.read(cx).selected_file() == target)
+                                let snaps = reader_startup_fixture::reader_snapshots(cx);
+                                snaps.len() == 1 && snaps[0].load_phase.is_some()
                             })
                         {
                             break;
@@ -1447,6 +1496,10 @@ mod update_restart_round2 {
                     }
                 }
                 assert!(switched, "control: switched to {target}");
+                assert!(
+                    active_checks > 0,
+                    "Repair 1 (seed={seed}, {target}): scan must still be active while {target} is shown"
+                );
                 cx.quit();
             }
         }
@@ -1505,8 +1558,23 @@ mod update_restart_round2 {
                     Instance::Forwarded
                 ));
                 if refuse_exit {
-                    drain_timers(&mut cx, 30);
-                    let (captured, reopen) = cx.update(probe_restart);
+                    let mut saw_target_live = false;
+                    for _ in 0..400 {
+                        let (captured, reopen) = visual.update(|_, cx| probe_restart(cx));
+                        if captured_has(&captured, &vault, Some("asked.md"))
+                            || reopen_has(&reopen, &vault, Some("asked.md"))
+                        {
+                            saw_target_live = true;
+                        }
+                        if !dispatcher.tick(false) {
+                            visual.executor().advance_clock(Duration::from_millis(50));
+                        }
+                    }
+                    assert!(
+                        saw_target_live,
+                        "Repair 3 (refuse_exit, seed={seed}): request for asked.md must arrive and become live before refusal"
+                    );
+                    let (captured, reopen) = visual.update(|_, cx| probe_restart(cx));
                     assert!(
                         reopen.is_empty(),
                         "Repair 3 (refuse_exit, seed={seed}): refused exit left stale --reopen"
@@ -1515,6 +1583,13 @@ mod update_restart_round2 {
                         captured_has(&captured, &vault, Some("first.md"))
                             && !captured_has(&captured, &vault, Some("asked.md")),
                         "Repair 3 (refuse_exit, seed={seed}): refused exit must keep first.md, got {captured:?}"
+                    );
+                    let still_editing_text = editor.read_with(visual, |r| {
+                        r.is_editing() && r.input().read(r.cx()).value().contains("unsaved ")
+                    });
+                    assert!(
+                        still_editing_text,
+                        "Repair 3 (refuse_exit, seed={seed}): unsaved text must remain in the editor after refused exit"
                     );
                 } else {
                     step_until_shown(
@@ -1529,6 +1604,642 @@ mod update_restart_round2 {
                         },
                     );
                 }
+                cx.quit();
+                queue.restart();
+            }
+        }
+    }
+
+    fn draw_visual(visual: &mut gpui::VisualTestContext) {
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    fn click_selector(visual: &mut gpui::VisualTestContext, selector: &'static str) {
+        draw_visual(visual);
+        let bounds = visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} must be on screen"));
+        visual.simulate_click(bounds.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+    }
+
+    #[test]
+    fn r5_deleted_note_question_preserves_target_until_answered_or_cancelled() {
+        use gpui_component::WindowExt as _;
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (target, is_preview) in [("asked.md", false), ("plain.txt", true)] {
+            quit_cancelled();
+            let (dispatcher, mut cx) = seeded_cx(1);
+            let fixture = tempfile::tempdir().unwrap();
+            let state = fixture.path().join("state");
+            let vault = fixture.path().join("DeletedVault");
+            std::fs::create_dir_all(&vault).unwrap();
+            let vault = vault.canonicalize().unwrap();
+            std::fs::write(vault.join("first.md"), "# First\nonly copy\n").unwrap();
+            std::fs::write(vault.join("asked.md"), "# Asked\n").unwrap();
+            std::fs::write(vault.join("other.md"), "# Other\n").unwrap();
+            std::fs::write(vault.join("plain.txt"), "plain text\n").unwrap();
+            let Instance::Primary(lock, rx) =
+                connect_reserved(state.clone(), bare_intent(), None).unwrap()
+            else {
+                panic!("primary");
+            };
+            let queue = Queue::new(lock, rx);
+            cx.update(|cx| {
+                okilum_shell::reader_editor_fixture::test_init(cx);
+                reader_startup_fixture::install_open(cx);
+                reader_startup_fixture::install_ui_state(&state, cx);
+                reader_startup_fixture::set_test_session_directory(state.clone(), cx);
+            });
+            let (_editor, visual) = okilum_shell::reader_editor_fixture::EditorReader::open(
+                okilum_shell::reader_editor_fixture::Opts {
+                    vault: Some(vault.clone()),
+                    note: Some("first.md".into()),
+                    session_directory: Some(state.clone()),
+                    ..Default::default()
+                },
+                &mut cx,
+            );
+            visual.run_until_parked();
+            visual.update(|_, cx| queue.clone().serve(cx, dispatch_request));
+            // Delete first.md on disk so leaving it triggers the deleted-note question.
+            std::fs::remove_file(vault.join("first.md")).unwrap();
+
+            // 1. Send target -> question opens; target kept in every step while open.
+            let mut req = bare_intent();
+            req.vault = Some(vault.clone());
+            req.note = Some(target.into());
+            assert!(matches!(
+                connect_reserved(state.clone(), req, None).unwrap(),
+                Instance::Forwarded
+            ));
+            let mut dialog_open = false;
+            for step in 0..400 {
+                let (captured, reopen, has_dialog) = visual.update(|window, cx| {
+                    let (captured, reopen) = probe_restart(cx);
+                    (captured, reopen, window.has_active_dialog(cx))
+                });
+                assert!(
+                    captured_has(&captured, &vault, Some(target))
+                        || reopen_has(&reopen, &vault, Some(target)),
+                    "deleted-note({target}) step {step}: target lost before/during question (captured={captured:?}, reopen_len={})",
+                    reopen.len()
+                );
+                if has_dialog {
+                    assert!(
+                        captured_has(&captured, &vault, Some(target)) && reopen.is_empty(),
+                        "deleted-note({target}): while question is open, target must be in capture and not --reopen (captured={captured:?})"
+                    );
+                    dialog_open = true;
+                    break;
+                }
+                if !dispatcher.tick(false) {
+                    visual.executor().advance_clock(Duration::from_millis(50));
+                }
+            }
+            assert!(dialog_open, "deleted-note({target}): question must open");
+
+            // 2. A second request while the question is open must NOT overwrite the first target.
+            let mut second = bare_intent();
+            second.vault = Some(vault.clone());
+            second.note = Some("other.md".into());
+            assert!(matches!(
+                connect_reserved(state.clone(), second, None).unwrap(),
+                Instance::Forwarded
+            ));
+            for _ in 0..40 {
+                if !dispatcher.tick(false) {
+                    visual.executor().advance_clock(Duration::from_millis(20));
+                }
+            }
+            let (captured, reopen) = visual.update(|_, cx| probe_restart(cx));
+            assert!(
+                captured_has(&captured, &vault, Some(target))
+                    && !captured_has(&captured, &vault, Some("other.md"))
+                    && reopen.is_empty(),
+                "deleted-note({target}): second request while question open must not replace first target (captured={captured:?})"
+            );
+
+            // 3. Cancel clears target; restart restores first.md.
+            click_selector(visual, "deleted-note-cancel");
+            assert!(!visual.update(|window, cx| window.has_active_dialog(cx)));
+            let (captured, reopen) = visual.update(|_, cx| probe_restart(cx));
+            assert!(
+                reopen.is_empty()
+                    && captured_has(&captured, &vault, Some("first.md"))
+                    && !captured_has(&captured, &vault, Some(target)),
+                "deleted-note({target}): Cancel must drop target and restore first.md (captured={captured:?})"
+            );
+
+            // 4. Ask again and consent ("Don't Save") -> target opens once and is not in --reopen.
+            let mut req2 = bare_intent();
+            req2.vault = Some(vault.clone());
+            req2.note = Some(target.into());
+            assert!(matches!(
+                connect_reserved(state.clone(), req2, None).unwrap(),
+                Instance::Forwarded
+            ));
+            for _ in 0..400 {
+                if visual.update(|window, cx| window.has_active_dialog(cx)) {
+                    break;
+                }
+                if !dispatcher.tick(false) {
+                    visual.executor().advance_clock(Duration::from_millis(50));
+                }
+            }
+            assert!(visual.update(|window, cx| window.has_active_dialog(cx)));
+            click_selector(visual, "deleted-note-dont-save");
+            step_until_shown(
+                &dispatcher,
+                &mut cx,
+                &vault,
+                Some(target),
+                &format!("deleted_note_consent({target})"),
+                |cx| {
+                    if is_preview {
+                        reader_open_fixture::reader_of(&vault, cx)
+                            .and_then(|r| r.upgrade())
+                            .is_some_and(|r| r.read(cx).selected_file() == target)
+                    } else {
+                        let snaps = reader_startup_fixture::reader_snapshots(cx);
+                        snaps.len() == 1 && snaps[0].current_rel == target
+                    }
+                },
+            );
+            cx.quit();
+            queue.restart();
+        }
+    }
+
+    #[test]
+    fn r5_cancelled_single_file_load_releases_flight_hold() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        quit_cancelled();
+        let (dispatcher, cx) = seeded_cx(1);
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        let folder = fixture.path().join("CancelSingleDir");
+        std::fs::create_dir_all(&folder).unwrap();
+        let folder = folder.canonicalize().unwrap();
+        let file = folder.join("solo.md");
+        std::fs::write(&file, "# Solo").unwrap();
+        let Instance::Primary(lock, rx) =
+            connect_reserved(state.clone(), bare_intent(), None).unwrap()
+        else {
+            panic!("primary");
+        };
+        let queue = Queue::new(lock, rx);
+        let (_release_hold, hold) = async_channel::bounded::<()>(1);
+        cx.update(|cx| {
+            reader_open_fixture::test_init(cx);
+            reader_startup_fixture::install_open(cx);
+            reader_startup_fixture::install_ui_state(&state, cx);
+            reader_startup_fixture::set_test_session_directory(state.clone(), cx);
+            queue.clone().serve(cx, move |request, cx| {
+                let opts = Opts {
+                    vault: request.vault,
+                    open_path: request.path,
+                    note: request.note,
+                    session_directory: request.session_directory,
+                    single_file: request.single_file,
+                    validation_hold: Some(hold.clone()),
+                    ..Default::default()
+                };
+                let _ = reader_open_fixture::open_window(opts, cx);
+            });
+        });
+        let mut req = bare_intent();
+        req.open_path = Some(file.clone());
+        req.single_file = true;
+        assert!(matches!(
+            connect_reserved(state.clone(), req, None).unwrap(),
+            Instance::Forwarded
+        ));
+        let mut window_handle = None;
+        for _ in 0..400 {
+            let found = cx.update(|cx| {
+                let (_, reopen) = probe_restart(cx);
+                if cx.windows().len() == 1
+                    && reader_startup_fixture::reader_snapshots(cx).is_empty()
+                    && reopen_has(&reopen, &folder, Some("solo.md"))
+                {
+                    Some(cx.windows()[0])
+                } else {
+                    None
+                }
+            });
+            if found.is_some() {
+                window_handle = found;
+                break;
+            }
+            if !dispatcher.tick(false) {
+                cx.executor().advance_clock(Duration::from_millis(50));
+            }
+        }
+        let window_handle = window_handle.expect(
+            "control: must reach unregistered single-file window with active --reopen hold",
+        );
+        let mut visual = gpui::VisualTestContext::from_window(window_handle, &cx);
+        // Draw without `run_until_parked` so the background load stays active
+        // while we click the Cancel button.
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let bounds = visual
+            .debug_bounds("cancel-reader-loading")
+            .expect("cancel-reader-loading must be on screen while loading");
+        visual.simulate_click(bounds.center(), gpui::Modifiers::default());
+        for _ in 0..40 {
+            if !dispatcher.tick(false) {
+                visual.executor().advance_clock(Duration::from_millis(20));
+            }
+        }
+        let (win_count, snaps_len, reopen) = visual.update(|_, cx| {
+            let (_, reopen) = probe_restart(cx);
+            (
+                cx.windows().len(),
+                reader_startup_fixture::reader_snapshots(cx).len(),
+                reopen,
+            )
+        });
+        assert_eq!(win_count, 1, "cancelled window stays open");
+        assert_eq!(
+            snaps_len, 0,
+            "control: cancelled single-file load must not have registered"
+        );
+        assert!(
+            reopen.is_empty(),
+            "cancelled single-file load must release its flight hold (reopen_len={})",
+            reopen.len()
+        );
+        cx.quit();
+        queue.restart();
+    }
+
+    #[test]
+    fn r5_replace_vault_prompts_and_queued_note_through_step_helper() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for seed in [1u64, 7] {
+            // 1. replace_vault through step_until_shown.
+            {
+                quit_cancelled();
+                let (dispatcher, mut cx) = seeded_cx(seed);
+                let fixture = tempfile::tempdir().unwrap();
+                let state = fixture.path().join("state");
+                let v1 = fixture.path().join("RV1");
+                let v2 = fixture.path().join("RV2");
+                std::fs::create_dir_all(&v1).unwrap();
+                std::fs::create_dir_all(&v2).unwrap();
+                let (v1, v2) = (v1.canonicalize().unwrap(), v2.canonicalize().unwrap());
+                std::fs::write(v1.join("A.md"), "# A").unwrap();
+                std::fs::write(v2.join("B.md"), "# B").unwrap();
+                let Instance::Primary(lock, rx) =
+                    connect_reserved(state.clone(), bare_intent(), None).unwrap()
+                else {
+                    panic!("primary");
+                };
+                let queue = Queue::new(lock, rx);
+                cx.update(|cx| {
+                    reader_startup_fixture::test_init(cx);
+                    reader_startup_fixture::install_open(cx);
+                    reader_startup_fixture::install_ui_state(&state, cx);
+                    reader_open_fixture::reader_ui_state::set_vault_open("current", cx);
+                    reader_startup_fixture::set_test_session_directory(state.clone(), cx);
+                    let _ = reader_open_fixture::open_window(
+                        Opts {
+                            vault: Some(v1.clone()),
+                            note: Some("A.md".into()),
+                            session_directory: Some(state.clone()),
+                            cache_base_override: Some(fixture.path().join("cache")),
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                });
+                drain_timers(&mut cx, 30);
+                cx.update(|cx| {
+                    let v1_reader = reader_open_fixture::reader_of(&v1, cx).unwrap();
+                    reader_open_fixture::focused(v1_reader, cx);
+                    queue.clone().serve(cx, dispatch_request);
+                });
+                let mut req = bare_intent();
+                req.vault = Some(v2.clone());
+                req.note = Some("B.md".into());
+                assert!(matches!(
+                    connect_reserved(state.clone(), req, None).unwrap(),
+                    Instance::Forwarded
+                ));
+                let mut saw_in_reopen = 0usize;
+                let mut saw_unpublished_load = 0usize;
+                step_until_shown_with(
+                    &dispatcher,
+                    &mut cx,
+                    &v2,
+                    Some("B.md"),
+                    &format!("replace_vault(seed={seed})"),
+                    |cx| {
+                        let snaps = reader_startup_fixture::reader_snapshots(cx);
+                        snaps.len() == 1
+                            && snaps[0].vault_root == v2
+                            && snaps[0].current_rel == "B.md"
+                    },
+                    |_, captured, reopen, cx| {
+                        if reopen_has(reopen, &v2, Some("B.md")) {
+                            saw_in_reopen += 1;
+                        }
+                        let snaps = reader_startup_fixture::reader_snapshots(cx);
+                        if snaps.len() == 1
+                            && snaps[0].vault_root == v1
+                            && captured_has(captured, &v2, Some("B.md"))
+                            && !reopen_has(reopen, &v2, Some("B.md"))
+                        {
+                            saw_unpublished_load += 1;
+                        }
+                    },
+                );
+                assert!(
+                    saw_in_reopen >= 1 && saw_unpublished_load >= 1,
+                    "replace_vault(seed={seed}): must observe both --reopen ({saw_in_reopen}) and unpublished load ({saw_unpublished_load})"
+                );
+                cx.quit();
+                queue.restart();
+            }
+
+            // 2. "Open another vault" prompt: hold until answer, gone on Cancel, once on Open.
+            for accept in [false, true] {
+                quit_cancelled();
+                let (dispatcher, mut cx) = seeded_cx(seed);
+                let fixture = tempfile::tempdir().unwrap();
+                let state = fixture.path().join("state");
+                let v1 = fixture.path().join("AskV1");
+                let v2 = fixture.path().join("AskV2");
+                std::fs::create_dir_all(&v1).unwrap();
+                std::fs::create_dir_all(&v2).unwrap();
+                let (v1, v2) = (v1.canonicalize().unwrap(), v2.canonicalize().unwrap());
+                std::fs::write(v1.join("A.md"), "# A").unwrap();
+                std::fs::write(v2.join("B.md"), "# B").unwrap();
+                let Instance::Primary(lock, rx) =
+                    connect_reserved(state.clone(), bare_intent(), None).unwrap()
+                else {
+                    panic!("primary");
+                };
+                let queue = Queue::new(lock, rx);
+                cx.update(|cx| {
+                    reader_startup_fixture::test_init(cx);
+                    reader_startup_fixture::install_open(cx);
+                    reader_startup_fixture::install_ui_state(&state, cx);
+                    reader_startup_fixture::set_test_session_directory(state.clone(), cx);
+                    let _ = reader_open_fixture::open_window(
+                        Opts {
+                            vault: Some(v1.clone()),
+                            note: Some("A.md".into()),
+                            session_directory: Some(state.clone()),
+                            cache_base_override: Some(fixture.path().join("cache")),
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                });
+                drain_timers(&mut cx, 30);
+                cx.update(|cx| {
+                    let v1_reader = reader_open_fixture::reader_of(&v1, cx).unwrap();
+                    reader_open_fixture::focused(v1_reader, cx);
+                    queue.clone().serve(cx, dispatch_request);
+                });
+                let mut req = bare_intent();
+                req.vault = Some(v2.clone());
+                req.note = Some("B.md".into());
+                assert!(matches!(
+                    connect_reserved(state.clone(), req, None).unwrap(),
+                    Instance::Forwarded
+                ));
+                let mut prompt_win = None;
+                for step in 0..400 {
+                    let (captured, reopen, win) = cx.update(|cx| {
+                        let (captured, reopen) = probe_restart(cx);
+                        let p = (cx.windows().len() == 2).then(|| cx.windows()[1]);
+                        (captured, reopen, p)
+                    });
+                    assert!(
+                        captured_has(&captured, &v2, Some("B.md"))
+                            || reopen_has(&reopen, &v2, Some("B.md")),
+                        "open_another_vault(seed={seed}, accept={accept}) step {step}: lost before prompt"
+                    );
+                    if win.is_some() {
+                        assert!(reopen_has(&reopen, &v2, Some("B.md")));
+                        prompt_win = win;
+                        break;
+                    }
+                    if !dispatcher.tick(false) {
+                        cx.executor().advance_clock(Duration::from_millis(50));
+                    }
+                }
+                let prompt_win = prompt_win.expect("Open another vault prompt must open");
+                if accept {
+                    cx.update(|cx| {
+                        reader_open_fixture::with_destination(prompt_win, cx, |d| d.answer(false));
+                    });
+                    step_until_shown(
+                        &dispatcher,
+                        &mut cx,
+                        &v2,
+                        Some("B.md"),
+                        &format!("open_another_vault_accept(seed={seed})"),
+                        |cx| {
+                            reader_startup_fixture::reader_snapshots(cx)
+                                .iter()
+                                .any(|s| s.vault_root == v2 && s.current_rel == "B.md")
+                        },
+                    );
+                } else {
+                    cx.update(|cx| {
+                        let _ = prompt_win.update(cx, |_, window, _| window.remove_window());
+                    });
+                    drain_timers(&mut cx, 20);
+                    let (captured, reopen) = cx.update(probe_restart);
+                    assert!(
+                        !captured_has(&captured, &v2, Some("B.md"))
+                            && !reopen_has(&reopen, &v2, Some("B.md")),
+                        "open_another_vault_cancel(seed={seed}): target must be gone after Cancel"
+                    );
+                }
+                cx.quit();
+                queue.restart();
+            }
+
+            // 3. "Open link" prompt: hold until answer, gone on Cancel, once on Open.
+            for accept in [false, true] {
+                quit_cancelled();
+                let (dispatcher, mut cx) = seeded_cx(seed);
+                let fixture = tempfile::tempdir().unwrap();
+                let state = fixture.path().join("state");
+                let vault = fixture.path().join("LinkPromptVault");
+                std::fs::create_dir_all(&vault).unwrap();
+                let vault = vault.canonicalize().unwrap();
+                std::fs::write(vault.join("B.md"), "# B").unwrap();
+                let Instance::Primary(lock, rx) =
+                    connect_reserved(state.clone(), bare_intent(), None).unwrap()
+                else {
+                    panic!("primary");
+                };
+                let queue = Queue::new(lock, rx);
+                let known = vec![vault.clone()];
+                cx.update(|cx| {
+                    reader_startup_fixture::test_init(cx);
+                    reader_startup_fixture::install_open(cx);
+                    reader_startup_fixture::install_ui_state(&state, cx);
+                    reader_startup_fixture::set_test_session_directory(state.clone(), cx);
+                    queue.clone().serve(cx, move |request, cx| {
+                        if let Some(link) = &request.link {
+                            reader_open_fixture::open_deep_link_among(link, &known, cx);
+                        }
+                    });
+                });
+                let mut req = bare_intent();
+                req.link = Some("okilum://v/LinkPromptVault/B.md".into());
+                assert!(matches!(
+                    connect_reserved(state.clone(), req, None).unwrap(),
+                    Instance::Forwarded
+                ));
+                let mut prompt_entry = None;
+                for step in 0..400 {
+                    let (captured, reopen, entry) = cx.update(|cx| {
+                        let (captured, reopen) = probe_restart(cx);
+                        let entry = (cx.windows().len() == 1)
+                            .then(|| reader_open_fixture::link_prompts(cx).remove(&vault))
+                            .flatten();
+                        (captured, reopen, entry)
+                    });
+                    assert!(
+                        captured_has(&captured, &vault, Some("B.md"))
+                            || reopen_has(&reopen, &vault, Some("B.md")),
+                        "open_link_prompt(seed={seed}, accept={accept}) step {step}: lost before prompt"
+                    );
+                    if entry.is_some() {
+                        assert!(reopen_has(&reopen, &vault, Some("B.md")));
+                        prompt_entry = entry;
+                        break;
+                    }
+                    if !dispatcher.tick(false) {
+                        cx.executor().advance_clock(Duration::from_millis(50));
+                    }
+                }
+                let (prompt_win, _prompt_opts) = prompt_entry.expect("Open link prompt must open");
+                if accept {
+                    let mut visual = gpui::VisualTestContext::from_window(prompt_win, &cx);
+                    visual.update(|window, cx| window.draw(cx).clear(cx));
+                    visual.simulate_keystrokes("enter");
+                    step_until_shown(
+                        &dispatcher,
+                        &mut cx,
+                        &vault,
+                        Some("B.md"),
+                        &format!("open_link_accept(seed={seed})"),
+                        |cx| {
+                            let snaps = reader_startup_fixture::reader_snapshots(cx);
+                            snaps.len() == 1 && snaps[0].current_rel == "B.md"
+                        },
+                    );
+                } else {
+                    cx.update(|cx| {
+                        let _ = prompt_win.update(cx, |_, window, _| window.remove_window());
+                    });
+                    drain_timers(&mut cx, 20);
+                    let (captured, reopen) = cx.update(probe_restart);
+                    assert!(
+                        !captured_has(&captured, &vault, Some("B.md"))
+                            && !reopen_has(&reopen, &vault, Some("B.md")),
+                        "open_link_cancel(seed={seed}): target must be gone after Cancel"
+                    );
+                }
+                cx.quit();
+                queue.restart();
+            }
+
+            // 4. Queued note in a loading window through step_until_shown.
+            {
+                quit_cancelled();
+                let (dispatcher, mut cx) = seeded_cx(seed);
+                let fixture = tempfile::tempdir().unwrap();
+                let state = fixture.path().join("state");
+                let vault = fixture.path().join("StepQueueVault");
+                std::fs::create_dir_all(&vault).unwrap();
+                let vault = vault.canonicalize().unwrap();
+                std::fs::write(vault.join("A.md"), "# A").unwrap();
+                std::fs::write(vault.join("B.md"), "# B").unwrap();
+                let Instance::Primary(lock, rx) =
+                    connect_reserved(state.clone(), bare_intent(), None).unwrap()
+                else {
+                    panic!("primary");
+                };
+                let queue = Queue::new(lock, rx);
+                let (release_a, hold_a) = async_channel::bounded::<()>(1);
+                cx.update(|cx| {
+                    reader_open_fixture::test_init(cx);
+                    reader_startup_fixture::install_open(cx);
+                    reader_startup_fixture::install_ui_state(&state, cx);
+                    reader_startup_fixture::set_test_session_directory(state.clone(), cx);
+                    let _ = reader_open_fixture::create_window(
+                        Opts {
+                            vault: Some(vault.clone()),
+                            note: Some("A.md".into()),
+                            session_directory: Some(state.clone()),
+                            cache_base_override: Some(fixture.path().join("cache")),
+                            validation_hold: Some(hold_a),
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                });
+                for _ in 0..100 {
+                    let snaps = cx.update(|cx| reader_startup_fixture::reader_snapshots(cx));
+                    if snaps.len() == 1 && !snaps[0].document_ready {
+                        break;
+                    }
+                    if !dispatcher.tick(false) {
+                        cx.executor().advance_clock(Duration::from_millis(5));
+                    }
+                }
+                cx.update(|cx| queue.clone().serve(cx, dispatch_request));
+                let mut req = bare_intent();
+                req.vault = Some(vault.clone());
+                req.note = Some("B.md".into());
+                assert!(matches!(
+                    connect_reserved(state.clone(), req, None).unwrap(),
+                    Instance::Forwarded
+                ));
+                let mut saw_queued = 0usize;
+                let mut release_a = Some(release_a);
+                step_until_shown_with(
+                    &dispatcher,
+                    &mut cx,
+                    &vault,
+                    Some("B.md"),
+                    &format!("queued_note(seed={seed})"),
+                    |cx| {
+                        let snaps = reader_startup_fixture::reader_snapshots(cx);
+                        snaps.len() == 1
+                            && snaps[0].document_ready
+                            && snaps[0].current_rel == "B.md"
+                    },
+                    |_, captured, reopen, cx| {
+                        let snaps = reader_startup_fixture::reader_snapshots(cx);
+                        if snaps.len() == 1
+                            && !snaps[0].document_ready
+                            && captured_has(captured, &vault, Some("B.md"))
+                            && reopen.is_empty()
+                        {
+                            saw_queued += 1;
+                            if let Some(tx) = release_a.take() {
+                                let _ = tx.try_send(());
+                            }
+                        }
+                    },
+                );
+                assert!(
+                    saw_queued >= 1,
+                    "queued_note(seed={seed}): must observe queued_open_note active while A.md is still loading"
+                );
                 cx.quit();
                 queue.restart();
             }

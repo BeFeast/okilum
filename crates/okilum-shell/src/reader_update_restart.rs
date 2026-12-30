@@ -30,16 +30,18 @@ pub(crate) fn capture(cx: &App) -> Vec<Window> {
                     let prep = nav
                         .preparing_note
                         .as_ref()
-                        .filter(|(_, _, f)| f.is_live())
-                        .map(|(g, n, _)| (*g, n.as_str()));
-                    let load = r.loading.as_ref().filter(|l| l.active && !l.published);
-                    let load = load.map(|l| {
-                        (
-                            l.opts.vault.as_deref(),
-                            l.opts.note.as_deref(),
-                            l.opts.single_file,
-                        )
-                    });
+                        .and_then(|(g, n, f)| f.is_live().then_some((*g, n.as_str())));
+                    let load = r
+                        .loading
+                        .as_ref()
+                        .filter(|l| l.active && !l.published)
+                        .map(|l| {
+                            (
+                                l.opts.vault.as_deref(),
+                                l.opts.note.as_deref(),
+                                l.opts.single_file,
+                            )
+                        });
                     crate::reader_instance::pending_window_target(
                         &r.vault_root,
                         r.single_file,
@@ -60,7 +62,7 @@ pub(crate) fn capture(cx: &App) -> Vec<Window> {
 pub(crate) fn arguments(cx: &App) -> Vec<OsString> {
     capture(cx)
         .into_iter()
-        .flat_map(RestartWindow::into_args)
+        .flat_map(Window::into_args)
         .collect()
 }
 
@@ -156,36 +158,14 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
     })
 }
 
-// Sparkle relaunches without application arguments. Hand off the same exact
-// window set through a one-use file outside disposable indexes instead.
 #[cfg(any(target_os = "macos", test))]
-const FILE: &str = "update-restart-windows.json";
+pub(crate) use okilum_shell_kit::reader_open_windows::{
+    clear_restart_windows as clear, take_restart_windows as take,
+};
 
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn persist(directory: &std::path::Path, cx: &App) -> anyhow::Result<()> {
-    std::fs::create_dir_all(directory)?;
-    let mut pending = tempfile::NamedTempFile::new_in(directory)?;
-    serde_json::to_writer(&mut pending, &capture(cx))?;
-    pending.as_file().sync_all()?;
-    pending.persist(directory.join(FILE))?;
-    Ok(())
-}
-
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn clear(directory: &std::path::Path) {
-    let _ = std::fs::remove_file(directory.join(FILE));
-}
-
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn take(directory: &std::path::Path) -> anyhow::Result<Vec<Window>> {
-    let bytes = match std::fs::read(directory.join(FILE)) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
-        Err(error) => return Err(error.into()),
-    };
-    let windows = serde_json::from_slice(&bytes)?;
-    std::fs::remove_file(directory.join(FILE))?;
-    Ok(windows)
+    okilum_shell_kit::reader_open_windows::persist_restart_windows(directory, &capture(cx))
 }
 
 /// Cold launch only: a Dock reopen in the old process must not consume an

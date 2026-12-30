@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 const FILE: &str = "open-windows.json";
+const RESTART_FILE: &str = "update-restart-windows.json";
 const SCHEMA: u32 = 1;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -92,6 +93,33 @@ impl From<Recorded> for RestartWindow {
             false => Self::Vault { root, note },
         }
     }
+}
+
+/// Write the update-restart window handoff file atomically.
+pub fn persist_restart_windows(directory: &Path, windows: &[RestartWindow]) -> anyhow::Result<()> {
+    std::fs::create_dir_all(directory)?;
+    let mut pending = tempfile::NamedTempFile::new_in(directory)?;
+    serde_json::to_writer(&mut pending, windows)?;
+    pending.as_file().sync_all()?;
+    pending.persist(directory.join(RESTART_FILE))?;
+    Ok(())
+}
+
+/// Remove any pending update-restart window handoff file.
+pub fn clear_restart_windows(directory: &Path) {
+    let _ = std::fs::remove_file(directory.join(RESTART_FILE));
+}
+
+/// Read and remove a pending update-restart window handoff file.
+pub fn take_restart_windows(directory: &Path) -> anyhow::Result<Vec<RestartWindow>> {
+    let bytes = match std::fs::read(directory.join(RESTART_FILE)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(error) => return Err(error.into()),
+    };
+    let windows = serde_json::from_slice(&bytes)?;
+    std::fs::remove_file(directory.join(RESTART_FILE))?;
+    Ok(windows)
 }
 
 /// The saved windows that no window of this session stands for (#4240, #4346).

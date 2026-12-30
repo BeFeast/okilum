@@ -269,6 +269,7 @@ pub fn render_loading_status(
         .when(load.active && !load.warm, |view| {
             view.child(
                 Button::new("cancel-reader-loading")
+                    .debug_selector(|| "cancel-reader-loading".into())
                     .label("Cancel")
                     .small()
                     .on_click(click(&on_cancel)),

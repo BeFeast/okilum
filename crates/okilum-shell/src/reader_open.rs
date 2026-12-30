@@ -1376,16 +1376,18 @@ fn ask_vault_destination(source: WeakEntity<super::Reader>, opts: super::Opts, c
             is_minimizable: false,
             ..window_options(cx)
         },
-        |window, cx| {
+        move |window, cx| {
+            inst::hold_for_window(window.window_handle(), flight, cx);
             window.set_window_title("Okilum — Open another vault");
             let view = cx.new(|cx| VaultDestination::new(source, opts, cx));
             view.read(cx).focus.clone().focus(window, cx);
             cx.new(|cx| Root::new(view, window, cx))
         },
     );
-    cx.spawn(async move |cx| match result.await {
-        Ok(handle) => cx.update(|cx| inst::hold_for_window(handle.into(), flight, cx)),
-        Err(error) => cx.update(|cx| show_error(error, cx)),
+    cx.spawn(async move |cx| {
+        if let Err(e) = result.await {
+            cx.update(|cx| show_error(e, cx));
+        }
     })
     .detach();
 }
@@ -1971,6 +1973,7 @@ fn confirm_link_vault(root: PathBuf, opts: super::Opts, cx: &mut App) {
     };
     let view_root = root.clone();
     let result = cx.open_window(options, move |window, cx| {
+        inst::hold_for_window(window.window_handle(), flight, cx);
         window.set_window_title("Okilum — Open link");
         let view = cx.new(|cx| LinkConfirm {
             root: view_root,
@@ -1989,7 +1992,6 @@ fn confirm_link_vault(root: PathBuf, opts: super::Opts, cx: &mut App) {
         match result.await {
             Ok(handle) => {
                 cx.update(|cx| {
-                    inst::hold_for_window(handle.into(), flight, cx);
                     cx.global_mut::<LinkPrompts>()
                         .0
                         .insert(root, (handle.into(), opts));
