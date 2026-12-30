@@ -73,6 +73,12 @@ pub(crate) fn protect_editors(cx: &mut App) -> anyhow::Result<()> {
 
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn prepare(cx: &mut App) -> anyhow::Result<Vec<OsString>> {
+    let open = cx.windows();
+    let asking = reader_open::readers(cx).into_iter().any(|reader| {
+        let reader = reader.read(cx);
+        reader.deleted_note_asking && open.contains(&reader.reader_window)
+    });
+    okilum_shell_kit::restart_refusal::deleted_note_prompt(asking)?;
     let args = reader_open::update_restart_args(cx)?;
     protect_editors(cx)?;
     crate::reader_ui_state::prepare_for_restart(cx)?;

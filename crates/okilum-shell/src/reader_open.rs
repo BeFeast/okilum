@@ -2089,6 +2089,7 @@ fn choose_link_vault(
         ..window_options(cx)
     };
     let result = cx.open_window(options, move |window, cx| {
+        inst::hold_for_window(window.window_handle(), flight, cx);
         window.set_window_title("Okilum — Open link");
         let view = cx.new(|_| LinkVaultChoice {
             vault,
@@ -2104,7 +2105,6 @@ fn choose_link_vault(
         match result.await {
             Ok(handle) => {
                 cx.update(|cx| {
-                    inst::hold_for_window(handle.into(), flight, cx);
                     cx.global_mut::<LinkChooser>().0 = Some(handle.into());
                 });
             }
