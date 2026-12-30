@@ -2083,6 +2083,27 @@ fn proofless_sealed_tree_starts_when_extract_dir_is_full_or_unwritable() {
     );
 }
 
+/// The running AppImage fills the extraction folder itself. The missing room
+/// must not make the damaged tree look good to the background unpack (#4272).
+#[test]
+fn a_tree_without_proof_is_repaired_also_when_the_running_image_took_the_room() {
+    let _env = crate::unpacked::test_support::unpack_env_lock();
+    let install = Install::with_builds(RECORDED, SEALED_OLD, SEALED_NEW);
+    let library = install.tree(SEALED_OLD).join("usr/lib/libsample one.so");
+    fs::remove_file(install.tree(SEALED_OLD).join(".okilum-tree")).unwrap();
+    fs::remove_file(&library).unwrap();
+    unsafe { std::env::set_var("OKILUM_TEST_EXTRACT_FREE_KIB", "1024") };
+    let startable = crate::unpacked::tree_ready(&install.image, SEALED_OLD);
+    let published = publish_build(&install, SEALED_OLD);
+    unsafe { std::env::remove_var("OKILUM_TEST_EXTRACT_FREE_KIB") };
+    assert!(
+        startable,
+        "control: without room a start still takes the tree"
+    );
+    assert!(published.is_some(), "the tree is replaced");
+    assert!(install.sealed(SEALED_OLD) && library.is_file());
+}
+
 /// Everybody who comes from main has trees without that proof. Nothing gets slower:
 /// ordinary starts, a failed update, a good one and a manual restore all use them.
 #[test]

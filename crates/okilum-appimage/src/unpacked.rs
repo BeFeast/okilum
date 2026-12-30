@@ -343,7 +343,7 @@ pub fn publish_from_appimage(appimage: &Path, build: u64) -> Result<PathBuf> {
     let root = unpacked_root(appimage)?;
     fs::create_dir_all(&root)?;
     let final_dir = version_dir(appimage, build)?;
-    if tree_ready(appimage, build) {
+    if tree_intact(appimage, build) {
         write_active_record(appimage, build)?;
         return Ok(final_dir);
     }
@@ -380,7 +380,7 @@ pub(crate) fn activate_staging(
     let root = unpacked_root(appimage)?;
     fs::create_dir_all(&root)?;
     let final_dir = version_dir(appimage, build)?;
-    if tree_ready(appimage, build) {
+    if tree_intact(appimage, build) {
         staging.close().ok();
     } else {
         let retired = root.join(format!("{build}.retiring.{}", std::process::id()));
@@ -470,6 +470,16 @@ pub(crate) fn selected_build(image: &Path, restored_from: Option<&Path>) -> Opti
 
 pub(crate) fn tree_ready(image: &Path, build: u64) -> bool {
     tree_usable(image, build, false)
+}
+
+/// Whether the tree needs no new unpack. Unlike a start, this never lets a
+/// missing proof pass for want of room: the running AppImage takes that room
+/// itself, and the tree would never be repaired (#4272).
+pub(crate) fn tree_intact(image: &Path, build: u64) -> bool {
+    tree_ready(image, build)
+        && (build < FIRST_SEALED_BUILD
+            || version_dir(image, build)
+                .is_ok_and(|tree| tree.join(TREE_PROOF).symlink_metadata().is_ok()))
 }
 
 /// The build a start of `image` runs from its unpacked tree.

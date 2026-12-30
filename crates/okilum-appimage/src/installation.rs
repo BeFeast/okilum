@@ -648,7 +648,7 @@ pub fn publish_managed_unpacked(home: &Path, source: &Path, build: u64) -> Resul
     let publish_build = committed_build(&image).unwrap_or(build);
     let previous_active = crate::unpacked::read_active_build(&image).ok().flatten();
     // After a restore the tree is there and at most the selection is missing.
-    let tree_ready = crate::unpacked::tree_ready(&image, publish_build);
+    let tree_ready = crate::unpacked::tree_intact(&image, publish_build);
     if previous_active == Some(publish_build) && tree_ready {
         return Ok(None);
     }
