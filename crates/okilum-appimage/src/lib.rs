@@ -1422,43 +1422,6 @@ display_active_polls=120
 display_unknown_polls=20
 had_graphical_target=0
 had_live_session=0
-uptime_cs_sh() {
-    _now_cs=
-    read _u _ < /proc/uptime 2>/dev/null || return 1
-    _us=${_u%.*}
-    _uf=${_u#*.}
-    case $_us$_uf in
-        ''|*[!0-9]*) return 1 ;;
-    esac
-    _uf=${_uf#0}
-    test -n "$_uf" || _uf=0
-    _now_cs=$((_us * 100 + _uf))
-}
-sleep_to_cs_sh() {
-    case $1 in
-        *.*)
-            _ss=${1%%.*}
-            _sf=${1#*.}
-            ;;
-        *)
-            _ss=$1
-            _sf=00
-            ;;
-    esac
-    test -n "$_ss" || _ss=0
-    case $_sf in
-        '') _sf=00 ;;
-        ?) _sf=${_sf}0 ;;
-        ??*) _sf=$(printf '%.2s' "$_sf") ;;
-    esac
-    case $_ss$_sf in
-        *[!0-9]*) _poll_cs=50; return 0 ;;
-    esac
-    _sf=${_sf#0}
-    test -n "$_sf" || _sf=0
-    _poll_cs=$((_ss * 100 + _sf))
-    test "$_poll_cs" -gt 0 || _poll_cs=1
-}
 run_bus_cmd_sh() {
     command -v timeout >/dev/null 2>&1 || return 124
     env -u LD_LIBRARY_PATH -u LD_PRELOAD timeout 2 "$@"
@@ -1527,16 +1490,8 @@ session_ended_sh() {
         if test -n "$_se_cap" && test "$_se_cap" -lt "$_se_live_limit"; then
             _se_live_limit=$_se_cap
         fi
-        sleep_to_cs_sh "$display_poll_sleep"
-        _se_live_start=
-        if uptime_cs_sh; then _se_live_start=$_now_cs; fi
-        _se_live_budget=$((_se_live_limit * _poll_cs))
         _se_l=0
         while test "$_se_l" -lt "$_se_live_limit"; do
-            if test -n "$_se_live_start" && uptime_cs_sh &&
-                test $((_now_cs - _se_live_start)) -ge "$_se_live_budget"; then
-                break
-            fi
             sleep "$display_poll_sleep"
             if ! display_reachable_sh; then
                 break
@@ -1549,9 +1504,6 @@ session_ended_sh() {
             return 1
         fi
     fi
-    sleep_to_cs_sh "$display_poll_sleep"
-    _se_start=
-    if uptime_cs_sh; then _se_start=$_now_cs; fi
     _se_i=0
     while :; do
         session_control_state_sh
@@ -1565,12 +1517,6 @@ session_ended_sh() {
         fi
         if test "$_se_i" -ge "$_se_limit"; then
             return 0
-        fi
-        if test -n "$_se_start" && uptime_cs_sh; then
-            _se_budget=$((_se_limit * _poll_cs))
-            if test $((_now_cs - _se_start)) -ge "$_se_budget"; then
-                return 0
-            fi
         fi
         sleep "$display_poll_sleep"
         if display_reachable_sh; then
