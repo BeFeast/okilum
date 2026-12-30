@@ -91,3 +91,256 @@ fn document_keys_scroll_after_click_and_compact_sidebar_selection(cx: &mut TestA
         assert_ne!(after_page, position(visual));
     }
 }
+
+#[gpui::test]
+fn tree_letter_jump_selects_cycles_and_keeps_controls(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        harness::test_init(cx);
+        harness::bind_keys(cx);
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("vault");
+    for folder in [
+        "Alpha",
+        "Beta",
+        "Bravo",
+        "Kiwi",
+        "Maple",
+        "Meadow",
+        "Tangerine",
+        "Tasks",
+        "Заметки",
+        "שלום",
+    ] {
+        let dir = root.join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("child.md"), format!("# {folder} child\n")).unwrap();
+    }
+    std::fs::write(root.join("Quarry.md"), "# Quarry\n").unwrap();
+
+    let (reader, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root.clone()),
+            note: Some("Alpha/child.md".into()),
+            index_dir: Some(temp.path().join("index")),
+            session_directory: Some(temp.path().join("state")),
+            ..Launch::default()
+        },
+    );
+    visual.simulate_resize(size(px(1400.), px(800.)));
+    visual.run_until_parked();
+
+    reader.update(visual, |r| {
+        r.reveal_in_tree("Alpha");
+        r.tree_mut().cursor = Some("Alpha".into());
+        r.focus_tree();
+    });
+    visual.run_until_parked();
+    assert!(
+        reader.read_with(visual, |r| r.tree().rows.len() >= 7),
+        "tree rows must be visible before testing type-ahead"
+    );
+
+    let cursor = |visual: &mut gpui::VisualTestContext| {
+        reader.read_with(visual, |r| r.tree().cursor.clone())
+    };
+    let open_rel = |visual: &mut gpui::VisualTestContext| {
+        reader.read_with(visual, |r| r.current_rel().to_owned())
+    };
+
+    // Single letter jumps to next matching folder without opening or expanding.
+    visual.simulate_keystrokes("b");
+    visual.run_until_parked();
+    assert_eq!(cursor(visual).as_deref(), Some("Beta"));
+    assert_eq!(open_rel(visual), "Alpha/child.md");
+    assert!(
+        !reader.read_with(visual, |r| r.tree().expanded_paths().contains("Beta")),
+        "letter jump must not expand matched folder"
+    );
+
+    // Repeating the same letter cycles to the next match and wraps around.
+    visual.simulate_keystrokes("b");
+    visual.run_until_parked();
+    assert_eq!(cursor(visual).as_deref(), Some("Bravo"));
+    visual.simulate_keystrokes("b");
+    visual.run_until_parked();
+    assert_eq!(cursor(visual).as_deref(), Some("Beta"));
+
+    // Fast prefix jumps past Maple to Meadow.
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    visual.simulate_keystrokes("m");
+    visual.run_until_parked();
+    assert_eq!(cursor(visual).as_deref(), Some("Maple"));
+    visual.simulate_keystrokes("e");
+    visual.run_until_parked();
+    assert_eq!(cursor(visual).as_deref(), Some("Meadow"));
+
+    // Fallback to note when no folder matches, without opening it.
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    visual.simulate_keystrokes("q");
+    visual.run_until_parked();
+    assert_eq!(cursor(visual).as_deref(), Some("Quarry.md"));
+    assert_eq!(open_rel(visual), "Alpha/child.md");
+
+    // Cyrillic and Hebrew via produced layout character (key_char).
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    visual.simulate_event(gpui::KeyDownEvent {
+        keystroke: Keystroke {
+            modifiers: Modifiers::none(),
+            key: "p".into(),
+            key_char: Some("з".into()),
+        },
+        is_held: false,
+        prefer_character_input: false,
+    });
+    visual.run_until_parked();
+    assert_eq!(cursor(visual).as_deref(), Some("Заметки"));
+
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    visual.simulate_event(gpui::KeyDownEvent {
+        keystroke: Keystroke {
+            modifiers: Modifiers::none(),
+            key: "a".into(),
+            key_char: Some("ש".into()),
+        },
+        is_held: false,
+        prefer_character_input: false,
+    });
+    visual.run_until_parked();
+    assert_eq!(cursor(visual).as_deref(), Some("שלום"));
+
+    // Control: when Read content has focus, typing a letter does not move tree cursor.
+    reader.update(visual, |r| r.focus_content());
+    visual.run_until_parked();
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    visual.simulate_keystrokes("b");
+    visual.run_until_parked();
+    assert_eq!(cursor(visual).as_deref(), Some("שלום"));
+
+    // In the tree, 'k' selects "Kiwi" without changing the open note.
+    reader.update(visual, |r| {
+        r.reveal_in_tree("Alpha");
+        r.tree_mut().cursor = Some("Alpha".into());
+        r.focus_tree();
+    });
+    visual.run_until_parked();
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    let before_k = open_rel(visual);
+    visual.simulate_keystrokes("k");
+    visual.run_until_parked();
+    assert_eq!(
+        cursor(visual).as_deref(),
+        Some("Kiwi"),
+        "plain 'k' in tree must jump to Kiwi"
+    );
+    assert_eq!(
+        open_rel(visual),
+        before_k,
+        "plain 'k' in tree must not open another note"
+    );
+
+    // Typing "task" quickly in the tree selects "Tasks" and opens nothing.
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    for key in ["t", "a", "s", "k"] {
+        visual.simulate_keystrokes(key);
+        visual.run_until_parked();
+    }
+    assert_eq!(
+        cursor(visual).as_deref(),
+        Some("Tasks"),
+        "typing 'task' quickly in tree must jump to Tasks"
+    );
+    assert_eq!(
+        open_rel(visual),
+        before_k,
+        "typing 'task' in tree must not open another note"
+    );
+
+    // Control: with focus on the Read page, 'j' and 'k' still open next / previous note.
+    reader.update(visual, |r| r.focus_content());
+    visual.run_until_parked();
+    visual.simulate_keystrokes("j");
+    visual.run_until_parked();
+    let after_page_j = open_rel(visual);
+    assert_ne!(
+        after_page_j, before_k,
+        "'j' on the Read page must still open the next note"
+    );
+    visual.simulate_keystrokes("k");
+    visual.run_until_parked();
+    assert_eq!(
+        open_rel(visual),
+        before_k,
+        "'k' on the Read page must still open the previous note"
+    );
+
+    // Control: Quick Open search field keeps typed letters instead of jumping the tree.
+    reader.update(visual, |r| {
+        r.reveal_in_tree("Alpha");
+        r.tree_mut().cursor = Some("Alpha".into());
+        r.focus_tree();
+    });
+    visual.run_until_parked();
+    assert!(
+        reader.read_with(visual, |r| r.tree().rows.len() >= 7),
+        "tree rows must be visible before testing type-ahead"
+    );
+    #[cfg(target_os = "macos")]
+    visual.simulate_keystrokes("cmd-k");
+    #[cfg(not(target_os = "macos"))]
+    visual.simulate_keystrokes("ctrl-k");
+    visual.run_until_parked();
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    visual.simulate_keystrokes("b");
+    visual.run_until_parked();
+    assert_eq!(
+        cursor(visual).as_deref(),
+        Some("Alpha"),
+        "Quick Open search field must keep typed letters"
+    );
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+
+    // Control: inline rename (F2) keeps typed letters instead of jumping the tree.
+    reader.update(visual, |r| {
+        r.reveal_in_tree("Alpha");
+        r.tree_mut().cursor = Some("Alpha".into());
+        r.focus_tree();
+    });
+    visual.run_until_parked();
+    assert!(
+        reader.read_with(visual, |r| r.tree().rows.len() >= 7),
+        "tree rows must be visible before testing type-ahead"
+    );
+    visual.simulate_keystrokes("f2");
+    visual.run_until_parked();
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    visual.simulate_keystrokes("b");
+    visual.run_until_parked();
+    assert_eq!(
+        cursor(visual).as_deref(),
+        Some("Alpha"),
+        "inline rename must keep typed letters"
+    );
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+}

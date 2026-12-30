@@ -71,7 +71,8 @@ steps:
     wait: 0.5
     text: Opened the first note
   - id: return-to-feed-before-open-third-row
-    click: [245, 70]
+    click_word: Now
+    click_region: [0, 45, 260, 50]
     wait: 0.7
     text: First delivery
   - id: open-third-row
@@ -79,7 +80,8 @@ steps:
     wait: 0.5
     text: Opened the third note
   - id: return-to-feed-before-open-fold
-    click: [245, 70]
+    click_word: Now
+    click_region: [0, 45, 260, 50]
     wait: 0.7
     text: First delivery
   - id: open-fold
@@ -98,6 +100,7 @@ steps:
   - id: tab-into-decision
     keys: [Down, Tab]
     type: Use beta
+    region: [296, 331, 140, 17]
     text: Use beta
   - id: escape-returns-to-fold-child
     keys: [Escape, Left]
@@ -121,7 +124,8 @@ steps:
     wait: 0.5
     text: Opened the refreshed note
   - id: return-to-feed-before-snapshot-removes-selected-id
-    click: [245, 70]
+    click_word: Now
+    click_region: [0, 45, 260, 50]
     wait: 0.7
     text: First delivery
   - id: snapshot-removes-selected-id
@@ -143,7 +147,7 @@ steps:
   - id: close-sidebar-with-shortcut
     keys: [bar]
     mods: [ctrl]
-    region: [280, 40, 800, 705]
+    region: [0, 40, 1080, 705]
     text: New delivery
   - id: reopen-sidebar-with-shortcut
     keys: [bar]

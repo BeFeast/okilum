@@ -215,3 +215,52 @@ fn issue4317_a_note_opened_from_now_takes_the_focus(cx: &mut TestAppContext) {
     });
     assert_shortcuts(&fixture, visual, "note from Now");
 }
+
+#[gpui::test]
+fn issue4540_now_feed_letter_jump_uses_k_and_task_prefix_without_opening_note(
+    cx: &mut TestAppContext,
+) {
+    let feed = r#"{"version":2,"generated_at":"2026-11-27T18:05:00Z","groups":[
+        {"id":"urgent","items":[
+            {"id":"alpha","group":"urgent","kind":"task","area":"lab","title":"Alpha briefing","source_path":"Feed.md","overdue":false},
+            {"id":"kiwi","group":"urgent","kind":"task","area":"lab","title":"Kiwi review","source_path":"Other.md","overdue":false},
+            {"id":"tangerine","group":"urgent","kind":"task","area":"lab","title":"Tangerine sync","source_path":"Feed.md","overdue":false},
+            {"id":"tasks","group":"urgent","kind":"task","area":"lab","title":"Tasks triage","source_path":"Other.md","overdue":false}
+        ]}]}"#;
+    let (fixture, visual) = open(cx, Some(feed));
+    click(visual, "left-mode-now");
+    assert!(drawn(visual, "now-feed-pane"));
+
+    // Pressing 'k' in Now feed selects "Kiwi review" without opening a note.
+    press(visual, "k");
+    assert!(
+        drawn(visual, "now-feed-pane"),
+        "plain 'k' in Now feed must not leave the feed to open another note"
+    );
+    press(visual, "enter");
+    assert!(!drawn(visual, "now-feed-pane"));
+    assert_eq!(
+        visual.update(|_, cx| fixture.reader.current_rel(cx)),
+        "Other.md",
+        "Enter after 'k' must open the Kiwi review item"
+    );
+
+    // Return to Now feed and type "task" quickly: selects "Tasks triage" without opening a note.
+    click(visual, "left-mode-now");
+    assert!(drawn(visual, "now-feed-pane"));
+    visual.executor().advance_clock(Duration::from_secs(2));
+    for key in ["t", "a", "s", "k"] {
+        press(visual, key);
+    }
+    assert!(
+        drawn(visual, "now-feed-pane"),
+        "typing 'task' in Now feed must not open a note before Enter"
+    );
+    press(visual, "enter");
+    assert!(!drawn(visual, "now-feed-pane"));
+    assert_eq!(
+        visual.update(|_, cx| fixture.reader.current_rel(cx)),
+        "Other.md",
+        "Enter after 'task' must open the Tasks triage item"
+    );
+}
