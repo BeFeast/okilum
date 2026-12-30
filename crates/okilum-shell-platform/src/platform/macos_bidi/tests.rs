@@ -481,20 +481,8 @@ fn macos_repair_leaves_non_rtl_and_no_trailing_space_lines_untouched() {
 /// macOS, DirectWrite + `bidi_layout` on Windows).
 #[test]
 fn native_shaper_places_every_space_between_its_words() {
-    let shaper =
-        super::super::text_platform::shaper(gpui_platform::current_platform(true).text_system());
-    let names = shaper.all_font_names();
-    let family = names
-        .iter()
-        .find(|n| *n == "Noto Sans" || *n == "Helvetica" || *n == "Arial" || *n == "Segoe UI")
-        .or_else(|| {
-            names
-                .iter()
-                .find(|n| n.contains("Sans") && !n.contains("Emoji"))
-        })
-        .expect("a sans font")
-        .clone();
-    let font_id = shaper.font_id(&font(family)).unwrap();
+    let shaper = super::super::shaped_line_cache::tests::platform_shaper();
+    let font_id = shaper.font_id(&font("Noto Sans")).unwrap();
     let shape = |s: &str| {
         shaper.layout_line(
             s,

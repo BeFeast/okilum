@@ -390,7 +390,7 @@ impl PlatformTextSystem for ShapedLineCache {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use gpui::{px, FontFeatures, FontStyle, FontWeight};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -417,8 +417,8 @@ mod tests {
         initialize
     };
 
-    /// The platform shaper the application uses (with the Windows repair).
-    fn platform_shaper() -> Arc<dyn PlatformTextSystem> {
+    /// The platform shaper the application uses (with the platform repairs).
+    pub(super) fn platform_shaper() -> Arc<dyn PlatformTextSystem> {
         #[cfg(target_os = "macos")]
         let native = MAC_TEST_SHAPER
             .get()
