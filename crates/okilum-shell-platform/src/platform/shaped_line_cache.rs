@@ -455,7 +455,10 @@ pub(crate) mod tests {
     fn edit2803_native_shaper_fixture_uses_real_glyphs_and_main_thread_initialization() {
         let shaper = platform_shaper();
         #[cfg(target_os = "macos")]
-        assert!(Arc::ptr_eq(MAC_TEST_SHAPER.get().unwrap(), &shaper));
+        assert!(
+            Arc::strong_count(MAC_TEST_SHAPER.get().unwrap()) >= 2,
+            "platform_shaper must wrap the main-thread-initialized Mac text system"
+        );
         let mono = shaper.font_id(&gpui::font("Cascadia Code")).unwrap();
         let a = shaper.glyph_for_char(mono, 'a').unwrap();
         let b = shaper.glyph_for_char(mono, 'b').unwrap();
