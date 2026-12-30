@@ -34,7 +34,12 @@ pub fn search_url(selected: &str) -> Option<String> {
         if !normalized.is_empty() {
             normalized.push(' ');
         }
-        normalized.push_str(word);
+        // Encoding never shortens text, so twice the address limit is enough
+        // and a selection of several megabytes is not copied.
+        normalized.push_str(&word[..floor_char_boundary(word, 2 * MAX_URL_BYTES)]);
+        if normalized.len() >= 2 * MAX_URL_BYTES {
+            break;
+        }
     }
     if normalized.is_empty() {
         return None;
@@ -95,21 +100,28 @@ pub fn visible_markdown_selection(source: &str, range: Range<usize>) -> String {
             return text;
         }
     }
-    let line_start = source[..range.start].rfind('\n').map_or(0, |i| i + 1);
+    // Blank lines must not use up the window.
+    let blank = source[range.clone()].len() - source[range.clone()].trim_start().len();
+    let start = range.start + blank;
+    // In a huge line, half a window before the selection finds the markers and
+    // links around it.
+    let line_start = source[..start].rfind('\n').map_or(0, |i| i + 1);
+    let near = floor_char_boundary(source, start.saturating_sub(WINDOW_BYTES / 2));
+    let window_start = line_start.max(near);
     let line_end = source[range.end..]
         .find('\n')
         .map_or(source.len(), |i| range.end + i);
-    let window_end = floor_char_boundary(source, line_end.min(line_start + WINDOW_BYTES));
+    let window_end = floor_char_boundary(source, line_end.min(window_start + WINDOW_BYTES));
     let end = range.end.min(window_end);
-    (range.start < end)
-        .then(|| {
-            visible(
-                &source[line_start..window_end],
-                range.start - line_start..end - line_start,
-            )
-        })
-        .flatten()
-        .unwrap_or_else(|| source[range].to_owned())
+    if start >= end {
+        return String::new();
+    }
+    // Never fall back to the source: it can hold the hidden address of a link.
+    visible(
+        &source[window_start..window_end],
+        start - window_start..end - window_start,
+    )
+    .unwrap_or_default()
 }
 
 pub(crate) fn visible_slice_from_classification(
@@ -289,6 +301,40 @@ mod tests {
         let line = format!("{}needle", "x".repeat(2 * CLASSIFY_BYTES));
         let at = line.len() - "needle".len();
         assert_eq!(visible_markdown_selection(&line, at..line.len()), "needle");
+    }
+
+    #[test]
+    fn huge_line_never_sends_the_hidden_address_of_a_link() {
+        let link = "[label](https://private.example/secret) tail";
+        let line = format!("{} {link}", "x".repeat(2 * CLASSIFY_BYTES));
+        let at = line.len() - link.len();
+        assert_eq!(
+            visible_markdown_selection(&line, at..line.len()),
+            "label tail"
+        );
+        // From the middle of the label.
+        assert_eq!(
+            visible_markdown_selection(&line, at + 3..line.len()),
+            "bel tail"
+        );
+    }
+
+    #[test]
+    fn blank_lines_before_the_text_do_not_hide_it() {
+        let doc = format!("{}First **words**\nmore", "\n".repeat(2 * CLASSIFY_BYTES));
+        assert_eq!(
+            visible_markdown_selection(&doc, 0..doc.len()),
+            "First words\nmore"
+        );
+    }
+
+    #[test]
+    fn huge_selection_gives_the_same_query_as_its_beginning() {
+        for unit in ["word ", "слово ", "нет\n\n", "x"] {
+            let huge = unit.repeat(1_000_000);
+            let short = unit.repeat(2_000);
+            assert_eq!(search_url(&huge), search_url(&short), "{unit:?}");
+        }
     }
 
     #[test]
