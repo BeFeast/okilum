@@ -269,6 +269,7 @@ impl Reader {
             tree_reveal_waiting: false,
             tree_reveal_retry: None,
             tree_index_entry: None,
+            tree_typeahead: Default::default(),
             tree_preview: Default::default(),
             tree_sticky: Vec::new(),
             tree_earlier_roots: Vec::new(),

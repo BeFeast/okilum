@@ -9,6 +9,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 pub type TreeBodyMouseDown = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
+pub type TreeBodyKeyDown = Rc<dyn Fn(&KeyDownEvent, &mut Window, &mut App)>;
 pub type TreeBodyWheelCapture = Rc<dyn Fn(&mut App)>;
 pub type TreeBodyStickyScroll = Rc<dyn Fn(usize, Rc<Ancestors>, &mut App)>;
 
@@ -21,6 +22,7 @@ pub struct SidebarTreeBodyProps {
     pub breadcrumbs: AnyElement,
     pub sticky_source: Rc<Ancestors>,
     pub on_mouse_down: TreeBodyMouseDown,
+    pub on_key_down: TreeBodyKeyDown,
     pub on_wheel_capture: TreeBodyWheelCapture,
     pub on_sticky_scroll: TreeBodyStickyScroll,
 }
@@ -35,6 +37,7 @@ pub fn render_sidebar_tree_body(props: SidebarTreeBodyProps, _cx: &App) -> AnyEl
         breadcrumbs,
         sticky_source,
         on_mouse_down,
+        on_key_down,
         on_wheel_capture,
         on_sticky_scroll,
     } = props;
@@ -58,6 +61,7 @@ pub fn render_sidebar_tree_body(props: SidebarTreeBodyProps, _cx: &App) -> AnyEl
         .debug_selector(|| "sidebar-tree-body".into())
         .key_context("ReaderTree")
         .track_focus(&tree_focus)
+        .on_key_down(move |event, window, cx| on_key_down(event, window, cx))
         .on_mouse_down(MouseButton::Left, move |event, window, cx| {
             on_mouse_down(event.position, window, cx)
         })

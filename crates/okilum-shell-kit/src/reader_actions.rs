@@ -340,6 +340,16 @@ pub fn bind_mode_and_surface_keys(open_in_editor: KeyBinding, cx: &mut App) {
             Some("Reader > TextView && !Input && !ReaderTree"),
         ),
         gpui::key_binding(
+            "space",
+            ReaderPageDown,
+            Some("ReaderRead > TextView && !Input && !ReaderTree"),
+        ),
+        gpui::key_binding(
+            "shift-space",
+            ReaderPageUp,
+            Some("ReaderRead > TextView && !Input && !ReaderTree"),
+        ),
+        gpui::key_binding(
             "pagedown",
             ReaderPageDown,
             Some("Reader > TextView && !Input && !ReaderTree"),
@@ -370,9 +380,9 @@ pub fn bind_reader_main_keys(
     cx: &mut App,
 ) {
     let ctx = Some(READER_CONTEXT);
-    // `j`/`k` are plain letters: with an input focused they must keep being
-    // text, so those two are disabled anywhere under an `Input` context.
-    let not_input = format!("{READER_CONTEXT} && !Input");
+    // `j`/`k` are plain letters: with an input focused they stay text, and
+    // in the folder tree or Now feed they jump by letter (#4540).
+    let not_input = format!("{READER_CONTEXT} && !Input && !ReaderTree && !NowFeed");
     // Where macOS has both a `ctrl` alias and a `cmd` binding, the `cmd` one
     // comes later: GPUI ranks later bindings higher, and menus, tooltips and
     // the shortcut sheet (#647) all show the highest-ranked key.

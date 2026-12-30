@@ -2,8 +2,8 @@
 use crate::prelude::*;
 use crate::reader_sidebar_actions::SideItem;
 use crate::reader_sidebar_tree_body_ui::{
-    render_sidebar_tree_body, SidebarTreeBodyProps, TreeBodyMouseDown, TreeBodyStickyScroll,
-    TreeBodyWheelCapture,
+    render_sidebar_tree_body, SidebarTreeBodyProps, TreeBodyKeyDown, TreeBodyMouseDown,
+    TreeBodyStickyScroll, TreeBodyWheelCapture,
 };
 use crate::reader_sidebar_tree_row_ui::{sidebar_tree_row_renderer, SidebarTreeRowHost};
 use gpui::UniformListScrollHandle;
@@ -18,6 +18,7 @@ pub struct SidebarTreeColumnProps {
     pub tree_scroll: UniformListScrollHandle,
     pub breadcrumbs: AnyElement,
     pub on_mouse_down: TreeBodyMouseDown,
+    pub on_key_down: TreeBodyKeyDown,
     pub on_wheel_capture: TreeBodyWheelCapture,
     pub on_sticky_scroll: TreeBodyStickyScroll,
 }
@@ -32,6 +33,7 @@ pub fn render_sidebar_tree_column(props: SidebarTreeColumnProps, cx: &App) -> An
         tree_scroll,
         breadcrumbs,
         on_mouse_down,
+        on_key_down,
         on_wheel_capture,
         on_sticky_scroll,
     } = props;
@@ -59,6 +61,7 @@ pub fn render_sidebar_tree_column(props: SidebarTreeColumnProps, cx: &App) -> An
                 breadcrumbs,
                 sticky_source,
                 on_mouse_down,
+                on_key_down,
                 on_wheel_capture,
                 on_sticky_scroll,
             },

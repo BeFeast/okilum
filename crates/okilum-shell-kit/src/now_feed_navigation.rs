@@ -1,7 +1,9 @@
 //! Keyboard navigation model for the unified Now feed (#3296, epic #3241).
 use crate::reader_sidebar;
-use gpui::{FocusHandle, ScrollHandle};
+use crate::tree_typeahead::{find_label_match, printable_key_text, Typeahead};
+use gpui::{FocusHandle, Keystroke, ScrollHandle};
 use okilum_core::now_feed::{FeedOpen, PresentedGroup, PresentedItem, PresentedRow};
+use std::time::Instant;
 
 const HIDDEN_KEY: &str = "feed-waiting-hidden";
 
@@ -26,6 +28,7 @@ pub enum Entry<'a> {
 
 pub struct Stop {
     pub id: RowId,
+    pub label: String,
     action: Action,
     pub child_index: usize,
     pub field: Option<FocusHandle>,
@@ -41,6 +44,7 @@ pub struct Navigation {
     selection: Option<(RowId, usize)>,
     stops: Vec<Stop>,
     pub scroll: ScrollHandle,
+    typeahead: Typeahead,
 }
 
 #[derive(Clone, Copy)]
@@ -105,6 +109,7 @@ impl Navigation {
     }
 
     pub fn select_child(&mut self, child_index: usize) -> bool {
+        self.typeahead.reset();
         if let Some(index) = self.stop_index(child_index) {
             self.select(index, false);
             true
@@ -113,7 +118,24 @@ impl Navigation {
         }
     }
 
+    pub fn jump_to_key(&mut self, keystroke: &Keystroke, now: Instant) -> bool {
+        let Some(text) = printable_key_text(keystroke) else {
+            return false;
+        };
+        let Some((prefix, advance)) = self.typeahead.push(text, now) else {
+            return false;
+        };
+        let labels: Vec<&str> = self.stops.iter().map(|stop| stop.label.as_str()).collect();
+        let current = self.selection.as_ref().map(|(_, ix)| *ix);
+        let Some(target) = find_label_match(&labels, current, prefix, advance) else {
+            return false;
+        };
+        self.select(target, true);
+        true
+    }
+
     pub fn handle_key(&mut self, key: Key) -> KeyOutcome {
+        self.typeahead.reset();
         let Some(last) = self.stops.len().checked_sub(1) else {
             return KeyOutcome::Propagate;
         };
@@ -278,26 +300,106 @@ impl Entry<'_> {
 
     pub fn stop(&self, child_index: usize) -> Option<Stop> {
         let id = self.id()?;
-        let action = match self {
-            Self::Heading(_, open) => Action::Section {
-                open: *open,
-                expanded_store: false,
-            },
-            Self::Fold(_, _, open) | Self::Hidden { open, .. } => Action::Section {
-                open: *open,
-                expanded_store: true,
-            },
-            Self::Item(item, parent, _) => Action::Item {
-                open: item.open.clone(),
-                parent: parent.clone(),
-            },
+        let (label, action) = match self {
+            Self::Heading(group, open) => (
+                group.title.to_owned(),
+                Action::Section {
+                    open: *open,
+                    expanded_store: false,
+                },
+            ),
+            Self::Fold(project, _, open) => (
+                (*project).to_owned(),
+                Action::Section {
+                    open: *open,
+                    expanded_store: true,
+                },
+            ),
+            Self::Hidden { open, count, .. } => (
+                if *open {
+                    "Show less".to_owned()
+                } else {
+                    format!("+{count} more")
+                },
+                Action::Section {
+                    open: *open,
+                    expanded_store: true,
+                },
+            ),
+            Self::Item(item, parent, _) => (
+                item.title.clone(),
+                Action::Item {
+                    open: item.open.clone(),
+                    parent: parent.clone(),
+                },
+            ),
             Self::Label(_) | Self::Intention => return None,
         };
         Some(Stop {
             id,
+            label,
             action,
             child_index,
             field: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::Modifiers;
+    use std::time::Duration;
+
+    fn stop(id: &str, label: &str, child_index: usize) -> Stop {
+        Stop {
+            id: RowId::Item(id.to_owned()),
+            label: label.to_owned(),
+            action: Action::Item {
+                open: FeedOpen::Note(format!("{id}.md")),
+                parent: "feed-urgent".to_owned(),
+            },
+            child_index,
+            field: None,
+        }
+    }
+
+    #[test]
+    fn jump_to_key_cycles_builds_prefix_and_resets_on_arrows() {
+        let mut nav = Navigation::default();
+        nav.reconcile(vec![
+            stop("a", "Alpha task", 0),
+            stop("b1", "Beta release", 1),
+            stop("b2", "Bravo review", 2),
+            stop("ru", "Заметки", 3),
+        ]);
+        nav.select_first();
+        assert!(nav.is_selected(0));
+
+        let t0 = Instant::now();
+        let b = Keystroke {
+            modifiers: Modifiers::none(),
+            key: "b".into(),
+            key_char: Some("b".into()),
+        };
+        assert!(nav.jump_to_key(&b, t0));
+        assert!(nav.is_selected(1));
+
+        // Repeat 'b' -> Bravo
+        assert!(nav.jump_to_key(&b, t0 + Duration::from_millis(200)));
+        assert!(nav.is_selected(2));
+
+        // Cyrillic via key_char
+        let ru = Keystroke {
+            modifiers: Modifiers::none(),
+            key: "p".into(),
+            key_char: Some("з".into()),
+        };
+        assert!(nav.jump_to_key(&ru, t0 + Duration::from_secs(2)));
+        assert!(nav.is_selected(3));
+
+        // Arrow resets typeahead and moves normally
+        let _ = nav.handle_key(Key::Up);
+        assert!(nav.is_selected(2));
     }
 }

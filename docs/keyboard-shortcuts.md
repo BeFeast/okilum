@@ -38,7 +38,18 @@ the sidebar cursor at the open document, without a mouse.
 The Tree cursor (focus outline) and the open document are independent. Up/Down
 move the cursor without opening a document. Right expands a folder or enters its
 first child; Left collapses it or selects its parent. Arrow navigation replaces
-a multiple selection. These keys leave focus in the Tree.
+a multiple selection. Typing a letter or digit in the focused Tree (or Now feed)
+jumps to the next visible matching folder (or note/file if no folder matches),
+wrapping around without opening notes or expanding folders; fast typing builds a
+prefix and repeating the same letter cycles through matches (#4540). While the
+Tree or Now feed has focus, `j` and `k` act as ordinary letters for type-ahead;
+elsewhere in the Reader they keep `ListNext` / `ListPrev`, and `Ctrl+Up` /
+`Ctrl+Down` keep working in the Tree. These keys leave focus in the Tree.
+
+In Read mode, with focus on the page, Space scrolls one page down and
+Shift+Space scrolls one page up (matching Page Down / Page Up) without taking
+Space away from focused buttons, checkboxes, links, media players, Quick Look,
+the Tree or text fields (#4541).
 
 Space opens a read-only preview of an attachment. While that preview is open,
 Up/Down follow the cursor without adding document history or changing the open

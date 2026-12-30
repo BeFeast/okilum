@@ -762,6 +762,7 @@ struct Reader {
     /// A folder's index note opened from its own tree row (#1512): the file
     /// row, not the folder, then stands for it in the tree.
     tree_index_entry: Option<String>,
+    tree_typeahead: okilum_shell_kit::tree_typeahead::Typeahead,
     tree_focus: FocusHandle,
     now_feed_focus: FocusHandle,
     tree_scroll: UniformListScrollHandle,

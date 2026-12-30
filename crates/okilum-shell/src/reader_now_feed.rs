@@ -5,6 +5,7 @@ mod actions;
 mod frame_probe;
 mod navigation;
 use super::*;
+use gpui_component::WindowExt as _;
 use navigation::{Entry, Key, Navigation, RowId};
 use okilum_core::now_feed::{self, FeedOpen, LoadOutcome, PresentedItem};
 use okilum_shell_kit::{now_feed_widgets as widgets, now_ideas as ideas};
@@ -367,6 +368,19 @@ impl Reader {
             .debug_selector(|| "now-feed-pane".into())
             .key_context("NowFeed")
             .track_focus(&self.now_feed_focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if !this.now_feed_focus.is_focused(window)
+                    || window.has_active_dialog(cx)
+                    || window.has_active_sheet(cx)
+                {
+                    return;
+                }
+                let now = cx.background_executor().now();
+                if this.now_feed.navigation.jump_to_key(&event.keystroke, now) {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .on_action(
                 cx.listener(|this, _: &FeedUp, window, cx| this.feed_key(Key::Up, window, cx)),
             )

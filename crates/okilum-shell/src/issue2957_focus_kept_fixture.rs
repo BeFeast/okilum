@@ -238,6 +238,10 @@ impl FocusReader {
         self.entity.read(cx).selected_file().is_empty()
     }
 
+    pub fn current_rel(&self, cx: &App) -> String {
+        self.entity.read(cx).selected_file().to_owned()
+    }
+
     pub fn showing_now_feed(&self, cx: &App) -> bool {
         self.entity.read(cx).showing_now_feed()
     }

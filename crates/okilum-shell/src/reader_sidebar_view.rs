@@ -1,4 +1,5 @@
 use super::*;
+use gpui_component::WindowExt as _;
 #[allow(unused_imports)]
 pub(super) use okilum_shell_text::reader_sidebar_actions::{
     sidebar_visible_actions, SideItem, SidebarAction, SidebarNameItem, TreeKey, HIDDEN_FILES_MENU,
@@ -843,6 +844,7 @@ impl Reader {
     }
 
     pub(super) fn tree_key(&mut self, key: TreeKey, window: &mut Window, cx: &mut Context<Self>) {
+        self.tree_typeahead.reset();
         self.tree.clear_selection();
         let previous_cursor = self.tree.cursor.clone();
         let lazy_folder = if matches!(key, TreeKey::Right | TreeKey::ExpandSubtree) {
@@ -907,10 +909,51 @@ impl Reader {
         bounds.contains(&position) && position.y >= end
     }
 
+    /// Type-ahead jump to the next matching visible folder or file (#4540).
+    pub(super) fn tree_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.tree_focus.is_focused(window)
+            || window.has_active_dialog(cx)
+            || window.has_active_sheet(cx)
+        {
+            return;
+        }
+        #[cfg(any(unix, windows))]
+        if self.renaming.is_some() || self.creation.is_some() {
+            return;
+        }
+        let Some(text) = okilum_shell_kit::tree_typeahead::printable_key_text(&event.keystroke)
+        else {
+            return;
+        };
+        let now = cx.background_executor().now();
+        let Some((prefix, advance)) = self.tree_typeahead.push(text, now) else {
+            return;
+        };
+        let Some(ix) = okilum_shell_kit::tree_typeahead::find_tree_match(
+            &self.tree.rows,
+            self.tree.cursor_index(),
+            prefix,
+            advance,
+        ) else {
+            return;
+        };
+        self.tree.clear_selection();
+        self.tree.cursor = Some(self.tree.rows[ix].path.clone());
+        self.scroll_tree_to(ix);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     /// Nothing selected in the tree: New note / New folder then create in
     /// the root (Esc in the tree, a click on its empty space; #1512). The
     /// open note keeps its highlight.
     pub(super) fn clear_tree_selection(&mut self, cx: &mut Context<Self>) {
+        self.tree_typeahead.reset();
         self.tree.clear_selection();
         if self.tree.cursor.take().is_some() {
             self.tree_revealed = self.selected_file().to_owned();
@@ -1641,6 +1684,7 @@ impl Reader {
         let observed_tree_rows = self.tree.rows.clone();
         let wheel_observer = cx.entity().downgrade();
         let clear_observer = cx.entity().downgrade();
+        let key_observer = cx.entity().downgrade();
         use okilum_shell_text::reader_sidebar_tree_column_ui::{
             render_sidebar_tree_column, SidebarTreeColumnProps,
         };
@@ -1658,6 +1702,11 @@ impl Reader {
                         if this.tree_space_below_rows(position, count) {
                             this.clear_tree_selection(cx);
                         }
+                    });
+                }),
+                on_key_down: Rc::new(move |event, window, cx| {
+                    let _ = key_observer.update(cx, |this, cx| {
+                        this.tree_key_down(event, window, cx);
                     });
                 }),
                 on_wheel_capture: Rc::new(move |cx| {
