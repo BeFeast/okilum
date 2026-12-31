@@ -119,7 +119,10 @@ impl Reader {
                     this.outline_list
                         .reset_with_uniform_height(entry_count, px(OUTLINE_ROW_HEIGHT));
                 }
-                if labels_changed && this.panels.backlinks {
+                let right_panel_shown = !this.panels.maximized()
+                    && (this.panels.revealed_right.is_some()
+                        || (this.panels.backlinks && !this.panels.auto_hide_right));
+                if labels_changed && right_panel_shown {
                     // Only the right panel displays the outline; notifying the
                     // whole Reader rebuilds both side panels and the editor
                     // shell on the first heading edit (#3564).

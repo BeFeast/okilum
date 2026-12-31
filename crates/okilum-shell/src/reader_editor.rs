@@ -1875,6 +1875,7 @@ impl Reader {
         // system font-fallback scan on the first keystroke (#3564).
         div()
             .id("source-save-status")
+            .debug_selector(|| "source-save-status".into())
             .flex_none()
             .flex()
             .items_center()

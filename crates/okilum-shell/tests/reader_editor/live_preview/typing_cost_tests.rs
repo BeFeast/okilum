@@ -798,11 +798,21 @@ fn first_key_save_status_avoids_font_lookup_fallback() {
     {
         let mut note = open_note(&text, false, &mut cx);
         note.place_caret(at);
+        #[cfg(debug_assertions)]
+        assert!(
+            note.visual.debug_bounds("source-save-status").is_none(),
+            "source-save-status must stay unmounted while the note is clean"
+        );
         lines.lock().unwrap().clear();
         let key = Keystroke::parse("x").unwrap();
         note.visual.update(|window, cx| {
             window.dispatch_keystroke(key, cx);
         });
+        #[cfg(debug_assertions)]
+        assert!(
+            note.visual.debug_bounds("source-save-status").is_some(),
+            "source-save-status must be mounted after the first edit"
+        );
         let shaped = lines.lock().unwrap().clone();
         assert!(
             !shaped.iter().any(|line| line.contains('●')),
