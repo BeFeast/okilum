@@ -50,13 +50,20 @@ impl Drop for InFlight {
     }
 }
 
-/// Delays opening queued requests until dropped (e.g. while an update restart
-/// restores its previous windows, #4363).
-pub struct ServeHold(Option<async_channel::Sender<()>>);
+/// How long update-restart window restoration may hold back incoming links (#4548).
+pub const SERVE_HOLD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-impl Drop for ServeHold {
-    fn drop(&mut self) {
-        self.0.take();
+/// Delays opening queued requests until dropped or [`SERVE_HOLD_TIMEOUT`] elapses
+/// (e.g. while an update restart restores its previous windows, #4363, #4548).
+pub struct ServeHold {
+    _release: Option<async_channel::Sender<()>>,
+    timed_out: std::sync::Arc<AtomicBool>,
+}
+
+impl ServeHold {
+    /// Whether the serve gate expired before this restore finished (#4548).
+    pub fn timed_out(&self) -> bool {
+        self.timed_out.load(Ordering::Acquire)
     }
 }
 
@@ -197,14 +204,22 @@ pub fn pending_window_target(
     None
 }
 
-/// Hold dispatching queued requests until the returned guard is dropped.
+/// Hold dispatching queued requests until the returned guard is dropped or
+/// [`SERVE_HOLD_TIMEOUT`] elapses (#4548).
 pub fn hold_serve(cx: &mut App) -> ServeHold {
+    let timed_out = std::sync::Arc::new(AtomicBool::new(false));
     let Some(serving) = cx.try_global::<Serving>() else {
-        return ServeHold(None);
+        return ServeHold {
+            _release: None,
+            timed_out,
+        };
     };
     let (tx, rx) = async_channel::bounded(1);
-    *serving.0.serve_gate.borrow_mut() = Some(rx);
-    ServeHold(Some(tx))
+    *serving.0.serve_gate.borrow_mut() = Some((rx, SERVE_HOLD_TIMEOUT, timed_out.clone()));
+    ServeHold {
+        _release: Some(tx),
+        timed_out,
+    }
 }
 
 /// The owner's lock and the requests it has not opened yet.
@@ -217,7 +232,14 @@ pub struct Queue {
     in_flight: Rc<RefCell<Vec<InFlightEntry>>>,
     next_flight_id: Cell<u64>,
     /// Optional gate holding `serve` while update-restart windows are restored.
-    serve_gate: RefCell<Option<async_channel::Receiver<()>>>,
+    #[allow(clippy::type_complexity)]
+    serve_gate: RefCell<
+        Option<(
+            async_channel::Receiver<()>,
+            std::time::Duration,
+            std::sync::Arc<AtomicBool>,
+        )>,
+    >,
     /// The updater can still cancel a quit that the user asked for (macOS).
     cancellable: bool,
     /// Starts Okilum again with these arguments.
@@ -433,8 +455,14 @@ impl Queue {
         .detach();
         cx.spawn(async move |cx| loop {
             let gate = self.serve_gate.borrow().clone();
-            if let Some(gate) = gate {
-                let _ = gate.recv().await;
+            if let Some((gate, limit, timed_out)) = gate {
+                let timer = cx.background_executor().timer(limit);
+                if matches!(
+                    futures::future::select(std::pin::pin!(gate.recv()), timer).await,
+                    futures::future::Either::Right(_)
+                ) {
+                    timed_out.store(true, Ordering::Release);
+                }
                 self.serve_gate.borrow_mut().take();
             }
             let Ok(request) = self.requests.recv().await else {

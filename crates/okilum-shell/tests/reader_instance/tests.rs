@@ -3339,4 +3339,77 @@ mod update_restart_round2 {
             queue.restart();
         }
     }
+
+    #[gpui::test]
+    fn i4548_hung_restore_serves_link_in_time_and_late_restore_does_not_open_second_copy(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        quit_cancelled();
+        cx.executor().allow_parking();
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        let vault = fixture.path().join("HungVault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let vault = vault.canonicalize().unwrap();
+        std::fs::write(vault.join("A.md"), "# A\n").unwrap();
+
+        let Instance::Primary(lock, rx) =
+            connect_reserved(state.clone(), bare_intent(), None).unwrap()
+        else {
+            panic!("primary");
+        };
+        let queue = Queue::new(lock, rx);
+        let release_restore = cx.update(|cx| {
+            reader_startup_fixture::test_init(cx);
+            reader_startup_fixture::install_open(cx);
+            reader_startup_fixture::install_open_windows(state.clone(), cx);
+            reader_startup_fixture::set_test_session_directory(state.clone(), cx);
+            queue.clone().serve(cx, dispatch_request);
+            let release = UpdateRestart::hold_next_restore(cx);
+            UpdateRestart::without_note(vault.clone()).restore(state.clone(), cx);
+            release
+        });
+
+        // Forward a link for HungVault while restore is hung.
+        let mut req = bare_intent();
+        req.vault = Some(vault.clone());
+        req.note = Some("A.md".into());
+        assert!(matches!(
+            connect_reserved(state.clone(), req, None).unwrap(),
+            Instance::Forwarded
+        ));
+
+        // Advance past the serve-hold timeout while restore is still hung.
+        for _ in 0..80 {
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+            let opened = cx.update(|cx| {
+                let snaps = reader_startup_fixture::reader_snapshots(cx);
+                snaps.len() == 1 && snaps[0].vault_root == vault && snaps[0].current_rel == "A.md"
+            });
+            if opened {
+                break;
+            }
+        }
+        let snaps_before = cx.update(|cx| reader_startup_fixture::reader_snapshots(cx));
+        assert_eq!(
+            snaps_before.len(),
+            1,
+            "link must be served after serve-hold timeout while restore is still hung"
+        );
+        assert_eq!(snaps_before[0].current_rel, "A.md");
+
+        // Now let the hung restore finish late: it must NOT open a second copy.
+        drop(release_restore);
+        drain_timers(cx, 60);
+        let snaps_after = cx.update(|cx| reader_startup_fixture::reader_snapshots(cx));
+        cx.quit();
+        queue.restart();
+        assert_eq!(
+            snaps_after.len(),
+            1,
+            "late-ending restore must not open a second copy of the vault window"
+        );
+    }
 }

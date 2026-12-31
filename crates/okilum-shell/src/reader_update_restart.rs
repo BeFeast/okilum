@@ -1,7 +1,14 @@
 //! Exact update relaunch targets, independent of the ordinary saved session.
 use crate::{reader_open, reader_open_windows as list, reader_startup, Opts};
+#[cfg(any(test, feature = "reader-test-support"))]
+use gpui::Global;
 use gpui::{App, Task};
 use okilum_shell_kit::reader_open_windows::{as_saved, Recorded, RestartWindow};
+
+#[cfg(any(test, feature = "reader-test-support"))]
+pub(crate) struct RestoreHold(pub(crate) Option<async_channel::Receiver<()>>);
+#[cfg(any(test, feature = "reader-test-support"))]
+impl Global for RestoreHold {}
 #[cfg(any(windows, target_os = "linux", test))]
 use std::ffi::OsString;
 
@@ -85,6 +92,23 @@ pub(crate) fn prepare(cx: &mut App) -> anyhow::Result<Vec<OsString>> {
     Ok(args)
 }
 
+fn already_opened_by_link(
+    root: &std::path::Path,
+    single_file: bool,
+    restored: usize,
+    cx: &App,
+) -> bool {
+    let open = cx.windows();
+    reader_open::readers(cx)
+        .into_iter()
+        .filter(|r| {
+            let r = r.read(cx);
+            r.vault_root == root && r.single_file == single_file && open.contains(&r.reader_window)
+        })
+        .count()
+        > restored
+}
+
 pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
     let windows = std::mem::take(&mut base.restart_windows);
     // Inherited launch defaults must not redirect any of these targets.
@@ -99,8 +123,10 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
     let attempt = okilum_shell_platform::first_window::attempt();
     let hold = crate::reader_instance::hold_serve(cx);
     cx.spawn(async move |cx| {
-        let (_attempt, _hold) = (attempt, hold);
+        let _attempt = attempt;
         let mut opened = false;
+        let mut restored_counts =
+            std::collections::HashMap::<(std::path::PathBuf, bool), usize>::new();
         let state = base.session_directory.clone();
         let documents = cx.background_executor().spawn(async move {
             let state = state.or_else(|| crate::reader_history::state_directory().ok());
@@ -111,34 +137,73 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
         let (drafts, windows): (Vec<Recorded>, Vec<Recorded>) = documents.await;
         // Drafts are not reopened, so nothing would take them off the list.
         cx.update(|cx| (drafts.iter()).for_each(|draft| list::replace(&as_saved(draft), None, cx)));
+        #[cfg(any(test, feature = "reader-test-support"))]
+        if let Some(gate) = cx.update(|cx| {
+            cx.try_global::<RestoreHold>()
+                .is_some()
+                .then(|| cx.global_mut::<RestoreHold>().0.take())
+                .flatten()
+        }) {
+            let _ = gate.recv().await;
+        }
         for window in windows {
             let saved = as_saved(&window);
             let ((root, note), single_file) = window;
+            let restored = restored_counts
+                .get(&(root.clone(), single_file))
+                .copied()
+                .unwrap_or(0);
             if !single_file {
-                opened |= cx
+                if hold.timed_out()
+                    && cx.update(|cx| already_opened_by_link(&root, false, restored, cx))
+                {
+                    cx.update(|cx| list::replace(&saved, None, cx));
+                    opened = true;
+                    continue;
+                }
+                let did_open = cx
                     .update(|cx| {
-                        reader_startup::restore_windows(vec![(root, note)], base.clone(), cx)
+                        reader_startup::restore_windows(
+                            vec![(root.clone(), note)],
+                            base.clone(),
+                            cx,
+                        )
                     })
                     .await;
+                if did_open {
+                    *restored_counts.entry((root, false)).or_insert(0) += 1;
+                }
+                opened |= did_open;
                 continue;
             }
             let quick = Opts {
-                vault: Some(root),
+                vault: Some(root.clone()),
                 note,
                 single_file,
-                saved: Some(saved),
+                saved: Some(saved.clone()),
                 ..base.clone()
             };
             let resolving = cx.update(|cx| reader_open::resolve(quick.clone(), cx));
             match resolving.await {
                 Ok(opts) => {
+                    if hold.timed_out()
+                        && cx.update(|cx| already_opened_by_link(&root, true, restored, cx))
+                    {
+                        cx.update(|cx| list::replace(&saved, None, cx));
+                        opened = true;
+                        continue;
+                    }
                     // Do not route this file into an already restored vault,
                     // even when its directory is inside that vault.
-                    opened |= cx.update(|cx| {
+                    let did_open = cx.update(|cx| {
                         reader_open::create_window(opts, None, None, cx)
                             .map_err(|error| reader_open::show_error(error, cx))
                             .is_ok()
                     });
+                    if did_open {
+                        *restored_counts.entry((root, true)).or_insert(0) += 1;
+                    }
+                    opened |= did_open;
                 }
                 // Await the error window, so the start-screen check below sees it.
                 Err(error) => {

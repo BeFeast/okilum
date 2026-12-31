@@ -831,3 +831,54 @@ fn r3_ordinary_quit_with_in_flight_prompt_does_not_restart_okilum(cx: &mut TestA
         "ordinary quit with an open prompt must not restart Okilum"
     );
 }
+
+#[gpui::test]
+fn i4548_hung_serve_hold_releases_links_after_timeout(cx: &mut TestAppContext) {
+    if !crate::full_disk::in_child(
+        "reader_instance::update_restart_tests::i4548_hung_serve_hold_releases_links_after_timeout",
+    ) {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let state = fixture.path().to_owned();
+    quit_cancelled();
+    cx.executor().allow_parking();
+    let Ok(Instance::Primary(lock, requests)) = connect_reserved(state.clone(), intent(), None)
+    else {
+        panic!("primary expected");
+    };
+    let queue = Queue::restarting(lock, requests, false, |_| Ok(()));
+    let opened = Rc::new(RefCell::new(Vec::<String>::new()));
+    let opened_copy = opened.clone();
+    let _hold = cx.update(|cx| {
+        queue.clone().serve(cx, move |request, _| {
+            if let Some(link) = request.link {
+                opened_copy.borrow_mut().push(link);
+            }
+        });
+        hold_serve(cx)
+    });
+    cx.run_until_parked();
+    send_link(&state, A);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(
+        opened.borrow().is_empty(),
+        "link should still wait during normal restore window"
+    );
+    // Simulate a hung restore that never drops `_hold`: link must be served after a few seconds.
+    for _ in 0..10 {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        if !opened.borrow().is_empty() {
+            break;
+        }
+    }
+    assert_eq!(
+        opened.borrow().as_slice(),
+        &[A.to_owned()],
+        "hung serve hold must release links after timeout"
+    );
+    cx.quit();
+    queue.restart();
+}

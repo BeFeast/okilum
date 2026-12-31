@@ -116,6 +116,13 @@ impl UpdateRestart {
         };
         crate::reader_update_restart::restore(opts, cx).detach();
     }
+
+    /// Hold the next `restore` until the returned sender is dropped (#4548).
+    pub fn hold_next_restore(cx: &mut App) -> async_channel::Sender<()> {
+        let (tx, rx) = async_channel::bounded(1);
+        cx.set_global(crate::reader_update_restart::RestoreHold(Some(rx)));
+        tx
+    }
 }
 
 pub fn install_ui_state(state: &Path, cx: &mut App) {
