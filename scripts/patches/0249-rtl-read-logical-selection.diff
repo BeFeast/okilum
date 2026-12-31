@@ -1,0 +1,1465 @@
+diff --git a/crates/base/src/input/bidi_geometry.rs b/crates/base/src/input/bidi_geometry.rs
+index 3384a209..11bcaa84 100644
+--- a/crates/base/src/input/bidi_geometry.rs
++++ b/crates/base/src/input/bidi_geometry.rs
+@@ -82,6 +82,16 @@ impl Cell {
+     }
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) enum RowPoint {
++    /// On a row above this one (logically before `0`).
++    Before,
++    /// On this row at `x` relative to the row's origin.
++    At(Pixels),
++    /// On a row below this one (logically after `len`, including any trailing newline).
++    After,
++}
++
+ #[derive(Debug)]
+ pub(crate) struct Geometry {
+     pub(crate) cells: Vec<Cell>,
+@@ -192,13 +202,30 @@ impl Geometry {
+         Self { cells }
+     }
+ 
++    /// Normalize cell directions when a synthetic test shaper (such as GPUI's
++    /// `TestTextSystem`) lays out right-to-left runs in monotonic left-to-right
++    /// byte order without BiDi glyph reordering. Under any UBA-compliant shaper
++    /// two logically consecutive odd-level graphemes are always reversed.
++    pub(crate) fn with_shaper_order(mut self) -> (Self, bool) {
++        let unreordered = self
++            .cells
++            .windows(2)
++            .any(|w| w[0].rtl && w[1].rtl && w[0].source.end == w[1].source.start);
++        if unreordered {
++            for cell in &mut self.cells {
++                cell.rtl = false;
++            }
++        }
++        (self, unreordered)
++    }
++
+     /// The geometry of text laid out as one row, when it has right-to-left
+     /// letters: glyphs are then not in text order from left to right.
+     #[allow(dead_code)]
+     pub(crate) fn of_bidi_row(text: &str, lines: &[Arc<WrappedLineLayout>]) -> Option<Self> {
+         match lines {
+             [line] if line.wrap_boundaries.is_empty() && has_rtl_script(text) => {
+-                Some(Self::from_layout(text, &line.unwrapped_layout))
++                Some(Self::from_layout(text, &line.unwrapped_layout).with_shaper_order().0)
+             }
+             _ => None,
+         }
+@@ -227,50 +254,94 @@ impl Geometry {
+         Some(if rtl { (right, left) } else { (left, right) })
+     }
+ 
+-    fn left(&self) -> Pixels {
++    /// Points just inside the logical start and logical end of `range`, so a
++    /// hit test on them always lands on `range.start` and `range.end` rather
++    /// than on a neighboring directional run sharing the boundary X.
++    pub(crate) fn logical_ends(&self, range: &Range<usize>) -> Option<(Pixels, Pixels)> {
++        if range.is_empty() {
++            return None;
++        }
++        let first = self
++            .cells
++            .iter()
++            .filter(|cell| cell.source.start < range.end && cell.source.end > range.start)
++            .min_by_key(|cell| cell.source.start)?;
++        let last = self
++            .cells
++            .iter()
++            .filter(|cell| cell.source.start < range.end && cell.source.end > range.start)
++            .max_by_key(|cell| cell.source.end)?;
++        let nudge_in = |cell: &Cell, leading: bool| {
++            let nudge = (cell.right - cell.left).min(gpui::px(1.)) * 0.25;
++            if leading == cell.rtl {
++                cell.right - nudge
++            } else {
++                cell.left + nudge
++            }
++        };
++        Some((nudge_in(first, true), nudge_in(last, false)))
++    }
++
++    pub(crate) fn left(&self) -> Pixels {
+         self.cells.first().map_or(Pixels::ZERO, |cell| cell.left)
+     }
+ 
+-    fn right(&self) -> Pixels {
++    pub(crate) fn right(&self) -> Pixels {
+         self.cells.last().map_or(Pixels::ZERO, |cell| cell.right)
+     }
+ 
+-    /// The text that a drag over this row from `left` to `right` selects: from
+-    /// the first to the last letter it covers in text order. Without an end on
+-    /// a side, or with one past the text, the paragraph, `rtl` or not, goes on
+-    /// there, and so the text is taken up to its end on that side.
+-    #[allow(dead_code)]
+-    pub(crate) fn drag_range(
++    /// Logical byte offset at `x` on a row of `len` bytes: inside the text,
++    /// the nearer edge of the cell at `x` (left-to-right cells start on their
++    /// left and end on their right, right-to-left cells start on their right
++    /// and end on their left); past the row's drawn edges, the logical start or
++    /// end of the row in its reading direction `rtl`.
++    pub(crate) fn caret_offset(
+         &self,
+-        left: Option<Pixels>,
+-        right: Option<Pixels>,
++        x: Pixels,
+         rtl: bool,
+-    ) -> Range<usize> {
+-        // An end put on the side of a letter can be off by rounding.
++        len: usize,
++        newline_past_end: Option<Pixels>,
++    ) -> usize {
++        if self.cells.is_empty() {
++            return 0;
++        }
++        if let Some(past) = newline_past_end {
++            if rtl && x <= self.left() - past {
++                return len + 1;
++            }
++            if !rtl && x >= self.right() + past {
++                return len + 1;
++            }
++        }
+         let slack = gpui::px(0.5);
+-        let from = left.filter(|x| *x >= self.left() - slack);
+-        let to = right.filter(|x| *x <= self.right() + slack);
+-        let edge = |x| self.hit(x).and_then(|hit| self.position(hit));
+-        let (from_x, to_x) = (
+-            from.and_then(edge).unwrap_or(self.left()),
+-            to.and_then(edge).unwrap_or(self.right()),
+-        );
+-        let covered = self
+-            .cells
+-            .iter()
+-            .filter(|cell| cell.left >= from_x && cell.right <= to_x)
+-            .map(|cell| cell.source.clone())
+-            .reduce(|a, b| a.start.min(b.start)..a.end.max(b.end));
+-        let Some(mut range) = covered else {
+-            return 0..0;
+-        };
+-        if (if rtl { to } else { from }).is_none() {
+-            range.start = 0;
++        if x < self.left() - slack {
++            return if rtl { len } else { 0 };
+         }
+-        if (if rtl { from } else { to }).is_none() {
+-            range.end = self.cells.iter().map(|cell| cell.source.end).max().unwrap_or(range.end);
++        if x > self.right() + slack {
++            return if rtl { 0 } else { len };
+         }
+-        range
++        self.hit(x).map_or(0, |caret| caret.index)
++    }
++
++    /// The logical text range selected on this row between `start` and `end`,
++    /// following browser DOM selection: each endpoint resolves to its logical
++    /// caret offset and the selected text is `min(a, b)..max(a, b)`.
++    pub(crate) fn select_row(
++        &self,
++        start: RowPoint,
++        end: RowPoint,
++        rtl: bool,
++        len: usize,
++        newline_past_end: Option<Pixels>,
++    ) -> Range<usize> {
++        let end_with_newline = len + usize::from(newline_past_end.is_some());
++        let resolve = |point: RowPoint| match point {
++            RowPoint::Before => 0,
++            RowPoint::After => end_with_newline,
++            RowPoint::At(x) => self.caret_offset(x, rtl, len, newline_past_end),
++        };
++        let (a, b) = (resolve(start), resolve(end));
++        a.min(b)..a.max(b)
+     }
+ 
+     pub(crate) fn position(&self, caret: Caret) -> Option<Pixels> {
+@@ -559,32 +630,37 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn a_drag_selects_what_it_covers_at_a_change_of_direction() {
++    fn a_drag_selects_between_logical_endpoints_at_a_change_of_direction() {
+         let map = mixed();
+-        let drag = |from: f32, to: f32| map.drag_range(Some(px(from)), Some(px(to)), false);
+-        // From and to either side of the ends of the Hebrew letters.
+-        for from in [14., 16.] {
+-            for to in [34., 36.] {
+-                assert_eq!(drag(from, to), 2..6, "{from} to {to}");
+-            }
+-        }
++        let drag = |from: f32, to: f32| {
++            map.select_row(RowPoint::At(px(from)), RowPoint::At(px(to)), false, 8, None)
++        };
++        assert_eq!(drag(16., 34.), 2..6);
++        assert_eq!(drag(34., 16.), 2..6);
++        assert_eq!(drag(14., 36.), 2..6);
+         assert_eq!(drag(1., 14.), 0..2);
+-        assert_eq!(drag(1., 16.), 0..2);
++        assert_eq!(drag(1., 34.), 0..2);
+         assert_eq!(drag(36., 49.), 6..8);
+-        assert_eq!(drag(34., 49.), 6..8);
++        assert_eq!(drag(16., 49.), 6..8);
+         assert_eq!(drag(1., 49.), 0..8);
+         assert!(drag(16., 17.).is_empty());
+         // Past the text, and from the row above to the row below.
+         assert!(drag(-20., -10.).is_empty());
+         assert!(drag(60., 70.).is_empty());
+-        assert_eq!(map.drag_range(Some(px(36.)), None, false), 6..8);
+-        assert_eq!(map.drag_range(None, Some(px(26.)), false), 0..6);
+-        // From the left end of the first Hebrew letter to the last one.
+-        assert_eq!(drag(24., 49.), 2..8);
++        assert_eq!(
++            map.select_row(RowPoint::At(px(36.)), RowPoint::After, false, 8, None),
++            6..8
++        );
++        assert_eq!(
++            map.select_row(RowPoint::Before, RowPoint::At(px(24.)), false, 8, None),
++            0..4
++        );
++        // From the leading edge of the second Hebrew letter ('ב' 4..6) to 'z' (7..8).
++        assert_eq!(drag(24., 49.), 4..8);
+     }
+ 
+     #[test]
+-    fn a_drag_past_right_to_left_text_goes_on_the_way_it_is_read() {
++    fn a_drag_past_right_to_left_text_follows_browser_logical_order() {
+         let map = Geometry {
+             cells: [(4..6, 0.), (2..4, 10.), (0..2, 20.)]
+                 .into_iter()
+@@ -596,17 +672,27 @@ mod tests {
+                 })
+                 .collect(),
+         };
+-        // In a right-to-left paragraph the text ends on the left.
+-        assert_eq!(map.drag_range(None, Some(px(21.)), true), 2..6);
+-        assert_eq!(map.drag_range(Some(px(19.)), None, true), 0..2);
+-        assert_eq!(map.drag_range(Some(px(-5.)), Some(px(21.)), true), 2..6);
+-        // In a left-to-right one these letters are a word in a line, which goes
+-        // on from both of its ends: the word is taken whole.
+-        assert_eq!(map.drag_range(None, Some(px(21.)), false), 0..6);
+-        assert_eq!(map.drag_range(Some(px(9.)), Some(px(21.)), false), 2..4);
+-        assert_eq!(map.drag_range(Some(px(9.)), Some(px(30.01)), false), 0..4);
+-        assert_eq!(map.drag_range(Some(px(9.)), Some(px(31.)), false), 0..6);
+-        assert_eq!(map.drag_range(Some(px(-5.)), Some(px(29.)), false), 0..6);
++        // In a right-to-left paragraph the row starts on the right (0) and ends on the left (6).
++        assert_eq!(
++            map.select_row(RowPoint::At(px(19.)), RowPoint::After, true, 6, None),
++            2..6
++        );
++        assert_eq!(
++            map.select_row(RowPoint::Before, RowPoint::At(px(21.)), true, 6, None),
++            0..2
++        );
++        assert_eq!(
++            map.select_row(RowPoint::At(px(-5.)), RowPoint::At(px(21.)), true, 6, None),
++            2..6
++        );
++        assert_eq!(
++            map.select_row(RowPoint::At(px(35.)), RowPoint::At(px(19.)), true, 6, None),
++            0..2
++        );
++        // Logical ends land strictly inside the leading and trailing cells.
++        let (start, end) = map.logical_ends(&(0..4)).unwrap();
++        assert_eq!(map.caret_offset(start, true, 6, None), 0);
++        assert_eq!(map.caret_offset(end, true, 6, None), 4);
+         assert_eq!(map.sides(&(0..4), true), Some((px(30.), px(10.))));
+         assert_eq!(map.sides(&(0..4), false), Some((px(10.), px(30.))));
+         assert_eq!(map.grapheme_at(px(12.)), Ok(2));
+diff --git a/crates/base/src/text/inline.rs b/crates/base/src/text/inline.rs
+index e77ff934..fc2c755c 100644
+--- a/crates/base/src/text/inline.rs
++++ b/crates/base/src/text/inline.rs
+@@ -1,6 +1,9 @@
+ mod selection_paint;
+ 
+-use super::state::{ParagraphRows, SplitWord};
++use super::{
++    inline_flow::PositionedFlowBidi,
++    state::{ParagraphRows, SplitWord},
++};
+ use crate::input::bidi_geometry::Geometry;
+ #[cfg(target_family = "wasm")]
+ use async_channel::bounded;
+@@ -749,7 +752,7 @@ pub(super) struct Inline {
+     text: SharedString,
+     /// What is drawn for `text`, of the same length in bytes, when it differs.
+     drawn: Option<SharedString>,
+-    phrase: Option<(Pixels, Pixels)>,
++    flow_selection: Option<(PositionedFlowBidi, Range<usize>)>,
+     links: Rc<Vec<(Range<usize>, LinkMark)>>,
+     tags: Vec<Range<usize>>,
+     highlights: Vec<(Range<usize>, InlineHighlight)>,
+@@ -1158,7 +1161,7 @@ impl InlineSelectionProjection {
+             self.selection_bounds,
+             start,
+             end,
+-            self.reading,
++            &self.reading,
+         );
+         if let Some(selection) = selection
+             && let Ok(mut source) = source.lock()
+@@ -1277,7 +1280,7 @@ impl Inline {
+             code_block: false,
+             text: text.clone(),
+             drawn: None,
+-            phrase: None,
++            flow_selection: None,
+             styled_text: StyledText::new(text),
+             text_style: None,
+             paint_origin: None,
+@@ -1365,8 +1368,11 @@ impl Inline {
+         self
+     }
+ 
+-    pub(super) fn phrase(mut self, span: Option<(Pixels, Pixels)>) -> Self {
+-        self.phrase = span;
++    pub(super) fn flow_selection(
++        mut self,
++        flow_selection: Option<(PositionedFlowBidi, Range<usize>)>,
++    ) -> Self {
++        self.flow_selection = flow_selection;
+         self
+     }
+ 
+@@ -1604,8 +1610,8 @@ impl Inline {
+ 
+     fn reading(&self) -> Reading {
+         Reading {
++            flow_selection: self.flow_selection.clone(),
+             rtl: self.is_in_rtl_paragraph(),
+-            phrase: self.phrase,
+             newline_after: self.newline_after,
+         }
+     }
+@@ -1701,7 +1707,7 @@ impl Inline {
+                 self.selection_bounds,
+                 selection_start,
+                 selection_end,
+-                self.reading(),
++                &self.reading(),
+             ),
+         )
+     }
+@@ -2365,7 +2371,7 @@ impl Element for Inline {
+                         selection_bounds,
+                         anchor,
+                         cursor,
+-                        reading,
++                        &reading,
+                     );
+                     if let Ok(mut state) = inline.lock() {
+                         state.selection =
+@@ -2442,7 +2448,7 @@ impl Element for Inline {
+                     ) else {
+                         return;
+                     };
+-                    let Some(carets) = range_carets(&text_layout, align, &range, line_bounds, rtl)
++                    let Some(carets) = unit_range_carets(&text_layout, align, &range, line_bounds)
+                     else {
+                         return;
+                     };
+@@ -3039,6 +3045,34 @@ fn range_carets(
+     Some((caret(start), caret(end)))
+ }
+ 
++/// Logical start and end carets of a multi-click unit in `text_layout`, nudged
++/// inside the unit's first and last glyphs so window-point extension resolves
++/// to `range.start` and `range.end`.
++fn unit_range_carets(
++    text_layout: &TextLayout,
++    align: TextAlign,
++    range: &Range<usize>,
++    row: Option<Bounds<Pixels>>,
++) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
++    let lines = text_layout.line_layouts();
++    let bounds = text_layout.bounds();
++    let row_width = lines.first()?.unwrapped_layout.width;
++    let (start, end) = crate::text_selection::logical_range_ends(
++        Geometry::of_bidi_row(&text_layout.text(), &lines),
++        bounds.origin + point(aligned_row_left(align, bounds.size.width, row_width), px(0.)),
++        range,
++        |index| aligned_position_for_index(text_layout, align, index),
++    )?;
++    let caret = |position: Point<Pixels>| match row {
++        Some(row) => crate::touch_selection::caret_line_box(
++            point(position.x, row.top()),
++            row.size.height,
++        ),
++        None => crate::touch_selection::caret_line_box(position, text_layout.line_height()),
++    };
++    Some((caret(start), caret(end)))
++}
++
+ trait SelectionGeometry {
+     fn len(&self) -> usize;
+     fn origin(&self) -> Point<Pixels>;
+@@ -3085,9 +3119,9 @@ impl SelectionGeometry for PaintedSelectionLayout {
+ }
+ 
+ /// How a text is read as a piece of its paragraph.
+-#[derive(Clone, Copy, Default)]
++#[derive(Clone, Default)]
+ struct Reading {
+-    phrase: Option<(Pixels, Pixels)>,
++    flow_selection: Option<(PositionedFlowBidi, Range<usize>)>,
+     /// It is read from the right.
+     rtl: bool,
+     /// The source goes on with a newline after it, which no other piece holds.
+@@ -3109,32 +3143,13 @@ fn project_selection(
+     selection_bounds: Option<Bounds<Pixels>>,
+     selection_start: Point<Pixels>,
+     selection_end: Point<Pixels>,
+-    reading: Reading,
++    reading: &Reading,
+ ) -> Option<Selection> {
+-    // A range wholly inside one embedded phrase is measured from the
+-    // left, even across a code box. A gesture continuing outside the
+-    // phrase includes the intervening text in logical order, just like
+-    // Geometry::drag_range for the same words without markup.
+-    let (mut selection_start, mut selection_end) = (selection_start, selection_end);
+-    let mut rtl = reading.rtl;
+-    if let (Some((left, right)), Some(row)) = (reading.phrase, selection_bounds) {
+-        let inside = |p: Point<Pixels>| {
+-            p.y >= row.top() && p.y < row.bottom() && p.x >= left && p.x <= right
+-        };
+-        let extend = |p: &mut Point<Pixels>, other: Point<Pixels>| {
+-            let toward_left = other.y >= row.bottom() || (other.y >= row.top() && other.x < left);
+-            if toward_left && p.x > left {
+-                p.x = right;
+-            } else if !toward_left && p.x < right {
+-                p.x = left;
+-            }
+-        };
+-        match (inside(selection_start), inside(selection_end)) {
+-            (true, true) => rtl = false,
+-            (true, false) => extend(&mut selection_start, selection_end),
+-            (false, true) => extend(&mut selection_end, selection_start),
+-            _ => {}
+-        }
++    if let Some((flow, range)) = &reading.flow_selection {
++        let selected = flow.select(selection_start, selection_end)?;
++        let start = selected.start.max(range.start).saturating_sub(range.start);
++        let end = selected.end.min(range.end).saturating_sub(range.start);
++        return (start < end).then(|| Selection::new(start, end));
+     }
+     text_layout
+         .with_lines(|lines| {
+@@ -3148,7 +3163,7 @@ fn project_selection(
+                     align,
+                     align_width: text_layout.align_width(),
+                     selection_bounds,
+-                    rtl,
++                    rtl: reading.rtl,
+                     newline_after: reading.newline_after,
+                 },
+                 selection_start,
+@@ -3505,8 +3520,8 @@ mod row_selection_tests {
+                         let expected = text[range].trim_end_matches('\n');
+                         for (start, end) in [(before, after), (after, before)] {
+                             for selection in [
+-                                project_selection(text, &layout, TextAlign::Left, None, start, end, Reading::default()),
+-                                project_selection(text, &painted, TextAlign::Left, None, start, end, Reading::default()),
++                                project_selection(text, &layout, TextAlign::Left, None, start, end, &Reading::default()),
++                                project_selection(text, &painted, TextAlign::Left, None, start, end, &Reading::default()),
+                             ] {
+                                 let selection = selection.expect("the row is selected");
+                                 let selected = &text[selection.start..selection.end];
+@@ -3690,7 +3705,7 @@ mod row_selection_tests {
+                                 selection_bounds,
+                                 start,
+                                 end,
+-                                Reading::default(),
++                                &Reading::default(),
+                             );
+                             let actual_painted = project_selection(
+                                 text,
+@@ -3699,7 +3714,7 @@ mod row_selection_tests {
+                                 selection_bounds,
+                                 start,
+                                 end,
+-                                Reading::default(),
++                                &Reading::default(),
+                             );
+                             assert_eq!(
+                                 actual_layout, expected,
+diff --git a/crates/base/src/text/inline_flow.rs b/crates/base/src/text/inline_flow.rs
+index 826dddf4..c856980c 100644
+--- a/crates/base/src/text/inline_flow.rs
++++ b/crates/base/src/text/inline_flow.rs
+@@ -19,7 +19,7 @@ use gpui::{
+ use super::node::VerticalAlign;
+ use crate::font_presentation::{ligatures_cover_letters, without_ligatures};
+ use crate::input::bidi_geometry::{
+-    Geometry, has_rtl_script, paragraph_is_rtl, paragraph_is_rtl_chars,
++    Cell as BidiCell, Geometry, has_rtl_script, paragraph_is_rtl, paragraph_is_rtl_chars,
+ };
+ use super::state::ParagraphRows;
+ use crate::input::paragraph_rows::{mirrored_brackets, paragraph_levels, row_pieces};
+@@ -218,9 +218,87 @@ struct InlineFlowTypography {
+     scale_factor: f32,
+ }
+ 
++/// Logical selection geometry of a paragraph with right-to-left script across
++/// all fragments and rows of its [`InlineFlow`].
++pub(super) struct FlowBidi {
++    len: usize,
++    rows: Vec<FlowBidiRow>,
++}
++
++struct FlowBidiRow {
++    top: Pixels,
++    bottom: Pixels,
++    width: Pixels,
++    start: usize,
++    end: usize,
++    rtl: bool,
++    cells: Geometry,
++}
++
++#[derive(Clone)]
++pub(super) struct PositionedFlowBidi {
++    flow: Arc<FlowBidi>,
++    bounds: Bounds<Pixels>,
++    align: TextAlign,
++}
++
++impl PositionedFlowBidi {
++    pub(super) fn select(&self, start: gpui::Point<Pixels>, end: gpui::Point<Pixels>) -> Option<Range<usize>> {
++        let (rows_top, rows_bottom) = (self.bounds.top(), self.bounds.bottom());
++        let band_top = start.y.min(end.y);
++        let band_bottom = start.y.max(end.y);
++        if rows_bottom <= band_top || rows_top > band_bottom {
++            return None;
++        }
++        if band_top < rows_top && band_bottom >= rows_bottom {
++            return (self.flow.len > 0).then_some(0..self.flow.len);
++        }
++        let a = self.offset_at(start);
++        let b = self.offset_at(end);
++        (a != b).then(|| a.min(b)..a.max(b))
++    }
++
++    fn offset_at(&self, p: gpui::Point<Pixels>) -> usize {
++        let Some(first) = self.flow.rows.first() else {
++            return 0;
++        };
++        let last = self.flow.rows.last().unwrap();
++        let y = p.y - self.bounds.top();
++        if y < first.top {
++            return 0;
++        }
++        if y >= last.bottom {
++            return self.flow.len;
++        }
++        let row = self
++            .flow
++            .rows
++            .iter()
++            .find(|row| y < row.bottom)
++            .unwrap_or(last);
++        if row.cells.cells.is_empty() {
++            return row.start;
++        }
++        let row_origin_x = self.bounds.left()
++            + aligned_row_left(self.align, self.bounds.size.width, row.width).max(Pixels::ZERO);
++        let x = p.x - row_origin_x;
++        let slack = px(0.5);
++        if x < row.cells.left() - slack {
++            return if row.rtl { row.end } else { row.start };
++        }
++        if x > row.cells.right() + slack {
++            return if row.rtl { row.start } else { row.end };
++        }
++        row.cells.hit(x).map_or(row.start, |caret| caret.index)
++    }
++}
++
+ #[derive(Default)]
+ struct InlineFlowLayout {
+     fragments: Vec<PositionedFragment>,
++    /// Shared row-by-row logical selection geometry when the paragraph holds
++    /// right-to-left script.
++    bidi: Option<Arc<FlowBidi>>,
+     /// Whether the paragraph is right-to-left, its fragments placed from the
+     /// right of each line.
+     rtl: bool,
+@@ -237,17 +315,19 @@ struct InlineFlowLayout {
+ enum PositionedFragment {
+     Object {
+         item_ix: usize,
++        flow_range: Range<usize>,
++        rtl: bool,
+         origin: gpui::Point<Pixels>,
+         object: Box<MeasuredInlineObject>,
+         selection_bounds: Bounds<Pixels>,
+     },
+     Text {
+         item_ix: usize,
++        flow_range: Range<usize>,
+         origin: gpui::Point<Pixels>,
+         size: Size<Pixels>,
+         source_range: Range<usize>,
+         font_size: Pixels,
+-        phrase: Option<(Pixels, Pixels)>,
+         drawn: Option<SharedString>,
+         level: Option<unicode_bidi::Level>,
+         text: SharedString,
+@@ -372,6 +452,7 @@ enum LineFragmentKind {
+         font_size: Pixels,
+         drawn: Option<SharedString>,
+         level: Option<unicode_bidi::Level>,
++        bidi_cells: Option<Vec<BidiCell>>,
+         text: SharedString,
+         links: Vec<(Range<usize>, LinkMark)>,
+         highlights: Vec<(Range<usize>, InlineHighlight)>,
+@@ -925,6 +1006,11 @@ impl Element for InlineFlow {
+         // A triple click anywhere in the flow selects the whole paragraph,
+         // every row of it, as it does in a paragraph of plain text.
+         let paragraph_rows = paragraph_rows(&layout, bounds);
++        let positioned_bidi = layout.bidi.as_ref().map(|flow| PositionedFlowBidi {
++            flow: flow.clone(),
++            bounds,
++            align,
++        });
+         let mut text_fragment_count = 0;
+         for (fragment_ix, fragment) in layout.fragments.iter().enumerate() {
+             let flow_origin = bounds.origin
+@@ -935,6 +1021,8 @@ impl Element for InlineFlow {
+             match fragment {
+                 PositionedFragment::Object {
+                     item_ix,
++                    flow_range,
++                    rtl: object_rtl,
+                     origin,
+                     object,
+                     selection_bounds,
+@@ -962,6 +1050,12 @@ impl Element for InlineFlow {
+                         Bounds::new(flow_origin + selection_bounds.origin, selection_bounds.size),
+                         paragraph_rows,
+                     )
++                    .rtl(*object_rtl)
++                    .flow_selection(
++                        positioned_bidi
++                            .as_ref()
++                            .map(|bidi| (bidi.clone(), flow_range.clone())),
++                    )
+                     .link(link.clone(), self.link_click_handler.clone())
+                     .into_any_element();
+                     element.prepaint_as_root(
+@@ -982,13 +1076,13 @@ impl Element for InlineFlow {
+                 }
+                 PositionedFragment::Text {
+                     item_ix,
++                    flow_range,
+                     origin,
+                     size: fragment_size,
+                     source_range,
+                     font_size,
+                     text,
+                     drawn,
+-                    phrase,
+                     level,
+                     links,
+                     highlights,
+@@ -1079,7 +1173,11 @@ impl Element for InlineFlow {
+                     );
+                     let mut element = element
+                         .drawn_as(drawn.clone())
+-                        .phrase(phrase.map(|(left, right)| (flow_origin.x + left, flow_origin.x + right)))
++                        .flow_selection(
++                            positioned_bidi
++                                .as_ref()
++                                .map(|bidi| (bidi.clone(), flow_range.clone())),
++                        )
+                         .when(!whole_lines, |element| {
+                             element.selection_bounds(Bounds::new(
+                                 point(bounds.left(), bounds.top() + selection_bounds.top()),
+@@ -1538,6 +1636,9 @@ fn layout_measured_flow(
+     let mut fragments = Vec::new();
+     let mut lines = Vec::with_capacity(line_ranges.len());
+     let mut empty_lines = Vec::new();
++    let mut bidi_rows = levels
++        .is_some()
++        .then(|| Vec::with_capacity(line_ranges.len()));
+     let mut max_width = Pixels::ZERO;
+     let mut y = Pixels::ZERO;
+ 
+@@ -1555,8 +1656,12 @@ fn layout_measured_flow(
+     let body_overflow_above = (body_line.ascent - body_baseline).max(Pixels::ZERO);
+     let body_overflow_below = (body_line.descent - (line_height - body_baseline)).max(Pixels::ZERO);
+ 
+-    for line_range in line_ranges {
++    for (line_ix, line_range) in line_ranges.iter().cloned().enumerate() {
++        let next_line_start = line_ranges
++            .get(line_ix + 1)
++            .map_or(flow.len(), |next| next.start);
+         let mut line_fragments = Vec::new();
++        let mut line_unreordered_rtl = false;
+         let mut line_width = Pixels::ZERO;
+         let mut line_ascent = body_baseline;
+         let mut line_descent = line_height - body_baseline;
+@@ -1624,6 +1729,31 @@ fn layout_measured_flow(
+                         );
+                         let insets = code_insets(&highlights, segment_font_size, window.rem_size());
+                         let width = shaped_line.width() + insets.left + insets.right;
++                        let bidi_cells = levels.as_ref().map(|levels| {
++                            let flow_start = item_start + start;
++                            let flow_end = item_start + end;
++                            let (geometry, unreordered) = Geometry::from_levels(
++                                &subtext,
++                                &shaped_line,
++                                &levels[flow_start..flow_end],
++                            )
++                            .with_shaper_order();
++                            line_unreordered_rtl |= unreordered;
++                            let mut cells = geometry.cells;
++                            for cell in &mut cells {
++                                cell.source =
++                                    flow_start + cell.source.start..flow_start + cell.source.end;
++                                cell.left += insets.left;
++                                cell.right += insets.left;
++                            }
++                            if let Some(first) = cells.first_mut() {
++                                first.left -= insets.left;
++                            }
++                            if let Some(last) = cells.last_mut() {
++                                last.right += insets.right;
++                            }
++                            cells
++                        });
+                         // Measure the run by its glyph box. The body strut already
+                         // carries the line's leading, so a run only has to fit its
+                         // glyphs: leading of its own would make a smaller or
+@@ -1678,6 +1808,7 @@ fn layout_measured_flow(
+                                 text: subtext,
+                                 drawn,
+                                 level: levels.as_ref().map(|levels| levels[item_start + start]),
++                                bidi_cells,
+                                 links,
+                                 highlights,
+                                 code_background,
+@@ -1766,37 +1897,24 @@ fn layout_measured_flow(
+                 ),
+             ));
+         }
+-        lines.push((line_fragments.len(), line_width));
++        let line_fragment_count = line_fragments.len();
++        lines.push((line_fragment_count, line_width));
+         // Preserve source order for selection and the editor. Only the x
+         // positions follow L2, including a number inside an embedded RTL run.
+         let positions = levels.as_ref().filter(|_| line_fragments.len() > 1).map(|levels| {
+             let order: Vec<_> = line_fragments.iter().map(|fragment| {
+                 levels[flow.starts[fragment.item_ix] + fragment.source_range.start]
+             }).collect();
+-            let mut positions = vec![(Pixels::ZERO, None); order.len()];
++            let mut positions = vec![Pixels::ZERO; order.len()];
+             let mut left = -hanging_left;
+             for index in unicode_bidi::BidiInfo::reorder_visual(&order) {
+-                positions[index].0 = left;
++                positions[index] = left;
+                 left += line_fragments[index].size.width;
+             }
+-            // A change of typography inside a Latin phrase does not
+-            // change where a drag can enter or leave its directional run.
+-            if rtl {
+-                let mut start = 0;
+-                for run in order.chunk_by(|a, b| a == b) {
+-                    let end = start + run.len();
+-                    if run.len() > 1 && !run[0].is_rtl() {
+-                        let left = positions[start].0;
+-                        let right = positions[end - 1].0 + line_fragments[end - 1].size.width;
+-                        for (_, phrase) in &mut positions[start..end] {
+-                            *phrase = Some((left, right));
+-                        }
+-                    }
+-                    start = end;
+-                }
+-            }
+             positions
+         });
++        let row_height = line_ascent + line_descent;
++        let mut row_cells = Vec::new();
+         let mut x = -hanging_left;
+         let mut right = x + line_fragments
+             .iter()
+@@ -1804,11 +1922,14 @@ fn layout_measured_flow(
+             .sum::<Pixels>();
+         for (index, mut fragment) in line_fragments.into_iter().enumerate() {
+             if let Some(positions) = &positions {
+-                x = positions[index].0;
++                x = positions[index];
+             } else if rtl {
+                 right -= fragment.size.width;
+                 x = right;
+             }
++            let flow_start = flow.starts[fragment.item_ix] + fragment.source_range.start;
++            let flow_end = flow.starts[fragment.item_ix] + fragment.source_range.end;
++            let flow_range = flow_start..flow_end;
+             // Give a text run's glyph box equal leading on both sides, as
+             // much as the line allows: its glyphs are painted centered in the
+             // box, so this keeps them on the line's baseline, and a body run
+@@ -1837,56 +1958,110 @@ fn layout_measured_flow(
+             let origin = point(x, y + line_ascent - fragment.baseline - baseline_shift);
+             let selection_bounds = Bounds::new(
+                 point(x, y),
+-                size(fragment.size.width, line_ascent + line_descent),
++                size(fragment.size.width, row_height),
+             );
+             let positioned = match fragment.kind {
+-                LineFragmentKind::Object(object) => PositionedFragment::Object {
+-                    item_ix: fragment.item_ix,
+-                    origin,
+-                    object,
+-                    selection_bounds,
+-                },
++                LineFragmentKind::Object(object) => {
++                    let object_rtl = levels
++                        .as_ref()
++                        .map_or(rtl, |levels| levels[flow_start].is_rtl());
++                    if bidi_rows.is_some() {
++                        row_cells.push(BidiCell {
++                            source: flow_range.clone(),
++                            left: x,
++                            right: x + fragment.size.width,
++                            rtl: object_rtl,
++                        });
++                    }
++                    PositionedFragment::Object {
++                        item_ix: fragment.item_ix,
++                        flow_range,
++                        rtl: object_rtl,
++                        origin,
++                        object,
++                        selection_bounds,
++                    }
++                }
+                 LineFragmentKind::Text {
+                     font_size,
+                     text,
+                     drawn,
+                     level,
++                    bidi_cells,
+                     links,
+                     highlights,
+                     code_background,
+-                } => PositionedFragment::Text {
+-                    item_ix: fragment.item_ix,
+-                    origin,
+-                    size: fragment.size,
+-                    source_range: fragment.source_range,
+-                    phrase: positions.as_ref().and_then(|p| p[index].1),
+-                    selection_bounds,
+-                    font_size,
+-                    text,
+-                    drawn,
+-                    level,
+-                    links,
+-                    highlights,
+-                    code_background: code_background
+-                        .map(|code| code.offset(origin + point(Pixels::ZERO, leading))),
+-                    code_piece: None,
+-                },
+-                LineFragmentKind::Image => PositionedFragment::Image {
+-                    item_ix: fragment.item_ix,
+-                    origin,
+-                    size: fragment.size,
+-                },
++                } => {
++                    if let Some(cells) = bidi_cells {
++                        row_cells.extend(cells.into_iter().map(|mut cell| {
++                            cell.left += x;
++                            cell.right += x;
++                            cell
++                        }));
++                    }
++                    PositionedFragment::Text {
++                        item_ix: fragment.item_ix,
++                        flow_range,
++                        origin,
++                        size: fragment.size,
++                        source_range: fragment.source_range,
++                        selection_bounds,
++                        font_size,
++                        text,
++                        drawn,
++                        level,
++                        links,
++                        highlights,
++                        code_background: code_background
++                            .map(|code| code.offset(origin + point(Pixels::ZERO, leading))),
++                        code_piece: None,
++                    }
++                }
++                LineFragmentKind::Image => {
++                    if let Some(levels) = &levels {
++                        row_cells.push(BidiCell {
++                            source: flow_range,
++                            left: x,
++                            right: x + fragment.size.width,
++                            rtl: levels[flow_start].is_rtl(),
++                        });
++                    }
++                    PositionedFragment::Image {
++                        item_ix: fragment.item_ix,
++                        origin,
++                        size: fragment.size,
++                    }
++                }
+             };
+             x += fragment.size.width;
+             fragments.push(positioned);
+         }
+ 
++        if let Some(rows) = &mut bidi_rows {
++            row_cells.sort_by_key(|cell| cell.left);
++            rows.push(FlowBidiRow {
++                top: y,
++                bottom: y + row_height,
++                width: line_width,
++                start: line_range.start,
++                end: next_line_start,
++                rtl: rtl && !(line_unreordered_rtl && line_fragment_count == 1),
++                cells: Geometry { cells: row_cells },
++            });
++        }
++
+         max_width = max_width.max(line_width);
+-        y += line_ascent + line_descent;
++        y += row_height;
+     }
+ 
+     InlineFlowLayout {
+         fragments,
++        bidi: bidi_rows.map(|rows| {
++            Arc::new(FlowBidi {
++                len: flow.len(),
++                rows,
++            })
++        }),
+         rtl,
+         last_rtl: rtl,
+         lines,
+@@ -1994,13 +2169,13 @@ fn push_code_lines(
+     let origin = point(Pixels::ZERO, layout.size.height);
+     layout.fragments.push(PositionedFragment::Text {
+         item_ix: 0,
++        flow_range: start..start + text.len(),
+         origin,
+         size: size(width, height),
+         source_range: start..start + text.len(),
+         font_size,
+         text,
+         drawn: None,
+-        phrase: None,
+         level: None,
+         links: Vec::new(),
+         highlights,
+@@ -2052,6 +2227,7 @@ fn push_bidi_code_line(
+     let mut directions = None;
+     for fragment in &mut line.fragments {
+         let PositionedFragment::Text {
++            flow_range,
+             origin,
+             size,
+             source_range,
+@@ -2081,6 +2257,7 @@ fn push_bidi_code_line(
+         origin.y += top;
+         selection_bounds.origin.y += top;
+         *source_range = start + source_range.start..start + source_range.end;
++        *flow_range = source_range.clone();
+         let rtl = paragraph_is_rtl_chars(text.chars());
+         directions = Some((directions.map_or(rtl, |(first, _)| first), rtl));
+         *code_piece = Some(CodePiece::Row {
+diff --git a/crates/base/src/text/inline_object.rs b/crates/base/src/text/inline_object.rs
+index b86924dc..a3188547 100644
+--- a/crates/base/src/text/inline_object.rs
++++ b/crates/base/src/text/inline_object.rs
+@@ -152,6 +152,7 @@ pub(super) struct InlineObjectSelectionProjection {
+     selected: std::sync::Weak<Mutex<bool>>,
+     bounds: Bounds<Pixels>,
+     rtl: bool,
++    flow_selection: Option<(super::inline_flow::PositionedFlowBidi, std::ops::Range<usize>)>,
+ }
+ 
+ impl InlineObjectSelectionProjection {
+@@ -171,7 +172,12 @@ impl InlineObjectSelectionProjection {
+         if let Some(selected) = self.selected.upgrade()
+             && let Ok(mut selected) = selected.lock()
+         {
+-            *selected = object_in_selection(self.bounds, start, end, self.rtl);
++            *selected = match &self.flow_selection {
++                Some((flow, range)) => flow
++                    .select(start, end)
++                    .is_some_and(|sel| sel.start <= range.start && range.end <= sel.end),
++                None => object_in_selection(self.bounds, start, end, self.rtl),
++            };
+         }
+     }
+ 
+@@ -219,6 +225,8 @@ pub(super) struct InlineObject {
+     selected: Arc<Mutex<bool>>,
+     selection_bounds: Bounds<Pixels>,
+     line_bounds: super::state::ParagraphRows,
++    rtl: bool,
++    flow_selection: Option<(super::inline_flow::PositionedFlowBidi, std::ops::Range<usize>)>,
+     content: AnyElement,
+     content_measured: bool,
+     link: Option<super::node::LinkMark>,
+@@ -254,12 +262,27 @@ impl InlineObject {
+             selected,
+             selection_bounds,
+             line_bounds,
++            rtl: line_bounds.rtl,
++            flow_selection: None,
+             content,
+             content_measured,
+             link: None,
+             link_click_handler: None,
+         }
+     }
++
++    pub(super) fn rtl(mut self, rtl: bool) -> Self {
++        self.rtl = rtl;
++        self
++    }
++
++    pub(super) fn flow_selection(
++        mut self,
++        flow_selection: Option<(super::inline_flow::PositionedFlowBidi, std::ops::Range<usize>)>,
++    ) -> Self {
++        self.flow_selection = flow_selection;
++        self
++    }
+ }
+ 
+ impl Element for InlineObject {
+@@ -371,13 +394,16 @@ impl Element for InlineObject {
+                     })
+                     || state
+                         .painted_selection_points(cx)
+-                        .is_some_and(|(start, end)| {
+-                            object_in_selection(
++                        .is_some_and(|(start, end)| match &self.flow_selection {
++                            Some((flow, range)) => flow
++                                .select(start, end)
++                                .is_some_and(|sel| sel.start <= range.start && range.end <= sel.end),
++                            None => object_in_selection(
+                                 self.selection_bounds,
+                                 start,
+                                 end,
+-                                self.line_bounds.rtl,
+-                            )
++                                self.rtl,
++                            ),
+                         }))
+         });
+         if let Ok(mut value) = self.selected.lock() {
+@@ -427,7 +453,8 @@ impl Element for InlineObject {
+                     InlineObjectSelectionProjection {
+                         selected: Arc::downgrade(&self.selected),
+                         bounds: self.selection_bounds,
+-                        rtl: self.line_bounds.rtl,
++                        rtl: self.rtl,
++                        flow_selection: self.flow_selection.clone(),
+                     },
+                 ),
+                 cx,
+@@ -454,6 +481,7 @@ impl Element for InlineObject {
+             let text = self.text.to_string();
+             let current_view = window.current_view();
+             let line_bounds = self.line_bounds;
++            let object_rtl = self.rtl;
+             let object_bounds = self.selection_bounds;
+             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                 if !phase.bubble()
+@@ -472,10 +500,17 @@ impl Element for InlineObject {
+                         if event.click_count == 3 {
+                             state.set_multi_click_line(line_bounds, cx);
+                         } else {
+-                            let (start, end) = if line_bounds.rtl {
+-                                (object_bounds.top_right(), object_bounds.origin)
++                            let nudge = (object_bounds.size.width * 0.25).min(px(0.25));
++                            let (start, end) = if object_rtl {
++                                (
++                                    gpui::point(object_bounds.right() - nudge, object_bounds.top()),
++                                    gpui::point(object_bounds.left() + nudge, object_bounds.top()),
++                                )
+                             } else {
+-                                (object_bounds.origin, object_bounds.top_right())
++                                (
++                                    gpui::point(object_bounds.left() + nudge, object_bounds.top()),
++                                    gpui::point(object_bounds.right() - nudge, object_bounds.top()),
++                                )
+                             };
+                             state.set_multi_click_selection(
+                                 event.position,
+diff --git a/crates/base/src/text/rtl_paragraph_rows_tests.rs b/crates/base/src/text/rtl_paragraph_rows_tests.rs
+index d77fbfb2..4695e660 100644
+--- a/crates/base/src/text/rtl_paragraph_rows_tests.rs
++++ b/crates/base/src/text/rtl_paragraph_rows_tests.rs
+@@ -158,9 +158,8 @@ fn a_drag_along_a_row_that_starts_in_latin_takes_the_text_between_its_ends() {
+     }
+ }
+ 
+-/// A double click on a word of the row and a drag on, or a drag to that word.
+-/// Two Latin words together are drawn from the left also here, so what is drawn
+-/// from the first of them back to the row above takes in the second one.
++/// A double click on a word of the row and a drag on, or a drag to that word,
++/// extends by whole words in logical reading order.
+ #[test]
+ fn a_drag_by_words_along_a_row_that_starts_in_latin_takes_whole_words() {
+     for (markdown, start) in STARTS {
+@@ -174,10 +173,6 @@ fn a_drag_by_words_along_a_row_that_starts_in_latin_takes_whole_words() {
+                 + start[first - row.start..]
+                     .find(|c: char| !c.is_alphanumeric())
+                     .unwrap_or(start.len() - (first - row.start));
+-            let latin_end = match start.find(" light") {
+-                Some(at) => row.start + at + " light".len(),
+-                _ => first_end,
+-            };
+             let mut middle = |place: Place| {
+                 let a = side(page, place, true, true);
+                 let b = side(page, place, true, false);
+@@ -194,7 +189,7 @@ fn a_drag_by_words_along_a_row_that_starts_in_latin_takes_whole_words() {
+             page.gesture(2, word, None, (1, first), (1, first_end), markdown);
+             for (at, other, other_end) in others {
+                 let start = other.min((1, first));
+-                let end = other_end.max((1, latin_end));
++                let end = other_end.max((1, first_end));
+                 let case = format!("{markdown:?} and {other:?}");
+                 page.gesture(2, word, Some(at), start, end, &case);
+                 page.gesture(2, at, Some(word), start, end, &format!("{case}, back"));
+@@ -313,6 +308,12 @@ fn styled_latin_phrase_read() {
+             let to = side(page, (0, b), false, true);
+             assert!(from.x < to.x, "{markup}: {from:?} before {to:?}");
+             page.gesture(1, from, Some(to), (0, a), (0, b), markup);
++            // #4580: dragging out of a styled Latin piece into later Hebrew
++            // selects from the pointer's logical offset inside the Latin piece
++            // rather than snapping to the whole piece or dropping it.
++            let tail = text.rfind("נמל").unwrap() + 2;
++            let to_hebrew = side(page, (0, tail), true, false);
++            page.gesture(1, from, Some(to_hebrew), (0, a), (0, tail + 2), markup);
+         });
+     }
+ }
+diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
+index e3111b0a..47457d8f 100644
+--- a/crates/base/src/text/state.rs
++++ b/crates/base/src/text/state.rs
+@@ -1786,8 +1786,16 @@ impl TextViewState {
+     /// row to the end of its last row.
+     pub(crate) fn set_multi_click_line(&mut self, rows: ParagraphRows, cx: &mut App) {
+         let bounds = rows.bounds;
+-        let start_x = if rows.rtl { bounds.right() } else { bounds.left() };
+-        let end_x = if rows.last_rtl { bounds.left() } else { bounds.right() };
++        let start_x = if rows.rtl {
++            bounds.right() + gpui::px(1.)
++        } else {
++            bounds.left() - gpui::px(1.)
++        };
++        let end_x = if rows.last_rtl {
++            bounds.left() - gpui::px(1.)
++        } else {
++            bounds.right() + gpui::px(1.)
++        };
+         self.set_multi_click_selection(
+             bounds.center(),
+             TextViewMultiClickKind::Line,
+diff --git a/crates/base/src/text_selection.rs b/crates/base/src/text_selection.rs
+index 9bc6a893..ac672cbb 100644
+--- a/crates/base/src/text_selection.rs
++++ b/crates/base/src/text_selection.rs
+@@ -19,7 +19,7 @@ use gpui::{
+ };
+ use unicode_segmentation::UnicodeSegmentation as _;
+ 
+-use crate::input::bidi_geometry::{Geometry, has_rtl_script};
++use crate::input::bidi_geometry::{Geometry, RowPoint, has_rtl_script};
+ use crate::text_boundary::{line_range_at, word_range_at};
+ use crate::touch_selection::{
+     EdgeDrag, SelectionEdge, TouchHandle, TouchSelectionSnapshot, caret_in_view, caret_line_box,
+@@ -839,10 +839,10 @@ struct RowGeometry<'a> {
+ impl<'a> RowGeometry<'a> {
+     /// Where the letters of the row are drawn, when that is not from the left
+     /// in text order. A row GPUI wrapped keeps the glyph walk.
+-    fn bidi(&self) -> Option<Geometry> {
++    fn bidi(&self) -> Option<(Geometry, bool)> {
+         let text = self.text.get(self.line_start..self.clamped_line_end)?;
+         (self.start.is_none() && self.end.is_none() && (self.rtl || has_rtl_script(text)))
+-            .then(|| Geometry::from_layout(text, self.unwrapped))
++            .then(|| Geometry::from_layout(text, self.unwrapped).with_shaper_order())
+     }
+ 
+     fn start_local(&self) -> usize {
+@@ -921,6 +921,41 @@ impl<'a> RowGeometry<'a> {
+         }
+     }
+ 
++    fn project_bidi(
++        &self,
++        bidi: &Geometry,
++        unreordered: bool,
++        row_top: Pixels,
++        row_height: Pixels,
++        selection_start: Point<Pixels>,
++        selection_end: Point<Pixels>,
++        selection: &mut Option<Range<usize>>,
++    ) {
++        let to_row_point = |p: Point<Pixels>| {
++            if p.y < row_top {
++                RowPoint::Before
++            } else if p.y >= row_top + row_height {
++                RowPoint::After
++            } else {
++                RowPoint::At(p.x - self.origin_x)
++            }
++        };
++        let newline_past_end =
++            (self.is_last_row && self.has_newline).then(|| self.line_height.half().half());
++        let range = bidi.select_row(
++            to_row_point(selection_start),
++            to_row_point(selection_end),
++            self.rtl && !unreordered,
++            self.clamped_line_end.saturating_sub(self.line_start),
++            newline_past_end,
++        );
++        extend_selection(
++            selection,
++            self.line_start + range.start,
++            self.line_start + range.end,
++        );
++    }
++
+     fn project_range(
+         &self,
+         min_x: Option<Pixels>,
+@@ -941,15 +976,7 @@ impl<'a> RowGeometry<'a> {
+             && self.text.is_char_boundary(row_end_byte)
+             && cursor_is_monotonic(cursor, row_start_local, row_end_local);
+ 
+-        if let Some(bidi) = self.bidi() {
+-            let x_in_row = |x: Pixels| x - self.origin_x;
+-            let range = bidi.drag_range(min_x.map(x_in_row), max_x.map(x_in_row), self.rtl);
+-            extend_selection(
+-                selection,
+-                self.line_start + range.start,
+-                self.line_start + range.end,
+-            );
+-        } else if is_monotonic {
++        if is_monotonic {
+             let row_text = &self.text[row_start_byte..row_end_byte];
+             let mut cur_x = cursor.x_for_index(row_start_local);
+             for (rel_offset, ch) in row_text.char_indices() {
+@@ -1118,8 +1145,22 @@ pub(crate) fn project_selection_lines(
+                     extend_selection(&mut selection, line_start, line_end_with_newline);
+                 }
+                 RowSelection::Range { min_x, max_x } => {
++                    let row_bounds = layout.selection_bounds.unwrap();
+                     for row_ix in 0..row_count {
+-                        make_row(row_ix).project_range(min_x, max_x, &mut selection);
++                        let row = make_row(row_ix);
++                        if let Some((bidi, unreordered)) = row.bidi() {
++                            row.project_bidi(
++                                &bidi,
++                                unreordered,
++                                row_bounds.top(),
++                                row_bounds.size.height,
++                                selection_start,
++                                selection_end,
++                                &mut selection,
++                            );
++                        } else {
++                            row.project_range(min_x, max_x, &mut selection);
++                        }
+                     }
+                 }
+             }
+@@ -1168,7 +1209,20 @@ pub(crate) fn project_selection_lines(
+                 RowSelection::None => {}
+                 RowSelection::All => make_row(row_ix).project_all(&mut selection),
+                 RowSelection::Range { min_x, max_x } => {
+-                    make_row(row_ix).project_range(min_x, max_x, &mut selection);
++                    let row = make_row(row_ix);
++                    if let Some((bidi, unreordered)) = row.bidi() {
++                        row.project_bidi(
++                            &bidi,
++                            unreordered,
++                            row_y,
++                            layout.line_height,
++                            selection_start,
++                            selection_end,
++                            &mut selection,
++                        );
++                    } else {
++                        row.project_range(min_x, max_x, &mut selection);
++                    }
+                 }
+             }
+         }
+@@ -1270,9 +1324,15 @@ fn unit_carets(
+             TripleClickSelection::Paragraph => 0..run.text.len(),
+             TripleClickSelection::Row(row) => {
+                 let (start, end) = if run.rtl {
+-                    (row.top_right(), row.origin)
++                    (
++                        point(row.right() + px(1.), row.top()),
++                        point(row.left() - px(1.), row.top()),
++                    )
+                 } else {
+-                    (row.origin, row.top_right())
++                    (
++                        point(row.left() - px(1.), row.top()),
++                        point(row.right() + px(1.), row.top()),
++                    )
+                 };
+                 let carets = (
+                     caret_line_box(start, row.size.height),
+@@ -1287,11 +1347,10 @@ fn unit_carets(
+         return None;
+     }
+     let line_height = run.layout.line_height();
+-    let (start, end) = range_ends(
++    let (start, end) = logical_range_ends(
+         run.bidi_row(),
+         run.layout.bounds().origin,
+         &range,
+-        run.rtl,
+         |index| run.layout.position_for_index(index),
+     )?;
+     let carets = (
+@@ -1323,11 +1382,10 @@ pub(crate) fn piece_carets(
+         })
+     };
+     let ends = |(run, range): &(&TextSelectionRun, Range<usize>)| {
+-        range_ends(
++        logical_range_ends(
+             run.bidi_row(),
+             run.layout.bounds().origin,
+             range,
+-            run.rtl,
+             |index| run.layout.position_for_index(index),
+         )
+     };
+@@ -1345,6 +1403,23 @@ pub(crate) fn piece_carets(
+     ))
+ }
+ 
++/// Points just inside the logical start (`range.start`) and logical end
++/// (`range.end`) of `range` in a piece of text, so multi-click unit endpoints
++/// always resolve unambiguously to the unit's own logical boundaries.
++pub(crate) fn logical_range_ends(
++    bidi: Option<Geometry>,
++    origin: Point<Pixels>,
++    range: &Range<usize>,
++    position_for_index: impl Fn(usize) -> Option<Point<Pixels>>,
++) -> Option<(Point<Pixels>, Point<Pixels>)> {
++    if let Some((start, end)) = bidi.and_then(|bidi| bidi.logical_ends(range)) {
++        return Some((origin + point(start, px(0.)), origin + point(end, px(0.))));
++    }
++    let (left, right) = (position_for_index(range.start)?, position_for_index(range.end)?);
++    let nudge = (right.x - left.x).max(Pixels::ZERO).min(px(1.)) * 0.25;
++    Some((point(left.x + nudge, left.y), point(right.x - nudge, right.y)))
++}
++
+ /// Where `range` of a piece of text starts and ends the way its paragraph
+ /// reads: in a right-to-left one (`rtl`) it starts on the right, also when the
+ /// piece itself holds only Latin text or digits.
+@@ -3101,14 +3176,84 @@ impl WindowSelectionState {
+             self.cursor = Some(endpoint);
+             return;
+         };
+-        let (start_height, end_height) = unit.row_heights;
+-        // Not told from where the unit starts and ends: a word broken across
+-        // two rows of left-to-right text can end left of its start.
+-        let read_before = |a: Pixels, b: Pixels, rtl: bool| if rtl { a > b } else { a < b };
+-        let before = position.y < start.y
+-            || (position.y < start.y + start_height && read_before(position.x, start.x, unit.rtl.0));
+-        let after = position.y >= end.y + end_height
+-            || (position.y >= end.y && read_before(end.x, position.x, unit.rtl.1));
++        let logical_order = (unit.click_count == 2)
++            .then(|| {
++                if !endpoint.inside || endpoint.entity_id() != unit.start.entity_id() {
++                    return None;
++                }
++                let participant = endpoint.participant.as_ref()?.upgrade()?;
++                let runs = participant.read(cx).runs.borrow();
++                let locate = |pt: Point<Pixels>| {
++                    let (ix, run) = runs.iter().enumerate().find(|(_, run)| {
++                        run.bounds.contains(&pt) && run.text.len() == run.layout.len()
++                    })?;
++                    let byte = run.index_for_position(pt).ok()?;
++                    Some((ix, byte))
++                };
++                let start_center = point(start.x, start.y + unit.row_heights.0.half());
++                let end_center = point(end.x, end.y + unit.row_heights.1.half());
++                let (a, b) = (locate(start_center)?, locate(end_center)?);
++                let (unit_start, unit_end) = (a.min(b), a.max(b));
++                let (run_ix, run) = runs.iter().enumerate().find(|(_, run)| {
++                    run.bounds.contains(&position) && run.text.len() == run.layout.len()
++                })?;
++                let offset = run
++                    .index_for_position(position)
++                    .unwrap_or_else(|closest| closest);
++                let (hit_start, hit_end) = match word_range_at(&run.text, offset) {
++                    Some(word) if !word.is_empty() => {
++                        let split = run.piece.as_ref().and_then(|piece| {
++                            let whole = word_range_at(&piece.text, piece.start + word.start)?;
++                            (whole.len() > word.len())
++                                .then(|| {
++                                    let find_part = |byte: usize| {
++                                        runs.iter().enumerate().find_map(|(ix, candidate)| {
++                                            let p = candidate
++                                                .piece
++                                                .as_ref()
++                                                .filter(|p| p.source == piece.source)?;
++                                            let r = p.start..p.start + candidate.text.len();
++                                            r.contains(&byte).then(|| (ix, byte - p.start))
++                                        })
++                                    };
++                                    Some((
++                                        find_part(whole.start)?,
++                                        find_part(whole.end.checked_sub(1)?)?,
++                                    ))
++                                })
++                                .flatten()
++                        });
++                        split.unwrap_or(((run_ix, word.start), (run_ix, word.end - 1)))
++                    }
++                    _ => ((run_ix, offset), (run_ix, offset)),
++                };
++                Some((hit_end < unit_start, hit_start > unit_end))
++            })
++            .flatten();
++        let (before, after) = logical_order.unwrap_or_else(|| {
++            let (start_height, end_height) = unit.row_heights;
++            let same_row = (start.y - end.y).abs() < px(1.);
++            if position.y < start.y {
++                (true, false)
++            } else if position.y >= end.y + end_height {
++                (false, true)
++            } else if same_row {
++                let (left_x, right_x) = (start.x.min(end.x), start.x.max(end.x));
++                if position.x < left_x {
++                    (!unit.rtl.1, unit.rtl.1)
++                } else if position.x > right_x {
++                    (unit.rtl.0, !unit.rtl.0)
++                } else {
++                    (false, false)
++                }
++            } else {
++                let read_before = |a: Pixels, b: Pixels, rtl: bool| if rtl { a > b } else { a < b };
++                let before = position.y < start.y + start_height
++                    && read_before(position.x, start.x, unit.rtl.0);
++                let after = position.y >= end.y && read_before(end.x, position.x, unit.rtl.1);
++                (before, after)
++            }
++        });
+         if !before && !after {
+             // A participant's own multi-click selection stands until the
+             // pointer leaves it.
