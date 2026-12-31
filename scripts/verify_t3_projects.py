@@ -76,6 +76,9 @@ class Fixture:
         # Opt-in MCP manager tools (#3492): pending ids per thread and recorded sends.
         self.pending = expand(spec.get("pending"))
         self.sends = []
+        self.batch_sessions = {}
+        self.batch_receipts = {}
+        self.batch = spec.get("batch", False)
         self.message_reply = spec.get("message_reply")
         self.linked_messages = spec.get("linked_messages", False)
         self.linked_messages_offline = False
@@ -127,7 +130,7 @@ class Fixture:
                             "t3_environment_links", "t3_project_list", "t3_thread_list",
                         ) if name != "t3_environment_links" or not fixture.linked_discovery_unsupported]
                             + ([{"name": "t3_pending_request"}] if fixture.pending is not None else [])
-                            + ([{"name": "t3_thread_launch"}] if fixture.linked_messages else [])}
+                            + ([{"name": "t3_thread_launch"}] if fixture.linked_messages or fixture.batch else [])}
                     elif method == "tools/call":
                         params = body["params"]
                         name = params["name"]
@@ -141,6 +144,35 @@ class Fixture:
                             with fixture.lock:
                                 value = fixture.linked_message(args)
                                 if value is None:
+                                    self.close_connection = True
+                                    return
+                        elif name == "t3_thread_launch" and fixture.batch:
+                            with fixture.lock:
+                                request = args["clientRequestId"]
+                                assert request.startswith("okilum-batch-"), args
+                                fixture.manager_creates.append(args)
+                                value = fixture.batch_sessions.setdefault(request, {
+                                    "threadId": f"batch-session-{len(fixture.batch_sessions) + 1}",
+                                    "projectId": args["projectId"],
+                                    "title": args["title"],
+                                    "runId": None,
+                                })
+                        elif name == "t3_thread_read" and fixture.batch:
+                            value = {"thread": next(t for t in fixture.batch_sessions.values()
+                                                    if t["threadId"] == args["threadId"])}
+                        elif name == "t3_thread_send" and fixture.batch:
+                            with fixture.lock:
+                                assert any(t["threadId"] == args["threadId"]
+                                           for t in fixture.batch_sessions.values()), args
+                                fixture.sends.append(args)
+                                request = args["clientRequestId"]
+                                number = len(fixture.batch_receipts) + 1
+                                value = fixture.batch_receipts.setdefault(request, {
+                                    "threadId": args["threadId"], "messageId": f"batch-message-{number}",
+                                    "runId": f"batch-run-{number}", "status": "running", "delivery": "queued",
+                                })
+                                if fixture.lost_acks:
+                                    fixture.lost_acks -= 1
                                     self.close_connection = True
                                     return
                         elif name == "t3_thread_launch" and fixture.linked_messages:
