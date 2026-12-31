@@ -850,3 +850,72 @@ fn sparkle_preserves_native_link_awaiting_consent(cx: &mut gpui::TestAppContext)
     assert!(!state.join("update-restart-requests.json").exists());
     queue.restart();
 }
+
+#[gpui::test]
+fn velopack_hooks_skip_reader_and_tagged_start_opens_saved_link_with_consent(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::reader_instance::{self, Instance, Queue, Request};
+    let fixture = tempfile::tempdir().unwrap();
+    let state = fixture.path().join("state");
+    std::fs::create_dir(&state).unwrap();
+    let base = Opts {
+        session_directory: Some(state.clone()),
+        ..Default::default()
+    };
+    for hook in [
+        "--veloapp-install",
+        "--veloapp-updated",
+        "--veloapp-obsolete",
+        "--veloapp-uninstall",
+    ] {
+        assert!(reader_instance::reserve_windows_launch(
+            [OsString::from(hook), "51186".into()],
+            base.clone()
+        )
+        .is_none());
+    }
+    assert!(!state.join("reader-instance.lock").exists());
+    let file = fixture.path().join("Outside.md");
+    std::fs::write(&file, "# Outside").unwrap();
+    let link = okilum_core::deep_link::build_file_copy(&file, &Default::default()).unwrap();
+    let batch = serde_json::json!({"no_history": false, "requests": [
+        Request { link: Some(link), ..Default::default() }
+    ]});
+    let pending = state.join("update-restart-requests.json");
+    std::fs::write(&pending, batch.to_string()).unwrap();
+    let args = [OsString::from("--update-restart-attempt"), "example".into()];
+    let reservation = reader_instance::reserve_windows_launch(args.clone(), base.clone()).unwrap();
+    let reader_open::Command::Launch(opts) = reader_open::parse_args(args, base).unwrap() else {
+        panic!("launch")
+    };
+    assert_eq!(opts.update_restart_attempt.as_deref(), Some("example"));
+    let Instance::Primary(owner, requests) =
+        reader_instance::connect_reserved(&opts, Some(reservation)).unwrap()
+    else {
+        panic!("tagged relaunch must be primary");
+    };
+    assert!(owner.saved_target);
+    assert!(!pending.exists());
+    let queue = Queue::new(owner, requests);
+    cx.update(|cx| {
+        crate::test_init(cx);
+        reader_open::install(cx);
+        cx.set_global(crate::reader_history::TestSessionDirectory(state));
+        queue.clone().serve(cx, reader_instance::open);
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert!(
+            reader_open::readers(cx).is_empty(),
+            "no Reader before consent"
+        );
+        let windows = cx.windows();
+        assert_eq!(windows.len(), 1);
+        assert!(
+            okilum_shell_platform::reader_instance::take_window_flight(windows[0], cx).is_some(),
+            "consent prompt owns the request"
+        );
+    });
+    queue.restart();
+}

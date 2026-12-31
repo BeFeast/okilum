@@ -24,21 +24,57 @@ fn save(directory: &Path, requests: Vec<Request>, replace: bool) -> anyhow::Resu
     if requests.is_empty() && !no_history {
         return Ok(false);
     }
-    let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    serde_json::to_writer(
-        &mut file,
+    write_snapshot(
+        directory,
         &Saved {
             no_history,
             requests,
         },
+        replace,
     )?;
+    Ok(true)
+}
+
+fn write_snapshot(directory: &Path, saved: &Saved, replace: bool) -> anyhow::Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    serde_json::to_writer(&mut file, saved)?;
     file.as_file().sync_all()?;
     if replace {
         file.persist(directory.join(FILE))?;
     } else {
         file.persist_noclobber(directory.join(FILE))?;
     }
-    Ok(true)
+    Ok(())
+}
+
+/// Called under the instance lock. Keep the previous batch intact on
+/// any read, serialization, sync or replacement error.
+#[cfg(any(windows, test, feature = "test-support"))]
+pub(super) fn append(
+    directory: &Path,
+    requests: Vec<Request>,
+    no_history: bool,
+) -> anyhow::Result<()> {
+    // A plain activation can also race the old owner's last save while
+    // the SDK is starting. It has nothing to add to the saved batch.
+    if !requests.iter().any(Request::has_target) {
+        return Ok(());
+    }
+    let path = directory.join(FILE);
+    let mut saved: Saved = match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Saved {
+            no_history: false,
+            requests: Vec::new(),
+        },
+        Err(e) => return Err(e.into()),
+    };
+    saved.no_history |= no_history || reader_history::recording_disabled();
+    for mut request in requests {
+        request.nonce.clear();
+        saved.requests.push(request);
+    }
+    write_snapshot(directory, &saved, true)
 }
 
 fn clear(directory: &Path) {
@@ -49,7 +85,7 @@ fn clear(directory: &Path) {
     }
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", test, feature = "test-support"))]
 pub(super) fn take(directory: &Path) -> anyhow::Result<Vec<Request>> {
     let path = directory.join(FILE);
     // Claim before reading. An unreadable entry stays available for diagnosis
@@ -75,7 +111,7 @@ pub(super) fn take(directory: &Path) -> anyhow::Result<Vec<Request>> {
     Ok(saved.requests)
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", test, feature = "test-support"))]
 pub(super) fn resume(directory: &Path, reopen: &mut Vec<Request>) -> bool {
     match take(directory) {
         Ok(mut requests) => {

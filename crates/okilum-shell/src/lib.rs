@@ -1066,7 +1066,8 @@ pub fn run() {
         std::process::exit(code);
     }
     #[cfg(windows)]
-    let startup_reservation = reader_instance::reserve_windows_launch();
+    let startup_reservation =
+        reader_instance::reserve_windows_launch(std::env::args_os().skip(1), Opts::default());
     #[cfg(windows)]
     velopack::VelopackApp::build()
         .set_auto_apply_on_startup(
