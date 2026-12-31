@@ -456,6 +456,8 @@ impl Queue {
     /// only after it was queued, and a closed queue takes none, so none is lost
     /// in between.
     pub fn restart(&self) {
+        #[cfg(any(target_os = "macos", test))]
+        super::native_restart::finish_sparkle();
         self.requests.close();
         let mut left = self.late.take();
         while let Ok(request) = self.requests.try_recv() {
@@ -513,6 +515,7 @@ pub struct UpdateRestartHandoff {
     in_flight: Vec<Request>,
     /// Not yet handed to `open`; requeued in order if `arm` fails.
     queued: Vec<Request>,
+    previous_room: Option<usize>,
     committed: bool,
 }
 
@@ -523,12 +526,18 @@ pub fn begin_update_restart(cx: &mut App) -> UpdateRestartHandoff {
     let queue = cx.try_global::<Serving>().map(|serving| serving.0.clone());
     let mut in_flight = Vec::new();
     let mut queued = Vec::new();
+    let mut previous_room = None;
     if let Some(queue) = &queue {
         // Synchronize with the listener thread: every request that already
         // passed `takes_nothing` finishes `try_send` and "OK\n" before this
         // lock is acquired, and no later request can pass `takes_nothing`.
         let lock = queue.lock.borrow();
-        let _room = lock.as_ref().map(Ownership::room);
+        // A cancellable AppKit quit normally still accepts requests until
+        // termination begins. A relaunch must freeze them before arm instead.
+        let mut room = lock.as_ref().map(Ownership::room);
+        if let Some(room) = room.as_mut() {
+            previous_room = room.replace(0);
+        }
         in_flight = queue.in_flight_requests();
         queued = queue.late.take();
         queued.extend(std::iter::from_fn(|| queue.requests.try_recv().ok()));
@@ -537,11 +546,24 @@ pub fn begin_update_restart(cx: &mut App) -> UpdateRestartHandoff {
         queue,
         in_flight,
         queued,
+        previous_room,
         committed: false,
     }
 }
 
 impl UpdateRestartHandoff {
+    pub(super) fn native_requests(&self) -> anyhow::Result<Vec<Request>> {
+        let mut requests = Vec::new();
+        for request in self.in_flight.iter().chain(&self.queued) {
+            anyhow::ensure!(request.is_launch(), "Cannot restore an invalid launch");
+            let mut request = request.clone();
+            // Only the old listener used this credential.
+            request.nonce.clear();
+            requests.push(request);
+        }
+        Ok(requests)
+    }
+
     /// Append `--no-history` (when recording is disabled) and `--reopen <json>`
     /// to `args` for the in-flight and drained requests, bounded by the same
     /// `LIMIT` as an ordinary quit. Anything that cannot be carried is logged
@@ -610,10 +632,11 @@ impl Drop for UpdateRestartHandoff {
             if let Some(lock) = lock.as_ref() {
                 // Hold `room` while `STAY_CLOSED` is still set so the listener
                 // cannot interleave new requests ahead of the drained ones.
-                let _room = lock.room();
+                let mut room = lock.room();
                 for request in self.queued.drain(..) {
                     let _ = lock.requeue.try_send(request);
                 }
+                *room = self.previous_room;
                 update_failed();
                 return;
             }

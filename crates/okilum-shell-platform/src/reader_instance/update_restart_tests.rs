@@ -834,14 +834,18 @@ fn r3_ordinary_quit_with_in_flight_prompt_does_not_restart_okilum(cx: &mut TestA
 
 #[gpui::test]
 fn native_velopack_after_save(cx: &mut TestAppContext) {
-    if crate::full_disk::in_child("reader_instance::update_restart_tests::native_velopack_after_save") {
+    if crate::full_disk::in_child(
+        "reader_instance::update_restart_tests::native_velopack_after_save",
+    ) {
         native_after_save(cx, true);
     }
 }
 
 #[gpui::test]
 fn native_sparkle_after_save(cx: &mut TestAppContext) {
-    if crate::full_disk::in_child("reader_instance::update_restart_tests::native_sparkle_after_save") {
+    if crate::full_disk::in_child(
+        "reader_instance::update_restart_tests::native_sparkle_after_save",
+    ) {
         native_after_save(cx, false);
     }
 }
@@ -853,28 +857,38 @@ fn native_after_save(cx: &mut TestAppContext, windows: bool) {
     let mut armed = false;
     let mut args = Vec::new();
     cx.update(|cx| {
-        let original = vec![OsString::from("--restore-vault-window"), state.into(), "".into()];
+        let original = vec![
+            OsString::from("--restore-vault-window"),
+            state.into(),
+            "".into(),
+        ];
         send_link(state, A);
         if windows {
             native_restart::velopack(cx, state, original, |passed| {
                 armed = true;
                 args = passed;
                 Ok(())
-            }).unwrap();
+            })
+            .unwrap();
         } else {
             okilum_shell_kit::reader_open_windows::persist_restart_windows(state, &[]).unwrap();
             native_restart::sparkle(cx, state, || {
                 armed = true;
                 Ok(())
-            }).unwrap();
+            })
+            .unwrap();
         }
     });
     assert!(armed);
     owner.queue.restart();
     assert!(owner.opened.borrow().is_empty());
-    let mut carried = extract_reopen(&args);
-    carried.extend(native_restart::take(state).unwrap());
+    let carried = extract_reopen(&args);
+    assert!(carried.iter().all(|r| r.nonce.is_empty()));
+    assert_eq!(carried.len(), usize::from(windows));
     let got = receive_in_new_version(state, carried);
     assert_eq!(got.len(), 1, "acknowledged link missing from relaunch");
     assert_eq!(got[0].link.as_deref(), Some(A));
 }
+
+#[path = "native_tests.rs"]
+mod native_tests;

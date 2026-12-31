@@ -150,10 +150,16 @@ fn restart_verified(cx: &mut gpui::App) {
                             restart_record::prepare(&state, &from, &asset.Version, &id, &install)?;
                         let mut args = record.arguments().to_vec();
                         args.append(&mut restart_args);
-                        okilum_shell_platform::reader_instance::native_restart::velopack(cx, &state, args, |args| {
-                            let applied = manager.wait_exit_then_apply_updates(asset, false, true, args);
-                            Ok(record.finish(applied)?)
-                        })
+                        okilum_shell_platform::reader_instance::native_restart::velopack(
+                            cx,
+                            &state,
+                            args,
+                            |args| {
+                                let applied =
+                                    manager.wait_exit_then_apply_updates(asset, false, true, args);
+                                Ok(record.finish(applied)?)
+                            },
+                        )
                     })?
                 }
                 RestartStep::Quit => {
