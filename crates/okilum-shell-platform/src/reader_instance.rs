@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 #[path = "reader_instance/close_wait.rs"]
 pub mod close_wait;
+pub mod native_restart;
 #[path = "reader_instance/quit.rs"]
 mod quit;
 pub use quit::{
@@ -183,6 +184,8 @@ type Room = Arc<Mutex<Option<usize>>>;
 /// Holds the instance lock. A retry of a refused endpoint has ended before the
 /// lock is released, so it cannot overwrite a successor's.
 pub struct Ownership {
+    /// A saved native request will open a target without ordinary session startup.
+    pub saved_target: bool,
     retry: Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
     /// `--index-dir` of this process.
     index_dir: Option<PathBuf>,
@@ -347,6 +350,12 @@ pub fn connect_reopening(
             let unpublished = publish_or_withdraw(&directory, &descriptor)?;
             let (send, receive) = async_channel::unbounded();
             let requeue = send.clone();
+            // Only the lock owner may consume a native restart. A sender
+            // arriving during arm must leave the old owner's file alone.
+            #[cfg(any(windows, target_os = "macos", test))]
+            let saved_target = native_restart::resume(&directory, &mut reopen);
+            #[cfg(not(any(windows, target_os = "macos", test)))]
+            let saved_target = false;
             // Their senders may ask again too, if the answer was lost.
             let mut delivered_drafts: std::collections::VecDeque<_> = reopen
                 .iter()
@@ -422,6 +431,7 @@ pub fn connect_reopening(
                     }
                 })?;
             let mut owner = Ownership {
+                saved_target,
                 retry: None,
                 index_dir,
                 room,
@@ -702,7 +712,7 @@ mod handover_tests;
 #[path = "reader_instance/quit_tests.rs"]
 mod quit_tests;
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 #[path = "reader_instance/update_restart_tests.rs"]
 mod update_restart_tests;
 

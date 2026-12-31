@@ -1,4 +1,5 @@
-//! Requests arriving during a Linux AppImage update restart (#4363).
+//! Requests arriving during an update restart: Linux AppImage (#4363), and
+//! Velopack and Sparkle (#4255).
 //! Ordered with channels/barriers rather than sleeps.
 use super::quit::LIMIT;
 use super::tests::intent;
@@ -75,7 +76,7 @@ fn receive_in_new_version(state: &Path, reopen: Vec<Request>) -> Vec<Request> {
 
 #[gpui::test]
 fn t1_request_before_preparation_opens_in_running_app_without_reopen(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::t1_request_before_preparation_opens_in_running_app_without_reopen",
     ) {
         return;
@@ -116,7 +117,7 @@ fn t1_request_before_preparation_opens_in_running_app_without_reopen(cx: &mut Te
 
 #[gpui::test]
 fn t2_request_queued_before_preparation_reopens_in_new_version_once(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::t2_request_queued_before_preparation_reopens_in_new_version_once",
     ) {
         return;
@@ -156,13 +157,16 @@ fn t2_request_queued_before_preparation_reopens_in_new_version_once(cx: &mut Tes
 
 #[gpui::test]
 fn t3_request_during_preparation_reopens_in_new_version_once(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::t3_request_during_preparation_reopens_in_new_version_once",
     ) {
         return;
     }
     let fixture = tempfile::tempdir().unwrap();
     let state = fixture.path().to_owned();
+    // Absolute on every system: Windows adds a drive to `/vault-a`.
+    let (vault_a, vault_b) = (state.join("vault-a"), state.join("vault-b"));
+    let sent = (vault_a.clone(), vault_b.clone());
     let owner = start_owner(&state, cx);
     let (enter_tx, enter_rx) = mpsc::sync_channel(0);
     let (done_tx, done_rx) = mpsc::sync_channel(0);
@@ -172,11 +176,11 @@ fn t3_request_during_preparation_reopens_in_new_version_once(cx: &mut TestAppCon
         // Exercise every request kind: link, note, vault, new_draft, refusal.
         send_link(&sender_state, A);
         let mut note = intent();
-        note.vault = Some(PathBuf::from("/vault-a"));
+        note.vault = Some(sent.0);
         note.note = Some("sub/note.md".into());
         send_intent(&sender_state, note);
         let mut vault = intent();
-        vault.vault = Some(PathBuf::from("/vault-b"));
+        vault.vault = Some(sent.1);
         send_intent(&sender_state, vault);
         let mut draft = intent();
         draft.vault = None;
@@ -217,16 +221,16 @@ fn t3_request_during_preparation_reopens_in_new_version_once(cx: &mut TestAppCon
     let got = receive_in_new_version(&state, extract_reopen(&armed.borrow()));
     assert_eq!(got.len(), 5, "all five request kinds must reopen");
     assert_eq!(got[0].link.as_deref(), Some(A));
-    assert_eq!(got[1].vault.as_deref(), Some(Path::new("/vault-a")));
+    assert_eq!(got[1].vault.as_deref(), Some(vault_a.as_path()));
     assert_eq!(got[1].note.as_deref(), Some("sub/note.md"));
-    assert_eq!(got[2].vault.as_deref(), Some(Path::new("/vault-b")));
+    assert_eq!(got[2].vault.as_deref(), Some(vault_b.as_path()));
     assert!(got[3].new_draft.is_some());
     assert_eq!(got[4].update_refused.as_deref(), Some("disk-full"));
 }
 
 #[gpui::test]
 fn t3_plain_start_during_preparation_reopens_in_new_version_once(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::t3_plain_start_during_preparation_reopens_in_new_version_once",
     ) {
         return;
@@ -273,7 +277,7 @@ fn t3_plain_start_during_preparation_reopens_in_new_version_once(cx: &mut TestAp
 
 #[gpui::test]
 fn t4_request_during_arm_is_not_answered_and_does_not_take_over(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::t4_request_during_arm_is_not_answered_and_does_not_take_over",
     ) {
         return;
@@ -322,7 +326,7 @@ fn t4_request_during_arm_is_not_answered_and_does_not_take_over(cx: &mut TestApp
 fn t5_to_t7_request_after_arm_and_after_unlock_gets_closing_and_leaves_lock_free(
     cx: &mut TestAppContext,
 ) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::t5_to_t7_request_after_arm_and_after_unlock_gets_closing_and_leaves_lock_free",
     ) {
         return;
@@ -375,7 +379,7 @@ fn t5_to_t7_request_after_arm_and_after_unlock_gets_closing_and_leaves_lock_free
 
 #[gpui::test]
 fn failed_prepare_keeps_app_open_and_opens_taken_requests_in_order(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::failed_prepare_keeps_app_open_and_opens_taken_requests_in_order",
     ) {
         return;
@@ -421,7 +425,7 @@ fn failed_prepare_keeps_app_open_and_opens_taken_requests_in_order(cx: &mut Test
 
 #[gpui::test]
 fn failed_arm_requeues_taken_requests_in_order_and_reopens_listener(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::failed_arm_requeues_taken_requests_in_order_and_reopens_listener",
     ) {
         return;
@@ -471,7 +475,7 @@ fn failed_arm_requeues_taken_requests_in_order_and_reopens_listener(cx: &mut Tes
 
 #[gpui::test]
 fn two_requests_across_preparation_reopen_in_order_once(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::two_requests_across_preparation_reopen_in_order_once",
     ) {
         return;
@@ -517,7 +521,7 @@ fn two_requests_across_preparation_reopen_in_order_once(cx: &mut TestAppContext)
 
 #[gpui::test]
 fn request_together_with_refusal_during_preparation_both_survive_reopen(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::request_together_with_refusal_during_preparation_both_survive_reopen",
     ) {
         return;
@@ -635,7 +639,7 @@ fn reopen_with_launch_refusal_does_not_duplicate_refusal_when_taking_over() {
 
 #[gpui::test]
 fn update_restart_bounds_reopen_size_as_ordinary_quit(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::update_restart_bounds_reopen_size_as_ordinary_quit",
     ) {
         return;
@@ -752,7 +756,7 @@ fn two_real_processes_link_during_update_restart_reaches_new_process() {
 
 #[gpui::test]
 fn r2_no_history_is_carried_across_update_restart(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::r2_no_history_is_carried_across_update_restart",
     ) {
         return;
@@ -792,7 +796,7 @@ fn r2_no_history_is_carried_across_update_restart(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn r3_ordinary_quit_with_in_flight_prompt_does_not_restart_okilum(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::r3_ordinary_quit_with_in_flight_prompt_does_not_restart_okilum",
     ) {
         return;
@@ -834,7 +838,7 @@ fn r3_ordinary_quit_with_in_flight_prompt_does_not_restart_okilum(cx: &mut TestA
 
 #[gpui::test]
 fn i4548_hung_serve_hold_releases_links_after_timeout(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::i4548_hung_serve_hold_releases_links_after_timeout",
     ) {
         return;
@@ -882,3 +886,64 @@ fn i4548_hung_serve_hold_releases_links_after_timeout(cx: &mut TestAppContext) {
     cx.quit();
     queue.restart();
 }
+
+#[gpui::test]
+fn native_velopack_after_save(cx: &mut TestAppContext) {
+    if crate::own_process::in_child(
+        "reader_instance::update_restart_tests::native_velopack_after_save",
+    ) {
+        native_after_save(cx, true);
+    }
+}
+
+#[gpui::test]
+fn native_sparkle_after_save(cx: &mut TestAppContext) {
+    if crate::own_process::in_child(
+        "reader_instance::update_restart_tests::native_sparkle_after_save",
+    ) {
+        native_after_save(cx, false);
+    }
+}
+
+fn native_after_save(cx: &mut TestAppContext, windows: bool) {
+    let fixture = tempfile::tempdir().unwrap();
+    let state = fixture.path();
+    let owner = start_owner(state, cx);
+    let mut armed = false;
+    let mut args = Vec::new();
+    cx.update(|cx| {
+        let original = vec![
+            OsString::from("--restore-vault-window"),
+            state.into(),
+            "".into(),
+        ];
+        send_link(state, A);
+        if windows {
+            native_restart::velopack(cx, state, original, |passed| {
+                armed = true;
+                args = passed;
+                Ok(())
+            })
+            .unwrap();
+        } else {
+            okilum_shell_kit::reader_open_windows::persist_restart_windows(state, &[]).unwrap();
+            native_restart::sparkle(cx, state, || {
+                armed = true;
+                Ok(())
+            })
+            .unwrap();
+        }
+    });
+    assert!(armed);
+    owner.queue.restart();
+    assert!(owner.opened.borrow().is_empty());
+    let carried = extract_reopen(&args);
+    assert!(carried.iter().all(|r| r.nonce.is_empty()));
+    assert_eq!(carried.len(), usize::from(windows));
+    let got = receive_in_new_version(state, carried);
+    assert_eq!(got.len(), 1, "acknowledged link missing from relaunch");
+    assert_eq!(got[0].link.as_deref(), Some(A));
+}
+
+#[path = "native_tests.rs"]
+mod native_tests;

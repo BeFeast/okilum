@@ -49,6 +49,8 @@ pub mod draft_shortcut_store;
 pub mod draft_shortcut_uninstall;
 // #3756: long-lived children start outside the Windows install folder.
 pub mod child_dir;
+#[cfg(any(test, feature = "test-support"))]
+pub mod own_process;
 // #4232: a kernel-enforced full disk for tests.
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod full_disk;

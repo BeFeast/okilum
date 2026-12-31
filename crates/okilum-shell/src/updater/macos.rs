@@ -48,6 +48,8 @@ extern "C" fn report(kind: c_int, text: *const c_char) {
             .into_owned()
     };
     super::restart_feedback::report(kind, &text);
+    let terminating = unsafe { okilum_updater_terminating() };
+    reader_instance::native_restart::sparkle_report(kind, terminating);
     if kind == 5 && !text.is_empty() {
         // The ready package's version keys the single update notice (#2679).
         *READY_PACKAGE.lock().unwrap() = Some(text.clone());
@@ -56,7 +58,7 @@ extern "C" fn report(kind: c_int, text: *const c_char) {
         0 => CheckStatus::UpToDate(std::time::SystemTime::now()),
         1 => CheckStatus::Available(text),
         2 => {
-            if !unsafe { okilum_updater_terminating() } {
+            if !terminating {
                 reader_instance::update_failed();
             }
             CheckStatus::Failed(text)
@@ -193,6 +195,8 @@ pub(super) fn finish_requested_restart(cx: &mut gpui::App) {
     if !unsafe { okilum_updater_guard_requested() } {
         return;
     }
+    // A fresh guarded retry supersedes any deferred termination.
+    reader_instance::native_restart::cancel_sparkle();
     let result = protect_verified_install(
         cx,
         unsafe { okilum_updater_restart_relaunches() },
@@ -251,7 +255,14 @@ pub(crate) fn protect_verified_install(
             }
             Ok(())
         },
-        |_| commit().inspect(|()| reader_instance::stay_closed()),
+        |cx| {
+            if relaunch {
+                let directory = directory.as_deref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
+                reader_instance::native_restart::sparkle(cx, directory, commit)
+            } else {
+                commit().inspect(|()| reader_instance::stay_closed())
+            }
+        },
         |_| {
             if let Ok(directory) = &directory {
                 crate::reader_update_restart::clear(directory);

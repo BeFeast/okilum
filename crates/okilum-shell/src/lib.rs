@@ -1187,6 +1187,7 @@ pub fn run() {
     }
 
     let instance_phase = diagnostics.phase("instance_connect");
+    let mut saved_target = false;
     let instance = if opts.brain_endpoint.is_none() && !opts.managed_workspace {
         #[cfg(windows)]
         let connection = reader_instance::connect_reserved(&opts, startup_reservation);
@@ -1201,6 +1202,7 @@ pub fn run() {
                 return;
             }
             Ok(reader_instance::Instance::Primary(lock, requests)) => {
+                saved_target = lock.saved_target;
                 Some(reader_instance::Queue::new(lock, requests))
             }
             Err(error) => {
@@ -1756,6 +1758,9 @@ pub fn run() {
             if let Err(error) = reader_open::open_window(opts, cx) {
                 diagnostic_error!("Cannot open Reader: {error:#}");
             }
+            return;
+        }
+        if saved_target {
             return;
         }
         if opts.brain_endpoint.is_none() && !opts.managed_workspace {
