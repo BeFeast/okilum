@@ -123,10 +123,10 @@ fn native_sparkle_refused_after_arm(cx: &mut TestAppContext) {
     refused(state);
     cx.run_until_parked();
     assert!(owner.opened.borrow().is_empty());
-    native_restart::sparkle_report(10, false);
-    native_restart::sparkle_report(2, true);
+    native_restart::sparkle_report(10, "", false);
+    native_restart::sparkle_report(2, "", true);
     refused(state);
-    native_restart::sparkle_report(16, false);
+    native_restart::sparkle_report(16, "", false);
     send_link(state, B);
     cx.run_until_parked();
     assert_eq!(
@@ -244,15 +244,16 @@ fn native_small_batch(cx: &mut TestAppContext) {
         send_link(state, SHELL_CHARS);
         velopack(cx, state, vec![], |args| {
             assert_eq!(args[0], "--no-history");
-            let got = extract_reopen(&args);
-            assert_eq!(got.len(), 2);
-            assert_eq!(got[0].path.as_ref(), Some(&path));
-            assert_eq!(got[1].link.as_deref(), Some(SHELL_CHARS));
+            assert!(extract_reopen(&args).is_empty(), "only one transport");
             Ok(())
         })
         .unwrap();
     });
     owner.queue.restart();
+    let got = receive_in_new_version(state, vec![]);
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].path.as_ref(), Some(&path));
+    assert_eq!(got[1].link.as_deref(), Some(SHELL_CHARS));
     assert!(native_restart::take(state).unwrap().is_empty());
 }
 
@@ -269,7 +270,7 @@ fn native_empty_and_invalid(cx: &mut TestAppContext) {
     cx.update(|cx| {
         // Empty queues need neither a writable directory nor an option.
         sparkle(cx, &state.join("absent"), || Ok(())).unwrap();
-        native_restart::sparkle_report(7, false);
+        native_restart::sparkle_report(7, "", false);
         assert!(!closing_for_update());
         let result = velopack(cx, state, vec![], |args| {
             assert!(args.is_empty());
@@ -320,7 +321,7 @@ fn native_cancel_inside_callback(cx: &mut TestAppContext) {
     cx.update(|cx| {
         send_link(state, A);
         sparkle(cx, state, || {
-            native_restart::sparkle_report(2, false);
+            native_restart::sparkle_report(2, "", false);
             Ok(())
         })
         .unwrap();
@@ -354,4 +355,134 @@ fn native_restore_history_and_target() {
     assert!(okilum_shell_kit::reader_history::recording_disabled());
     assert_eq!(rx.len(), 1);
     assert!(!file.exists());
+}
+
+#[gpui::test]
+fn native_unreadable_slot_does_not_block_the_next_update(cx: &mut TestAppContext) {
+    if !crate::own_process::in_child(
+        "reader_instance::update_restart_tests::native_tests::native_unreadable_slot_does_not_block_the_next_update",
+    ) {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let state = fixture.path();
+    let obstacle = state.join("update-restart-requests.json");
+    std::fs::create_dir(&obstacle).unwrap();
+    std::fs::write(obstacle.join("keep"), "unrelated").unwrap();
+    let owner = start_owner(state, cx);
+    cx.update(|cx| {
+        send_link(state, A);
+        sparkle(cx, state, || Ok(())).expect("stale entry still blocks all updates with links");
+    });
+    owner.queue.restart();
+    let got = receive_in_new_version(state, vec![]);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].link.as_deref(), Some(A));
+    assert!(std::fs::read_dir(state)
+        .unwrap()
+        .flatten()
+        .any(|e| std::fs::read(e.path().join("keep")).is_ok_and(|bytes| bytes == b"unrelated")));
+}
+
+#[gpui::test]
+fn native_pre_arm_failure_discards_the_windows_attempt(cx: &mut TestAppContext) {
+    if !crate::own_process::in_child(
+        "reader_instance::update_restart_tests::native_tests::native_pre_arm_failure_discards_the_windows_attempt",
+    ) {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let state = fixture.path();
+    let owner = start_owner(state, cx);
+    cx.update(|cx| {
+        send_link(state, A);
+        let record =
+            crate::windows_update_restart::prepare(state, "1", "2", "example", "a").unwrap();
+        let mut args = record.arguments().to_vec();
+        args.push("x".repeat(LIMIT).into());
+        let blocked = state.join("update-restart-requests.json");
+        std::fs::create_dir(&blocked).unwrap();
+        let result = velopack(cx, state, args, move |_| {
+            record.finish(Ok::<_, anyhow::Error>(()))?;
+            panic!("armed without saving the link")
+        });
+        assert!(result.is_err());
+    });
+    cx.run_until_parked();
+    assert_eq!(owner.opened.borrow()[0].link.as_deref(), Some(A));
+    assert!(
+        !std::fs::read_dir(state).unwrap().flatten().any(|e| e
+            .file_name()
+            .to_string_lossy()
+            .starts_with("windows-update-restart")),
+        "unpublished restart attempt leaked"
+    );
+}
+
+#[gpui::test]
+fn native_velopack_missing_relaunch_preserves_the_link(cx: &mut TestAppContext) {
+    if !crate::own_process::in_child(
+        "reader_instance::update_restart_tests::native_tests::native_velopack_missing_relaunch_preserves_the_link",
+    ) {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let state = fixture.path();
+    let owner = start_owner(state, cx);
+    cx.update(|cx| {
+        send_link(state, A);
+        let record =
+            crate::windows_update_restart::prepare(state, "1", "2", "example", "a").unwrap();
+        velopack(cx, state, record.arguments().to_vec(), |args| {
+            assert_eq!(&args[..2], &record.arguments());
+            record.finish(Ok(()))
+        })
+        .unwrap();
+    });
+    owner.queue.restart();
+    assert!(owner.opened.borrow().is_empty());
+    // Update.exe started but elevation was denied. No relaunch arguments
+    // reach the next owner, as in the manual reconciliation path (#3320).
+    let got = receive_in_new_version(state, vec![]);
+    assert_eq!(got.len(), 1, "accepted link died with Update.exe");
+    assert_eq!(got[0].link.as_deref(), Some(A));
+    assert!(receive_in_new_version(state, vec![]).is_empty());
+}
+
+#[gpui::test]
+fn native_sparkle_retry_freshness_refused(cx: &mut TestAppContext) {
+    if !crate::own_process::in_child(
+        "reader_instance::update_restart_tests::native_tests::native_sparkle_retry_freshness_refused",
+    ) {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let state = fixture.path();
+    let owner = start_owner(state, cx);
+    cx.update(|cx| {
+        send_link(state, A);
+        sparkle(cx, state, || Ok(())).unwrap();
+    });
+    // Sparkle offered its retry continuation. Quit has not begun yet.
+    native_restart::sparkle_report(10, "", false);
+    refused(state);
+    // The user retries but verification times out. bridge.m sends kind
+    // 10 with a reason, before another editor guard can run.
+    native_restart::sparkle_report(10, "Update verification is taking too long.", false);
+    assert!(
+        !closing_for_update(),
+        "failed retry left the listener frozen"
+    );
+    send_link(state, B);
+    cx.run_until_parked();
+    assert_eq!(
+        owner
+            .opened
+            .take()
+            .into_iter()
+            .map(|r| r.link.unwrap())
+            .collect::<Vec<_>>(),
+        [A, B]
+    );
+    assert!(native_restart::take(state).unwrap().is_empty());
 }

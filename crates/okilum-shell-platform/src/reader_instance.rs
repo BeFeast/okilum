@@ -14,7 +14,7 @@ pub mod native_restart;
 mod quit;
 pub use quit::{
     append_restart_landings, begin_update_restart, closing_for_update, drop_window_flight_handle,
-    hold_for_window, hold_serve, parse_reopen, pass_window_flight, pending_flag,
+    hold_for_window, hold_restore, hold_serve, parse_reopen, pass_window_flight, pending_flag,
     pending_window_target, quit, quit_cancelled, restart_landings, run_update_restart,
     session_ended, stay_closed, take_in_flight, take_window_flight, update_failed, with_in_flight,
     InFlight, PendingFlag, PendingGuard, Queue, ServeHold, UpdateRestartHandoff,
@@ -27,7 +27,7 @@ pub struct Endpoint {
     pub nonce: String,
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Request {
     pub nonce: String,
     pub vault: Option<PathBuf>,

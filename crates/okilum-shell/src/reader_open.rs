@@ -2274,12 +2274,7 @@ pub(crate) fn show_error_window(error: anyhow::Error, cx: &mut App) -> Task<()> 
 /// Cold events stay queued until application initialization; warm events use the
 /// same dispatcher. There is no polling timer and no backend dependency.
 pub(crate) fn receive_events(receiver: async_channel::Receiver<Vec<String>>, cx: &mut App) {
-    cx.spawn(async move |cx| {
-        while let Ok(urls) = receiver.recv().await {
-            cx.update(|cx| dispatch_urls(urls, cx));
-        }
-    })
-    .detach();
+    inst::native_restart::receive_events(receiver, cx, dispatch_urls);
 }
 
 #[cfg(all(any(test, feature = "reader-test-support"), unix, feature = "brain"))]

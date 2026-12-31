@@ -206,6 +206,22 @@ pub fn pending_window_target(
     Some((((root.to_path_buf(), note), single), landing))
 }
 
+/// Sparkle restores windows even if a launch by URL won the race to the
+/// instance lock. In that case the normal CLI dispatch is skipped. Deliver
+/// the launch link behind the saved requests, once restoration permits it.
+pub fn hold_restore(cx: &mut App, link: Option<String>) -> ServeHold {
+    let hold = hold_serve(cx);
+    if let (Some(link), Some(serving)) = (link, cx.try_global::<Serving>()) {
+        if let Some(owner) = serving.0.lock.borrow().as_ref() {
+            let _ = owner.requeue.try_send(Request {
+                link: Some(link),
+                ..Default::default()
+            });
+        }
+    }
+    hold
+}
+
 /// Hold dispatching queued requests until the returned guard is dropped.
 pub fn hold_serve(cx: &mut App) -> ServeHold {
     let Some(serving) = cx.try_global::<Serving>() else {
@@ -272,6 +288,11 @@ pub(super) fn takes_nothing(begun: bool) -> bool {
 /// answered "OK" during it. On the UI thread.
 fn starts_again() -> bool {
     BY_USER.get() && !ends_for_good()
+}
+
+pub(super) fn native_flight(request: Request, cx: &App) -> Option<InFlight> {
+    cx.try_global::<Serving>()
+        .map(|serving| serving.0.track_in_flight(request))
 }
 
 struct Serving(Rc<Queue>);
@@ -556,7 +577,7 @@ pub struct UpdateRestartHandoff {
     /// `--reopen` but never requeued on a failed `arm`.
     in_flight: Vec<Request>,
     /// Not yet handed to `open`; requeued in order if `arm` fails.
-    queued: Vec<Request>,
+    pub(super) queued: Vec<Request>,
     previous_room: Option<usize>,
     committed: bool,
 }

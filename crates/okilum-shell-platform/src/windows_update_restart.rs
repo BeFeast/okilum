@@ -172,7 +172,7 @@ fn sibling(state: &Path, kind: &str) -> PathBuf {
 /// updater publishes it; otherwise it is removed.
 #[must_use]
 pub struct Pending {
-    file: PathBuf,
+    file: tempfile::TempPath,
     record: PathBuf,
     attempt: String,
 }
@@ -284,7 +284,12 @@ fn prepare_at(
     let length = log
         .and_then(|log| std::fs::metadata(log).ok())
         .map_or(0, |metadata| metadata.len());
-    let file = sibling(state, "tmp");
+    // The link snapshot can still fail before the launch closure runs.
+    // Own the temporary file until finish publishes the attempt.
+    let file = tempfile::Builder::new()
+        .prefix("windows-update-restart.tmp-")
+        .tempfile_in(state)?
+        .into_temp_path();
     std::fs::write(
         &file,
         format!(
@@ -318,10 +323,9 @@ impl Pending {
     /// Once Update.exe runs it applies after this process exits, so a failed
     /// publication only loses the report and never stops the restart.
     pub fn finish<E>(self, launched: Result<(), E>) -> Result<(), E> {
-        if launched.is_ok() && std::fs::rename(&self.file, &self.record).is_ok() {
-            return launched;
+        if launched.is_ok() {
+            let _ = self.file.persist(&self.record);
         }
-        let _ = std::fs::remove_file(&self.file);
         launched
     }
 }
