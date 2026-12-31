@@ -851,7 +851,7 @@ def trim_target(root, lock_pid=None):
             subprocess.check_output(['ps', '-o', 'lstart=', '-p', pid], text=True).strip() != since):
         raise ValueError('Sprint cache cleanup requires an ancestor that owns build.lock')
     try:
-        cap = Decimal(os.environ.get('OKILUM_SPRINT_TARGET_CAP_GIB', '16'))
+        cap = Decimal(os.environ.get('OKILUM_SPRINT_TARGET_CAP_GIB', '8'))
         if not cap.is_finite() or cap <= 0 or cap * 1024**2 < 1:
             raise ValueError('Sprint target cap must be at least 1 KiB')
         cap_kib = int(cap * 1024**2)
@@ -889,8 +889,9 @@ def trim_target(root, lock_pid=None):
     print(f'Sprint target: before_kib={before} after_kib={after} cap_gib={cap} '
           f'removed={",".join(removed) or "none"}', flush=True)
     if after > cap_kib:
-        raise ValueError('Sprint target is still over cap outside the allowed Mac Sprint profile; '
-                         'build stopped without deleting other target outputs')
+        # A cache must not stop a build, least of all one that is signed already.
+        print('Sprint target: WARNING still over cap outside the allowed Mac Sprint profile; '
+              'other target outputs were kept', flush=True)
 
 
 def collect(context, stage, app_log=None):

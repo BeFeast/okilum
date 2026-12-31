@@ -115,6 +115,31 @@ fn open_dir_nofollow(parent_fd: RawFd, name: &CStr) -> Option<OwnedFd> {
 #[cfg(test)]
 std::thread_local! {
     static FOREIGN_LEAF_SEAM: std::cell::RefCell<Option<CString>> = const { std::cell::RefCell::new(None) };
+    static PROC_EACCES_SEAM: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn is_proc_eacces_injected(path: &Path) -> bool {
+    PROC_EACCES_SEAM.with(|seam| seam.borrow().iter().any(|p| p == path))
+}
+
+#[cfg(not(test))]
+fn is_proc_eacces_injected(_path: &Path) -> bool {
+    false
+}
+
+fn read_proc_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    if is_proc_eacces_injected(path) {
+        return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+    }
+    fs::read(path)
+}
+
+fn read_proc_dir(path: &Path) -> std::io::Result<fs::ReadDir> {
+    if is_proc_eacces_injected(path) {
+        return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+    }
+    fs::read_dir(path)
 }
 
 fn stat_child_nofollow(dir_fd: RawFd, child: &CStr) -> std::io::Result<libc::stat> {
@@ -306,7 +331,7 @@ fn is_permission_denied(err: &std::io::Error) -> bool {
 }
 
 fn read_nondumpable_cmdline(pid_dir: &Path, cmdlines: &mut Vec<Vec<u8>>) -> bool {
-    match fs::read(pid_dir.join("cmdline")) {
+    match read_proc_bytes(&pid_dir.join("cmdline")) {
         Ok(bytes) => {
             if !bytes.is_empty() {
                 cmdlines.push(bytes);
@@ -372,7 +397,7 @@ fn collect_in_use_paths(proc_root: &Path, expected_uid: u32) -> Option<InUseSnap
         if nondumpable {
             continue;
         }
-        match fs::read_dir(pid_dir.join("fd")) {
+        match read_proc_dir(&pid_dir.join("fd")) {
             Ok(fds) => {
                 for fd_entry in fds {
                     let Ok(fd_entry) = fd_entry else {
@@ -1321,6 +1346,21 @@ exec \"$APPDIR/usr/bin/okilum\" \"$@\"
         assert!(unmounted2.is_dir());
     }
 
+    struct ProcEaccesGuard;
+
+    impl ProcEaccesGuard {
+        fn deny(paths: impl IntoIterator<Item = PathBuf>) -> Self {
+            PROC_EACCES_SEAM.with(|seam| *seam.borrow_mut() = paths.into_iter().collect());
+            Self
+        }
+    }
+
+    impl Drop for ProcEaccesGuard {
+        fn drop(&mut self) {
+            PROC_EACCES_SEAM.with(|seam| seam.borrow_mut().clear());
+        }
+    }
+
     #[test]
     fn nondumpable_fake_proc_removes_dead_sibling_and_keeps_cmdline_match() {
         let dir = tempfile::tempdir().unwrap();
@@ -1330,8 +1370,10 @@ exec \"$APPDIR/usr/bin/okilum\" \"$@\"
         let named_in_cmd = create_okilum_extraction(dir.path(), &valid_name("NdKeep"), age);
         let dead_sibling = create_okilum_extraction(dir.path(), &valid_name("NdDead"), age);
 
-        // Fake non-dumpable process (e.g. gpg-agent): fd/maps are EACCES (0o000),
-        // cmdline is readable and mentions `named_in_cmd`.
+        // Fake non-dumpable process (e.g. gpg-agent): fd returns EACCES via the
+        // in-process seam (never mode 0o000 on disk, so a failed or killed test
+        // cannot leave unreadable folders in a build slot; #4567), while cmdline
+        // is readable and mentions `named_in_cmd`.
         let p201 = proc_dir.path().join("201");
         fs::create_dir_all(p201.join("fd")).unwrap();
         symlink("/usr/bin/gpg-agent", p201.join("exe")).unwrap();
@@ -1342,7 +1384,13 @@ exec \"$APPDIR/usr/bin/okilum\" \"$@\"
             format!("/usr/bin/gpg-agent\0--dir={}\0", named_in_cmd.display()),
         )
         .unwrap();
-        fs::set_permissions(p201.join("fd"), fs::Permissions::from_mode(0o000)).unwrap();
+
+        let _deny_fd = ProcEaccesGuard::deny([p201.join("fd")]);
+        assert_ne!(
+            fs::metadata(p201.join("fd")).unwrap().permissions().mode() & 0o700,
+            0,
+            "test must never leave mode 0o000 folders on disk"
+        );
 
         let removed = cleanup_in_as_uid(
             dir.path(),
@@ -1361,9 +1409,9 @@ exec \"$APPDIR/usr/bin/okilum\" \"$@\"
             "candidate named in non-dumpable process cmdline must be kept"
         );
 
-        // If cmdline itself is unreadable (0o000), fail closed and keep everything.
+        // If cmdline itself returns EACCES, fail closed and keep everything.
         let dead_sibling2 = create_okilum_extraction(dir.path(), &valid_name("NdFcl2"), age);
-        fs::set_permissions(p201.join("cmdline"), fs::Permissions::from_mode(0o000)).unwrap();
+        let _deny_both = ProcEaccesGuard::deny([p201.join("fd"), p201.join("cmdline")]);
         let removed2 = cleanup_in_as_uid(
             dir.path(),
             proc_dir.path(),
@@ -1371,8 +1419,6 @@ exec \"$APPDIR/usr/bin/okilum\" \"$@\"
             SystemTime::now(),
             DEFAULT_MIN_AGE,
         );
-        fs::set_permissions(p201.join("cmdline"), fs::Permissions::from_mode(0o600)).unwrap();
-        fs::set_permissions(p201.join("fd"), fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(removed2, 0, "unreadable cmdline must fail closed");
         assert!(dead_sibling2.is_dir());
     }

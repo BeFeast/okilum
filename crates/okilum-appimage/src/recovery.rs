@@ -4276,6 +4276,19 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
                 stage: stage.clone()
             }
         );
+        // Rust manual restore of a confirmed build keeps `completed` so the
+        // restored process shows the neutral notice and records no failure (#4568).
+        let rust_cmd = handoff_command(&image, &[], Some(&stage), None);
+        let rust_env_stage = command_env(&rust_cmd, ROLLED_BACK_ENV)
+            .flatten()
+            .expect("Rust manual restore must pass stage in ROLLED_BACK_ENV");
+        assert_eq!(PathBuf::from(&rust_env_stage), stage);
+        let rust_record = home.path().join("rust-manual-failed.json");
+        let rust_ev = crate::FailedUpdateTracker::new()
+            .record_rollback(Some(Path::new(&rust_env_stage)), Some(&rust_record));
+        assert!(rust_ev.manual_restore && !rust_ev.identity_known && rust_ev.show_notice);
+        assert_eq!(rust_ev.notice_message(), crate::MANUAL_RESTORED_MESSAGE);
+        assert!(!rust_record.exists());
         assert_eq!(fs::read(&image).unwrap(), v1_bytes.as_bytes());
         assert_eq!(crate::installation::recorded_build_for(&image), Some(7600));
         assert!(!previous.exists());
@@ -4347,6 +4360,14 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
             fs::read_to_string(&v1_receipt).unwrap(),
             format!("{}|--vault keep\n", stage2.display())
         );
+        // Shell launcher manual restore of a confirmed build also keeps
+        // `completed` so the restored process shows the neutral notice (#4568).
+        let shell_record = home.path().join("shell-manual-failed.json");
+        let shell_ev =
+            crate::FailedUpdateTracker::new().record_rollback(Some(&stage2), Some(&shell_record));
+        assert!(shell_ev.manual_restore && !shell_ev.identity_known && shell_ev.show_notice);
+        assert_eq!(shell_ev.notice_message(), crate::MANUAL_RESTORED_MESSAGE);
+        assert!(!shell_record.exists());
     }
 
     #[test]
