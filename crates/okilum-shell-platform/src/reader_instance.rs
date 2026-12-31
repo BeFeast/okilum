@@ -12,6 +12,8 @@ pub mod close_wait;
 pub mod native_restart;
 #[path = "reader_instance/quit.rs"]
 mod quit;
+#[cfg(any(windows, test, feature = "test-support"))]
+mod windows_unpack;
 pub use quit::{
     append_restart_landings, begin_update_restart, closing_for_update, drop_window_flight_handle,
     hold_for_window, hold_restore, hold_serve, parse_reopen, pass_window_flight, pending_flag,
@@ -103,6 +105,7 @@ fn sanitize_rolled_back_stage(value: Option<String>) -> Option<String> {
 }
 
 /// Forwarded launch intent extracted from the CLI options without depending on `Opts`.
+#[derive(Clone, Default)]
 pub struct LaunchIntent {
     pub vault: Option<PathBuf>,
     pub open_path: Option<PathBuf>,
@@ -142,9 +145,20 @@ fn absolute(path: &Option<PathBuf>, cwd: &Path) -> Option<PathBuf> {
 pub struct StartupReservation {
     directory: PathBuf,
     lock: Option<std::fs::File>,
+    installer: bool,
+    #[cfg(any(windows, test, feature = "test-support"))]
+    unpack: Option<windows_unpack::Unpack>,
 }
 
 impl StartupReservation {
+    /// Both the pre-SDK reservation and the later IPC connection must use
+    /// exactly the same state directory.
+    pub fn profile(directory: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+        directory
+            .map(Ok)
+            .unwrap_or_else(okilum_shell_kit::reader_history::state_directory)
+    }
+
     #[cfg(any(windows, test, feature = "test-support"))]
     pub fn reserve(directory: PathBuf) -> anyhow::Result<Self> {
         let lock = open_lock(&directory)?;
@@ -153,7 +167,13 @@ impl StartupReservation {
             Err(std::fs::TryLockError::WouldBlock) => None,
             Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
         };
-        Ok(Self { directory, lock })
+        Ok(Self {
+            directory,
+            lock,
+            installer: false,
+            #[cfg(any(windows, test, feature = "test-support"))]
+            unpack: None,
+        })
     }
 
     #[cfg(any(windows, test, feature = "test-support"))]
@@ -277,6 +297,13 @@ pub fn connect_reopening(
     reservation: Option<StartupReservation>,
     mut reopen: Vec<Request>,
 ) -> anyhow::Result<Instance> {
+    let installer = reservation.as_ref().is_some_and(|r| r.installer);
+    #[cfg(any(windows, test, feature = "test-support"))]
+    let unpack = reservation.as_ref().and_then(|r| r.unpack.clone());
+    #[cfg(any(windows, test, feature = "test-support"))]
+    let applying = || unpack.as_ref().is_some_and(|u| u.active(&directory));
+    #[cfg(not(any(windows, test, feature = "test-support")))]
+    let applying = || false;
     let reserved = match reservation {
         Some(reservation) => {
             anyhow::ensure!(
@@ -300,6 +327,16 @@ pub fn connect_reopening(
         &intent.index_dir,
         &std::env::current_dir().unwrap_or_default(),
     );
+    // A competing start reserved nothing before the SDK ran. It may now
+    // have acquired the profile that the old version released for apply.
+    #[cfg(any(windows, test, feature = "test-support"))]
+    if ownership.is_ok() && !already_held && applying() {
+        if reopen.is_empty() {
+            reopen.push(intent.request(&directory)?);
+        }
+        native_restart::append(&directory, reopen, false)?;
+        return Ok(Instance::Forwarded);
+    }
     if matches!(ownership, Err(std::fs::TryLockError::WouldBlock)) {
         let ordinary = reopen.is_empty();
         let mut appended_refusal = false;
@@ -326,7 +363,13 @@ pub fn connect_reopening(
             ));
             appended_refusal = true;
         }
-        if hand_over(&directory, &lock, &mut reopen)? == HandedOver::All {
+        if hand_over(&directory, &lock, &mut reopen, || installer || applying())? == HandedOver::All
+        {
+            return Ok(Instance::Forwarded);
+        }
+        #[cfg(any(windows, test, feature = "test-support"))]
+        if applying() {
+            native_restart::append(&directory, reopen, false)?;
             return Ok(Instance::Forwarded);
         }
         ownership = Ok(());
@@ -352,9 +395,9 @@ pub fn connect_reopening(
             let requeue = send.clone();
             // Only the lock owner may consume a native restart. A sender
             // arriving during arm must leave the old owner's file alone.
-            #[cfg(any(windows, target_os = "macos", test))]
+            #[cfg(any(windows, target_os = "macos", test, feature = "test-support"))]
             let saved_target = native_restart::resume(&directory, &mut reopen);
-            #[cfg(not(any(windows, target_os = "macos", test)))]
+            #[cfg(not(any(windows, target_os = "macos", test, feature = "test-support")))]
             let saved_target = false;
             // Their senders may ask again too, if the answer was lost.
             let mut delivered_drafts: std::collections::VecDeque<_> = reopen
@@ -600,6 +643,7 @@ fn hand_over(
     directory: &Path,
     lock: &std::fs::File,
     requests: &mut Vec<Request>,
+    during_apply: impl Fn() -> bool,
 ) -> anyhow::Result<HandedOver> {
     // The update helper must see that its first start did not get the lock
     // (#4252), so that one never takes over.
@@ -608,6 +652,7 @@ fn hand_over(
     #[cfg(not(target_os = "linux"))]
     let may_own = true;
     let (mut tries, mut deadline) = (TRIES, Instant::now() + SILENCE);
+    let mut applying = false;
     while let Some(request) = requests.first_mut() {
         let error = match forward(directory, request, deadline) {
             Answer::Taken => {
@@ -618,10 +663,15 @@ fn hand_over(
             Answer::Silent(error) => return Err(error.context(NotHandedOver::Silent)),
             Answer::NotTaken(error) => error,
         };
-        std::thread::sleep(Duration::from_millis(50));
+        // An appender holds the profile only for the atomic file update
+        // and publishes no endpoint. The installer may take over immediately.
+        applying = applying || during_apply();
+        if !applying {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         // An owner that closes for an update withdraws its endpoint before it
         // releases the lock: the new version must find that free.
-        let closed_for_update = || !directory.join(DESCRIPTOR).exists();
+        let closed_for_update = || !applying && !directory.join(DESCRIPTOR).exists();
         if may_own && !closed_for_update() {
             match lock.try_lock() {
                 Ok(()) if !closed_for_update() => return Ok(HandedOver::OwnerGone),
@@ -629,6 +679,13 @@ fn hand_over(
                 Err(std::fs::TryLockError::WouldBlock) => {}
                 Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
             }
+        }
+        if applying {
+            if Instant::now() >= deadline {
+                return Err(error.context(NotHandedOver::Closing));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
         }
         tries -= 1;
         if tries == 0 {

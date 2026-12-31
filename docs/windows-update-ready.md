@@ -124,12 +124,31 @@ calls that go through GPUI) calls ShellExecuteW without a directory. A handler
 that is newly started that way can inherit `current`. Changing that needs a
 `gpui-pre-windows` patch, which needs Oleg's approval.
 
+### Launches during unpacking (#4586)
+
+After the old Reader exits, Update.exe may spend several seconds unpacking
+before it replaces `current`. It can stop any copy started from that folder
+during this interval. An ordinary launch checks for a fresh restart record
+whose installation identity matches its own and a running update helper.
+Both are required. The check leaves the report for the relaunch.
+
+- A plain activation exits without consuming the saved links.
+- A launch with a target briefly holds the profile lock while appending to
+  `update-restart-requests.json` by atomic replacement. It never publishes
+  an endpoint or opens a window. Concurrent launches append in lock order.
+- If the new Reader already owns the profile, it receives the request by
+  IPC. The existing ten-second IPC deadline bounds contention per request.
+- The tagged relaunch and Velopack hooks skip the helper check. Only the
+  Reader that owns the profile consumes the batch and asks for link consent.
+  When the helper exits without relaunching, the next ordinary start takes
+  the same batch even during the reporting grace period.
+
 ### Reporting a failed install
 
 Each Restart now creates a random alphanumeric attempt id. The record is kept
 in the Reader state directory of the session that chose Restart now, as
-`windows-update-restart-<id>` (plain text, version 3): from-version,
-to-version, the arming process id, the attempt id, the time, and the length of
+`windows-update-restart-<id>` (plain text, version 4). It contains both versions,
+the arming process id, the attempt id, the installation identity, the time and the length of
 Velopack's log at that moment. The id goes first into Velopack's restart
 arguments as `--update-restart-attempt <id>`. The Reader command line parser
 extracts it with the same rules that consume restore operands, so a restored

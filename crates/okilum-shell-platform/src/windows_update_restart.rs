@@ -208,8 +208,8 @@ pub struct Launch {
 /// running (for example waiting up to 10 minutes on an elevated apply).
 /// Fails closed if `Update.exe` is running and its executable path cannot be
 /// queried (common for elevated processes).
-#[cfg(windows)]
-fn update_helper_running(install_root: Option<&Path>, app_id: &str) -> bool {
+#[cfg(any(windows, test, feature = "test-support"))]
+pub(crate) fn update_helper_running(install_root: Option<&Path>, app_id: &str) -> bool {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let fallback_root = std::env::var_os("LOCALAPPDATA")
         .filter(|v| !v.is_empty())
@@ -230,15 +230,19 @@ fn update_helper_running(install_root: Option<&Path>, app_id: &str) -> bool {
             return true;
         };
         let matches = |root: &Path| {
-            parent
+            okilum_core::vault::plain_path(parent)
                 .to_string_lossy()
-                .eq_ignore_ascii_case(root.to_string_lossy().trim_end_matches(['\\', '/']))
+                .eq_ignore_ascii_case(
+                    okilum_core::vault::plain_path(root)
+                        .to_string_lossy()
+                        .trim_end_matches(['\\', '/']),
+                )
         };
         install_root.is_none_or(&matches) || fallback_root.as_deref().is_some_and(matches)
     })
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, test, feature = "test-support")))]
 fn update_helper_running(_install_root: Option<&Path>, _app_id: &str) -> bool {
     false
 }
@@ -460,6 +464,32 @@ fn claim(state: &Path, path: &Path) -> Option<Record> {
 /// A clock moved back by more than a minute is not trusted either.
 fn expired(record: &Record, now: u64) -> bool {
     now.saturating_sub(record.armed_at) > LIFETIME.as_secs() || record.armed_at > now + 60
+}
+
+/// A startup probe must leave the report available for the tagged relaunch.
+#[cfg(any(windows, test, feature = "test-support"))]
+pub(crate) fn fresh_attempt(state: &Path, root: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(state) else {
+        return false;
+    };
+    let prefix = format!("{RECORD}-");
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let Some(attempt) = name.to_str().and_then(|s| s.strip_prefix(&prefix)) else {
+            return false;
+        };
+        if record_path(state, attempt).is_none() {
+            return false;
+        }
+        std::fs::read_to_string(entry.path())
+            .ok()
+            .and_then(|text| parse(&text))
+            .is_some_and(|record| {
+                record.attempt == attempt
+                    && !expired(&record, now())
+                    && record.install == install_id(root)
+            })
+    })
 }
 
 /// Scans published records when this launch did not match a specific attempt id.

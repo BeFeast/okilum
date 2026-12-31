@@ -950,3 +950,6 @@ fn native_after_save(cx: &mut TestAppContext, windows: bool) {
 
 #[path = "native_tests.rs"]
 mod native_tests;
+
+#[path = "windows_unpack_tests.rs"]
+mod windows_unpack_tests;
