@@ -32,6 +32,11 @@ shows "Share note is only available for vault notes."
   within the page. It omits front matter, comments, and block IDs. Images
   and embedded notes appear as labels. Links authored in the note are
   limited to HTTP, HTTPS, and mailto.
+- Bare HTML line breaks and balanced, attribute-free text formatting tags
+  (`mark`, `sup`, `sub`, `del`, `s`, `ins`, `u`, `kbd`) keep their meaning.
+  Other inline tags are omitted and a space separates letters or digits
+  that would otherwise run together. Omitted HTML blocks show **HTML block
+  not shown**. Their source remains available in **Original Markdown**.
 - Notes over 16 MiB are refused before sending. Each request has a 60 s timeout.
 
 ## Token
@@ -52,6 +57,9 @@ network request.
   so and the clipboard gets the Markdown short link, or the file URL when
   no HTTPS short link is available. The notice still says who can read it
   and for how long.
+- When a page request might have succeeded but its answer could not be
+  confirmed, Okilum says **Couldn’t confirm the readable page** and copies
+  the Markdown link. The readable page may already exist.
 - If publishing the Markdown fails, an error notice ends "Nothing was
   changed." The clipboard keeps what it had.
 - Logs record only success or the kind of failure, never the link, the

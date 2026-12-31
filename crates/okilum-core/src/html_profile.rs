@@ -87,7 +87,8 @@ struct Profile<'a> {
 #[derive(Default)]
 struct Metadata {
     shared: bool,
-    shared_marks: HashSet<usize>,
+    shared_markup: share::InlineMarkup,
+    shared_callout_titles: HashMap<usize, Fold>,
     links: HashMap<usize, Link>,
     heading_ids: HashMap<usize, String>,
     block_ids: HashMap<usize, String>,
@@ -295,7 +296,7 @@ impl Fragment<'_, '_> {
                             child.detach();
                         }
                         let label = if shared {
-                            share::wiki_label(target, alias)
+                            share::wiki_label(target, alias, embed_at.is_some())
                         } else {
                             alias.unwrap_or(target).to_owned()
                         };
@@ -329,7 +330,14 @@ impl Fragment<'_, '_> {
                         .and_then(|tail| tail.lines().next())
                         .and_then(callout::parse_header);
                     if let Some(header) = header {
-                        remove_callout_header(node, pos.start.line);
+                        if shared {
+                            let title = share::callout_title(&arena, node, pos.start.line, &header);
+                            metadata
+                                .shared_callout_titles
+                                .insert(key(title), header.fold);
+                        } else {
+                            remove_callout_header(node, pos.start.line);
+                        }
                         metadata.callouts.insert(key(node), header);
                     }
                 }
@@ -349,7 +357,7 @@ impl Fragment<'_, '_> {
             markdown_url,
         } = self
         {
-            metadata.shared_marks = share::prepare_markup(root);
+            metadata.shared_markup = share::prepare_markup(root);
             share::start_document(out, root, fallback_title, markdown_url)?;
         }
         MobileFormatter::format_document(root, &options, out, metadata).map(|_| ())
@@ -525,20 +533,32 @@ comrak::create_formatter!(MobileFormatter<Metadata>, {
         }
     },
     NodeValue::HtmlInline(ref html) => |context, node, entering| {
-        if entering && if context.user.shared {
-            context.user.shared_marks.contains(&key(node))
-        } else {
-            matches!(html.as_str(), "<mark>" | "</mark>")
-        } {
+        if context.user.shared {
+            if entering {
+                let output = context.user.shared_markup.output(key(node), html);
+                context.write_str(output)?;
+            }
+        } else if entering && matches!(html.as_str(), "<mark>" | "</mark>") {
             context.write_str(html)?;
         } else {
             render_block_id(context, node, entering)?;
         }
     },
-    NodeValue::HtmlBlock(_) => |context, node, entering| {
-        render_block_id(context, node, entering)?;
+    NodeValue::HtmlBlock(ref block) => |context, node, entering| {
+        if context.user.shared {
+            if entering && obsidian::marker_id(&block.literal).is_none() {
+                context.cr()?;
+                context.write_str("<p class=\"html-omitted\">HTML block not shown</p>\n")?;
+            }
+        } else {
+            render_block_id(context, node, entering)?;
+        }
     },
     NodeValue::Paragraph => |context, node, entering| {
+        if let Some(fold) = context.user.shared_callout_titles.get(&key(node)).copied() {
+            render_shared_callout_title(context, fold, entering)?;
+            return Ok(ChildRendering::HTML);
+        }
         if let Some(embed) = context.user.embeds.get_mut(&key(node)) {
             if entering {
                 let embed = std::mem::take(embed);
@@ -653,18 +673,23 @@ fn render_callout(
     if entering {
         context.cr()?;
         match header.fold {
-            Fold::None => {
-                context.write_str("<aside class=\"callout\">\n<p class=\"callout-title\">")?
-            }
-            Fold::Open => context.write_str("<details class=\"callout\" open>\n<summary>")?,
-            Fold::Closed => context.write_str("<details class=\"callout\">\n<summary>")?,
+            Fold::None => context.write_str("<aside class=\"callout\">\n")?,
+            Fold::Open => context.write_str("<details class=\"callout\" open>\n")?,
+            Fold::Closed => context.write_str("<details class=\"callout\">\n")?,
         }
-        context.escape(&header.title)?;
-        context.write_str(if header.fold == Fold::None {
-            "</p>\n"
-        } else {
-            "</summary>\n"
-        })?;
+        if !context.user.shared {
+            context.write_str(if header.fold == Fold::None {
+                "<p class=\"callout-title\">"
+            } else {
+                "<summary>"
+            })?;
+            context.escape(&header.title)?;
+            context.write_str(if header.fold == Fold::None {
+                "</p>\n"
+            } else {
+                "</summary>\n"
+            })?;
+        }
     } else {
         context.write_str(if header.fold == Fold::None {
             "</aside>\n"
@@ -673,6 +698,19 @@ fn render_callout(
         })?;
     }
     Ok(())
+}
+
+fn render_shared_callout_title(
+    context: &mut Context<Metadata>,
+    fold: Fold,
+    entering: bool,
+) -> fmt::Result {
+    context.write_str(match (fold, entering) {
+        (Fold::None, true) => "<p class=\"callout-title\" dir=\"auto\">",
+        (Fold::None, false) => "</p>\n",
+        (_, true) => "<summary dir=\"auto\">",
+        (_, false) => "</summary>\n",
+    })
 }
 
 fn render_math(context: &mut Context<Metadata>, source: &str, display: bool) -> fmt::Result {

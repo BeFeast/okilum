@@ -154,7 +154,7 @@ fn a_share_uploads_the_note_publicly_for_30_days_and_returns_the_page_link() {
     };
     let (vault, before) = vault();
     let shared = share_from_vault(vault.path(), &endpoint, "secret-token").unwrap();
-    assert!(!shared.page_unavailable);
+    assert_eq!(shared.page_failure, None);
 
     let seen = server.seen.recv_timeout(Duration::from_secs(5)).unwrap();
     let head = seen.head.to_ascii_lowercase();
@@ -401,7 +401,7 @@ fn a_finished_share_copies_the_link_and_confirms(cx: &mut gpui::TestAppContext) 
         finish(
             Ok(Shared {
                 link: "https://short.example/abc".into(),
-                page_unavailable: false,
+                page_failure: None,
             }),
             cx,
         )

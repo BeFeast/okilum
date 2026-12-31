@@ -1,4 +1,5 @@
 use super::{finish_document, key, Fragment, Link};
+use crate::callout::CalloutHeader;
 use crate::document_links;
 use comrak::html;
 use comrak::nodes::{AstNode, NodeValue};
@@ -31,19 +32,40 @@ pub(super) fn link(target: &str, wiki: bool) -> Link {
     }
 }
 
-pub(super) fn wiki_label(target: &str, alias: Option<&str>) -> String {
-    let alias =
-        alias.filter(|label| document_links::decode(label) != document_links::decode(target));
-    alias.map_or_else(
-        || {
-            let decoded = document_links::decode(target);
-            let (path, _) = crate::render::split_fragment(&decoded);
-            if path.is_empty() {
-                return decoded.trim_start_matches('#').to_owned();
-            }
-            path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned()
-        },
-        str::to_owned,
+pub(super) fn wiki_label(target: &str, alias: Option<&str>, embed: bool) -> String {
+    let decoded = document_links::decode(target);
+    let (path, _) = crate::render::split_fragment(&decoded);
+    if let Some(alias) = alias.filter(|label| document_links::decode(label) != decoded) {
+        if !embed || !image_dimensions(alias) || document_links::image_media_type(path).is_none() {
+            return alias.to_owned();
+        }
+    }
+    match address_scheme(&decoded).as_deref() {
+        Some("http" | "https" | "ftp" | "ftps" | "sftp" | "mailto" | "tel" | "sms") => {
+            target.to_owned()
+        }
+        Some(_) => "App link".to_owned(),
+        None if path.is_empty() => decoded.trim_start_matches('#').to_owned(),
+        None => path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned(),
+    }
+}
+
+fn address_scheme(address: &str) -> Option<String> {
+    let (scheme, tail) = address.split_once(':')?;
+    let mut bytes = scheme.bytes();
+    let first = bytes.next()?;
+    (first.is_ascii_alphabetic()
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+        && !(scheme.len() == 1 && tail.starts_with(['/', '\\'])))
+    .then(|| scheme.to_ascii_lowercase())
+}
+
+fn image_dimensions(label: &str) -> bool {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    let label = label.trim();
+    label.split_once('x').map_or_else(
+        || digits(label),
+        |(width, height)| digits(width) && digits(height),
     )
 }
 
@@ -57,57 +79,184 @@ pub(super) fn hide_target_label<'a>(
         for child in node.children().collect::<Vec<_>>() {
             child.detach();
         }
-        node.append(arena.alloc(NodeValue::Text(wiki_label(target, None).into()).into()));
+        node.append(arena.alloc(NodeValue::Text(wiki_label(target, None, false).into()).into()));
     }
 }
 
-/// Keep balanced bare marks under the same parent and give footnote anchors a
+/// Move the already parsed title inlines into their own paragraph so links,
+/// marks, math and dropped HTML go through the same formatting as the body.
+pub(super) fn callout_title<'a>(
+    arena: &'a Arena<AstNode<'a>>,
+    callout: &'a AstNode<'a>,
+    line: usize,
+    header: &CalloutHeader,
+) -> &'a AstNode<'a> {
+    let title = arena.alloc(NodeValue::Paragraph.into());
+    if let Some(body) = callout
+        .first_child()
+        .filter(|node| matches!(node.data.borrow().value, NodeValue::Paragraph))
+    {
+        if let Some(marker) = body.first_child() {
+            let mut data = marker.data.borrow_mut();
+            if let NodeValue::Text(text) = &mut data.value {
+                if let Some(end) = text.find(']') {
+                    let rest = &text[end + 1..];
+                    let rest = rest.strip_prefix(['-', '+']).unwrap_or(rest).trim_start();
+                    *text = rest.to_owned().into();
+                }
+            } else {
+                marker.detach();
+            }
+        }
+        while let Some(child) = body.first_child() {
+            let data = child.data.borrow();
+            if matches!(data.value, NodeValue::SoftBreak | NodeValue::LineBreak) {
+                child.detach();
+                break;
+            }
+            if data.sourcepos.start.line != line {
+                break;
+            }
+            if matches!(&data.value, NodeValue::Text(text) if text.is_empty()) {
+                child.detach();
+            } else {
+                title.append(child);
+            }
+        }
+        if body.first_child().is_none() {
+            body.detach();
+        }
+    }
+    if title.first_child().is_none() {
+        // Use the default type title from the grammar when the header had no inlines.
+        let default = crate::callout::parse_header(&format!("[!{}]", header.type_name));
+        if let Some(default) = default {
+            title.append(arena.alloc(NodeValue::Text(default.title.into()).into()));
+        }
+    }
+    callout.prepend(title);
+    title
+}
+
+#[derive(Default)]
+pub(super) struct InlineMarkup {
+    bare_tags: HashSet<usize>,
+    separators: HashSet<usize>,
+}
+
+impl InlineMarkup {
+    pub(super) fn output<'a>(&self, key: usize, tag: &'a str) -> &'a str {
+        if is_bare_break(tag) {
+            "<br>"
+        } else if self.bare_tags.contains(&key) {
+            tag
+        } else if self.separators.contains(&key) {
+            " "
+        } else {
+            ""
+        }
+    }
+}
+
+/// Keep balanced bare tags under the same parent and give footnote anchors a
 /// numeric namespace. Comrak appends used definitions in reference order and
 /// numbers them from one, including a distinct count for repeated references.
-pub(super) fn prepare_markup<'a>(root: &'a AstNode<'a>) -> HashSet<usize> {
+pub(super) fn prepare_markup<'a>(root: &'a AstNode<'a>) -> InlineMarkup {
     let mut definition_number = 0;
-    for definition in root.children() {
+    for definition in root.children().collect::<Vec<_>>() {
         if let NodeValue::FootnoteDefinition(footnote) = &mut definition.data.borrow_mut().value {
+            if footnote.total_references == 0 {
+                definition.detach();
+                continue;
+            }
             definition_number += 1;
             footnote.name = definition_number.to_string();
         }
     }
 
-    let mut marks = HashSet::new();
-    let mut open_marks = Vec::new();
+    let mut markup = InlineMarkup::default();
+    let mut open_tags = Vec::new();
     for parent in root.descendants() {
         if let NodeValue::FootnoteReference(reference) = &mut parent.data.borrow_mut().value {
             reference.name = reference.ix.to_string();
         }
-        open_marks.clear();
+        open_tags.clear();
         for child in parent.children() {
             let data = child.data.borrow();
             let NodeValue::HtmlInline(tag) = &data.value else {
                 continue;
             };
-            if mark_tag(tag, "<mark") {
-                // An attributed opener may consume its closing tag, but
-                // neither tag is emitted for this pair.
-                open_marks.push((tag == "<mark>").then(|| key(child)));
-            } else if mark_tag(tag, "</mark") {
-                if let Some(open) = open_marks.pop().flatten().filter(|_| tag == "</mark>") {
-                    marks.extend([open, key(child)]);
+            let Some((name, closing, bare)) = safe_tag(tag) else {
+                continue;
+            };
+            if !closing {
+                open_tags.push((name, bare.then(|| key(child))));
+            } else if let Some((opened, Some(open))) = open_tags.pop() {
+                if opened == name && bare {
+                    markup.bare_tags.extend([open, key(child)]);
                 }
             }
         }
     }
-    marks
+    for root in root.descendants().filter(|node| {
+        matches!(
+            node.data.borrow().value,
+            NodeValue::Paragraph | NodeValue::Heading(_) | NodeValue::TableCell
+        )
+    }) {
+        markup.separate_dropped_tags(root);
+    }
+    markup
 }
 
-fn mark_tag(tag: &str, prefix: &str) -> bool {
-    let (name, following) = tag
-        .as_bytes()
-        .split_at_checked(prefix.len())
-        .unwrap_or_default();
-    name.eq_ignore_ascii_case(prefix.as_bytes())
-        && following
-            .first()
-            .is_some_and(|byte| byte.is_ascii_whitespace() || matches!(byte, b'>' | b'/'))
+impl InlineMarkup {
+    fn separate_dropped_tags<'a>(&mut self, root: &'a AstNode<'a>) {
+        let mut trailing_alphanumeric = false;
+        let mut dropped = None;
+        for node in root.descendants().skip(1) {
+            let data = node.data.borrow();
+            let text = match &data.value {
+                NodeValue::Text(text) => text.as_ref(),
+                NodeValue::Code(code) => &code.literal,
+                NodeValue::Math(math) => &math.literal,
+                NodeValue::HtmlInline(tag) if is_bare_break(tag) => " ",
+                NodeValue::HtmlInline(_) if !self.bare_tags.contains(&key(node)) => {
+                    if trailing_alphanumeric && dropped.is_none() {
+                        dropped = Some(key(node));
+                    }
+                    continue;
+                }
+                NodeValue::SoftBreak | NodeValue::LineBreak => " ",
+                _ => continue,
+            };
+            if text.is_empty() {
+                continue;
+            }
+            if let Some(tag) = dropped.take() {
+                if text.starts_with(char::is_alphanumeric) {
+                    self.separators.insert(tag);
+                }
+            }
+            trailing_alphanumeric = text.ends_with(char::is_alphanumeric);
+        }
+    }
+}
+
+fn is_bare_break(tag: &str) -> bool {
+    matches!(tag, "<br>" | "<br/>" | "<br />")
+}
+
+fn safe_tag(tag: &str) -> Option<(&'static str, bool, bool)> {
+    let tag = tag.strip_prefix('<')?;
+    let closing = tag.starts_with('/');
+    let tag = tag.strip_prefix('/').unwrap_or(tag);
+    let delimiter = tag.find(|ch: char| ch.is_ascii_whitespace() || matches!(ch, '>' | '/'))?;
+    let (name, tail) = tag.split_at(delimiter);
+    let allowed = ["mark", "sup", "sub", "del", "s", "ins", "u", "kbd"];
+    let canonical = allowed
+        .into_iter()
+        .find(|candidate| name.eq_ignore_ascii_case(candidate))?;
+    Some((canonical, closing, name == canonical && tail == ">"))
 }
 
 pub(super) fn start_document<'a>(
@@ -124,7 +273,7 @@ pub(super) fn start_document<'a>(
     let title = heading.as_deref().unwrap_or(fallback_title);
     out.push_str(concat!(
         "<!doctype html>\n<html>\n<head>\n",
-        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:\">\n",
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">\n",
         "<meta charset=\"utf-8\">\n",
         "<meta name=\"robots\" content=\"noindex\">\n",
         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n",
@@ -181,7 +330,7 @@ Safe <em onclick="alert(1)">text</em> and `a < b`.
         let html = render_shared_note(markdown, "Fallback", MARKDOWN_URL).unwrap();
         assert!(html.starts_with(concat!(
             "<!doctype html>\n<html>\n<head>\n",
-            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:\">\n"
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">\n"
         )));
         assert!(html.contains("<meta name=\"robots\" content=\"noindex\">"));
         assert!(html.contains("<title>Sugar &amp; spice</title>"));
@@ -290,12 +439,13 @@ Safe <em onclick="alert(1)">text</em> and `a < b`.
             > [!TIP] Maps\n> Bring a paper map.\n\n\
             ==Check the weather== using $x^2 + y$. ^forecast\n\n\
             - Navigation\n  - Compass\n\n\
-            | Item | Count |\n| --- | ---: |\n| Tent | 1 |\n\n\
+            | Item | Count |\n| --- | ---: |\n| Tent | 1 |\n| Readings | 10<br>20 |\n\n\
+            Dose A[^a], dose B[^b]. Power: 10<sup>6</sup>. Price: <del>$500</del>$300.\n\n\
             ```sh\ncheck < forecast\n```\n\n\
             %%This comment stays in the Markdown.%%\n\n\
             ![[Private/Route.md|Route notes]]\n\n\
             [Map](https://example.com/map)[^map]\n\n\
-            [^map]: The map is a planning aid.\n";
+            [^a]: 10 mg\n[^a]: 20 mg\n[^b]: 500 mg\n[^map]: The map is a planning aid.\n";
         let html = render_shared_note(markdown, "Note", MARKDOWN_URL).unwrap();
         assert_eq!(
             html,

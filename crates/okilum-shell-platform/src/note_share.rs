@@ -52,9 +52,15 @@ impl Endpoint {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shared {
-    /// The page URL, or the original Markdown share link if publishing failed.
+    /// The confirmed page URL or the original Markdown share link.
     pub link: String,
-    page_unavailable: bool,
+    page_failure: Option<PageFailure>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageFailure {
+    NotPublished,
+    Unconfirmed,
 }
 
 /// The file name pomoi stores and shows: the note's own name, with `.md`.
@@ -119,11 +125,11 @@ pub fn share(
     let body: serde_json::Value =
         serde_json::from_slice(&body).map_err(|_| UploadError::Response)?;
     let (file_url, file_link) = parse(endpoint, &body)?;
-    let page = publish_page(endpoint, name, markdown, file_url, token);
-    Ok(Shared {
-        page_unavailable: page.is_none(),
-        link: page.unwrap_or_else(|| file_link.to_owned()),
-    })
+    let (link, page_failure) = match publish_page(endpoint, name, markdown, file_url, token) {
+        Ok(page) => (page, None),
+        Err(failure) => (file_link.to_owned(), Some(failure)),
+    };
+    Ok(Shared { page_failure, link })
 }
 
 /// The upload answer: `{"url": "<origin>/f/<id>/<name>", "short": "https://…",
@@ -155,21 +161,23 @@ fn publish_page(
     markdown: &str,
     file_url: &str,
     token: &str,
-) -> Option<String> {
+) -> Result<String, PageFailure> {
+    use PageFailure::{NotPublished, Unconfirmed};
     let title = name.rsplit_once('.').map_or(name, |(title, _)| title);
-    let page = okilum_core::html_profile::render_shared_note(markdown, title, file_url).ok()?;
+    let page = okilum_core::html_profile::render_shared_note(markdown, title, file_url)
+        .map_err(|_| NotPublished)?;
     if page.len() > MAX_PAGE_BYTES {
-        return None;
+        return Err(NotPublished);
     }
 
     // The server replaces an existing page at the same path. Use 128 random
     // bits in a fresh topic and a fixed filename with no note or vault name.
     let mut random = [0; 16];
-    getrandom::fill(&mut random).ok()?;
+    getrandom::fill(&mut random).map_err(|_| NotPublished)?;
     let topic = format!("{:032x}", u128::from_be_bytes(random));
     let url = format!("{}t/{topic}/note.html", endpoint.page);
-    let client =
-        okilum_http::client(&url, crate::hooks::release_version(), endpoint.timeout).ok()?;
+    let client = okilum_http::client(&url, crate::hooks::release_version(), endpoint.timeout)
+        .map_err(|_| NotPublished)?;
     let response = client
         .put(&url)
         .bearer_auth(token)
@@ -178,14 +186,30 @@ fn publish_page(
         .header("content-type", "text/html; charset=utf-8")
         .body(page)
         .send()
-        .ok()?;
-    if !response.status().is_success() {
-        return None;
+        .map_err(|error| {
+            if error.is_connect() || error.is_builder() {
+                NotPublished
+            } else {
+                Unconfirmed
+            }
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(match status.as_u16() {
+            408 | 504 => Unconfirmed,
+            400..=599 => NotPublished,
+            _ => Unconfirmed,
+        });
     }
-    let reply: serde_json::Value = serde_json::from_slice(&response.bytes().ok()?).ok()?;
+    let body = response.bytes().map_err(|_| Unconfirmed)?;
+    let reply: serde_json::Value = serde_json::from_slice(&body).map_err(|_| Unconfirmed)?;
     // Keep the random topic in the copied URL and verify that it is the page
     // the server accepted at this origin.
-    (reply.get("url")?.as_str()? == url && !reply.get("private")?.as_bool()?).then_some(url)
+    if reply["url"].as_str() == Some(url.as_str()) && reply["private"].as_bool() == Some(false) {
+        Ok(url)
+    } else {
+        Err(Unconfirmed)
+    }
 }
 
 /// What the UI does with a finished share: copy and confirm, or report.
@@ -197,16 +221,15 @@ pub enum Outcome {
 
 pub fn outcome(result: Result<Shared, UploadError>) -> Outcome {
     match result {
-        Ok(Shared {
-            link,
-            page_unavailable,
-        }) => Outcome::Copied {
+        Ok(Shared { link, page_failure }) => Outcome::Copied {
             notice: format!(
                 "{}{link} (anyone with the link can read it for {SHARE_EXPIRE_TEXT})",
-                if page_unavailable {
-                    "Couldn’t publish the readable page. Markdown link copied: "
-                } else {
-                    "Share link copied: "
+                match page_failure {
+                    Some(PageFailure::NotPublished) =>
+                        "Couldn’t publish the readable page. Markdown link copied: ",
+                    Some(PageFailure::Unconfirmed) =>
+                        "Couldn’t confirm the readable page. Markdown link copied: ",
+                    None => "Share link copied: ",
                 }
             ),
             link,
