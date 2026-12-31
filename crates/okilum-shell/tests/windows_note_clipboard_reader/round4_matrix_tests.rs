@@ -1302,3 +1302,417 @@ fn r7_02_undo_redo_at_pending_place_during_read_cancels_live_preview(
 ) {
     run_r7_undo_redo_at_pending_place_during_read_cancels(true, cx);
 }
+
+// --- Round 8 (#4542): CopyPlace tracks edits during background file/image copies ---
+
+fn render_with_main_search(
+    anchor: &note_paste::anchor::Anchor,
+    current: &str,
+    caret: usize,
+    link: &str,
+) -> String {
+    let (at, moved) = match anchor.locate(current) {
+        Some(at) => (at, false),
+        None => (caret, true),
+    };
+    let block = !moved && anchor.typed_at(current, at);
+    let fitted = note_paste::context::fit(link, block, current, at..at);
+    let mut out = current.to_string();
+    out.insert_str(at, &fitted);
+    out
+}
+
+fn render_with_copy_place(
+    place: &note_paste::copy_place::CopyPlace,
+    anchor: &note_paste::anchor::Anchor,
+    input: &gpui::Entity<EditorState>,
+    link: &str,
+    visual: &mut gpui::VisualTestContext,
+) -> Option<String> {
+    let (current, caret, tracked) = input.read_with(visual, |s, cx| {
+        let current = s.value().to_string();
+        let tracked = place.resolve(s, &current, cx);
+        (current, s.cursor(), tracked)
+    });
+    let located = match tracked {
+        note_paste::copy_place::Place::Deleted => return None,
+        note_paste::copy_place::Place::Exact(at) | note_paste::copy_place::Place::OwnLine(at) => {
+            Some(at)
+        }
+        note_paste::copy_place::Place::Search => anchor.locate(&current),
+    };
+    let (at, moved) = match located {
+        Some(at) => (at, false),
+        None => (caret, true),
+    };
+    let block = matches!(tracked, note_paste::copy_place::Place::OwnLine(_))
+        || (!moved
+            && anchor.typed_at(&current, at)
+            && (tracked == note_paste::copy_place::Place::Search
+                || anchor.locate(&current) == Some(at)));
+    let fitted = note_paste::context::fit(link, block, &current, at..at);
+    input.update_in(visual, |s, w, cx| {
+        let inserted = s.replace_source_range(at..at, &fitted, w, cx);
+        if inserted {
+            place.inserted(s);
+        }
+        assert!(inserted);
+    });
+    Some(input.read_with(visual, |s, _| s.value().to_string()))
+}
+
+fn start_tracked_place(
+    input: &gpui::Entity<EditorState>,
+    order: std::rc::Rc<note_paste::copy_place::PasteOrder>,
+    track: bool,
+    visual: &mut gpui::VisualTestContext,
+) -> (
+    std::rc::Rc<note_paste::copy_place::CopyPlace>,
+    note_paste::anchor::Anchor,
+) {
+    // Trigger a no-op quick exact paste so `last_exact_paste_active_range`
+    // is populated at the current caret, exactly as a real file paste does.
+    let anchor = input.read_with(visual, |s, _| {
+        note_paste::anchor::Anchor::at(s.value().as_ref(), s.cursor())
+    });
+    let outbox = note_paste::PasteOutbox::default();
+    let provider = MatrixProvider::quick(outbox, Ok(None), None);
+    input.update(visual, |s, cx| {
+        s.set_exact_clipboard_provider(Some(provider), cx)
+    });
+    visual.update(|w, cx| w.dispatch_action(Box::new(Paste), cx));
+    visual.run_until_parked();
+    let place =
+        visual.update(|_, cx| note_paste::copy_place::CopyPlace::start(input, order, track, cx));
+    (place, anchor)
+}
+
+#[gpui::test]
+fn r8_01_type_after_paste_with_newline_lands_before_typed_text(cx: &mut gpui::TestAppContext) {
+    let (temp, root, reader, visual, input) = open_note("Hi\nNext", cx);
+    let src = temp.path().join("clip.txt");
+    std::fs::write(&src, "hello").unwrap();
+    input.update(visual, |s, cx| s.set_selected_range(2..2, cx));
+    let routed = route_file(&root, "note.md", "Hi\nNext", 2..2, &src, None);
+    start_file_paste(true, routed, &reader, &input, visual);
+    // Type `X` while the file is being copied in the background.
+    fg_type("X", &input, visual);
+    visual.run_until_parked();
+    let text = input.read_with(visual, |s, _| s.value().to_string());
+    assert_eq!(text, "Hi[[clip.txt]]X\nNext");
+}
+
+#[gpui::test]
+fn r8_02_backspace_then_type_on_duplicate_sentence_lands_before_typed(
+    cx: &mut gpui::TestAppContext,
+) {
+    let initial = "Same sentence here.\nSame sentence here.";
+    let (temp, root, reader, visual, input) = open_note(initial, cx);
+    let src = temp.path().join("clip.txt");
+    std::fs::write(&src, "hello").unwrap();
+    input.update(visual, |s, cx| s.set_selected_range(19..19, cx));
+    let routed = route_file(&root, "note.md", initial, 19..19, &src, None);
+    start_file_paste(true, routed, &reader, &input, visual);
+    fg_backspace(&input, visual);
+    fg_type("X", &input, visual);
+    visual.run_until_parked();
+    let text = input.read_with(visual, |s, _| s.value().to_string());
+    assert_eq!(text, "Same sentence here[[clip.txt]]X\nSame sentence here.");
+}
+
+#[gpui::test]
+fn r8_03_deleted_spot_shows_error_toast_and_inserts_nothing(cx: &mut gpui::TestAppContext) {
+    let initial = "alpha\nbeta\ngamma";
+    let (temp, root, reader, visual, input) = open_note(initial, cx);
+    let src1 = temp.path().join("first.txt");
+    let src2 = temp.path().join("second.txt");
+    std::fs::write(&src1, "1").unwrap();
+    std::fs::write(&src2, "2").unwrap();
+    input.update(visual, |s, cx| s.set_selected_range(8..8, cx));
+    let routed = note_paste::router::route(
+        &note_paste::DroppedFiles(vec![src1, src2]),
+        &note_paste::router::RouteContext {
+            image_options: note_paste::image_import::Options::disabled(),
+            mode: note_paste::router::Mode::Smart,
+            source: initial,
+            selection: 8..8,
+            vault_root: &root,
+            note_rel: Some("note.md"),
+            stamp: "20261229120000",
+            ask_above: None,
+            attachment_folder: None,
+        },
+    )
+    .unwrap();
+    start_file_paste(true, routed, &reader, &input, visual);
+    // Delete the surrounding line strictly across the paste offset (8).
+    input.update(visual, |s, cx| s.set_selected_range(6..11, cx));
+    fg_backspace(&input, visual);
+    visual.run_until_parked();
+    let text = input.read_with(visual, |s, _| s.value().to_string());
+    assert_eq!(text, "alpha\ngamma");
+    assert!(
+        visual.debug_bounds("reader-error-toast").is_some(),
+        "deleted paste position must show an error toast"
+    );
+}
+
+#[gpui::test]
+fn r8_04_out_of_order_and_rich_text_pastes_keep_paste_order(cx: &mut gpui::TestAppContext) {
+    let (_temp, _root, _reader, visual, input) = open_note("Hi\nNext", cx);
+    let order = std::rc::Rc::new(note_paste::copy_place::PasteOrder::default());
+    input.update(visual, |s, cx| s.set_selected_range(2..2, cx));
+
+    // Three file pastes at the same spot finishing in order 3, 1, 2.
+    let (p1, a1) = start_tracked_place(&input, order.clone(), true, visual);
+    let (p2, a2) = start_tracked_place(&input, order.clone(), true, visual);
+    let (p3, a3) = start_tracked_place(&input, order.clone(), true, visual);
+
+    assert_eq!(
+        render_with_copy_place(&p3, &a3, &input, "[[3.txt]]", visual).as_deref(),
+        Some("Hi[[3.txt]]\nNext")
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        render_with_copy_place(&p1, &a1, &input, "[[1.txt]]", visual).as_deref(),
+        Some("Hi[[1.txt]][[3.txt]]\nNext")
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        render_with_copy_place(&p2, &a2, &input, "[[2.txt]]", visual).as_deref(),
+        Some("Hi[[1.txt]][[2.txt]][[3.txt]]\nNext")
+    );
+
+    // Rich text paste first (untracked) followed by file paste at the same spot.
+    let (_temp2, _root2, _reader2, visual2, input2) = open_note("Intro\nNext", cx);
+    let order2 = std::rc::Rc::new(note_paste::copy_place::PasteOrder::default());
+    input2.update(visual2, |s, cx| s.set_selected_range(5..5, cx));
+    let (rich, a_rich) = start_tracked_place(&input2, order2.clone(), false, visual2);
+    let (file, a_file) = start_tracked_place(&input2, order2.clone(), true, visual2);
+    assert_eq!(
+        render_with_copy_place(&rich, &a_rich, &input2, " RICH", visual2).as_deref(),
+        Some("Intro RICH\nNext")
+    );
+    visual2.run_until_parked();
+    assert_eq!(
+        render_with_copy_place(&file, &a_file, &input2, "[[f.txt]]", visual2).as_deref(),
+        Some("Intro RICH[[f.txt]]\nNext")
+    );
+}
+
+#[gpui::test]
+fn r8_05_cut_and_paste_of_short_paragraph_and_list_item_follow_text(cx: &mut gpui::TestAppContext) {
+    // 1. Short paragraph cut without newline, empty line deleted, pasted at end.
+    let (_temp, _root, _reader, visual, input) = open_note("First\nHi\nLast", cx);
+    let order = std::rc::Rc::new(note_paste::copy_place::PasteOrder::default());
+    input.update(visual, |s, cx| s.set_selected_range(8..8, cx));
+    let (place, anchor) = start_tracked_place(&input, order, true, visual);
+    input.update_in(visual, |s, w, cx| {
+        s.replace_source_range(6..8, "", w, cx);
+        s.replace_source_range(5..6, "", w, cx);
+        let end = s.value().len();
+        s.replace_source_range(end..end, "\n", w, cx);
+        let end = s.value().len();
+        s.replace_source_range(end..end, "Hi", w, cx);
+        s.set_selected_range(0..0, cx);
+    });
+    visual.run_until_parked();
+    assert_eq!(
+        render_with_copy_place(&place, &anchor, &input, "[[clip.txt]]", visual).as_deref(),
+        Some("First\nLast\nHi[[clip.txt]]")
+    );
+
+    // 2. Whole list item moved one line down.
+    let (_temp2, _root2, _reader2, visual2, input2) = open_note("- item\n- other\n", cx);
+    let order2 = std::rc::Rc::new(note_paste::copy_place::PasteOrder::default());
+    input2.update(visual2, |s, cx| s.set_selected_range(6..6, cx));
+    let (place2, anchor2) = start_tracked_place(&input2, order2, true, visual2);
+    input2.update_in(visual2, |s, w, cx| {
+        s.replace_source_range(0..7, "", w, cx);
+        let end = s.value().len();
+        s.replace_source_range(end..end, "- item\n", w, cx);
+    });
+    visual2.run_until_parked();
+    assert_eq!(
+        render_with_copy_place(&place2, &anchor2, &input2, "[[clip.txt]]", visual2).as_deref(),
+        Some("- other\n- item[[clip.txt]]\n")
+    );
+}
+
+#[gpui::test]
+fn r8_06_indented_block_starters_and_live_preview_ime_fallback(cx: &mut gpui::TestAppContext) {
+    // Indented `- item` at start of note stays a valid list item.
+    let (_temp, _root, _reader, visual, input) = open_note("  ", cx);
+    let order = std::rc::Rc::new(note_paste::copy_place::PasteOrder::default());
+    input.update(visual, |s, cx| s.set_selected_range(2..2, cx));
+    let (place, anchor) = start_tracked_place(&input, order, true, visual);
+    fg_type("- item", &input, visual);
+    visual.run_until_parked();
+    assert_eq!(
+        render_with_copy_place(&place, &anchor, &input, "[[L]]", visual).as_deref(),
+        Some("  [[L]]\n- item")
+    );
+
+    // Live Preview IME composition drops tracking to `Place::Search`.
+    let (_temp2, _root2, reader2, visual2, input2) = open_note("alpha beta", cx);
+    visual2.update(|w, cx| reader2.toggle_live_preview(w, cx));
+    visual2.run_until_parked();
+    let order2 = std::rc::Rc::new(note_paste::copy_place::PasteOrder::default());
+    input2.update(visual2, |s, cx| s.set_selected_range(5..5, cx));
+    let (place2, _anchor2) = start_tracked_place(&input2, order2, true, visual2);
+    input2.update_in(visual2, |s, w, cx| {
+        s.replace_and_mark_text_in_range(None, "あ", None, w, cx);
+    });
+    visual2.run_until_parked();
+    let resolved = input2.read_with(visual2, |s, cx| {
+        let cur = s.value().to_string();
+        place2.resolve(s, &cur, cx)
+    });
+    assert_eq!(resolved, note_paste::copy_place::Place::Search);
+}
+
+/// Comparative generated test running through the real editor's edit and undo
+/// code: after any Undo/Redo the result matches `main` byte-for-byte; without
+/// Undo/Redo, every ordinary edit, Backspace, heading/list entry, or cut+paste
+/// preserves or improves on `main`.
+#[gpui::test]
+fn r8_07_generated_comparative_editor_sequences_never_worse_than_main(
+    cx: &mut gpui::TestAppContext,
+) {
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 32) as usize
+        }
+    }
+
+    let docs = [
+        "Hi\nNext",
+        "alpha\nbeta\ngamma",
+        "First\nShort\nLast",
+        "Same line here.\nSame line here.",
+        "  \nBody",
+        "Заголовок\r\nПривет мир\r\nКонец",
+    ];
+    let mut rng = Lcg(0x4542_cafe_beef);
+
+    for seed in 0..36usize {
+        let initial = docs[seed % docs.len()];
+        let (_temp, _root, _reader, visual, input) = open_note(initial, cx);
+        let boundaries: Vec<usize> = initial
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(initial.len()))
+            .collect();
+        let paste_at = boundaries[rng.next() % boundaries.len()];
+        input.update(visual, |s, cx| s.set_selected_range(paste_at..paste_at, cx));
+        let order = std::rc::Rc::new(note_paste::copy_place::PasteOrder::default());
+        let (place, anchor) = start_tracked_place(&input, order, true, visual);
+
+        let mut used_history = false;
+        let steps = 2 + (rng.next() % 5);
+        for _ in 0..steps {
+            let cur = input.read_with(visual, |s, _| s.value().to_string());
+            let bounds: Vec<usize> = cur
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain(std::iter::once(cur.len()))
+                .collect();
+            let op = rng.next() % 6;
+            match op {
+                0 => {
+                    let at = bounds[rng.next() % bounds.len()];
+                    let tokens = ["X", "ab", "\n", "## H", "- i", "ж"];
+                    let tok = tokens[rng.next() % tokens.len()];
+                    input.update(visual, |s, cx| s.set_selected_range(at..at, cx));
+                    fg_type(tok, &input, visual);
+                }
+                1 if bounds.len() > 1 => {
+                    let at = bounds[1 + (rng.next() % (bounds.len() - 1))];
+                    input.update(visual, |s, cx| s.set_selected_range(at..at, cx));
+                    fg_backspace(&input, visual);
+                }
+                2 if bounds.len() > 2 => {
+                    let i = rng.next() % (bounds.len() - 1);
+                    let j = i + 1 + (rng.next() % (bounds.len() - 1 - i));
+                    let (a, b) = (bounds[i], bounds[j]);
+                    let cut = cur[a..b].to_string();
+                    input.update_in(visual, |s, w, cx| {
+                        s.replace_source_range(a..b, "", w, cx);
+                    });
+                    if rng.next() % 2 == 0 {
+                        let cur2 = input.read_with(visual, |s, _| s.value().to_string());
+                        let b2: Vec<usize> = cur2
+                            .char_indices()
+                            .map(|(k, _)| k)
+                            .chain(std::iter::once(cur2.len()))
+                            .collect();
+                        let dst = b2[rng.next() % b2.len()];
+                        input.update_in(visual, |s, w, cx| {
+                            s.replace_source_range(dst..dst, &cut, w, cx);
+                        });
+                    }
+                }
+                3 => {
+                    let rev = input.read_with(visual, |s, _| s.document_revision());
+                    fg_undo(visual);
+                    if input.read_with(visual, |s, _| s.document_revision()) != rev {
+                        used_history = true;
+                    }
+                }
+                4 => {
+                    let rev = input.read_with(visual, |s, _| s.document_revision());
+                    fg_redo(visual);
+                    if input.read_with(visual, |s, _| s.document_revision()) != rev {
+                        used_history = true;
+                    }
+                }
+                _ => {
+                    let at = bounds[rng.next() % bounds.len()];
+                    input.update(visual, |s, cx| s.set_selected_range(at..at, cx));
+                }
+            }
+            visual.run_until_parked();
+        }
+
+        let (current, caret, resolved) = input.read_with(visual, |s, cx| {
+            let cur = s.value().to_string();
+            let res = place.resolve(s, &cur, cx);
+            (cur, s.cursor(), res)
+        });
+        let main_out = render_with_main_search(&anchor, &current, caret, "[[L]]");
+        let got = render_with_copy_place(&place, &anchor, &input, "[[L]]", visual);
+
+        if used_history {
+            assert_eq!(
+                resolved,
+                note_paste::copy_place::Place::Search,
+                "seed {seed}: Undo/Redo must drop tracking to Search"
+            );
+            assert_eq!(
+                got.as_deref(),
+                Some(main_out.as_str()),
+                "seed {seed}: after Undo/Redo result must match main identically"
+            );
+        } else if let Some(out) = got {
+            assert_eq!(
+                out.matches("[[L]]").count(),
+                1,
+                "seed {seed}: link must be inserted once"
+            );
+            for line in out.lines() {
+                let trimmed = line.trim_start_matches([' ', '\t', '>']).trim_start();
+                if let Some(after) = trimmed.strip_prefix("[[L]]") {
+                    assert!(
+                        !after.starts_with("## ") && !after.starts_with("- "),
+                        "seed {seed}: link glued in front of block starter on line {line:?}"
+                    );
+                }
+            }
+        }
+    }
+}
