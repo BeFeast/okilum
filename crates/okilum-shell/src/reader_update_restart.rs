@@ -1,7 +1,15 @@
 //! Exact update relaunch targets, independent of the ordinary saved session.
 use crate::{reader_open, reader_open_windows as list, reader_startup, Opts};
+#[cfg(any(test, feature = "reader-test-support"))]
+use gpui::Global;
 use gpui::{App, Task};
 use okilum_shell_kit::reader_open_windows::{as_saved, Recorded, RestartWindow};
+
+#[cfg(any(test, feature = "reader-test-support"))]
+#[derive(Default)]
+pub(crate) struct RestoreHold(pub(crate) Option<async_channel::Receiver<()>>);
+#[cfg(any(test, feature = "reader-test-support"))]
+impl Global for RestoreHold {}
 #[cfg(any(windows, target_os = "linux", test))]
 use std::ffi::OsString;
 
@@ -73,10 +81,59 @@ pub(crate) fn protect_editors(cx: &mut App) -> anyhow::Result<()> {
 
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn prepare(cx: &mut App) -> anyhow::Result<Vec<OsString>> {
+    let open = cx.windows();
+    let asking = reader_open::readers(cx).into_iter().any(|reader| {
+        let reader = reader.read(cx);
+        reader.deleted_note_asking && open.contains(&reader.reader_window)
+    });
+    okilum_shell_kit::restart_refusal::deleted_note_prompt(asking)?;
     let args = reader_open::update_restart_args(cx)?;
     protect_editors(cx)?;
     crate::reader_ui_state::prepare_for_restart(cx)?;
     Ok(args)
+}
+
+/// The windows that links opened while a restore runs, each with what it was opened
+/// for. One of them stands for one saved window of the same target (#4548).
+#[derive(Default)]
+struct LinkOpened(Vec<(gpui::AnyWindowHandle, Recorded)>);
+impl gpui::Global for LinkOpened {}
+
+/// A link opens `window`; it may still load.
+pub(crate) fn link_opened(window: gpui::AnyWindowHandle, opts: &Opts, cx: &mut App) {
+    if let Some(root) = opts.vault.clone().filter(|_| cx.has_global::<LinkOpened>()) {
+        let target = same_target(&((root, opts.note.clone()), opts.single_file));
+        cx.global_mut::<LinkOpened>().0.push((window, target));
+    }
+}
+
+/// A link has opened a window for this saved one. Until that window is up the entry
+/// stays saved, so a load that fails does not lose it.
+fn link_stands_for(saved: &Recorded, cx: &mut App) -> bool {
+    let (open, target) = (cx.windows(), same_target(saved));
+    let mut links = cx.try_global::<LinkOpened>().into_iter().flat_map(|l| &l.0);
+    let Some(index) = links.position(|(w, t)| *t == target && open.contains(w)) else {
+        return false;
+    };
+    let (window, _) = cx.global_mut::<LinkOpened>().0.remove(index);
+    // A vault window has a Reader before its folder is up.
+    let up = |r: gpui::Entity<crate::Reader>| {
+        let reader = r.read(cx);
+        reader.reader_window == window && reader.is_up()
+    };
+    if reader_open::readers(cx).into_iter().any(up) {
+        list::replace(saved, None, cx);
+    } else {
+        list::stands_for(window, saved.clone(), cx);
+    }
+    true
+}
+
+/// A vault window is the same target whatever note it shows; single files of one
+/// folder are different targets.
+fn same_target(window: &Recorded) -> Recorded {
+    let ((root, note), single_file) = as_saved(window);
+    ((root, note.filter(|_| single_file)), single_file)
 }
 
 pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
@@ -92,6 +149,7 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
     list::restarting(windows.clone(), cx);
     let attempt = okilum_shell_platform::first_window::attempt();
     let hold = crate::reader_instance::hold_serve(cx);
+    cx.default_global::<LinkOpened>();
     cx.spawn(async move |cx| {
         let (_attempt, _hold) = (attempt, hold);
         let mut opened = false;
@@ -105,10 +163,18 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
         let (drafts, windows): (Vec<Recorded>, Vec<Recorded>) = documents.await;
         // Drafts are not reopened, so nothing would take them off the list.
         cx.update(|cx| (drafts.iter()).for_each(|draft| list::replace(&as_saved(draft), None, cx)));
+        #[cfg(any(test, feature = "reader-test-support"))]
+        if let Some(gate) = cx.update(|cx| cx.default_global::<RestoreHold>().0.take()) {
+            let _ = gate.recv().await;
+        }
         for window in windows {
             let saved = as_saved(&window);
             let ((root, note), single_file) = window;
             if !single_file {
+                if cx.update(|cx| link_stands_for(&saved, cx)) {
+                    opened = true;
+                    continue;
+                }
                 opened |= cx
                     .update(|cx| {
                         reader_startup::restore_windows(vec![(root, note)], base.clone(), cx)
@@ -120,12 +186,16 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
                 vault: Some(root),
                 note,
                 single_file,
-                saved: Some(saved),
+                saved: Some(saved.clone()),
                 ..base.clone()
             };
             let resolving = cx.update(|cx| reader_open::resolve(quick.clone(), cx));
             match resolving.await {
                 Ok(opts) => {
+                    if cx.update(|cx| link_stands_for(&saved, cx)) {
+                        opened = true;
+                        continue;
+                    }
                     // Do not route this file into an already restored vault,
                     // even when its directory is inside that vault.
                     opened |= cx.update(|cx| {
@@ -142,6 +212,11 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
                 }
             }
         }
+        cx.update(|cx| {
+            if cx.has_global::<LinkOpened>() {
+                cx.remove_global::<LinkOpened>();
+            }
+        });
         // If every saved vault disappeared, use the normal start screen /
         // missing-folder notice instead of leaving an invisible application.
         let unopened = cx.update(|cx| {

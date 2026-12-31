@@ -232,6 +232,11 @@ pub mod reader_update_restart {
             })
             .collect()
     }
+    /// Run the Linux update-restart preparation boundary (`reader_update_restart::prepare`).
+    #[cfg(target_os = "linux")]
+    pub fn prepare(cx: &mut gpui::App) -> anyhow::Result<Vec<std::ffi::OsString>> {
+        crate::reader_update_restart::prepare(cx)
+    }
 }
 
 /// The deferred Source-open probe (`source_open_probe`, #3073).

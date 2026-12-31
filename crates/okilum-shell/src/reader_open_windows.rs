@@ -151,9 +151,11 @@ impl super::Reader {
             let note = Some(note.to_owned()).filter(|note| !note.is_empty());
             ((self.vault_root.clone(), note), self.single_file)
         });
-        let up =
-            self.shared_session.is_some() || self.loading.as_ref().is_some_and(|l| l.published);
-        opened(self.reader_window, recorded, up, cx);
+        opened(self.reader_window, recorded, self.is_up(), cx);
+    }
+
+    pub(crate) fn is_up(&self) -> bool {
+        self.shared_session.is_some() || self.loading.as_ref().is_some_and(|l| l.published)
     }
 }
 
