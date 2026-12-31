@@ -27,6 +27,7 @@ async-channel = "2"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures = "0.3"
+getrandom = "0.4"
 gpui = { package = "okilum-gpui", path = "../okilum-gpui" }
 gpui-component = { workspace = true, features = ["tree-sitter-languages"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "tiff", "webp"] }
@@ -68,6 +69,9 @@ gpui_platform.workspace = true
 unicode-bidi = "0.3.18"
 unicode-segmentation = "1.12.0"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+gpui_wgpu = { package = "gpui_renderer_wgpu", version = "=0.3.0" }
+
 [target.'cfg(windows)'.dev-dependencies]
 # #1502: the own-window capture control renders through the same D3D11 +
 # DirectComposition path as GPUI; already in the graph through gpui-pre-windows.
@@ -78,9 +82,6 @@ signal-hook-registry = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 async-io = "2"
-# Already in the graph through gpui-pre-linux; its `wgpu` builds GPUI's
-# pipelines into Mesa's shader cache before the first window (#3563).
-gpui_wgpu = { package = "gpui_renderer_wgpu", version = "=0.3.0" }
 libc = "0.2"
 # draft_shortcut_*: the AppImage launcher path and its quoted command (#3473).
 okilum-appimage = { path = "../okilum-appimage" }

@@ -21,6 +21,24 @@ pub fn edits(protected: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A window is asking what to do with a deleted note (#4547).
+#[derive(Debug)]
+pub struct DeletedNotePrompt;
+
+impl std::fmt::Display for DeletedNotePrompt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("A window is asking what to do with a deleted note. Okilum will stay open.")
+    }
+}
+
+impl std::error::Error for DeletedNotePrompt {}
+
+/// Refuses the restart while any window is asking about a deleted note.
+pub fn deleted_note_prompt(asking: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(!asking, DeletedNotePrompt);
+    Ok(())
+}
+
 /// A failed write inside `serde_json::to_writer` is not in the error's chain.
 fn disk_is_full(error: &anyhow::Error) -> bool {
     storage_failure::reason(error) == Some(Reason::Full)
@@ -43,6 +61,9 @@ pub fn text(error: &anyhow::Error, folder: Option<&Path>) -> String {
         (reason, " Free up some space, then try again.")
     } else if error.downcast_ref::<EditsUnprotected>().is_some() {
         let advice = " Save or close the affected note, then try again.";
+        (error.to_string(), advice)
+    } else if error.downcast_ref::<DeletedNotePrompt>().is_some() {
+        let advice = " Answer or close that dialog, then try again.";
         (error.to_string(), advice)
     } else {
         (error.to_string(), "")
@@ -120,6 +141,20 @@ mod tests {
         assert!(text(&context, None).contains("affected note"));
         let same_text = anyhow::anyhow!(EditsUnprotected.to_string());
         assert!(!text(&same_text, None).contains("affected note"));
+    }
+
+    #[test]
+    fn deleted_note_prompt_refuses_with_advice_only_for_that_error() {
+        assert!(deleted_note_prompt(false).is_ok());
+        assert_eq!(
+            text(&deleted_note_prompt(true).unwrap_err(), None),
+            "Could not restart to update: A window is asking what to do with a deleted note. \
+             Okilum will stay open. Answer or close that dialog, then try again."
+        );
+        let context = deleted_note_prompt(true).context("Restart").unwrap_err();
+        assert!(text(&context, None).contains("Answer or close"));
+        let same_text = anyhow::anyhow!(DeletedNotePrompt.to_string());
+        assert!(!text(&same_text, None).contains("Answer or close"));
     }
 
     #[test]

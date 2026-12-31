@@ -1,6 +1,7 @@
 //! What `okilum --uninstall-data` does with a desktop-owned New draft
-//! shortcut (#3566). The app crate reads `draft-shortcut.json` and talks to
-//! GNOME and KDE through [`Desktop`]; the decisions live here.
+//! shortcut (#3566). This module reads the backend from
+//! `draft-shortcut.json` and decides what to remove. The app crate talks to
+//! GNOME and KDE through [`Desktop`].
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -162,7 +163,7 @@ pub fn purge_after_shortcut<R>(
         Some(shortcut) => remove(shortcut).map_err(|error| {
             format!(
                 "Could not remove the New draft shortcut: {error:#}\n\
-                 Sync services may have been stopped; nothing else was removed.\n\
+                 Sync services may have been stopped; the app-data purge has not run.\n\
                  Run okilum --uninstall-data again from the desktop session, or remove the \
                  shortcut in the desktop's keyboard settings, delete {}, and run it again.",
                 shortcut.file.display()
@@ -173,7 +174,7 @@ pub fn purge_after_shortcut<R>(
     let hyprland = remove_hyprland().map_err(|error| {
         format!(
             "Could not remove the New draft shortcut from the Hyprland config: {error:#}\n\
-             Sync services may have been stopped; nothing else was removed.\n\
+             Sync services may have been stopped; the app-data purge has not run.\n\
              Fix the Hyprland config and run okilum --uninstall-data again."
         )
     })?;
@@ -307,6 +308,8 @@ mod tests {
             recorded(Some(&with(r#""Kde""#))),
             Some(Recorded::Kde)
         ));
+        let damaged = r#"{"enabled":"yes","combination":7,"backend":"Gnome"}"#;
+        assert!(matches!(recorded(Some(damaged)), Some(Recorded::Gnome)));
         for unreadable in ["{not json".to_owned(), with(r#""Sway""#)] {
             assert!(
                 matches!(recorded(Some(&unreadable)), Some(Recorded::Unreadable(_))),

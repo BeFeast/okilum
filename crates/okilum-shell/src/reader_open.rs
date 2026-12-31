@@ -1658,6 +1658,9 @@ pub(crate) fn open_reader_window(
         if let Some(saved) = opts.saved.clone() {
             super::reader_open_windows::stands_for(window.window_handle(), saved, cx);
         }
+        if flight.is_some() {
+            crate::reader_update_restart::link_opened(window.window_handle(), &opts, cx);
+        }
         let reader = cx.new(|cx| super::Reader::new(opts, window, cx));
         if full_vault {
             if let Some(root) = root_path {
@@ -2089,6 +2092,7 @@ fn choose_link_vault(
         ..window_options(cx)
     };
     let result = cx.open_window(options, move |window, cx| {
+        inst::hold_for_window(window.window_handle(), flight, cx);
         window.set_window_title("Okilum — Open link");
         let view = cx.new(|_| LinkVaultChoice {
             vault,
@@ -2104,7 +2108,6 @@ fn choose_link_vault(
         match result.await {
             Ok(handle) => {
                 cx.update(|cx| {
-                    inst::hold_for_window(handle.into(), flight, cx);
                     cx.global_mut::<LinkChooser>().0 = Some(handle.into());
                 });
             }

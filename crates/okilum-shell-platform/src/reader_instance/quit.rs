@@ -50,8 +50,11 @@ impl Drop for InFlight {
     }
 }
 
-/// Delays opening queued requests until dropped (e.g. while an update restart
-/// restores its previous windows, #4363).
+/// How long an update restart that restores its windows may hold back links (#4548).
+const SERVE_HOLD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Delays opening queued requests until dropped, at most [`SERVE_HOLD_TIMEOUT`]
+/// (e.g. while an update restart restores its previous windows, #4363).
 pub struct ServeHold(Option<async_channel::Sender<()>>);
 
 impl Drop for ServeHold {
@@ -429,7 +432,8 @@ impl Queue {
         cx.spawn(async move |cx| loop {
             let gate = self.serve_gate.borrow().clone();
             if let Some(gate) = gate {
-                let _ = gate.recv().await;
+                let limit = cx.background_executor().timer(SERVE_HOLD_TIMEOUT);
+                futures::future::select(std::pin::pin!(gate.recv()), limit).await;
                 self.serve_gate.borrow_mut().take();
             }
             let Ok(request) = self.requests.recv().await else {

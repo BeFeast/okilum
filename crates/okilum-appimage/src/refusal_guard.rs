@@ -1579,6 +1579,7 @@ mod tests {
                     RollbackEventOutcome {
                         identity_known: true,
                         show_notice: true,
+                        manual_restore: false,
                     },
                 )
             },
@@ -1630,6 +1631,7 @@ mod tests {
                     RollbackEventOutcome {
                         identity_known: true,
                         show_notice: true,
+                        manual_restore: false,
                     },
                 )
             },
@@ -1664,6 +1666,7 @@ mod tests {
                     RollbackEventOutcome {
                         identity_known: true,
                         show_notice: true,
+                        manual_restore: false,
                     },
                 )
             },
@@ -1698,6 +1701,7 @@ mod tests {
                     RollbackEventOutcome {
                         identity_known: true,
                         show_notice: true,
+                        manual_restore: false,
                     },
                 )
             },

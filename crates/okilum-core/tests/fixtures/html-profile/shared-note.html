@@ -1,0 +1,120 @@
+<!doctype html>
+<html>
+<head>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta charset="utf-8">
+<meta name="robots" content="noindex">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trip plan</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --paper: #fff;
+  --text: #202124;
+  --muted: #5e6268;
+  --line: #d1d5db;
+  --panel: #f4f5f7;
+  --link: #174ea6;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #181a1b;
+    --text: #e8eaed;
+    --muted: #b4b9bf;
+    --line: #4c5157;
+    --panel: #26292c;
+    --link: #a8c7fa;
+  }
+}
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--text);
+  font: 1rem/1.55 system-ui, sans-serif;
+  overflow-wrap: anywhere;
+}
+main { max-inline-size: 48rem; padding: 1rem; margin-inline: auto; }
+h1, h2, h3, h4, h5, h6 { line-height: 1.2; }
+a { color: var(--link); }
+[data-link-status] { color: var(--muted); text-decoration: underline dotted; }
+img { max-inline-size: 100%; block-size: auto; }
+pre, table, .math-display { overflow-x: auto; }
+pre, .callout, .note-embed { background: var(--panel); padding: .75rem; }
+code { font-size: .9rem; }
+blockquote { margin-inline: 0; padding-inline-start: .75rem; border-inline-start: .2rem solid var(--line); }
+.callout-title, summary { font-weight: 600; }
+.note-embed, .callout { margin-block: 1rem; }
+table { display: block; border-collapse: collapse; }
+td, th { border: 1px solid var(--line); padding: .25rem .5rem; }
+.math { font-family: math, serif; white-space: pre-wrap; }
+.math-display { display: block; text-align: center; }
+li, th, td { unicode-bidi: plaintext; }
+</style>
+</head>
+<body>
+<main>
+<p><a href="https://files.example/f/123/Note.md">Original Markdown</a></p>
+<h1 dir="auto">Trip plan</h1>
+<h2 dir="auto">Packing</h2>
+<ul>
+<li><input type="checkbox" checked="" disabled="" /> Tent</li>
+<li><input type="checkbox" disabled="" /> Water</li>
+</ul>
+<blockquote>
+<p dir="auto">Meet at the trailhead.</p>
+</blockquote>
+<p dir="auto">שלום לכולם.</p>
+<aside class="callout">
+<p class="callout-title" dir="auto">Maps</p>
+<p dir="auto">Bring a paper map.</p>
+</aside>
+<p dir="auto"><mark>Check the weather</mark> using <span class="math math-inline" title="x^2 + y">x² + y</span>.</p>
+<ul>
+<li>Navigation
+<ul>
+<li>Compass</li>
+</ul>
+</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Item</th>
+<th align="right">Count</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Tent</td>
+<td align="right">1</td>
+</tr>
+<tr>
+<td>Readings</td>
+<td align="right">10<br>20</td>
+</tr>
+</tbody>
+</table>
+<p dir="auto">Dose A<sup class="footnote-ref"><a href="#fn-1" id="fnref-1" data-footnote-ref>1</a></sup>, dose B<sup class="footnote-ref"><a href="#fn-2" id="fnref-2" data-footnote-ref>2</a></sup>. Power: 10<sup>6</sup>. Price: <del>$500</del>$300.</p>
+<pre><code class="language-sh">check &lt; forecast
+</code></pre>
+<p dir="auto"><span data-link-status="unsupported">Route notes</span></p>
+<p dir="auto"><a href="https://example.com/map">Map</a><sup class="footnote-ref"><a href="#fn-3" id="fnref-3" data-footnote-ref>3</a></sup></p>
+<section class="footnotes" data-footnotes>
+<ol>
+<li id="fn-1">
+<p dir="auto">20 mg</p>
+<a href="#fnref-1" class="footnote-backref" data-footnote-backref data-footnote-backref-idx="1" aria-label="Back to reference 1">↩</a>
+</li>
+<li id="fn-2">
+<p dir="auto">500 mg</p>
+<a href="#fnref-2" class="footnote-backref" data-footnote-backref data-footnote-backref-idx="2" aria-label="Back to reference 2">↩</a>
+</li>
+<li id="fn-3">
+<p dir="auto">The map is a planning aid.</p>
+<a href="#fnref-3" class="footnote-backref" data-footnote-backref data-footnote-backref-idx="3" aria-label="Back to reference 3">↩</a>
+</li>
+</ol>
+</section>
+</main>
+</body>
+</html>

@@ -18,6 +18,7 @@ gpui_platform_macos = { path = "vendor/gpui_platform_macos-0.3.0" }
 gpui_platform_apple = { path = "vendor/gpui_platform_apple-0.3.0" }
 gpui_platform_windows = { path = "vendor/gpui_platform_windows-0.3.0" }
 gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11-0.3.0" }
+gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu-0.3.0" }
 
 [workspace.dependencies]
 okilum-core = { path = "crates/okilum-core", default-features = false }

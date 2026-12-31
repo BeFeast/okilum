@@ -14,6 +14,8 @@ pub mod bidi_layout;
 pub mod linux_bidi;
 #[cfg(target_os = "linux")]
 pub mod linux_emoji;
+/// Right-to-left trailing whitespace for the macOS CoreText system (#4544).
+pub mod macos_bidi;
 #[cfg(windows)]
 pub mod windows_bidi;
 
@@ -77,6 +79,8 @@ pub fn shaper(
 ) -> Arc<dyn PlatformTextSystem> {
     #[cfg(windows)]
     let platform: Arc<dyn PlatformTextSystem> = Arc::new(windows_bidi::BidiTextSystem(platform));
+    #[cfg(target_os = "macos")]
+    let platform: Arc<dyn PlatformTextSystem> = Arc::new(macos_bidi::BidiTextSystem(platform));
     #[cfg(target_os = "linux")]
     let platform: Arc<dyn PlatformTextSystem> =
         Arc::new(linux_emoji::EmojiTextSystem::new(platform, body));
