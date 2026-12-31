@@ -148,6 +148,15 @@ fn hidden_comments_are_not_reported() {
         "| a | b |\n|---|---|\n| 1 | %% x | y %% 2 |\n%% later %%\n| 3 | 4 |\n",
         &[],
     );
+    // After the closing pipe it is no cell either, and a wrong row stays wrong.
+    expect(
+        "| a | b |\n|---|---|\n| 1 | 2 | %% note %%\n| 3 | 4 | %% two\nlines %%\n",
+        &[],
+    );
+    expect(
+        "| a | b |\n|---|---|\n| 1 | 2 | 3 | %% note %%\n",
+        &[(3, "| 1 | 2 | 3 | %% note %%", "3 cells")],
+    );
     // In code the marks are text, and a single mark hides nothing.
     expect(
         "`%%` [[missing]] `%%`\n\n100 %% [[missing]]\n",

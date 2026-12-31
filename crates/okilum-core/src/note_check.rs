@@ -203,8 +203,9 @@ pub fn check(
 }
 
 /// The Reader hides `%%…%%`, so nothing in it is reported. The text keeps its
-/// length and lines. A comment on lines of its own becomes blank; inside a line
-/// spaces could make an indented code block, so letters stand there.
+/// length and lines. A comment that ends its line becomes blank, so it is no
+/// cell after a table row; before other text spaces could make an indented code
+/// block, so letters stand there.
 fn mask_comments(body: &str) -> Cow<'_, str> {
     let spans = crate::obsidian::comment_spans(body);
     if spans.is_empty() {
@@ -212,12 +213,11 @@ fn mask_comments(body: &str) -> Cow<'_, str> {
     }
     let mut bytes = body.as_bytes().to_vec();
     for span in spans {
-        let before = body[..span.start].rsplit('\n').next().unwrap_or_default();
         let after = body[span.end..].split('\n').next().unwrap_or_default();
-        let alone = before.trim().is_empty() && after.trim().is_empty();
+        let blank = after.trim().is_empty();
         for byte in &mut bytes[span] {
             if !matches!(byte, b'\r' | b'\n') {
-                *byte = if alone { b' ' } else { b'x' };
+                *byte = if blank { b' ' } else { b'x' };
             }
         }
     }
