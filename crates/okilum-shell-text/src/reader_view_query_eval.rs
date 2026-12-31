@@ -1,6 +1,9 @@
 //! Declarative view-query state, navigation landing, and background evaluation
 //! extracted from `reader_view_query/mod.rs` (epic #3241).
-use gpui::{px, App, Entity, EntityId, ListOffset, ScrollDelta, ScrollEvent, Task, TouchPhase};
+use gpui::{
+    px, App, Bounds, Entity, EntityId, ListOffset, Pixels, Point, ScrollDelta, ScrollEvent, Task,
+    TouchPhase,
+};
 use gpui_component::text::{SelectionFormat, TextViewState};
 use okilum_core::agent_edit_queue;
 use okilum_core::document_links::HeadingEntry;
@@ -65,6 +68,24 @@ impl Scrolling {
         self.last = Some(now);
         self.arrived.is_some()
     }
+}
+
+/// Whether a scroll event should cancel the active pane's pending landing (#4582):
+/// only a fresh scroll aimed at the waiting document itself, never leftover
+/// trackpad momentum, another split pane, a side panel, or an overlay backdrop.
+pub fn should_cancel_pending_landing(
+    left_over: bool,
+    note_shown: bool,
+    has_pending_landing: bool,
+    backdrop_open: bool,
+    document_bounds: Bounds<Pixels>,
+    position: Point<Pixels>,
+) -> bool {
+    !left_over
+        && !note_shown
+        && has_pending_landing
+        && !backdrop_open
+        && document_bounds.contains(&position)
 }
 
 #[derive(Default)]

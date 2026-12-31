@@ -1,0 +1,28 @@
+# Issue #4582: clicking a link to a heading far down in a long headingless note
+# must land on the heading quickly instead of showing a blank page for many seconds.
+note: |
+  # Long Note Jump
+
+  [[LongNote#Final Target Heading|Open far heading]]
+generate:
+  - path: LongNote.md
+    kind: markdown
+    style: paragraphs
+    mib: 3.2
+    first_line: Top Heading
+    last_line: "## Final Target Heading\n\nTarget paragraph reached cleanly."
+appearance: light
+preferences:
+  note_open_mode: read
+rig:
+  persistent_pointer: true
+region: [280, 90, 900, 620]
+ready_text: Open far heading
+wait_for_vault: 30
+steps:
+  - id: link-visible
+    text: Open far heading
+  - id: jump-to-heading
+    click_word: Open
+    max_ms: 20000
+    text: Final Target Heading

@@ -65,10 +65,29 @@ pub(super) fn watch_scrolling(cx: &mut Context<Reader>) -> impl IntoElement {
                 }
                 let _ = reader.update(cx, |reader, cx| {
                     let now = cx.background_executor().now();
-                    let pane = &mut reader.pane;
-                    let left_over = pane.navigation.scrolling.left_over(event, now);
-                    if left_over && pane.query_navigation.note_shown() {
-                        pane.query_navigation.excuse(&pane.content, cx);
+                    let left_over = reader.pane.navigation.scrolling.left_over(event, now);
+                    if left_over && reader.pane.query_navigation.note_shown() {
+                        reader
+                            .pane
+                            .query_navigation
+                            .excuse(&reader.pane.content, cx);
+                    } else {
+                        let available = f32::from(reader.body_bounds.size.width);
+                        let widths = reader
+                            .workspace_panels()
+                            .widths(&reader.panel_widths, available);
+                        let backdrop_open = reader_layout::overlay(available)
+                            && (widths.notes > 0. || widths.backlinks > 0.);
+                        if okilum_shell_text::reader_view_query_eval::should_cancel_pending_landing(
+                            left_over,
+                            reader.pane.query_navigation.note_shown(),
+                            reader.pane.navigation.pending_landing.is_some(),
+                            backdrop_open,
+                            reader.pane.document_bounds.get(),
+                            event.position,
+                        ) {
+                            reader.cancel_pending_landing();
+                        }
                     }
                 });
             });

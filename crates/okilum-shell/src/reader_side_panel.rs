@@ -215,12 +215,22 @@ impl Reader {
     /// window anyway; it notifies (and so redraws the cached panels) only when
     /// the document itself changed: a parse landed or failed.
     pub(super) fn content_changed(&mut self, cx: &mut Context<Self>) {
-        let status = self
-            .pane
-            .content
-            .read(cx)
-            .preparation_status()
-            .map(|status| status.is_ok());
+        let status = (!self.content_is_preparing(cx))
+            .then(|| {
+                self.pane
+                    .content
+                    .read(cx)
+                    .preparation_status()
+                    .map(|status| status.is_ok())
+            })
+            .flatten();
+        if status.is_some() {
+            self.pane.loading_indicator_for = None;
+            self.pane._loading_indicator_task = None;
+        }
+        if status == Some(true) && self.pane.navigation.pending_landing.is_some() {
+            self.try_land_pending(cx);
+        }
         if status != self.content_status {
             self.content_status = status;
             cx.notify();
