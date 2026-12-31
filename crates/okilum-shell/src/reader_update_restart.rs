@@ -17,7 +17,12 @@ pub(crate) type Window = RestartWindow;
 
 /// The open windows. One that still loads shows no note yet: the saved window
 /// it opens stands for it, with its note (#4384).
+#[cfg(any(target_os = "macos", test, feature = "reader-test-support"))]
 pub(crate) fn capture(cx: &App) -> Vec<Window> {
+    targets(cx).into_iter().map(|(window, _)| window).collect()
+}
+
+fn targets(cx: &App) -> Vec<(Window, Option<okilum_core::deep_link::Position>)> {
     let mut windows = list::open_windows(cx);
     // About/Settings may own focus when Restart is clicked. Keep the last
     // focused document in front, as ordinary session restoration does.
@@ -35,10 +40,12 @@ pub(crate) fn capture(cx: &App) -> Vec<Window> {
                 .and_then(|r| {
                     let r = r.read(cx);
                     let nav = &r.pane.navigation;
-                    let prep = nav
-                        .preparing_note
-                        .as_ref()
-                        .and_then(|(g, n, f)| f.is_live().then_some((*g, n.as_str())));
+                    let prep = nav.preparing_note.as_ref().and_then(
+                        |(generation, note, live, landing)| {
+                            (*generation == nav.preparation_generation && live.is_live())
+                                .then_some((note.as_str(), landing.as_ref()))
+                        },
+                    );
                     let load = r
                         .loading
                         .as_ref()
@@ -48,30 +55,35 @@ pub(crate) fn capture(cx: &App) -> Vec<Window> {
                                 l.opts.vault.as_deref(),
                                 l.opts.note.as_deref(),
                                 l.opts.single_file,
+                                l.opts.landing.as_ref(),
                             )
                         });
                     crate::reader_instance::pending_window_target(
                         &r.vault_root,
                         r.single_file,
-                        r.pane.queued_open_note.as_deref(),
+                        r.pane
+                            .queued_open_note
+                            .as_deref()
+                            .map(|note| (note, r.pane.queued_landing.as_ref())),
                         prep,
-                        nav.preparation_generation,
                         load,
                     )
                 });
-            live.or_else(|| list::standing(window, cx))
-                .unwrap_or(shown)
-                .into()
+            let (target, landing) =
+                live.unwrap_or_else(|| (list::standing(window, cx).unwrap_or(shown), None));
+            (target.into(), landing)
         })
         .collect()
 }
 
 #[cfg(any(windows, target_os = "linux", test))]
 pub(crate) fn arguments(cx: &App) -> Vec<OsString> {
-    capture(cx)
-        .into_iter()
-        .flat_map(Window::into_args)
-        .collect()
+    let (windows, landings): (Vec<_>, Vec<_>) = targets(cx).into_iter().unzip();
+    let mut args = windows.into_iter().flat_map(Window::into_args).collect();
+    if cfg!(target_os = "linux") {
+        okilum_shell_platform::reader_instance::append_restart_landings(&mut args, landings);
+    }
+    args
 }
 
 /// Shared final save boundary for Windows, AppImage and Sparkle.
@@ -147,6 +159,8 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
     base.restore_workspace = true;
     let windows: Vec<_> = windows.into_iter().map(Window::recorded).collect();
     list::restarting(windows.clone(), cx);
+    let mut landings = std::mem::take(&mut base.restart_landings);
+    landings.resize(windows.len(), None);
     let attempt = okilum_shell_platform::first_window::attempt();
     let hold = crate::reader_instance::hold_serve(cx);
     cx.default_global::<LinkOpened>();
@@ -157,17 +171,22 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
         let documents = cx.background_executor().spawn(async move {
             let state = state.or_else(|| crate::reader_history::state_directory().ok());
             let scratch = (state.as_deref()).map(okilum_shell_kit::draft_storage::Storage::new);
-            (windows.into_iter())
-                .partition(|((root, _), _)| scratch.as_ref().is_some_and(|s| s.contains(root)))
+            windows
+                .into_iter()
+                .zip(landings)
+                .partition(|(((root, _), _), _)| scratch.as_ref().is_some_and(|s| s.contains(root)))
         });
-        let (drafts, windows): (Vec<Recorded>, Vec<Recorded>) = documents.await;
+        let (drafts, windows): (Vec<_>, Vec<_>) = documents.await;
         // Drafts are not reopened, so nothing would take them off the list.
-        cx.update(|cx| (drafts.iter()).for_each(|draft| list::replace(&as_saved(draft), None, cx)));
+        cx.update(|cx| {
+            (drafts.iter()).for_each(|(draft, _)| list::replace(&as_saved(draft), None, cx))
+        });
         #[cfg(any(test, feature = "reader-test-support"))]
         if let Some(gate) = cx.update(|cx| cx.default_global::<RestoreHold>().0.take()) {
             let _ = gate.recv().await;
         }
-        for window in windows {
+        for (window, landing) in windows {
+            base.landing = landing;
             let saved = as_saved(&window);
             let ((root, note), single_file) = window;
             if !single_file {
@@ -217,6 +236,7 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
                 cx.remove_global::<LinkOpened>();
             }
         });
+        base.landing = None;
         // If every saved vault disappeared, use the normal start screen /
         // missing-folder notice instead of leaving an invisible application.
         let unopened = cx.update(|cx| {

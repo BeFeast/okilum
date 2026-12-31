@@ -2,6 +2,8 @@
 //! "OK", so the owner starts Okilum again with them as its very last act.
 use super::{Ownership, Request};
 use gpui::{AnyWindowHandle, App, Global, WindowId};
+use okilum_core::deep_link::Position;
+use okilum_shell_kit::reader_open_windows::Recorded;
 use std::cell::{Cell, RefCell};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -166,33 +168,42 @@ pub fn drop_window_flight_handle(window: AnyWindowHandle, cx: &mut App) {
     drop_window_flight(window.window_id(), cx);
 }
 
+type PendingNote<'a> = (&'a str, Option<&'a Position>);
+type ActiveLoad<'a> = (
+    Option<&'a Path>,
+    Option<&'a str>,
+    bool,
+    Option<&'a Position>,
+);
+
 /// Live target of an open Reader window that is still loading a vault, switching
 /// vaults, preparing a note, or holding a queued note behind an initial load (#4363).
 pub fn pending_window_target(
     vault_root: &Path,
     single_file: bool,
-    queued_note: Option<&str>,
-    preparing_note: Option<(u64, &str)>,
-    preparation_generation: u64,
-    active_load: Option<(Option<&Path>, Option<&str>, bool)>,
-) -> Option<((std::path::PathBuf, Option<String>), bool)> {
+    queued_note: Option<PendingNote<'_>>,
+    preparing_note: Option<PendingNote<'_>>,
+    active_load: Option<ActiveLoad<'_>>,
+) -> Option<(Recorded, Option<Position>)> {
     let root = active_load
-        .and_then(|(vault, _, _)| vault)
-        .unwrap_or(vault_root)
-        .to_path_buf();
-    if let Some(note) = queued_note.filter(|note| !note.is_empty()) {
-        return Some(((root, Some(note.to_owned())), single_file));
-    }
-    if let Some((gen, note)) = preparing_note {
-        if gen == preparation_generation && !note.is_empty() {
-            return Some(((root, Some(note.to_owned())), single_file));
-        }
-    }
-    if let Some((_, note, load_single)) = active_load {
-        let note = note.filter(|note| !note.is_empty()).map(str::to_owned);
-        return Some(((root, note), load_single));
-    }
-    None
+        .and_then(|(vault, ..)| vault)
+        .unwrap_or(vault_root);
+    let queued_note = queued_note.filter(|(_, landing)| {
+        !cfg!(target_os = "linux") || active_load.is_some() || landing.is_none()
+    });
+    let nonempty = |(note, _): &PendingNote<'_>| !note.is_empty();
+    let (note, single, landing) = match queued_note
+        .filter(nonempty)
+        .or(preparing_note.filter(nonempty))
+    {
+        Some((note, landing)) => (Some(note), single_file, landing),
+        None => active_load.map(|(_, note, single, landing)| (note, single, landing))?,
+    };
+    let note = note.filter(|n| !n.is_empty()).map(str::to_owned);
+    let landing = landing
+        .filter(|position| **position != Position::default())
+        .cloned();
+    Some((((root.to_path_buf(), note), single), landing))
 }
 
 /// Hold dispatching queued requests until the returned guard is dropped.
@@ -315,6 +326,33 @@ pub fn parse_reopen(value: &OsStr) -> anyhow::Result<Vec<Request>> {
         });
     }
     Ok(requests)
+}
+
+// The older parser accepts this as a plain activation. The restore flags still
+// name the windows, and any real --reopen argument follows this one.
+const RESTART_LANDINGS: &str = "restart-landings";
+
+pub fn append_restart_landings(args: &mut Vec<OsString>, landings: Vec<Option<Position>>) {
+    if landings.iter().any(Option::is_some) {
+        let packet = serde_json::json!([{
+            "nonce": RESTART_LANDINGS, "query": serde_json::to_string(&landings).unwrap(),
+            "use_html": false, "copy_source": false, "jump": false
+        }]);
+        let packet = packet.to_string();
+        if packet.len() <= LIMIT {
+            args.extend([OsString::from("--reopen"), packet.into()]);
+        } else {
+            diagnostic_error!("Too many link positions to carry across the update restart");
+        }
+    }
+}
+
+pub fn restart_landings(requests: &[Request]) -> Option<Vec<Option<Position>>> {
+    let [request] = requests else { return None };
+    if request.nonce != RESTART_LANDINGS || request.has_target() {
+        return None;
+    }
+    serde_json::from_str(request.query.as_deref()?).ok()
 }
 
 impl Queue {
