@@ -3716,3 +3716,440 @@ fn mouse_history_at_boundary_preserves_editor_selection(cx: &mut gpui::TestAppCo
         );
     }
 }
+
+#[gpui::test]
+fn long_heading_jump_lands_and_keeps_place_when_blocks_above_change_height(
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.update(|cx| {
+        harness::test_init(cx);
+        harness::bind_keys(cx);
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vault");
+    std::fs::create_dir(&root).unwrap();
+    let mut long = String::from("# Top Heading\n\n");
+    for i in 0..600 {
+        long.push_str(&format!(
+            "Paragraph {i}: steady prose for long heading jump verification.\n\n"
+        ));
+    }
+    long.push_str("## Target Heading\n\n");
+    for i in 0..40 {
+        long.push_str(&format!("After target paragraph {i}.\n\n"));
+    }
+    std::fs::write(
+        root.join("index.md"),
+        "# Index\n\n[[long#Target Heading]]\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("long.md"), &long).unwrap();
+
+    let (reader, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root),
+            note: Some("index.md".into()),
+            index_dir: Some(dir.path().join("index")),
+            session_directory: Some(dir.path().join("state")),
+            ..Launch::default()
+        },
+    );
+    visual.simulate_resize(size(px(1400.), px(900.)));
+    visual.run_until_parked();
+
+    reader.update(visual, |v| {
+        v.open_note_at("long.md", None, Some("Target Heading"));
+    });
+    visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_millis(200));
+    visual.run_until_parked();
+
+    let target_block = reader.read_with(visual, |v| {
+        v.outline()
+            .iter()
+            .find(|h| h.text == "Target Heading")
+            .map(|h| h.target.block)
+            .expect("Target Heading in outline")
+    });
+    assert!(target_block >= 600, "target_block={target_block}");
+    reader.read_with(visual, |v| {
+        assert_eq!(
+            v.list_state().logical_scroll_top().item_ix,
+            target_block,
+            "heading jump must land on exact target block"
+        );
+    });
+
+    // Simulate late height growth (e.g. an image or late layout) above the heading.
+    reader.read_with(visual, |v| {
+        let list = v.list_state();
+        let _ = list.clone().with_uniform_item_height(px(180.));
+        list.remeasure_items(0..10);
+    });
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    visual.run_until_parked();
+
+    reader.read_with(visual, |v| {
+        assert_eq!(
+            v.list_state().logical_scroll_top().item_ix,
+            target_block,
+            "late height change above the heading must not shift the landed heading"
+        );
+    });
+}
+
+#[gpui::test]
+fn user_scroll_cancels_pending_heading_landing(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        harness::test_init(cx);
+        harness::bind_keys(cx);
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vault");
+    std::fs::create_dir(&root).unwrap();
+    let mut long = String::from("# Top Heading\n\n");
+    for i in 0..220 {
+        long.push_str(&format!("Paragraph {i}: filler line for scrolling.\n\n"));
+    }
+    long.push_str("## Far Heading\n\nAfter far heading.\n\n");
+    for i in 0..30 {
+        long.push_str(&format!("Tail paragraph {i}.\n\n"));
+    }
+    std::fs::write(root.join("long.md"), &long).unwrap();
+
+    let (reader, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root),
+            note: Some("long.md".into()),
+            index_dir: Some(dir.path().join("index")),
+            session_directory: Some(dir.path().join("state")),
+            ..Launch::default()
+        },
+    );
+    visual.simulate_resize(size(px(1400.), px(900.)));
+    visual.run_until_parked();
+
+    let far_block = reader.read_with(visual, |v| {
+        v.outline()
+            .iter()
+            .find(|h| h.text == "Far Heading")
+            .map(|h| h.target.block)
+            .expect("Far Heading in outline")
+    });
+    // Hold preparation pending so the landing is genuinely queued, then
+    // send a fresh user scroll over the document before preparation completes.
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    let document = visual.debug_bounds("reader-document").unwrap();
+    reader.update(visual, |v| {
+        v.hold_content_pending();
+        v.scroll_to_block(far_block);
+    });
+    visual.simulate_event(ScrollEvent {
+        position: point(document.center().x, document.top() + px(120.)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-40.))),
+        touch_phase: TouchPhase::Started,
+        ..Default::default()
+    });
+    reader.update(visual, |v| v.finish_held_content());
+    visual.executor().advance_clock(Duration::from_millis(200));
+    visual.run_until_parked();
+
+    let top = reader.read_with(visual, |v| v.list_state().logical_scroll_top().item_ix);
+    assert!(
+        top < far_block,
+        "user scroll must cancel pending landing instead of jumping to {far_block}, got {top}"
+    );
+}
+
+#[gpui::test]
+fn loading_indicator_skips_quick_notes_and_appears_after_250ms_for_slow_notes(
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.update(|cx| {
+        harness::test_init(cx);
+        harness::bind_keys(cx);
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vault");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("quick.md"), "# Quick Note\n\nFast paragraph.\n").unwrap();
+
+    let (reader, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root),
+            note: Some("quick.md".into()),
+            index_dir: Some(dir.path().join("index")),
+            session_directory: Some(dir.path().join("state")),
+            ..Launch::default()
+        },
+    );
+    visual.simulate_resize(size(px(1400.), px(900.)));
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        visual.debug_bounds("reader-note-loading").is_none(),
+        "quick note must never show the loading indicator"
+    );
+    visual.executor().advance_clock(Duration::from_millis(300));
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        visual.debug_bounds("reader-note-loading").is_none(),
+        "quick note must remain without loading indicator after 250 ms"
+    );
+
+    // Slow parse: stays pending past 250 ms, then finishes.
+    reader.update(visual, |v| v.hold_content_pending());
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        visual.debug_bounds("reader-note-loading").is_none(),
+        "loading indicator must not flash immediately before 250 ms"
+    );
+    visual.executor().advance_clock(Duration::from_millis(200));
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        visual.debug_bounds("reader-note-loading").is_none(),
+        "loading indicator must stay hidden at 200 ms"
+    );
+    visual.executor().advance_clock(Duration::from_millis(60));
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        visual.debug_bounds("reader-note-loading").is_some(),
+        "slow note must show loading indicator once wait passes 250 ms"
+    );
+
+    // Once preparation finishes, the loading indicator disappears.
+    reader.update(visual, |v| v.finish_held_content());
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        visual.debug_bounds("reader-note-loading").is_none(),
+        "loading indicator must disappear as soon as the note is ready"
+    );
+}
+
+#[gpui::test]
+fn same_note_heading_link_supports_back_forward_disk_change_and_missing_heading(
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.update(|cx| {
+        harness::test_init(cx);
+        harness::bind_keys(cx);
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vault");
+    std::fs::create_dir(&root).unwrap();
+
+    let build_note = |extra_top_paragraphs: usize| {
+        let mut s = String::from("# Top\n\n[[note#Target Heading|Jump]]\n\n");
+        for i in 0..extra_top_paragraphs {
+            s.push_str(&format!("Inserted paragraph {i}.\n\n"));
+        }
+        for i in 0..160 {
+            s.push_str(&format!("Body paragraph {i}: steady prose.\n\n"));
+        }
+        s.push_str("## Target Heading\n\n");
+        for i in 0..30 {
+            s.push_str(&format!("Tail paragraph {i}.\n\n"));
+        }
+        s
+    };
+    let note_path = root.join("note.md");
+    std::fs::write(&note_path, build_note(0)).unwrap();
+
+    let (reader, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root),
+            note: Some("note.md".into()),
+            index_dir: Some(dir.path().join("index")),
+            session_directory: Some(dir.path().join("state")),
+            ..Launch::default()
+        },
+    );
+    visual.simulate_resize(size(px(1400.), px(900.)));
+    visual.run_until_parked();
+
+    let original_target = reader.read_with(visual, |v| {
+        v.outline()
+            .iter()
+            .find(|h| h.text == "Target Heading")
+            .map(|h| h.target.block)
+            .expect("Target Heading in outline")
+    });
+
+    // Scroll slightly down before clicking so Back has a non-zero place to return to.
+    reader.update(visual, |v| {
+        v.list_state().scroll_to(ListOffset {
+            item_ix: 12,
+            offset_in_item: px(0.),
+        });
+    });
+    visual.run_until_parked();
+
+    let target_url = reader.read_with(visual, |v| {
+        v.link_identities()
+            .iter()
+            .find(|link| link.target.contains("Target Heading"))
+            .map(|link| link.url.clone())
+            .expect("prepared same-note heading link")
+    });
+    let missing_url = format!(
+        "{}note.md#No%20Such%20Heading",
+        okilum_core::render::WIKI_SCHEME
+    );
+
+    // Same-note link jump.
+    reader.handle_link(visual, &target_url);
+    visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_millis(100));
+    visual.run_until_parked();
+    reader.read_with(visual, |v| {
+        assert_eq!(
+            v.list_state().logical_scroll_top().item_ix,
+            original_target,
+            "same-note link must land on Target Heading"
+        );
+    });
+
+    // Back returns to the click place; Forward returns to the heading.
+    reader.update(visual, |v| v.history_move(-1));
+    visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_millis(100));
+    visual.run_until_parked();
+    reader.read_with(visual, |v| {
+        assert_eq!(
+            v.list_state().logical_scroll_top().item_ix,
+            12,
+            "Back must return to the click place"
+        );
+    });
+    reader.update(visual, |v| v.history_move(1));
+    visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_millis(100));
+    visual.run_until_parked();
+    reader.read_with(visual, |v| {
+        assert_eq!(
+            v.list_state().logical_scroll_top().item_ix,
+            original_target,
+            "Forward must return to Target Heading"
+        );
+    });
+
+    // Missing heading link gives the same notice as before.
+    reader.handle_link(visual, &missing_url);
+    visual.run_until_parked();
+    reader.read_with(visual, |v| {
+        assert!(
+            v.link_notice().is_some(),
+            "missing heading link must show a notice"
+        );
+    });
+
+    // Change the file on disk right before clicking: must reload and land on the new block.
+    std::fs::write(&note_path, build_note(40)).unwrap();
+    reader.handle_link(visual, &target_url);
+    visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_millis(200));
+    visual.run_until_parked();
+    let updated_target = reader.read_with(visual, |v| {
+        v.outline()
+            .iter()
+            .find(|h| h.text == "Target Heading")
+            .map(|h| h.target.block)
+            .expect("updated Target Heading in outline")
+    });
+    assert!(
+        updated_target >= original_target + 40,
+        "updated_target={updated_target}, original_target={original_target}"
+    );
+    reader.read_with(visual, |v| {
+        assert_eq!(
+            v.list_state().logical_scroll_top().item_ix,
+            updated_target,
+            "disk-changed note must reload and land on the new heading block"
+        );
+    });
+}
+
+#[gpui::test]
+fn leftover_trackpad_scroll_does_not_cancel_pending_landing(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        harness::test_init(cx);
+        harness::bind_keys(cx);
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vault");
+    std::fs::create_dir(&root).unwrap();
+    let mut long = String::from("# Top Heading\n\n");
+    for i in 0..220 {
+        long.push_str(&format!("Paragraph {i}: filler line for scrolling.\n\n"));
+    }
+    long.push_str("## Restart Target\n\nAfter restart target.\n\n");
+    for i in 0..30 {
+        long.push_str(&format!("Tail paragraph {i}.\n\n"));
+    }
+    std::fs::write(root.join("long.md"), &long).unwrap();
+
+    let (reader, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root),
+            note: Some("long.md".into()),
+            index_dir: Some(dir.path().join("index")),
+            session_directory: Some(dir.path().join("state")),
+            ..Launch::default()
+        },
+    );
+    visual.simulate_resize(size(px(1400.), px(900.)));
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+
+    let target_block = reader.read_with(visual, |v| {
+        v.outline()
+            .iter()
+            .find(|h| h.text == "Restart Target")
+            .map(|h| h.target.block)
+            .expect("Restart Target in outline")
+    });
+    let document = visual.debug_bounds("reader-document").unwrap();
+
+    // Prime an active trackpad scroll gesture, hold preparation pending so the
+    // landing is genuinely queued (as on update restart #4539), mark the note
+    // as just arrived, schedule the pending landing, and send a leftover
+    // trackpad momentum ScrollEvent (TouchPhase::Moved, Pixels).
+    visual.simulate_event(ScrollEvent {
+        position: point(document.center().x, document.top() + px(120.)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-20.))),
+        touch_phase: TouchPhase::Started,
+        ..Default::default()
+    });
+    reader.update(visual, |v| {
+        v.hold_content_pending();
+        v.mark_note_arrived_while_scrolling();
+        v.scroll_to_block(target_block);
+    });
+    visual.simulate_event(ScrollEvent {
+        position: point(document.center().x, document.top() + px(120.)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-20.))),
+        touch_phase: TouchPhase::Moved,
+        ..Default::default()
+    });
+    reader.update(visual, |v| v.finish_held_content());
+    visual.executor().advance_clock(Duration::from_millis(200));
+    visual.run_until_parked();
+
+    reader.read_with(visual, |v| {
+        assert_eq!(
+            v.list_state().logical_scroll_top().item_ix,
+            target_block,
+            "leftover trackpad momentum must not cancel a pending restart landing"
+        );
+    });
+}

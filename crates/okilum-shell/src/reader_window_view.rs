@@ -668,6 +668,7 @@ impl Reader {
                         // this container offers context actions for the selected text.
                         v_flex()
                             .id("reader-text")
+                            .relative()
                             .flex_1()
                             .min_h_0()
                             .w_full()
@@ -707,6 +708,35 @@ impl Reader {
                                     .selectable(true)
                                     .flex_1()
                                     .min_h_0(),
+                            )
+                            .when(
+                                self.pane.loading_indicator_for
+                                    == Some(self.pane.content.entity_id())
+                                    && self.content_is_preparing(cx),
+                                |view| {
+                                    let muted = cx.theme().muted_foreground;
+                                    view.child(
+                                        h_flex()
+                                            .id("reader-note-loading")
+                                            .debug_selector(|| "reader-note-loading".into())
+                                            .absolute()
+                                            .top_0()
+                                            .left_0()
+                                            .items_center()
+                                            .gap_2()
+                                            .pl(note_gutter(window))
+                                            .pr(px(READER_SIDE_PADDING))
+                                            .pt(px(44.))
+                                            .text_sm()
+                                            .text_color(muted)
+                                            .child(
+                                                gpui_component::spinner::Spinner::new()
+                                                    .xsmall()
+                                                    .color(muted),
+                                            )
+                                            .child("Loading note…"),
+                                    )
+                                },
                             )
                     }),
             )
@@ -1712,17 +1742,19 @@ impl Reader {
             .on_action(cx.listener(|this, _: &ListNext, window, cx| this.list_move(1, window, cx)))
             .on_action(cx.listener(|this, _: &ListPrev, window, cx| this.list_move(-1, window, cx)))
             .on_action(cx.listener(|this, _: &ScrollTop, _, cx| {
-                this.visible_markdown()
-                    .read(cx)
-                    .list_state()
-                    .scroll_to_reveal_item(0);
+                let visible = this.visible_markdown();
+                if this.pane.navigation.pending_landing.is_some() {
+                    this.cancel_pending_landing();
+                }
+                visible.read(cx).list_state().scroll_to_reveal_item(0);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ScrollBottom, _, cx| {
-                this.visible_markdown()
-                    .read(cx)
-                    .list_state()
-                    .scroll_to_end();
+                let visible = this.visible_markdown();
+                if this.pane.navigation.pending_landing.is_some() {
+                    this.cancel_pending_landing();
+                }
+                visible.read(cx).list_state().scroll_to_end();
                 cx.notify();
             }))
             .bg(cx.theme().background)

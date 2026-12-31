@@ -1,0 +1,100 @@
+diff --git a/crates/base/src/text/format/markdown.rs b/crates/base/src/text/format/markdown.rs
+index c9fabd99..f8aa1b34 100644
+--- a/crates/base/src/text/format/markdown.rs
++++ b/crates/base/src/text/format/markdown.rs
+@@ -216,10 +216,13 @@ fn chunk_starts(source: &str, options: &ParseOptions) -> Vec<usize> {
+             _ => {}
+         }
+ 
++        let since_last = line_start - starts.last().copied().unwrap_or(0);
++        let can_cut = (is_atx_heading(line) && since_last >= PARSE_CHUNK_BYTES)
++            || (is_plain_top_level_block(line) && since_last >= 2 * PARSE_CHUNK_BYTES);
+         if fence.is_none()
++            && marker.is_none()
+             && previous_blank
+-            && is_atx_heading(line)
+-            && line_start - starts.last().copied().unwrap_or(0) >= PARSE_CHUNK_BYTES
++            && can_cut
+             && source.len() - line_start >= PARSE_CHUNK_BYTES / 2
+         {
+             starts.push(line_start);
+@@ -280,6 +283,24 @@ fn is_atx_heading(line: &str) -> bool {
+         && matches!(line.as_bytes().get(hashes), None | Some(b' ') | Some(b'\t'))
+ }
+ 
++/// A column-0 line after a blank line that cannot continue any open container
++/// or leaf block (indented code, loose list, blockquote, HTML block, or fence).
++fn is_plain_top_level_block(line: &str) -> bool {
++    let Some(&first) = line.as_bytes().first() else {
++        return false;
++    };
++    if matches!(first, b' ' | b'\t' | b'-' | b'*' | b'+' | b'>' | b'<') {
++        return false;
++    }
++    if first.is_ascii_digit() {
++        let digits = line.bytes().take_while(u8::is_ascii_digit).count();
++        if matches!(line.as_bytes().get(digits), Some(b'.' | b')')) {
++            return false;
++        }
++    }
++    true
++}
++
+ /// A tree that shows `source` as plain text, one paragraph keeping its line
+ /// breaks, for a source the parser can't handle.
+ fn plain_text_root(source: &str) -> Node {
+@@ -3334,6 +3355,54 @@ mod tests {
+         ]
+     }
+ 
++    #[test]
++    fn chunked_parse_splits_long_headingless_paragraphs_and_matches_single_parse() {
++        for options in chunk_options() {
++            for line_ending in ["\n", "\r\n", "\r"] {
++                let mut text = String::from("# Top\n\n");
++                for i in 0..1600 {
++                    text.push_str(&format!(
++                        "Paragraph {i}: steady prose with *emphasis*, `code`, and [link](n{i}.md).\n\n"
++                    ));
++                    if i == 200 {
++                        text.push_str("פסקה בעברית עם *הדגשה* ו־`קוד` לבדיקת חלוקה תקינה.\n\n");
++                    } else if i == 300 {
++                        text.push_str("- item a\n\n- item b\n\n  continued\n\nParagraph directly after list.\n\n");
++                    } else if i == 450 {
++                        text.push_str("| Metric | Value |\n| --- | --- |\n| Alpha | 1 |\n| Beta | 2 |\n\n");
++                    } else if i == 600 {
++                        text.push_str("1. first\n\n2. second\n\n");
++                    } else if i == 750 {
++                        text.push_str("> Quoted first line.\n> Quoted second line.\n\nParagraph directly after quote.\n\n");
++                    } else if i == 900 {
++                        text.push_str("    indented 1\n\n    indented 2\n\n");
++                    } else if i == 1050 {
++                        text.push_str("$$\n\nx + y = z\n\na^2 + b^2 = c^2\n\n$$\n\n");
++                    } else if i == 1150 {
++                        text.push_str("<details>\n<summary>More details</summary>\n\nHidden paragraph inside details.\n\n</details>\n\n");
++                    } else if i == 1250 {
++                        text.push_str("```\n\nPlain inside fence\n\n```\n\n");
++                    } else if i == 1350 {
++                        text.push_str("Setext title\n============\n\n");
++                    }
++                }
++                text.push_str("## Target Heading\n\nAfter target.\n");
++                let text = text.replace('\n', line_ending);
++                let starts = chunk_starts(&text, &options);
++                assert!(
++                    starts.len() >= 3,
++                    "long headingless note must be chunked ({line_ending:?}): got {} chunk(s)",
++                    starts.len()
++                );
++                assert_eq!(
++                    chunked_to_mdast(&text, &options).unwrap(),
++                    markdown::to_mdast(&text, &options).unwrap(),
++                    "{line_ending:?}"
++                );
++            }
++        }
++    }
++
+     #[test]
+     fn chunked_parse_matches_a_single_parse() {
+         for options in chunk_options() {

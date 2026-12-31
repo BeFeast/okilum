@@ -65,10 +65,25 @@ pub(super) fn watch_scrolling(cx: &mut Context<Reader>) -> impl IntoElement {
                 }
                 let _ = reader.update(cx, |reader, cx| {
                     let now = cx.background_executor().now();
-                    let pane = &mut reader.pane;
-                    let left_over = pane.navigation.scrolling.left_over(event, now);
-                    if left_over && pane.query_navigation.note_shown() {
-                        pane.query_navigation.excuse(&pane.content, cx);
+                    let left_over = reader.pane.navigation.scrolling.left_over(event, now);
+                    if left_over && reader.pane.query_navigation.note_shown() {
+                        reader
+                            .pane
+                            .query_navigation
+                            .excuse(&reader.pane.content, cx);
+                    } else if !left_over
+                        && !reader.pane.query_navigation.note_shown()
+                        && reader.pane.navigation.pending_landing.is_some()
+                    {
+                        let body = reader.body_bounds;
+                        let widths = reader
+                            .workspace_panels()
+                            .widths(&reader.panel_widths, f32::from(body.size.width));
+                        let in_document = event.position.x >= body.left() + px(widths.notes)
+                            && event.position.x < body.right() - px(widths.backlinks);
+                        if in_document {
+                            reader.cancel_pending_landing();
+                        }
                     }
                 });
             });

@@ -139,7 +139,41 @@ pub(super) fn handle_link_to(
                 };
                 match destination {
                     reader_pane::Destination::Here => {
-                        this.open_selected_note(&rel, None, heading.as_deref(), window, cx)
+                        let same_note_ready =
+                            rel == this.pane.current_rel
+                                && !rel.is_empty()
+                                && this.pane.editing.is_none()
+                                && this.pane.file_preview.is_none()
+                                && !this.pane.use_html
+                                && this.deleted_current().is_none()
+                                && !this.pane.note_source.is_empty()
+                                && matches!(
+                                    this.pane.content.read(cx).preparation_status(),
+                                    Some(Ok(()))
+                                )
+                                && this.pane.note_canonical_source.as_deref().is_some_and(
+                                    |shown| {
+                                        std::fs::read(this.vault_root.join(&rel)).ok().is_some_and(
+                                            |bytes| {
+                                                okilum_core::text_encoding::decode_note(&bytes)
+                                                    .ok()
+                                                    .is_some_and(|(decoded, encoding)| {
+                                                        decoded.as_ref() == shown
+                                                            && encoding == this.note_encoding
+                                                    })
+                                            },
+                                        )
+                                    },
+                                );
+                        if same_note_ready {
+                            if let Some(target) = heading.as_deref() {
+                                this.jump_to_same_note_heading(target, cx);
+                            } else {
+                                this.open_selected_note(&rel, None, None, window, cx);
+                            }
+                        } else {
+                            this.open_selected_note(&rel, None, heading.as_deref(), window, cx);
+                        }
                     }
                     reader_pane::Destination::Beside => {
                         this.open_selected_beside(&rel, heading.as_deref(), window, cx)

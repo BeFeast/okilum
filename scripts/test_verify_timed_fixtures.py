@@ -82,6 +82,22 @@ class TimedFixtureTests(unittest.TestCase):
         self.assertGreaterEqual(text.count('| Metric | Value | Status | Reference |'), 10)
         self.assertGreaterEqual(text.count('- Bullet '), 10)
 
+    def test_generate_markdown_paragraphs_exact_size_without_mid_headings(self):
+        tail = '## Final Target Heading\n\nTarget paragraph.'
+        raw = verify_mod.generate_markdown({
+            'path': 'long.md',
+            'kind': 'markdown',
+            'style': 'paragraphs',
+            'bytes': 16384,
+            'first_line': 'Top Heading',
+            'last_line': tail,
+        })
+        text = raw.decode('ascii')
+        self.assertEqual(len(raw), 16384)
+        self.assertTrue(text.startswith('# Top Heading\n\nParagraph 00000: '))
+        self.assertTrue(text.endswith(tail + '\n'))
+        self.assertEqual(text.count('\n## '), 1)
+
 
 class FileTextTests(unittest.TestCase):
     def test_check_file_text_reports_actual_text_on_mismatch(self):

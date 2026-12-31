@@ -315,6 +315,7 @@ impl Reader {
                 }
             });
         }
+        self.arm_loading_indicator(cx);
         self.trace_note_body(source.len(), window, cx);
         if self.pane.use_html {
             self.pane.outline = Vec::new();
@@ -613,6 +614,33 @@ impl Reader {
         self.land_position(position.into(), false, cx);
     }
 
+    /// Jump to `target` inside the already-prepared note on screen without
+    /// re-reading or re-parsing it (#4582). Records the previous place in
+    /// history so Back returns to where the link was clicked.
+    pub(super) fn jump_to_same_note_heading(&mut self, target: &str, cx: &mut Context<Self>) {
+        let ix = match okilum_core::document_links::heading(&self.pane.note_source, target) {
+            Ok(h) => h.block,
+            Err(reason) => {
+                self.link_notice = Some(reason.into());
+                cx.notify();
+                return;
+            }
+        };
+        let place = self.retained_document_position(cx);
+        if let Some(position) = self
+            .pane
+            .navigation
+            .history_positions
+            .get_mut(self.pane.navigation.history_ix)
+        {
+            *position = place;
+        }
+        let rel = self.pane.current_rel.clone();
+        self.pane.navigation.push_history(rel);
+        self.jump_to_block(ix, cx);
+        cx.notify();
+    }
+
     /// Scroll to top-level block `ix` as a click on an «On this page» row
     /// does: when the shown document is already prepared, the list moves now,
     /// so the frame drawn for the click already shows the heading on top.
@@ -661,6 +689,52 @@ impl Reader {
             }
         })
         .detach();
+    }
+
+    /// True while the current `TextViewState` is still parsing in the background.
+    pub(super) fn content_is_preparing(&self, cx: &App) -> bool {
+        #[cfg(any(test, feature = "reader-test-support"))]
+        if self.pane.force_pending_for_test {
+            return true;
+        }
+        self.pane.content.read(cx).preparation_status().is_none()
+    }
+
+    /// Wait ~250 ms before showing "Loading note…" for the current `content`
+    /// entity so quick notes never flash a spinner (#4582). Replacing `content`
+    /// drops the previous timer and starts a fresh one.
+    pub(super) fn arm_loading_indicator(&mut self, cx: &mut Context<Self>) {
+        self.pane.loading_indicator_for = None;
+        self.pane._loading_indicator_task = None;
+        let content = self.pane.content.entity_id();
+        if !self.content_is_preparing(cx) {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(250))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.pane.content.entity_id() == content && this.content_is_preparing(cx) {
+                    this.pane.loading_indicator_for = Some(content);
+                    cx.notify();
+                }
+            });
+        });
+        self.pane._loading_indicator_task = Some(task);
+    }
+
+    /// Try to apply the current pending landing immediately, e.g. as soon as
+    /// `TextViewState` finishes background parsing, without waiting for the
+    /// 50 ms fallback timer.
+    pub(super) fn try_land_pending(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(place) = self.pane.navigation.pending_landing else {
+            return true;
+        };
+        let landing = self.pane.navigation.landing_generation;
+        let ticket = self.pane.navigation_ticket();
+        let content = self.pane.content.entity_id();
+        self.try_land(landing, ticket, content, place, cx)
     }
 
     /// One attempt at a pending landing; `true` once it has landed or was
@@ -719,10 +793,15 @@ impl Reader {
         // session restoration) never renders its list, so waiting
         // for item_count to grow can never finish. Publish the
         // prepared list's position before its first layout instead.
+        if self.content_is_preparing(cx) {
+            return false;
+        }
         match visible.read(cx).preparation_status() {
             None => false,
             Some(Err(reason)) => {
                 self.pane.navigation.pending_landing = None;
+                self.pane.navigation.landing_generation =
+                    self.pane.navigation.landing_generation.wrapping_add(1);
                 if self.pane.editing.is_none() {
                     self.link_notice =
                         Some(format!("Could not render the requested position: {reason}").into());
@@ -738,6 +817,8 @@ impl Reader {
                     self.pane.query_navigation.landed(place, &visible, cx);
                 }
                 self.pane.navigation.pending_landing = None;
+                self.pane.navigation.landing_generation =
+                    self.pane.navigation.landing_generation.wrapping_add(1);
                 let flash = self.pane.navigation.flash_pending.take();
                 if query.is_some() {
                     cx.notify();
@@ -765,6 +846,9 @@ impl Reader {
             return;
         }
         let visible = self.visible_markdown();
+        if self.pane.navigation.pending_landing.is_some() {
+            self.cancel_pending_landing();
+        }
         let content = visible.read(cx);
         let distance = if page {
             (f32::from(content.list_state().viewport_bounds().size.height) * 0.9).max(40.)

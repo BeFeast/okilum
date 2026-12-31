@@ -467,6 +467,30 @@ def _generate_markdown_lists_tables(spec, size, head, tail):
     return data.encode('ascii')
 
 
+def _generate_markdown_paragraphs(spec, size, head, tail):
+    """Exact-size headingless Markdown fixture: one short paragraph per block."""
+    chunks, used, index = [head], len(head), 0
+    while True:
+        remaining = size - used - len(tail)
+        require(remaining >= 0, f'Fixture {spec["path"]} is smaller than its markers')
+        if remaining == 0:
+            break
+        length = remaining if remaining < 100 else 72
+        if length < 4:
+            chunks.append('\n' * length)
+            used += length
+            continue
+        prefix = f'Paragraph {index:05d}: '
+        body = ' '.join(SENTENCES[index % 4:] + SENTENCES[:index % 4])
+        line = (prefix + body)[:length - 3] + '.\n\n'
+        chunks.append(line)
+        used += len(line)
+        index += 1
+    data = ''.join(chunks) + tail
+    require(len(data) == size, f'Generated {len(data)} bytes, wanted {size}')
+    return data.encode('ascii')
+
+
 def generate_markdown(spec):
     """Exactly N ASCII bytes: `# first_line` opens it, `last_line` is the final line."""
     size = fixture_size(spec)
@@ -475,6 +499,8 @@ def generate_markdown(spec):
     style = spec.get('style', 'prose')
     if style == 'lists_tables':
         return _generate_markdown_lists_tables(spec, size, head, tail)
+    if style == 'paragraphs':
+        return _generate_markdown_paragraphs(spec, size, head, tail)
     require(style == 'prose', f'Unknown markdown fixture style: {style}')
     chunks, used, index = [head], len(head), 0
     while True:
@@ -1869,6 +1895,18 @@ def timed_step(rig, step, scenario, output, scratch, check, *, first_frame=None,
         baseline = grab(rig, scratch / f'{name}-base.ppm')
         if not deferred:
             check_baseline(baseline)
+        if 'click_word' in step and 'click' not in step:
+            found = words(baseline[2], step.get('click_region', region))
+            matches = [word for word in found if word['text'] == step['click_word']]
+            require(len(matches) == 1, {'click_word': step['click_word'], 'words': found})
+            word = matches[0]
+            step = {
+                **step,
+                'click': [
+                    (word['left'] + word['right']) // 2,
+                    (word['top'] + word['bottom']) // 2,
+                ],
+            }
         t0 = act(rig, step)
     else:
         require(not (probe or 'keys' in step or 'click' in step),

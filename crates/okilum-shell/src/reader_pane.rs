@@ -50,6 +50,11 @@ pub(super) struct Surface {
     // landing.
     pub content: Entity<TextViewState>,
     pub _content_sub: Subscription,
+    /// Content entity whose parse has lasted long enough to show the
+    /// "Loading note…" indicator (#4582). Bound to the `TextViewState` entity
+    /// so opening another note starts a fresh timer and small notes never flash.
+    pub loading_indicator_for: Option<EntityId>,
+    pub _loading_indicator_task: Option<Task<()>>,
     pub navigation: reader_navigation::State,
 
     // Which note this surface shows and its source.
@@ -154,6 +159,9 @@ pub(super) struct Surface {
     /// Test-only: holds the next document preparation before it publishes.
     #[cfg(any(test, feature = "reader-test-support"))]
     pub preparation_hold: Option<async_channel::Receiver<()>>,
+    /// Test-only: treats the current `TextViewState` as still preparing (#4582).
+    #[cfg(any(test, feature = "reader-test-support"))]
+    pub force_pending_for_test: bool,
     /// Test-only: completions this surface observed and refused as stale.
     #[cfg(any(test, feature = "reader-test-support"))]
     pub refused: Vec<Ticket>,
@@ -171,6 +179,8 @@ impl Surface {
             id: PaneId::next(),
             content,
             _content_sub: content_sub,
+            loading_indicator_for: None,
+            _loading_indicator_task: None,
             navigation: Default::default(),
             current_rel: String::new(),
             current_title: String::new(),
@@ -228,6 +238,8 @@ impl Surface {
             _find_sub: None,
             #[cfg(any(test, feature = "reader-test-support"))]
             preparation_hold: None,
+            #[cfg(any(test, feature = "reader-test-support"))]
+            force_pending_for_test: false,
             #[cfg(any(test, feature = "reader-test-support"))]
             refused: Vec::new(),
         }
