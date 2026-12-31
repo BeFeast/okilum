@@ -140,6 +140,14 @@ pub fn strip_comments(text: &str) -> String {
 }
 
 pub(crate) fn strip_comments_cow(text: &str) -> Cow<'_, str> {
+    strip_comments_tracked(text, |_, _| {})
+}
+
+/// After each deletion, report where the next byte is in the output and input.
+pub(crate) fn strip_comments_tracked(
+    text: &str,
+    mut resume: impl FnMut(usize, usize),
+) -> Cow<'_, str> {
     let spans = comment_spans(text);
     if spans.is_empty() {
         return Cow::Borrowed(text);
@@ -159,6 +167,7 @@ pub(crate) fn strip_comments_cow(text: &str) -> Cow<'_, str> {
         }
         out.push_str(&text[pos..start.max(pos)]);
         pos = end.max(pos);
+        resume(out.len(), pos);
     }
     out.push_str(&text[pos..]);
     Cow::Owned(out)
@@ -222,6 +231,33 @@ pub fn rewrite_math(text: &str) -> String {
 }
 
 pub(crate) fn rewrite_math_cow(text: &str) -> Cow<'_, str> {
+    project_math(text, MathOutput::Reader)
+}
+
+/// Keep formula syntax out of Markdown diagnostics without moving byte offsets.
+pub(crate) fn mask_math(text: &str) -> Cow<'_, str> {
+    project_math(text, MathOutput::Mask)
+}
+
+#[derive(Clone, Copy)]
+enum MathOutput {
+    Reader,
+    Mask,
+}
+
+impl MathOutput {
+    fn display(self, out: &mut String, original: &str, formula: &str, prefix: &str) {
+        match self {
+            Self::Reader => write_math_fence(out, formula, prefix),
+            Self::Mask => out.extend(original.bytes().map(|b| match b {
+                b'\n' | b'\r' => char::from(b),
+                _ => ' ',
+            })),
+        }
+    }
+}
+
+fn project_math(text: &str, output: MathOutput) -> Cow<'_, str> {
     if !text.contains('$') {
         return Cow::Borrowed(text);
     }
@@ -260,7 +296,7 @@ pub(crate) fn rewrite_math_cow(text: &str) -> Cow<'_, str> {
                         s.push_str(&text[..at]);
                         s
                     });
-                    write_math_fence(buf, source, "");
+                    output.display(buf, &text[at..end_at], source, "");
                     i = end;
                     continue;
                 }
@@ -317,7 +353,8 @@ pub(crate) fn rewrite_math_cow(text: &str) -> Cow<'_, str> {
                 s.push_str(&text[..at]);
                 s
             });
-            write_math_fence(buf, &source, prefix);
+            let end = lines[close].0 + lines[close].1.len();
+            output.display(buf, &text[at..end], &source, prefix);
             i = close + 1;
         }
         match out {
@@ -328,7 +365,7 @@ pub(crate) fn rewrite_math_cow(text: &str) -> Cow<'_, str> {
         Cow::Borrowed(text)
     };
     chain_cow(after_display, |text| {
-        replace_in_prose_cow(text, inline_math_cow)
+        replace_in_prose_cow(text, |seg| inline_math_cow(seg, output))
     })
 }
 
@@ -351,7 +388,7 @@ fn escaped(s: &str, at: usize) -> bool {
     s[..at].bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
 }
 
-fn inline_math_cow(seg: &str) -> Cow<'_, str> {
+fn inline_math_cow(seg: &str, output: MathOutput) -> Cow<'_, str> {
     if !seg.contains('$') {
         return Cow::Borrowed(seg);
     }
@@ -395,11 +432,14 @@ fn inline_math_cow(seg: &str) -> Cow<'_, str> {
             Some((start, end, next)) => {
                 let buf = out.get_or_insert_with(|| String::with_capacity(seg.len()));
                 buf.push_str(&seg[pos..i]);
-                buf.push_str(&format!(
-                    "![{}]({MATH_SCHEME}{})",
-                    code_span(&seg[i..next]),
-                    crate::document_links::encode(seg[start..end].trim()),
-                ));
+                match output {
+                    MathOutput::Reader => buf.push_str(&format!(
+                        "![{}]({MATH_SCHEME}{})",
+                        code_span(&seg[i..next]),
+                        crate::document_links::encode(seg[start..end].trim()),
+                    )),
+                    MathOutput::Mask => buf.extend(std::iter::repeat_n('x', next - i)),
+                }
                 pos = next;
                 i = next;
             }
