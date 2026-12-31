@@ -1,6 +1,10 @@
 //! Navigation owned by one document surface, never shared with sibling panes.
+use crate::reader_instance::PendingFlag;
+use okilum_core::deep_link::Position as LinkPosition;
 use okilum_shell_kit::reader_ui_state::Position;
 use std::{collections::HashMap, path::PathBuf};
+
+type PreparingNote = (u64, String, PendingFlag, Option<LinkPosition>);
 
 /// Keep history and in-flight landing/load generations together when moving a
 /// document between pane hosts. Vault indexes and window layout do not belong here.
@@ -10,7 +14,7 @@ pub(super) struct State {
     pub pending_landing: Option<Position>,
     pub landing_generation: u64,
     pub preparation_generation: u64,
-    pub preparing_note: Option<(u64, String, crate::reader_instance::PendingFlag)>,
+    pub preparing_note: Option<PreparingNote>,
     pub reconciliation_generation: u64,
     /// Notes opened, oldest first, and the position in it. Every `open_note`
     /// that is not itself a history move pushes onto it (#48).

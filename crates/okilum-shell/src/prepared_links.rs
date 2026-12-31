@@ -159,7 +159,7 @@ impl Reader {
             self.pane.navigation.preparation_generation.wrapping_add(1);
         let generation = self.pane.navigation.preparation_generation;
         let (flag, guard) = crate::reader_instance::pending_flag();
-        self.pane.navigation.preparing_note = Some((generation, rel.clone(), flag));
+        self.pane.navigation.preparing_note = Some((generation, rel.clone(), flag, None));
         let ticket = self.pane.preparation_ticket();
         let source = self.pane.current_rel.clone();
         let retained = self.pane.deleted_note.is_some();
