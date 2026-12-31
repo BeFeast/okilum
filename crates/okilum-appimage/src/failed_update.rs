@@ -299,6 +299,9 @@ impl FailedUpdateTracker {
         path: Option<&Path>,
     ) -> RollbackEventOutcome {
         if stage.is_some_and(FailedUpdate::is_completed_stage) {
+            if let Some(existing) = path.and_then(FailedUpdate::load) {
+                *self.record.lock().unwrap() = Some(existing);
+            }
             self.unread.store(true, Ordering::Release);
             return RollbackEventOutcome {
                 identity_known: false,
@@ -346,8 +349,20 @@ impl FailedUpdateTracker {
     pub fn reload_after_forwarded_rollback(
         &self,
         expected_stage: Option<&str>,
+        manual_restore: bool,
         path: Option<&Path>,
     ) -> Option<RollbackEventOutcome> {
+        if manual_restore {
+            if let Some(existing) = path.and_then(FailedUpdate::load) {
+                *self.record.lock().unwrap() = Some(existing);
+            }
+            self.unread.store(true, Ordering::Release);
+            return Some(RollbackEventOutcome {
+                identity_known: false,
+                show_notice: true,
+                manual_restore: true,
+            });
+        }
         let Some(expected) = expected_stage else {
             self.unread.store(true, Ordering::Release);
             return Some(RollbackEventOutcome {
@@ -569,6 +584,44 @@ mod tests {
         fs::write(&target_file, b"committed\n").unwrap();
         std::os::unix::fs::symlink(&target_file, sym_dir.path().join("completed")).unwrap();
         assert!(!FailedUpdate::is_completed_stage(sym_dir.path()));
+    }
+
+    #[test]
+    fn manual_restore_preserves_earlier_failed_update_record_on_disk() {
+        let state = tempfile::tempdir().unwrap();
+        let record_path = state.path().join(RECORD_FILE);
+        let failed_c = sample_release(8902, 'b', '2');
+        let mut stored_c = FailedUpdate::from_release(&failed_c);
+        stored_c.notice_unread = false;
+        stored_c.save(&record_path).unwrap();
+
+        let completed_b = tempfile::Builder::new()
+            .prefix(".okilum-update-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        fs::write(completed_b.path().join("completed"), b"committed\n").unwrap();
+
+        // Fresh tracker at startup of manually restored A while C's failure record is on disk.
+        let tracker = FailedUpdateTracker::new();
+        let ev = tracker.record_rollback(Some(completed_b.path()), Some(&record_path));
+        assert!(ev.manual_restore);
+        assert!(!ev.identity_known);
+        assert!(ev.show_notice);
+        assert_eq!(ev.notice_message(), MANUAL_RESTORED_MESSAGE);
+        assert_eq!(
+            tracker.current(),
+            Some(stored_c),
+            "manual restore must keep an earlier genuine failed-build record loaded"
+        );
+        assert_eq!(
+            tracker.decide(&failed_c, false, true),
+            ReleasePolicy::SkipFailedAuto
+        );
+        assert_eq!(
+            tracker.decide(&failed_c, true, false),
+            ReleasePolicy::OfferFailedManual { download: false }
+        );
     }
 
     #[test]
@@ -922,7 +975,7 @@ mod tests {
         let stage_id = FailedUpdate::stage_event_id(stage.path());
         let t_fwd = FailedUpdateTracker::new();
         let ev_fwd = t_fwd
-            .reload_after_forwarded_rollback(stage_id.as_deref(), Some(&record))
+            .reload_after_forwarded_rollback(stage_id.as_deref(), false, Some(&record))
             .unwrap();
         assert!(ev_fwd.identity_known && !ev_fwd.show_notice);
         assert!(
@@ -948,7 +1001,7 @@ mod tests {
         assert!(t.notice_unread());
 
         // A delayed forward for the older stage1 does not clobber stage2.
-        let ev_stale = t.reload_after_forwarded_rollback(stage_id.as_deref(), Some(&record));
+        let ev_stale = t.reload_after_forwarded_rollback(stage_id.as_deref(), false, Some(&record));
         assert_eq!(ev_stale, None);
         assert!(t.notice_unread());
     }
@@ -974,7 +1027,7 @@ mod tests {
         FailedUpdateTracker::new().record_rollback(Some(b.path()), Some(&record));
         let id = FailedUpdateTracker::stored_event_id(b.path(), Some(&record));
         running.acknowledge(Some(&record));
-        let event = running.reload_after_forwarded_rollback(id.as_deref(), Some(&record));
+        let event = running.reload_after_forwarded_rollback(id.as_deref(), false, Some(&record));
         assert!(event.is_some_and(|event| event.identity_known && event.show_notice));
         assert_eq!(running.current().unwrap().build, 8762);
 
@@ -983,7 +1036,7 @@ mod tests {
         clear(&record).unwrap();
         running.acknowledge(Some(&record));
         assert!(!record.exists());
-        let late = running.reload_after_forwarded_rollback(id.as_deref(), Some(&record));
+        let late = running.reload_after_forwarded_rollback(id.as_deref(), false, Some(&record));
         assert_eq!(late, None);
     }
 
@@ -998,7 +1051,20 @@ mod tests {
         older.save(&record).unwrap();
         let id = FailedUpdateTracker::stored_event_id(&stage, Some(&record));
         assert_eq!(id, None);
-        let event = FailedUpdateTracker::new().reload_after_forwarded_rollback(None, Some(&record));
+        let event =
+            FailedUpdateTracker::new().reload_after_forwarded_rollback(None, false, Some(&record));
         assert!(event.is_some_and(|event| !event.identity_known && event.show_notice));
+
+        // Forwarded manual restore preserves an earlier genuine failure record
+        // while reporting manual_restore=true (#4568).
+        let fwd_manual = FailedUpdateTracker::new();
+        let manual_event = fwd_manual
+            .reload_after_forwarded_rollback(None, true, Some(&record))
+            .unwrap();
+        assert!(
+            manual_event.manual_restore && !manual_event.identity_known && manual_event.show_notice
+        );
+        assert_eq!(manual_event.notice_message(), MANUAL_RESTORED_MESSAGE);
+        assert_eq!(fwd_manual.current().map(|f| f.build), Some(8761));
     }
 }

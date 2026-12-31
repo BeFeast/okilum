@@ -717,6 +717,7 @@ mod update_restart_round2 {
             update_refused: None,
             update_rolled_back: false,
             update_rolled_back_stage: None,
+            update_restored_manually: false,
         }
     }
 
@@ -974,6 +975,7 @@ mod update_restart_round2 {
             update_refused: None,
             update_rolled_back: false,
             update_rolled_back_stage: None,
+            update_restored_manually: false,
         };
         let Instance::Primary(lock, rx) =
             connect_reopening(state.clone(), bare_intent(), None, vec![dashboard_req]).unwrap()
@@ -1036,6 +1038,7 @@ mod update_restart_round2 {
             update_refused: None,
             update_rolled_back: false,
             update_rolled_back_stage: None,
+            update_restored_manually: false,
         };
         let Instance::Primary(lock, rx) =
             connect_reopening(state.clone(), bare_intent(), None, vec![topic_req]).unwrap()
@@ -2361,6 +2364,7 @@ mod update_restart_round2 {
             update_refused: None,
             update_rolled_back: false,
             update_rolled_back_stage: None,
+            update_restored_manually: false,
         };
         let Instance::Primary(lock, rx) =
             connect_reopening(state.clone(), bare_intent(), None, vec![reopen_req]).unwrap()
