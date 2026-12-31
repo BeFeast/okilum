@@ -27,6 +27,8 @@ struct Page<'a> {
     /// Each paragraph as it reads, without its markup.
     shown: Vec<String>,
     bold: Vec<Range<usize>>,
+    /// Shown byte offsets where an external-link arrow (`ROW * 0.55`) stands.
+    arrows: Vec<Vec<usize>>,
     /// The letters of each paragraph that `letters` does not place: code has its
     /// own font and margins, which also move what follows it on its row.
     unplaced: Vec<Range<usize>>,
@@ -78,7 +80,11 @@ impl Page<'_> {
     /// by row, and placed in the note's column the way its direction reads.
     fn letters(&mut self, block: usize) -> Vec<Letter> {
         let area = self.paragraph(block);
-        let (text, bold) = (self.shown[block].clone(), self.bold[block].clone());
+        let (text, bold, arrows) = (
+            self.shown[block].clone(),
+            self.bold[block].clone(),
+            self.arrows[block].clone(),
+        );
         let base = BidiInfo::new(&text, None).paragraphs[0].level;
         self.visual.update(|window, cx| {
             let size = px(BODY_FONT_SIZE);
@@ -174,11 +180,16 @@ impl Page<'_> {
                     }
                     let end = glyphs.get(ix + 1).map_or(line.width(), |next| next.0);
                     let at = range.start + at;
+                    let arrow_count = arrows
+                        .iter()
+                        .filter(|&&arrow| range.contains(&arrow) && at >= arrow)
+                        .count() as f32;
+                    let shift = if base.is_rtl() { -1. } else { 1. } * ROW * 0.55 * arrow_count;
                     letters.push(Letter {
                         at: at..at + letter.len_utf8(),
                         cell: Bounds::from_corners(
-                            point(left + *x, area.top() + ROW * row as f32),
-                            point(left + end, area.top() + ROW * (row + 1) as f32),
+                            point(left + *x + shift, area.top() + ROW * row as f32),
+                            point(left + end + shift, area.top() + ROW * (row + 1) as f32),
                         ),
                         row,
                         rtl: bidi.levels[at - range.start].is_rtl(),
@@ -504,6 +515,7 @@ fn with_page(note: &[String], shown: &[&str], check: impl FnOnce(&mut Page)) {
                     _ => 0..0,
                 })
                 .collect(),
+            arrows: vec![Vec::new(); note.len()],
             unplaced: note
                 .iter()
                 .map(|text| text.find('`').unwrap_or(usize::MAX)..usize::MAX)
@@ -671,8 +683,10 @@ fn drags_select_rows_that_start_in_latin() {
             let next = hebrew + HARBOR.find(' ').unwrap() + 1;
             let at = hebrew - start.len() - 1;
             let below = page.find(0, TOWER).start + 6;
-            // The row starts at its right edge, whatever its first letter is.
-            let first = page.end_of(0, &(at..at + start.len()), false);
+            // The row starts at the leading side of its first character, or
+            // beside the right edge of the column.
+            let first = page.side(0, at, true);
+            let right_margin = point(page.paragraph(0).right() + px(2.), first.y);
             for (name, to, end) in [
                 ("the row", (0, at + row.len() - 2), at + row.len()),
                 ("two words", (0, next - 3), next - 1),
@@ -682,6 +696,13 @@ fn drags_select_rows_that_start_in_latin() {
                 let name = format!("{start}: {name}");
                 page.points(&name, first, 1, to, &[(0, at..end)]);
                 page.points(&format!("{name}, back"), to, 1, first, &[(0, at..end)]);
+                page.points(
+                    &format!("{name}, margin"),
+                    right_margin,
+                    1,
+                    to,
+                    &[(0, at..end)],
+                );
             }
             page.between(&format!("{start}: from above"), (0, 7), (0, next - 1));
             page.between(&format!("{start}: paragraphs"), (0, next), (1, next - 1));
@@ -843,10 +864,8 @@ fn drags_from_clicks_keep_a_word_of_the_other_direction() {
                 phrase.start..phrase.start + first,
                 phrase.end - last..phrase.end,
             ] {
-                // The whole phrase is between the word and the other text on one
-                // of its sides, as it is drawn.
                 let end = text.len();
-                for (to, expected) in [(end - 1, phrase.start..end), (0, 0..phrase.end)] {
+                for (to, expected) in [(end - 1, word.start..end), (0, 0..word.end)] {
                     let name = format!("mixed {block}, {:?} to {to}", &text[word.clone()]);
                     let expected = [(block, expected)];
                     page.click_drag(&name, (block, word.start), 2, (block, to), &expected);
@@ -906,9 +925,14 @@ fn drags_from_one_two_and_three_clicks_in_every_direction() {
                     "latin" => true,
                     _ => !rtl,
                 };
-                // Such a row is one word of the other direction in the paragraph:
-                // a drag that leaves it takes it whole.
-                let other = kind == if rtl { "latin" } else { "hebrew" };
+                // Whether `word` itself is right-to-left: `words[1]` is "dog"
+                // in both `"latin"` and `"mixed"` when `rtl` is true, and
+                // Hebrew in both `"hebrew"` and `"mixed"` when `rtl` is false.
+                let word_rtl = match kind {
+                    "hebrew" => true,
+                    "latin" => false,
+                    _ => !rtl,
+                };
                 let word = &words[1];
                 for count in 1..=3 {
                     for way in ["right", "left", "up", "down"] {
@@ -922,32 +946,27 @@ fn drags_from_one_two_and_three_clicks_in_every_direction() {
                             _ if across && onward => vec![(1, word.start..next.end)],
                             _ if across => vec![(1, next.start..word.end)],
                             "down" => {
-                                let from = if other { row.start } else { word.start };
                                 let (from, to) = if count == 3 {
                                     (0, side.len())
                                 } else {
-                                    (from, near.end)
+                                    (word.start, near.end)
                                 };
                                 vec![(1, from..shown.len()), (2, 0..to)]
                             }
                             _ => {
-                                let to = if other { row.end } else { word.end };
                                 let (from, to) = if count == 3 {
                                     (0, shown.len())
                                 } else {
-                                    (near.start, to)
+                                    (near.start, word.end)
                                 };
                                 vec![(0, from..side.len()), (1, 0..to)]
                             }
                         };
-                        // One click takes the word when the drag crosses it: it
-                        // starts on the far side of it.
-                        let from_left = match way {
-                            "right" => true,
-                            "left" => false,
-                            "down" => !rtl,
-                            _ => rtl,
-                        };
+                        // One click takes the word when the drag starts at its
+                        // logical leading edge (onward/down) or logical
+                        // trailing edge (backward/up).
+                        let extends_forward = if across { onward } else { way == "down" };
+                        let from_left = if extends_forward { !word_rtl } else { word_rtl };
                         let from = if count == 1 {
                             page.end_of(1, word, from_left)
                         } else {
@@ -1013,11 +1032,7 @@ fn drags_keep_a_latin_word_of_code_a_link_or_a_number_in_hebrew() {
                 let name = format!("{block}, {:?} ", word(text, ix));
                 let above = page.middle(block - 1, near[1].start);
                 let below = page.middle(block + 1, near[0].start);
-                // Two numbers are read from the right, one after the other.
-                let taken = match text {
-                    "123 456" => words_of(text, piece.start)[ix].clone(),
-                    _ => piece.clone(),
-                };
+                let taken = words_of(text, piece.start)[ix].clone();
                 let up = [(block - 1, near[1].clone()), (block, 0..taken.end)];
                 let down = [(block, taken.start..end), (block + 1, near[0].clone())];
                 page.points(&(name.clone() + "up"), from, 2, above, &up);
@@ -1039,9 +1054,9 @@ fn drags_keep_a_latin_word_of_code_a_link_or_a_number_in_hebrew() {
                         from,
                         2,
                         first,
-                        &[(3, 0..piece.end)],
+                        &[(3, 0..taken.end)],
                     );
-                    page.points(&(name + "left"), from, 2, last, &[(3, piece.start..end)]);
+                    page.points(&(name + "left"), from, 2, last, &[(3, taken.start..end)]);
                 }
             }
         }
@@ -1159,5 +1174,927 @@ fn find_marks_the_hebrew_it_found() {
             }
         }
         println!("CASE find marks: {:?}", page.failures);
+    });
+}
+
+/// #4580: in a Hebrew line with Latin links and bold text, a mouse selection
+/// across pieces follows the pointer inside the first and last Latin piece
+/// using the browser rule (each Latin piece starts at its left edge and ends at
+/// its right edge; the selection is the single logical range between the anchor
+/// and cursor offsets), copies exact plain and Markdown text to the clipboard,
+/// and leaves LTR lines without Hebrew unchanged.
+#[test]
+fn drags_follow_pointer_inside_latin_words_in_hebrew_line() {
+    let hebrew_note = "\u{5e9}\u{5dc}\u{5d5}\u{5dd} [world](https://example.com) \u{5d6}\u{5d4} [[note|internal link]] \u{5e2}\u{5dd} **bold text** \u{5d5}\u{5d2}\u{5dd}";
+    let hebrew_shown = "\u{5e9}\u{5dc}\u{5d5}\u{5dd} world \u{5d6}\u{5d4} internal link \u{5e2}\u{5dd} bold text \u{5d5}\u{5d2}\u{5dd}";
+    let hebrew_internal_note = "\u{5e9}\u{5dc}\u{5d5}\u{5dd} [world](Note.md) \u{5d6}\u{5d4} [[note|internal link]] \u{5e2}\u{5dd} **bold text** \u{5d5}\u{5d2}\u{5dd}";
+    let ltr_note =
+        "Hello [world](https://example.com) this is [[note|internal link]] with **bold text** too";
+    let ltr_shown = "Hello world this is internal link with bold text too";
+
+    with_page(
+        &[
+            hebrew_note.to_owned(),
+            hebrew_internal_note.to_owned(),
+            ltr_note.to_owned(),
+        ],
+        &[hebrew_shown, hebrew_shown, ltr_shown],
+        |page| {
+            for block in 0..3 {
+                page.bold[block] = page.find(block, "bold text");
+            }
+            page.arrows[0] = vec![page.find(0, "world").end];
+            page.arrows[2] = vec![page.find(2, "world").end];
+
+            // Positive control: our independent letter positions hit the exact
+            // external and internal links on both the Hebrew and LTR lines.
+            for (block, label) in [(0, "hebrew"), (2, "ltr")] {
+                let world = page.find(block, "world");
+                let internal = page.find(block, "internal link");
+                for (offset, target) in [
+                    (world.start, "https://example.com"),
+                    (world.end - 1, "https://example.com"),
+                    (internal.start, "Note.md"),
+                    (internal.end - 1, "Note.md"),
+                ] {
+                    let at = page.middle(block, offset);
+                    page.visual
+                        .simulate_mouse_move(at, None, Modifiers::default());
+                    page.draw();
+                    let reader = page.reader.clone();
+                    let hit = page
+                        .visual
+                        .update(|_, cx| reader.pointer_link_contains(target, cx));
+                    if !hit {
+                        page.failures.push(format!(
+                            "{label} block {block} byte {offset} at {at:?} did not hit {target}"
+                        ));
+                    }
+                }
+                page.leave();
+            }
+
+            let check_clipboard = |page: &mut Page,
+                                   name: &str,
+                                   want_plain: &str,
+                                   want_markdown: Option<&str>| {
+                page.visual.update(|_, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string("sentinel".into()));
+                });
+                page.visual.simulate_keystrokes("ctrl-c");
+                page.draw();
+                let plain = page
+                    .visual
+                    .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                    .unwrap_or_default();
+                if plain != want_plain {
+                    page.failures.push(format!(
+                        "{name}: plain clipboard wanted {want_plain:?}, got {plain:?}"
+                    ));
+                }
+                if let Some(want_md) = want_markdown {
+                    page.visual.update(|_, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string("sentinel".into()));
+                    });
+                    page.visual.simulate_keystrokes("secondary-shift-c");
+                    page.draw();
+                    let md = page
+                        .visual
+                        .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                        .unwrap_or_default();
+                    println!(
+                        "CLIP {name}: plain={plain:?} (want {want_plain:?}), md={md:?} (want {want_md:?})"
+                    );
+                    if md != want_md {
+                        page.failures.push(format!(
+                            "{name}: markdown clipboard wanted {want_md:?}, got {md:?}"
+                        ));
+                    }
+                } else {
+                    println!("CLIP {name}: plain={plain:?} (want {want_plain:?})");
+                }
+            };
+
+            // Inside one piece: exact edges and plain clipboard copy on both RTL and LTR lines.
+            for (block, label) in [(0, "hebrew-ext"), (1, "hebrew-int"), (2, "ltr")] {
+                for piece in ["wo", "ld", "bold", "text"] {
+                    let range = page.find(block, piece);
+                    let start = page.side(block, range.start, true);
+                    let end = page.side(block, range.end - 1, false);
+                    page.deselect();
+                    let before = page.quads();
+                    page.drag(start, end, 1);
+                    page.expect(
+                        &format!("{label} single piece {piece:?}"),
+                        &before,
+                        &[(block, range)],
+                    );
+                    check_clipboard(
+                        page,
+                        &format!("{label} single piece {piece:?}"),
+                        piece,
+                        None,
+                    );
+                }
+            }
+
+            // Pure LTR control line: cross-piece drags from left/middle/right of `world`
+            // to left/middle/right of `bold text`, plus exact clipboard verification.
+            {
+                let world = page.find(2, "world");
+                let bold = page.find(2, "bold text");
+                for (case, from_byte, to_byte, want_plain, want_md) in [
+                    (
+                        "ltr left-of-world to right-of-text",
+                        world.start,
+                        bold.end,
+                        "world this is internal link with bold text",
+                        "[world](https://example.com) this is [internal link](okilum://open/Note.md) with **bold text**",
+                    ),
+                    (
+                        "ltr mid-world to mid-bold-text",
+                        world.start + 2,
+                        bold.start + 4,
+                        "rld this is internal link with bold",
+                        "[rld](https://example.com) this is [internal link](okilum://open/Note.md) with **bold**",
+                    ),
+                    (
+                        "ltr right-of-world to left-of-bold",
+                        world.end,
+                        bold.start,
+                        "this is internal link with",
+                        " this is [internal link](okilum://open/Note.md) with ",
+                    ),
+                ] {
+                    let a = if from_byte == world.end {
+                        page.side(2, world.end - 1, false)
+                    } else {
+                        page.side(2, from_byte, true)
+                    };
+                    let b = if to_byte == bold.start {
+                        page.side(2, bold.start, true)
+                    } else {
+                        page.side(2, to_byte - 1, false)
+                    };
+                    for (dir, p1, p2) in [("forward", a, b), ("backward", b, a)] {
+                        page.deselect();
+                        let before = page.quads();
+                        page.drag(p1, p2, 1);
+                        page.expect(
+                            &format!("{case} ({dir})"),
+                            &before,
+                            &[(2, from_byte..to_byte)],
+                        );
+                        check_clipboard(
+                            page,
+                            &format!("{case} ({dir})"),
+                            want_plain,
+                            Some(want_md),
+                        );
+                    }
+                }
+            }
+
+            // Hebrew lines (#4580): both multi-piece (external link arrow) and single-piece.
+            for (block, label, link_target) in [
+                (0, "hebrew-ext", "https://example.com"),
+                (1, "hebrew-int", "okilum://open/Note.md"),
+            ] {
+                let world = page.find(block, "world");
+                let bold = page.find(block, "bold text");
+
+                // 1) Left edge of `world` (its logical start) to right edge of `text`
+                //    (its logical end): both `world` and `bold text` are selected whole.
+                // 2) Middle of `world` (`rld`) to middle of `bold text` (`bold`):
+                //    follows the pointer inside both Latin pieces (`rld ... bold`).
+                // 3) Right edge of `world` (after `d`) to left edge of `bold` (before `b`):
+                //    selects only the text logically between them (` זה internal link עם `).
+                let md_all = format!(
+                    "[world]({link_target}) \u{5d6}\u{5d4} [internal link](okilum://open/Note.md) \u{5e2}\u{5dd} **bold text**"
+                );
+                let md_mid = format!(
+                    "[rld]({link_target}) \u{5d6}\u{5d4} [internal link](okilum://open/Note.md) \u{5e2}\u{5dd} **bold**"
+                );
+                let md_inner =
+                    " \u{5d6}\u{5d4} [internal link](okilum://open/Note.md) \u{5e2}\u{5dd} "
+                        .to_owned();
+                for (case, from_byte, to_byte, want_plain, want_md) in [
+                    (
+                        "left-of-world to right-of-text",
+                        world.start,
+                        bold.end,
+                        "world \u{5d6}\u{5d4} internal link \u{5e2}\u{5dd} bold text",
+                        md_all,
+                    ),
+                    (
+                        "mid-world to mid-bold-text",
+                        world.start + 2,
+                        bold.start + 4,
+                        "rld \u{5d6}\u{5d4} internal link \u{5e2}\u{5dd} bold",
+                        md_mid,
+                    ),
+                    (
+                        "right-of-world to left-of-bold",
+                        world.end,
+                        bold.start,
+                        "\u{5d6}\u{5d4} internal link \u{5e2}\u{5dd}",
+                        md_inner,
+                    ),
+                ] {
+                    let a = if from_byte == world.end {
+                        page.side(block, world.end - 1, false)
+                    } else {
+                        page.side(block, from_byte, true)
+                    };
+                    let b = if to_byte == bold.start {
+                        page.side(block, bold.start, true)
+                    } else {
+                        page.side(block, to_byte - 1, false)
+                    };
+                    for (dir, p1, p2) in [("forward", a, b), ("backward", b, a)] {
+                        let name = format!("{label} {case} ({dir})");
+                        page.deselect();
+                        let before = page.quads();
+                        page.drag(p1, p2, 1);
+                        page.expect(&name, &before, &[(block, from_byte..to_byte)]);
+                        check_clipboard(page, &name, want_plain, Some(&want_md));
+                    }
+                }
+
+                // 4) Step-by-step pointer sweep across every letter of `world`
+                //    and every letter of `bold text`.
+                let anchor_in_bold = page.side(block, bold.start + 3, false); // after "bold"
+                for step in 0..=5 {
+                    let from_byte = world.start + step;
+                    let p = if step == 5 {
+                        page.side(block, world.end - 1, false)
+                    } else {
+                        page.side(block, from_byte, true)
+                    };
+                    let name = format!("{label} sweep world step {step}");
+                    page.deselect();
+                    let before = page.quads();
+                    page.drag(p, anchor_in_bold, 1);
+                    page.expect(&name, &before, &[(block, from_byte..bold.start + 4)]);
+                    let plain_start = if step == 5 { from_byte + 1 } else { from_byte };
+                    check_clipboard(
+                        page,
+                        &name,
+                        &hebrew_shown[plain_start..bold.start + 4],
+                        None,
+                    );
+                }
+
+                let anchor_in_world = page.side(block, world.start + 2, true); // before "rld"
+                for step in [0usize, 1, 2, 3, 4, 6, 7, 8, 9] {
+                    let to_byte = bold.start + step;
+                    let p = if step == 0 {
+                        page.side(block, bold.start, true)
+                    } else {
+                        page.side(block, to_byte - 1, false)
+                    };
+                    let name = format!("{label} sweep bold-text step {step}");
+                    page.deselect();
+                    let before = page.quads();
+                    page.drag(anchor_in_world, p, 1);
+                    page.expect(&name, &before, &[(block, world.start + 2..to_byte)]);
+                    let plain_end = if step == 0 { to_byte - 1 } else { to_byte };
+                    check_clipboard(page, &name, &hebrew_shown[world.start + 2..plain_end], None);
+                }
+            }
+
+            // Multi-paragraph clipboard check verifying exact `\n` / `\n\n` line endings without trimming.
+            {
+                let bold1 = page.find(1, "bold text");
+                let world2 = page.find(2, "world");
+                let from = page.side(1, bold1.start + 5, true); // before "text" in block 1
+                let to = page.side(2, world2.end - 1, false); // after "world" in block 2
+                page.deselect();
+                let before = page.quads();
+                page.drag(from, to, 1);
+                page.expect(
+                    "multi-paragraph line endings",
+                    &before,
+                    &[(1, bold1.start + 5..hebrew_shown.len()), (2, 0..world2.end)],
+                );
+                check_clipboard(
+                    page,
+                    "multi-paragraph line endings",
+                    "text \u{5d5}\u{5d2}\u{5dd}\nHello world",
+                    Some("**text** \u{5d5}\u{5d2}\u{5dd}\n\nHello [world](https://example.com)"),
+                );
+            }
+        },
+    );
+}
+
+/// Inline code in a Hebrew line is shaped in its own BiDi context (`abc אבג !?`
+/// has an LTR base), so dragging inside the Hebrew run of the code span follows
+/// each letter's true visual direction without misfiring on trailing neutrals.
+#[test]
+fn inline_code_with_mixed_bidi_in_hebrew_row_keeps_its_own_ltr_shaping_base() {
+    let code = "abc \u{5d0}\u{5d1}\u{5d2} !?";
+    let note = format!("\u{5d0}\u{5d1} `{code}` \u{5d2}\u{5d3}");
+    let shown = format!("\u{5d0}\u{5d1} {code} \u{5d2}\u{5d3}");
+    with_page(&[note], &[&shown], |page| {
+        let code_offset = page.find(0, code).start;
+        page.unplaced[0] = code_offset..code_offset + code.len();
+        let area = page.paragraph(0);
+
+        let code_quad = page
+            .quads()
+            .into_iter()
+            .find(|q| area.contains(&q.center()) && q.size.width > px(40.) && q.size.height <= ROW)
+            .expect("painted inline code box");
+
+        // Compute the exact glyph cells of `code` inside its painted box using the real font system.
+        let code_cells: Vec<(Range<usize>, Pixels, Pixels)> = page.visual.update(|window, cx| {
+            let mono = gpui_base::Theme::global(cx).tokens.typography.mono.clone();
+            let mut code_font = font(mono);
+            code_font.fallbacks = window.text_style().font_fallbacks;
+            code_font.features = FontFeatures(vec![("calt".into(), 0)].into());
+            let code_run = TextRun {
+                len: code.len(),
+                font: code_font,
+                color: black(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let line = window.text_system().shape_line(
+                code.to_owned().into(),
+                px(BODY_FONT_SIZE * 0.875),
+                &[code_run],
+                None,
+            );
+            assert!(
+                (code_quad.size.width - (line.width() + px(8.))).abs() < px(1.),
+                "shaped code width {:?} + 8px padding must match painted code box {:?}",
+                line.width(),
+                code_quad.size.width
+            );
+            let code_left = code_quad.left() + (code_quad.size.width - line.width()) * 0.5;
+            let mut glyphs: Vec<_> = line
+                .runs
+                .iter()
+                .flat_map(|run| &run.glyphs)
+                .map(|g| (g.position.x, g.index))
+                .collect();
+            glyphs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            glyphs
+                .iter()
+                .enumerate()
+                .map(|(ix, &(x, at))| {
+                    let ch = code[at..].chars().next().unwrap();
+                    let next_x = glyphs.get(ix + 1).map_or(line.width(), |next| next.0);
+                    (
+                        code_offset + at..code_offset + at + ch.len_utf8(),
+                        code_left + x,
+                        code_left + next_x,
+                    )
+                })
+                .collect()
+        });
+
+        let y = area.top() + ROW * 0.5;
+        let cell_of = |byte: usize| {
+            code_cells
+                .iter()
+                .find(|(r, _, _)| r.start == byte)
+                .unwrap_or_else(|| panic!("code cell at byte {byte}"))
+        };
+        let right_half = |byte: usize| {
+            let (_, left, right) = cell_of(byte);
+            point(*right - (*right - *left) * 0.2, y)
+        };
+        let left_half = |byte: usize| {
+            let (_, left, right) = cell_of(byte);
+            point(*left + (*right - *left) * 0.2, y)
+        };
+
+        let alef = code_offset + code.find('\u{5d0}').unwrap();
+        let bet = code_offset + code.find('\u{5d1}').unwrap();
+        let gimel = code_offset + code.find('\u{5d2}').unwrap();
+        let bang = code_offset + code.find('!').unwrap();
+        let qmark = code_offset + code.find('?').unwrap();
+
+        // Reviewer regression case: dragging from the right half of `ב` to the
+        // right half of neighboring `א` inside inline code selects `א` (not `ב`).
+        let assert_copied =
+            |page: &mut Page, label: &str, a: Point<Pixels>, b: Point<Pixels>, want: &str| {
+                for (dir, p1, p2) in [("forward", a, b), ("backward", b, a)] {
+                    page.deselect();
+                    page.drag(p1, p2, 1);
+                    let reader = page.reader.clone();
+                    let selected = page.visual.update(|_, cx| reader.selected_text(cx));
+                    let want_selected = format!("{want}\n");
+                    if selected != want_selected {
+                        page.failures.push(format!(
+                            "{label} ({dir}): selected wanted {want_selected:?}, got {selected:?}"
+                        ));
+                    }
+                    page.visual.update(|_, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string("sentinel".into()));
+                    });
+                    page.visual.simulate_keystrokes("ctrl-c");
+                    page.draw();
+                    let copied = page
+                        .visual
+                        .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                        .unwrap_or_default();
+                    if copied != want {
+                        page.failures.push(format!(
+                            "{label} ({dir}): clipboard wanted {want:?}, got {copied:?}"
+                        ));
+                    }
+                }
+            };
+
+        assert_copied(
+            page,
+            "right-of-bet to right-of-alef",
+            right_half(bet),
+            right_half(alef),
+            "\u{5d0}",
+        );
+        assert_copied(
+            page,
+            "right-of-gimel to right-of-bet",
+            right_half(gimel),
+            right_half(bet),
+            "\u{5d1}",
+        );
+        assert_copied(
+            page,
+            "left-of-gimel to right-of-gimel",
+            left_half(gimel),
+            right_half(gimel),
+            "\u{5d2}",
+        );
+        assert_copied(
+            page,
+            "trailing punctuation !?",
+            left_half(bang),
+            right_half(qmark),
+            "!?",
+        );
+    });
+}
+
+/// Inline code horizontal padding (`4 px` on each side) must not widen the
+/// first or last glyph cell and shift its hit-test midpoint outward by `2 px`.
+#[test]
+fn inline_code_outer_letters_keep_exact_midpoints_in_hebrew_row() {
+    let ltr_code = "abc";
+    let rtl_code = "\u{5d2}\u{5d3}\u{5d4}";
+    let notes = [
+        format!("\u{5d0}\u{5d1} `{ltr_code}` \u{5d2}\u{5d3}"),
+        format!("\u{5d0}\u{5d1} `{rtl_code}` \u{5d5}\u{5d6}"),
+    ];
+    let shown = [
+        format!("\u{5d0}\u{5d1} {ltr_code} \u{5d2}\u{5d3}"),
+        format!("\u{5d0}\u{5d1} {rtl_code} \u{5d5}\u{5d6}"),
+    ];
+    with_page(&notes, &[&shown[0], &shown[1]], |page| {
+        for (block, code) in [(0, ltr_code), (1, rtl_code)] {
+            let code_offset = page.find(block, code).start;
+            page.unplaced[block] = code_offset..code_offset + code.len();
+        }
+
+        let measure_code_cells = |page: &mut Page,
+                                  block: usize,
+                                  code: &str|
+         -> (Bounds<Pixels>, Vec<(char, Pixels, Pixels)>) {
+            let area = page.paragraph(block);
+            let code_quad = page
+                .quads()
+                .into_iter()
+                .find(|q| {
+                    area.contains(&q.center()) && q.size.width > px(12.) && q.size.height <= ROW
+                })
+                .unwrap_or_else(|| panic!("painted inline code box in block {block}"));
+            let cells = page.visual.update(|window, cx| {
+                let mono = gpui_base::Theme::global(cx).tokens.typography.mono.clone();
+                let mut code_font = font(mono);
+                code_font.fallbacks = window.text_style().font_fallbacks;
+                let code_run = TextRun {
+                    len: code.len(),
+                    font: code_font,
+                    color: black(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let line = window.text_system().shape_line(
+                    code.to_owned().into(),
+                    px(BODY_FONT_SIZE * 0.875),
+                    &[code_run],
+                    None,
+                );
+                assert!(
+                    (code_quad.size.width - (line.width() + px(8.))).abs() < px(1.),
+                    "shaped code width {:?} + 8px padding must match painted code box {:?}",
+                    line.width(),
+                    code_quad.size.width
+                );
+                let code_left = code_quad.left() + (code_quad.size.width - line.width()) * 0.5;
+                let mut glyphs: Vec<_> = line
+                    .runs
+                    .iter()
+                    .flat_map(|run| &run.glyphs)
+                    .map(|g| (g.position.x, g.index))
+                    .collect();
+                glyphs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+                glyphs
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, &(x, at))| {
+                        let ch = code[at..].chars().next().unwrap();
+                        let next_x = glyphs.get(ix + 1).map_or(line.width(), |next| next.0);
+                        (ch, code_left + x, code_left + next_x)
+                    })
+                    .collect()
+            });
+            (code_quad, cells)
+        };
+
+        let assert_copied =
+            |page: &mut Page, label: &str, a: Point<Pixels>, b: Point<Pixels>, want: &str| {
+                for (dir, p1, p2) in [("forward", a, b), ("backward", b, a)] {
+                    page.deselect();
+                    page.drag(p1, p2, 1);
+                    let reader = page.reader.clone();
+                    let selected = page.visual.update(|_, cx| reader.selected_text(cx));
+                    let want_selected = format!("{want}\n");
+                    if selected != want_selected {
+                        page.failures.push(format!(
+                            "{label} ({dir}): selected wanted {want_selected:?}, got {selected:?}"
+                        ));
+                    }
+                    page.visual.update(|_, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string("sentinel".into()));
+                    });
+                    page.visual.simulate_keystrokes("ctrl-c");
+                    page.draw();
+                    let copied = page
+                        .visual
+                        .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                        .unwrap_or_default();
+                    if copied != want {
+                        page.failures.push(format!(
+                            "{label} ({dir}): clipboard wanted {want:?}, got {copied:?}"
+                        ));
+                    }
+                }
+            };
+
+        // Block 0: `אב `abc` גד` — LTR outer letters `a` (left) and `c` (right).
+        let (ltr_quad, ltr_cells) = measure_code_cells(page, 0, ltr_code);
+        let y0 = page.paragraph(0).top() + ROW * 0.5;
+        let ltr_at = |target: char, frac_from_left: f32| {
+            let &(_, left, right) = ltr_cells
+                .iter()
+                .find(|&&(ch, _, _)| ch == target)
+                .unwrap_or_else(|| panic!("glyph {target:?}"));
+            point(left + (right - left) * frac_from_left, y0)
+        };
+
+        assert_copied(
+            page,
+            "ltr code: 40% of `a` to end of `b`",
+            ltr_at('a', 0.4),
+            ltr_at('b', 0.8),
+            "ab",
+        );
+        assert_copied(
+            page,
+            "ltr code: 60% of `a` to end of `b`",
+            ltr_at('a', 0.6),
+            ltr_at('b', 0.8),
+            "b",
+        );
+        assert_copied(
+            page,
+            "ltr code: start of `b` to 60% of `c` (40% from right edge)",
+            ltr_at('b', 0.2),
+            ltr_at('c', 0.6),
+            "bc",
+        );
+        assert_copied(
+            page,
+            "ltr code: start of `b` to 40% of `c` (60% from right edge)",
+            ltr_at('b', 0.2),
+            ltr_at('c', 0.4),
+            "b",
+        );
+        assert_copied(
+            page,
+            "ltr code: left 4px padding to end of `b`",
+            point(ltr_quad.left() + px(1.), y0),
+            ltr_at('b', 0.8),
+            "ab",
+        );
+        assert_copied(
+            page,
+            "ltr code: start of `b` to right 4px padding",
+            ltr_at('b', 0.2),
+            point(ltr_quad.right() - px(1.), y0),
+            "bc",
+        );
+
+        // Block 1: `אב `גדה` וז` — RTL outer letters `ה` (leftmost) and `ג` (rightmost).
+        let (rtl_quad, rtl_cells) = measure_code_cells(page, 1, rtl_code);
+        let y1 = page.paragraph(1).top() + ROW * 0.5;
+        let rtl_at = |target: char, frac_from_left: f32| {
+            let &(_, left, right) = rtl_cells
+                .iter()
+                .find(|&&(ch, _, _)| ch == target)
+                .unwrap_or_else(|| panic!("glyph {target:?}"));
+            point(left + (right - left) * frac_from_left, y1)
+        };
+
+        assert_copied(
+            page,
+            "rtl code: 40% inward from right edge of `ג` to trailing side of `ד`",
+            rtl_at('\u{5d2}', 0.6),
+            rtl_at('\u{5d3}', 0.2),
+            "\u{5d2}\u{5d3}",
+        );
+        assert_copied(
+            page,
+            "rtl code: 60% inward from right edge of `ג` to trailing side of `ד`",
+            rtl_at('\u{5d2}', 0.4),
+            rtl_at('\u{5d3}', 0.2),
+            "\u{5d3}",
+        );
+        assert_copied(
+            page,
+            "rtl code: leading side of `ד` to 40% inward from left edge of `ה`",
+            rtl_at('\u{5d3}', 0.8),
+            rtl_at('\u{5d4}', 0.4),
+            "\u{5d3}\u{5d4}",
+        );
+        assert_copied(
+            page,
+            "rtl code: leading side of `ד` to 60% inward from left edge of `ה`",
+            rtl_at('\u{5d3}', 0.8),
+            rtl_at('\u{5d4}', 0.6),
+            "\u{5d3}",
+        );
+        assert_copied(
+            page,
+            "rtl code: right 4px padding to trailing side of `ד`",
+            point(rtl_quad.right() - px(1.), y1),
+            rtl_at('\u{5d3}', 0.2),
+            "\u{5d2}\u{5d3}",
+        );
+        assert_copied(
+            page,
+            "rtl code: leading side of `ד` to left 4px padding",
+            rtl_at('\u{5d3}', 0.8),
+            point(rtl_quad.left() + px(1.), y1),
+            "\u{5d3}\u{5d4}",
+        );
+    });
+}
+
+/// Touch selection handles sit at the logical start and logical end of the
+/// selected range (`"אב cat dog גד"`, selecting from `"ca|t"` to `"|ד"` places
+/// the start handle after `"ca"`, not after `"dog"`).
+#[test]
+fn touch_handles_sit_at_logical_endpoints_in_mixed_hebrew_line() {
+    let shown = "\u{5d0}\u{5d1} cat dog \u{5d2}\u{5d3}";
+    let notes = [
+        shown.to_owned(),
+        "\u{5d0}\u{5d1} **cat dog** \u{5d2}\u{5d3}".to_owned(),
+    ];
+    with_page(&notes, &[shown, shown], |page| {
+        page.bold[1] = page.find(1, "cat dog");
+        for (block, label) in [(0, "plain"), (1, "bold")] {
+            let letters = page.letters(block);
+            let cell_at = |byte: usize| {
+                letters
+                    .iter()
+                    .find(|l| l.at.contains(&byte))
+                    .unwrap_or_else(|| panic!("letter at byte {byte}"))
+                    .cell
+            };
+            let t_byte = shown.find('t').unwrap();
+            let g_byte = shown.find('g').unwrap();
+            let gimel_byte = shown.find('\u{5d2}').unwrap();
+            let t_cell = cell_at(t_byte);
+            let g_cell = cell_at(g_byte);
+            let gimel_cell = cell_at(gimel_byte);
+
+            page.deselect();
+            let tap = t_cell.center();
+            for phase in [TouchPhase::Started, TouchPhase::Ended] {
+                page.visual.simulate_event(LongPressEvent {
+                    phase,
+                    start_position: tap,
+                    position: tap,
+                });
+                page.draw();
+            }
+            let start_handle = page
+                .visual
+                .update(|window, cx| gpui_base::TextSelection::touch_selection(window, cx))
+                .expect("touch selection after long press")
+                .start();
+            page.visual.update(|window, cx| {
+                gpui_base::TextSelection::begin_edge_drag(
+                    gpui_base::SelectionEdge::Start,
+                    start_handle.origin,
+                    window,
+                    cx,
+                );
+                gpui_base::TextSelection::update_edge_drag(
+                    point(t_cell.left() + px(0.5), start_handle.origin.y),
+                    window,
+                    cx,
+                );
+                gpui_base::TextSelection::end_edge_drag(window, cx);
+            });
+            page.draw();
+
+            let end_handle = page
+                .visual
+                .update(|window, cx| gpui_base::TextSelection::touch_selection(window, cx))
+                .expect("touch selection after start drag")
+                .end();
+            page.visual.update(|window, cx| {
+                gpui_base::TextSelection::begin_edge_drag(
+                    gpui_base::SelectionEdge::End,
+                    end_handle.origin,
+                    window,
+                    cx,
+                );
+                gpui_base::TextSelection::update_edge_drag(
+                    point(gimel_cell.left() + px(0.5), end_handle.origin.y),
+                    window,
+                    cx,
+                );
+                gpui_base::TextSelection::end_edge_drag(window, cx);
+            });
+            page.draw();
+
+            let reader = page.reader.clone();
+            let selected = page.visual.update(|_, cx| reader.selected_text(cx));
+            if selected != "t dog \u{5d2}\n" {
+                page.failures.push(format!(
+                    "{label}: selected wanted \"t dog \\u{{5d2}}\\n\", got {selected:?}"
+                ));
+            }
+            let snapshot = page
+                .visual
+                .update(|window, cx| gpui_base::TextSelection::touch_selection(window, cx))
+                .expect("touch selection handles active");
+            if (snapshot.start().left() - t_cell.left()).abs() > px(1.5) {
+                page.failures.push(format!(
+                    "{label}: start handle wanted ca|t ({:?}), got {:?} (after dog is {:?})",
+                    t_cell.left(),
+                    snapshot.start().left(),
+                    g_cell.right()
+                ));
+            }
+            if (snapshot.end().left() - gimel_cell.left()).abs() > px(1.5) {
+                page.failures.push(format!(
+                    "{label}: end handle wanted |ד ({:?}), got {:?}",
+                    gimel_cell.left(),
+                    snapshot.end().left()
+                ));
+            }
+        }
+    });
+}
+
+/// A long paragraph with hundreds of styled Latin pieces and one Hebrew word at
+/// the end keeps pure-Latin rows on the fast path while still selecting
+/// accurately on the Latin rows, on the trailing Hebrew row, and across them.
+#[test]
+fn long_mixed_paragraph_with_trailing_hebrew_selects_and_measures_mouse_move() {
+    // 140 clauses × 3 styled pieces (`plain `, `[linkN](Note.md)`, ` **boldN** `) ≈ 420 pieces,
+    // followed by one Hebrew phrase at the end.
+    let mut md = String::new();
+    let mut shown = String::new();
+    for i in 0..140 {
+        md.push_str(&format!(
+            "alpha{i:03} [link{i:03}](Note.md) **bold{i:03}** "
+        ));
+        shown.push_str(&format!("alpha{i:03} link{i:03} bold{i:03} "));
+    }
+    md.push_str("\u{5e9}\u{5dc}\u{5d5}\u{5dd} [world](Note.md) \u{5e2}\u{5d5}\u{5dc}\u{5dd}");
+    shown.push_str("\u{5e9}\u{5dc}\u{5d5}\u{5dd} world \u{5e2}\u{5d5}\u{5dc}\u{5dd}");
+
+    with_page(&[md], &[&shown], |page| {
+        let area = page.paragraph(0);
+        let top_y = area.top() + ROW * 0.5;
+        let bottom_y = area.bottom() - ROW * 0.5;
+
+        // Warm up mouse down on the first (pure-Latin) row, then time 40 single
+        // mouse-move + frame-draw updates across the pure-Latin rows and 40
+        // updates ending on the trailing Hebrew row.
+        let down = point(area.left() + px(24.), top_y);
+        page.press(down, 1);
+        page.draw();
+
+        let measure_moves = |page: &mut Page, y: Pixels| -> (std::time::Duration, Vec<u128>) {
+            let mut samples_us = Vec::with_capacity(40);
+            let total_start = std::time::Instant::now();
+            for step in 1..=40 {
+                let x = area.left() + px(30. + step as f32 * 8.);
+                let t0 = std::time::Instant::now();
+                page.visual.simulate_mouse_move(
+                    point(x, y),
+                    MouseButton::Left,
+                    Modifiers::default(),
+                );
+                page.visual.run_until_parked();
+                page.visual.update(|window, cx| {
+                    window.simulate_next_frame(cx);
+                    window.draw(cx).clear(cx);
+                });
+                samples_us.push(t0.elapsed().as_micros());
+            }
+            let total = total_start.elapsed();
+            samples_us.sort_unstable();
+            (total, samples_us)
+        };
+
+        let (latin_total, latin_us) = measure_moves(page, top_y + ROW * 3.);
+        let (bidi_total, bidi_us) = measure_moves(page, bottom_y);
+        page.release(point(area.left() + px(350.), bottom_y), 1);
+
+        let reader = page.reader.clone();
+        let selected = page.visual.update(|_, cx| reader.selected_text(cx));
+        if !selected.contains("link001") || !selected.contains("\u{5e9}\u{5dc}\u{5d5}\u{5dd}") {
+            page.failures.push(format!(
+                "cross-row selection in 420-piece paragraph missed expected content: len={}",
+                selected.len()
+            ));
+        }
+
+        println!(
+            "TIMING_4580_MIXED_TAIL latin_row_move: n=40 mean_us={} median_us={} p95_us={} total_ms={:.2}; \
+             trailing_bidi_row_move: n=40 mean_us={} median_us={} p95_us={} total_ms={:.2}",
+            latin_total.as_micros() / 40,
+            latin_us[20],
+            latin_us[38],
+            latin_total.as_secs_f64() * 1000.0,
+            bidi_total.as_micros() / 40,
+            bidi_us[20],
+            bidi_us[38],
+            bidi_total.as_secs_f64() * 1000.0,
+        );
+    });
+
+    // Also measure a 420-piece paragraph where every row mixes Hebrew and Latin pieces,
+    // exercising once-per-move endpoint resolution vs once-per-piece.
+    let mut all_bidi_md = String::new();
+    let mut all_bidi_shown = String::new();
+    for i in 0..140 {
+        all_bidi_md.push_str(&format!(
+            "\u{5e9}\u{5dc}\u{5d5}\u{5dd} [link{i:03}](Note.md) **bold{i:03}** "
+        ));
+        all_bidi_shown.push_str(&format!(
+            "\u{5e9}\u{5dc}\u{5d5}\u{5dd} link{i:03} bold{i:03} "
+        ));
+    }
+    with_page(&[all_bidi_md], &[all_bidi_shown.trim_end()], |page| {
+        let area = page.paragraph(0);
+        let top_y = area.top() + ROW * 0.5;
+        let mid_y = area.top() + ROW * 10.5;
+        let down = point(area.right() - px(30.), top_y);
+        page.press(down, 1);
+        page.draw();
+
+        let mut samples_us = Vec::with_capacity(40);
+        let total_start = std::time::Instant::now();
+        for step in 1..=40 {
+            let x = area.right() - px(30. + step as f32 * 8.);
+            let t0 = std::time::Instant::now();
+            page.visual.simulate_mouse_move(
+                point(x, mid_y),
+                MouseButton::Left,
+                Modifiers::default(),
+            );
+            page.visual.run_until_parked();
+            page.visual.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+            samples_us.push(t0.elapsed().as_micros());
+        }
+        let total = total_start.elapsed();
+        samples_us.sort_unstable();
+        page.release(point(area.right() - px(350.), mid_y), 1);
+
+        println!(
+            "TIMING_4580_ALL_BIDI bidi_420_pieces_move: n=40 mean_us={} median_us={} p95_us={} total_ms={:.2}",
+            total.as_micros() / 40,
+            samples_us[20],
+            samples_us[38],
+            total.as_secs_f64() * 1000.0,
+        );
     });
 }
