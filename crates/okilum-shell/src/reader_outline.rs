@@ -119,8 +119,15 @@ impl Reader {
                     this.outline_list
                         .reset_with_uniform_height(entry_count, px(OUTLINE_ROW_HEIGHT));
                 }
-                if labels_changed {
-                    cx.notify();
+                if labels_changed && this.panels.backlinks {
+                    // Only the right panel displays the outline; notifying the
+                    // whole Reader rebuilds both side panels and the editor
+                    // shell on the first heading edit (#3564).
+                    if let Some(panel) = this.side_panels[1].clone() {
+                        panel.update(cx, |_, cx| cx.notify());
+                    } else {
+                        cx.notify();
+                    }
                 }
                 true
             }) else {
