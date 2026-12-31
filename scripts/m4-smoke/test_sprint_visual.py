@@ -310,6 +310,31 @@ class SprintVisualToolVsBuildFailureTests(unittest.TestCase):
             self.assertIn("could not list windows", payload["reason"])
             self.assertEqual(status_file.read_text(encoding="utf-8").splitlines()[0], "TOOL_ERROR")
 
+    def test_one_failed_search_does_not_hide_a_build_without_window(self):
+        def searches(failures_at_end):
+            clock = {"now": 0.0}
+
+            def search(_helper, _pid):
+                clock["now"] += 1.0
+                return None if clock["now"] > 10 - failures_at_end else {"found": False}
+
+            return clock, search
+
+        for failures, status in ((1, "FAILED"), (2, "FAILED"), (3, "TOOL_ERROR")):
+            with self.subTest(failures), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                helper = _make_fake_helper(root)
+                app = _make_fake_app(root, write_trace=True)
+                clock, search = searches(failures)
+                with patch.object(sprint_visual, "other_okilum_running", return_value=False), \
+                        patch.object(sprint_visual, "is_screen_locked", return_value=False), \
+                        patch.object(sprint_visual, "find_window_by_pid", side_effect=search), \
+                        patch.object(sprint_visual.time, "monotonic", side_effect=lambda: clock["now"]):
+                    _code, payload = sprint_visual.run_visual_check(
+                        app, "918", explicit_helper=helper, timeout_s=10.0
+                    )
+                self.assertEqual(payload["status"], status)
+
     def test_screen_lock_ends_the_wait_for_a_window_early(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

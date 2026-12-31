@@ -159,7 +159,7 @@ def query_screen_lock(helper: Path) -> Optional[Dict[str, bool]]:
             [str(helper), "--screen-locked"],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=3,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -543,7 +543,10 @@ def run_visual_check(
         with isolated_process(executable, home, profile) as process:
             window_info: Dict[str, Any] = {"found": False}
             first_frame_ready = False
-            window_search_failed = False
+            # One failed search after good answers does not excuse a build without
+            # a window; no answer at all, or three failures in a row, is the tool.
+            window_answered = False
+            failed_searches = 0
             next_lock_look = started + 1.0
             while time.monotonic() - started < timeout_s:
                 if time.monotonic() >= next_lock_look:
@@ -579,7 +582,8 @@ def run_visual_check(
 
                 if first_frame_ready:
                     answer = find_window_by_pid(helper, process.pid)
-                    window_search_failed = answer is None
+                    failed_searches = failed_searches + 1 if answer is None else 0
+                    window_answered = window_answered or answer is not None
                     win = answer or {}
                     w = float(win.get("w") or 0.0)
                     h = float(win.get("h") or 0.0)
@@ -597,7 +601,7 @@ def run_visual_check(
                         evidence_dir=evidence_dir,
                         status_file=status_file,
                     )
-                if window_search_failed:
+                if failed_searches and (not window_answered or failed_searches >= 3):
                     return _finish_tool_error(
                         base_result,
                         "the helper could not list windows",
