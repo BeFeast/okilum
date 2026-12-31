@@ -1,0 +1,452 @@
+--- a/crates/base/src/text/format/markdown.rs
++++ b/crates/base/src/text/format/markdown.rs
+@@ -43,14 +43,14 @@
+ /// 10,000-line note takes several times longer than four quarters of it), so
+ /// a long document is parsed as consecutive chunks, in parallel, whose trees
+ /// are joined with their positions shifted back into the whole source. The
+-/// result is the tree a single parse produces: see [`chunk_starts`] for why
++/// result is the tree a single parse produces: see [`chunk_plan`] for why
+ /// each cut is safe. A panic in a chunk's parser reaches [`to_mdast`] as one
+ /// in a single parse would.
+ fn chunked_to_mdast(
+     source: &str,
+     options: &ParseOptions,
+ ) -> Result<Node, markdown::message::Message> {
+-    let starts = chunk_starts(source, options);
++    let (starts, mut definitions) = chunk_plan(source, options);
+     if starts.len() < 2 {
+         return markdown::to_mdast(source, options);
+     }
+@@ -67,10 +67,16 @@
+         .min(chunks.len());
+     let per_thread = chunks.len().div_ceil(threads);
+     // MDX parse callbacks are not `Sync`; chunked documents never use MDX
+-    // (see `chunk_starts`), so every thread gets the same plain options.
++    // (see `chunk_plan`), so every thread gets the same plain options.
+     let constructs = &options.constructs;
+     let single_tilde = options.gfm_strikethrough_single_tilde;
+     let single_dollar = options.math_text_single_dollar;
++    if !definitions.is_empty() {
++        // End the prefix with a block that cannot absorb any chunk content.
++        definitions.push_str("---\n\n");
++    }
++    let definition_lines = line_endings(&definitions);
++    let definitions = definitions.as_str();
+     let parse = move |group: &[(usize, usize, &str)]| {
+         let options = ParseOptions {
+             constructs: constructs.clone(),
+@@ -82,7 +88,24 @@
+         group
+             .iter()
+             .map(|&(start, lines, chunk)| {
+-                let mut node = markdown::to_mdast(chunk, &options)?;
++                let mut node = if definitions.is_empty() {
++                    markdown::to_mdast(chunk, &options)?
++                } else {
++                    let mut node = markdown::to_mdast(&format!("{definitions}{chunk}"), &options)?;
++                    let Node::Root(root) = &mut node else {
++                        unreachable!("to_mdast returns a root");
++                    };
++                    root.children.retain(|child| {
++                        child
++                            .position()
++                            .is_none_or(|pos| pos.start.offset >= definitions.len())
++                    });
++                    if let Some(position) = &mut root.position {
++                        position.start = Point::new(definition_lines + 1, 1, definitions.len());
++                    }
++                    remove_definition_offset(&mut node, definition_lines, definitions.len());
++                    node
++                };
+                 // Every chunk starts a line: only lines and offsets move.
+                 shift_positions(&mut node, &Point::new(lines + 1, 1, start));
+                 Ok(node)
+@@ -128,6 +151,21 @@
+     }))
+ }
+
++// Every retained position belongs to the original chunk after the prefix.
++fn remove_definition_offset(node: &mut Node, lines: usize, bytes: usize) {
++    if let Some(position) = node.position_mut() {
++        for point in [&mut position.start, &mut position.end] {
++            point.line -= lines;
++            point.offset -= bytes;
++        }
++    }
++    if let Some(children) = node.children_mut() {
++        for child in children {
++            remove_definition_offset(child, lines, bytes);
++        }
++    }
++}
++
+ /// Line endings as markdown-rs counts them: `\n`, `\r\n` and a lone `\r`.
+ fn line_endings(text: &str) -> usize {
+     let bytes = text.as_bytes();
+@@ -136,6 +174,11 @@
+         .enumerate()
+         .filter(|&(i, &b)| b == b'\n' || (b == b'\r' && bytes.get(i + 1) != Some(&b'\n')))
+         .count()
++}
++
++#[cfg(test)]
++fn chunk_starts(source: &str, options: &ParseOptions) -> Vec<usize> {
++    chunk_plan(source, options).0
+ }
+
+ /// Byte offsets where a long document can be parsed independently; the first
+@@ -150,13 +193,16 @@
+ /// document; this is only sound when every fence-like line is itself in
+ /// column 0 (a fence inside a list item or block quote could otherwise hide a
+ /// top-level fence), so any other fence-like line disables chunking. HTML
+-/// blocks that can span blank lines, document-wide definitions (link
+-/// references and footnotes, `]:`) and MDX or front matter also disable it,
+-/// so they keep the single-parse result.
+-fn chunk_starts(source: &str, options: &ParseOptions) -> Vec<usize> {
++/// blocks that can span blank lines disable chunking except for isolated
++/// top-level comments, whose closing line is found before looking for cuts.
++/// Isolated definitions are copied into every chunk so inline references
++/// resolve anywhere in the document. Other definition shapes, MDX and front
++/// matter keep the single-parse path.
++fn chunk_plan(source: &str, options: &ParseOptions) -> (Vec<usize>, String) {
++    let whole = || (vec![0], String::new());
+     let mut starts = vec![0];
+     if source.len() < 2 * PARSE_CHUNK_BYTES {
+-        return starts;
++        return whole();
+     }
+     let constructs = &options.constructs;
+     if !constructs.html_flow
+@@ -167,34 +213,69 @@
+         || constructs.mdx_esm
+         || constructs.frontmatter
+     {
+-        return starts;
+-    }
+-    if source.contains("]:") || source.contains("<!") || source.contains("<?") {
+-        return starts;
++        return whole();
++    }
++    if source.contains('\u{feff}') || source.contains("<?") {
++        return whole();
+     }
+     if source.match_indices('<').any(|(at, _)| {
+         let tail = &source.as_bytes()[at..];
+-        ["<script", "<pre", "<style", "<textarea"].iter().any(|tag| {
+-            tail.get(..tag.len())
+-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(tag.as_bytes()))
+-        })
++        ["<script", "<pre", "<style", "<textarea"]
++            .iter()
++            .any(|tag| {
++                tail.get(..tag.len())
++                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(tag.as_bytes()))
++            })
+     }) {
+-        return starts;
++        return whole();
+     }
+
+     let math = constructs.math_flow;
++    let mut definitions = String::new();
++    let mut in_comment = false;
+     let mut fence: Option<(u8, usize)> = None;
+     let mut in_html_block = false;
+     let mut previous_blank = true;
+     let mut line_start = 0;
+     let bytes = source.as_bytes();
+     while line_start < bytes.len() {
+-        let mut line_end = line_start;
+-        while line_end < bytes.len() && bytes[line_end] != b'\n' && bytes[line_end] != b'\r' {
+-            line_end += 1;
+-        }
+-        let line = &source[line_start..line_end];
+-        let blank = line.bytes().all(|b| b == b' ' || b == b'\t');
++        let (line, next_line) = markdown_line(source, line_start);
++        let blank = is_blank(line);
++        if in_comment || line.contains("<!") {
++            if !in_comment && (fence.is_some() || !previous_blank || !line.starts_with("<!--")) {
++                return whole();
++            }
++            // Short comments such as <!--> have parser-specific closers.
++            // Require the conventional closer and no trailing syntax.
++            let content = if in_comment { line } else { &line[4..] };
++            if !in_comment && (content.starts_with('>') || content.starts_with("->")) {
++                return whole();
++            }
++            in_comment = match content.split_once("-->") {
++                Some((_, rest)) if is_blank(rest) => false,
++                Some(_) => return whole(),
++                None => true,
++            };
++            previous_blank = false;
++            line_start = next_line;
++            continue;
++        }
++
++        if line.contains("]:") && fence.is_none() {
++            if !previous_blank || !line.starts_with('[') {
++                return whole();
++            }
++            let budget = PARSE_CHUNK_BYTES - definitions.len();
++            let Some((block, end)) = definition_block(source, line_start, budget, options) else {
++                return whole();
++            };
++            definitions.push_str(block);
++            definitions.push_str("\n\n");
++            previous_blank = false;
++            line_start = end;
++            continue;
++        }
++
+         if blank {
+             in_html_block = false;
+         } else if fence.is_none() && !in_html_block && starts_html_block(line) {
+@@ -207,7 +288,7 @@
+         if container_fence || (in_html_block && marker.is_some()) {
+             // A fence that is indented, inside a container, or inside an HTML
+             // block (where it belongs to the HTML block, not a code/math fence).
+-            return vec![0];
++            return whole();
+         }
+         match (fence, marker) {
+             (Some((ch, len)), Some((mch, mlen, info))) => {
+@@ -239,15 +320,69 @@
+         }
+         previous_blank = blank;
+
+-        line_start = line_end;
+-        if bytes.get(line_start) == Some(&b'\r') {
+-            line_start += 1;
+-        }
+-        if bytes.get(line_start) == Some(&b'\n') {
+-            line_start += 1;
+-        }
+-    }
+-    starts
++        line_start = next_line;
++    }
++    if in_comment {
++        return whole();
++    }
++    (starts, definitions)
++}
++
++fn markdown_line(source: &str, start: usize) -> (&str, usize) {
++    let bytes = source.as_bytes();
++    let mut end = start;
++    while end < bytes.len() && !matches!(bytes[end], b'\r' | b'\n') {
++        end += 1;
++    }
++    let mut next = end;
++    if bytes.get(next) == Some(&b'\r') {
++        next += 1;
++    }
++    if bytes.get(next) == Some(&b'\n') {
++        next += 1;
++    }
++    (&source[start..end], next)
++}
++
++fn is_blank(line: &str) -> bool {
++    line.bytes().all(|b| matches!(b, b' ' | b'\t'))
++}
++
++/// Validate a blank-delimited group with the same parser as the chunks.
++fn definition_block<'a>(
++    source: &'a str,
++    start: usize,
++    budget: usize,
++    options: &ParseOptions,
++) -> Option<(&'a str, usize)> {
++    let mut next = start;
++    let mut end = start;
++    while next < source.len() {
++        let (line, after) = markdown_line(source, next);
++        if is_blank(line) {
++            break;
++        }
++        end = next + line.len();
++        if end - start + 2 > budget || line.contains("<!") {
++            return None;
++        }
++        next = after;
++    }
++    let block = &source[start..end];
++    let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++        markdown::to_mdast(block, options)
++    }));
++    match parsed {
++        Ok(Ok(Node::Root(root)))
++            if !root.children.is_empty()
++                && root.children.iter().all(|node| {
++                    matches!(node, Node::Definition(_) | Node::FootnoteDefinition(_))
++                }) =>
++        {
++            Some((block, next))
++        }
++        _ => None,
++    }
+ }
+
+ /// A fence starting in column 0: three or more backticks or tildes, or, with
+@@ -294,8 +429,8 @@
+ }
+
+ /// A line starting with `<` after at most three spaces, which may open a
+-/// CommonMark HTML block (types 6-7 end at the next blank line; types 1-5 are
+-/// already rejected document-wide).
++/// CommonMark HTML block. Types 6–7 end at the next blank line. The scanner
++/// handles comments separately and rejects the other spanning types.
+ fn starts_html_block(line: &str) -> bool {
+     let spaces = line.bytes().take_while(|&b| b == b' ').count();
+     spaces <= 3 && line.as_bytes().get(spaces) == Some(&b'<')
+@@ -3416,11 +3551,7 @@
+                     "long headingless note must be chunked ({line_ending:?}): got {} chunk(s)",
+                     starts.len()
+                 );
+-                assert_eq!(
+-                    chunked_to_mdast(&text, &options).unwrap(),
+-                    markdown::to_mdast(&text, &options).unwrap(),
+-                    "{line_ending:?}"
+-                );
++                assert_chunked_tree(&text, &options);
+             }
+         }
+     }
+@@ -3705,9 +3836,14 @@
+         for options in chunk_options() {
+             let text = long_document("\n");
+             for extra in [
+-                "[ref]: https://example.com\n",
+-                "[^1]: footnote\n",
+-                "<!--\n\n# hidden\n\n-->\n",
++                "> [ref]: https://example.com\n",
++                "- [^1]: footnote\n",
++                "[ref]: https://example.com\nAdjacent prose.\n",
++                "    [ref]: https://example.com\n",
++                "[multi\nline]: https://example.com\n",
++                "<!--\n\n# hidden\n\n",
++                "> <!-- hidden\n> -->\n",
++                "Text <!-- hidden -->\n",
+                 "<pre>\n\n# raw\n</pre>\n",
+                 "- list\n\n  ```\n\n# fenced?\n",
+                 "> ```\n",
+@@ -3727,6 +3863,117 @@
+         assert_eq!(chunk_starts(&text, &math), vec![0]);
+         let frontmatter = MarkdownExtensions::default().frontmatter().parse_options();
+         assert_eq!(chunk_starts(&long_document("\n"), &frontmatter), vec![0]);
++    }
++
++    fn assert_chunked_tree(source: &str, options: &ParseOptions) {
++        let chunked = chunked_to_mdast(source, options).unwrap();
++        let single = markdown::to_mdast(source, options).unwrap();
++        let (Node::Root(chunked), Node::Root(single)) = (chunked, single) else {
++            panic!("expected roots");
++        };
++        assert_eq!(chunked.position, single.position);
++        assert_eq!(chunked.children.len(), single.children.len());
++        for (index, (actual, expected)) in chunked.children.iter().zip(&single.children).enumerate()
++        {
++            assert!(
++                actual == expected,
++                "child {index}: {actual:.500?} != {expected:.500?}"
++            );
++        }
++    }
++
++    #[test]
++    fn chunked_parse_resolves_definitions_across_chunks() {
++        let body = "Paragraph with [a link][REF], [ref] and ![image][ref] and a note[^1].\n\n"
++            .repeat(1200);
++        for options in chunk_options() {
++            for (start, end) in [
++                (
++                    "",
++                    "[ref]: https://example.com\n[^1]: Footnote with [ref].\n",
++                ),
++                (
++                    "    indented code\n\n[ref]: <https://example.com> 'Title'\n\n[^1]: Footnote.\n\n",
++                    "[ref]: https://duplicate.example\n",
++                ),
++                (
++                    "```\n[ref]: https://in-fence.example\n```\n\n",
++                    "[ref]: https://example.com\n  'Title on the next line'\n[^1]: First paragraph.\n\n    Second paragraph.\n",
++                ),
++            ] {
++                for eol in ["\n", "\r\n", "\r"] {
++                    let source = format!("{start}{body}{end}").replace('\n', eol);
++                    assert!(chunk_starts(&source, &options).len() >= 3);
++                    assert_chunked_tree(&source, &options);
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn chunked_parse_keeps_closed_html_comments_whole() {
++        let body = "Paragraph with steady prose.\n\n".repeat(1300);
++        for options in chunk_options() {
++            for comment in [
++                "<!-- closed comment -->\n\n".to_string(),
++                format!(
++                    "<!--\n\n{body}# hidden heading\n\n[ref]: https://ignored.example\n-->\n\n"
++                ),
++            ] {
++                let source = format!("{body}{comment}{body}[ref]: https://example.com\n");
++                let starts = chunk_starts(&source, &options);
++                assert!(starts.len() >= 3);
++                assert!(
++                    !starts
++                        .iter()
++                        .any(|&at| (body.len()..body.len() + comment.len()).contains(&at))
++                );
++                assert_chunked_tree(&source, &options);
++            }
++        }
++    }
++
++    #[test]
++    #[ignore = "manual timing comparison for Reader chunking"]
++    fn chunked_parse_bench_20000_paragraphs() {
++        let options = MarkdownExtensions::default().parse_options();
++        for (name, paragraph, end) in [
++            (
++                "link reference",
++                "Paragraph with [a link][ref].",
++                "[ref]: https://example.com\n",
++            ),
++            (
++                "footnote",
++                "Paragraph with a footnote[^1].",
++                "[^1]: Footnote text.\n",
++            ),
++            (
++                "HTML comment",
++                "Paragraph with steady prose.",
++                "<!-- closed comment -->\n",
++            ),
++        ] {
++            let source = format!("{}{end}", format!("{paragraph}\n\n").repeat(20_000));
++            assert!(chunk_starts(&source, &options).len() >= 3);
++            let mut whole = Vec::new();
++            let mut chunked = Vec::new();
++            for _ in 0..5 {
++                let start = std::time::Instant::now();
++                let expected = markdown::to_mdast(&source, &options).unwrap();
++                whole.push(start.elapsed().as_millis());
++                let start = std::time::Instant::now();
++                let actual = chunked_to_mdast(&source, &options).unwrap();
++                chunked.push(start.elapsed().as_millis());
++                assert!(actual == expected, "{name}");
++            }
++            whole.sort_unstable();
++            chunked.sort_unstable();
++            eprintln!(
++                "{name}: 20,000 paragraphs, median whole {} ms, chunked {} ms",
++                whole[2], chunked[2]
++            );
++        }
+     }
+
+     #[test]
