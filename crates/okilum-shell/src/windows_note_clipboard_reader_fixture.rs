@@ -101,4 +101,103 @@ impl ClipboardReader {
         self.entity
             .update(cx, |r, cx| r.open_note(rel, None, window, cx));
     }
+
+    /// Start a tracked pending paste backed by the real `paste_jobs::Target`
+    /// and `Editing::paste_order`, so tests call the real `insert_at_anchor`.
+    pub fn begin_pending_paste(
+        &self,
+        input: Entity<EditorState>,
+        track: bool,
+        cx: &mut App,
+    ) -> PendingPaste {
+        let anchor = {
+            let state = input.read(cx);
+            crate::note_paste::anchor::Anchor::at(state.value().as_ref(), state.cursor())
+        };
+        let target = self.entity.update(cx, |reader, cx| {
+            let mut target = reader.paste_target(input.clone(), cx);
+            if let Some(editing) = reader.pane.editing.as_ref().filter(|e| e.input() == &input) {
+                let order = editing.paste_order.clone();
+                target.place = Some(crate::note_paste::copy_place::CopyPlace::start(
+                    &input, order, track, cx,
+                ));
+            }
+            target
+        });
+        PendingPaste {
+            input,
+            target,
+            anchor,
+        }
+    }
+}
+
+/// Real pending background paste handle for integration tests; delegates
+/// insertion directly to `reader_editor::paste_jobs::insert_at_anchor`.
+pub struct PendingPaste {
+    input: Entity<EditorState>,
+    target: crate::reader_editor::paste_jobs::Target,
+    anchor: crate::note_paste::anchor::Anchor,
+}
+
+impl PendingPaste {
+    /// Insert via the real production `paste_jobs::insert_at_anchor`.
+    pub fn insert(
+        &self,
+        text: &str,
+        block: bool,
+        markdown: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        crate::reader_editor::paste_jobs::insert_at_anchor(
+            &self.target,
+            &self.anchor,
+            text,
+            block,
+            markdown,
+            window,
+            cx,
+        )
+        .is_ok()
+    }
+
+    /// Insert via the real `paste_jobs::insert_at_anchor` with `place = None`
+    /// (exact `main` baseline behavior).
+    pub fn insert_as_main(
+        &self,
+        text: &str,
+        block: bool,
+        markdown: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let mut baseline = self.target.clone();
+        baseline.place = None;
+        crate::reader_editor::paste_jobs::insert_at_anchor(
+            &baseline,
+            &self.anchor,
+            text,
+            block,
+            markdown,
+            window,
+            cx,
+        )
+        .is_ok()
+    }
+
+    pub fn resolved_place(&self, cx: &App) -> crate::note_paste::copy_place::Place {
+        let state = self.input.read(cx);
+        let text = state.value().to_string();
+        self.target
+            .place
+            .as_ref()
+            .map_or(crate::note_paste::copy_place::Place::Search, |p| {
+                p.resolve(state, &text, cx)
+            })
+    }
+
+    pub fn tracked_revision(&self) -> Option<u64> {
+        self.target.place.as_ref().map(|p| p.tracked_revision())
+    }
 }

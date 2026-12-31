@@ -3,7 +3,7 @@
 //! (copying files, a large image, a page title, large rich text, the remote
 //! images of rich text).
 //!
-//! Background results go to the paste position, found again after edits
+//! Copies follow exact edits while unambiguous. Otherwise results use the paste position
 //! ([`Anchor`]); when it cannot be found they go to the caret, with a toast.
 //! A file's link is inserted only after the file is complete on disk. They
 //! go into the note they were pasted into ([`Target`]): its editor while
@@ -12,6 +12,7 @@
 use super::*;
 use crate::note_paste::anchor::{Anchor, Region};
 use crate::note_paste::block_drop::BlockSlot;
+use crate::note_paste::copy_place::{CopyPlace, Place};
 use crate::note_paste::download::DownloadError;
 use crate::note_paste::files::{self, FileAction, FilePlan};
 use crate::note_paste::router::{self, FollowUp, RemoteImage, RichJob, RouteContext, Routed};
@@ -30,8 +31,9 @@ const PROGRESS_AFTER: Duration = Duration::from_millis(300);
 
 /// The note a background paste result belongs to (#1611).
 #[derive(Clone)]
-pub(super) struct Target {
+pub(crate) struct Target {
     reader: WeakEntity<Reader>,
+    pub(crate) place: Option<std::rc::Rc<CopyPlace>>,
     input: Entity<EditorState>,
     root: PathBuf,
     /// The note's file, to find its editor again after it was reopened.
@@ -123,7 +125,7 @@ impl Target {
 
 /// Why a background result was not inserted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Missed {
+pub(crate) enum Missed {
     /// The note is no longer being edited (or its editor is read-only).
     Closed,
     /// #1615: a block drop's place in the note could no longer be found.
@@ -602,7 +604,7 @@ impl Reader {
     }
 
     /// The note a paste into `input` belongs to, for its background results.
-    pub(super) fn paste_target(&self, input: Entity<EditorState>, cx: &Context<Self>) -> Target {
+    pub(crate) fn paste_target(&self, input: Entity<EditorState>, cx: &Context<Self>) -> Target {
         self.follow_up_target(input, false, false, cx)
     }
 
@@ -636,6 +638,7 @@ impl Reader {
             .map(|editing| editing.store.path().to_path_buf());
         Target {
             reader: cx.entity().downgrade(),
+            place: None,
             input,
             root: self.vault_root.clone(),
             path,
@@ -657,7 +660,19 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let input = self.follow_up_target(input, slot, drop, cx);
+        let mut input = self.follow_up_target(input, slot, drop, cx);
+        let track = matches!(follow_up, FollowUp::Files { .. } | FollowUp::Image { .. });
+        if !drop && (track || matches!(follow_up, FollowUp::Rich { .. })) {
+            if let Some(editing) = self
+                .pane
+                .editing
+                .as_ref()
+                .filter(|e| e.input == input.input)
+            {
+                let order = editing.paste_order.clone();
+                input.place = Some(CopyPlace::start(&input.input, order, track, cx));
+            }
+        }
         match follow_up {
             FollowUp::Files { plan, anchor } => {
                 if plan.ask {
@@ -977,7 +992,7 @@ fn fetch_title(input: Target, url: String, anchor: Anchor, window: &mut Window, 
 /// fitted like a paste of it (blank lines around a block). The region of the
 /// inserted text, if it went in; otherwise why not ([`Missed`]), and the
 /// caller says so.
-fn insert_at_anchor(
+pub(crate) fn insert_at_anchor(
     target: &Target,
     anchor: &Anchor,
     text: &str,
@@ -994,7 +1009,11 @@ fn insert_at_anchor(
     };
     let current = input.read(cx).value().to_string();
     // A block drop only while its block is still there (#1615).
-    let located = if target.slot {
+    let place = target.place.as_ref().filter(|_| input == target.input);
+    let tracked = place.map_or(Place::Search, |p| p.resolve(input.read(cx), &current, cx));
+    let located = if let Place::Exact(at) | Place::OwnLine(at) = tracked {
+        Some(at)
+    } else if target.slot {
         anchor.locate_block(&current)
     } else {
         anchor.locate(&current)
@@ -1011,9 +1030,13 @@ fn insert_at_anchor(
             Some(at) => (at, false),
             None => (state.cursor(), true),
         };
-        // Typed at the paste position meanwhile: on its own line, not glued
-        // to the typed text (`![[clip.mov]]# Trip`).
-        let block = block || (!moved && anchor.typed_at(&current, at));
+        // Keep the own-line rule wherever the old search found this same
+        // spot, and whenever text was typed on an empty/indented line prefix.
+        let block = block
+            || matches!(tracked, Place::OwnLine(_))
+            || (!moved
+                && anchor.typed_at(&current, at)
+                && (tracked == Place::Search || anchor.locate(&current) == Some(at)));
         // A block drop (#1615): fitted to an empty line before the block,
         // then that line and the text go in as one edit.
         let slot = target.slot.then(|| BlockSlot::new(&current, at));
@@ -1031,6 +1054,9 @@ fn insert_at_anchor(
             None => (at, fitted.clone(), at),
         };
         let inserted = state.replace_source_range(at..at, &edit, window, cx);
+        if let Some(place) = place.filter(|_| inserted) {
+            place.inserted(state);
+        }
         if !inserted {
             diagnostic_error!("Paste: background result not inserted (the editor is read-only)");
         }

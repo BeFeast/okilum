@@ -30,7 +30,7 @@ mod move_editors;
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod note_open_mode_fixture;
 mod open_note_sync;
-mod paste_jobs;
+pub(crate) mod paste_jobs;
 mod paste_upload;
 mod recovery;
 mod spelling;
@@ -203,6 +203,7 @@ pub(super) struct Editing {
     saved_at: Option<time::OffsetDateTime>,
     /// Snapshot for the editor's context menu, which cannot read the editor.
     menu_facts: reader_reminder::MenuFacts,
+    pub(crate) paste_order: std::rc::Rc<crate::note_paste::copy_place::PasteOrder>,
     #[cfg(all(feature = "reader-test-support", not(test)))]
     paste_outbox: crate::note_paste::PasteOutbox,
     /// A Markdown note, not a code or text file: lists continue (#1635).
@@ -396,7 +397,7 @@ impl Editing {
         self.draft_stamp = self.input.read(cx).source_stamp();
     }
 
-    pub(super) fn input(&self) -> &Entity<EditorState> {
+    pub(crate) fn input(&self) -> &Entity<EditorState> {
         &self.input
     }
 
@@ -497,6 +498,7 @@ impl Editing {
             saves,
             saved_at,
             menu_facts,
+            paste_order,
             #[cfg(all(feature = "reader-test-support", not(test)))]
             paste_outbox,
             markdown,
@@ -541,6 +543,7 @@ impl Editing {
             saves,
             saved_at,
             menu_facts,
+            paste_order,
             #[cfg(all(feature = "reader-test-support", not(test)))]
             paste_outbox,
             markdown,
@@ -1721,6 +1724,7 @@ impl Reader {
             saves: 0,
             saved_at: None,
             menu_facts,
+            paste_order: Default::default(),
             #[cfg(all(feature = "reader-test-support", not(test)))]
             paste_outbox: test_paste_outbox,
             markdown: !plain_file,
