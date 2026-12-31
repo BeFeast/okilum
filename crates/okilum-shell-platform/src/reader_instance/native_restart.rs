@@ -53,8 +53,9 @@ pub(super) fn take(directory: &Path) -> anyhow::Result<Vec<Request>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
         Err(error) => return Err(error.into()),
     };
-    let saved: Saved = serde_json::from_slice(&bytes)?;
+    // First: a file that cannot be read would refuse every later `save`.
     fs::remove_file(path)?;
+    let saved: Saved = serde_json::from_slice(&bytes)?;
     if saved.no_history {
         reader_history::disable_recording();
     }

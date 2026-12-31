@@ -286,6 +286,28 @@ fn native_empty_and_invalid(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn native_damaged_file_does_not_block_the_next_restart(cx: &mut TestAppContext) {
+    if !crate::full_disk::in_child(
+        "reader_instance::update_restart_tests::native_tests::native_damaged_file_does_not_block_the_next_restart",
+    ) {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let state = fixture.path();
+    std::fs::write(state.join("update-restart-requests.json"), "{").unwrap();
+    // The start that finds it opens nothing and goes on.
+    let owner = start_owner(state, cx);
+    cx.update(|cx| {
+        send_link(state, A);
+        sparkle(cx, state, || Ok(())).unwrap();
+    });
+    owner.queue.restart();
+    let got = receive_in_new_version(state, vec![]);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].link.as_deref(), Some(A));
+}
+
+#[gpui::test]
 fn native_cancel_inside_callback(cx: &mut TestAppContext) {
     if !crate::full_disk::in_child(
         "reader_instance::update_restart_tests::native_tests::native_cancel_inside_callback",

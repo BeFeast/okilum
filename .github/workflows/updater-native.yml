@@ -143,6 +143,9 @@ jobs:
             grep -q ': test$' "$RUNNER_TEMP/updater-tests.txt"
             cargo test --locked -p okilum-shell --lib "$filter" -- --nocapture --test-threads=1
           done
+          cargo test --locked -p okilum-shell-platform --lib reader_instance::update_restart_tests:: -- --list | tee "$RUNNER_TEMP/updater-tests.txt"
+          grep -q '::native_tests::.*: test$' "$RUNNER_TEMP/updater-tests.txt"
+          cargo test --locked -p okilum-shell-platform --lib reader_instance::update_restart_tests:: -- --nocapture --test-threads=1
           cargo test --locked -p okilum-shell --features reader-test-support --test reader reader_deleted_note::close_tests:: -- --list | tee "$RUNNER_TEMP/updater-tests.txt"
           grep -q ': test$' "$RUNNER_TEMP/updater-tests.txt"
           cargo test --locked -p okilum-shell --features reader-test-support --test reader reader_deleted_note::close_tests:: -- --nocapture --test-threads=1
