@@ -59,6 +59,11 @@ pub struct Request {
     /// Stage directory basename identifying the rolled-back update event (#4314).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_rolled_back_stage: Option<String>,
+    /// True when the rollback came from `--restore-previous-update` of an
+    /// already-confirmed build (#4568); omitted when false so older receivers
+    /// ignore it and keep working as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update_restored_manually: bool,
 }
 
 /// Maximum byte length of an `update_refused` code carried over the instance
@@ -112,6 +117,7 @@ pub struct LaunchIntent {
     pub update_refused: Option<String>,
     pub update_rolled_back: bool,
     pub update_rolled_back_stage: Option<String>,
+    pub update_restored_manually: bool,
 }
 
 pub enum Instance {
@@ -310,7 +316,11 @@ pub fn connect_reopening(
             // Helper rolled back and relaunched with --reopen (#4314):
             // forward the rollback signal too, after the reopened requests.
             let stage = sanitize_rolled_back_stage(intent.update_rolled_back_stage.clone());
-            reopen.push(rolled_back_request(stage, &directory));
+            reopen.push(rolled_back_request(
+                stage,
+                intent.update_restored_manually,
+                &directory,
+            ));
             appended_refusal = true;
         }
         if hand_over(&directory, &lock, &mut reopen)? == HandedOver::All {
@@ -469,10 +479,11 @@ fn refusal_request(code: String, directory: &Path) -> Request {
         update_refused: Some(code),
         update_rolled_back: false,
         update_rolled_back_stage: None,
+        update_restored_manually: false,
     }
 }
 
-fn rolled_back_request(stage: Option<String>, directory: &Path) -> Request {
+fn rolled_back_request(stage: Option<String>, manual: bool, directory: &Path) -> Request {
     Request {
         nonce: String::new(),
         vault: None,
@@ -491,6 +502,7 @@ fn rolled_back_request(stage: Option<String>, directory: &Path) -> Request {
         update_refused: None,
         update_rolled_back: true,
         update_rolled_back_stage: stage,
+        update_restored_manually: manual,
     }
 }
 
@@ -518,6 +530,7 @@ impl LaunchIntent {
             update_refused: sanitize_update_refused(self.update_refused),
             update_rolled_back: self.update_rolled_back,
             update_rolled_back_stage: sanitize_rolled_back_stage(self.update_rolled_back_stage),
+            update_restored_manually: self.update_restored_manually,
         })
     }
 }
@@ -714,7 +727,23 @@ mod tests {
             update_refused: None,
             update_rolled_back: false,
             update_rolled_back_stage: None,
+            update_restored_manually: false,
         }
+    }
+
+    #[test]
+    fn manual_restore_flag_serializes_when_true_and_omits_when_false_for_older_receivers() {
+        let manual = rolled_back_request(None, true, Path::new("/tmp/state"));
+        let manual_json = serde_json::to_string(&manual).unwrap();
+        assert!(manual_json.contains("\"update_restored_manually\":true"));
+        let parsed: Request = serde_json::from_str(&manual_json).unwrap();
+        assert!(parsed.update_rolled_back && parsed.update_restored_manually);
+
+        let automatic = rolled_back_request(None, false, Path::new("/tmp/state"));
+        let auto_json = serde_json::to_string(&automatic).unwrap();
+        assert!(!auto_json.contains("update_restored_manually"));
+        let parsed_auto: Request = serde_json::from_str(&auto_json).unwrap();
+        assert!(parsed_auto.update_rolled_back && !parsed_auto.update_restored_manually);
     }
 
     /// Another program on the port an earlier owner published. Counts its

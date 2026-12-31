@@ -882,7 +882,6 @@ def clear_unpacked_active(image):
         st = os.lstat(path)
         if stat_module.S_ISREG(st.st_mode) and st.st_uid == os.geteuid():
             path.unlink()
-            fsync_dir(image.parent)
 
 
 def prune_unpacked_builds(image, stage=None):
@@ -999,21 +998,40 @@ def unpack_image_into_stage(image, stage):
     return (next_dir / 'usr' / 'bin' / 'okilum').is_file()
 
 
-def restore_previous_unpacked_active(image, stage):
+def restore_previous_unpacked_active(image, stage, rejected_build):
+    clear_unpacked_active(image)
     path = stage / 'previous-unpacked-build'
     if not path.is_file():
-        clear_unpacked_active(image)
-        return True
+        return
     text = path.read_text(encoding='utf-8').strip()
-    if not text.isdigit():
-        clear_unpacked_active(image)
-        return False
+    if not text.isdigit() or int(text) == rejected_build:
+        return
     runtime = image.parent / 'unpacked' / text / 'usr' / 'bin' / 'okilum'
-    if not runtime.is_file() or not os.access(runtime, os.X_OK):
-        clear_unpacked_active(image)
-        return False
-    write_private_atomic(image.parent / '.unpacked-active', f'{text}\n')
-    return True
+    if runtime.is_file() and os.access(runtime, os.X_OK):
+        write_private_atomic(image.parent / '.unpacked-active', f'{text}\n')
+
+
+def restore_replaced_image(image, stage, previous_build, rejected_build):
+    errors = []
+    try:
+        restore_previous_unpacked_active(image, stage, rejected_build)
+    except OSError as error:
+        errors.append(f'unpacked selection: {error}')
+    restored = False
+    try:
+        os.replace(stage / 'previous.AppImage', image)
+        restored = True
+        if previous_build is not None:
+            write_build(image, previous_build, image)
+    except OSError as error:
+        errors.append(f'AppImage or build record: {error}')
+    try:
+        fsync_dir(image.parent)
+    except OSError as error:
+        errors.append(f'install directory sync: {error}')
+    if errors:
+        status = 'restored previous AppImage' if restored else 'could not restore previous AppImage'
+        raise Refused(f'{status}; rollback errors: {", ".join(errors)}')
 
 
 def apply(settings, release, payload):
@@ -1051,30 +1069,28 @@ def apply(settings, release, payload):
     if previous_unpacked is not None:
         # The launcher's recovery and prune trust only an owned 0600 record.
         write_private_atomic(stage / 'previous-unpacked-build', str(previous_unpacked))
-    with open(stage / 'apply.log', 'a') as log:
-        if not os.path.samefile(image, stage / 'previous.AppImage') or sha256(stage / 'previous.AppImage') != original:
-            os.unlink(stage / 'previous.AppImage')
-            raise Refused('original AppImage changed; refusing apply')
-        if sha256(new) != release['sha256']:
-            os.unlink(stage / 'previous.AppImage')
-            raise Refused('staged payload changed')
-        os.replace(new, image)
+    if not os.path.samefile(image, stage / 'previous.AppImage') or sha256(stage / 'previous.AppImage') != original:
+        os.unlink(stage / 'previous.AppImage')
+        raise Refused('original AppImage changed; refusing apply')
+    if sha256(new) != release['sha256']:
+        os.unlink(stage / 'previous.AppImage')
+        raise Refused('staged payload changed')
+    os.replace(new, image)
+    try:
         fsync_dir(image.parent)
         if looks_like_type2_appimage(image):
-            try:
-                activated = (
-                    unpack_image_into_stage(image, stage)
-                    and activate_unpacked_from_stage(image, release['build'], stage)
-                )
-            except OSError:
-                activated = False
-            if not activated:
-                os.replace(stage / 'previous.AppImage', image)
-                fsync_dir(image.parent)
-                restore_previous_unpacked_active(image, stage)
-                raise Refused('unpacked activation failed; restored previous AppImage')
+            if not (unpack_image_into_stage(image, stage)
+                    and activate_unpacked_from_stage(image, release['build'], stage)):
+                raise Refused('unpacked activation failed')
             prune_unpacked_builds(image, stage)
-        log.write(f'Applied build {release["build"]} by okilum-beta-deliver; previous.AppImage is the manual rollback copy\n')
+        with open(stage / 'apply.log', 'a') as log:
+            log.write(f'Applied build {release["build"]} by okilum-beta-deliver; previous.AppImage is the manual rollback copy\n')
+    except (OSError, Refused) as error:
+        try:
+            restore_replaced_image(image, stage, previous_build, release['build'])
+        except Refused as rollback_error:
+            raise Refused(f'{error}; {rollback_error}') from error
+        raise Refused(f'{error}; restored previous AppImage') from error
     return stage, previous_build
 
 
@@ -1083,11 +1099,7 @@ def roll_back(settings, release, stage, previous_build):
     image = settings.image
     if sha256(image) != release['sha256']:
         return False
-    os.replace(stage / 'previous.AppImage', image)
-    fsync_dir(image.parent)
-    restore_previous_unpacked_active(image, stage)
-    if previous_build is not None:
-        write_build(image, previous_build, image)
+    restore_replaced_image(image, stage, previous_build, release['build'])
     with open(stage / 'apply.log', 'a') as log:
         log.write('Updated application exited before startup confirmation; previous AppImage restored\n')
     return True

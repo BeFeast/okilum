@@ -93,11 +93,12 @@ fn apply_rollback_event(ev: okilum_appimage::RollbackEventOutcome) {
     let failed = FAILED.current().filter(|_| ev.identity_known);
     let load = || (failed, ev);
     if okilum_appimage::handle_rollback_event(&GUARD, RESTART.requested(), load, |o, ev| {
+        let message = ev.notice_message();
         match o.status {
             RefuseStatus::Keep => {}
             RefuseStatus::RestoreReady => status::set(CheckStatus::Ready),
             RefuseStatus::Refused => status::set(if ev.show_notice {
-                CheckStatus::Note(RESTORED_MESSAGE.into())
+                CheckStatus::Note(message.into())
             } else {
                 CheckStatus::Idle
             }),
@@ -106,7 +107,7 @@ fn apply_rollback_event(ev: okilum_appimage::RollbackEventOutcome) {
             super::restart_feedback::clear_update_windows();
         }
         if ev.show_notice {
-            super::restart_feedback::restored_at_launch(RESTORED_MESSAGE);
+            super::restart_feedback::restored_at_launch(message);
         }
     }) {
         super::hold_automatic_checks();
@@ -115,8 +116,10 @@ fn apply_rollback_event(ev: okilum_appimage::RollbackEventOutcome) {
 fn start_rolled_back(stage: Option<PathBuf>) {
     apply_rollback_event(FAILED.record_rollback(stage.as_deref(), failed_path().as_deref()));
 }
-pub(crate) fn start_rolled_back_forwarded(stage: Option<&str>) {
-    if let Some(ev) = FAILED.reload_after_forwarded_rollback(stage, failed_path().as_deref()) {
+pub(crate) fn start_rolled_back_forwarded(stage: Option<&str>, manual_restore: bool) {
+    if let Some(ev) =
+        FAILED.reload_after_forwarded_rollback(stage, manual_restore, failed_path().as_deref())
+    {
         apply_rollback_event(ev);
     }
 }
@@ -172,20 +175,40 @@ pub(crate) fn rolled_back_stage() -> Option<String> {
         _ => None,
     }
 }
+pub(crate) fn rolled_back_manually() -> bool {
+    matches!(
+        LAUNCH_NOTICE.lock().unwrap().as_ref(),
+        Some(LaunchNotice::RolledBack(Some(stage)))
+            if okilum_appimage::FailedUpdate::is_completed_stage(stage)
+    )
+}
 
 pub(super) fn start() {
     #[cfg(feature = "appimage-acceptance-harness")]
     if crate::appimage_acceptance::active() {
         return;
     }
+    let is_receipt = std::env::var_os("OKILUM_APPIMAGE_UPDATE_RECEIPT").is_some();
+    let build = env!("OKILUM_BUILD_VERSION").parse().ok();
     let notice = LAUNCH_NOTICE.lock().unwrap().take();
     match notice {
-        Some(LaunchNotice::RolledBack(stage)) => return start_rolled_back(stage),
+        Some(LaunchNotice::RolledBack(stage)) => {
+            if stage
+                .as_deref()
+                .is_some_and(okilum_appimage::FailedUpdate::is_completed_stage)
+            {
+                let _ = FAILED.load_at_start(
+                    failed_path().as_deref(),
+                    is_receipt,
+                    build,
+                    env!("OKILUM_SOURCE_COMMIT"),
+                );
+            }
+            return start_rolled_back(stage);
+        }
         Some(LaunchNotice::Refused(refusal)) => return start_refused(refusal),
         None => {}
     }
-    let is_receipt = std::env::var_os("OKILUM_APPIMAGE_UPDATE_RECEIPT").is_some();
-    let build = env!("OKILUM_BUILD_VERSION").parse().ok();
     if FAILED.load_at_start(
         failed_path().as_deref(),
         is_receipt,
@@ -511,6 +534,144 @@ mod restart_tests {
         acknowledge_restored_notice();
         super::super::restart_feedback::clear_all_pending();
         status::set(CheckStatus::Idle);
+    }
+
+    #[test]
+    fn manual_restore_of_completed_stage_shows_neutral_notice_while_failed_rollback_keeps_error_text(
+    ) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _guard = super::super::restart_feedback::TEST_LOCK.lock().unwrap();
+        let make_stage = |completed: bool| {
+            let dir = tempfile::Builder::new()
+                .prefix(".okilum-update-")
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let release = serde_json::json!({
+                "schema": 1,
+                "platform": "linux-appimage",
+                "channel": "beta",
+                "build": 8901,
+                "version": "0.1.8901",
+                "source": "1".repeat(40),
+                "filename": "Okilum-x86_64.AppImage",
+                "sha256": "a".repeat(64),
+                "size": 1024,
+                "key": "okilum/linux/builds/8901/Okilum-x86_64.AppImage",
+                "fingerprint": okilum_appimage::FINGERPRINT,
+                "provenance_sha256": "c".repeat(64),
+            });
+            std::fs::write(
+                dir.path().join("expected.json"),
+                serde_json::to_vec(&release).unwrap(),
+            )
+            .unwrap();
+            if completed {
+                std::fs::write(dir.path().join("completed"), b"committed\n").unwrap();
+            }
+            dir
+        };
+
+        // 1. Manual restore of a confirmed build: neutral message, nothing recorded as failed.
+        let record_path = failed_path();
+        FAILED.clear(record_path.as_deref());
+        super::super::restart_feedback::clear_all_pending();
+        status::set(CheckStatus::Idle);
+        let completed = make_stage(true);
+        start_rolled_back(Some(completed.path().to_path_buf()));
+        assert_eq!(
+            super::super::restart_feedback::pending_message().as_deref(),
+            Some("Okilum restored the previous version."),
+        );
+        assert_eq!(
+            status::get(),
+            CheckStatus::Note("Okilum restored the previous version.".into()),
+        );
+        assert_eq!(FAILED.current(), None);
+        acknowledge_restored_notice();
+
+        // 2. Automatic rollback of an unconfirmed build: keeps error text and records failure.
+        super::super::restart_feedback::clear_all_pending();
+        status::set(CheckStatus::Idle);
+        let failed = make_stage(false);
+        start_rolled_back(Some(failed.path().to_path_buf()));
+        assert_eq!(
+            super::super::restart_feedback::pending_message().as_deref(),
+            Some(RESTORED_MESSAGE),
+        );
+        assert_eq!(status::get(), CheckStatus::Note(RESTORED_MESSAGE.into()));
+        assert_eq!(FAILED.current().map(|f| f.build), Some(8901));
+        FAILED.clear(record_path.as_deref());
+        acknowledge_restored_notice();
+        super::super::restart_feedback::clear_all_pending();
+        status::set(CheckStatus::Idle);
+        // 3. Manual restore while an earlier genuine failure C is on disk (not cleared
+        // before): neutral notice is shown AND C stays loaded so it is not offered as normal.
+        if let Some(path) = record_path.as_deref() {
+            let earlier_failed = okilum_appimage::FailedUpdate {
+                schema: 1,
+                build: 8902,
+                version: "0.1.8902".into(),
+                channel: "beta".into(),
+                source: "2".repeat(40),
+                sha256: "b".repeat(64),
+                notice_unread: false,
+                stage: Some(".okilum-update-earlier".into()),
+            };
+            earlier_failed.save(path).unwrap();
+            FAILED.clear(None);
+            super::super::restart_feedback::clear_all_pending();
+            status::set(CheckStatus::Idle);
+            start_rolled_back(Some(completed.path().to_path_buf()));
+            assert_eq!(
+                super::super::restart_feedback::pending_message().as_deref(),
+                Some("Okilum restored the previous version."),
+            );
+            assert_eq!(FAILED.current().map(|f| f.build), Some(8902));
+            FAILED.clear(Some(path));
+            acknowledge_restored_notice();
+            super::super::restart_feedback::clear_all_pending();
+            status::set(CheckStatus::Idle);
+        }
+    }
+
+    #[test]
+    fn forwarded_manual_restore_keeps_neutral_notice_instead_of_failed_text() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _guard = super::super::restart_feedback::TEST_LOCK.lock().unwrap();
+        let record_path = failed_path();
+        FAILED.clear(record_path.as_deref());
+        super::super::restart_feedback::clear_all_pending();
+        status::set(CheckStatus::Idle);
+
+        let completed = tempfile::Builder::new()
+            .prefix(".okilum-update-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        std::fs::write(completed.path().join("completed"), b"committed\n").unwrap();
+
+        *LAUNCH_NOTICE.lock().unwrap() = Some(LaunchNotice::RolledBack(Some(
+            completed.path().to_path_buf(),
+        )));
+        let stage = rolled_back_stage();
+        let manual = rolled_back_manually();
+        *LAUNCH_NOTICE.lock().unwrap() = None;
+        assert!(manual);
+
+        start_rolled_back_forwarded(stage.as_deref(), manual);
+        let shown = super::super::restart_feedback::pending_message();
+        acknowledge_restored_notice();
+        FAILED.clear(record_path.as_deref());
+        super::super::restart_feedback::clear_all_pending();
+        status::set(CheckStatus::Idle);
+
+        assert_eq!(
+            shown.as_deref(),
+            Some("Okilum restored the previous version.")
+        );
     }
 
     /// The environment may change only while the process has a single thread.

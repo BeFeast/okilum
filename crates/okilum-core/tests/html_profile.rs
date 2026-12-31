@@ -55,6 +55,25 @@ fn mobile_profile_requires_a_vault_note() {
 const ACTIVITY: &str = include_str!("fixtures/html-profile/views/activity.json");
 
 #[test]
+fn mobile_view_html_matches_existing_fixtures() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/html-profile/views");
+    for entry in fs::read_dir(fixtures).unwrap() {
+        let input = entry.unwrap().path();
+        if input.extension().and_then(|value| value.to_str()) != Some("json") {
+            continue;
+        }
+        let snapshot = serde_json::from_str(&fs::read_to_string(&input).unwrap()).unwrap();
+        let expected = fs::read_to_string(input.with_extension("html")).unwrap();
+        assert_eq!(
+            html_profile::render_view_snapshot(&snapshot),
+            expected.replace("\r\n", "\n"),
+            "{}",
+            input.display()
+        );
+    }
+}
+
+#[test]
 fn mobile_view_is_independent_of_json_key_order() {
     let snapshot = serde_json::from_str(ACTIVITY).unwrap();
     let mut reordered: serde_json::Value = serde_json::from_str(ACTIVITY).unwrap();

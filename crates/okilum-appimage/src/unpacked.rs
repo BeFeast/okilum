@@ -110,25 +110,11 @@ const TREE_PROOF: &str = ".okilum-tree";
 /// wrote a proof and remain usable without one when selected or proven by a
 /// stage; newer builds (`>= 8785`) require `.okilum-tree` (#4272).
 pub(crate) const FIRST_SEALED_BUILD: u64 = 8785;
-/// Free space (KiB) required in the runtime extraction directory (`TMPDIR` or
-/// `/tmp`) to fall back to `APPIMAGE_EXTRACT_AND_RUN` (~333 MiB tree + margin).
-/// Shared with `appimage_can_extract_sh` (#4272).
-pub(crate) const EXTRACT_FALLBACK_MIN_KIB: u64 = 512 * 1024;
-
 /// Whether `APPIMAGE_EXTRACT_AND_RUN` can extract into the runtime's temp base
 /// (`TMPDIR` when set, else `/tmp`, matching `runtime.c`). Called only when a
-/// build `>= FIRST_SEALED_BUILD` has no `.okilum-tree` at all (#4272).
+/// build `>= FIRST_SEALED_BUILD` has no `.okilum-tree` at all. Use the launcher's
+/// probe so missing tools and exec denials make the same choice (#4567).
 fn appimage_can_extract() -> bool {
-    let dir = std::env::var_os("TMPDIR").unwrap_or_else(|| "/tmp".into());
-    let Ok(cpath) = std::ffi::CString::new(dir.as_encoded_bytes()) else {
-        return false;
-    };
-    if dir.is_empty()
-        || !Path::new(&dir).is_dir()
-        || unsafe { libc::access(cpath.as_ptr(), libc::W_OK | libc::X_OK) } != 0
-    {
-        return false;
-    }
     #[cfg(test)]
     if std::env::var_os("OKILUM_TEST_EXTRACT_NOEXEC").is_some() {
         return false;
@@ -137,17 +123,17 @@ fn appimage_can_extract() -> bool {
     if let Some(kib) = std::env::var_os("OKILUM_TEST_EXTRACT_FREE_KIB")
         .and_then(|v| v.to_str().and_then(|s| s.parse::<u64>().ok()))
     {
-        return kib >= EXTRACT_FALLBACK_MIN_KIB;
+        return kib >= 512 * 1024;
     }
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) } != 0 {
-        return true;
-    }
-    // The runtime runs the extracted AppRun from there.
-    if stat.f_flag & libc::ST_NOEXEC != 0 {
-        return false;
-    }
-    (stat.f_bavail as u128) * (stat.f_frsize as u128) >= u128::from(EXTRACT_FALLBACK_MIN_KIB) * 1024
+    extraction_probe()
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn extraction_probe() -> Command {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", &format!("{SHELL_HELPERS}\nappimage_can_extract_sh")]);
+    command
 }
 
 /// Files and links below `tree`, and its directories.
@@ -681,29 +667,39 @@ unpacked_complete_sh() {
 }
 # Whether APPIMAGE_EXTRACT_AND_RUN can extract into the runtime's temp base
 # ($TMPDIR when set, else /tmp; runtime.c). Called only when a build >= 8785
-# has no .okilum-tree at all (#4272). Without df or an unreadable answer,
-# decide for the AppImage (return 0).
-appimage_can_extract_sh() {
+# has no .okilum-tree at all. When we cannot prove extraction can run, keep
+# using the selected tree (#4567).
+appimage_can_extract_sh() (
     if test "${TMPDIR+x}" = x; then _ae_dir=$TMPDIR; else _ae_dir=/tmp; fi
     test -n "$_ae_dir" && test -d "$_ae_dir" && test -w "$_ae_dir" && test -x "$_ae_dir" || return 1
-    # The runtime runs the extracted AppRun from there: not on a noexec mount.
-    _ae_probe=$(mktemp "$_ae_dir/.okilum-exec.XXXXXX" 2>/dev/null) || return 1
-    _ae_rc=0
-    { printf '#!/bin/sh\n' > "$_ae_probe" && chmod 700 "$_ae_probe" && "$_ae_probe"; } 2>/dev/null || _ae_rc=$?
-    rm -f -- "$_ae_probe"
-    test "$_ae_rc" -eq 0 || return 1
-    _ae_out=$(df -kP -- "$_ae_dir" 2>/dev/null) || return 0
+    _ae_out=$(LC_ALL=C df -kP -- "$_ae_dir" 2>/dev/null) || return 1
     _ae_line=${_ae_out##*'
 '}
+    set -f
+    unset IFS
     set -- $_ae_line
+    test "$#" -ge 6 || return 1
+    shift
     _ae_avail=
-    while test $# -ge 2; do
-        case $2 in *%) _ae_avail=$1; break ;; esac
+    # The device and mount names may contain whitespace and percent signs.
+    # Find the three block counts followed by capacity; reject ambiguous rows.
+    while test "$#" -ge 5; do
+        case $4 in
+            [0-9]*%)
+                case $1$2$3${4%?} in *[!0-9]*) shift; continue ;; esac
+                test -z "$_ae_avail" || return 1
+                _ae_avail=$3
+                ;;
+        esac
         shift
     done
-    case $_ae_avail in ''|*[!0-9]*) return 0 ;; esac
-    test "$_ae_avail" -ge 524288
-}
+    test "${_ae_avail:-0}" -ge 524288 2>/dev/null || return 1
+    # The runtime runs the extracted AppRun from there: not on a noexec mount.
+    command -v rm >/dev/null 2>&1 || return 1
+    _ae_probe=$(mktemp -- "$_ae_dir/.okilum-exec.XXXXXX" 2>/dev/null) || return 1
+    trap 'rm -f -- "$_ae_probe"' 0
+    { printf '#!/bin/sh\n' > "$_ae_probe" && chmod 700 "$_ae_probe" && "$_ae_probe"; } 2>/dev/null
+)
 # Trees of older builds (< 8785) have no .okilum-tree proof. Their proof is
 # what it was then: the selection, written last, or $proven_build, which this
 # script knows to be good. Builds from 8785 onward must carry a proof unless
@@ -1307,12 +1303,69 @@ mod tests {
             )),
             "SHELL_HELPERS must enforce FIRST_SEALED_BUILD ({FIRST_SEALED_BUILD})"
         );
-        assert!(
-            SHELL_HELPERS.contains(&format!(
-                "test \"$_ae_avail\" -ge {EXTRACT_FALLBACK_MIN_KIB}"
-            )),
-            "SHELL_HELPERS must match EXTRACT_FALLBACK_MIN_KIB ({EXTRACT_FALLBACK_MIN_KIB})"
-        );
+    }
+
+    #[test]
+    fn extraction_probe_handles_unknown_space_and_device_names() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        let temp = root.path().join("with spaces");
+        fs::create_dir(&bin).unwrap();
+        fs::create_dir(&temp).unwrap();
+        for tool in ["mktemp", "chmod", "rm"] {
+            let source = ["/usr/bin", "/bin"]
+                .map(|prefix| Path::new(prefix).join(tool))
+                .into_iter()
+                .find(|path| path.is_file())
+                .unwrap();
+            std::os::unix::fs::symlink(source, bin.join(tool)).unwrap();
+        }
+        let df = bin.join("df");
+        for (row, expected) in [
+            (None, false),
+            (Some("unreadable output"), false),
+            (Some("device 100% 2000000 30 1048576 1% /mount path"), true),
+            (Some("device 100% 2000000 30 1024 99% /mount path"), false),
+            (Some("dev 2000000 30 524288 50% /mount 10 1 9 1% a"), false),
+            (Some("dev 2000000 30 524287 50% /mount"), false),
+            (Some("dev 2000000 30 524288 50% /mount"), true),
+        ] {
+            if let Some(row) = row {
+                fs::write(&df, format!("#!/bin/sh\nprintf '%s\\n' header '{row}'\n")).unwrap();
+                fs::set_permissions(&df, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let status = extraction_probe()
+                .env("TMPDIR", &temp)
+                .env("PATH", &bin)
+                .status()
+                .unwrap();
+            assert_eq!(status.success(), expected, "{row:?}");
+        }
+        for tool in ["mktemp", "chmod"] {
+            fs::rename(bin.join(tool), bin.join("disabled")).unwrap();
+            let status = extraction_probe()
+                .env("TMPDIR", &temp)
+                .env("PATH", &bin)
+                .status()
+                .unwrap();
+            assert!(!status.success(), "missing {tool}");
+            fs::rename(bin.join("disabled"), bin.join(tool)).unwrap();
+        }
+        assert_eq!(fs::read_dir(&temp).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn generated_unpacked_scripts_parse_in_sh() {
+        for script in [
+            crate::recovery::launcher_body().as_str(),
+            crate::apply_script(),
+        ] {
+            let status = Command::new("/bin/sh")
+                .args(["-n", "-c", script])
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
     }
 
     #[test]
