@@ -1638,13 +1638,7 @@ pub(crate) fn open_reader_window(
     let opened = cx.open_window(options, move |window, cx| {
         drop(platform);
         let _build = super::reader_diagnostics::phase(cx, "window_view_build");
-        super::sync_appearance(window, cx);
-        window
-            .observe_window_appearance(|window, cx| {
-                super::sync_appearance(window, cx);
-                window.refresh();
-            })
-            .detach();
+        super::observe_appearance(window, cx);
         // A vault window is named by its vault before the first note opens.
         match opts.vault.as_deref().filter(|_| !opts.single_file) {
             Some(root) => window.set_window_title(&super::vault_name::window_title(

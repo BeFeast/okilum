@@ -403,12 +403,18 @@ impl Reader {
         cx.observe_window_activation(window, |this, window, cx| {
             // Re-entry can precede a compositor's delayed modifier release.
             // Never carry an unfinished gesture across activation boundaries.
+            let mut needs_notify = this.recent_switcher.visible()
+                || reader_ui_state::title_tint(&this.vault_root, cx).is_some();
             this.recent_switcher.cancel();
             #[cfg(target_os = "linux")]
             if !window.is_window_active() && this.resizing_panel.take().is_some() {
                 this.release_panel_pointer(window);
+                needs_notify = true;
             }
-            cx.notify();
+            let _ = &mut needs_notify;
+            if needs_notify {
+                cx.notify();
+            }
             this.record_ui_state(window.is_window_active(), cx);
             if window.is_window_active() {
                 reader_open::focused(cx.entity().downgrade(), cx);

@@ -59,7 +59,7 @@ impl Reader {
         }
     }
 
-    pub(super) fn refresh_draft_outline(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_draft_outline(&mut self, debounce: bool, cx: &mut Context<Self>) {
         self.draft_outline.snapshot.mark_pending();
         // One parser in flight, with no queue of intermediate drafts. Every
         // completion either publishes its exact revision or reads the latest.
@@ -67,77 +67,85 @@ impl Reader {
             return;
         }
         let mut cache = self.draft_outline.cache.take().unwrap_or_default();
-        self.draft_outline.worker = Some(cx.spawn(async move |this, cx| loop {
-            let Ok(Some((input, stamp, source))) = this.update(cx, |this, cx| {
-                #[cfg(test)]
-                let _work = crate::reader_editor::work::scope();
-                let Some(editing) = &this.pane.editing else {
-                    this.draft_outline.worker = None;
-                    return None;
-                };
-                let input = editing.input().clone();
-                let state = input.read(cx);
-                Some((
-                    input.clone(),
-                    state.source_stamp(),
-                    state.source_snapshot().text,
-                ))
-            }) else {
-                return;
-            };
-            let (snapshot, next_cache) = cx
-                .background_executor()
-                .spawn(async move {
-                    let snapshot = Snapshot::with_cache(&source, &mut cache);
-                    (snapshot, cache)
-                })
-                .await;
-            #[cfg(feature = "reader-test-support")]
-            hold_outline_publication(snapshot.source()).await;
-            cache = next_cache;
-            let Ok(done) = this.update(cx, |this, cx| {
-                if this
-                    .pane
-                    .editing
-                    .as_ref()
-                    .is_none_or(|editing| editing.input() != &input)
-                    || input.read(cx).source_stamp() != stamp
-                {
-                    return false;
-                }
-                let labels_changed = !this.draft_outline.snapshot.labels_match(&snapshot);
-                let entry_count = snapshot.entries().len();
-                this.draft_outline.cache = Some(std::mem::take(&mut cache));
-                let retired = std::mem::replace(&mut this.draft_outline.snapshot, snapshot);
+        self.draft_outline.worker = Some(cx.spawn(async move |this, cx| {
+            // Keep heading edits off the hot typing frame (#3564).
+            if debounce {
                 cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+            }
+            loop {
+                let Ok(Some((input, stamp, source))) = this.update(cx, |this, cx| {
+                    #[cfg(test)]
+                    let _work = crate::reader_editor::work::scope();
+                    let Some(editing) = &this.pane.editing else {
+                        this.draft_outline.worker = None;
+                        return None;
+                    };
+                    let input = editing.input().clone();
+                    let state = input.read(cx);
+                    Some((
+                        input.clone(),
+                        state.source_stamp(),
+                        state.source_snapshot().text,
+                    ))
+                }) else {
+                    return;
+                };
+                let (snapshot, next_cache) = cx
+                    .background_executor()
                     .spawn(async move {
-                        drop(retired);
+                        let snapshot = Snapshot::with_cache(&source, &mut cache);
+                        (snapshot, cache)
                     })
-                    .detach();
-                this.draft_outline.worker = None;
-                if this.outline_list.item_count() != entry_count {
-                    this.outline_list
-                        .reset_with_uniform_height(entry_count, px(OUTLINE_ROW_HEIGHT));
-                }
-                let right_panel_shown = !this.panels.maximized()
-                    && (this.panels.revealed_right.is_some()
-                        || (this.panels.backlinks && !this.panels.auto_hide_right));
-                if labels_changed && right_panel_shown {
-                    // Only the right panel displays the outline; notifying the
-                    // whole Reader rebuilds both side panels and the editor
-                    // shell on the first heading edit (#3564).
-                    if let Some(panel) = this.side_panels[1].clone() {
-                        panel.update(cx, |_, cx| cx.notify());
-                    } else {
-                        cx.notify();
+                    .await;
+                #[cfg(feature = "reader-test-support")]
+                hold_outline_publication(snapshot.source()).await;
+                cache = next_cache;
+                let Ok(done) = this.update(cx, |this, cx| {
+                    if this
+                        .pane
+                        .editing
+                        .as_ref()
+                        .is_none_or(|editing| editing.input() != &input)
+                        || input.read(cx).source_stamp() != stamp
+                    {
+                        return false;
                     }
+                    let labels_changed = !this.draft_outline.snapshot.labels_match(&snapshot);
+                    let entry_count = snapshot.entries().len();
+                    this.draft_outline.cache = Some(std::mem::take(&mut cache));
+                    let retired = std::mem::replace(&mut this.draft_outline.snapshot, snapshot);
+                    cx.background_executor()
+                        .spawn(async move {
+                            drop(retired);
+                        })
+                        .detach();
+                    this.draft_outline.worker = None;
+                    if this.outline_list.item_count() != entry_count {
+                        this.outline_list
+                            .reset_with_uniform_height(entry_count, px(OUTLINE_ROW_HEIGHT));
+                    }
+                    let right_panel_shown = !this.panels.maximized()
+                        && (this.panels.revealed_right.is_some()
+                            || (this.panels.backlinks && !this.panels.auto_hide_right));
+                    if labels_changed && right_panel_shown {
+                        // Only the right panel displays the outline; notifying the
+                        // whole Reader rebuilds both side panels and the editor
+                        // shell on the first heading edit (#3564).
+                        if let Some(panel) = this.side_panels[1].clone() {
+                            panel.update(cx, |_, cx| cx.notify());
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                    true
+                }) else {
+                    return;
+                };
+                if done {
+                    return;
                 }
-                true
-            }) else {
-                return;
-            };
-            if done {
-                return;
             }
         }));
     }

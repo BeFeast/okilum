@@ -69,7 +69,19 @@ impl OpenDraftsView {
         cx.new(|cx| Self {
             reader: reader.downgrade(),
             _reader: cx.observe(&reader, |this: &mut Self, reader, cx| {
-                let key = reader.read(cx).open_drafts_key(reader.entity_id(), cx);
+                let state = reader.read(cx);
+                if state.open_drafts.notify_task.is_some()
+                    && this.last_key.as_ref().is_some_and(|last| {
+                        last.visible == state.shows_notes_sidebar()
+                            && last.collapsed == state.sidebar.open_drafts_collapsed
+                            && last.minute == state.open_drafts.minute
+                            && last.vault_root == state.vault_root
+                            && last.theme_mode == cx.theme().mode
+                    })
+                {
+                    return;
+                }
+                let key = state.open_drafts_key(reader.entity_id(), cx);
                 this.sync_key(key, cx);
             }),
             last_key: None,

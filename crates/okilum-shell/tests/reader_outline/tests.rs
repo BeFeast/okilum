@@ -108,6 +108,7 @@ fn edit_and_save_refresh_outline(cx: &mut TestAppContext, live: bool) {
     settle(visual);
     let draft = format!("## QA heading\n\n{original}");
     reader.update(visual, |reader| reader.set_draft(&draft));
+    visual.executor().advance_clock(Duration::from_millis(100));
     settle(visual);
     reader.update(visual, |reader| {
         let view = reader.view();
@@ -288,6 +289,7 @@ fn draft_edit_click_undo_redo(cx: &mut TestAppContext, live: bool) {
     fixture.input.update_in(visual, |input, window, cx| {
         input.replace_text_in_range(Some(0..0), "## Draft Ω\r\n\r\n", window, cx);
     });
+    visual.executor().advance_clock(Duration::from_millis(100));
     settle(visual);
     assert_draft(
         &fixture,
@@ -297,6 +299,7 @@ fn draft_edit_click_undo_redo(cx: &mut TestAppContext, live: bool) {
     );
     click_draft_tail(&fixture, visual);
     visual.dispatch_action(gpui_component::input::Undo);
+    visual.executor().advance_clock(Duration::from_millis(100));
     settle(visual);
     assert_draft(
         &fixture,
@@ -306,6 +309,7 @@ fn draft_edit_click_undo_redo(cx: &mut TestAppContext, live: bool) {
     );
     click_draft_tail(&fixture, visual);
     visual.dispatch_action(gpui_component::input::Redo);
+    visual.executor().advance_clock(Duration::from_millis(100));
     settle(visual);
     assert_draft(
         &fixture,
@@ -331,6 +335,7 @@ fn draft_coalescing_and_stale_rows(cx: &mut TestAppContext, live: bool) {
     let intermediate = format!("## Intermediate\r\n\r\n{}", fixture.original);
     let (mut first_reached, first_release) = outline::hold_publication(&intermediate);
     visual.simulate_input("## Intermediate\r\n\r\n");
+    visual.executor().advance_clock(Duration::from_millis(100));
     settle(visual);
     assert_eq!(
         first_reached.try_recv().unwrap(),
@@ -718,6 +723,13 @@ fn auto_hidden_outline_notifies_right_panel_on_heading_rename(cx: &mut TestAppCo
     notifies.store(0, Ordering::Relaxed);
     let renamed = "# Alpha renamed\n\nBody paragraph.\n\n## Beta\n\nSecond paragraph.\n";
     reader.update(visual, |reader| reader.set_draft(renamed));
+    settle(visual);
+    assert_eq!(
+        notifies.load(Ordering::Relaxed),
+        0,
+        "heading edit must not notify side_panels[1] on the hot typing frame before debounce"
+    );
+    visual.executor().advance_clock(Duration::from_millis(100));
     settle(visual);
 
     reader.read(visual, |view| {

@@ -687,14 +687,8 @@ fn show_entry(roots: Vec<PathBuf>, state: EntryState, cx: &mut App) {
         super::window_state::prepare(reader_open::window_options(cx), "entry", cx);
     options.window_min_size = Some(entry_min_size());
     let open_task = cx.open_window(options, move |window, cx| {
-        super::sync_appearance(window, cx);
         window.set_window_title("Okilum");
-        window
-            .observe_window_appearance(|window, cx| {
-                super::sync_appearance(window, cx);
-                window.refresh();
-            })
-            .detach();
+        super::observe_appearance(window, cx);
         let entry = cx.new(|cx| Entry::new(roots, state, window, cx));
         let root = cx.new(|cx| Root::new(entry, window, cx));
         super::window_state::track(&root, frame_key, window, cx);
