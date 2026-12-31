@@ -1,0 +1,110 @@
+diff --git a/crates/base/src/input/editor/display_map/text_wrapper.rs b/crates/base/src/input/editor/display_map/text_wrapper.rs
+index 0113778..a2fbf4b 100644
+--- a/crates/base/src/input/editor/display_map/text_wrapper.rs
++++ b/crates/base/src/input/editor/display_map/text_wrapper.rs
+@@ -911,7 +911,7 @@ impl TextWrapper {
+             }
+         }
+ 
+-        self.with_wrap_line(Reuse::Nothing, cx, |this, wrap_line| {
++        self.with_wrap_line(new_len, Reuse::Nothing, cx, |this, wrap_line| {
+             this.splice_row_ranges(changed_text, &row_splices, wrap_line);
+         });
+     }
+@@ -941,7 +941,7 @@ impl TextWrapper {
+         cx: &mut App,
+     ) {
+         debug_assert!(reuse != Reuse::Widths || edits.len() == 1);
+-        self.with_wrap_line(reuse, cx, |this, wrap_line| {
++        self.with_wrap_line(changed_text.len(), reuse, cx, |this, wrap_line| {
+             for (range, new_text) in edits {
+                 this.update_lines(
+                     changed_text,
+@@ -956,6 +956,7 @@ impl TextWrapper {
+ 
+     fn with_wrap_line<R>(
+         &mut self,
++        document_bytes: usize,
+         reuse: Reuse,
+         cx: &mut App,
+         f: impl FnOnce(&mut Self, &mut dyn FnMut(&str, Pixels, usize) -> MeasuredWrap) -> R,
+@@ -1029,13 +1030,14 @@ impl TextWrapper {
+         // Only wrapping measures text, so an unwrapped editor never pays for the detection.
+         let monospace = if self.wrap_width.is_some() {
+             if self.monospace.is_none() {
+-                self.monospace = Some(MonospaceWidths::cached(
++                self.monospace = MonospaceWidths::cached(
+                     &font,
+                     font_size,
++                    document_bytes,
+                     glyph_starts,
+                     shaped,
+                     cx,
+-                ));
++                );
+             }
+             self.monospace.clone().flatten()
+         } else {
+@@ -2937,6 +2939,29 @@ mod tests {
+         }
+     }
+ 
++    #[cfg(target_os = "linux")]
++    #[gpui::test]
++    fn short_documents_reuse_but_do_not_build_the_width_table(cx: &mut gpui::TestAppContext) {
++        cx.update(|cx| {
++            let new_wrapper = || TextWrapper::new(test_font(), px(13.), Some(px(100.)));
++            let short = Rope::from("one two three four five six");
++            let mut wrapper = new_wrapper();
++            wrapper.update(&short, &(0..0), &short, cx);
++            assert!(wrapper.monospace.is_none());
++            let rows = wrapper.line(0).unwrap().wrapped_lines.to_vec();
++            assert!(rows.len() > 1);
++
++            let long = Rope::from("word ".repeat(monospace::TABLE_CHARS / 5 + 1));
++            wrapper.update(&long, &(0..short.len()), &long, cx);
++            assert!(wrapper.monospace.is_some());
++
++            let mut warm = new_wrapper();
++            warm.update(&short, &(0..0), &short, cx);
++            assert!(warm.monospace.is_some());
++            assert_eq!(warm.line(0).unwrap().wrapped_lines.to_vec(), rows);
++        });
++    }
++
+     /// A row of printable ASCII that fills the width exactly stays one row when its line holds
+     /// a tab (#4007). Such a line takes the summed fast path, which added a mean ASCII advance;
+     /// with an advance that is not a binary fraction (7.8 px in the test text system) that sum
+diff --git a/crates/base/src/input/editor/display_map/text_wrapper/monospace.rs b/crates/base/src/input/editor/display_map/text_wrapper/monospace.rs
+index c4a3215..aa56a3a 100644
+--- a/crates/base/src/input/editor/display_map/text_wrapper/monospace.rs
++++ b/crates/base/src/input/editor/display_map/text_wrapper/monospace.rs
+@@ -90,17 +90,24 @@ impl MonospaceWidths {
+     pub(super) fn cached(
+         font: &Font,
+         font_size: Pixels,
++        document_bytes: usize,
+         glyph_starts: impl FnMut(&str) -> Vec<Pixels>,
+         measure: impl FnMut(&str) -> Pixels,
+         cx: &mut App,
+-    ) -> Option<Rc<Self>> {
++    ) -> Option<Option<Rc<Self>>> {
+         let key = (font.clone(), f32::from(font_size).to_bits());
+         let cache = cx.default_global::<MonospaceCache>();
+-        cache
++        // On Linux even the initial run of zeros is as long as a small document,
++        // followed by hundreds of shaping calls. Use exact shaped widths on a cold
++        // miss instead. Leave the outer option unset so a larger edit can retry.
++        if cfg!(target_os = "linux") && document_bytes <= TABLE_CHARS {
++            return cache.0.get(&key).cloned();
++        }
++        let widths = cache
+             .0
+             .entry(key)
+-            .or_insert_with(|| Self::detect(glyph_starts, measure).map(Rc::new))
+-            .clone()
++            .or_insert_with(|| Self::detect(glyph_starts, measure).map(Rc::new));
++        Some(widths.clone())
+     }
+ 
+     /// The width of `chars` printable ASCII characters, or `None` past the table, where the
