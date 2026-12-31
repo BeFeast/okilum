@@ -18,10 +18,15 @@ struct Mock {
 }
 
 fn mock(status: u16, body: &str) -> Mock {
+    mock_with_response(Some(status), "", body)
+}
+
+fn mock_with_response(status: Option<u16>, headers: &str, body: &str) -> Mock {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let upload = format!("http://127.0.0.1:{port}/");
     let body = body.replace("{endpoint}", &upload);
+    let headers = headers.to_owned();
     let (tx, seen) = mpsc::channel();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -52,10 +57,11 @@ fn mock(status: u16, body: &str) -> Mock {
                 head,
                 body: body_in,
             });
+            let Some(status) = status else { continue };
             let reason = if status == 200 { "OK" } else { "Error" };
             let _ = write!(
                 reader.get_mut(),
-                "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status} {reason}\r\n{headers}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
             );
         }
@@ -231,20 +237,32 @@ fn without_a_short_link_the_file_url_is_shared() {
 
 #[test]
 fn a_page_http_or_response_error_falls_back_to_the_original_markdown_link() {
-    for (status, answer) in [
-        (401, "{}"),
-        (500, "{}"),
-        (200, "{}"),
+    let redirect = mock(200, "{}");
+    let location = format!("Location: {}redirect\r\n", redirect.endpoint.page);
+    for (status, headers, answer, expected) in [
+        (Some(401), "", "{}", "publish"),
+        (Some(500), "", "{}", "publish"),
+        (Some(200), "", "{}", "confirm"),
         (
-            200,
+            Some(200),
+            "",
+            r#"{"url":"{endpoint}{request_path}","private":true}"#,
+            "confirm",
+        ),
+        (Some(307), &location, "{}", "confirm"),
+        (None, "", "", "confirm"),
+        (
+            Some(200),
+            "",
             r#"{"url":"https://elsewhere.example/note.html","private":false}"#,
+            "confirm",
         ),
     ] {
         let files = mock(
             200,
             r#"{"url":"{endpoint}f/0b6c/Trip%20plan.md","short":"https://short.example/markdown"}"#,
         );
-        let pages = mock(status, answer);
+        let pages = mock_with_response(status, headers, answer);
         let (vault, before) = vault();
         let endpoint = Endpoint {
             page: pages.endpoint.page.clone(),
@@ -253,14 +271,23 @@ fn a_page_http_or_response_error_falls_back_to_the_original_markdown_link() {
         let shared = share_from_vault(vault.path(), &endpoint, "secret-token").unwrap();
         let page = pages.seen.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(page.head.starts_with("PUT /t/"));
+        assert!(String::from_utf8(page.body)
+            .unwrap()
+            .contains("Original Markdown"));
         let Outcome::Copied { link, notice } = outcome(Ok(shared)) else {
             panic!("the original Markdown was published");
         };
         assert_eq!(link, "https://short.example/markdown");
-        assert!(notice.contains("Couldn’t publish the readable page. Markdown link copied"));
+        assert!(
+            notice.contains(&format!(
+                "Couldn’t {expected} the readable page. Markdown link copied"
+            )),
+            "{status:?}: {notice}"
+        );
         assert!(notice.contains("anyone with the link can read it for 30 days"));
         assert_eq!(snapshot(vault.path()), before);
     }
+    assert!(redirect.seen.try_recv().is_err());
 }
 
 #[test]

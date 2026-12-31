@@ -302,4 +302,104 @@ Safe <em onclick="alert(1)">text</em> and `a < b`.
             include_str!("../../tests/fixtures/html-profile/shared-note.html")
         );
     }
+
+    #[test]
+    fn repeated_footnote_definitions_cannot_shift_other_targets() {
+        let note = "Dose A[^a], dose B[^b].\n\n[^a]: 10 mg\n[^a]: 20 mg\n[^b]: 500 mg\n";
+        let html = render_shared_note(note, "Note", MARKDOWN_URL).unwrap();
+        let target = html.split_once("<li id=\"fn-2\">").unwrap().1;
+        assert!(target.split_once("</li>").unwrap().0.contains("500 mg"));
+        assert_eq!(html.matches("<li id=\"fn-").count(), 2);
+    }
+
+    #[test]
+    fn shared_html_preserves_value_boundaries() {
+        let note = concat!(
+            "| Line break | Exponent | Price | Unknown markup |\n| --- | --- | --- | --- |\n",
+            "| 10<br>20<br/>30<br />40 | 10<sup>6</sup> | <del>$500</del>$300 | 10<span></span>20 |\n\n",
+            "H<sub>2</sub>O, <s>old</s>, <ins>new</ins>, <u>line</u>, <kbd>Enter</kbd>.\n\n",
+            "10<sup title=\"omit this attribute\">6</sup>8.\n\n",
+            "<div>Original HTML block.</div>\n",
+        );
+        let html = render_shared_note(note, "Note", MARKDOWN_URL).unwrap();
+        for expected in [
+            "10<br>20<br>30<br>40",
+            "10<sup>6</sup>",
+            "<del>$500</del>$300",
+            "10 20",
+            "H<sub>2</sub>O",
+            "<s>old</s>",
+            "<ins>new</ins>",
+            "<u>line</u>",
+            "<kbd>Enter</kbd>",
+            "10 6 8",
+            "HTML block not shown",
+        ] {
+            assert!(html.contains(expected), "missing {expected}");
+        }
+        assert!(!html.contains("omit this attribute"));
+        assert!(!html.contains("Original HTML block."));
+    }
+
+    #[test]
+    fn a_shared_callout_formats_the_title_like_other_inlines() {
+        let note = "> [!info] See [[Clients/Acme/Contract|the contract]] ==Important== ^sum\n> Body.\n\n> [!tip]- **Read later**\n> Folded body.\n";
+        let html = render_shared_note(note, "Note", MARKDOWN_URL).unwrap();
+        assert!(html.contains("<p class=\"callout-title\" dir=\"auto\">See <span data-link-status=\"unsupported\">the contract</span> <mark>Important</mark></p>"), "{html}");
+        assert!(html.contains("<summary dir=\"auto\"><strong>Read later</strong></summary>"));
+        assert!(html.contains("<p dir=\"auto\">Body.</p>"));
+        assert!(!html.contains("Clients/Acme"));
+        assert!(!html.contains("^sum"));
+    }
+
+    #[test]
+    fn shared_labels_distinguish_image_sizes_paths_and_addresses() {
+        let note = concat!(
+            "![[Private/photo.png|300]] ![[Private/map.jpg|300x200]] ![[pin.png|Preview]]\n\n",
+            "[obsidian://open?vault=Example](obsidian://open?vault=Example) [[okilum://open/path]]\n\n",
+            "[ftp://example.com/a/b](ftp://example.com/a/b) [[ftp://example.com/c/d]]\n",
+        );
+        let html = render_shared_note(note, "Note", MARKDOWN_URL).unwrap();
+        for label in [
+            "photo.png",
+            "map.jpg",
+            "Preview",
+            "App link",
+            "ftp://example.com/a/b",
+            "ftp://example.com/c/d",
+        ] {
+            assert!(
+                html.contains(&format!(">{label}</span>")),
+                "missing {label}"
+            );
+        }
+        assert!(!html.contains("obsidian://"));
+        assert!(!html.contains("Private/"));
+    }
+
+    #[test]
+    fn shared_csp_blocks_base_urls_and_forms() {
+        let html = render_shared_note("Hello", "Note", MARKDOWN_URL).unwrap();
+        let csp = html
+            .lines()
+            .find(|line| line.contains("Content-Security-Policy"))
+            .unwrap();
+        assert!(csp.contains("base-uri 'none'"));
+        assert!(csp.contains("form-action 'none'"));
+        assert!(!csp.contains("img-src data:"));
+    }
+
+    #[test]
+    fn shared_code_math_and_table_cells_escape_authored_markup() {
+        let note = "```sh\"onfocus=marker\n<value>\n```\n\n$x < y$\n\n| Input |\n| --- |\n| A <img src=\"https://example.com/a.png\"> B |\n";
+        let html = render_shared_note(note, "Note", MARKDOWN_URL).unwrap();
+        assert!(
+            html.contains("class=\"language-sh&quot;onfocus=marker\""),
+            "{html}"
+        );
+        assert!(html.contains("&lt;value&gt;"));
+        assert!(html.contains("title=\"x &lt; y\""));
+        assert!(!html.contains("<img"));
+        assert!(!html.contains("\"onfocus="));
+    }
 }
