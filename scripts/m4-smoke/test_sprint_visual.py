@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import signal
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -281,6 +282,55 @@ class SprintVisualToolVsBuildFailureTests(unittest.TestCase):
             self.assertEqual(payload["status"], "FAILED")
             self.assertIn("had no visible window", payload["reason"])
             self.assertEqual(status_file.read_text(encoding="utf-8").splitlines()[0], "FAILED")
+
+    def test_tool_failure_window_search_lets_install_proceed(self):
+        failures = {
+            "exit": "#!/bin/sh\nexit 3\n",
+            "garbage": "#!/bin/sh\necho nonsense\n",
+            "no answer": "#!/bin/sh\necho '{}'\n",
+        }
+        for name, script in failures.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                broken = root / "broken"
+                broken.write_text(script, encoding="utf-8")
+                broken.chmod(0o755)
+                self.assertIsNone(sprint_visual.find_window_by_pid(broken, 1))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            helper = _make_fake_helper(root)
+            app = _make_fake_app(root, write_trace=True)
+            status_file = root / "status"
+            with patch.object(sprint_visual, "other_okilum_running", return_value=False), \
+                    patch.object(sprint_visual, "find_window_by_pid", return_value=None):
+                code, payload = sprint_visual.run_visual_check(
+                    app, "916", explicit_helper=helper, status_file=status_file, timeout_s=1.5
+                )
+            self.assertEqual(code, 0)
+            self.assertIn("could not list windows", payload["reason"])
+            self.assertEqual(status_file.read_text(encoding="utf-8").splitlines()[0], "TOOL_ERROR")
+
+    def test_screen_lock_ends_the_wait_for_a_window_early(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            helper = _make_fake_helper(root, window_found=False)
+            app = _make_fake_app(root, write_trace=True)
+            started = time.monotonic()
+            with patch.object(sprint_visual, "other_okilum_running", return_value=False), \
+                    patch.object(sprint_visual, "is_screen_locked", side_effect=[False, True, True]):
+                code, payload = sprint_visual.run_visual_check(app, "917", explicit_helper=helper, timeout_s=20.0)
+            self.assertEqual((code, payload["status"]), (0, "SKIPPED"))
+            self.assertLess(time.monotonic() - started, 10.0)
+
+    def test_only_prepare_compiles_the_helper(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(sprint_visual.subprocess, "run", side_effect=FileNotFoundError("swiftc")) as run:
+            cache = Path(tmp)
+            self.assertIsNone(sprint_visual.ensure_helper(cache))
+            self.assertEqual(sprint_visual.main(["screen-locked", "--cache-dir", tmp]), 1)
+            run.assert_not_called()
+            self.assertEqual(sprint_visual.main(["prepare", "--cache-dir", tmp]), 0)
+            run.assert_called_once()
 
     def test_build_that_ends_after_its_window_blocks_install(self):
         with tempfile.TemporaryDirectory() as tmp:

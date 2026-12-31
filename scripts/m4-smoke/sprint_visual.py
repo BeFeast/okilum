@@ -114,8 +114,10 @@ def ensure_helper(
     *,
     swift_source: Optional[Path] = None,
     explicit_helper: Optional[Path] = None,
+    compile_missing: bool = False,
 ) -> Optional[Path]:
-    """Return a compiled `vision_ocr` helper binary, compiling and caching if needed."""
+    """Return the cached `vision_ocr` helper. Only `prepare` compiles it: later the
+    owner's Okilum is closed and nothing may wait for a compiler."""
     if explicit_helper is not None:
         return explicit_helper if explicit_helper.is_file() and os.access(explicit_helper, os.X_OK) else None
     src = swift_source or (SCRIPT_DIR / "vision_ocr.swift")
@@ -127,6 +129,8 @@ def ensure_helper(
     cached = target_dir / f"vision_ocr-{digest}"
     if cached.is_file() and os.access(cached, os.X_OK):
         return cached
+    if not compile_missing:
+        return None
     fd, tmp_name = tempfile.mkstemp(prefix="vision_ocr.", dir=str(target_dir))
     os.close(fd)
     tmp_path = Path(tmp_name)
@@ -241,23 +245,24 @@ def other_okilum_running(exclude_pids: Iterable[int] = ()) -> bool:
     return False
 
 
-def find_window_by_pid(helper: Path, pid: int) -> Dict[str, Any]:
+def find_window_by_pid(helper: Path, pid: int) -> Optional[Dict[str, Any]]:
+    """The helper's answer, or None when the helper itself failed."""
     try:
         result = subprocess.run(
             [str(helper), "--find-window-pid", str(pid)],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=5,
         )
     except (OSError, subprocess.SubprocessError):
-        return {"found": False}
+        return None
     if result.returncode != 0:
-        return {"found": False}
+        return None
     try:
         data = json.loads(result.stdout)
-        return data if isinstance(data, dict) else {"found": False}
     except ValueError:
-        return {"found": False}
+        return None
+    return data if isinstance(data, dict) and "found" in data else None
 
 
 def capture_window_screenshot(window_id: int, target_png: Path) -> Tuple[bool, str]:
@@ -538,7 +543,13 @@ def run_visual_check(
         with isolated_process(executable, home, profile) as process:
             window_info: Dict[str, Any] = {"found": False}
             first_frame_ready = False
+            window_search_failed = False
+            next_lock_look = started + 1.0
             while time.monotonic() - started < timeout_s:
+                if time.monotonic() >= next_lock_look:
+                    if is_screen_locked(helper):
+                        break
+                    next_lock_look = time.monotonic() + 1.0
                 if process.poll() is not None:
                     return _finish_build_failure(
                         base_result,
@@ -567,7 +578,9 @@ def run_visual_check(
                         pass
 
                 if first_frame_ready:
-                    win = find_window_by_pid(helper, process.pid)
+                    answer = find_window_by_pid(helper, process.pid)
+                    window_search_failed = answer is None
+                    win = answer or {}
                     w = float(win.get("w") or 0.0)
                     h = float(win.get("h") or 0.0)
                     if win.get("found") and win.get("window_id") and w >= MIN_WINDOW_W and h >= MIN_WINDOW_H:
@@ -581,6 +594,13 @@ def run_visual_check(
                     return _finish_skipped(
                         base_result,
                         "screen locked during visual check",
+                        evidence_dir=evidence_dir,
+                        status_file=status_file,
+                    )
+                if window_search_failed:
+                    return _finish_tool_error(
+                        base_result,
+                        "the helper could not list windows",
                         evidence_dir=evidence_dir,
                         status_file=status_file,
                     )
@@ -714,7 +734,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     signal.signal(signal.SIGHUP, _stop)
 
     if args.command == "prepare":
-        helper = ensure_helper(cache_dir=args.cache_dir, explicit_helper=args.helper)
+        helper = ensure_helper(
+            cache_dir=args.cache_dir, explicit_helper=args.helper, compile_missing=True
+        )
         if helper is None:
             print(
                 "Sprint visual check: visual check did not run: "
