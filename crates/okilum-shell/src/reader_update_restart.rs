@@ -6,6 +6,7 @@ use gpui::{App, Task};
 use okilum_shell_kit::reader_open_windows::{as_saved, Recorded, RestartWindow};
 
 #[cfg(any(test, feature = "reader-test-support"))]
+#[derive(Default)]
 pub(crate) struct RestoreHold(pub(crate) Option<async_channel::Receiver<()>>);
 #[cfg(any(test, feature = "reader-test-support"))]
 impl Global for RestoreHold {}
@@ -92,21 +93,21 @@ pub(crate) fn prepare(cx: &mut App) -> anyhow::Result<Vec<OsString>> {
     Ok(args)
 }
 
-fn already_opened_by_link(
-    root: &std::path::Path,
-    single_file: bool,
-    restored: usize,
-    cx: &App,
-) -> bool {
+/// More windows show this target than the `seen` saved ones handled so far, so a
+/// link opened one of them (#4548). Single files in one folder are not the same target.
+fn already_opened_by_link(((root, note), single_file): &Recorded, seen: usize, cx: &App) -> bool {
     let open = cx.windows();
     reader_open::readers(cx)
         .into_iter()
         .filter(|r| {
             let r = r.read(cx);
-            r.vault_root == root && r.single_file == single_file && open.contains(&r.reader_window)
+            r.vault_root == *root
+                && r.single_file == *single_file
+                && (!single_file || r.selected_file() == note.as_deref().unwrap_or_default())
+                && open.contains(&r.reader_window)
         })
         .count()
-        > restored
+        > seen
 }
 
 pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
@@ -125,8 +126,7 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
     cx.spawn(async move |cx| {
         let _attempt = attempt;
         let mut opened = false;
-        let mut restored_counts =
-            std::collections::HashMap::<(std::path::PathBuf, bool), usize>::new();
+        let mut handled = std::collections::HashMap::<Recorded, usize>::new();
         let state = base.session_directory.clone();
         let documents = cx.background_executor().spawn(async move {
             let state = state.or_else(|| crate::reader_history::state_directory().ok());
@@ -138,46 +138,33 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
         // Drafts are not reopened, so nothing would take them off the list.
         cx.update(|cx| (drafts.iter()).for_each(|draft| list::replace(&as_saved(draft), None, cx)));
         #[cfg(any(test, feature = "reader-test-support"))]
-        if let Some(gate) = cx.update(|cx| {
-            cx.try_global::<RestoreHold>()
-                .is_some()
-                .then(|| cx.global_mut::<RestoreHold>().0.take())
-                .flatten()
-        }) {
+        if let Some(gate) = cx.update(|cx| cx.default_global::<RestoreHold>().0.take()) {
             let _ = gate.recv().await;
         }
         for window in windows {
             let saved = as_saved(&window);
             let ((root, note), single_file) = window;
-            let restored = restored_counts
-                .get(&(root.clone(), single_file))
-                .copied()
-                .unwrap_or(0);
+            // A vault window is the same target whatever note it shows.
+            let shown = note.clone().filter(|_| single_file);
+            let target = ((root.clone(), shown), single_file);
+            let count = handled.entry(target.clone()).or_default();
+            let seen = *count;
+            *count += 1;
             if !single_file {
-                if hold.timed_out()
-                    && cx.update(|cx| already_opened_by_link(&root, false, restored, cx))
-                {
+                if hold.timed_out() && cx.update(|cx| already_opened_by_link(&target, seen, cx)) {
                     cx.update(|cx| list::replace(&saved, None, cx));
                     opened = true;
                     continue;
                 }
-                let did_open = cx
+                opened |= cx
                     .update(|cx| {
-                        reader_startup::restore_windows(
-                            vec![(root.clone(), note)],
-                            base.clone(),
-                            cx,
-                        )
+                        reader_startup::restore_windows(vec![(root, note)], base.clone(), cx)
                     })
                     .await;
-                if did_open {
-                    *restored_counts.entry((root, false)).or_insert(0) += 1;
-                }
-                opened |= did_open;
                 continue;
             }
             let quick = Opts {
-                vault: Some(root.clone()),
+                vault: Some(root),
                 note,
                 single_file,
                 saved: Some(saved.clone()),
@@ -186,8 +173,7 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
             let resolving = cx.update(|cx| reader_open::resolve(quick.clone(), cx));
             match resolving.await {
                 Ok(opts) => {
-                    if hold.timed_out()
-                        && cx.update(|cx| already_opened_by_link(&root, true, restored, cx))
+                    if hold.timed_out() && cx.update(|cx| already_opened_by_link(&target, seen, cx))
                     {
                         cx.update(|cx| list::replace(&saved, None, cx));
                         opened = true;
@@ -195,15 +181,11 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
                     }
                     // Do not route this file into an already restored vault,
                     // even when its directory is inside that vault.
-                    let did_open = cx.update(|cx| {
+                    opened |= cx.update(|cx| {
                         reader_open::create_window(opts, None, None, cx)
                             .map_err(|error| reader_open::show_error(error, cx))
                             .is_ok()
                     });
-                    if did_open {
-                        *restored_counts.entry((root, true)).or_insert(0) += 1;
-                    }
-                    opened |= did_open;
                 }
                 // Await the error window, so the start-screen check below sees it.
                 Err(error) => {

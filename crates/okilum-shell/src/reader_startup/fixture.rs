@@ -107,6 +107,12 @@ impl UpdateRestart {
         }])
     }
 
+    /// These windows and then those of `other`.
+    pub fn and(mut self, other: Self) -> Self {
+        self.0.extend(other.0);
+        self
+    }
+
     pub fn restore(self, state: PathBuf, cx: &mut App) {
         let opts = Opts {
             restart_windows: self.0,

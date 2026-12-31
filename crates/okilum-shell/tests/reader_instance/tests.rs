@@ -3416,4 +3416,92 @@ mod update_restart_round2 {
             "late-ending restore must not open a second copy of the vault window"
         );
     }
+
+    /// Restores `saved` late, after the link `req` was served, and returns the
+    /// notes of the windows that are open then (#4548).
+    fn i4548_notes_after_late_restore(
+        cx: &mut gpui::TestAppContext,
+        saved: UpdateRestart,
+        req: LaunchIntent,
+    ) -> Vec<String> {
+        let state = tempfile::tempdir().unwrap();
+        let state = state.path().join("state");
+        let Instance::Primary(lock, rx) =
+            connect_reserved(state.clone(), bare_intent(), None).unwrap()
+        else {
+            panic!("primary");
+        };
+        let queue = Queue::new(lock, rx);
+        let release_restore = cx.update(|cx| {
+            reader_startup_fixture::test_init(cx);
+            reader_startup_fixture::install_open(cx);
+            reader_startup_fixture::install_open_windows(state.clone(), cx);
+            reader_startup_fixture::set_test_session_directory(state.clone(), cx);
+            queue.clone().serve(cx, dispatch_request);
+            let release = UpdateRestart::hold_next_restore(cx);
+            saved.restore(state.clone(), cx);
+            release
+        });
+        assert!(matches!(
+            connect_reserved(state.clone(), req, None).unwrap(),
+            Instance::Forwarded
+        ));
+        drain_timers(cx, 80);
+        let before = cx.update(|cx| reader_startup_fixture::reader_snapshots(cx).len());
+        assert_eq!(before, 1, "the link is served while restore still hangs");
+        drop(release_restore);
+        drain_timers(cx, 100);
+        let mut notes: Vec<_> = cx.update(|cx| {
+            let snaps = reader_startup_fixture::reader_snapshots(cx);
+            snaps.into_iter().map(|snap| snap.current_rel).collect()
+        });
+        notes.sort();
+        cx.quit();
+        queue.restart();
+        notes
+    }
+
+    #[gpui::test]
+    fn i4548_late_restore_keeps_every_other_saved_file(cx: &mut gpui::TestAppContext) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        quit_cancelled();
+        cx.executor().allow_parking();
+        let fixture = tempfile::tempdir().unwrap();
+        let folder = fixture.path().canonicalize().unwrap();
+        for note in ["A.md", "B.md"] {
+            std::fs::write(folder.join(note), "# Note\n").unwrap();
+        }
+        // Two single files of one folder; the link opened the second.
+        let mut req = bare_intent();
+        req.vault = Some(folder.clone());
+        req.note = Some("B.md".into());
+        req.single_file = true;
+        let saved = UpdateRestart::quick(folder.clone(), "A.md")
+            .and(UpdateRestart::quick(folder.clone(), "B.md"));
+        assert_eq!(
+            i4548_notes_after_late_restore(cx, saved, req),
+            ["A.md", "B.md"],
+            "a link to one file must not drop the saved window of another"
+        );
+    }
+
+    #[gpui::test]
+    fn i4548_late_restore_keeps_a_second_window_of_the_vault(cx: &mut gpui::TestAppContext) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        quit_cancelled();
+        cx.executor().allow_parking();
+        let fixture = tempfile::tempdir().unwrap();
+        let vault = fixture.path().canonicalize().unwrap();
+        std::fs::write(vault.join("A.md"), "# A\n").unwrap();
+        let mut req = bare_intent();
+        req.vault = Some(vault.clone());
+        req.note = Some("A.md".into());
+        let saved =
+            UpdateRestart::without_note(vault.clone()).and(UpdateRestart::without_note(vault));
+        assert_eq!(
+            i4548_notes_after_late_restore(cx, saved, req).len(),
+            2,
+            "the link stands for one of the two saved windows, not for both"
+        );
+    }
 }

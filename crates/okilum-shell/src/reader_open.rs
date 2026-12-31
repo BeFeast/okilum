@@ -1443,6 +1443,11 @@ impl Render for VaultDestination {
     }
 }
 
+/// Whether the link names a heading, line or block (#4539).
+fn has_position(opts: &super::Opts) -> bool {
+    (opts.landing.as_ref()).is_some_and(|p| *p != okilum_core::deep_link::Position::default())
+}
+
 fn focus_existing(opts: &super::Opts, cx: &mut App) -> bool {
     if opts.single_file && opts.prefer_quick_viewer {
         return false;
@@ -1537,12 +1542,8 @@ fn focus_existing(opts: &super::Opts, cx: &mut App) -> bool {
                     } else {
                         reader.pane.queued_open_note = Some(note.clone());
                         reader.pane.queued_landing = opts.landing.clone();
-                        reader.pane.queued_flight = opts
-                            .landing
-                            .as_ref()
-                            .is_some_and(|p| *p != okilum_core::deep_link::Position::default())
-                            .then(|| inst::take_in_flight(cx))
-                            .flatten();
+                        reader.pane.queued_flight =
+                            (has_position(opts).then(|| inst::take_in_flight(cx))).flatten();
                         reader.queued_edit_note = opts.created_note.then(|| note.clone());
                     }
                 }
@@ -1673,22 +1674,17 @@ pub(crate) fn open_reader_window(
         if let Some(saved) = opts.saved.clone() {
             super::reader_open_windows::stands_for(window.window_handle(), saved, cx);
         }
-        let has_landing = opts
-            .landing
-            .as_ref()
-            .is_some_and(|p| *p != okilum_core::deep_link::Position::default());
+        let has_position = has_position(&opts);
         let reader = cx.new(|cx| super::Reader::new(opts, window, cx));
         if full_vault {
             if let Some(root) = root_path {
                 register(reader.downgrade(), root, cx);
             }
-            if has_landing {
-                inst::hold_for_window(window.window_handle(), flight, cx);
-            } else {
-                drop(flight);
-            }
-        } else {
+        }
+        if !full_vault || has_position {
             inst::hold_for_window(window.window_handle(), flight, cx);
+        } else {
+            drop(flight);
         }
         if let Some(session) = shared {
             reader.update(cx, |reader, cx| {
