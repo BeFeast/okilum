@@ -239,6 +239,69 @@ fn logout_before_replacement_stops_helper_keeps_installed_and_no_failed_record()
 }
 
 #[test]
+fn logout_during_probe_state_sync_keeps_the_launch_gate_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("wayland-0");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let target = dir.path().join("Okilum.AppImage");
+    let ran = dir.path().join("ran");
+    let dialog = dir.path().join("dialog");
+    executable(&target, b"#!/bin/sh\necho old >> \"$RAN\"\n");
+    let old_sha = sha(&target).unwrap();
+    let stage = stage_directory(&target).unwrap();
+    fs::hard_link(&target, stage.path().join("previous.AppImage")).unwrap();
+    let new = stage.path().join("new.AppImage");
+    executable(&new, b"#!/bin/sh\necho new >> \"$RAN\"\nexit 101\n");
+    let new_sha = sha(&new).unwrap();
+    write_expected_release(stage.path(), new_sha.clone());
+
+    // Lose the compositor while persisting the child's identity, after the
+    // replacement but before the helper lets the child open the new build.
+    let bin = fake_bin_dir(dir.path(), &dialog, None, None);
+    executable(
+        &bin.join("sync"),
+        br#"#!/bin/sh
+case "$2" in
+    */apply-state.tmp)
+        if grep -qx phase=probing "$2"; then rm -- "$WAYLAND_DISPLAY" || exit 1; fi ;;
+esac
+exec /usr/bin/sync "$@"
+"#,
+    );
+    let output = Command::new("/bin/sh")
+        .env("PATH", path_without_systemd(&bin))
+        .env("WAYLAND_DISPLAY", &socket)
+        .env("RAN", &ran)
+        .env_remove("DISPLAY")
+        .env_remove("XDG_SESSION_ID")
+        .args([
+            "-c",
+            &short_grace_script(),
+            "okilum-appimage-update",
+            "2147483647",
+        ])
+        .arg(&target)
+        .arg(stage.path())
+        .arg(&new_sha)
+        .arg(&old_sha)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!socket.exists(), "logout simulation did not run");
+    assert!(!ran.exists(), "started Okilum after logout: {output:?}");
+    assert!(!dialog.exists());
+    assert!(!stage.path().join("probe-go").exists());
+    assert!(stage.path().join("apply-interrupted").exists());
+    assert_eq!(sha(&target).unwrap(), new_sha);
+    assert!(matches!(
+        recovery::recover_startup(&target).unwrap(),
+        RecoveryOutcome::RestoredPrevious { .. }
+    ));
+    assert_eq!(sha(&target).unwrap(), old_sha);
+    assert_eq!(FailedUpdate::from_rolled_back_stage(stage.path()), None);
+}
+
+#[test]
 fn logout_after_replacement_leaves_apply_state_and_next_start_recovers() {
     let dir = tempfile::tempdir().unwrap();
     let runtime_dir = dir.path().join("runtime");
