@@ -16,6 +16,7 @@ ready_text: Release plan
 steps:
   - id: open-document-actions
     click: [1058, 69]
+    wait: 0.8
     region: [740, 92, 610, 670]
     text: Check note
   - id: report-missing-document
