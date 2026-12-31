@@ -2,7 +2,7 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR. A split PR that moves tests out of the shell adds their modules to the Reader harness crates/okilum-shell/tests/reader.rs, keeping the module paths, and adds no new [[test]] target: every okilum-shell test binary links the whole shell (~1.2 GB with debug info), and ~115 separate targets filled the CI runner disk (#4016). Only a suite that needs its own global allocator or other process-wide setup gets its own binary (tests/reader_incremental.rs).",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 107984,
+      "max_lines": 107884,
       "measured": {
         "lines": 107366,
         "commit": "#3241 shell-room round C",
@@ -11,13 +11,6 @@
         "reason": "Move startup vault preparation and its unit test to okilum-shell-platform. Move the native code viewer exercise, frame submission, and its unit test to okilum-shell-viewers."
       },
       "raised": [
-        {
-          "to": 107984,
-          "from": 107884,
-          "issue": "#4556",
-          "date": "2026-12-31",
-          "reason": "Check note reads the open editor, the navigation ticket and the displayed source of the Reader and jumps to a block of it; reader_note_check.rs holds only that. The findings are in okilum-core, the background preparation and the dialogs in okilum-shell-text. Main measures 107,834 at b83cbd32c; the branch adds 147 lines and leaves 3."
-        },
         {
           "to": 108089,
           "from": 108028,
