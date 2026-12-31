@@ -3,33 +3,13 @@
 //! filled. A file size limit of zero lets files be created, renamed and
 //! removed but refuses every byte (EFBIG). `OKILUM_FULL_DISK_VOLUME`, a small
 //! private filesystem, makes the same tests fill it for a real ENOSPC.
+pub use crate::own_process::in_child;
+use crate::own_process::CHILD;
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-const CHILD: &str = "OKILUM_FULL_DISK_CHILD";
 const VOLUME: &str = "OKILUM_FULL_DISK_VOLUME";
-
-/// The limit covers a whole process, so the named test runs again in its own.
-/// Returns true in that child, false in the parent once the child has passed.
-pub fn in_child(test: &str) -> bool {
-    if std::env::var_os(CHILD).is_some() {
-        return true;
-    }
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture", "--test-threads=1"])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && stdout.contains("1 passed"),
-        "{stdout}\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    false
-}
 
 /// Where the fixture's state, cache and notes live.
 pub fn directory() -> tempfile::TempDir {

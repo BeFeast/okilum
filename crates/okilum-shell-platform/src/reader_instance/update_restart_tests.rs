@@ -1,4 +1,5 @@
-//! Requests arriving during a Linux AppImage update restart (#4363).
+//! Requests arriving during an update restart: Linux AppImage (#4363), and
+//! Velopack and Sparkle (#4255).
 //! Ordered with channels/barriers rather than sleeps.
 use super::quit::LIMIT;
 use super::tests::intent;
@@ -75,7 +76,7 @@ fn receive_in_new_version(state: &Path, reopen: Vec<Request>) -> Vec<Request> {
 
 #[gpui::test]
 fn t1_request_before_preparation_opens_in_running_app_without_reopen(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::t1_request_before_preparation_opens_in_running_app_without_reopen",
     ) {
         return;
@@ -116,7 +117,7 @@ fn t1_request_before_preparation_opens_in_running_app_without_reopen(cx: &mut Te
 
 #[gpui::test]
 fn t2_request_queued_before_preparation_reopens_in_new_version_once(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::t2_request_queued_before_preparation_reopens_in_new_version_once",
     ) {
         return;
@@ -156,7 +157,7 @@ fn t2_request_queued_before_preparation_reopens_in_new_version_once(cx: &mut Tes
 
 #[gpui::test]
 fn t3_request_during_preparation_reopens_in_new_version_once(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::t3_request_during_preparation_reopens_in_new_version_once",
     ) {
         return;
@@ -226,7 +227,7 @@ fn t3_request_during_preparation_reopens_in_new_version_once(cx: &mut TestAppCon
 
 #[gpui::test]
 fn t3_plain_start_during_preparation_reopens_in_new_version_once(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::t3_plain_start_during_preparation_reopens_in_new_version_once",
     ) {
         return;
@@ -273,7 +274,7 @@ fn t3_plain_start_during_preparation_reopens_in_new_version_once(cx: &mut TestAp
 
 #[gpui::test]
 fn t4_request_during_arm_is_not_answered_and_does_not_take_over(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::t4_request_during_arm_is_not_answered_and_does_not_take_over",
     ) {
         return;
@@ -322,7 +323,7 @@ fn t4_request_during_arm_is_not_answered_and_does_not_take_over(cx: &mut TestApp
 fn t5_to_t7_request_after_arm_and_after_unlock_gets_closing_and_leaves_lock_free(
     cx: &mut TestAppContext,
 ) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::t5_to_t7_request_after_arm_and_after_unlock_gets_closing_and_leaves_lock_free",
     ) {
         return;
@@ -375,7 +376,7 @@ fn t5_to_t7_request_after_arm_and_after_unlock_gets_closing_and_leaves_lock_free
 
 #[gpui::test]
 fn failed_prepare_keeps_app_open_and_opens_taken_requests_in_order(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::failed_prepare_keeps_app_open_and_opens_taken_requests_in_order",
     ) {
         return;
@@ -421,7 +422,7 @@ fn failed_prepare_keeps_app_open_and_opens_taken_requests_in_order(cx: &mut Test
 
 #[gpui::test]
 fn failed_arm_requeues_taken_requests_in_order_and_reopens_listener(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::failed_arm_requeues_taken_requests_in_order_and_reopens_listener",
     ) {
         return;
@@ -471,7 +472,7 @@ fn failed_arm_requeues_taken_requests_in_order_and_reopens_listener(cx: &mut Tes
 
 #[gpui::test]
 fn two_requests_across_preparation_reopen_in_order_once(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::two_requests_across_preparation_reopen_in_order_once",
     ) {
         return;
@@ -517,7 +518,7 @@ fn two_requests_across_preparation_reopen_in_order_once(cx: &mut TestAppContext)
 
 #[gpui::test]
 fn request_together_with_refusal_during_preparation_both_survive_reopen(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::request_together_with_refusal_during_preparation_both_survive_reopen",
     ) {
         return;
@@ -635,7 +636,7 @@ fn reopen_with_launch_refusal_does_not_duplicate_refusal_when_taking_over() {
 
 #[gpui::test]
 fn update_restart_bounds_reopen_size_as_ordinary_quit(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::update_restart_bounds_reopen_size_as_ordinary_quit",
     ) {
         return;
@@ -752,7 +753,7 @@ fn two_real_processes_link_during_update_restart_reaches_new_process() {
 
 #[gpui::test]
 fn r2_no_history_is_carried_across_update_restart(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::r2_no_history_is_carried_across_update_restart",
     ) {
         return;
@@ -792,7 +793,7 @@ fn r2_no_history_is_carried_across_update_restart(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn r3_ordinary_quit_with_in_flight_prompt_does_not_restart_okilum(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::r3_ordinary_quit_with_in_flight_prompt_does_not_restart_okilum",
     ) {
         return;
@@ -834,7 +835,7 @@ fn r3_ordinary_quit_with_in_flight_prompt_does_not_restart_okilum(cx: &mut TestA
 
 #[gpui::test]
 fn i4548_hung_serve_hold_releases_links_after_timeout(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::i4548_hung_serve_hold_releases_links_after_timeout",
     ) {
         return;
@@ -885,7 +886,7 @@ fn i4548_hung_serve_hold_releases_links_after_timeout(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn native_velopack_after_save(cx: &mut TestAppContext) {
-    if crate::full_disk::in_child(
+    if crate::own_process::in_child(
         "reader_instance::update_restart_tests::native_velopack_after_save",
     ) {
         native_after_save(cx, true);
@@ -894,7 +895,7 @@ fn native_velopack_after_save(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn native_sparkle_after_save(cx: &mut TestAppContext) {
-    if crate::full_disk::in_child(
+    if crate::own_process::in_child(
         "reader_instance::update_restart_tests::native_sparkle_after_save",
     ) {
         native_after_save(cx, false);

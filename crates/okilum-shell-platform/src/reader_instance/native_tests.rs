@@ -13,7 +13,7 @@ fn refused(state: &Path) {
 
 #[gpui::test]
 fn native_large_queue(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::native_tests::native_large_queue",
     ) {
         return;
@@ -61,7 +61,7 @@ fn native_large_queue(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn native_failed_arm(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::native_tests::native_failed_arm",
     ) {
         return;
@@ -104,7 +104,7 @@ fn native_failed_arm(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn native_sparkle_refused_after_arm(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::native_tests::native_sparkle_refused_after_arm",
     ) {
         return;
@@ -144,7 +144,7 @@ fn native_sparkle_refused_after_arm(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn native_in_flight(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::native_tests::native_in_flight",
     ) {
         return;
@@ -191,7 +191,7 @@ fn native_in_flight(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn native_write_failure(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::native_tests::native_write_failure",
     ) {
         return;
@@ -226,7 +226,7 @@ fn native_write_failure(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn native_small_batch(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::native_tests::native_small_batch",
     ) {
         return;
@@ -258,7 +258,7 @@ fn native_small_batch(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn native_empty_and_invalid(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::native_tests::native_empty_and_invalid",
     ) {
         return;
@@ -287,7 +287,7 @@ fn native_empty_and_invalid(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn native_damaged_file_does_not_block_the_next_restart(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::native_tests::native_damaged_file_does_not_block_the_next_restart",
     ) {
         return;
@@ -309,7 +309,7 @@ fn native_damaged_file_does_not_block_the_next_restart(cx: &mut TestAppContext) 
 
 #[gpui::test]
 fn native_cancel_inside_callback(cx: &mut TestAppContext) {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::native_tests::native_cancel_inside_callback",
     ) {
         return;
@@ -332,7 +332,7 @@ fn native_cancel_inside_callback(cx: &mut TestAppContext) {
 
 #[test]
 fn native_restore_history_and_target() {
-    if !crate::full_disk::in_child(
+    if !crate::own_process::in_child(
         "reader_instance::update_restart_tests::native_tests::native_restore_history_and_target",
     ) {
         return;

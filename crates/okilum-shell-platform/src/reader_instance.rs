@@ -712,7 +712,7 @@ mod handover_tests;
 #[path = "reader_instance/quit_tests.rs"]
 mod quit_tests;
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 #[path = "reader_instance/update_restart_tests.rs"]
 mod update_restart_tests;
 
