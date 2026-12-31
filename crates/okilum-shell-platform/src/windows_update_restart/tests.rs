@@ -853,3 +853,17 @@ fn access_denied_ignores_path_text_and_other_error_codes_and_matches_exact_code_
         "Access is denied must classify as access_denied: {outcome:?}"
     );
 }
+
+#[test]
+fn only_an_unknown_path_can_use_the_short_helper_grace() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert!(helper_matches(root, None, true));
+    assert!(!helper_matches(root, None, false));
+    assert!(helper_matches(root, Some(&root.join("Update.exe")), false));
+    assert!(!helper_matches(
+        root,
+        Some(&root.join("other/Update.exe")),
+        true
+    ));
+}

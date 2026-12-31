@@ -184,6 +184,11 @@ fn title(error: &anyhow::Error) -> &'static str {
 /// holds no instance lock, so nothing here may read or write Okilum's state.
 /// Returns whether the window was there to be read.
 pub fn show(error: &anyhow::Error) -> bool {
+    // An update can also start while an ordinary launch is inside the SDK.
+    #[cfg(windows)]
+    if crate::reader_instance::show_update_notice(error) {
+        return true;
+    }
     show_then(error, |_, _| {})
 }
 

@@ -919,3 +919,23 @@ fn velopack_hooks_skip_reader_and_tagged_start_opens_saved_link_with_consent(
     });
     queue.restart();
 }
+
+#[test]
+fn windows_reservation_error_continues_launch_outside_update() {
+    use crate::reader_instance::reserve_windows_launch;
+    if !okilum_shell_platform::own_process::in_child(
+        "reader_update_restart::tests::windows_reservation_error_continues_launch_outside_update",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let base = Opts {
+        session_directory: Some(dir.path().into()),
+        ..Default::default()
+    };
+    assert!(reserve_windows_launch([], base.clone()).is_some());
+    let lock = dir.path().join("reader-instance.lock");
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(lock).unwrap();
+    assert!(reserve_windows_launch([], base).is_none());
+}

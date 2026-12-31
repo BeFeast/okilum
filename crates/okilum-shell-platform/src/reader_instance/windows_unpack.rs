@@ -3,16 +3,103 @@
 //! OS lock the successor must hold before consuming it. Never publish IPC here.
 use super::*;
 use crate::windows_update_restart as restart;
+use anyhow::Context as _;
 
-#[derive(Clone)]
+const RELAUNCH_LOCK: &str = "reader-relaunch.lock";
+const QUIET_START: Duration = Duration::from_secs(5);
+
+#[derive(Debug)]
+pub(super) enum Notice {
+    Updating,
+    RetryLink,
+    RetryCommand,
+}
+
+impl std::fmt::Display for Notice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Updating => "Okilum is updating. Please wait for it to reopen.",
+            Self::RetryLink => "Okilum is updating. Please open the link again after the update.",
+            Self::RetryCommand => {
+                "Okilum is updating. Please run the command again after the update."
+            }
+        })
+    }
+}
+
+/// Only errors from a confirmed update may stop an ordinary launch. The
+/// reservation and its locks have been dropped before waiting for dismissal.
+pub fn show_update_notice(error: &anyhow::Error) -> bool {
+    let Some(_notice) = error.downcast_ref::<Notice>() else {
+        return false;
+    };
+    #[cfg(windows)]
+    restart::show_blocking(&_notice.to_string());
+    true
+}
+
+// The tagged launch holds this lock across SDK startup if it missed the
+// profile. Only the OS lock matters, so an abandoned file never blocks a start.
+fn announce_relaunch(state: &Path) -> anyhow::Result<std::fs::File> {
+    let file = open_named_lock(state, RELAUNCH_LOCK)?;
+    let deadline = Instant::now() + Duration::from_millis(250);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(std::io::Error::from(error).into()),
+        }
+    }
+}
+
+pub(super) fn relaunch_waiting(state: &Path) -> bool {
+    std::fs::File::open(state.join(RELAUNCH_LOCK)).is_ok_and(|file| {
+        matches!(
+            file.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        )
+    })
+}
+
 pub(super) struct Unpack {
     root: PathBuf,
-    running: fn(&Path) -> bool,
+    running: fn(&Path, bool) -> bool,
+    no_history: bool,
 }
 
 impl Unpack {
-    pub(super) fn active(&self, state: &Path) -> bool {
-        restart::fresh_attempt(state, &self.root) && (self.running)(&self.root)
+    pub(super) fn active_age(&self, state: &Path) -> Option<Duration> {
+        let age = restart::fresh_attempt(state, &self.root)?;
+        (self.running)(&self.root, age <= restart::RELAUNCH_GRACE).then_some(age)
+    }
+
+    // Standalone options have no document to reopen. A plain IPC activation
+    // would acknowledge a command that the receiver cannot execute.
+    fn activation(age: Duration, command: bool) -> anyhow::Result<()> {
+        if command {
+            anyhow::bail!(Notice::RetryCommand);
+        }
+        if age >= QUIET_START {
+            anyhow::bail!(Notice::Updating);
+        }
+        Ok(())
+    }
+
+    pub(super) fn append(
+        &self,
+        state: &Path,
+        requests: Vec<Request>,
+        age: Duration,
+    ) -> anyhow::Result<()> {
+        if !requests.iter().any(Request::has_target) {
+            let command = requests
+                .iter()
+                .any(|r| r.query.is_some() || r.index_dir.is_some());
+            return Self::activation(age, command);
+        }
+        native_restart::append(state, requests, self.no_history).context(Notice::RetryLink)
     }
 }
 
@@ -39,7 +126,7 @@ impl StartupReservation {
             reopen,
             no_history,
             root,
-            |root| restart::update_helper_running(Some(root), "BeFeast.Okilum"),
+            restart::update_helper_running,
         )
     }
 
@@ -50,52 +137,66 @@ impl StartupReservation {
         mut reopen: Vec<Request>,
         no_history: bool,
         root: Option<&Path>,
-        running: fn(&Path) -> bool,
+        running: fn(&Path, bool) -> bool,
     ) -> anyhow::Result<Option<Self>> {
         // Velopack hooks bypass the Reader parser. Its own tagged relaunch
         // must never wait for (or even enumerate) the helper that started it.
         let Some(root) = root.filter(|_| attempt.is_none()) else {
             let mut reservation = Self::reserve(directory)?;
             reservation.installer = attempt.is_some();
+            if reservation.installer && reservation.lock.is_none() {
+                match announce_relaunch(&reservation.directory) {
+                    Ok(file) => reservation.priority = Some(file),
+                    Err(error) => diagnostic_error!("Cannot announce Reader relaunch: {error:#}"),
+                }
+            }
             return Ok(Some(reservation));
         };
         let unpack = Unpack {
             root: root.into(),
             running,
+            no_history,
         };
         // Do not even reserve the profile for a plain activation during apply.
-        let active = unpack.active(&directory);
-        if active
-            && reopen.is_empty()
-            && intent.link.is_none()
-            && intent.vault.is_none()
-            && intent.open_path.is_none()
-            && !intent.new_draft
-        {
-            return Ok(None);
+        let active = unpack.active_age(&directory);
+        if let Some(age) = active {
+            if reopen.is_empty()
+                && intent.link.is_none()
+                && intent.vault.is_none()
+                && intent.open_path.is_none()
+                && !intent.new_draft
+            {
+                Unpack::activation(age, intent.query.is_some() || intent.index_dir.is_some())?;
+                return Ok(None);
+            }
         }
 
-        let mut reservation = Self::reserve(directory)?;
+        let mut reservation = match Self::reserve(directory) {
+            Err(error) if active.is_some() => return Err(error.context(Notice::RetryLink)),
+            other => other?,
+        };
         let state = &reservation.directory;
         // Restart may have published its record and released the profile
         // between the first check and our reservation.
-        if !active && !unpack.active(state) {
+        let Some(age) = active.or_else(|| unpack.active_age(state)) else {
             reservation.unpack = Some(unpack);
             return Ok(Some(reservation));
-        }
+        };
         if reopen.is_empty() {
-            reopen.push(intent.request(state)?);
+            reopen.push(intent.request(state).context(Notice::RetryLink)?);
         }
         if reservation.lock.is_none() {
             // Another appender or the new owner got there first. In the
             // latter case forward to its listener, never recreate the batch.
-            let lock = open_lock(state)?;
-            if hand_over(state, &lock, &mut reopen, || true)? == HandedOver::All {
+            let lock = open_lock(state).context(Notice::RetryLink)?;
+            if hand_over(state, &lock, &mut reopen, false, || true).context(Notice::RetryLink)?
+                == HandedOver::All
+            {
                 return Ok(None);
             }
             reservation.lock = Some(lock);
         }
-        native_restart::append(state, reopen, no_history)?;
+        unpack.append(state, reopen, age)?;
         Ok(None)
     }
 }

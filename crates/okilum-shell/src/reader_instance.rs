@@ -32,7 +32,12 @@ pub(crate) fn reserve_windows_launch(
         Ok(None) => std::process::exit(0),
         Err(error) => {
             diagnostic_error!("Cannot reserve or forward Reader startup: {error:#}");
-            std::process::exit(1)
+            if okilum_shell_platform::reader_instance::show_update_notice(&error) {
+                std::process::exit(1);
+            }
+            // Ordinary startup can still open or explain the failure, with
+            // Velopack auto-apply disabled because no profile was reserved.
+            None
         }
     }
 }
