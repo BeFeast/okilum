@@ -3247,6 +3247,60 @@ mod update_restart_round2 {
         );
     }
 
+    /// The link's window could not load B.md; the saved window of B.md stays saved.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn i4548_window_that_failed_to_load_keeps_the_saved_entry(cx: &mut gpui::TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        quit_cancelled();
+        cx.executor().allow_parking();
+        let fixture = tempfile::tempdir().unwrap();
+        let folder = fixture.path().canonicalize().unwrap();
+        let (state, note) = (folder.join("state"), folder.join("B.md"));
+        std::fs::write(&note, "# B\n").unwrap();
+        std::fs::set_permissions(&note, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&note).is_ok() {
+            return; // root reads everything
+        }
+        let Instance::Primary(lock, rx) =
+            connect_reserved(state.clone(), bare_intent(), None).unwrap()
+        else {
+            panic!("primary");
+        };
+        let queue = Queue::new(lock, rx);
+        let release = cx.update(|cx| {
+            reader_startup_fixture::test_init(cx);
+            reader_startup_fixture::install_open(cx);
+            reader_startup_fixture::install_open_windows(state.clone(), cx);
+            reader_startup_fixture::set_test_session_directory(state.clone(), cx);
+            queue.clone().serve(cx, dispatch_request);
+            let release = UpdateRestart::hold_next_restore(cx);
+            UpdateRestart::quick(folder.clone(), "B.md").restore(state.clone(), cx);
+            release
+        });
+        let mut req = bare_intent();
+        req.vault = Some(folder.clone());
+        req.note = Some("B.md".into());
+        req.single_file = true;
+        assert!(matches!(
+            connect_reserved(state.clone(), req, None).unwrap(),
+            Instance::Forwarded
+        ));
+        drain_timers(cx, 80);
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1, "the link's window");
+        drop(release);
+        drain_timers(cx, 60);
+        cx.update(reader_startup_fixture::record_open_windows);
+        drain_timers(cx, 30);
+        let open = cx.update(|cx| cx.windows().len());
+        let saved = std::fs::read_to_string(state.join("open-windows.json")).unwrap_or_default();
+        cx.quit();
+        queue.restart();
+        assert_eq!(open, 1, "no second window of the same file");
+        assert!(saved.contains("B.md"), "B.md must stay saved: {saved}");
+    }
+
     #[gpui::test]
     fn i4548_late_restore_keeps_a_second_window_of_the_vault(cx: &mut gpui::TestAppContext) {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());

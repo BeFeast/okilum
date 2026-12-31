@@ -95,6 +95,7 @@ pub(crate) fn prepare(cx: &mut App) -> anyhow::Result<Vec<OsString>> {
 
 /// The windows that links opened while a restore runs, each with what it was opened
 /// for. One of them stands for one saved window of the same target (#4548).
+#[derive(Default)]
 struct LinkOpened(Vec<(gpui::AnyWindowHandle, Recorded)>);
 impl gpui::Global for LinkOpened {}
 
@@ -106,13 +107,22 @@ pub(crate) fn link_opened(window: gpui::AnyWindowHandle, opts: &Opts, cx: &mut A
     }
 }
 
-fn take_link_opened(target: &Recorded, cx: &mut App) -> bool {
-    let open = cx.windows();
-    let links = &mut cx.global_mut::<LinkOpened>().0;
-    let found = links
-        .iter()
-        .position(|(w, t)| t == target && open.contains(w));
-    found.map(|index| links.remove(index)).is_some()
+/// A link has opened a window for this saved one. Until that window is up the entry
+/// stays saved, so a load that fails does not lose it.
+fn link_stands_for(saved: &Recorded, cx: &mut App) -> bool {
+    let (open, target) = (cx.windows(), same_target(saved));
+    let mut links = cx.try_global::<LinkOpened>().into_iter().flat_map(|l| &l.0);
+    let Some(index) = links.position(|(w, t)| *t == target && open.contains(w)) else {
+        return false;
+    };
+    let (window, _) = cx.global_mut::<LinkOpened>().0.remove(index);
+    let mut readers = reader_open::readers(cx).into_iter();
+    if readers.any(|reader| reader.read(cx).reader_window == window) {
+        list::replace(saved, None, cx);
+    } else {
+        list::stands_for(window, saved.clone(), cx);
+    }
+    true
 }
 
 /// A vault window is the same target whatever note it shows; single files of one
@@ -135,7 +145,7 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
     list::restarting(windows.clone(), cx);
     let attempt = okilum_shell_platform::first_window::attempt();
     let hold = crate::reader_instance::hold_serve(cx);
-    cx.set_global(LinkOpened(Vec::new()));
+    cx.default_global::<LinkOpened>();
     cx.spawn(async move |cx| {
         let (_attempt, _hold) = (attempt, hold);
         let mut opened = false;
@@ -155,11 +165,9 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
         }
         for window in windows {
             let saved = as_saved(&window);
-            let target = same_target(&window);
             let ((root, note), single_file) = window;
             if !single_file {
-                if cx.update(|cx| take_link_opened(&target, cx)) {
-                    cx.update(|cx| list::replace(&saved, None, cx));
+                if cx.update(|cx| link_stands_for(&saved, cx)) {
                     opened = true;
                     continue;
                 }
@@ -180,8 +188,7 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
             let resolving = cx.update(|cx| reader_open::resolve(quick.clone(), cx));
             match resolving.await {
                 Ok(opts) => {
-                    if cx.update(|cx| take_link_opened(&target, cx)) {
-                        cx.update(|cx| list::replace(&saved, None, cx));
+                    if cx.update(|cx| link_stands_for(&saved, cx)) {
                         opened = true;
                         continue;
                     }
@@ -201,7 +208,11 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
                 }
             }
         }
-        cx.update(|cx| cx.remove_global::<LinkOpened>());
+        cx.update(|cx| {
+            if cx.has_global::<LinkOpened>() {
+                cx.remove_global::<LinkOpened>();
+            }
+        });
         // If every saved vault disappeared, use the normal start screen /
         // missing-folder notice instead of leaving an invisible application.
         let unopened = cx.update(|cx| {
