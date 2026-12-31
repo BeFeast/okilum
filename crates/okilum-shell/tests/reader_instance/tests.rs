@@ -3247,21 +3247,37 @@ mod update_restart_round2 {
         );
     }
 
-    /// The link's window could not load B.md; the saved window of B.md stays saved.
+    /// The link's window did not load its file or vault: the saved window stays saved.
     #[cfg(unix)]
     #[gpui::test]
-    fn i4548_window_that_failed_to_load_keeps_the_saved_entry(cx: &mut gpui::TestAppContext) {
+    fn i4548_window_that_did_not_load_keeps_the_saved_file(cx: &mut gpui::TestAppContext) {
+        i4548_saved_entry_outlives_a_load_that_ends_early(cx, true);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn i4548_window_that_did_not_load_keeps_the_saved_vault(cx: &mut gpui::TestAppContext) {
+        i4548_saved_entry_outlives_a_load_that_ends_early(cx, false);
+    }
+
+    #[cfg(unix)]
+    fn i4548_saved_entry_outlives_a_load_that_ends_early(
+        cx: &mut gpui::TestAppContext,
+        single_file: bool,
+    ) {
         use std::os::unix::fs::PermissionsExt as _;
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         quit_cancelled();
         cx.executor().allow_parking();
         let fixture = tempfile::tempdir().unwrap();
-        let folder = fixture.path().canonicalize().unwrap();
-        let (state, note) = (folder.join("state"), folder.join("B.md"));
+        let state = fixture.path().canonicalize().unwrap().join("state");
+        let folder = fixture.path().canonicalize().unwrap().join("SavedFolder");
+        std::fs::create_dir(&folder).unwrap();
+        let note = folder.join("B.md");
         std::fs::write(&note, "# B\n").unwrap();
-        std::fs::set_permissions(&note, std::fs::Permissions::from_mode(0o000)).unwrap();
-        if std::fs::read(&note).is_ok() {
-            return; // root reads everything
+        if single_file {
+            std::fs::set_permissions(&note, std::fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(std::fs::read(&note).is_err(), "control: not root");
         }
         let Instance::Primary(lock, rx) =
             connect_reserved(state.clone(), bare_intent(), None).unwrap()
@@ -3276,18 +3292,36 @@ mod update_restart_round2 {
             reader_startup_fixture::set_test_session_directory(state.clone(), cx);
             queue.clone().serve(cx, dispatch_request);
             let release = UpdateRestart::hold_next_restore(cx);
-            UpdateRestart::quick(folder.clone(), "B.md").restore(state.clone(), cx);
+            match single_file {
+                true => UpdateRestart::quick(folder.clone(), "B.md"),
+                false => UpdateRestart::without_note(folder.clone()),
+            }
+            .restore(state.clone(), cx);
             release
         });
         let mut req = bare_intent();
         req.vault = Some(folder.clone());
         req.note = Some("B.md".into());
-        req.single_file = true;
+        req.single_file = single_file;
         assert!(matches!(
             connect_reserved(state.clone(), req, None).unwrap(),
             Instance::Forwarded
         ));
-        drain_timers(cx, 80);
+        if single_file {
+            drain_timers(cx, 80);
+        } else {
+            // Cancel the vault's load as soon as its window is there.
+            for _ in 0..20_000 {
+                if cx.update(|cx| !cx.windows().is_empty()) {
+                    break;
+                }
+                if !cx.executor().tick() {
+                    cx.executor().advance_clock(Duration::from_millis(20));
+                }
+            }
+            cx.update(|cx| reader_startup_fixture::cancel_loading(&folder, cx));
+            drain_timers(cx, 30);
+        }
         assert_eq!(cx.update(|cx| cx.windows().len()), 1, "the link's window");
         drop(release);
         drain_timers(cx, 60);
@@ -3297,8 +3331,8 @@ mod update_restart_round2 {
         let saved = std::fs::read_to_string(state.join("open-windows.json")).unwrap_or_default();
         cx.quit();
         queue.restart();
-        assert_eq!(open, 1, "no second window of the same file");
-        assert!(saved.contains("B.md"), "B.md must stay saved: {saved}");
+        assert_eq!(open, 1, "no second window of the same target");
+        assert!(saved.contains("SavedFolder"), "must stay saved: {saved}");
     }
 
     #[gpui::test]

@@ -116,8 +116,12 @@ fn link_stands_for(saved: &Recorded, cx: &mut App) -> bool {
         return false;
     };
     let (window, _) = cx.global_mut::<LinkOpened>().0.remove(index);
-    let mut readers = reader_open::readers(cx).into_iter();
-    if readers.any(|reader| reader.read(cx).reader_window == window) {
+    // A vault window has a Reader before its folder is up.
+    let up = |r: gpui::Entity<crate::Reader>| {
+        let reader = r.read(cx);
+        reader.reader_window == window && reader.is_up()
+    };
+    if reader_open::readers(cx).into_iter().any(up) {
         list::replace(saved, None, cx);
     } else {
         list::stands_for(window, saved.clone(), cx);
