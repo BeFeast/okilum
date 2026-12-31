@@ -167,6 +167,29 @@
       ],
       "generated_path": "vendor/gpui_renderer_d3d11-0.3.0",
       "tree_sha256": "1446e6c2d151ec3d7f7d8328ac49609dd2cd0ea6a84d4eb9cc10dfdc6e041587"
+    },
+    {
+      "package": "gpui_renderer_wgpu",
+      "version": "0.3.0",
+      "archive_url": "https://static.crates.io/crates/gpui_renderer_wgpu/gpui_renderer_wgpu-0.3.0.crate",
+      "archive_sha256": "4e18c61ed6fc8c58788a14d847138a601f80e35298c7a51c03e5063624ab1a60",
+      "patches": [
+        {
+          "path": "../patches/gpui_renderer_wgpu/0001-vulkan-only-instance-first.diff",
+          "sha256": "f5badb0c9a47f24ae1321d47c6f38221072d0c3f1c1133e83b1c7969d0a68dca"
+        },
+        {
+          "path": "../patches/gpui_renderer_wgpu/0002-lazy-render-pipelines.diff",
+          "sha256": "f4843c70057846851a7e4cad209b9b454ffab0b7d146055fe60eb2de16af27e7"
+        }
+      ],
+      "changed_files": [
+        "Cargo.toml",
+        "src/wgpu_context.rs",
+        "src/wgpu_renderer.rs"
+      ],
+      "generated_path": "vendor/gpui_renderer_wgpu-0.3.0",
+      "tree_sha256": "439d34323da8a3008c2a543d4c298943bc1024ee1bed3e96f1c663aad6be44db"
     }
   ]
 }

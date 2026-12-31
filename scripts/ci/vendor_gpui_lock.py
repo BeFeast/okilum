@@ -26,6 +26,7 @@ def family(name):
         "gpui_platform_apple",
         "gpui_platform_windows",
         "gpui_renderer_d3d11",
+        "gpui_renderer_wgpu",
     }
 
 

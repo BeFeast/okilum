@@ -52,9 +52,6 @@ pub mod child_dir;
 // #4232: a kernel-enforced full disk for tests.
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod full_disk;
-// #3563: Linux cold-start GPU pipeline warm-up helper.
-#[cfg(target_os = "linux")]
-pub mod gpu_warmup;
 // #2177: Read-only HEIC/HEIF decoding via OS-native bounded child decoders.
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub mod heic;
