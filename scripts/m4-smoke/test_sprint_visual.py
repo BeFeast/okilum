@@ -1,4 +1,5 @@
 """Unit tests for macOS Sprint pre-swap visual verification (#4281)."""
+from contextlib import contextmanager
 import io
 import json
 import os
@@ -193,6 +194,103 @@ class SprintVisualGuardTests(unittest.TestCase):
 
 
 class SprintVisualToolVsBuildFailureTests(unittest.TestCase):
+    def test_failed_cli_uses_distinct_exit_code_when_status_cannot_be_written(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            helper = _make_fake_helper(root)
+            app = _make_fake_app(root, exit_early=True)
+            with patch.object(sprint_visual, "other_okilum_running", return_value=False), \
+                    patch("sys.stderr", new_callable=io.StringIO) as errors:
+                code = sprint_visual.main(["run", str(app), "921", "--helper", str(helper),
+                                           "--status-file", tmp])
+            self.assertIn("could not write status file", errors.getvalue())
+            self.assertIn("FAILED", errors.getvalue())
+            self.assertEqual(code, 65)
+
+    def test_pid_window_list_error_is_not_an_empty_search(self):
+        # CoreGraphics is unavailable on Linux. Check the Swift error branch
+        # separately from the valid list with no matching PID.
+        source = (SCRIPT_DIR / "vision_ocr.swift").read_text(encoding="utf-8")
+        function = source.split("func findWindowByPID(", 1)[1].split("\n}", 1)[0]
+        guard, search = function.split("CGWindowListCopyWindowInfo(", 1)[1].split("\n    }", 1)
+        self.assertRegex(guard, r"exit\([1-9]\d*\)")
+        self.assertNotIn("emitJSON", guard)
+        self.assertIn("WindowInfoOut(found: false", search)
+
+    def test_interrupted_prepare_removes_partial_helper(self):
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            self.addCleanup(signal.signal, sig, signal.getsignal(sig))
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(sig=sig), tempfile.TemporaryDirectory() as tmp:
+                def interrupt(command, **kwargs):
+                    Path(command[-1]).write_bytes(b"partial")
+                    signal.getsignal(sig)(sig, None)
+
+                with patch.object(sprint_visual.subprocess, "run", side_effect=interrupt), \
+                        self.assertRaises(SystemExit) as stopped:
+                    sprint_visual.main(["prepare", "--cache-dir", tmp])
+                self.assertEqual(stopped.exception.code, 128 + sig)
+                self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_successful_ocr_cannot_pass_a_build_that_exited_after_capture(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = _make_fake_app(root)
+            helper = _make_fake_helper(root)
+            real_process = sprint_visual.isolated_process
+            real_ocr = sprint_visual.run_vision_ocr
+            process = None
+
+            @contextmanager
+            def launch(*args):
+                nonlocal process
+                with real_process(*args) as process:
+                    yield process
+
+            def read_after_exit(helper, shot):
+                process.terminate()
+                process.wait(timeout=5)
+                return real_ocr(helper, shot)
+
+            with patch.object(sprint_visual, "other_okilum_running", return_value=False), \
+                    patch.object(sprint_visual, "isolated_process", launch), \
+                    patch.object(sprint_visual, "capture_window_screenshot", return_value=(True, "")), \
+                    patch.object(sprint_visual, "run_vision_ocr", side_effect=read_after_exit):
+                code, payload = sprint_visual.run_visual_check(app, "919", explicit_helper=helper)
+            self.assertTrue(payload["ocr"]["ok"])
+            self.assertEqual(payload["status"], "FAILED")
+            self.assertNotEqual(code, 0)
+            self.assertIn("after its window appeared", payload["reason"])
+
+    def test_bad_frame_survives_later_capture_or_ocr_failure(self):
+        for error in ("capture", "ocr"):
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                app = _make_fake_app(root)
+                helper = _make_fake_helper(root)
+                clock = [0.0]
+
+                def capture(_wid, shot):
+                    clock[0] += 1.0
+                    shot.unlink(missing_ok=True)
+                    if clock[0] == 2 and error == "capture":
+                        return False, "capture failed"
+                    shot.write_bytes(b"blank" if clock[0] == 1 else b"unreadable")
+                    return True, ""
+
+                with patch.object(sprint_visual, "other_okilum_running", return_value=False), \
+                        patch.object(sprint_visual, "capture_window_screenshot", side_effect=capture), \
+                        patch.object(sprint_visual, "run_vision_ocr", side_effect=[[], None]), \
+                        patch.object(sprint_visual.time, "monotonic", side_effect=lambda: clock[0]):
+                    code, payload = sprint_visual.run_visual_check(
+                        app, "920", explicit_helper=helper, evidence_dir=root, settle_timeout_s=2.0
+                    )
+                self.assertEqual(clock[0], 2.0)
+                self.assertEqual(payload["status"], "FAILED")
+                self.assertNotEqual(code, 0)
+                self.assertIn("Missing visual landmark", payload["reason"])
+                self.assertEqual((root / "pre-swap.png").read_bytes(), b"blank")
+
     def test_tool_failure_missing_helper_lets_install_proceed(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -278,7 +376,7 @@ class SprintVisualToolVsBuildFailureTests(unittest.TestCase):
                 code, payload = sprint_visual.run_visual_check(
                     app, "914", explicit_helper=helper, status_file=status_file, timeout_s=0.25
                 )
-            self.assertEqual(code, 1)
+            self.assertEqual(code, sprint_visual.SPRINT_BUILD_FAILED)
             self.assertEqual(payload["status"], "FAILED")
             self.assertIn("had no visible window", payload["reason"])
             self.assertEqual(status_file.read_text(encoding="utf-8").splitlines()[0], "FAILED")
@@ -379,7 +477,7 @@ class SprintVisualToolVsBuildFailureTests(unittest.TestCase):
                 code, payload = sprint_visual.run_visual_check(
                     app, "915", explicit_helper=helper, status_file=status_file, timeout_s=5.0, settle_timeout_s=3.0
                 )
-            self.assertEqual(code, 1)
+            self.assertEqual(code, sprint_visual.SPRINT_BUILD_FAILED)
             self.assertIn("after its window appeared", payload["reason"])
             self.assertEqual(status_file.read_text(encoding="utf-8").splitlines()[0], "FAILED")
 
@@ -476,7 +574,7 @@ class SprintVisualEndToEndTests(unittest.TestCase):
                     status_file=status_file, timeout_s=5.0, settle_timeout_s=0.1
                 )
 
-            self.assertEqual(code, 1)
+            self.assertEqual(code, sprint_visual.SPRINT_BUILD_FAILED)
             self.assertEqual(payload["status"], "FAILED")
             self.assertEqual(status_file.read_text(encoding="utf-8").splitlines()[0], "FAILED")
             self.assertIn("Missing visual landmark", payload["reason"])
@@ -492,7 +590,7 @@ class SprintVisualEndToEndTests(unittest.TestCase):
                 code, payload = sprint_visual.run_visual_check(
                     app, "904", explicit_helper=helper, status_file=status_file, timeout_s=5.0
                 )
-            self.assertEqual(code, 1)
+            self.assertEqual(code, sprint_visual.SPRINT_BUILD_FAILED)
             self.assertEqual(payload["status"], "FAILED")
             self.assertEqual(status_file.read_text(encoding="utf-8").splitlines()[0], "FAILED")
             self.assertIn("exited 2 before first frame", payload["reason"])

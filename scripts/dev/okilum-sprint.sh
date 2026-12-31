@@ -1641,7 +1641,6 @@ stage_next_bundle() {
     codesign --verify --deep --strict -v "$staged_next"
     unregister "$staged_next"
 }
-visual_check_ran=0
 prepare_pre_swap_visual_helper() {
     [[ ${OKILUM_SPRINT_VISUAL_CHECK:-0} == 1 ]] || return 0
     if sprint_no_launch; then return 0; fi
@@ -1676,7 +1675,6 @@ recheck_before_swap() {
     return 0
 }
 run_pre_swap_visual_check() {
-    visual_check_ran=0
     [[ ${OKILUM_SPRINT_VISUAL_CHECK:-0} == 1 ]] || return 0
     if sprint_no_launch; then
         echo 'Sprint visual check: skipped (OKILUM_SPRINT_NO_LAUNCH=1).'
@@ -1699,16 +1697,15 @@ run_pre_swap_visual_check() {
         echo 'Sprint visual check: skipped (screen locked); proceeding with install.'
         return 0
     fi
-    set_stage visual-check
-    visual_check_ran=1
-    local visual_rc=0 visual_status=''
-    if command -v machine-lease >/dev/null; then
-        machine-lease run --machine m4 --project okilum --what 'Sprint pre-swap visual check' \
-            --minutes 2 --need focus -- python3 "$visual_probe" run "$staged_next" "${build:-0}" \
-            "${run_args[@]}" || visual_rc=$?
-    else
-        python3 "$visual_probe" run "$staged_next" "${build:-0}" "${run_args[@]}" || visual_rc=$?
+    if ! command -v machine-lease >/dev/null; then
+        echo 'Sprint visual check: visual check did not run: machine-lease is unavailable.'
+        return 0
     fi
+    set_stage visual-check
+    local visual_rc=0 visual_status=''
+    machine-lease run --machine m4 --project okilum --what 'Sprint pre-swap visual check' \
+        --minutes 2 --need focus -- python3 "$visual_probe" run "$staged_next" "${build:-0}" \
+        "${run_args[@]}" || visual_rc=$?
     if [[ -f $status_file ]]; then
         IFS= read -r visual_status < "$status_file" || true
     fi
@@ -1716,7 +1713,9 @@ run_pre_swap_visual_check() {
         echo 'Sprint deferred: pre-swap visual check deferred (running Okilum detected).'
         return "$SPRINT_DEFERRED"
     fi
-    if [[ $visual_status == FAILED ]]; then
+    # sprint_visual.py reserves 65 for FAILED even if writing the status failed.
+    # Lease refusal, expiry (SIGTERM) and generic runner errors remain tool errors.
+    if [[ $visual_status == FAILED ]] || ((visual_rc == 65)); then
         echo 'Sprint visual check FAILED; installed Okilum was not replaced.' >&2
         return 1
     fi
@@ -2690,7 +2689,7 @@ done
 if ((WAIT_FOR_CLOSE)); then mark_waiting 0; fi
 visual_rc=0; run_pre_swap_visual_check || visual_rc=$?
 ((visual_rc == 0)) || exit "$visual_rc"
-if ((visual_check_ran)); then
+if [[ ${OKILUM_SPRINT_VISUAL_CHECK:-0} == 1 ]]; then
     recheck_rc=0; recheck_before_swap || recheck_rc=$?
     ((recheck_rc == 0)) || exit "$recheck_rc"
 fi

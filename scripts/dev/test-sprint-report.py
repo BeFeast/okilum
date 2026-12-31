@@ -3487,7 +3487,8 @@ exec {shlex.quote(sys.executable)} "$@"
 
     # --- Issue #4281: Mac Sprint pre-swap visual verification ---
 
-    def _run_pre_swap_visual_case(self, *, visual_env, probe_script, lease_mock=None, extra_mocks=None):
+    def _run_pre_swap_visual_case(self, *, visual_env, probe_script, lease_mock=None, extra_mocks=None,
+                                  before_check=''):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory).resolve()
             root = state / 'sprint'
@@ -3515,6 +3516,10 @@ exec {shlex.quote(sys.executable)} "$@"
                 ),
                 **(extra_mocks or {}),
             }
+            # Exercise the real decision to recheck, exit or swap, including early skips.
+            source = script_source()
+            start = source.index('\nvisual_rc=0; run_pre_swap_visual_check')
+            end = source.index('\nswap_sprint_bundle\n', start) + len('\nswap_sprint_bundle\n')
             res = self.run_helpers(
                 state,
                 f'root={shlex.quote(str(root))}\n'
@@ -3526,11 +3531,11 @@ exec {shlex.quote(sys.executable)} "$@"
                 'set_stage() { stage=$1; }\n'
                 'init_swap_paths\n'
                 'stage_next_bundle\n'
-                'visual_rc=0; run_pre_swap_visual_check || visual_rc=$?\n'
                 'recheck_rc=0\n'
-                'if ((visual_rc == 0 && visual_check_ran)); then recheck_before_swap || recheck_rc=$?; fi\n'
-                'if ((visual_rc == 0 && recheck_rc == 0)); then swap_sprint_bundle; fi\n'
-                'printf "VISUAL_RC=%s RECHECK_RC=%s INSTALLED=%s\\n" "$visual_rc" "$recheck_rc" "$(cat "$app/Contents/marker")"\n',
+                'report_swap() { printf "VISUAL_RC=%s RECHECK_RC=%s INSTALLED=%s\\n" '
+                '"$visual_rc" "$recheck_rc" "$(cat "$app/Contents/marker")"; }\n'
+                'trap report_swap EXIT\n'
+                + before_check + source[start:end],
                 env=visual_env,
                 mocks=mocks,
             )
@@ -3550,6 +3555,58 @@ exec {shlex.quote(sys.executable)} "$@"
         self.assertEqual(calls, '')
         self.assertEqual(leases, '')
 
+    def test_pre_swap_visual_check_disabled_never_rechecks(self):
+        res, calls, leases = self._run_pre_swap_visual_case(
+            visual_env={'OKILUM_SPRINT_VISUAL_CHECK': '0'},
+            probe_script='open(__PROBE_CALLS__, "a").write("unexpected")\n',
+            before_check='recheck_before_swap() { echo unexpected-recheck; return 75; }\n'
+                         'prepare_pre_swap_visual_helper\n',
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn('INSTALLED=staged-new', res.stdout)
+        self.assertNotIn('unexpected-recheck', res.stdout)
+        self.assertEqual((calls, leases), ('', ''))
+
+    def test_pre_swap_visual_check_rechecks_after_locked_screen_skip(self):
+        res, calls, leases = self._run_pre_swap_visual_case(
+            visual_env={'OKILUM_SPRINT_VISUAL_CHECK': '1'},
+            probe_script='import sys\nopen(__PROBE_CALLS__, "a").write(sys.argv[1])\nsys.exit(0)\n',
+            before_check='bundle_processes() { echo 42424; }\n',
+        )
+        self.assertEqual((calls, leases), ('screen-locked', ''))
+        self.assertIn('skipped (screen locked)', res.stdout)
+        self.assertEqual(res.returncode, 75, res.stdout + res.stderr)
+        self.assertIn('RECHECK_RC=75 INSTALLED=installed-old', res.stdout)
+
+    def test_pre_swap_visual_check_missing_lease_never_runs_gui(self):
+        res, calls, leases = self._run_pre_swap_visual_case(
+            visual_env={'OKILUM_SPRINT_VISUAL_CHECK': '1'},
+            probe_script='import sys\nopen(__PROBE_CALLS__, "a").write(sys.argv[1])\nsys.exit(1)\n',
+            # Keep the fixture PATH isolated even if the host has a real machine-lease.
+            before_check='command() { if [[ "$*" == "-v machine-lease" ]]; then return 1; fi; '
+                         'builtin command "$@"; }\n',
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn('run', calls)
+        self.assertEqual(leases, '')
+        self.assertIn('visual check did not run: machine-lease', res.stdout)
+        self.assertIn('INSTALLED=staged-new', res.stdout)
+
+    def test_pre_swap_visual_check_missing_status_distinguishes_failure_and_expiry(self):
+        for code, expected, marker in ((65, 1, 'installed-old'), (143, 0, 'staged-new'), (1, 0, 'staged-new')):
+            with self.subTest(code=code):
+                res, calls, leases = self._run_pre_swap_visual_case(
+                    visual_env={'OKILUM_SPRINT_VISUAL_CHECK': '1'},
+                    probe_script='import sys\nopen(__PROBE_CALLS__, "a").write(sys.argv[1])\n'
+                                 f'sys.exit(1 if sys.argv[1] == "screen-locked" else {code})\n',
+                )
+                self.assertIn('--need focus', leases)
+                self.assertIn('run', calls)
+                self.assertEqual(res.returncode, expected, res.stdout + res.stderr)
+                self.assertIn('INSTALLED=' + marker, res.stdout)
+                if not expected:
+                    self.assertIn('visual check did not run:', res.stdout)
+
     def test_pre_swap_visual_check_blocks_swap_on_build_failure(self):
         res, calls, leases = self._run_pre_swap_visual_case(
             visual_env={'OKILUM_SPRINT_VISUAL_CHECK': '1'},
@@ -3562,7 +3619,7 @@ exec {shlex.quote(sys.executable)} "$@"
                 'sys.exit(1)\n'
             ),
         )
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
         self.assertIn('VISUAL_RC=1 RECHECK_RC=0 INSTALLED=installed-old', res.stdout)
         self.assertIn('screen-locked', calls)
         self.assertIn('run ', calls)
@@ -3614,7 +3671,7 @@ exec {shlex.quote(sys.executable)} "$@"
                 'sys.exit(75)\n'
             ),
         )
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(res.returncode, 75, res.stdout + res.stderr)
         self.assertIn('VISUAL_RC=75 RECHECK_RC=0 INSTALLED=installed-old', res.stdout)
         self.assertIn('run ', calls)
 
@@ -3684,7 +3741,7 @@ exec {shlex.quote(sys.executable)} "$@"
             ),
             extra_mocks={'ps': ps_mock},
         )
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(res.returncode, 75, res.stdout + res.stderr)
         self.assertIn('VISUAL_RC=0 RECHECK_RC=75 INSTALLED=installed-old', res.stdout)
         self.assertIn('Okilum started or process state changed during the pre-swap visual check', res.stdout)
 
