@@ -1928,6 +1928,12 @@ child=$!
 child_info=$(proc_stat_info "$child")
 child_start=${child_info#* }
 write_state probing "$child" "$child_start"
+# The session can end while write_state syncs the probe identity. Check the
+# display at the gate, allowing the usual grace period for a compositor restart.
+# Without probe-go the child exits when it sees this helper disappear.
+if ! display_reachable_sh && session_ended_sh; then
+    stop_on_logout_after_swap 'Session ended before probe launch; leaving apply state for next start'
+fi
 : > "$stage/probe-go"
 n=0
 while test ! -f "$stage/started" && child_alive "$child" "$child_start"; do
