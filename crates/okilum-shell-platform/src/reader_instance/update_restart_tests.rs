@@ -164,6 +164,9 @@ fn t3_request_during_preparation_reopens_in_new_version_once(cx: &mut TestAppCon
     }
     let fixture = tempfile::tempdir().unwrap();
     let state = fixture.path().to_owned();
+    // Absolute on every system: Windows adds a drive to `/vault-a`.
+    let (vault_a, vault_b) = (state.join("vault-a"), state.join("vault-b"));
+    let sent = (vault_a.clone(), vault_b.clone());
     let owner = start_owner(&state, cx);
     let (enter_tx, enter_rx) = mpsc::sync_channel(0);
     let (done_tx, done_rx) = mpsc::sync_channel(0);
@@ -173,11 +176,11 @@ fn t3_request_during_preparation_reopens_in_new_version_once(cx: &mut TestAppCon
         // Exercise every request kind: link, note, vault, new_draft, refusal.
         send_link(&sender_state, A);
         let mut note = intent();
-        note.vault = Some(PathBuf::from("/vault-a"));
+        note.vault = Some(sent.0);
         note.note = Some("sub/note.md".into());
         send_intent(&sender_state, note);
         let mut vault = intent();
-        vault.vault = Some(PathBuf::from("/vault-b"));
+        vault.vault = Some(sent.1);
         send_intent(&sender_state, vault);
         let mut draft = intent();
         draft.vault = None;
@@ -218,9 +221,9 @@ fn t3_request_during_preparation_reopens_in_new_version_once(cx: &mut TestAppCon
     let got = receive_in_new_version(&state, extract_reopen(&armed.borrow()));
     assert_eq!(got.len(), 5, "all five request kinds must reopen");
     assert_eq!(got[0].link.as_deref(), Some(A));
-    assert_eq!(got[1].vault.as_deref(), Some(Path::new("/vault-a")));
+    assert_eq!(got[1].vault.as_deref(), Some(vault_a.as_path()));
     assert_eq!(got[1].note.as_deref(), Some("sub/note.md"));
-    assert_eq!(got[2].vault.as_deref(), Some(Path::new("/vault-b")));
+    assert_eq!(got[2].vault.as_deref(), Some(vault_b.as_path()));
     assert!(got[3].new_draft.is_some());
     assert_eq!(got[4].update_refused.as_deref(), Some("disk-full"));
 }
