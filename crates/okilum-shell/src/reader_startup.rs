@@ -476,7 +476,7 @@ fn restore_session_windows(
                         source,
                         note.clone(),
                         front,
-                        Some((slot, saved)),
+                        Some((slot, saved, base.landing.clone())),
                         cx,
                     )
                 });

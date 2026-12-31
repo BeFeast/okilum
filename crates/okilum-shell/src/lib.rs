@@ -467,6 +467,7 @@ struct Opts {
     retry: bool,
     /// Exact window set supplied by the updater, independent of launch defaults.
     restart_windows: Vec<reader_update_restart::Window>,
+    restart_landings: Vec<Option<okilum_core::deep_link::Position>>,
     /// Windows Restart now attempt this relaunch may report on (#3756).
     update_restart_attempt: Option<String>,
     /// An explicit CLI/OS open created this empty Markdown file (#1835).

@@ -133,7 +133,7 @@ impl Reader {
     pub(crate) fn attach_session(
         &mut self,
         session: Shared,
-        note: String,
+        (note, landing): (String, Option<okilum_core::deep_link::Position>),
         explicit_selection: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -152,7 +152,9 @@ impl Reader {
             load.opts.note = Some(note.clone());
         }
         reader_open::register(cx.entity().downgrade(), self.vault_root.clone(), cx);
-        if explicit_selection {
+        if let Some(landing) = landing {
+            self.open_link(&note, landing, window, cx);
+        } else if explicit_selection {
             self.open_selected_note(&note, None, None, window, cx);
         } else {
             self.open_note(&note, None, window, cx);

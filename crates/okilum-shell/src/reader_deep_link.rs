@@ -78,6 +78,7 @@ impl Reader {
             .clone()
             .or_else(|| position.block.as_ref().map(|block| format!("^{block}")));
         let line = position.line;
+        let before = self.pane.navigation.preparation_generation;
         if self.pane.editing.is_some() {
             if self.selected_file() == rel {
                 match line {
@@ -102,15 +103,21 @@ impl Reader {
                     fragment: fragment.is_some(),
                 });
             }
-            return;
+        } else {
+            let fragment = fragment.filter(|_| line.is_none());
+            let landing = match line {
+                Some(line) => Some(prepared_links::Landing::Line(line)),
+                None if fragment.is_none() => Some(prepared_links::Landing::Top),
+                None => None,
+            };
+            self.open_note_landing(rel, None, fragment.as_deref(), landing, window, cx);
         }
-        let fragment = fragment.filter(|_| line.is_none());
-        let landing = match line {
-            Some(line) => Some(prepared_links::Landing::Line(line)),
-            None if fragment.is_none() => Some(prepared_links::Landing::Top),
-            None => None,
-        };
-        self.open_note_landing(rel, None, fragment.as_deref(), landing, window, cx);
+        let nav = &mut self.pane.navigation;
+        if cfg!(target_os = "linux") && nav.preparation_generation != before {
+            if let Some((_, _, _, landing)) = &mut nav.preparing_note {
+                *landing = Some(position);
+            }
+        }
     }
 
     /// Called after a prepared note is accepted: an editing link returns to

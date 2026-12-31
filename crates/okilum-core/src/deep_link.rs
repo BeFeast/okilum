@@ -28,7 +28,7 @@ pub enum Address {
 
 /// Where inside the target to land. `line` and `column` are 1-based;
 /// `column` counts Unicode scalar values.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Position {
     pub line: Option<u32>,
     pub column: Option<u32>,

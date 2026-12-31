@@ -105,7 +105,7 @@ impl Reader {
         }
         let (flag, guard) = crate::reader_instance::pending_flag();
         let nav = &mut self.pane.navigation;
-        nav.preparing_note = Some((nav.preparation_generation, rel.to_owned(), flag));
+        nav.preparing_note = Some((nav.preparation_generation, rel.to_owned(), flag, None));
         let retry = Box::new(
             move |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| {
                 let _guard = guard;
