@@ -1539,6 +1539,73 @@ fn publish_build(install: &Install, build: u64) -> Option<PathBuf> {
     published.unwrap()
 }
 
+/// A backup copy has another inode. With the owner marker still missing,
+/// neither start can rely on a bound record, even after a restore (#4272).
+fn partial_backup() -> (Install, PathBuf) {
+    let origin = Origin {
+        unrecorded: true,
+        ..COPIED
+    };
+    let install = Install::with_builds(origin, SEALED_OLD, SEALED_NEW);
+    let stage = install.updated();
+    fs::remove_file(install.data(".appimage-owner")).unwrap();
+    for build in [SEALED_OLD, SEALED_NEW] {
+        fs::remove_file(install.tree(build).join(".okilum-tree")).unwrap();
+        fs::remove_file(install.tree(build).join("usr/lib/libsample one.so")).unwrap();
+    }
+    assert_eq!(install.active(), Some(SEALED_NEW));
+    assert_eq!(
+        crate::unpacked::read_previous_unpacked_build(&stage),
+        Some(SEALED_OLD)
+    );
+    (install, stage)
+}
+
+#[test]
+fn partial_backup_selection_alone_cannot_start_the_tree() {
+    let _env = crate::unpacked::test_support::unpack_env_lock();
+    let (install, _) = partial_backup();
+    assert_eq!(
+        install.start(How::Launcher, &[], &NONE).unwrap(),
+        [format!("image-{SEALED_NEW}")]
+    );
+    assert_eq!(
+        image_command(&install.image, &[], None).get_program(),
+        install.image.as_os_str()
+    );
+}
+
+#[test]
+fn partial_backup_stage_alone_cannot_reselect_the_tree() {
+    let _env = crate::unpacked::test_support::unpack_env_lock();
+    for how in [How::Launcher, How::Rust] {
+        let (install, stage) = partial_backup();
+        match how {
+            How::Launcher => assert_eq!(
+                install.start(how, &[RESTORE_FLAG], &NONE).unwrap(),
+                [format!("image-{SEALED_OLD}")]
+            ),
+            How::Rust => {
+                restore_previous_update(&install.image).unwrap();
+                assert_eq!(
+                    image_command(&install.image, &[], Some(&stage)).get_program(),
+                    install.image.as_os_str()
+                );
+            }
+        }
+        assert_eq!(install.installed(), SEALED_OLD);
+        assert_eq!(
+            crate::installation::recorded_build_for(&install.image),
+            None
+        );
+        assert_eq!(install.active(), None);
+        assert_eq!(
+            install.start(How::Launcher, &[], &NONE).unwrap(),
+            [format!("image-{SEALED_OLD}")]
+        );
+    }
+}
+
 /// #4272: a build that seals its trees (>= 8785) is never started without
 /// `.okilum-tree`, even when `.unpacked-active` names it. After a partial
 /// backup copy (proof and a library missing together) both the launcher and
