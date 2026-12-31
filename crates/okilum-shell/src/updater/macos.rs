@@ -49,7 +49,7 @@ extern "C" fn report(kind: c_int, text: *const c_char) {
     };
     super::restart_feedback::report(kind, &text);
     let terminating = unsafe { okilum_updater_terminating() };
-    reader_instance::native_restart::sparkle_report(kind, terminating);
+    reader_instance::native_restart::sparkle_report(kind, &text, terminating);
     if kind == 5 && !text.is_empty() {
         // The ready package's version keys the single update notice (#2679).
         *READY_PACKAGE.lock().unwrap() = Some(text.clone());

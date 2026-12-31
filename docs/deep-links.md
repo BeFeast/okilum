@@ -150,16 +150,15 @@ the quitting process starts Okilum again as its very last act, with
   to end (AppImage, Velopack, Sparkle), nor the first start of an AppImage update
   that has not confirmed yet.
 - From the moment of a SIGTERM, or once an update helper waits for the end, no
-  link is answered "OK", also while Okilum still saves. On macOS the latter, a
-  logout and Quit from the Dock count only when the quit handler of the queue
-  runs. After a SIGTERM or a logout the start of that link opens it if the lock
-  becomes free while it still asks, about a second. In an update restart it hands
+  link is answered "OK", also while Okilum still saves. On macOS a logout and Quit
+  from the Dock count only when the quit handler of the queue runs. After a
+  SIGTERM or a logout the start of that link opens it if the lock becomes free
+  while it still asks, about a second. In an update restart it hands
   the link to the new version if that is up by then. Otherwise its window says
   that Okilum is closing or restarting. If the updater cancels the quit, links
   are answered again.
-- These are still lost: a link that was answered before that moment and not
-  opened yet, and one that reaches the first start of an AppImage update that is
-  closed before it has confirmed.
+- A link that reaches the first start of an AppImage update can still be lost
+  if it closes before confirming.
 - The new process gets the options of the old one (`--no-history`,
   `--index-dir`) and opens the requests in its own profile only.
 - One start carries at most 28,000 bytes, counted with the quoting of a Windows
@@ -179,6 +178,24 @@ the quitting process starts Okilum again as its very last act, with
   that nothing was opened. An owner that wakes up later drops such a request.
 - If another launch takes the lock first, the new process hands its requests to
   it. With `--no-history` it drops them instead: that owner may record them.
+
+### Native update restarts (#4586)
+
+Before asking Sparkle or Velopack to restart, the instance stops accepting
+new IPC requests and saves queued and in-flight requests atomically in
+`update-restart-requests.json` in Reader state. The next instance that owns
+the profile takes the batch once, including its history setting. This also
+covers a manual Windows launch if Update.exe started and never relaunched
+Okilum. The installer arguments still carry the attempt id and window list.
+An unsuccessful handoff returns queued requests to the running instance.
+A prompt that is already open stays in place.
+
+On macOS, AppKit delivers links directly to the app. A pending consent
+prompt counts as an in-flight request. Sparkle also takes links still in the
+event channel and saves any late arrivals at termination. An empty retry
+notification keeps the handoff pending. A failed retry with a reason releases
+it. If a launch by URL gets the lock first, its own link waits in the queue
+while Okilum restores the previous windows.
 
 ## Web form
 

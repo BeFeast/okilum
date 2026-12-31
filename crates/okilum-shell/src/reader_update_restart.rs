@@ -162,7 +162,7 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
     let mut landings = std::mem::take(&mut base.restart_landings);
     landings.resize(windows.len(), None);
     let attempt = okilum_shell_platform::first_window::attempt();
-    let hold = crate::reader_instance::hold_serve(cx);
+    let hold = crate::reader_instance::hold_restore(cx, base.link.take());
     cx.default_global::<LinkOpened>();
     cx.spawn(async move |cx| {
         let (_attempt, _hold) = (attempt, hold);

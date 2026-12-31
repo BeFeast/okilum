@@ -131,24 +131,7 @@ fn update_restart_reopens_vault_and_single_file_windows(cx: &mut gpui::TestAppCo
         .unwrap(),
     )
     .unwrap();
-    let finished = std::rc::Rc::new(std::cell::Cell::new(None));
-    cx.update(|cx| {
-        let finished = finished.clone();
-        let restoring = restore(opts, cx);
-        cx.spawn(async move |_| finished.set(Some(restoring.await)))
-            .detach();
-    });
-    // Normal vault restoration waits on loading timers between windows.
-    // Drain the whole transaction, not just its first runnable batch.
-    for _ in 0..60 {
-        cx.executor()
-            .advance_clock(std::time::Duration::from_millis(100));
-        cx.run_until_parked();
-        if finished.get().is_some() {
-            break;
-        }
-    }
-    assert_eq!(finished.get(), Some(true), "the restore task completed");
+    restore_and_wait(opts, cx);
     cx.update(|cx| {
         let mut actual = capture(cx);
         // Focus ordering is platform-specific in GPUI's test context.
@@ -712,4 +695,158 @@ mod positioned {
         assert_eq!(std::fs::read_to_string(source).unwrap(), "# Typed text\n");
         replay(args, &directory.path().join("next"), 41, false, cx);
     }
+}
+
+fn restore_and_wait(opts: Opts, cx: &mut gpui::TestAppContext) {
+    let finished = std::rc::Rc::new(std::cell::Cell::new(None));
+    cx.update(|cx| {
+        let finished = finished.clone();
+        let restoring = restore(opts, cx);
+        cx.spawn(async move |_| finished.set(Some(restoring.await)))
+            .detach();
+    });
+    // Normal vault restoration waits on loading timers between windows.
+    // Drain the whole transaction, not just its first runnable batch.
+    for _ in 0..60 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+        cx.run_until_parked();
+        if finished.get().is_some() {
+            break;
+        }
+    }
+    assert_eq!(finished.get(), Some(true), "the restore task completed");
+}
+
+fn restart_owner(
+    state: &std::path::Path,
+    cx: &mut gpui::TestAppContext,
+) -> (
+    std::rc::Rc<crate::reader_instance::Queue>,
+    std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+) {
+    use crate::reader_instance::{connect_reserved, Instance, Queue};
+    let opts = Opts {
+        session_directory: Some(state.into()),
+        ..Default::default()
+    };
+    let Instance::Primary(lock, rx) = connect_reserved(&opts, None).unwrap() else {
+        panic!("primary expected")
+    };
+    let queue = Queue::new(lock, rx);
+    let seen = std::rc::Rc::<std::cell::RefCell<Vec<String>>>::default();
+    let log = seen.clone();
+    cx.update(|cx| {
+        crate::test_init(cx);
+        reader_open::install(cx);
+        cx.set_quit_mode(gpui::QuitMode::Explicit);
+        cx.set_global(crate::reader_history::TestSessionDirectory(state.into()));
+        queue
+            .clone()
+            .serve(cx, move |r, _| log.borrow_mut().push(r.link.unwrap()));
+    });
+    (queue, seen)
+}
+
+#[gpui::test]
+fn sparkle_carries_native_urls_before_and_after_arm(cx: &mut gpui::TestAppContext) {
+    use okilum_shell_platform::reader_instance::native_restart;
+    if !okilum_shell_platform::own_process::in_child(
+        "reader_update_restart::tests::sparkle_carries_native_urls_before_and_after_arm",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let (queue, seen) = restart_owner(state, cx);
+    let (tx, rx) = async_channel::unbounded();
+    let a = "okilum://v/Notes/A.md";
+    let b = "okilum://v/Notes/B.md";
+    let c = "okilum://v/Notes/C.md";
+    cx.update(|cx| {
+        reader_open::receive_events(rx, cx);
+        tx.try_send(vec![a.into()]).unwrap();
+        native_restart::sparkle(cx, state, || Ok(())).unwrap();
+        tx.try_send(vec![b.into()]).unwrap();
+    });
+    cx.run_until_parked();
+    tx.try_send(vec![c.into()]).unwrap();
+    native_restart::finish_sparkle();
+    queue.restart();
+    let bytes = std::fs::read(state.join("update-restart-requests.json"))
+        .expect("Sparkle lost the native URL events");
+    let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let links: Vec<_> = saved["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["link"].as_str().unwrap())
+        .collect();
+    assert_eq!(links, [a, b, c]);
+    assert!(seen.borrow().is_empty());
+    assert!(cx.update(|cx| cx.windows().is_empty()));
+}
+
+#[gpui::test]
+fn sparkle_restore_keeps_the_launch_link(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let root = state.join("vault");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("A.md"), "# A").unwrap();
+    let link = "okilum://v/vault/B.md";
+    okilum_shell_kit::reader_open_windows::persist_restart_windows(
+        state,
+        &[Window::Vault {
+            root,
+            note: Some("A.md".into()),
+        }],
+    )
+    .unwrap();
+    let (queue, seen) = restart_owner(state, cx);
+    let opts = with_pending(Opts {
+        link: Some(link.into()),
+        session_directory: Some(state.into()),
+        cache_base_override: Some(state.join("cache")),
+        ..Default::default()
+    });
+    assert_eq!(opts.restart_windows.len(), 1);
+    restore_and_wait(opts, cx);
+    assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+    assert_eq!(seen.borrow().as_slice(), [link]);
+    queue.restart();
+}
+
+#[gpui::test]
+fn sparkle_preserves_native_link_awaiting_consent(cx: &mut gpui::TestAppContext) {
+    use okilum_shell_platform::reader_instance::native_restart;
+    if !okilum_shell_platform::own_process::in_child(
+        "reader_update_restart::tests::sparkle_preserves_native_link_awaiting_consent",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let file = state.join("document.md");
+    std::fs::write(&file, "# Document").unwrap();
+    let link = okilum_core::deep_link::build_file_copy(&file, &Default::default()).unwrap();
+    let (queue, seen) = restart_owner(state, cx);
+    let (tx, rx) = async_channel::unbounded();
+    cx.update(|cx| reader_open::receive_events(rx, cx));
+    tx.try_send(vec![link.clone()]).unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| cx.windows().len()), 1, "consent window");
+    cx.update(|cx| native_restart::sparkle(cx, state, || Ok(())).unwrap());
+    let saved: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(state.join("update-restart-requests.json")).expect("missing prompt link"),
+    )
+    .unwrap();
+    assert_eq!(saved["requests"][0]["link"], link);
+    tx.try_send(vec!["okilum://v/vault/B.md".into()]).unwrap();
+    cx.run_until_parked();
+    native_restart::sparkle_report(16, "", false);
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().as_slice(), ["okilum://v/vault/B.md"]);
+    assert!(!state.join("update-restart-requests.json").exists());
+    queue.restart();
 }
