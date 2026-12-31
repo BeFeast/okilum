@@ -160,6 +160,13 @@ impl Reader {
         let generation = self.pane.navigation.preparation_generation;
         let (flag, guard) = crate::reader_instance::pending_flag();
         self.pane.navigation.preparing_note = Some((generation, rel.clone(), flag));
+        // Keep the original link request in flight while a heading, line or block
+        // target is still loading so an update restart lands at that position (#4539).
+        let has_position = location.1.is_some() || matches!(landing, Some(Landing::Line(_)));
+        self.pane.navigation.preparing_flight = has_position
+            .then(|| crate::reader_instance::take_in_flight(cx))
+            .flatten()
+            .map(|flight| (generation, flight));
         let ticket = self.pane.preparation_ticket();
         let source = self.pane.current_rel.clone();
         let retained = self.pane.deleted_note.is_some();
@@ -172,6 +179,10 @@ impl Reader {
                     || this.pane.editing.is_some()
                     || history.is_some_and(|i| this.pane.navigation.history.get(i) != Some(&rel))
                 {
+                    this.pane
+                        .navigation
+                        .preparing_flight
+                        .take_if(|(g, _)| *g == generation);
                     return;
                 }
                 let outer = std::mem::replace(&mut this.pane.navigation.history_nav, history);
@@ -408,6 +419,11 @@ impl Reader {
             }
             let _ = this.update_in_own_window(cx, move |this, window, cx| {
                 let _guard = guard;
+                let _flight = this
+                    .pane
+                    .navigation
+                    .preparing_flight
+                    .take_if(|(g, _)| *g == generation);
                 this.run_for_pane(ticket.pane(), window, cx, move |this, window, cx| {
                 if !this.pane.holds_preparation(ticket) {
                     return;

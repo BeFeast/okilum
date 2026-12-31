@@ -3078,4 +3078,265 @@ mod update_restart_round2 {
         cx.quit();
         queue.restart();
     }
+
+    #[test]
+    fn i4539_in_flight_link_position_survives_update_restart_once_and_clears() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut target_body = String::from("# Top\n\n");
+        for i in 1..=25 {
+            target_body.push_str(&format!("Paragraph {i} filler text.\n\n"));
+        }
+        target_body.push_str("## Deep Heading\n\n");
+        target_body.push_str("Line target paragraph.\n\n");
+        target_body.push_str("Block target paragraph. ^myblock\n");
+
+        let cases = [
+            (
+                "heading",
+                "okilum://v/LinkPosVault/target.md#Deep%20Heading",
+            ),
+            ("line", "okilum://v/LinkPosVault/target.md?line=54"),
+            ("block", "okilum://v/LinkPosVault/target.md#%5Emyblock"),
+        ];
+
+        for (label, link_url) in cases {
+            quit_cancelled();
+            let (dispatcher, mut cx) = seeded_cx(1);
+            let fixture = tempfile::tempdir().unwrap();
+            let state = fixture.path().join("state");
+            let vault = fixture.path().join("LinkPosVault");
+            std::fs::create_dir_all(&vault).unwrap();
+            let vault = vault.canonicalize().unwrap();
+            std::fs::write(vault.join("first.md"), "# First\n").unwrap();
+            std::fs::write(vault.join("target.md"), &target_body).unwrap();
+            std::fs::write(vault.join("other.md"), "# Other\n").unwrap();
+            let known = vec![vault.clone()];
+
+            let Instance::Primary(lock, rx) =
+                connect_reserved(state.clone(), bare_intent(), None).unwrap()
+            else {
+                panic!("primary");
+            };
+            let queue = Queue::new(lock, rx);
+            cx.update(|cx| {
+                reader_startup_fixture::test_init(cx);
+                reader_startup_fixture::install_open(cx);
+                reader_startup_fixture::install_ui_state(&state, cx);
+                reader_startup_fixture::set_test_session_directory(state.clone(), cx);
+                let _ = reader_open_fixture::open_window(
+                    Opts {
+                        vault: Some(vault.clone()),
+                        note: Some("first.md".into()),
+                        session_directory: Some(state.clone()),
+                        cache_base_override: Some(fixture.path().join("cache")),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            });
+            drain_timers(&mut cx, 30);
+            let known_serve = known.clone();
+            cx.update(|cx| {
+                queue.clone().serve(cx, move |request, cx| {
+                    if let Some(link) = &request.link {
+                        reader_open_fixture::open_deep_link_among(link, &known_serve, cx);
+                    } else {
+                        dispatch_request(request, cx);
+                    }
+                });
+            });
+
+            // Send positioned link into open vault window; probe while target.md is preparing.
+            let mut req = bare_intent();
+            req.link = Some(link_url.into());
+            assert!(matches!(
+                connect_reserved(state.clone(), req, None).unwrap(),
+                Instance::Forwarded
+            ));
+            let mut captured_during_load: Option<(
+                Vec<okilum_shell::reader_loading_fixture::reader_update_restart::Window>,
+                Vec<Request>,
+            )> = None;
+            for _ in 0..400 {
+                let (snaps, (captured, reopen)) = cx.update(|cx| {
+                    (
+                        reader_startup_fixture::reader_snapshots(cx),
+                        probe_restart(cx),
+                    )
+                });
+                if snaps.len() == 1
+                    && snaps[0].current_rel == "first.md"
+                    && captured_has(&captured, &vault, Some("target.md"))
+                {
+                    captured_during_load = Some((captured, reopen));
+                    break;
+                }
+                if snaps.len() == 1 && snaps[0].current_rel == "target.md" {
+                    break;
+                }
+                if !dispatcher.tick(false) {
+                    cx.executor().advance_clock(Duration::from_millis(20));
+                }
+            }
+            let (captured, reopen) = captured_during_load
+                .unwrap_or_else(|| panic!("{label}: never observed preparing state for target.md"));
+            assert!(
+                captured_has(&captured, &vault, Some("target.md")),
+                "{label}: capture must still carry target.md for rollback/older version"
+            );
+            assert!(
+                reopen.iter().any(|r| r.link.as_deref() == Some(link_url)),
+                "{label}: --reopen must preserve positioned link while target.md is loading (reopen_len={})",
+                reopen.len()
+            );
+
+            // Let target.md finish loading -> finished link must leave nothing behind in --reopen.
+            drain_timers(&mut cx, 30);
+            let (_, reopen_after) = cx.update(probe_restart);
+            assert!(
+                reopen_after.is_empty(),
+                "{label}: finished link must leave nothing in --reopen (got len={})",
+                reopen_after.len()
+            );
+
+            // Simulate the new version starting with both restored window and --reopen.
+            cx.update(|cx| {
+                for w in cx.windows() {
+                    let _ = w.update(cx, |_, window, _| window.remove_window());
+                }
+            });
+            drain_timers(&mut cx, 10);
+            cx.quit();
+            queue.restart();
+
+            // Fresh process with the captured window and --reopen.
+            quit_cancelled();
+            let (_d2, mut cx2) = seeded_cx(2);
+            let state2 = fixture.path().join("state2");
+            let Instance::Primary(lock2, rx2) =
+                connect_reopening(state2.clone(), bare_intent(), None, reopen).unwrap()
+            else {
+                panic!("primary2");
+            };
+            let queue2 = Queue::new(lock2, rx2);
+            let known2 = known.clone();
+            cx2.update(|cx| {
+                reader_startup_fixture::test_init(cx);
+                reader_startup_fixture::install_open(cx);
+                reader_startup_fixture::install_ui_state(&state2, cx);
+                reader_startup_fixture::set_test_session_directory(state2.clone(), cx);
+                queue2.clone().serve(cx, move |request, cx| {
+                    if let Some(link) = &request.link {
+                        reader_open_fixture::open_deep_link_among(link, &known2, cx);
+                    } else {
+                        dispatch_request(request, cx);
+                    }
+                });
+                UpdateRestart::without_note(vault.clone()).restore(state2.clone(), cx);
+            });
+            drain_timers(&mut cx2, 60);
+            let snaps2 = cx2.update(|cx| reader_startup_fixture::reader_snapshots(cx));
+            assert_eq!(
+                snaps2.len(),
+                1,
+                "{label}: new version must open exactly one window"
+            );
+            assert_eq!(snaps2[0].current_rel, "target.md");
+            assert!(
+                snaps2[0].place_item > 0,
+                "{label}: new version must land at the link position, not at the top (place_item={})",
+                snaps2[0].place_item
+            );
+            let (_, reopen_final) = cx2.update(probe_restart);
+            assert!(
+                reopen_final.is_empty(),
+                "{label}: reopened link must clear once landed"
+            );
+            cx2.quit();
+            queue2.restart();
+        }
+
+        // Superseded positioned link leaves nothing behind in --reopen.
+        {
+            quit_cancelled();
+            let (dispatcher, mut cx) = seeded_cx(1);
+            let fixture = tempfile::tempdir().unwrap();
+            let state = fixture.path().join("state-sup");
+            let vault = fixture.path().join("LinkPosVault");
+            std::fs::create_dir_all(&vault).unwrap();
+            let vault = vault.canonicalize().unwrap();
+            std::fs::write(vault.join("first.md"), "# First\n").unwrap();
+            std::fs::write(vault.join("target.md"), &target_body).unwrap();
+            std::fs::write(vault.join("other.md"), "# Other\n").unwrap();
+            let known = vec![vault.clone()];
+            let Instance::Primary(lock, rx) =
+                connect_reserved(state.clone(), bare_intent(), None).unwrap()
+            else {
+                panic!("primary");
+            };
+            let queue = Queue::new(lock, rx);
+            cx.update(|cx| {
+                reader_startup_fixture::test_init(cx);
+                reader_startup_fixture::install_open(cx);
+                reader_startup_fixture::install_ui_state(&state, cx);
+                reader_startup_fixture::set_test_session_directory(state.clone(), cx);
+                let _ = reader_open_fixture::open_window(
+                    Opts {
+                        vault: Some(vault.clone()),
+                        note: Some("first.md".into()),
+                        session_directory: Some(state.clone()),
+                        cache_base_override: Some(fixture.path().join("cache")),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            });
+            drain_timers(&mut cx, 30);
+            let known_serve = known.clone();
+            cx.update(|cx| {
+                queue.clone().serve(cx, move |request, cx| {
+                    if let Some(link) = &request.link {
+                        reader_open_fixture::open_deep_link_among(link, &known_serve, cx);
+                    }
+                });
+            });
+            let mut req = bare_intent();
+            req.link = Some("okilum://v/LinkPosVault/target.md#Deep%20Heading".into());
+            assert!(matches!(
+                connect_reserved(state.clone(), req, None).unwrap(),
+                Instance::Forwarded
+            ));
+            let mut saw_preparing = false;
+            for _ in 0..400 {
+                let (captured, reopen) = cx.update(probe_restart);
+                if captured_has(&captured, &vault, Some("target.md")) && !reopen.is_empty() {
+                    saw_preparing = true;
+                    break;
+                }
+                if !dispatcher.tick(false) {
+                    cx.executor().advance_clock(Duration::from_millis(20));
+                }
+            }
+            assert!(
+                saw_preparing,
+                "must observe target.md preparing with --reopen"
+            );
+            cx.update(|cx| {
+                let window = cx.windows()[0];
+                reader_startup_fixture::navigate(window, "other.md", cx);
+            });
+            let (captured, reopen) = cx.update(probe_restart);
+            assert!(
+                reopen.is_empty(),
+                "superseded positioned link must leave nothing in --reopen (got len={})",
+                reopen.len()
+            );
+            assert!(
+                captured_has(&captured, &vault, Some("other.md")),
+                "capture must reflect superseding note other.md (got {captured:?})"
+            );
+            cx.quit();
+            queue.restart();
+        }
+    }
 }

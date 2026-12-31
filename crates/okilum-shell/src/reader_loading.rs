@@ -2124,7 +2124,7 @@ impl Reader {
             .filter(|rel| reader_delimited::previewable(rel) || opens_as_file(rel));
         let created_note = pending.intent.created_note;
         reader_open::register(cx.entity().downgrade(), pending.intent.root, cx);
-        crate::reader_instance::drop_window_flight_handle(self.reader_window, cx);
+        let window_flight = crate::reader_instance::take_window_flight(self.reader_window, cx);
         if self.single_file {
             self.refresh_quick_viewer_vault(cx);
         } else {
@@ -2193,8 +2193,13 @@ impl Reader {
                 self.window_opened(None, cx);
             }
             let edit = self.queued_edit_note.take().as_deref() == Some(note.as_str());
+            let queued_flight = self.pane.queued_flight.take();
             match self.pane.queued_landing.take() {
-                Some(position) => self.open_link(&note, position, window, cx),
+                Some(position) => {
+                    let prev = crate::reader_instance::set_in_flight(queued_flight, cx);
+                    self.open_link(&note, position, window, cx);
+                    let _ = crate::reader_instance::set_in_flight(prev, cx);
+                }
                 None if edit => self.open_created_note(&note, window, cx),
                 None => self.open_note(&note, None, window, cx),
             }
@@ -2218,7 +2223,9 @@ impl Reader {
         } else if let Some(rel) = plain_file.filter(|_| !preserve_preview) {
             self.preview_file(&rel, window, cx);
         } else if let Some(position) = first_link {
+            let prev = crate::reader_instance::set_in_flight(window_flight, cx);
             self.open_first_link(position, window, cx);
+            let _ = crate::reader_instance::set_in_flight(prev, cx);
         } else if created_note && self.pane.editing.is_none() {
             self.toggle_source(window, cx);
         }
@@ -2905,6 +2912,7 @@ impl Reader {
             load.cancellation.cancel();
         }
         crate::reader_instance::drop_window_flight_handle(self.reader_window, cx);
+        self.pane.queued_flight = None;
     }
 
     pub(crate) fn cancel_loading(&mut self, cx: &mut Context<Self>) {

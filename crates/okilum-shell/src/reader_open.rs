@@ -1458,8 +1458,17 @@ fn focus_existing(opts: &super::Opts, cx: &mut App) -> bool {
                 continue;
             };
             let state = reader.read(cx);
-            if state.single_file || !cx.windows().contains(&state.reader_window) {
+            if !cx.windows().contains(&state.reader_window) {
                 continue;
+            }
+            if state.single_file {
+                let same_file = opts.single_file
+                    && opts.landing.is_some()
+                    && opts.vault.as_deref() == Some(root.as_path())
+                    && opts.note.as_deref() == Some(state.selected_file());
+                if !same_file {
+                    continue;
+                }
             }
             let note = if opts.single_file {
                 let Some(path) = opts
@@ -1528,6 +1537,12 @@ fn focus_existing(opts: &super::Opts, cx: &mut App) -> bool {
                     } else {
                         reader.pane.queued_open_note = Some(note.clone());
                         reader.pane.queued_landing = opts.landing.clone();
+                        reader.pane.queued_flight = opts
+                            .landing
+                            .as_ref()
+                            .is_some_and(|p| *p != okilum_core::deep_link::Position::default())
+                            .then(|| inst::take_in_flight(cx))
+                            .flatten();
                         reader.queued_edit_note = opts.created_note.then(|| note.clone());
                     }
                 }
@@ -1658,12 +1673,20 @@ pub(crate) fn open_reader_window(
         if let Some(saved) = opts.saved.clone() {
             super::reader_open_windows::stands_for(window.window_handle(), saved, cx);
         }
+        let has_landing = opts
+            .landing
+            .as_ref()
+            .is_some_and(|p| *p != okilum_core::deep_link::Position::default());
         let reader = cx.new(|cx| super::Reader::new(opts, window, cx));
         if full_vault {
             if let Some(root) = root_path {
                 register(reader.downgrade(), root, cx);
             }
-            drop(flight);
+            if has_landing {
+                inst::hold_for_window(window.window_handle(), flight, cx);
+            } else {
+                drop(flight);
+            }
         } else {
             inst::hold_for_window(window.window_handle(), flight, cx);
         }

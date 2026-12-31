@@ -4,8 +4,9 @@
 use super::*;
 pub(crate) use okilum_shell_platform::reader_instance::{
     drop_window_flight_handle, hold_for_window, hold_serve, parse_reopen, pass_window_flight,
-    pending_flag, pending_window_target, take_in_flight, with_in_flight, Instance, LaunchIntent,
-    PendingFlag, PendingGuard, Queue, Request, StartupReservation,
+    pending_flag, pending_window_target, set_in_flight, take_in_flight, take_window_flight,
+    with_in_flight, InFlight, Instance, LaunchIntent, PendingFlag, PendingGuard, Queue, Request,
+    StartupReservation,
 };
 
 /// Parse only to choose the same IPC profile as the later normal launch. Fast

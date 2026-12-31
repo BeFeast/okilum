@@ -11,6 +11,7 @@ pub(super) struct State {
     pub landing_generation: u64,
     pub preparation_generation: u64,
     pub preparing_note: Option<(u64, String, crate::reader_instance::PendingFlag)>,
+    pub preparing_flight: Option<(u64, crate::reader_instance::InFlight)>,
     pub reconciliation_generation: u64,
     /// Notes opened, oldest first, and the position in it. Every `open_note`
     /// that is not itself a history move pushes onto it (#48).

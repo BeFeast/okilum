@@ -266,6 +266,8 @@ pub struct ReaderSnapshot {
     pub inventory_scanned: bool,
     /// The finished load's status line; "Ready" when it succeeded.
     pub load_phase: Option<String>,
+    /// Current or pending scroll item index (0 = top of note).
+    pub place_item: usize,
 }
 
 /// An `okilum://dashboard` link still waits for a vault window (#4148).
@@ -305,6 +307,12 @@ pub fn reader_snapshots(cx: &App) -> Vec<ReaderSnapshot> {
                 load_phase: (reader.loading.as_ref())
                     .filter(|load| !load.active)
                     .map(|load| load.phase.clone()),
+                place_item: reader
+                    .pane
+                    .navigation
+                    .pending_landing
+                    .map(|pos| pos.item)
+                    .unwrap_or_else(|| reader.pane.place(cx).item),
             }
         })
         .collect()

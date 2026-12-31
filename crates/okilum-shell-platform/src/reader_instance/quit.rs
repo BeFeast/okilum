@@ -77,6 +77,11 @@ pub fn take_in_flight(cx: &mut App) -> Option<InFlight> {
         .flatten()
 }
 
+/// Replace the active in-flight guard and return the previous one.
+pub fn set_in_flight(flight: Option<InFlight>, cx: &mut App) -> Option<InFlight> {
+    std::mem::replace(&mut cx.default_global::<ActiveInFlight>().0, flight)
+}
+
 /// Make `flight` active for the synchronous duration of `f`; if `f` does not
 /// take it, it drops when `f` returns (settling the request).
 pub fn with_in_flight<R>(
@@ -84,10 +89,10 @@ pub fn with_in_flight<R>(
     cx: &mut App,
     f: impl FnOnce(&mut App) -> R,
 ) -> R {
-    let previous = std::mem::replace(&mut cx.default_global::<ActiveInFlight>().0, flight);
+    let previous = set_in_flight(flight, cx);
     let result = f(cx);
     // Drop any unclaimed flight before restoring the previous one.
-    let _ = std::mem::replace(&mut cx.default_global::<ActiveInFlight>().0, previous);
+    let _ = set_in_flight(previous, cx);
     result
 }
 
