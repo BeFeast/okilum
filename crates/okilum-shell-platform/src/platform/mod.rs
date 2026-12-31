@@ -27,6 +27,11 @@ mod linux_bidi {
     use okilum_text_platform::linux_bidi::*;
     mod tests;
 }
+#[cfg(test)]
+mod macos_bidi {
+    use okilum_text_platform::macos_bidi::*;
+    mod tests;
+}
 #[cfg(all(test, target_os = "linux"))]
 mod linux_emoji {
     mod tests;
