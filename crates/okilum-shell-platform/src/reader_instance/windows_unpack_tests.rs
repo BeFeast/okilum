@@ -41,7 +41,7 @@ fn launch(state: &Path, link: Option<&str>, attempt: Option<&str>) -> anyhow::Re
         Vec::new(),
         false,
         Some(state),
-        |root| {
+        |root, _| {
             if std::env::var_os("OKILUM_UNPACK_CONTEND").is_some() {
                 std::fs::write(root.join(std::process::id().to_string()), "ready").unwrap();
             }
@@ -272,7 +272,7 @@ fn install_and_age_must_match_before_looking_for_the_helper() {
             vec![],
             false,
             root,
-            |_| panic!("helper should not be queried"),
+            |_, _| panic!("helper should not be queried"),
         )
         .unwrap()
         .unwrap();
@@ -292,9 +292,11 @@ fn no_initial_batch_and_write_failure() {
     let path = state.join(FILE);
     let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved["requests"][0]["link"], C);
-    std::fs::write(&path, b"unreadable batch").unwrap();
-    assert!(launch(state, Some(B), None).is_err());
-    assert_eq!(std::fs::read(&path).unwrap(), b"unreadable batch");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let error = launch(state, Some(B), None).err().expect("queue is busy");
+    assert!(error.to_string().contains("open the link again"));
+    assert!(path.is_dir());
     assert!(!state.join(DESCRIPTOR).exists());
 }
 
@@ -317,7 +319,7 @@ fn update_begins_while_an_ordinary_sender_is_in_the_sdk() {
             vec![],
             false,
             Some(state),
-            |root| root.join("helper-running").exists(),
+            |root, _| root.join("helper-running").exists(),
         )
         .unwrap()
         .unwrap()
@@ -349,7 +351,7 @@ fn live_helper_is_matched_by_executable_path_and_stops_deferral_on_exit() {
     let binary = state.join("Update.exe");
     std::fs::copy("/bin/sleep", &binary).unwrap();
     let mut helper = Command::new(binary).arg("30").spawn().unwrap();
-    let probe = |root: &Path| restart::update_helper_running(Some(root), "example");
+    let probe = |root: &Path| restart::update_helper_running(root, false);
     let running = probe(state);
     let unrelated = probe(&state.join("another-install"));
     let during = StartupReservation::for_install(
@@ -359,7 +361,7 @@ fn live_helper_is_matched_by_executable_path_and_stops_deferral_on_exit() {
         vec![],
         false,
         Some(state),
-        probe,
+        restart::update_helper_running,
     );
     helper.kill().unwrap();
     helper.wait().unwrap();
@@ -375,8 +377,262 @@ fn live_helper_is_matched_by_executable_path_and_stops_deferral_on_exit() {
         vec![],
         false,
         Some(state),
-        probe,
+        restart::update_helper_running,
     )
     .unwrap();
     assert!(manual.unwrap().allows_auto_apply());
+}
+
+#[test]
+fn windows_corrupt_queue_preserves_new_and_subsequent_links() {
+    let (dir, id) = setup();
+    let state = dir.path();
+    std::fs::write(state.join(FILE), "{").unwrap();
+    run(&mut child(state, Some(C), None));
+    run(&mut child(state, Some(A), None));
+    assert!(!state.join(DESCRIPTOR).exists());
+    let claimed: Vec<_> = std::fs::read_dir(state)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&format!("{FILE}.claimed-"))
+        })
+        .collect();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(std::fs::read(&claimed[0]).unwrap(), b"{");
+    run(&mut child(state, None, Some(&id)));
+    assert_eq!(opened(state), [C, A]);
+    assert!(!state.join(FILE).exists());
+}
+
+fn age_attempt(state: &Path, id: &str, seconds: u64) {
+    let path = state.join(format!("windows-update-restart-{id}"));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let record = std::fs::read_to_string(&path).unwrap();
+    let armed = record.lines().find(|s| s.starts_with("armed_at=")).unwrap();
+    std::fs::write(
+        path,
+        record.replace(armed, &format!("armed_at={}", now - seconds)),
+    )
+    .unwrap();
+}
+
+#[test]
+fn unpack_unreadable_helper_only_counts_during_grace() {
+    let (dir, id) = setup();
+    let state = dir.path();
+    let reserve = || {
+        StartupReservation::for_install(
+            state.into(),
+            None,
+            LaunchIntent {
+                link: Some(C.into()),
+                ..Default::default()
+            },
+            vec![],
+            false,
+            Some(state),
+            |_, allow_unknown| allow_unknown,
+        )
+    };
+    assert!(reserve().unwrap().is_none());
+    age_attempt(state, &id, 61);
+    assert!(
+        reserve().unwrap().is_some(),
+        "unidentified helper blocked launch"
+    );
+    run(&mut child(state, Some(B), None));
+    run(&mut child(state, None, Some(&id)));
+    assert_eq!(opened(state), [A, B, C, B]);
+}
+
+#[test]
+fn unpack_delayed_activation_notifies_but_links_still_queue() {
+    let (dir, id) = setup();
+    let state = dir.path();
+    age_attempt(state, &id, 70);
+    let error = launch(state, None, None).err().expect("silent activation");
+    assert!(error.to_string().contains("updating"));
+    run(&mut child(state, Some(C), None));
+    run(&mut child(state, None, Some(&id)));
+    assert_eq!(opened(state), [A, B, C]);
+}
+
+#[test]
+fn unpack_standalone_query_and_index_get_a_retry_notice() {
+    let (dir, _) = setup();
+    let state = dir.path();
+    let before = std::fs::read(state.join(FILE)).unwrap();
+    for request in [
+        LaunchIntent {
+            query: Some("topic".into()),
+            ..Default::default()
+        },
+        LaunchIntent {
+            index_dir: Some(state.join("index")),
+            ..Default::default()
+        },
+    ] {
+        let error = StartupReservation::for_install(
+            state.into(),
+            None,
+            request,
+            vec![],
+            false,
+            Some(state),
+            |_, _| true,
+        )
+        .err()
+        .expect("command reported success without opening");
+        assert!(error.to_string().contains("updating"));
+    }
+    assert_eq!(std::fs::read(state.join(FILE)).unwrap(), before);
+}
+
+#[test]
+fn unpack_sdk_race_keeps_no_history() {
+    if !crate::own_process::in_child(
+        "reader_instance::update_restart_tests::windows_unpack_tests::unpack_sdk_race_keeps_no_history",
+    ) {
+        return;
+    }
+    assert!(!okilum_shell_kit::reader_history::recording_disabled());
+    let (dir, _) = setup();
+    let state = dir.path();
+    std::fs::remove_file(state.join(FILE)).unwrap();
+    let old = open_lock(state).unwrap();
+    old.try_lock().unwrap();
+    let request = LaunchIntent {
+        link: Some(C.into()),
+        ..Default::default()
+    };
+    let reservation = StartupReservation::for_install(
+        state.into(),
+        None,
+        request.clone(),
+        vec![],
+        true,
+        Some(state),
+        |root, _| root.join("in-sdk").exists(),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(!reservation.allows_auto_apply());
+    std::fs::write(state.join("in-sdk"), "").unwrap();
+    drop(old);
+    assert!(matches!(
+        connect_reserved(state.into(), request, Some(reservation)).unwrap(),
+        Instance::Forwarded
+    ));
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(state.join(FILE)).unwrap()).unwrap();
+    assert_eq!(saved["requests"][0]["link"], C);
+    assert_eq!(saved["no_history"], true);
+}
+
+#[test]
+fn unpack_tagged_relaunch_precedes_waiting_and_new_appenders() {
+    let (dir, id) = setup();
+    let state = dir.path();
+    let before = std::fs::read(state.join(FILE)).unwrap();
+    let held = open_lock(state).unwrap();
+    held.try_lock().unwrap();
+    let spawn = |i| {
+        child(state, Some(&format!("okilum://v/Notes/{i}.md")), None)
+            .env("OKILUM_UNPACK_CONTEND", "1")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut senders: Vec<_> = (0..6).map(spawn).collect();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let ready = |p: &std::process::Child| state.join(p.id().to_string()).exists();
+    while !senders.iter().all(ready) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(senders.iter().all(ready));
+    let tagged = StartupReservation::for_install(
+        state.into(),
+        Some(&id),
+        LaunchIntent::default(),
+        vec![],
+        false,
+        Some(state),
+        |_, _| panic!("tagged relaunch must skip the helper"),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(!tagged.allows_auto_apply());
+    drop(held);
+    // Give contenders the entire SDK interval with the profile lock free.
+    for i in 6..12 {
+        senders.push(spawn(i));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let unchanged = std::fs::read(state.join(FILE)).unwrap() == before;
+    let Instance::Primary(_owner, rx) =
+        connect_reserved(state.into(), LaunchIntent::default(), Some(tagged)).unwrap()
+    else {
+        panic!("tagged launch lost ownership")
+    };
+    for sender in senders {
+        let out = sender.wait_with_output().unwrap();
+        assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+    }
+    assert!(
+        unchanged,
+        "appenders took the free lock ahead of the tagged relaunch"
+    );
+    let mut links: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+        .map(|r| r.link.unwrap())
+        .collect();
+    assert_eq!(links.drain(..2).collect::<Vec<_>>(), [A, B]);
+    links.sort();
+    let mut expected: Vec<_> = (0..12)
+        .map(|i| format!("okilum://v/Notes/{i}.md"))
+        .collect();
+    expected.sort();
+    assert_eq!(links, expected);
+    assert!(!state.join(FILE).exists());
+}
+
+#[test]
+fn unpack_busy_profile_reports_retry_and_preserves_the_queue() {
+    let (dir, _) = setup();
+    let state = dir.path();
+    let before = std::fs::read(state.join(FILE)).unwrap();
+    std::fs::create_dir(state.join("reader-instance.lock")).unwrap();
+    let error = launch(state, Some(C), None).err().expect("lock failed");
+    assert!(error.to_string().contains("open the link again"));
+    assert_eq!(std::fs::read(state.join(FILE)).unwrap(), before);
+}
+
+#[test]
+fn abandoned_tagged_launch_does_not_block_the_next_link() {
+    let (dir, id) = setup();
+    let state = dir.path();
+    let held = open_lock(state).unwrap();
+    held.try_lock().unwrap();
+    let tagged = StartupReservation::for_install(
+        state.into(),
+        Some(&id),
+        LaunchIntent::default(),
+        vec![],
+        false,
+        Some(state),
+        |_, _| panic!("tagged relaunch must skip the helper"),
+    )
+    .unwrap()
+    .unwrap();
+    drop(tagged);
+    drop(held);
+    run(&mut child(state, Some(C), None));
+    run(&mut child(state, None, Some(&id)));
+    assert_eq!(opened(state), [A, B, C]);
 }

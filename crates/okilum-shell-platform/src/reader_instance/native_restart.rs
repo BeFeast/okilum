@@ -13,7 +13,7 @@ use std::{
 // Older versions ignore this sibling of update-restart-windows.json.
 const FILE: &str = "update-restart-requests.json";
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Saved {
     no_history: bool,
     requests: Vec<Request>,
@@ -47,26 +47,30 @@ fn write_snapshot(directory: &Path, saved: &Saved, replace: bool) -> anyhow::Res
     Ok(())
 }
 
-/// Called under the instance lock. Keep the previous batch intact on
-/// any read, serialization, sync or replacement error.
+#[cfg(any(windows, target_os = "macos", test, feature = "test-support"))]
+fn claimed_path(directory: &Path) -> PathBuf {
+    directory.join(format!("{FILE}.claimed-{}", uuid::Uuid::new_v4()))
+}
+
+/// Called under the instance lock. Only quarantine a batch we could read
+/// and prove malformed. A busy or otherwise unreadable file may be valid.
 #[cfg(any(windows, test, feature = "test-support"))]
 pub(super) fn append(
     directory: &Path,
     requests: Vec<Request>,
     no_history: bool,
 ) -> anyhow::Result<()> {
-    // A plain activation can also race the old owner's last save while
-    // the SDK is starting. It has nothing to add to the saved batch.
-    if !requests.iter().any(Request::has_target) {
-        return Ok(());
-    }
     let path = directory.join(FILE);
     let mut saved: Saved = match fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Saved {
-            no_history: false,
-            requests: Vec::new(),
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(saved) => saved,
+            Err(error) => {
+                fs::rename(&path, claimed_path(directory))?;
+                diagnostic_error!("Set aside malformed update requests: {error}");
+                Saved::default()
+            }
         },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Saved::default(),
         Err(e) => return Err(e.into()),
     };
     saved.no_history |= no_history || reader_history::recording_disabled();
@@ -90,7 +94,7 @@ pub(super) fn take(directory: &Path) -> anyhow::Result<Vec<Request>> {
     let path = directory.join(FILE);
     // Claim before reading. An unreadable entry stays available for diagnosis
     // under a unique name without blocking persist_noclobber on every retry.
-    let claimed = directory.join(format!("{FILE}.claimed-{}", uuid::Uuid::new_v4()));
+    let claimed = claimed_path(directory);
     match fs::rename(&path, &claimed) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),

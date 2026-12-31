@@ -130,12 +130,24 @@ After the old Reader exits, Update.exe may spend several seconds unpacking
 before it replaces `current`. It can stop any copy started from that folder
 during this interval. An ordinary launch checks for a fresh restart record
 whose installation identity matches its own and a running update helper.
-Both are required. The check leaves the report for the relaunch.
+Both are required. When Windows hides the executable path, the process name
+alone counts only for the first 60 seconds after the attempt. After that,
+only this installation's Update.exe can defer launches. The check leaves
+the report for the relaunch. Outside an update, a failed reservation disables
+auto-apply and lets normal startup continue.
 
-- A plain activation exits without consuming the saved links.
+- A plain activation leaves the saved links alone. After five seconds it
+  shows that Okilum is updating. A standalone `--query` or `--index-dir`
+  asks the user to retry the command after the update.
 - A launch with a target briefly holds the profile lock while appending to
   `update-restart-requests.json` by atomic replacement. It never publishes
-  an endpoint or opens a window. Concurrent launches append in lock order.
+  an endpoint or opens a Reader window. Concurrent launches append in lock
+  order. A malformed batch moves to a unique `.claimed-<uuid>` sibling before
+  a fresh queue is written. If the queue is busy or the write fails, a system
+  message asks the user to open the link again after the update.
+- A tagged relaunch waiting for the profile holds a separate OS lock.
+  Later senders wait for its endpoint instead of taking the profile ahead
+  of it. A crash releases the lock automatically.
 - If the new Reader already owns the profile, it receives the request by
   IPC. The existing ten-second IPC deadline bounds contention per request.
 - The tagged relaunch and Velopack hooks skip the helper check. Only the

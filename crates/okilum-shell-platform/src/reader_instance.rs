@@ -21,6 +21,8 @@ pub use quit::{
     session_ended, stay_closed, take_in_flight, take_window_flight, update_failed, with_in_flight,
     InFlight, PendingFlag, PendingGuard, Queue, ServeHold, UpdateRestartHandoff,
 };
+#[cfg(any(windows, test, feature = "test-support"))]
+pub use windows_unpack::show_update_notice;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Endpoint {
@@ -148,6 +150,8 @@ pub struct StartupReservation {
     installer: bool,
     #[cfg(any(windows, test, feature = "test-support"))]
     unpack: Option<windows_unpack::Unpack>,
+    #[cfg(any(windows, test, feature = "test-support"))]
+    priority: Option<std::fs::File>,
 }
 
 impl StartupReservation {
@@ -162,7 +166,7 @@ impl StartupReservation {
     #[cfg(any(windows, test, feature = "test-support"))]
     pub fn reserve(directory: PathBuf) -> anyhow::Result<Self> {
         let lock = open_lock(&directory)?;
-        let lock = match lock.try_lock() {
+        let lock = match try_profile_lock(&lock, &directory, false) {
             Ok(()) => Some(lock),
             Err(std::fs::TryLockError::WouldBlock) => None,
             Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
@@ -171,8 +175,8 @@ impl StartupReservation {
             directory,
             lock,
             installer: false,
-            #[cfg(any(windows, test, feature = "test-support"))]
             unpack: None,
+            priority: None,
         })
     }
 
@@ -183,6 +187,10 @@ impl StartupReservation {
 }
 
 pub fn open_lock(directory: &Path) -> anyhow::Result<std::fs::File> {
+    open_named_lock(directory, "reader-instance.lock")
+}
+
+fn open_named_lock(directory: &Path, name: &str) -> anyhow::Result<std::fs::File> {
     std::fs::create_dir_all(directory)?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
@@ -191,7 +199,21 @@ pub fn open_lock(directory: &Path) -> anyhow::Result<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    Ok(options.open(directory.join("reader-instance.lock"))?)
+    Ok(options.open(directory.join(name))?)
+}
+
+// Check before every attempt, including contenders already retrying when
+// Update.exe launches the successor. Never sleep while holding the profile.
+fn try_profile_lock(
+    lock: &std::fs::File,
+    _directory: &Path,
+    _installer: bool,
+) -> Result<(), std::fs::TryLockError> {
+    #[cfg(any(windows, test, feature = "test-support"))]
+    if !_installer && windows_unpack::relaunch_waiting(_directory) {
+        return Err(std::fs::TryLockError::WouldBlock);
+    }
+    lock.try_lock()
 }
 
 const DESCRIPTOR: &str = "reader-instance.json";
@@ -294,23 +316,29 @@ pub fn connect_reserved(
 pub fn connect_reopening(
     directory: PathBuf,
     intent: LaunchIntent,
-    reservation: Option<StartupReservation>,
+    mut reservation: Option<StartupReservation>,
     mut reopen: Vec<Request>,
 ) -> anyhow::Result<Instance> {
     let installer = reservation.as_ref().is_some_and(|r| r.installer);
     #[cfg(any(windows, test, feature = "test-support"))]
-    let unpack = reservation.as_ref().and_then(|r| r.unpack.clone());
+    let unpack = reservation.as_mut().and_then(|r| r.unpack.take());
     #[cfg(any(windows, test, feature = "test-support"))]
-    let applying = || unpack.as_ref().is_some_and(|u| u.active(&directory));
+    let active = || {
+        let unpack = unpack.as_ref()?;
+        Some((unpack, unpack.active_age(&directory)?))
+    };
+    #[cfg(any(windows, test, feature = "test-support"))]
+    let applying = || active().is_some();
     #[cfg(not(any(windows, test, feature = "test-support")))]
     let applying = || false;
-    let reserved = match reservation {
+    // Keep the tagged launch's priority lock until IPC is ready or startup fails.
+    let reserved = match reservation.as_mut() {
         Some(reservation) => {
             anyhow::ensure!(
                 reservation.directory == directory,
                 "Reader startup profile changed"
             );
-            reservation.lock
+            reservation.lock.take()
         }
         None => None,
     };
@@ -321,7 +349,7 @@ pub fn connect_reopening(
     let mut ownership = if already_held {
         Ok(())
     } else {
-        lock.try_lock()
+        try_profile_lock(&lock, &directory, installer)
     };
     let index_dir = absolute(
         &intent.index_dir,
@@ -330,12 +358,18 @@ pub fn connect_reopening(
     // A competing start reserved nothing before the SDK ran. It may now
     // have acquired the profile that the old version released for apply.
     #[cfg(any(windows, test, feature = "test-support"))]
-    if ownership.is_ok() && !already_held && applying() {
-        if reopen.is_empty() {
-            reopen.push(intent.request(&directory)?);
+    if ownership.is_ok() && !already_held {
+        if let Some((unpack, age)) = active() {
+            if reopen.is_empty() {
+                reopen.push(
+                    intent
+                        .request(&directory)
+                        .map_err(|e| e.context(windows_unpack::Notice::RetryLink))?,
+                );
+            }
+            unpack.append(&directory, reopen, age)?;
+            return Ok(Instance::Forwarded);
         }
-        native_restart::append(&directory, reopen, false)?;
-        return Ok(Instance::Forwarded);
     }
     if matches!(ownership, Err(std::fs::TryLockError::WouldBlock)) {
         let ordinary = reopen.is_empty();
@@ -363,13 +397,12 @@ pub fn connect_reopening(
             ));
             appended_refusal = true;
         }
-        if hand_over(&directory, &lock, &mut reopen, || installer || applying())? == HandedOver::All
-        {
+        if hand_over(&directory, &lock, &mut reopen, installer, applying)? == HandedOver::All {
             return Ok(Instance::Forwarded);
         }
         #[cfg(any(windows, test, feature = "test-support"))]
-        if applying() {
-            native_restart::append(&directory, reopen, false)?;
+        if let Some((unpack, age)) = active() {
+            unpack.append(&directory, reopen, age)?;
             return Ok(Instance::Forwarded);
         }
         ownership = Ok(());
@@ -643,6 +676,7 @@ fn hand_over(
     directory: &Path,
     lock: &std::fs::File,
     requests: &mut Vec<Request>,
+    installer: bool,
     during_apply: impl Fn() -> bool,
 ) -> anyhow::Result<HandedOver> {
     // The update helper must see that its first start did not get the lock
@@ -665,7 +699,7 @@ fn hand_over(
         };
         // An appender holds the profile only for the atomic file update
         // and publishes no endpoint. The installer may take over immediately.
-        applying = applying || during_apply();
+        applying = applying || installer || during_apply();
         if !applying {
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -673,7 +707,7 @@ fn hand_over(
         // releases the lock: the new version must find that free.
         let closed_for_update = || !applying && !directory.join(DESCRIPTOR).exists();
         if may_own && !closed_for_update() {
-            match lock.try_lock() {
+            match try_profile_lock(lock, directory, installer) {
                 Ok(()) if !closed_for_update() => return Ok(HandedOver::OwnerGone),
                 Ok(()) => lock.unlock()?,
                 Err(std::fs::TryLockError::WouldBlock) => {}
