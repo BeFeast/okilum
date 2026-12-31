@@ -625,7 +625,7 @@ index e77ff934..4479e51e 100644
                              assert_eq!(
                                  actual_layout, expected,
 diff --git a/crates/base/src/text/inline_flow.rs b/crates/base/src/text/inline_flow.rs
-index 826dddf4..29d6358a 100644
+index 826dddf4..ea704c2d 100644
 --- a/crates/base/src/text/inline_flow.rs
 +++ b/crates/base/src/text/inline_flow.rs
 @@ -19,7 +19,7 @@ use gpui::{
@@ -932,7 +932,7 @@ index 826dddf4..29d6358a 100644
                              row_pieces(
                                  &text[start..end],
                                  &levels[item_start + start..item_start + end],
-@@ -1616,14 +1775,46 @@ fn layout_measured_flow(
+@@ -1616,14 +1775,77 @@ fn layout_measured_flow(
                          let runs = text_runs(&subtext, text_style, &highlights);
                          let segment_font_size = font_size * *scale;
                          let is_code = highlights.iter().any(|(_, h)| h.code_style.is_some());
@@ -970,18 +970,49 @@ index 826dddf4..29d6358a 100644
 +                                cell.left += insets.left;
 +                                cell.right += insets.left;
 +                            }
-+                            if let Some(first) = cells.first_mut() {
-+                                first.left -= insets.left;
++                            // Keep each outer glyph's true bounds so padding
++                            // does not shift its midpoint, while still owning
++                            // hits inside the painted inline-code padding.
++                            if let Some(first) = cells.first()
++                                && insets.left > Pixels::ZERO
++                            {
++                                let edge = if first.rtl {
++                                    first.source.end
++                                } else {
++                                    first.source.start
++                                };
++                                cells.insert(
++                                    0,
++                                    BidiCell {
++                                        source: edge..edge,
++                                        left: Pixels::ZERO,
++                                        right: insets.left,
++                                        rtl: false,
++                                    },
++                                );
 +                            }
-+                            if let Some(last) = cells.last_mut() {
-+                                last.right += insets.right;
++                            if let Some(last) = cells.last()
++                                && insets.right > Pixels::ZERO
++                            {
++                                let edge = if last.rtl {
++                                    last.source.start
++                                } else {
++                                    last.source.end
++                                };
++                                let inner_right = last.right;
++                                cells.push(BidiCell {
++                                    source: edge..edge,
++                                    left: inner_right,
++                                    right: inner_right + insets.right,
++                                    rtl: false,
++                                });
 +                            }
 +                            cells
 +                        });
                          // Measure the run by its glyph box. The body strut already
                          // carries the line's leading, so a run only has to fit its
                          // glyphs: leading of its own would make a smaller or
-@@ -1677,7 +1868,8 @@ fn layout_measured_flow(
+@@ -1677,7 +1899,8 @@ fn layout_measured_flow(
                                  font_size: segment_font_size,
                                  text: subtext,
                                  drawn,
@@ -991,7 +1022,7 @@ index 826dddf4..29d6358a 100644
                                  links,
                                  highlights,
                                  code_background,
-@@ -1769,34 +1961,25 @@ fn layout_measured_flow(
+@@ -1769,34 +1992,25 @@ fn layout_measured_flow(
          lines.push((line_fragments.len(), line_width));
          // Preserve source order for selection and the editor. Only the x
          // positions follow L2, including a number inside an embedded RTL run.
@@ -1044,7 +1075,7 @@ index 826dddf4..29d6358a 100644
          let mut x = -hanging_left;
          let mut right = x + line_fragments
              .iter()
-@@ -1804,11 +1987,14 @@ fn layout_measured_flow(
+@@ -1804,11 +2018,14 @@ fn layout_measured_flow(
              .sum::<Pixels>();
          for (index, mut fragment) in line_fragments.into_iter().enumerate() {
              if let Some(positions) = &positions {
@@ -1061,7 +1092,7 @@ index 826dddf4..29d6358a 100644
              // Give a text run's glyph box equal leading on both sides, as
              // much as the line allows: its glyphs are painted centered in the
              // box, so this keeps them on the line's baseline, and a body run
-@@ -1837,56 +2023,117 @@ fn layout_measured_flow(
+@@ -1837,56 +2054,117 @@ fn layout_measured_flow(
              let origin = point(x, y + line_ascent - fragment.baseline - baseline_shift);
              let selection_bounds = Bounds::new(
                  point(x, y),
@@ -1209,7 +1240,7 @@ index 826dddf4..29d6358a 100644
          rtl,
          last_rtl: rtl,
          lines,
-@@ -1994,13 +2241,14 @@ fn push_code_lines(
+@@ -1994,13 +2272,14 @@ fn push_code_lines(
      let origin = point(Pixels::ZERO, layout.size.height);
      layout.fragments.push(PositionedFragment::Text {
          item_ix: 0,
@@ -1225,7 +1256,7 @@ index 826dddf4..29d6358a 100644
          level: None,
          links: Vec::new(),
          highlights,
-@@ -2052,6 +2300,7 @@ fn push_bidi_code_line(
+@@ -2052,6 +2331,7 @@ fn push_bidi_code_line(
      let mut directions = None;
      for fragment in &mut line.fragments {
          let PositionedFragment::Text {
@@ -1233,7 +1264,7 @@ index 826dddf4..29d6358a 100644
              origin,
              size,
              source_range,
-@@ -2081,6 +2330,7 @@ fn push_bidi_code_line(
+@@ -2081,6 +2361,7 @@ fn push_bidi_code_line(
          origin.y += top;
          selection_bounds.origin.y += top;
          *source_range = start + source_range.start..start + source_range.end;

@@ -1641,6 +1641,223 @@ fn inline_code_with_mixed_bidi_in_hebrew_row_keeps_its_own_ltr_shaping_base() {
     });
 }
 
+/// Inline code horizontal padding (`4 px` on each side) must not widen the
+/// first or last glyph cell and shift its hit-test midpoint outward by `2 px`.
+#[test]
+fn inline_code_outer_letters_keep_exact_midpoints_in_hebrew_row() {
+    let ltr_code = "abc";
+    let rtl_code = "\u{5d2}\u{5d3}\u{5d4}";
+    let notes = [
+        format!("\u{5d0}\u{5d1} `{ltr_code}` \u{5d2}\u{5d3}"),
+        format!("\u{5d0}\u{5d1} `{rtl_code}` \u{5d5}\u{5d6}"),
+    ];
+    let shown = [
+        format!("\u{5d0}\u{5d1} {ltr_code} \u{5d2}\u{5d3}"),
+        format!("\u{5d0}\u{5d1} {rtl_code} \u{5d5}\u{5d6}"),
+    ];
+    with_page(&notes, &[&shown[0], &shown[1]], |page| {
+        for (block, code) in [(0, ltr_code), (1, rtl_code)] {
+            let code_offset = page.find(block, code).start;
+            page.unplaced[block] = code_offset..code_offset + code.len();
+        }
+
+        let measure_code_cells = |page: &mut Page,
+                                  block: usize,
+                                  code: &str|
+         -> (Bounds<Pixels>, Vec<(char, Pixels, Pixels)>) {
+            let area = page.paragraph(block);
+            let code_quad = page
+                .quads()
+                .into_iter()
+                .find(|q| {
+                    area.contains(&q.center()) && q.size.width > px(12.) && q.size.height <= ROW
+                })
+                .unwrap_or_else(|| panic!("painted inline code box in block {block}"));
+            let cells = page.visual.update(|window, cx| {
+                let mono = gpui_base::Theme::global(cx).tokens.typography.mono.clone();
+                let mut code_font = font(mono);
+                code_font.fallbacks = window.text_style().font_fallbacks;
+                let code_run = TextRun {
+                    len: code.len(),
+                    font: code_font,
+                    color: black(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let line = window.text_system().shape_line(
+                    code.to_owned().into(),
+                    px(BODY_FONT_SIZE * 0.875),
+                    &[code_run],
+                    None,
+                );
+                assert!(
+                    (code_quad.size.width - (line.width() + px(8.))).abs() < px(1.),
+                    "shaped code width {:?} + 8px padding must match painted code box {:?}",
+                    line.width(),
+                    code_quad.size.width
+                );
+                let code_left = code_quad.left() + (code_quad.size.width - line.width()) * 0.5;
+                let mut glyphs: Vec<_> = line
+                    .runs
+                    .iter()
+                    .flat_map(|run| &run.glyphs)
+                    .map(|g| (g.position.x, g.index))
+                    .collect();
+                glyphs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+                glyphs
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, &(x, at))| {
+                        let ch = code[at..].chars().next().unwrap();
+                        let next_x = glyphs.get(ix + 1).map_or(line.width(), |next| next.0);
+                        (ch, code_left + x, code_left + next_x)
+                    })
+                    .collect()
+            });
+            (code_quad, cells)
+        };
+
+        let assert_copied =
+            |page: &mut Page, label: &str, a: Point<Pixels>, b: Point<Pixels>, want: &str| {
+                for (dir, p1, p2) in [("forward", a, b), ("backward", b, a)] {
+                    page.deselect();
+                    page.drag(p1, p2, 1);
+                    let reader = page.reader.clone();
+                    let selected = page.visual.update(|_, cx| reader.selected_text(cx));
+                    let want_selected = format!("{want}\n");
+                    if selected != want_selected {
+                        page.failures.push(format!(
+                            "{label} ({dir}): selected wanted {want_selected:?}, got {selected:?}"
+                        ));
+                    }
+                    page.visual.update(|_, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string("sentinel".into()));
+                    });
+                    page.visual.simulate_keystrokes("ctrl-c");
+                    page.draw();
+                    let copied = page
+                        .visual
+                        .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                        .unwrap_or_default();
+                    if copied != want {
+                        page.failures.push(format!(
+                            "{label} ({dir}): clipboard wanted {want:?}, got {copied:?}"
+                        ));
+                    }
+                }
+            };
+
+        // Block 0: `אב `abc` גד` — LTR outer letters `a` (left) and `c` (right).
+        let (ltr_quad, ltr_cells) = measure_code_cells(page, 0, ltr_code);
+        let y0 = page.paragraph(0).top() + ROW * 0.5;
+        let ltr_at = |target: char, frac_from_left: f32| {
+            let &(_, left, right) = ltr_cells
+                .iter()
+                .find(|&&(ch, _, _)| ch == target)
+                .unwrap_or_else(|| panic!("glyph {target:?}"));
+            point(left + (right - left) * frac_from_left, y0)
+        };
+
+        assert_copied(
+            page,
+            "ltr code: 40% of `a` to end of `b`",
+            ltr_at('a', 0.4),
+            ltr_at('b', 0.8),
+            "ab",
+        );
+        assert_copied(
+            page,
+            "ltr code: 60% of `a` to end of `b`",
+            ltr_at('a', 0.6),
+            ltr_at('b', 0.8),
+            "b",
+        );
+        assert_copied(
+            page,
+            "ltr code: start of `b` to 60% of `c` (40% from right edge)",
+            ltr_at('b', 0.2),
+            ltr_at('c', 0.6),
+            "bc",
+        );
+        assert_copied(
+            page,
+            "ltr code: start of `b` to 40% of `c` (60% from right edge)",
+            ltr_at('b', 0.2),
+            ltr_at('c', 0.4),
+            "b",
+        );
+        assert_copied(
+            page,
+            "ltr code: left 4px padding to end of `b`",
+            point(ltr_quad.left() + px(1.), y0),
+            ltr_at('b', 0.8),
+            "ab",
+        );
+        assert_copied(
+            page,
+            "ltr code: start of `b` to right 4px padding",
+            ltr_at('b', 0.2),
+            point(ltr_quad.right() - px(1.), y0),
+            "bc",
+        );
+
+        // Block 1: `אב `גדה` וז` — RTL outer letters `ה` (leftmost) and `ג` (rightmost).
+        let (rtl_quad, rtl_cells) = measure_code_cells(page, 1, rtl_code);
+        let y1 = page.paragraph(1).top() + ROW * 0.5;
+        let rtl_at = |target: char, frac_from_left: f32| {
+            let &(_, left, right) = rtl_cells
+                .iter()
+                .find(|&&(ch, _, _)| ch == target)
+                .unwrap_or_else(|| panic!("glyph {target:?}"));
+            point(left + (right - left) * frac_from_left, y1)
+        };
+
+        assert_copied(
+            page,
+            "rtl code: 40% inward from right edge of `ג` to trailing side of `ד`",
+            rtl_at('\u{5d2}', 0.6),
+            rtl_at('\u{5d3}', 0.2),
+            "\u{5d2}\u{5d3}",
+        );
+        assert_copied(
+            page,
+            "rtl code: 60% inward from right edge of `ג` to trailing side of `ד`",
+            rtl_at('\u{5d2}', 0.4),
+            rtl_at('\u{5d3}', 0.2),
+            "\u{5d3}",
+        );
+        assert_copied(
+            page,
+            "rtl code: leading side of `ד` to 40% inward from left edge of `ה`",
+            rtl_at('\u{5d3}', 0.8),
+            rtl_at('\u{5d4}', 0.4),
+            "\u{5d3}\u{5d4}",
+        );
+        assert_copied(
+            page,
+            "rtl code: leading side of `ד` to 60% inward from left edge of `ה`",
+            rtl_at('\u{5d3}', 0.8),
+            rtl_at('\u{5d4}', 0.6),
+            "\u{5d3}",
+        );
+        assert_copied(
+            page,
+            "rtl code: right 4px padding to trailing side of `ד`",
+            point(rtl_quad.right() - px(1.), y1),
+            rtl_at('\u{5d3}', 0.2),
+            "\u{5d2}\u{5d3}",
+        );
+        assert_copied(
+            page,
+            "rtl code: leading side of `ד` to left 4px padding",
+            rtl_at('\u{5d3}', 0.8),
+            point(rtl_quad.left() + px(1.), y1),
+            "\u{5d3}\u{5d4}",
+        );
+    });
+}
+
 /// Touch selection handles sit at the logical start and logical end of the
 /// selected range (`"אב cat dog גד"`, selecting from `"ca|t"` to `"|ד"` places
 /// the start handle after `"ca"`, not after `"dog"`).
