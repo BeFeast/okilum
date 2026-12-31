@@ -251,7 +251,13 @@ pub(crate) fn protect_verified_install(
             }
             Ok(())
         },
-        |_| commit().inspect(|()| reader_instance::stay_closed()),
+        |cx| {
+            if relaunch {
+                reader_instance::native_restart::sparkle(cx, directory.as_deref().map_err(|e| anyhow::anyhow!("{e:#}"))?, commit)
+            } else {
+                commit().inspect(|()| reader_instance::stay_closed())
+            }
+        },
         |_| {
             if let Ok(directory) = &directory {
                 crate::reader_update_restart::clear(directory);

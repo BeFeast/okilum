@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 pub mod close_wait;
 #[path = "reader_instance/quit.rs"]
 mod quit;
+pub mod native_restart;
 pub use quit::{
     begin_update_restart, closing_for_update, drop_window_flight_handle, hold_for_window,
     hold_serve, parse_reopen, pass_window_flight, pending_flag, pending_window_target, quit,
