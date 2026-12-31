@@ -27,14 +27,68 @@ impl std::fmt::Display for Notice {
     }
 }
 
+#[cfg(any(windows, test))]
+pub(super) const NOTICE_LIMIT: Duration = Duration::from_secs(10);
+
+// Keep the named object alive for the lifetime of the dialog. Never wait
+// for another launch to close its window or take ownership of its mutex.
+#[cfg(windows)]
+pub(super) fn notice_guard(name: &str) -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::{GetLastError, ERROR_ALREADY_EXISTS},
+        System::Threading::CreateMutexW,
+    };
+
+    let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: default security, no initial owner, and a live NUL-terminated
+    // name. Both a new and an existing mutex return a handle we must close.
+    unsafe {
+        let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        if handle.is_null() {
+            return None;
+        }
+        let existing = GetLastError() == ERROR_ALREADY_EXISTS;
+        let guard = OwnedHandle::from_raw_handle(handle);
+        (!existing).then_some(guard)
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn show_once(
+    guard: Option<impl Send + 'static>,
+    limit: Duration,
+    show: impl FnOnce() + Send + 'static,
+) {
+    let Some(guard) = guard else { return };
+    let (closed, wait) = mpsc::channel();
+    if std::thread::Builder::new()
+        .name("update-notice".into())
+        .spawn(move || {
+            show();
+            drop(guard);
+            let _ = closed.send(());
+        })
+        .is_ok()
+    {
+        // Both startup callers exit immediately on return. Never join a
+        // blocked MessageBox thread and keep current/ in use indefinitely.
+        let _ = wait.recv_timeout(limit);
+    }
+}
+
 /// Only errors from a confirmed update may stop an ordinary launch. The
-/// reservation and its locks have been dropped before waiting for dismissal.
+/// reservation and its locks have been dropped before showing the notice.
 pub fn show_update_notice(error: &anyhow::Error) -> bool {
     let Some(_notice) = error.downcast_ref::<Notice>() else {
         return false;
     };
     #[cfg(windows)]
-    restart::show_blocking(&_notice.to_string());
+    {
+        let text = _notice.to_string();
+        let guard = notice_guard(r"Local\Okilum.UpdateNotice");
+        show_once(guard, NOTICE_LIMIT, move || restart::show_blocking(&text));
+    }
     true
 }
 

@@ -424,6 +424,69 @@ fn age_attempt(state: &Path, id: &str, seconds: u64) {
 }
 
 #[test]
+fn unreadable_helper_after_grace_allows_a_plain_launch() {
+    let (dir, id) = setup();
+    let state = dir.path();
+    age_attempt(state, &id, 61);
+    let reservation = StartupReservation::for_install(
+        state.into(),
+        None,
+        LaunchIntent::default(),
+        vec![],
+        false,
+        Some(state),
+        |_, allow_unknown| allow_unknown,
+    )
+    .unwrap();
+    assert!(reservation.is_some());
+}
+
+#[cfg(windows)]
+#[test]
+fn unpack_named_mutex_allows_one_notice_until_its_handle_closes() {
+    use windows_unpack::notice_guard;
+    let name = format!(r"Local\Okilum.UpdateNotice.Test.{}", std::process::id());
+    let guard = notice_guard(&name).unwrap();
+    assert!(notice_guard(&name).is_none());
+    drop(guard);
+    assert!(notice_guard(&name).is_some());
+}
+
+#[test]
+fn unpack_notice_skips_a_busy_guard_and_releases_it_on_dismissal() {
+    use windows_unpack::{show_once, NOTICE_LIMIT};
+    let (tx, rx) = mpsc::channel();
+    let duplicate = tx.clone();
+    show_once(None::<()>, NOTICE_LIMIT, move || duplicate.send(2).unwrap());
+    let guard = Arc::new(());
+    let held = Arc::downgrade(&guard);
+    let check = held.clone();
+    show_once(Some(guard), NOTICE_LIMIT, move || {
+        assert!(check.upgrade().is_some());
+        tx.send(1).unwrap();
+    });
+    assert_eq!(rx.into_iter().collect::<Vec<_>>(), [1]);
+    assert!(held.upgrade().is_none());
+}
+
+#[test]
+fn unpack_notice_stops_waiting_for_an_undismissed_box() {
+    use windows_unpack::{show_once, NOTICE_LIMIT};
+    assert_eq!(NOTICE_LIMIT, Duration::from_secs(10));
+    let (dismiss, wait) = mpsc::channel();
+    let (started, visible) = mpsc::channel();
+    let limit = Duration::from_millis(30);
+    let start = Instant::now();
+    show_once(Some(()), limit, move || {
+        started.send(()).unwrap();
+        let _ = wait.recv_timeout(Duration::from_secs(2));
+    });
+    assert!(start.elapsed() >= limit);
+    visible.recv_timeout(Duration::from_secs(1)).unwrap();
+    dismiss.send(()).expect("launch waited for dismissal");
+}
+
+#[test]
 fn unpack_unreadable_helper_only_counts_during_grace() {
     let (dir, id) = setup();
     let state = dir.path();
