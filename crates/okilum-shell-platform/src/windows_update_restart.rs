@@ -29,9 +29,8 @@ pub const ATTEMPT_ARGUMENT: &str = "--update-restart-attempt";
 const LIFETIME: Duration = Duration::from_secs(15 * 60);
 /// While Update.exe may still be retrying and about to relaunch Okilum with
 /// `--update-restart-attempt`, an ordinary launch of the old version leaves the
-/// record for that relaunch. Past this grace window, Update.exe did not
-/// relaunch Okilum (e.g. elevation denied or installer exit) and an ordinary
-/// launch reconciles the pending attempt (#3320).
+/// record for that relaunch. After this grace window an ordinary launch
+/// reconciles the pending attempt only if the helper has exited (#3320).
 pub(crate) const RELAUNCH_GRACE: Duration = Duration::from_secs(60);
 /// Velopack log lines kept in the diagnostic.
 const EXCERPT_LINES: usize = 12;
@@ -204,8 +203,8 @@ pub struct Launch {
     pub install_root: Option<PathBuf>,
 }
 
-/// An elevated helper can hide its executable path. Only accept that
-/// ambiguity during the short grace period of this installation's attempt.
+/// An elevated helper can hide its executable path. Launch deferral and
+/// failure reporting have different policies for that ambiguity.
 fn helper_matches(root: &Path, exe: Option<&Path>, allow_unknown: bool) -> bool {
     let Some(exe) = exe.filter(|p| p.is_absolute()) else {
         return allow_unknown;
@@ -335,6 +334,12 @@ fn sweep(state: &Path, now: u64) {
     }
 }
 
+fn reporting_helper_running(root: Option<&Path>, probe: impl FnOnce(&Path, bool) -> bool) -> bool {
+    // Elevation can take ten minutes. A manual start after RELAUNCH_GRACE
+    // may open the Reader, but must leave the report for the installer.
+    root.is_some_and(|root| probe(root, true))
+}
+
 /// Reports on a background thread what this process's restart attempt
 /// installed. `log` gets the outcome name and diagnostic. `on_outcome`
 /// receives the user-facing failure message (if any) so the shell can check
@@ -356,12 +361,8 @@ pub fn report_in_background_then(
             } = launch;
             let velopack = local_velopack_log(&app_id);
             let install = install_root.as_deref().map(install_id);
-            // Unclaimed attempts only check the helper after the grace period.
-            let helper_running = || {
-                install_root
-                    .as_deref()
-                    .is_some_and(|root| update_helper_running(root, false))
-            };
+            let helper_running =
+                || reporting_helper_running(install_root.as_deref(), update_helper_running);
             let wait = &mut || std::thread::sleep(FLUSH_WAIT);
             let launch = (attempt.as_deref(), running.as_str(), install.as_deref());
             let message = report_with(
@@ -783,7 +784,7 @@ pub fn show(text: String) {
         .spawn(move || show_blocking(&text));
 }
 
-// A launch that is about to exit must wait for the message to be dismissed.
+// The caller decides how long to wait for the message thread.
 #[cfg(windows)]
 pub(crate) fn show_blocking(text: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{

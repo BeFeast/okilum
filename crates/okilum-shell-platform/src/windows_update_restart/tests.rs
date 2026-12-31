@@ -635,6 +635,30 @@ fn manual_relaunch_after_grace_reports_elevation_failure_once_with_reinstall_gui
 }
 
 #[test]
+fn unreadable_helper_after_grace_keeps_the_report_for_the_installer() {
+    let f = fixture("");
+    arm(&f);
+    let probed = std::cell::Cell::new(false);
+    let running = || {
+        reporting_helper_running(Some(&f.state), |root, allow_unknown| {
+            probed.set(true);
+            helper_matches(root, None, allow_unknown)
+        })
+    };
+    let outcome = take_at(
+        &f.state,
+        (None, "0.1.1", Some(INSTALL)),
+        &|| NOW + 61,
+        &running,
+        None,
+        &mut || (),
+    );
+    assert!(probed.get());
+    assert_eq!(outcome, None);
+    assert!(published(&f, ATTEMPT));
+}
+
+#[test]
 fn still_running_helper_after_grace_preserves_record_until_helper_exits() {
     let f = fixture("");
     arm(&f);

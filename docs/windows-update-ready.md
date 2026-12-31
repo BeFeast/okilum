@@ -132,9 +132,11 @@ during this interval. An ordinary launch checks for a fresh restart record
 whose installation identity matches its own and a running update helper.
 Both are required. When Windows hides the executable path, the process name
 alone counts only for the first 60 seconds after the attempt. After that,
-only this installation's Update.exe can defer launches. The check leaves
-the report for the relaunch. Outside an update, a failed reservation disables
-auto-apply and lets normal startup continue.
+only this installation's Update.exe can defer launches. Failure reporting
+still treats an unreadable Update.exe path as a running helper, so a manual
+start leaves the record for an elevated installer that is still working.
+Outside an update, a failed reservation disables auto-apply and lets normal
+startup continue.
 
 - A plain activation leaves the saved links alone. After five seconds it
   shows that Okilum is updating. A standalone `--query` or `--index-dir`
@@ -145,6 +147,9 @@ auto-apply and lets normal startup continue.
   order. A malformed batch moves to a unique `.claimed-<uuid>` sibling before
   a fresh queue is written. If the queue is busy or the write fails, a system
   message asks the user to open the link again after the update.
+- A session-local named mutex allows one update-in-progress or retry dialog
+  at a time. Other launches skip the dialog. The launch exits on dismissal
+  or after ten seconds, so an unattended dialog cannot keep `current` in use.
 - A tagged relaunch waiting for the profile holds a separate OS lock.
   Later senders wait for its endpoint instead of taking the profile ahead
   of it. A crash releases the lock automatically.
