@@ -70,5 +70,24 @@ steps:
     text: No issues found
     vault_text:
       Notes/Release.md: *original
+  # A second check fills the open dialog, so one Escape leaves none behind.
+  - id: reopen-palette-over-results
+    keys: [k]
+    mods: [ctrl]
+    wait: 0.5
+  - id: find-check-again
+    type: Check note
+    wait: 1
+    region: [364, 146, 638, 34]
+    text: Check note
+  - id: check-again
+    keys: [Return]
+    wait: 2
+    text: No issues found
+  - id: close-the-only-results
+    keys: [Escape]
+    wait: 2
+    text_absent: No issues found
+    text: Updated release plan
   - id: restore-folder-permissions
     vault_chmod: {Notes: '755'}
