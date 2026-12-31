@@ -5,13 +5,15 @@ use gpui_component::input::{EditorState, InputEvent, InputState};
 use gpui_component::text::SelectionFormat;
 use gpui_component::{
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex, Sizable,
+    dialog::DialogFooter,
+    h_flex, v_flex, Sizable, WindowExt as _,
 };
 use okilum_core::agent_edit_queue::{
     self, apply_mock_batch, load_mock_response, locate_quote_range, locate_read_selection,
     mock_response_path, DocumentQueue, QueueAddError, NO_SELECTION, UNPLACED_SELECTION,
 };
 use okilum_core::agent_write::AgentWriteStore;
+use okilum_shell_kit::wrapped_label::wrapped_label;
 use okilum_t3::edit_batch::SendError;
 
 gpui::actions!(
@@ -422,27 +424,54 @@ impl Reader {
         let SendError::NeedsChoice { sessions } = choice else {
             return;
         };
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            "Send the edits to a new T3 session?",
-            Some(&detail),
-            &["New session", "Cancel"],
-            cx,
-        );
-        cx.spawn_in(window, async move |this, cx| {
-            if answer.await != Ok(0) {
-                return;
-            }
-            let _ = this.update_in(cx, |this, window, cx| {
-                if this.pane.id() != pane || this.selected_file() != path {
-                    let notice = format!("Open {path} to send its agent batch");
-                    return reader_toast::error(notice, window, cx);
-                }
-                let beside = sessions.into_iter().map(|session| session.thread_id);
-                this.send_agent_edit_batch_beside(beside.collect(), window, cx);
-            });
-        })
-        .detach();
+        let beside: Vec<_> = sessions
+            .into_iter()
+            .map(|session| session.thread_id)
+            .collect();
+        let reader = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (reader, path, beside) = (reader.clone(), path.clone(), beside.clone());
+            dialog
+                .title("Send the edits to a new T3 session?")
+                .width(px(520.))
+                .child(
+                    div()
+                        .id("agent-batch-session-details")
+                        .max_h(px(240.))
+                        .overflow_y_scroll()
+                        .text_sm()
+                        .child(wrapped_label("agent-batch-warning", detail.clone())),
+                )
+                .on_ok(|_, _, _| false)
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("agent-batch-cancel")
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("agent-batch-new-session")
+                                .primary()
+                                .label("New session")
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let _ = reader.update(cx, |this, cx| {
+                                        if this.pane.id() != pane || this.selected_file() != path {
+                                            let notice =
+                                                format!("Open {path} to send its agent batch");
+                                            return reader_toast::error(notice, window, cx);
+                                        }
+                                        this.send_agent_edit_batch_beside(
+                                            beside.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        ),
+                )
+        });
     }
 
     pub(super) fn render_agent_queue_prompt(

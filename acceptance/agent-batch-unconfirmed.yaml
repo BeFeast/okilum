@@ -1,0 +1,84 @@
+# #4264: T3 accepts a batch and drops its reply. After an outside note change
+# or an added queue item, require consent in a dialog that names the session.
+# Cancel keeps one session. New session sends the revised queue exactly once.
+appearance: light
+features: {agents: true}
+preferences: {note_open_mode: read}
+rig: {persistent_pointer: true}
+env: {OKILUM_AGENT_EDIT_QUEUE_DEMO: '1'}
+generate:
+  - path: Notes/queue-demo.md
+    kind: text
+    text: |
+      # Harbor tasks
+
+      ALPHA and BETA
+open: Notes/queue-demo.md
+region: [0, 0, 1366, 768]
+ready_text: ALPHA and BETA
+t3_projects:
+  batch: true
+  lost_acks: 1
+  projects:
+    - {id: vault, title: Test vault, workspaceRoot: '{vault}'}
+steps:
+  - id: queue-alpha
+    keys: [q]
+    mods: [alt]
+    wait: .8
+    text: Make apricot jam
+  - id: lost-reply
+    click_word: Send
+    wait: 1.5
+    text: [Agent batch is not confirmed, batch-session-1]
+    t3_manager_creates: [{projectId: vault, title: 'Edits: queue-demo'}]
+    t3_sends: [{thread: batch-session-1, contains: Make apricot jam}]
+  - id: changed-note
+    vault_replace:
+      path: Notes/queue-demo.md
+      before: 'ALPHA and BETA'
+      after: 'Revised ALPHA and BETA'
+    wait: 3
+    text: Revised ALPHA and BETA
+  - id: choice-after-note-change
+    click_word: Send
+    wait: 1
+    # The visible session ID may wrap after a hyphen.
+    text: ['Send the edits to a new T3 session?', 'Edits: queue-demo', session-1, propose the same edits a second time]
+    t3_manager_creates: [{projectId: vault}]
+    t3_sends: [{thread: batch-session-1, contains: Make apricot jam}]
+  - id: cancel-new-session
+    click_word: Cancel
+    click_region: [760, 189, 170, 39]
+    wait: .8
+    text: Make apricot jam
+    t3_manager_creates: [{projectId: vault}]
+    t3_sends: [{thread: batch-session-1, contains: Make apricot jam}]
+  - id: restore-original-note
+    vault_replace:
+      path: Notes/queue-demo.md
+      before: 'Revised ALPHA and BETA'
+      after: 'ALPHA and BETA'
+    wait: 3
+    text: ALPHA and BETA
+    text_absent: Revised
+  - id: queue-beta
+    keys: [q]
+    mods: [alt]
+    wait: .8
+    text: Ripen for bread
+  - id: choice-after-added-item
+    click_word: Send
+    wait: 1
+    text: ['Send the edits to a new T3 session?', 'Edits: queue-demo', session-1, propose the same edits a second time]
+    t3_manager_creates: [{projectId: vault}]
+    t3_sends: [{thread: batch-session-1, contains: Make apricot jam}]
+  - id: confirm-new-session
+    # Tesseract misses the white text on the blue confirmation button.
+    click: [881, 208]
+    wait: 1
+    text: Agent batch sent to a T3 session
+    t3_manager_creates: [{projectId: vault}, {projectId: vault}]
+    t3_sends:
+      - {thread: batch-session-1, contains: Make apricot jam}
+      - {thread: batch-session-2, contains: Ripen for bread}
