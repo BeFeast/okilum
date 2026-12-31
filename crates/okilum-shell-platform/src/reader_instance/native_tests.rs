@@ -342,7 +342,7 @@ fn native_restore_history_and_target() {
     let file = state.join("update-restart-requests.json");
     std::fs::write(&file, b"invalid").unwrap();
     assert!(native_restart::take(state).is_err());
-    assert!(file.exists());
+    assert!(!file.exists());
     let saved =
         serde_json::json!({"no_history": true, "requests": [intent().request(state).unwrap()]});
     std::fs::write(&file, saved.to_string()).unwrap();
