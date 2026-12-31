@@ -290,8 +290,8 @@ struct TreeSelectionOut: Codable {
 func findWindowByPID(targetPID: Int) {
     let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
     guard let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else {
-        emitJSON(WindowInfoOut(found: false, window_id: nil, pid: nil, owner: nil, title: nil, x: nil, y: nil, w: nil, h: nil))
-        return
+        fputs("CoreGraphics could not list windows\n", stderr)
+        exit(2)
     }
     var best: [String: Any]? = nil
     var bestArea: Double = -1.0
