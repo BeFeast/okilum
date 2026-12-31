@@ -1,6 +1,8 @@
 # Read a note with a missing destination, check it, and jump to its source.
 # Replace the note in Edit, then check the unsaved text before saving.
 appearance: light
+rig:
+  persistent_pointer: true
 preferences:
   note_open_mode: read
 generate:
@@ -27,13 +29,16 @@ steps:
       - Document not found
   - id: jump-to-diagnostic
     click_word: {word: Document, below: Check}
-    wait: 0.8
-    text: missing-release.md
+    wait: 2
+    # The source replaces the list, so the list's own words must be gone.
+    text: Line 3
+    text_absent: Document not found
     vault_text:
       Notes/Release.md: *original
   - id: close-source-location
     keys: [Escape]
-    wait: 0.4
+    wait: 2
+    text_absent: Line 3
   - id: open-edit
     keys: [e]
     mods: [ctrl]
@@ -56,7 +61,8 @@ steps:
     wait: 0.5
   - id: find-check-edited-note
     type: Check note
-    wait: 0.5
+    wait: 1
+    region: [364, 146, 638, 34]
     text: Check note
   - id: report-clean-unsaved-source
     keys: [Return]
