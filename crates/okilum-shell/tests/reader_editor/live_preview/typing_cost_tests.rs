@@ -726,3 +726,170 @@ fn a_side_panel_keeps_the_reading_position(cx: &mut TestAppContext) {
         }
     }
 }
+
+struct LayoutRecorder {
+    inner: std::sync::Arc<dyn PlatformTextSystem>,
+    lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl PlatformTextSystem for LayoutRecorder {
+    fn add_fonts(&self, fonts: Vec<std::borrow::Cow<'static, [u8]>>) -> anyhow::Result<()> {
+        self.inner.add_fonts(fonts)
+    }
+    fn all_font_names(&self) -> Vec<String> {
+        self.inner.all_font_names()
+    }
+    fn font_id(&self, descriptor: &Font) -> anyhow::Result<FontId> {
+        self.inner.font_id(descriptor)
+    }
+    fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+        self.inner.font_metrics(font_id)
+    }
+    fn typographic_bounds(
+        &self,
+        font_id: FontId,
+        glyph_id: GlyphId,
+    ) -> anyhow::Result<Bounds<f32>> {
+        self.inner.typographic_bounds(font_id, glyph_id)
+    }
+    fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> anyhow::Result<Size<f32>> {
+        self.inner.advance(font_id, glyph_id)
+    }
+    fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+        self.inner.glyph_for_char(font_id, ch)
+    }
+    fn glyph_raster_bounds(
+        &self,
+        params: &RenderGlyphParams,
+    ) -> anyhow::Result<Bounds<DevicePixels>> {
+        self.inner.glyph_raster_bounds(params)
+    }
+    fn rasterize_glyph(
+        &self,
+        params: &RenderGlyphParams,
+        raster_bounds: Bounds<DevicePixels>,
+    ) -> anyhow::Result<(Size<DevicePixels>, Vec<u8>)> {
+        self.inner.rasterize_glyph(params, raster_bounds)
+    }
+    fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+        self.lines.lock().unwrap().push(text.to_owned());
+        self.inner.layout_line(text, font_size, runs)
+    }
+    fn recommended_rendering_mode(&self, font_id: FontId, font_size: Pixels) -> TextRenderingMode {
+        self.inner.recommended_rendering_mode(font_id, font_size)
+    }
+}
+
+/// The first edit flips the save indicator from clean to dirty. Rendering the
+/// dirty dot as a GPUI circle (instead of U+25CF "●") must avoid shaping the
+/// missing glyph and triggering system font fallback on key 0 (#3564).
+#[test]
+fn first_key_save_status_avoids_font_lookup_fallback() {
+    let text = formatted_note(27);
+    let at = text.find("the ").unwrap() + 2;
+    let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let shaper = std::sync::Arc::new(LayoutRecorder {
+        inner: okilum_shell_platform::platform::text_platform::shaper(
+            gpui_platform::current_platform(true).text_system(),
+        ),
+        lines: lines.clone(),
+    });
+    let mut cx = TestAppContext::build_with_text_system(TestDispatcher::new(0), None, shaper);
+    {
+        let mut note = open_note(&text, false, &mut cx);
+        note.place_caret(at);
+        #[cfg(debug_assertions)]
+        assert!(
+            note.visual.debug_bounds("source-save-status").is_none(),
+            "source-save-status must stay unmounted while the note is clean"
+        );
+        lines.lock().unwrap().clear();
+        let key = Keystroke::parse("x").unwrap();
+        note.visual.update(|window, cx| {
+            window.dispatch_keystroke(key, cx);
+        });
+        #[cfg(debug_assertions)]
+        assert!(
+            note.visual.debug_bounds("source-save-status").is_some(),
+            "source-save-status must be mounted after the first edit"
+        );
+        let shaped = lines.lock().unwrap().clone();
+        assert!(
+            !shaped.iter().any(|line| line.contains('●')),
+            "first keystroke must not shape U+25CF (●) fallback glyph: {shaped:?}"
+        );
+        assert_eq!(note.text().len(), text.len() + 1);
+    }
+    cx.executor().forbid_parking();
+    cx.quit();
+}
+
+/// Paired measurement of key 0 vs steady-state keys 1..9 and cold open (#3564).
+#[test]
+#[ignore = "a measurement, not a check"]
+fn first_key_vs_steady_profile() {
+    let trials: usize = std::env::var("OKILUM_FIRST_KEY_TRIALS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10);
+    let label = std::env::var("OKILUM_FIRST_KEY_LABEL").unwrap_or_else(|_| "run".into());
+    let text = formatted_note(27);
+    let at = text.find("the ").unwrap() + 2;
+    let mut open_ms = Vec::with_capacity(trials);
+    let mut k0_total = Vec::with_capacity(trials);
+    let mut k0_edit = Vec::with_capacity(trials);
+    let mut k0_frame = Vec::with_capacity(trials);
+    let mut k0_shape = Vec::with_capacity(trials);
+    let mut ss_total = Vec::new();
+    let mut ss_edit = Vec::new();
+    let mut ss_frame = Vec::new();
+    let key = Keystroke::parse("x").unwrap();
+    for _ in 0..trials {
+        let mut cx = real_text_context();
+        {
+            let t_open = Instant::now();
+            let mut note = open_note(&text, false, &mut cx);
+            note.place_caret(at);
+            open_ms.push(t_open.elapsed().as_secs_f64() * 1000.0);
+            for k in 0..10 {
+                let probe = okilum_shell_platform::platform::text_diagnostics::Probe::start();
+                let t0 = Instant::now();
+                let mut edit = 0.0;
+                note.visual.update(|window, cx| {
+                    window.dispatch_keystroke(key.clone(), cx);
+                    edit = t0.elapsed().as_secs_f64() * 1000.0;
+                });
+                let total = t0.elapsed().as_secs_f64() * 1000.0;
+                let frame = total - edit;
+                let rep = probe.report();
+                if k == 0 {
+                    k0_total.push(total);
+                    k0_edit.push(edit);
+                    k0_frame.push(frame);
+                    k0_shape.push(
+                        rep["work"]["platform_shape"]["duration_ms"]
+                            .as_f64()
+                            .unwrap_or(0.0),
+                    );
+                } else {
+                    ss_total.push(total);
+                    ss_edit.push(edit);
+                    ss_frame.push(frame);
+                }
+            }
+        }
+        cx.executor().forbid_parking();
+        cx.quit();
+    }
+    println!(
+        "FIRST_KEY {label:8} open={} | k0_total={} k0_edit={} k0_frame={} k0_shape={} | ss_total={} ss_edit={} ss_frame={}",
+        spread(&mut open_ms),
+        spread(&mut k0_total),
+        spread(&mut k0_edit),
+        spread(&mut k0_frame),
+        spread(&mut k0_shape),
+        spread(&mut ss_total),
+        spread(&mut ss_edit),
+        spread(&mut ss_frame),
+    );
+}

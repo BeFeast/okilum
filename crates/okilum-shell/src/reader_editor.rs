@@ -1865,17 +1865,27 @@ impl Reader {
             editing.status_with_dirty(status.store_dirty),
             tooltip
         );
+        let dot_color = if editing.conflict_detected || editing.save_failed {
+            cx.theme().warning
+        } else {
+            brand::palette(cx).text_muted
+        };
+        // Draw the dirty dot as a GPUI circle rather than U+25CF ("●"), which
+        // is absent from bundled Noto Sans and otherwise triggers a synchronous
+        // system font-fallback scan on the first keystroke (#3564).
         div()
             .id("source-save-status")
+            .debug_selector(|| "source-save-status".into())
             .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(16.))
             .px_2()
             .when(self.pane.file_preview.is_some(), |dot| dot.px_0().w(px(8.)))
-            .text_color(if editing.conflict_detected || editing.save_failed {
-                cx.theme().warning
-            } else {
-                brand::palette(cx).text_muted
+            .when(status.dirty, |dot| {
+                dot.child(div().size(px(6.)).rounded_full().bg(dot_color))
             })
-            .child(if status.dirty { "●" } else { "" })
             .tooltip(move |window, cx| {
                 gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
             })

@@ -175,6 +175,9 @@ impl<'a> ReaderRef<'a> {
     pub fn current_section(&self) -> Option<usize> {
         self.reader.current_section(self.cx)
     }
+    pub fn right_panel_revealed(&self) -> bool {
+        self.reader.panels.revealed_right.is_some()
+    }
     /// The source line at the top of the painted editor: the Live Preview
     /// host in Live Preview, the native input in Source.
     pub fn editor_top_visible_line(&self) -> Option<usize> {
@@ -220,6 +223,32 @@ impl ReaderMut<'_, '_> {
     }
     pub fn open_backlinks(&mut self) {
         self.reader.panels.open(reader_layout::Panel::Backlinks);
+    }
+    /// Reveals the right outline panel while auto-hide is enabled (`backlinks == false`).
+    pub fn reveal_auto_hidden_outline(&mut self, ui_state: &Path) {
+        if !reader_ui_state::installed(self.cx) {
+            reader_ui_state::install(ui_state, self.cx);
+        }
+        reader_ui_state::set_panel_auto_hide(reader_layout::DockPanelId::OnThisPage, true, self.cx);
+        self.reader.panels.backlinks = false;
+        self.reader
+            .panels
+            .set_edge_auto_hide(reader_layout::DockEdge::Right, true);
+        self.reader
+            .panels
+            .open_tool(reader_layout::DockPanelId::OnThisPage, true);
+    }
+    /// Counts notifications on the cached right side panel (`side_panels[1]`).
+    pub fn observe_right_panel_notifies(
+        &mut self,
+        count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Subscription {
+        let panel = self.reader.side_panels[1]
+            .clone()
+            .expect("right side panel");
+        self.cx.observe(&panel, move |_, _, _| {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        })
     }
     /// Replaces the open editor's text, as typing would.
     pub fn set_draft(&mut self, value: &str) {

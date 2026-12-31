@@ -673,3 +673,62 @@ fn outline_jump_on_a_prepared_note_lands_before_any_timer(cx: &mut TestAppContex
         "navigation does not edit the note"
     );
 }
+
+#[gpui::test]
+fn auto_hidden_outline_notifies_right_panel_on_heading_rename(cx: &mut TestAppContext) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("vault");
+    std::fs::create_dir(&root).unwrap();
+    let original = "# Alpha\n\nBody paragraph.\n\n## Beta\n\nSecond paragraph.\n";
+    std::fs::write(root.join("note.md"), original).unwrap();
+    outline::init(cx, false);
+    let (reader, visual) = outline::open(
+        cx,
+        root,
+        "note.md",
+        fixture.path().join("state"),
+        Some(fixture.path().join("index")),
+    );
+    visual.simulate_resize(size(px(1400.), px(960.)));
+    settle(visual);
+    let ui_state = fixture.path().join("ui-state.json");
+    let notifies = Arc::new(AtomicUsize::new(0));
+    let _sub = reader.update(visual, |reader| {
+        reader.toggle_source();
+        reader.reveal_auto_hidden_outline(&ui_state);
+        reader.notify();
+        reader.observe_right_panel_notifies(notifies.clone())
+    });
+    settle(visual);
+    reader.read(visual, |view| {
+        assert!(
+            view.right_panel_revealed(),
+            "auto-hidden right panel must be revealed"
+        );
+        assert_eq!(view.visible_outline(), ["Alpha", "Beta"]);
+    });
+    assert!(
+        visual.debug_bounds("reader-outline-row-0").is_some(),
+        "revealed auto-hidden outline row must be painted"
+    );
+
+    notifies.store(0, Ordering::Relaxed);
+    let renamed = "# Alpha renamed\n\nBody paragraph.\n\n## Beta\n\nSecond paragraph.\n";
+    reader.update(visual, |reader| reader.set_draft(renamed));
+    settle(visual);
+
+    reader.read(visual, |view| {
+        assert!(
+            view.right_panel_revealed(),
+            "auto-hidden right panel stays revealed during heading rename"
+        );
+        assert_eq!(view.visible_outline(), ["Alpha renamed", "Beta"]);
+    });
+    assert!(
+        notifies.load(Ordering::Relaxed) >= 1,
+        "renaming a heading in place while the auto-hidden right panel is revealed must notify side_panels[1]"
+    );
+}
