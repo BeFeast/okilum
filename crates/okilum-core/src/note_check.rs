@@ -8,7 +8,7 @@ use crate::{
     properties, render,
 };
 use comrak::{nodes::NodeValue, options::BrokenLinkReference, parse_document, Arena};
-use std::{collections::HashSet, ops::Range};
+use std::{borrow::Cow, collections::HashSet, ops::Range};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
@@ -41,6 +41,7 @@ pub fn check(
         without_bom
     };
     let base = source.len() - body.len();
+    let body = &*mask_comments(body);
     let lines = render::markdown_line_offsets(body);
     let parsed = document_links::wiki_parse_source_cow(body);
     let mut options = render::comrak_options();
@@ -199,6 +200,28 @@ pub fn check(
     report.findings.sort_by_key(|finding| finding.range.start);
     report.findings.dedup();
     report.findings
+}
+
+/// The Reader hides `%%…%%`, so nothing in it is reported. The text keeps its
+/// length and lines. A comment on lines of its own becomes blank; inside a line
+/// spaces could make an indented code block, so letters stand there.
+fn mask_comments(body: &str) -> Cow<'_, str> {
+    let spans = crate::obsidian::comment_spans(body);
+    if spans.is_empty() {
+        return Cow::Borrowed(body);
+    }
+    let mut bytes = body.as_bytes().to_vec();
+    for span in spans {
+        let before = body[..span.start].rsplit('\n').next().unwrap_or_default();
+        let after = body[span.end..].split('\n').next().unwrap_or_default();
+        let alone = before.trim().is_empty() && after.trim().is_empty();
+        for byte in &mut bytes[span] {
+            if !matches!(byte, b'\r' | b'\n') {
+                *byte = if alone { b' ' } else { b'x' };
+            }
+        }
+    }
+    Cow::Owned(String::from_utf8(bytes).expect("whole characters are replaced"))
 }
 
 struct Report {

@@ -136,3 +136,21 @@ The report is ready.[^detail]
     };
     assert_eq!(check(source, resolver), []);
 }
+
+#[test]
+fn hidden_comments_are_not_reported() {
+    expect(
+        "%% [[missing]] ![[missing]] [^wip] %%\n\n%%\nאבג [file](manual.pdf)\n| a |\n[x][y]\n%%\n\n%% note %% [heading](#gone)\n",
+        &[(9, "[heading](#gone)", "#gone")],
+    );
+    // A comment between or inside table rows is no row and no cell.
+    expect(
+        "| a | b |\n|---|---|\n| 1 | %% x | y %% 2 |\n%% later %%\n| 3 | 4 |\n",
+        &[],
+    );
+    // In code the marks are text, and a single mark hides nothing.
+    expect(
+        "`%%` [[missing]] `%%`\n\n100 %% [[missing]]\n",
+        &[(1, "[[missing]]", "missing"), (3, "[[missing]]", "missing")],
+    );
+}
